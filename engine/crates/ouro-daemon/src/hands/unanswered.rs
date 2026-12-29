@@ -236,6 +236,10 @@ pub(super) struct Unanswered {
     /// That turn completed, but the sub-agent that placed it never reported.
     #[serde(default)]
     over: bool,
+    /// A later turn of the conversation was shown it answered and completed, so only a turn on the
+    /// messages it was answered to may still not know.
+    #[serde(default)]
+    passed_on: bool,
     /// Somebody is still waiting for its answer.
     #[serde(skip)]
     pub under_way: bool,
@@ -265,14 +269,19 @@ impl Unanswered {
     fn heard_by_another(&self, message: &Answering, session: &str) -> bool {
         self.heard.as_ref().is_some_and(|by| {
             let apart = message.is_afresh() || top(&by.session) != top(session);
-            // An older build didn't write down the conversation.
-            let place = match self.heard_for.as_str() {
-                "" => top(&by.session),
-                place => place,
-            };
             let mut on = by.message.iter().chain(&self.with);
-            on.any(|key| message.is_on(key)) || (apart && place == home(session, Some(message)))
+            on.any(|key| message.is_on(key))
+                || (apart && !self.passed_on && self.is_known_in(home(session, Some(message))))
         })
+    }
+
+    /// The turn that got its answer was part of the conversation `home`.
+    fn is_known_in(&self, home: &str) -> bool {
+        // An older build didn't write down the conversation.
+        match (self.heard_for.as_str(), &self.heard) {
+            ("", Some(by)) => top(&by.session) == home,
+            (place, _) => place == home,
+        }
     }
 
     /// Nobody has its answer now.
@@ -283,6 +292,7 @@ impl Unanswered {
         self.seen.clear();
         self.kept = None;
         self.over = false;
+        self.passed_on = false;
     }
 }
 
@@ -479,11 +489,16 @@ impl Book {
             let own = by.message.as_deref().is_some_and(|key| turn.is_on(key));
             let kept = call.kept.as_deref() == Some(reader);
             // What a sub-agent was shown and never reported isn't known to the turn.
-            let knows = |s: &Shown| ending.told("", &s.session) && !ending.awaits(&s.session);
+            let knows = |s: &Shown| !ending.awaits(&s.session) && ending.told("", &s.session);
             let its = |s: &Shown| s.message.as_deref() == Some(reader);
             let seen = call.seen.iter().any(|s| its(s) && knows(s));
+            let here = |s: &Shown| call.is_known_in(home(&s.session, Some(turn.as_ref())));
+            let passes_on = call.seen.iter().any(|s| its(s) && knows(s) && here(s));
             if ending.completed() && (kept || (seen && (own || call.over))) {
                 call.unhear();
+                self.keep_answered(&call);
+            } else if ending.completed() && passes_on {
+                call.passed_on = true;
                 self.keep_answered(&call);
             } else if ending.paused() && call.seen.iter().any(|s| its(s) && !knows(s)) {
                 call.seen.retain(|s| !its(s) || knows(s));
@@ -520,6 +535,7 @@ impl Book {
         let sub_agent_of = by.session.rsplit_once("/sub-").map(|(parent, _)| parent);
         sub_agent_of.is_some_and(|parent| within(session, parent))
             && call.kept.is_none()
+            && !call.passed_on
             && !known(&|_| true)
     }
 
@@ -689,6 +705,7 @@ impl Book {
             seen: Vec::new(),
             kept: None,
             over: false,
+            passed_on: false,
             under_way: false,
             path: self.dir.join(format!("{name}.json")),
         };

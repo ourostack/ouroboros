@@ -346,9 +346,11 @@ impl Answering {
 
     /// The sub-agent in `session` ended without a report, so nobody else knows what it did.
     pub fn lost(&self, session: &str) {
-        self.reported(session);
         let mut lost = (self.ending.lost.lock()).unwrap_or_else(PoisonError::into_inner);
         lost.push(session.into());
+        drop(lost);
+        // Only now, so at no moment does it look as if it had reported.
+        self.reported(session);
     }
 
     /// How the turn ended, for whoever outlives it.
