@@ -243,7 +243,14 @@ fn wants_files(tool: For, input: &Value) -> bool {
 
 /// `session` as another machine knows it, never taken for one of its own.
 fn abroad(session: &str) -> String {
-    format!("{session} on another machine")
+    format!("{session}{ABROAD}")
+}
+
+const ABROAD: &str = " on another machine";
+
+/// Whether a call in `session` was made here for another machine.
+pub(super) fn is_abroad(session: &str) -> bool {
+    session.ends_with(ABROAD)
 }
 
 /// The same whichever machine asks, even after a different one takes over the turn.

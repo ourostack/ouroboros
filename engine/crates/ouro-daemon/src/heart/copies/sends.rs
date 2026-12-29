@@ -10,6 +10,7 @@
 //!
 //! A plain answer in the chat a turn answers waits for none of this.
 
+use super::calls::is_abroad;
 use super::{Copies, MINUTE, NOTE_WINDOW, NoReceipt, Note, lock, same_chat};
 use crate::hands::outbound_record::sent_text;
 use crate::hands::tools::in_chat;
@@ -221,7 +222,8 @@ impl Copies {
 
     /// The sends this copy made before it restarted: those its own last note among `notes` told
     /// of, and those of the last day in the journal, since a copy that was alone publishes few
-    /// notes. One that was on its way then may have arrived.
+    /// notes. One that was on its way then may have arrived. One made here for another machine is
+    /// that machine's to tell: told from here too, it would refuse that machine's next try.
     pub(super) fn sends_before(&self, notes: &[Note], now: u64) -> Vec<Sent> {
         let own = notes.iter().filter(|n| n.machine == self.place.machine);
         let mut sends: Vec<Sent> = own
@@ -244,7 +246,7 @@ impl Copies {
             let files = files.is_some_and(|files| !files.is_empty());
             let text = word("text").unwrap_or_default();
             let text = text.split(RAN_MARK).next().unwrap_or_default();
-            (!in_chat(from, sense, to)).then(|| Sent {
+            (!is_abroad(from) && !in_chat(from, sense, to)).then(|| Sent {
                 key: row.idempotency_key.clone(),
                 sense: sense.into(),
                 to: to.into(),

@@ -1296,13 +1296,13 @@ mod promises {
         for id in ["another", "van"] {
             a.store.put_record(OUT, id, &asked(T0)).unwrap();
         }
-        rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini")))
+        let odd = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini")))
             .unwrap()
             .execute(
-                "UPDATE arc_records SET id = '../odd' WHERE id = 'another'",
+                "UPDATE obligations SET id = '../odd' WHERE id = 'another'",
                 [],
-            )
-            .unwrap();
+            );
+        assert_eq!(odd.unwrap(), 1);
         a.copies.beat();
         // Its first look at the notes finds the odd one.
         exchange(&w, &b, &a);
@@ -1321,7 +1321,8 @@ mod promises {
         let _guests = w.connect(&b, Capabilities::default(), heard.clone());
         let up = [&a, &b, &c];
         w.pass(MINUTE, &up);
-        let shown = || context(&c, "imessage:requester", "asker", Trust::Family, false);
+        let at = c.daemon.canonical_session("imessage:requester");
+        let shown = || c.copies.sends_from(&[&at]).unwrap_or_default();
         std::thread::scope(|s| {
             let send = |to: &'static str| {
                 let a = &a;
@@ -1345,10 +1346,9 @@ mod promises {
         });
         exchange(&w, &a, &c);
         let said = shown();
-        let now = said.rsplit("<turn_context").next().unwrap();
         assert!(
-            now.contains("teams guest-01: sent, with a receipt"),
-            "{now}"
+            said.contains("teams guest-01: sent, with a receipt"),
+            "{said}"
         );
         assert_eq!(*heard.0.lock().unwrap(), ["guest-01"]);
     }
