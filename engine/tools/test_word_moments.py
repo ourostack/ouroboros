@@ -62,8 +62,8 @@ class WordMoments(unittest.TestCase):
         wake = (WORDS / "wake.inc").read_text()
         proposed = prepare("integrated", "4,7,17,18", wake, wake)
         for selection, arm, note in [
-            ("filing", "omit:filing", " In plans too, I fix both causes first."),
-            ("protections", "omit:waiting", " I send a word before long work and updates as I go."),
+            ("filing", "omit:filing", " I fix delays, not just flag them."),
+            ("protections", "omit:waiting", " I send a word before long work and progress between steps."),
         ]:
             full = prepare("integrated", selection, wake, wake)
             control = prepare(arm, selection, wake, wake)
