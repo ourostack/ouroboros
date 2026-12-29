@@ -2017,7 +2017,13 @@ fn move_database(db: &Path, kept: &Path) {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
         if name == "ouro.db" || name.starts_with("ouro.db-") {
-            std::fs::rename(entry.path(), kept.join(name)).unwrap();
+            // Windows refuses while a daemon that was just told to stop still has the file. 10
+            // seconds: a guess by butler-sanctuary on 2026-12-29 (#5025), far above what one takes.
+            let until = Instant::now() + Duration::from_secs(10);
+            while let Err(e) = std::fs::rename(entry.path(), kept.join(&name)) {
+                assert!(cfg!(windows) && Instant::now() < until, "{name}: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 }
