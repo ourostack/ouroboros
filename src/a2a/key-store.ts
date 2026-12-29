@@ -21,10 +21,10 @@ export interface A2AKeySlot {
   kind: A2AStoreKind
   /** `macos-keychain (service bot.ouro.a2a, account default)`: public, and enough to find the key again. */
   describe: string
-  /** The seed, or null only when the store itself says it has none. */
-  read(): string | null
-  /** Keeps a seed where there is none. */
-  add(seed: string): void
+  /** The seed, or null only when the store itself says it has none. With `haveCopy`, a locked keychain throws and nobody is asked to unlock it. */
+  read(options?: { haveCopy?: boolean }): string | null
+  /** Keeps a seed where there is none. `haveCopy` as for `read`. */
+  add(seed: string, options?: { haveCopy?: boolean }): void
   /**
    * A second copy, sealed to this machine, for a keychain that can be lost: macOS can replace a login keychain with an
    * empty one, and a lost key would change this identity's DID for good. Each DID has its own copy, so a new identity
@@ -47,8 +47,8 @@ function openSlot(kind: A2AStoreKind, service: string, account: string, deps: Lo
   return {
     kind,
     describe: `${STORE_NAMES[kind]} (service ${service}, account ${account})`,
-    read: () => store.read(slot),
-    add: (seed) => store.write(slot, seed, { replace: false }),
+    read: (options) => store.read(slot, options),
+    add: (seed, options) => store.write(slot, seed, { replace: false, ...options }),
     ...(kind === "macos-keychain" || kind === "linux-secret-service"
       ? {
           spare: (did: string) => {

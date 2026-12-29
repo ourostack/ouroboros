@@ -6,13 +6,13 @@ import { didKeyIdentityFromEd25519, ready, type Sodium } from "@ouro.bot/friends
 import type { A2AKeySlot } from "../../a2a/key-store"
 
 /** Named slots over one map, so a test can seed, empty or break the store. */
-const store = vi.hoisted(() => ({ keys: new Map<string, string>(), spares: new Map<string, string>(), kind: "macos-keychain", drops: false, addFails: false, locked: false, sealBroken: false }))
+const store = vi.hoisted(() => ({ keys: new Map<string, string>(), spares: new Map<string, string>(), kind: "macos-keychain", drops: false, addFails: false, addTimesOut: false, locked: false, timedOut: false, sealBroken: false, hadCopy: undefined as boolean | undefined }))
 vi.mock("node:os", async (original) => ({ ...await original<typeof os>() }))
 vi.mock("../../a2a/key-store", () => {
   const at = (describe: string): A2AKeySlot => ({
     kind: store.kind as A2AKeySlot["kind"], describe,
-    read: () => { if (store.locked) throw new Error("User interaction is not allowed."); return store.keys.get(describe) ?? null },
-    add: (seed) => { if (store.addFails) throw new Error("no keychain"); if (!store.drops) store.keys.set(describe, seed) },
+    read: (options) => { store.hadCopy = options?.haveCopy; if (store.timedOut) throw new Error("the keychain did not respond; it may be locked"); if (store.locked) throw new Error("User interaction is not allowed."); return store.keys.get(describe) ?? null },
+    add: (seed, options) => { store.hadCopy = options?.haveCopy; if (store.addTimesOut) throw Object.assign(new Error("failed to store it: the keychain did not respond"), { code: "keychain-refused" }); if (store.addFails) throw new Error("no keychain"); if (!store.drops) store.keys.set(describe, seed) },
     ...(store.kind === "sealed-file" ? {} : { spare: (did: string) => ({
       describe: "sealed-file",
       read: () => { if (store.sealBroken) throw new Error("sealed on another machine"); return store.spares.get(did) ?? null },
@@ -28,7 +28,7 @@ let dir: string
 let file: string
 beforeAll(async () => { sodium = await ready() })
 beforeEach(() => {
-  store.keys.clear(); store.spares.clear(); store.kind = "macos-keychain"; store.drops = false; store.addFails = false; store.locked = false; store.sealBroken = false
+  store.keys.clear(); store.spares.clear(); store.kind = "macos-keychain"; store.drops = false; store.addFails = false; store.addTimesOut = false; store.locked = false; store.timedOut = false; store.sealBroken = false
   dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "a2a-client-id-")))
   file = path.join(dir, "keys", "client.json")
 })
@@ -136,10 +136,47 @@ describe("loadOrMintA2AIdentityFile", () => {
     expect(await load()).toMatchObject({ did: old.did, keptIn: "sealed-file" })
   })
 
+  it("uses the sealed copy after a timeout, or fails without minting when no copy exists", async () => {
+    const minted = await load()
+    const original = fs.readFileSync(file, "utf8")
+    store.timedOut = true
+    expect(await load()).toMatchObject({ did: minted.did, seed: minted.seed, keptIn: "sealed-file" })
+    expect(store.hadCopy).toBe(true)
+    expect(fs.readFileSync(file, "utf8")).toBe(original)
+    expect(store.keys.get(slotName())).toBe(minted.seed)
+    store.spares.clear()
+    await expect(load()).rejects.toThrow("the keychain did not respond; it may be locked")
+    expect(store.hadCopy).toBe(false)
+    expect(fs.readFileSync(file, "utf8")).toBe(original)
+    expect(store.keys.get(slotName())).toBe(minted.seed)
+    fs.rmSync(file)
+    await expect(load()).rejects.toThrow("the keychain did not respond; it may be locked")
+    expect(fs.existsSync(file)).toBe(false)
+    expect(store.keys.get(slotName())).toBe(minted.seed)
+  })
+
+  it("keeps every key when the keychain says it has none, then never answers the save", async () => {
+    const old = plaintext()
+    store.addTimesOut = true
+    expect(await load()).toMatchObject({ did: old.did, keptIn: expect.stringContaining(`plaintext file (${file}), until`) })
+    expect(store.hadCopy).toBe(true)
+    expect(onDisk().seed).toBe(old.seed)
+    store.addTimesOut = false
+    await load()
+    store.keys.clear(); store.addTimesOut = true
+    expect(await load()).toMatchObject({ did: old.did, keptIn: "sealed-file" })
+    expect(store.hadCopy).toBe(true)
+    fs.rmSync(file)
+    await expect(load()).rejects.toThrow("the keychain did not respond")
+    expect(store.hadCopy).toBe(false)
+    expect(fs.existsSync(file)).toBe(false)
+  })
+
   it("uses a plaintext key where it is while the store can't be reached, and moves it once it can", async () => {
     const old = plaintext()
     store.locked = true
     expect(await load()).toMatchObject({ did: old.did, keptIn: expect.stringContaining(`plaintext file (${file}), until`) })
+    expect(store.hadCopy).toBe(true)
     expect(onDisk().seed).toBe(old.seed)
     fs.rmSync(file)
     await expect(load()).rejects.toThrow("User interaction is not allowed.")

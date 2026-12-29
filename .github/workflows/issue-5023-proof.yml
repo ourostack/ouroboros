@@ -1,0 +1,22 @@
+name: issue 5023 final proof
+on:
+  push:
+    branches: [probe/issue-5023-final-proof]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund
+      - run: npx vitest run src/__tests__/a2a/key-store.test.ts src/__tests__/a2a/client-identity.test.ts src/__tests__/repertoire/vault-unlock.test.ts
+      - run: npx tsc --noEmit && npm run check:cards && npm run release:preflight
+      - run: npm run build
+      - run: python3 issue-5023-proof.py
