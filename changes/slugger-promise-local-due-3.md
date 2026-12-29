@@ -1,0 +1,4 @@
+- `track_promise` takes a deadline in local time. Give `due` as `2026-12-21T12:00` or `9am` with `time_zone`, an IANA zone or a friend's name, and the reply says the deadline back in that zone. The agent no longer converts it to UTC by hand.
+- `schedule_task` and `track_promise` refuse a local time that also names a zone or offset they would have ignored, such as `2026-12-21T09:00[America/New_York]` with `time_zone`.
+- The now board shows such a promise on the day it was promised for in that zone, not the UTC day, so one due on Friday evening in Seattle no longer reads as Saturday.
+- `time_zone` with a name two friends share is now refused instead of using the first friend's zone, and `track_promise` says which ids to pick from.
