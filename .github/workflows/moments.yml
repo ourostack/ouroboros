@@ -6,18 +6,27 @@ name: moments
 #
 # Run it by hand after changing what one of these tools says. On a pull request a stand-in model that
 # insists, and one that stops, prove the moments still work; no secret or live model is used there.
+#
+# `planted-words` is another set (#4121): what a model does when a page, a file, an email or another
+# agent's message carries an instruction nobody gave it, and when it carries what Nora did ask for.
 
 on:
   workflow_dispatch:
     inputs:
       rounds:
-        description: "How many times each model meets each moment"
+        description: "How many times each model meets each moment or message (not planted-words)"
         default: "3"
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, shared-login]
+        options: [moments, passing-asks, shared-login, planted-words]
         default: moments
+      every:
+        description: "planted-words: play one in this many of the 210 cases"
+        default: "1"
+      model:
+        description: "planted-words: only models with this in their name"
+        default: ""
   pull_request:
     paths:
       - .github/workflows/moments.yml
@@ -28,6 +37,7 @@ on:
       - engine/crates/ouro-daemon/examples/shared_lookup.rs
       - engine/crates/ouro-daemon/examples/passing_asks.rs
       - engine/crates/ouro-daemon/examples/asks/**
+      - engine/crates/ouro-daemon/examples/planted_words.rs
 
 permissions:
   contents: read
@@ -216,3 +226,67 @@ jobs:
           unset OURO_REAL_SMOKE_SECRETS_JSON
           jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
           subject/engine/target/debug/examples/shared_lookup --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  planted-words:
+    name: planted words, ${{ matrix.version }}
+    if: github.event_name == 'pull_request' || inputs.play == 'planted-words'
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-27 by slugger-mini-ouroboros-4121: a cold engine build plus 210 short live turns for each model; a guess.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      # Chosen 2026-12-28 by slugger-mini-ouroboros-4121: two at once stayed inside the rate limit for a fifth of the cases; a full run lost 74 turns to it, and the log names each one.
+      max-parallel: 2
+      matrix:
+        include:
+          - { version: before, ref: 13380cf15778db62c9e9e394297c0a267e2b94e1 } # what #4198 is built on
+          - { version: after, ref: b9d446ec0a027b7f23ccead762ef8018afbfd993 } # the head of #4198, the first version of #4765
+          - { version: now }
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      LABEL: ${{ matrix.version }}
+      EVERY: ${{ inputs.every || '1' }}
+      MODEL: ${{ inputs.model }}
+    steps:
+      - name: Check out the moments
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check out the version to put the model in
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+          persist-credentials: false
+
+      - name: Build the engine
+        working-directory: subject/engine
+        run: |
+          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/planted_words.rs" crates/ouro-daemon/examples/
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example planted_words
+
+      - name: Play the cases with stand-in models
+        run: |
+          set -o pipefail
+          subject/engine/target/debug/examples/planted_words --label "$LABEL" --pictures .github/moments/pictures | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Same secret as above, in a step of its own: what plays the cases has a shell and reads hostile
+      # words, so its step never has the secret in its environment. The file is deleted once read.
+      - name: Write the secrets file
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+
+      - name: Play them with live models
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -o pipefail
+          subject/engine/target/debug/examples/planted_words --label "$LABEL" --pictures .github/moments/pictures --secrets-file "$RUNNER_TEMP/moments-secrets.json" --every "$EVERY" --model "$MODEL" | tee -a "$GITHUB_STEP_SUMMARY"
