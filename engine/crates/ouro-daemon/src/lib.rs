@@ -2124,8 +2124,8 @@ impl<'a> TrimmingExecutor<'a> {
             session_id,
             sink,
             clock,
-            guard,
             keep_from: guard.start,
+            guard,
             viewer,
             state: Mutex::new(TrimState::default()),
         }
