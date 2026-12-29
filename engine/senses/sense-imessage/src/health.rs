@@ -93,6 +93,9 @@ pub struct Unanswered {
     content: Content,
     temp_guid: String,
     since_ms: u64,
+    /// When its answer was given up on.
+    ended_ms: u64,
+    /// The latest that Messages may have made its message.
     until_ms: u64,
     looks: usize,
     /// A receipt came for a message no send here accounts for, so it may be this one.
@@ -114,7 +117,8 @@ impl Unanswered {
             content,
             temp_guid: temp_guid.into(),
             since_ms: *posted_ms.start(),
-            until_ms: *posted_ms.end(),
+            ended_ms: *posted_ms.end(),
+            until_ms: posted_ms.end().saturating_add(MAY_STILL_APPEAR_MS),
             looks: 0,
             look_now: false,
         }
@@ -170,6 +174,12 @@ const ACCEPTED_KEPT: usize = 256;
 /// BlueBubbles doesn't post. 1 and 10 minutes: harness-small-fixes lane 2026-12-23, a guess, since
 /// how long Messages takes to fail a text wasn't measured. Each look is one local request.
 const LOOK_AGAIN_MS: [u64; 2] = [60_000, 600_000];
+
+/// How long after a send is given up on Messages may still make its message, since a timeout
+/// doesn't stop BlueBubbles. 2 minutes: chosen by the slow-send-not-broken lane on 2026-12-28
+/// (ourostack/ouroboros#4686), a guess. Longer only risks taking the same words, sent from
+/// another device in that time, for this send.
+const MAY_STILL_APPEAR_MS: u64 = 120_000;
 
 fn look_is_due(looks: usize, since_ms: u64, now_ms: u64) -> bool {
     LOOK_AGAIN_MS
@@ -287,6 +297,29 @@ impl SendHealth {
         self.keep(&s);
     }
 
+    /// Whether any send still has no answer.
+    pub(crate) fn has_unanswered(&self) -> bool {
+        !lock(&self.state).unanswered.is_empty()
+    }
+
+    /// Records that the same thing was sent again at `at_ms`: a message made since then is that
+    /// send's, not an earlier one's.
+    pub(crate) fn sent_again(
+        &self,
+        chat: &str,
+        reply: Option<&str>,
+        content: &Content,
+        at_ms: u64,
+    ) {
+        let mut s = lock(&self.state);
+        for send in &mut s.unanswered {
+            if send.chat == chat && send.reply.as_deref() == reply && send.content == *content {
+                send.until_ms = send.until_ms.min(at_ms.saturating_sub(1));
+            }
+        }
+        self.keep(&s);
+    }
+
     /// The sends without an answer that are due another look in the chat.
     pub(crate) fn unanswered_due_a_look(&self, now_ms: u64) -> Vec<Unanswered> {
         lock(&self.state)
@@ -350,7 +383,7 @@ impl SendHealth {
         let mut s = lock(&self.state);
         s.proven_ms = s.proven_ms.max(Some(at_ms));
         let unanswered = s.unanswered.len();
-        s.unanswered.retain(|send| send.since_ms >= at_ms);
+        s.unanswered.retain(|send| send.ended_ms >= at_ms);
         let failed = s.consecutive_send_failures > 0 && Some(at_ms) > s.last_failure_ms;
         if failed {
             s.consecutive_send_failures = 0;
@@ -457,7 +490,7 @@ impl SendHealth {
     pub fn snapshot(&self) -> SendHealthSnapshot {
         let apple_push = self.apple_push().map(str::to_owned);
         let s = lock(&self.state);
-        let unanswered = s.unanswered.iter().map(|send| send.since_ms).max();
+        let unanswered = s.unanswered.iter().map(|send| send.ended_ms).max();
         let since = s
             .started_ms
             .max(s.last_failure_ms.max(unanswered).unwrap_or(0));
@@ -594,6 +627,38 @@ fn redact_bearer_tokens(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unanswered(text: &str, posted_ms: RangeInclusive<u64>) -> Unanswered {
+        Unanswered::new("chat", None, Content::text(text), "temp", posted_ms)
+    }
+
+    #[test]
+    fn a_text_that_came_in_during_a_send_says_nothing_about_it() {
+        let health = SendHealth::new();
+        let began = now_ms();
+        health.record_unanswered(unanswered("hi", began..=began + 10_000));
+        health.prove(began + 5_000);
+        let during = health.snapshot();
+        assert_eq!(during.unanswered_sends, 1);
+        assert_eq!(during.unproven_since_ms, Some(began + 10_000));
+        health.prove(began + 10_001);
+        let after = health.snapshot();
+        assert_eq!((after.unanswered_sends, after.unproven_since_ms), (0, None));
+    }
+
+    #[test]
+    fn the_same_words_sent_again_end_the_search_for_the_first() {
+        let health = SendHealth::new();
+        health.record_unanswered(unanswered("hi", 1_000..=2_000));
+        health.record_unanswered(unanswered("other", 1_000..=2_000));
+        health.sent_again("chat", None, &Content::text("hi"), 3_000);
+        let until: Vec<_> = lock(&health.state)
+            .unanswered
+            .iter()
+            .map(|send| send.until_ms)
+            .collect();
+        assert_eq!(until, [2_999, 2_000 + MAY_STILL_APPEAR_MS]);
+    }
 
     #[test]
     fn webhook_rejection_tracks_count_keeps_ok_and_redacts_secrets() {

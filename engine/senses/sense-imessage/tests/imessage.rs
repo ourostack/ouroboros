@@ -1571,13 +1571,15 @@ fn unanswered_sends(
     (handler, rows)
 }
 
-/// Sends a text that gets no answer, and returns its row as Messages would keep it.
+/// Sends a text that gets no answer, and returns its row as Messages would keep it, made only
+/// after the sense gave up on it.
 fn send_unanswered(handler: &sense_imessage::IMessageHandler, key: &str, text: &str) -> Value {
     use ouro_sense_sdk::SenseHandler;
     let mut out = stream_frame(OutboundKind::Message, key, text);
     out.stream_id = None;
     let error = handler.outbound(out).unwrap_err();
     assert_eq!(error.code, code::UNCONFIRMED);
+    std::thread::sleep(Duration::from_millis(5));
     json!({"guid": format!("row-{key}"), "isFromMe": true, "text": text,
         "attachments": [], "error": 0, "isSent": true,
         "dateCreated": ouro_sense_sdk::now_ms()})
