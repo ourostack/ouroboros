@@ -2071,7 +2071,7 @@ impl ToolExecutor for DaemonTools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. What you promised: `SELECT status, content FROM obligations`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
+                        "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. What you promised: `SELECT status, content FROM obligations`. Background commands: `SELECT command, status, exit_code FROM jobs`. Tokens and actions per monitor wake: `SELECT * FROM monitor_usage WHERE habit_id = 'watch' ORDER BY wake_ms`. Model switches: `SELECT requested_model, model, actual_model FROM model_calls WHERE requested_model <> actual_model`. Mutually exclusive with `table`."},
                         "table": {"type": "string", "description": format!("A table to read whole rows from: {}. For recent warnings and turn boundaries, read `daemon_events` (newest first, paired by `turn_id`). Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
@@ -2937,13 +2937,24 @@ impl HostedSearch for DaemonCopilotSearch {
         query: &str,
         max_results: usize,
     ) -> std::result::Result<Vec<SearchHit>, String> {
+        self.search_in_turn(query, max_results, &CancelToken::new())
+    }
+
+    fn search_in_turn(
+        &self,
+        query: &str,
+        max_results: usize,
+        cancel: &CancelToken,
+    ) -> std::result::Result<Vec<SearchHit>, String> {
         let hits = self
             .provider()?
-            .ask(|copilot| {
-                copilot
-                    .as_ref()
-                    .map_err(Clone::clone)?
-                    .web_search(query, max_results)
+            .ask_named(|copilot, account| {
+                copilot.as_ref().map_err(Clone::clone)?.web_search_in_turn(
+                    query,
+                    max_results,
+                    cancel,
+                    account,
+                )
             })
             .map_err(|e| e.to_string())?;
         Ok(hits
@@ -3093,6 +3104,7 @@ pub struct DaemonSubagentRuntime {
 pub struct DaemonSubagentSpawner {
     rt: Arc<DaemonSubagentRuntime>,
     children: Arc<ChildRegistry>,
+    parent: Option<Arc<crate::nerves::model_calls::TurnCalls>>,
 }
 
 impl DaemonSubagentSpawner {
@@ -3101,7 +3113,13 @@ impl DaemonSubagentSpawner {
         Self {
             rt: Arc::new(rt),
             children,
+            parent: None,
         }
+    }
+
+    pub(crate) fn for_turn(mut self, calls: &Arc<crate::nerves::model_calls::TurnCalls>) -> Self {
+        self.parent = Some(calls.clone());
+        self
     }
 
     /// Marks `interrupted` every sub-agent a stopped daemon process left `running`, and leaves
@@ -3153,9 +3171,25 @@ fn run_child(
     spec: &SubagentSpec,
     cfg: TurnConfig,
     cancel: &CancelToken,
+    parent: Option<(String, Vec<ouro_arc::ModelWake>)>,
 ) -> SubagentResult {
     let approvals = MemoryApprovalStore::default();
     let child_tools = NarrowedTools::new(Arc::clone(&rt.tools), spec.allowed_tools.clone());
+    let standalone = parent.is_none();
+    let (turn, scheduled) = parent.unwrap_or_else(|| (cfg.session_id.clone(), Vec::new()));
+    let calls = Arc::new(crate::nerves::model_calls::TurnCalls {
+        store: rt.store.clone(),
+        clock: rt.clock.clone(),
+        sink: rt.telemetry.clone(),
+        redactor: rt.redactor.clone(),
+        turn,
+        session: cfg.session_id.clone(),
+        requested_model: cfg.model.clone(),
+        account: None,
+        scheduled,
+        inline: Mutex::default(),
+    });
+    let cancel = cancel.clone().with_model_calls(calls.clone());
     let model = SessionMediaExecutor::new(
         rt.model.as_ref(),
         &rt.bundle_root,
@@ -3172,10 +3206,11 @@ fn run_child(
         redactor: &rt.redactor,
         clock: rt.clock.as_ref(),
         rng: rt.rng.as_ref(),
-        cancel,
+        cancel: &cancel,
     };
     let mut history: Vec<Message> = spec.context_slice.clone();
-    let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
+    let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms())
+        .recording(&calls.inline);
     let result = run_turn_observed(
         &deps,
         &cfg,
@@ -3186,6 +3221,11 @@ fn run_child(
             ..TurnObserver::default()
         },
     );
+    if standalone {
+        calls.finish(&result);
+    } else if matches!(result, Ok(TurnOutcome::Completed { .. })) {
+        calls.settle_inline(false);
+    }
     // A sub-agent can't wait for an approval: only a finished one has dealt with its jobs.
     let finished = matches!(result, Ok(TurnOutcome::Completed { .. }));
     own_jobs.end(&history, finished);
@@ -3296,10 +3336,11 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         let rt = Arc::clone(&self.rt);
         let children = Arc::clone(&self.children);
         let child_id = id.clone();
+        let origin = self.parent.as_ref().map(|p| (p.turn.clone(), p.wakes()));
         let started = std::thread::Builder::new()
             .name(format!("ouro-{id}"))
             .spawn(move || {
-                let ran = ouro_core::panics::catch(|| run_child(&rt, &spec, cfg, &cancel));
+                let ran = ouro_core::panics::catch(|| run_child(&rt, &spec, cfg, &cancel, origin));
                 let result = ran.unwrap_or_else(|said| {
                     let why = format!("the sub-agent hit a bug and stopped: {said}");
                     ended(SubagentStatus::Interrupted, why)
@@ -3334,7 +3375,13 @@ impl SubagentSpawner for DaemonSubagentSpawner {
     }
 
     fn cancel(&self, handle: &SubagentHandle) -> bool {
-        self.children.cancel(&handle.id, self.conversation())
+        let result = self.children.cancel(&handle.id, self.conversation());
+        if result == Some(true)
+            && let Some(parent) = &self.parent
+        {
+            ouro_core::ModelCallLog::acted(parent.as_ref());
+        }
+        result.is_some()
     }
 
     fn beats(&self, handle: &SubagentHandle) -> u64 {

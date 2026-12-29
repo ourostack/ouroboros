@@ -509,6 +509,7 @@ pub(crate) enum OpenPhase {
     InboundChatIndex,
     InboundActivityIndex,
     DaemonEvents,
+    ModelCalls,
     Commit(u32),
 }
 
@@ -642,7 +643,7 @@ fn retry_on_busy(
     // the failed BEGIN IMMEDIATE that exhausted the budget.
     if wait.phase == OpenPhase::BeginImmediate {
         match schema::supported_version(conn) {
-            Ok(schema::SCHEMA_VERSION) => return Ok(()),
+            Ok(schema::SCHEMA_VERSION) if schema::has_unversioned(conn)? => return Ok(()),
             Err(probe) if !probe.is_busy() => return Err(probe),
             _ => {}
         }
@@ -1287,6 +1288,7 @@ mod tests {
         assert!(writer.contains("InboundChatIndex="), "{writer}");
         assert!(writer.contains("InboundActivityIndex="), "{writer}");
         assert!(writer.contains("DaemonEvents="), "{writer}");
+        assert!(writer.contains("ModelCalls="), "{writer}");
         assert!(
             writer.contains(&format!("Commit({})=", schema::SCHEMA_VERSION)),
             "{writer}"

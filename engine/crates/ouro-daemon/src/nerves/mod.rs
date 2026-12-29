@@ -5,5 +5,6 @@
 pub mod experiments;
 pub mod friction;
 pub mod imessage_health;
+pub(crate) mod model_calls;
 pub mod sense_checks;
 pub mod surface_usage;
