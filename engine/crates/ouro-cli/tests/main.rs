@@ -22,3 +22,4 @@ mod run_turn_waits;
 mod slow_daemon;
 mod stop_ends_commands;
 mod two_machines;
+mod proof_channels;
