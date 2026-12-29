@@ -1,13 +1,13 @@
 //! The host owns the logical send. This book owns the individual BlueBubbles posts.
 //! Never hold a SQLite transaction across HTTP: the reservation must survive a kill.
 
-use crate::api::{BlueBubblesApi, ReplyTarget, verdict_of};
+use crate::api::{BlueBubblesApi, ReplyTarget};
 use crate::format::Bubble;
 use crate::sent_row::{Content, Sought};
 use ouro_sense_sdk::{DeliveryReceipt, OutboundParams, RpcError, code, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::error::Error;
@@ -67,25 +67,6 @@ impl Part {
         }
     }
 
-    fn matching_row(
-        &self,
-        delivery: &Delivery<'_>,
-        since: u64,
-        until: u64,
-        deadline: Instant,
-    ) -> Result<Value, RpcError> {
-        Sought {
-            label: &self.label(),
-            chat: &delivery.p.conversation_id,
-            reply: delivery.reply_to.as_ref().map(ReplyTarget::guid),
-            content: &self.content(),
-            temp: &self.temp_guid(&delivery.p.idempotency_key),
-            since,
-            until,
-        }
-        .find(delivery.api, deadline)
-    }
-
     fn matching_guid(
         &self,
         delivery: &Delivery<'_>,
@@ -93,12 +74,22 @@ impl Part {
         until: u64,
         deadline: Instant,
     ) -> Result<String, RpcError> {
-        let row = self.matching_row(delivery, since, until, deadline)?;
+        let label = self.label();
+        let row = Sought {
+            label: &label,
+            chat: &delivery.p.conversation_id,
+            reply: delivery.reply_to.as_ref().map(ReplyTarget::guid),
+            content: &self.content(),
+            temp: &self.temp_guid(&delivery.p.idempotency_key),
+            since,
+            until,
+        }
+        .find(delivery.api, deadline)?;
         row["guid"]
             .as_str()
             .filter(|_| row["error"] == 0 && row["isSent"] == true)
             .map(Into::into)
-            .ok_or_else(|| uncertain(&format!("could not identify {} in the chat", self.label())))
+            .ok_or_else(|| uncertain(&format!("could not identify {label} in the chat")))
     }
 
     fn content(&self) -> Content {
@@ -391,7 +382,17 @@ impl Delivery<'_> {
         let guid = if let Some(since) = since {
             let until = until.ok_or_else(|| uncertain("the send window is missing"))?;
             let guid = part.matching_guid(self, since, until, deadline)?;
-            if self.contested(&guid, &identity, since, until)? {
+            let ambiguous: bool = self
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM parts WHERE guid=?1)
+                    OR EXISTS(SELECT 1 FROM parts WHERE content=?2 AND key<>?3 AND since IS NOT NULL
+                              AND guid IS NULL AND since<=?4 AND until_ms>=?5)",
+                    params![guid, identity, self.key, until, since],
+                    |r| r.get(0),
+                )
+                .map_err(storage)?;
+            if ambiguous {
                 return Err(uncertain("another send could own this message"));
             }
             guid
@@ -415,22 +416,7 @@ impl Delivery<'_> {
             match post(&temp) {
                 Ok(guid) if permanent(&guid) => guid,
                 Ok(_) => return Err(uncertain("BlueBubbles gave no permanent message ID")),
-                Err(mut error) => {
-                    if error
-                        .data
-                        .as_ref()
-                        .is_some_and(|v| v["messages_error"] == true)
-                    {
-                        error.data = None;
-                        if let Some(why) =
-                            self.failed_in_chat(part, &identity, since, until, deadline)
-                        {
-                            error = RpcError {
-                                data: Some(json!({"not_sent": true})),
-                                ..RpcError::new(code::RETRYABLE, why)
-                            };
-                        }
-                    }
+                Err(error) => {
                     if error.data.as_ref().is_some_and(|v| v["not_sent"] == true) {
                         self.failed(slot)?;
                     }
@@ -445,42 +431,6 @@ impl Delivery<'_> {
             )
             .map_err(storage)?;
         Ok(guid)
-    }
-
-    /// Whether another send could be the one that became this message.
-    fn contested(
-        &self,
-        guid: &str,
-        identity: &str,
-        since: u64,
-        until: u64,
-    ) -> Result<bool, RpcError> {
-        self.db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM parts WHERE guid=?1)
-                OR EXISTS(SELECT 1 FROM parts WHERE content=?2 AND key<>?3 AND since IS NOT NULL
-                          AND guid IS NULL AND since<=?4 AND until_ms>=?5)",
-                params![guid, identity, self.key, until, since],
-                |r| r.get(0),
-            )
-            .map_err(storage)
-    }
-
-    /// Why Messages failed to send the part posted since then, when the chat shows that one
-    /// message and nothing that says it was delivered. Any doubt is `None`: calling a delivered
-    /// text not sent would have it sent twice.
-    fn failed_in_chat(
-        &self,
-        part: &Part,
-        identity: &str,
-        since: u64,
-        until: u64,
-        deadline: Instant,
-    ) -> Option<String> {
-        let row = part.matching_row(self, since, until, deadline).ok()?;
-        let why = verdict_of(&row)?.err()?;
-        let contested = self.contested(row["guid"].as_str()?, identity, since, until);
-        contested.is_ok_and(|contested| !contested).then_some(why)
     }
 
     /// The parts that went out, and whether any other may have. An earlier try can have sent a
