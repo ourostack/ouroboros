@@ -17,3 +17,5 @@ static int slow_ioctl(int fd, unsigned long what, ...) {
 }
 __attribute__((used, section("__DATA,__interpose"))) static struct { void *now, *was; } swap =
     {(void *)slow_ioctl, (void *)ioctl};
+// macOS kills its own commands (sleep, ps, sysctl) when they are given this library.
+__attribute__((constructor)) static void only_here(void) { unsetenv("DYLD_INSERT_LIBRARIES"); }

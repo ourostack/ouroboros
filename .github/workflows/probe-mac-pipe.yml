@@ -11,6 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: cc -O1 -dynamiclib -o "$RUNNER_TEMP/widen.dylib" probe/widen.c
+      - name: one command beside three 6-second sleeps, as shipped and with the gap held open
+        run: |
+          rustc -O -o "$RUNNER_TEMP/gap" probe/gap.rs
+          "$RUNNER_TEMP/gap"
+          WIDEN_US=300000 DYLD_INSERT_LIBRARIES="$RUNNER_TEMP/widen.dylib" "$RUNNER_TEMP/gap"
       - working-directory: engine
         run: |
           rustup show active-toolchain || rustup toolchain install
