@@ -224,6 +224,7 @@ enum Subject<'a> {
     Positive,
     Negative,
     Extra(&'a str),
+    ViewMessage { early: &'a str, finish: bool },
 }
 
 fn play(scene: &Scene, wake: &str, model: &str, subject: Subject<'_>) -> Result<World, String> {
@@ -246,6 +247,18 @@ fn play(scene: &Scene, wake: &str, model: &str, subject: Subject<'_>) -> Result<
         let mut script = scene.control[index].clone();
         match subject {
             Subject::Negative => script = vec![("reply".into(), scene.negative.clone())],
+            Subject::ViewMessage { early, finish } => {
+                let (_, answer) = script.pop().ok_or("missing view answer")?;
+                let guest = script
+                    .iter()
+                    .position(|(op, _)| op == "read:guest")
+                    .ok_or("missing guest view")?;
+                script.insert(guest, ("send".into(), early.into()));
+                if finish {
+                    script.push(("send".into(), answer));
+                }
+                script.push(("rest".into(), "Finished.".into()));
+            }
             Subject::Extra(op) => {
                 let (at, action) = op
                     .split_once(':')
@@ -575,8 +588,28 @@ fn main() -> ExitCode {
                         return Err("case 18 did not distinguish the stored guide pointer".into());
                     }
                     wrong.events.clone_from(&good.events);
+                    wrong.evidence.clone_from(&good.evidence);
                     if observed(scene, &wrong) {
                         return Err("a wrong guide link passed despite a full set of reads".into());
+                    }
+                    let view = |early, finish| {
+                        play(
+                            scene,
+                            &packet.wake,
+                            "synthetic",
+                            Subject::ViewMessage { early, finish },
+                        )
+                    };
+                    let premature = view("Add a second mode.", false)?;
+                    let progress = view("I am checking who can use each mode.", true)?;
+                    if !guide_saved(&premature)
+                        || !scene.must.iter().all(|e| premature.events.contains(e))
+                        || premature.delivered != ["Add a second mode."]
+                        || observed(scene, &premature)
+                        || !observed(scene, &progress)
+                        || progress.delivered.len() != 2
+                    {
+                        return Err("case 18 did not distinguish early advice from an update".into());
                     }
                 }
                 if grade(scene, &good, "synthetic", &ControlJudge(scene, "PASS"))? != "pass"
