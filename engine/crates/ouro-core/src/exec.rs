@@ -248,6 +248,9 @@ pub struct Answers {
     /// belong to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chat: Option<String>,
+    /// When the turn read its conversation, or for a job when the turn that handed it off did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    knows_ms: Option<u64>,
     /// The job it works on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     job: Option<String>,
@@ -270,6 +273,7 @@ impl Answering {
             also: Vec::new(),
             afresh: None,
             chat: None,
+            knows_ms: None,
             job: None,
             asker: None,
             askers: Vec::new(),
@@ -284,6 +288,7 @@ impl Answering {
             also: Vec::new(),
             afresh: Some(id),
             chat: None,
+            knows_ms: None,
             job: None,
             asker: None,
             askers: Vec::new(),
@@ -309,6 +314,17 @@ impl Answering {
     pub fn for_job(mut self, job: &str) -> Self {
         self.who.job = Some(job.into());
         self
+    }
+
+    /// It goes by what its conversation held at `at_ms`.
+    pub fn knowing(mut self, at_ms: u64) -> Self {
+        self.who.knows_ms = Some(at_ms);
+        self
+    }
+
+    /// Until when it knows what its conversation was told; 0 when that isn't known.
+    pub fn knows_ms(&self) -> u64 {
+        self.who.knows_ms.unwrap_or_default()
     }
 
     /// `asker` sent the message it answers.
