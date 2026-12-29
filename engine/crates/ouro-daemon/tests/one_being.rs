@@ -713,6 +713,7 @@ fn a_promise_shows_on_the_day_it_was_promised_for_in_its_own_zone() {
         let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), "hi");
         req.transport = Some("imessage".into());
         req.friend_id = Some("friend-owner".into());
+        req.trust = Trust::Family;
         d.run_turn(&req, &model).unwrap();
         turn_context(&model.0.lock().unwrap().pop().unwrap())
     };
