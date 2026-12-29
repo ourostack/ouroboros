@@ -36,7 +36,8 @@ pub(crate) struct Sought<'a> {
     pub content: &'a Content,
     pub temp: &'a str,
     pub since: u64,
-    /// `None` counts messages dated later too.
+    /// `None` misses no copy: it counts messages dated later too, and gives up on one that was
+    /// edited or taken back, since it may have had these words.
     pub until: Option<u64>,
 }
 
@@ -113,9 +114,12 @@ impl Sought<'_> {
                     "the chat address could not be verified; check the current conversation_id",
                 ));
             }
+            let changed = !row["dateRetracted"].is_null() || !row["dateEdited"].is_null();
+            if changed && self.until.is_none() {
+                return Err(unknown());
+            }
             if !row["associatedMessageGuid"].is_null()
-                || !row["dateRetracted"].is_null()
-                || !row["dateEdited"].is_null()
+                || changed
                 || row["threadOriginatorGuid"] != json!(self.reply)
             {
                 continue;

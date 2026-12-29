@@ -2075,6 +2075,18 @@ fn a_failed_text_is_not_sent_only_when_its_chat_shows_that() {
             false,
         ),
         (
+            "one that was edited",
+            messages_error(),
+            Box::new(|row| {
+                let mut other = row.clone();
+                other["guid"] = json!("sent-2");
+                other["text"] = json!("On my way!");
+                other["dateEdited"] = json!(ouro_sense_sdk::now_ms());
+                json!([row, other])
+            }),
+            false,
+        ),
+        (
             "a quiet delivery",
             messages_error(),
             Box::new(with("wasDeliveredQuietly", json!(true))),
