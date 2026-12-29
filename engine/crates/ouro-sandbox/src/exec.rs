@@ -67,9 +67,12 @@ pub(crate) fn unsandboxed(cmd: &CommandSpec) -> Launch {
         .map_or_else(|| SYSTEM_PATH.into(), |_| ouro_core::exec::tool_path());
     command
         .env("PATH", timeout::on_path(path))
-        .args(&cmd.args)
         .current_dir(&cmd.cwd)
         .envs(cmd.env.iter().map(|(k, v)| (k, v)));
+    #[cfg(windows)]
+    crate::windows::pass_args(&mut command, &cmd.args);
+    #[cfg(not(windows))]
+    command.args(&cmd.args);
     Launch {
         command,
         backend: BackendKind::Unsandboxed,

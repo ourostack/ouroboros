@@ -11,6 +11,22 @@ use crate::spec::{CommandSpec, SandboxError, SandboxSpec};
 #[cfg(windows)]
 use windows_spawn::{Command, Job, SpawnOptions, Stdio, SuspendedChild};
 
+/// Gives `command` its arguments. After `cmd /S /C` comes a whole command line, which `cmd` reads
+/// by its own rules: quoted as one argument, each `"` in it would arrive as `\"` and break any path
+/// with a space. `/S` has `cmd` take off the outer pair of quotes and leave the rest alone.
+#[cfg(windows)]
+pub(crate) fn pass_args(command: &mut std::process::Command, args: &[String]) {
+    use std::os::windows::process::CommandExt;
+    match args {
+        [s, c, line] if s == "/S" && c == "/C" => {
+            command.args([s, c]).raw_arg(format!("\"{line}\""));
+        }
+        args => {
+            command.args(args);
+        }
+    }
+}
+
 /// PROC_THREAD_ATTRIBUTE_JOB_LIST puts the child in the job as part of CreateProcess.
 /// Even a crash before resume cannot leave an unassigned suspended process behind.
 #[cfg(windows)]
@@ -21,8 +37,12 @@ fn create_suspended(
     let job = Job::create()?;
     job.set_kill_on_close(true)?;
     let mut spawn = Command::new(command.get_program());
+    match command.get_args().collect::<Vec<_>>()[..] {
+        // As [`pass_args`] wrote it.
+        [s, c, line] if s == "/S" && c == "/C" => spawn.args([s, c]).raw_arg(line),
+        ref args => spawn.args(args),
+    };
     spawn
-        .args(command.get_args())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -158,6 +178,30 @@ mod tests {
         assert_eq!(result.exit_code, Some(19), "{result:?}");
         assert_eq!(result.stdout.trim(), r"[two words][][trail\]");
         assert_eq!(result.stderr.trim(), "from environment");
+    }
+
+    #[test]
+    fn a_shell_command_keeps_its_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("two words");
+        fs::create_dir(&folder).unwrap();
+        let script = folder.join("say it.cmd");
+        fs::write(&script, "@echo [%~1][%~2]\r\n").unwrap();
+        let line = format!(r#""{}" "a b" c && echo "done""#, script.display());
+        let cmd = CommandSpec::new("cmd", &["/S", "/C", &line], dir.path());
+        let spec = SandboxSpec::unsandboxed("owner");
+        let sandbox = Sandbox::detect();
+        let ran = sandbox.run(&spec, &cmd, &CancelToken::new(), None).unwrap();
+        let said = |text: &str| {
+            text.lines()
+                .map(|l| l.trim().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said(&ran.stdout), ["[a b][c]", "\"done\""], "{ran:?}");
+        let log = dir.path().join("log");
+        let mut job = sandbox.spawn_detached(&spec, &cmd, &log).unwrap();
+        job.child.wait().unwrap();
+        assert_eq!(said(&fs::read_to_string(log).unwrap()), said(&ran.stdout));
     }
 
     #[test]

@@ -137,7 +137,7 @@ On macOS, grant the few permissions the engine needs once, up front: [macOS perm
 
 `ouro-v2 hatch --answers <file>` makes a person their own agent on this computer and starts it. An agent on ouro-v2 can ask them the questions in a chat and, with somebody it trusts as family, run this for them, using its built-in [`set-up-an-agent`](crates/ouro-hands/skills/set-up-an-agent/SKILL.md) skill. The skill shows the answers file and says which accounts work.
 
-The answers name the computer the person chose, and `hatch` installs nothing on any other. It makes nothing until the model account has answered a test. If something stops it after that, run the same command again and it carries on from there. On a Mac it can connect Telegram, so the person never needs a terminal. On Linux and Windows they talk to it with `ouro-v2 chat`. After the computer restarts, somebody has to start it again with `ouro-v2 up --agent <agent>`.
+The answers name the computer the person chose, and `hatch` installs nothing on any other. It makes nothing until the model account has answered a test. If something stops it after that, run the same command again and it carries on from there. Once Ouro has a GitHub app ([#4900](https://github.com/ourostack/ouroboros/issues/4900)), somebody with GitHub Copilot can give no token: `--sign-in` prints a code they type at github.com/login/device on their phone, waits for them and then sets the agent up. On a Mac it can connect Telegram, so the person never needs a terminal. On Linux and Windows they talk to it with `ouro-v2 chat`. After the computer restarts, somebody has to start it again with `ouro-v2 up --agent <agent>`.
 
 ### Check what is running
 
