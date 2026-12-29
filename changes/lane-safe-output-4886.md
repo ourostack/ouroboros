@@ -1,0 +1,1 @@
+Verbose command output now hides HTTP Basic authorization headers regardless of the user name or whether a saved value is available to match. Commands, neighboring diagnostics, and existing saved-value masking are unchanged; the same protection covers failed commands, background output, and saved output copies.

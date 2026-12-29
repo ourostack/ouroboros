@@ -33,6 +33,9 @@ function ordinary(value: string): boolean {
 
 const JSON_SHORT: Record<string, string> = { "\t": "t", "\b": "b", "\f": "f", "\r": "r" }
 const NAMED: Record<string, string> = { "&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "apos" }
+const AUTHORIZATION_HIDDEN = "[hidden: authorization header]"
+// Escaped line breaks/tabs cover shell_status's JSON; a hidden prefix still covers chunks appended after a line was cut.
+const BASIC_AUTHORIZATION = /((?:^|[^\w-]|\\[rnt])(?:proxy-)?authorization(?:[ \t]|\\t)*:(?:[ \t]|\\t)*basic(?:[ \t]|\\t)+)(?:\[hidden: authorization header\])?[A-Za-z0-9+/=]*/gi
 
 /**
  * Matches the value however JSON, a URL or HTML writes it. Which characters each one escapes differs from program to program
@@ -83,6 +86,7 @@ export function valueHider(ctx?: Pick<ToolContext, "agentName" | "agentRoot">): 
     get withheld() { return withheld },
     hide(text) {
       if (withheld) return text === "" ? text : RESULT_WITHHELD
+      text = text.replace(BASIC_AUTHORIZATION, `$1${AUTHORIZATION_HIDDEN}`)
       if (!pattern) return text
       return text.replace(pattern, (_found, ...rest) => {
         // Each part of the pattern has one group for the label and then one for each value.
@@ -91,7 +95,7 @@ export function valueHider(ctx?: Pick<ToolContext, "agentName" | "agentRoot">): 
         return `${rest[hit - (hit % part)]}${shownFor[(hit % part) - 1]}`
       })
     },
-    replacementIn: (text) => shownFor.find((replacement) => text.includes(replacement)),
+    replacementIn: (text) => [...shownFor, AUTHORIZATION_HIDDEN].find((replacement) => text.includes(replacement)),
     reread() {
       try {
         for (const { name, value } of read()) {
