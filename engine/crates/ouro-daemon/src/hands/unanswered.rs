@@ -758,7 +758,13 @@ impl Book {
         let known = |to_this_turn: &dyn Fn(&Heard) -> bool| {
             let heard = self.heard();
             let mut heard = heard.iter().filter(|h| h.path == call.path);
-            heard.any(|h| to_this_turn(h) && h.ending.told(session, &by.session))
+            // Sub-agents side by side do different things, so only whoever one works for waits for
+            // its report.
+            let told = |ending: &Ending| match within(&by.session, session) {
+                true => ending.reached(session, &by.session),
+                false => ending.told(session, &by.session),
+            };
+            heard.any(|h| to_this_turn(h) && told(&h.ending))
         };
         if let Some(message) = message.filter(|m| call.heard_by_another(m, session)) {
             // One that goes on after an approval has everything its first part saved, and a later

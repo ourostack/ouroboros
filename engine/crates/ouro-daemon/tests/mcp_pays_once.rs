@@ -1439,6 +1439,44 @@ fn a_chat_is_told_what_a_sub_agent_ordered_unless_it_read_the_result() {
     }
 }
 
+/// It may ask for the same in other words.
+#[test]
+fn a_chat_is_told_of_another_order_of_its_sub_agent_until_it_read_the_report() {
+    for later in [false, true] {
+        for reported in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let shop = agent(dir.path(), "", "looks");
+            let main = on(Answering::new("m1"));
+            let message = main.message().unwrap();
+            message.starts("s/sub-1");
+            message.starts("s/sub-2");
+            orders_in(&shop, &main, "s/sub-1", "k1", "lamp");
+            // One beside it does something else, and isn't held up.
+            let made = orders_in(&shop, &main, "s/sub-2", "k2", "desk");
+            assert_eq!(made.content, "ordered #2");
+            message.reported("s/sub-2");
+            if reported {
+                message.reported("s/sub-1");
+            }
+            let next = if later {
+                completes(&shop, main.clone());
+                on(Answering::new("m2"))
+            } else {
+                main.clone()
+            };
+            let out = orders_in(&shop, &next, "s", "k3", "a lamp");
+            if !reported {
+                says(&out, true, &["Another call", "order #1"]);
+                assert!(!out.content.contains("order #2"), "{}", out.content);
+                let made = orders_in(&shop, &next, "s", "k3", "a lamp");
+                assert_eq!(made.content, "ordered #3", "{later}");
+            } else {
+                assert_eq!(out.content, "ordered #3", "{later}");
+            }
+        }
+    }
+}
+
 /// Its sub-agent placed the order itself, and is still at work.
 #[test]
 fn a_chat_is_told_what_its_sub_agent_at_work_ordered() {
