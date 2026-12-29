@@ -366,6 +366,8 @@ pub(crate) struct Listed {
     pub(crate) path: PathBuf,
     bytes: u64,
     created_at_ms: u64,
+    /// Its name says when it was made, so `created_at_ms` isn't a guess from the file.
+    pub(crate) dated: bool,
 }
 
 /// `ouro-v2 backup list`.
@@ -918,6 +920,7 @@ pub(crate) fn kept(dir: &Path) -> io::Result<Vec<Listed>> {
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         backups.push(Listed {
             created_at_ms: named_ms(&name).or(changed_ms).unwrap_or_default(),
+            dated: named_ms(&name).is_some(),
             name,
             path,
             bytes: meta.len(),

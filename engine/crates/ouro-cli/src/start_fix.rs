@@ -47,7 +47,7 @@ fn database(root: &Path, scope: &str, error: &ArcError) -> String {
             what: "journal mode",
             ..
         } => format!(
-            "the disk that holds the agent's database, `{db}`, can't run it, as some network drives can't. Run `{TOOL_NAME} down {scope}`, move the whole folder `{}` to a disk in this computer, and start the agent from there",
+            "the disk that holds the agent's database, `{db}`, can't run it, as some network drives can't. Run `{TOOL_NAME} down {scope}`, move the whole folder `{}` to a disk in this computer, and start the agent with `--bundle` and its new place. If it started by itself at login, or you used its name, that still looks in the old place",
             root.display()
         ),
         _ if error.is_out_of_reach() => format!(
@@ -58,10 +58,10 @@ fn database(root: &Path, scope: &str, error: &ArcError) -> String {
             scope,
             &format!("the agent's database, `{db}`, can't be read"),
         ),
-        _ => replace(
-            root,
-            scope,
-            &format!("the agent's database, `{db}`, can't be used as it is"),
+        // The file may be fine: a passing fault, or one of ours, is no reason to go back to an
+        // older copy.
+        _ => format!(
+            "{keep}, since it may be fine. Start the agent again. If it stops the same way, run `{TOOL_NAME} update` and try once more. If that doesn't help, report this message at https://github.com/ourostack/ouroboros/issues"
         ),
     }
 }
@@ -74,13 +74,22 @@ fn replace(root: &Path, scope: &str, what: &str) -> String {
     let db = bundle_db_path(root);
     let dir = backup_cli::backups_dir(root);
     let elsewhere = format!(
-        "look for another copy, such as in Time Machine. Copy its `ouro.db`, and `ouro.db-wal` if it has one, to `{}`, then run `{TOOL_NAME} backup {scope}`, which fails if the copy is damaged. Once that works, start the agent again; it may be missing recent changes. With no database there, the agent starts with a new, empty one",
+        "look for another copy, such as in Time Machine, and skip one of 0 bytes. Copy its `ouro.db`, and `ouro.db-wal` if it has one, to `{}`, then run `{TOOL_NAME} backup {scope}`, which fails if the copy is damaged. If it fails, move that copy's files out again before you try another. Once it works, start the agent again; it may be missing recent changes. With no database there, the agent starts with a new, empty one",
         root.join("state").display()
     );
-    let copy = match backup_cli::kept(&dir).map(|kept| kept.into_iter().next()) {
-        Ok(Some(newest)) => format!(
-            "Check the newest backup with `{TOOL_NAME} backup verify {}`; if it isn't good, `{TOOL_NAME} backup list {scope}` names older ones to check. Copy the first good one to `{}` and start the agent again. Anything newer is only in what you moved. If no backup is good, {elsewhere}",
-            shell_word(&newest.path.display().to_string()),
+    let kept = backup_cli::kept(&dir).map(|kept| {
+        let dated = kept.iter().position(|b| b.dated).unwrap_or(0);
+        kept.into_iter().nth(dated)
+    });
+    let copy = match kept {
+        Ok(Some(backup)) => format!(
+            "Check {} with `{TOOL_NAME} backup verify {}`; if it isn't good, `{TOOL_NAME} backup list {scope}` names the others to check. Copy the first good one to `{}` and start the agent again. Anything newer is only in what you moved. If no backup is good, {elsewhere}",
+            if backup.dated {
+                "the newest backup"
+            } else {
+                "this backup, whose name doesn't say how old it is,"
+            },
+            shell_word(&backup.path.display().to_string()),
             db.display()
         ),
         Ok(None) => format!("There's no backup in `{}`, so {elsewhere}", dir.display()),
@@ -124,7 +133,7 @@ mod tests {
             id: String::new(),
             detail: String::new(),
         };
-        let causes: [(&str, Option<&str>, DaemonError); 14] = [
+        let causes: [(&str, Option<&str>, DaemonError); 16] = [
             (
                 "leave out `--addr`",
                 Some("a"),
@@ -138,7 +147,7 @@ mod tests {
             ("doctor", None, DaemonError::ControlApi("".into())),
             ("is using", None, sqlite(ffi::SQLITE_BUSY)),
             ("is using", None, sqlite(ffi::SQLITE_LOCKED)),
-            ("ouro-v2 update", None, newer.into()),
+            ("A newer ouro-v2 wrote it", None, newer.into()),
             ("can't run it", None, journal.into()),
             (
                 "this user can read and write",
@@ -157,8 +166,10 @@ mod tests {
             ),
             ("can't be read.", None, sqlite(ffi::SQLITE_NOTADB)),
             ("can't be read.", None, sqlite(ffi::SQLITE_CORRUPT)),
-            ("can't be used as it is.", None, sqlite(ffi::SQLITE_ERROR)),
-            ("can't be used as it is.", None, row.into()),
+            ("it may be fine", None, sqlite(ffi::SQLITE_ERROR)),
+            ("it may be fine", None, sqlite(ffi::SQLITE_NOMEM)),
+            ("it may be fine", None, sqlite(ffi::SQLITE_PROTOCOL)),
+            ("it may be fine", None, row.into()),
         ];
         let marks: std::collections::BTreeSet<&str> = causes.iter().map(|c| c.0).collect();
         for (mark, chosen, error) in &causes {
@@ -170,6 +181,8 @@ mod tests {
                     "{error:?}, {other}: {fix}"
                 );
             }
+            // Only a file SQLite can't read is swapped for an older copy.
+            assert_eq!(fix.contains("Copy"), *mark == "can't be read.", "{fix}");
             if let DaemonError::Arc(_) = error {
                 assert!(
                     fix.contains(bundle_db_path(&root).to_str().unwrap()),
@@ -228,6 +241,15 @@ mod tests {
         ];
         let fix = ordered(&some.concat());
         assert!(!fix.contains("There's no backup"), "{fix}");
+        assert!(!fix.contains("the newest backup"), "{fix}");
+
+        // One whose name says when it was made goes first, though the other file changed later.
+        let dated = backups.join("ouro-20200101T000000.000Z.db");
+        std::fs::write(&dated, "x").unwrap();
+        let dated = shell_word(dated.to_str().unwrap());
+        ordered(&[&format!(
+            "Check the newest backup with `ouro-v2 backup verify {dated}`"
+        )]);
 
         std::fs::remove_dir_all(&backups).unwrap();
         ordered(&none);
