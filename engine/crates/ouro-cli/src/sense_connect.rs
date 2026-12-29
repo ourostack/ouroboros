@@ -1543,7 +1543,7 @@ impl BlueBubbles<'_> {
             Ok(answer) => answer.into_string().unwrap_or_default(),
             Err(ureq::Error::Status(status, _)) => return Err((status, format!("HTTP {status}"))),
             Err(ureq::Error::Transport(e)) => {
-                return Err((0, format!("no connection ({})", e.kind())));
+                return Err((0, no_connection(&e)));
             }
         };
         let mut answer: Value = serde_json::from_str(&answer)
@@ -1570,8 +1570,22 @@ fn ask(api: &str, token: &str, method: &str) -> Result<Value, (u16, String)> {
             .and_then(|text| serde_json::from_str(&text).ok())
             .ok_or_else(|| (0, "its answer can't be read".into())),
         Err(ureq::Error::Status(status, _)) => Err((status, format!("HTTP {status}"))),
-        Err(ureq::Error::Transport(e)) => Err((0, format!("no connection ({})", e.kind()))),
+        Err(ureq::Error::Transport(e)) => Err((0, no_connection(&e))),
     }
+}
+
+/// Why nothing answered. It leaves out the error's own text, which starts with the address and
+/// so shows the token or password in it.
+fn no_connection(e: &ureq::Transport) -> String {
+    let cause = std::error::Error::source(e).map(ToString::to_string);
+    let cause = cause.unwrap_or_default();
+    let more = if cause.contains("certificate") {
+        ". Something between this computer and the internet, such as a VPN or a security app, may be answering in its place"
+    } else {
+        ""
+    };
+    let colon = if cause.is_empty() { "" } else { ": " };
+    format!("no connection ({}{colon}{cause}){more}", e.kind())
 }
 
 // Unix only: the paths and programs here are a Mac's.
@@ -2485,11 +2499,19 @@ mod tests {
             assert!(!said.contains("SECRET") && !said.contains("pw@"), "{said}");
             mac.untouched();
         }
-        let mut mac = Mac::new();
-        mac.api = "http://127.0.0.1:1".into();
-        let (_, said) = mac.connect(TOKEN);
-        assert!(said.contains("could not check"), "{said}");
-        mac.untouched();
+        // Nothing there, and something there that can't speak TLS: it says which, never the token.
+        for (secure, why) in [(false, "refused"), (true, "corrupt message")] {
+            let mut mac = Mac::new();
+            mac.api = if secure {
+                mac.api.replace("http:", "https:")
+            } else {
+                "http://127.0.0.1:1".into()
+            };
+            let (_, said) = mac.connect(TOKEN);
+            assert!(said.contains("could not check"), "{said}");
+            assert!(said.contains(why) && !said.contains(TOKEN), "{said}");
+            mac.untouched();
+        }
     }
 
     #[test]
