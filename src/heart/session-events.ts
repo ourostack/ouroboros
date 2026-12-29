@@ -155,16 +155,6 @@ export interface MaterializedApprovalTerminal {
   revision: string
 }
 
-/** A person's new message, after what Ouro never finished answering because it stopped. */
-export function afterCutOff(cutOff: readonly string[], message: string): string {
-  return `[Ouro stopped while you were answering here, so you never finished answering this. You may already have done part of it: check before you do any of it again, and say what became of it.\n\n${cutOff.join("\n\n")}\n\nThe new message follows.]\n\n${message}`
-}
-
-/** What the person wrote, without what {@link afterCutOff} put before it. */
-export function withoutCutOff(text: string): string {
-  return text.replace(/\[Ouro stopped while you were answering here, [\s\S]*\n\nThe new message follows\.\]\n\n/, "")
-}
-
 export const APPROVAL_TERMINAL_TEXT: Readonly<Partial<Record<ApprovalRecord["state"], string>>> = {
   denied: "approval-denied: approval denied by requester; the protected action was not executed",
   expired: "approval expired before execution; the protected action was not executed",
