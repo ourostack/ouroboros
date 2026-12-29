@@ -252,7 +252,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { agentsOnV2OnlyMachine, anyAgentIn, findLiveV2Daemon, findOuroV2Binary, hasNoModel, isV2Bundle, listChoosableAgents, ouroHere, runsOnOuroV2, runV2Command, startV2Chat, V2_PROVIDERS, v2AuthArgs } from "./v2-daemon"
+import { agentsOnV2OnlyMachine, anyAgentIn, captureV2Command, findLiveV2Daemon, findOuroV2Binary, hasNoModel, isV2Bundle, listChoosableAgents, ouroHere, runsOnOuroV2, runV2Command, startV2Chat, V2_PROVIDERS, v2AuthArgs } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -2528,10 +2528,11 @@ interface HatchAnswers {
   humanName?: string
   provider?: string
   credentials?: HatchCredentialsInput
-  /** The file as it was read, when it holds an answer only `ouro-v2 hatch` understands. */
-  forOuroV2?: string
+  /** Whether the file holds an answer only `ouro-v2 hatch` understands. */
+  forOuroV2?: boolean
 }
 
+const HATCH_ANSWERS = ["agentName", "humanName", "provider", "credentials"]
 /** The answers only `ouro-v2 hatch` understands: ANSWERS in engine/crates/ouro-cli/src/hatch.rs, less the four both read. */
 const OURO_V2_ANSWERS = ["helpWith", "manner", "computer", "model", "talk"]
 
@@ -2550,7 +2551,11 @@ function readHatchAnswers(filePath: string): HatchAnswers {
   const credentials = answers.credentials && typeof answers.credentials === "object" && !Array.isArray(answers.credentials)
     ? answers.credentials as HatchCredentialsInput
     : undefined
-  const forOuroV2 = OURO_V2_ANSWERS.some((key) => key in answers) ? raw : undefined
+  const unknown = Object.keys(answers).filter((key) => ![...HATCH_ANSWERS, ...OURO_V2_ANSWERS].includes(key))
+  if (unknown.length > 0) {
+    throw hatchUsage(`${unknown.map((key) => `"${key}"`).join(", ")} in ${filePath} ${unknown.length === 1 ? "isn't an answer" : "aren't answers"} a new agent can be made from. Nothing was changed. Use only ${[...HATCH_ANSWERS, ...OURO_V2_ANSWERS].join(", ")}.`)
+  }
+  const forOuroV2 = OURO_V2_ANSWERS.some((key) => key in answers)
   return { agentName: text("agentName"), humanName: text("humanName"), provider: text("provider"), credentials, forOuroV2 }
 }
 
@@ -2640,14 +2645,20 @@ async function handHatchToOuroV2(command: Extract<OuroCliCommand, { kind: "hatch
     const vault = command.secretFile ? ` For a vault, run ${ouroCommand(deps)} vault create --agent <name> --secret-file <path> once the agent is made.` : ""
     throw hatchUsage(`${file} has answers for ouro-v2, which takes every answer from the file, so ${beside.join(", ")} can't go beside it. Nothing was changed. Put the answers in the file and run ${ouroCommand(deps)} hatch --answers ${shellArg(file)}.${vault}`)
   }
-  // ouro-v2 can open an ordinary file itself. A pipe was emptied by the first read, and /dev/fd/3 is open only in this process, so then it gets what was read.
-  const again = fs.statSync(file).isFile() && !/^\/(?:dev|proc)\//.test(path.resolve(file)) ? {} : { input: answers.forOuroV2 }
-  const args = ["hatch", "--answers", "input" in again ? "/dev/stdin" : file]
+  // ouro-v2 opens the file itself. It can't when the answers came through a pipe, which reading them emptied, or through /dev/fd/3, which only this process has.
+  if (!fs.statSync(file).isFile() || /^\/(?:dev\/(?:fd|stdin)|proc)(?:\/|$)/.test(path.resolve(file))) {
+    throw hatchUsage(`The answers in ${file} are for ouro-v2, which reads them from an ordinary file. Nothing was changed. Save them in a file only you can read, run ${ouroCommand(deps)} hatch --answers <path>, and delete it once the agent is made.`)
+  }
+  const args = ["hatch", "--answers", file]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
-  const exitCode = await (deps.runV2Command ?? runV2Command)("hatch", args, { ...again, aboutAgent: answers.agentName ?? "" })
+  const help = await (deps.captureV2Command ?? captureV2Command)(["help", "--json"])
+  if (help?.exitCode === 0 && !help.stdout.includes('"hatch"')) {
+    throw Object.assign(new Error(`${file} has answers for ouro-v2, and the ouro-v2 here is too old to make an agent from them. Nothing was changed. Run ${ouroCommand(deps)} update, then run this again.`), { code: "v2-too-old" })
+  }
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const exitCode = help && await (deps.runV2Command ?? runV2Command)("hatch", args, { aboutAgent: answers.agentName ?? "" })
   if (exitCode === null) throw v2Missing(`${file} has answers for ouro-v2`, "no agent was made. Nothing was changed", args.map(shellArg).join(" "))
-  if (exitCode === 0) await performSystemSetup(deps)
-  else deps.setExitCode?.(exitCode)
+  if (exitCode !== 0) deps.setExitCode?.(exitCode)
   return ""
 }
 
@@ -11102,7 +11113,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
     // Read once, here: a pipe can't be read twice.
     const answers: HatchAnswers = command.answersFile ? readHatchAnswers(command.answersFile) : {}
-    if (answers.forOuroV2 !== undefined) return handHatchToOuroV2(command, answers, deps)
+    if (answers.forOuroV2) return handHatchToOuroV2(command, answers, deps)
     if (await hatchesOnV2(deps)) return hatchOnV2(command, answers, deps)
 
     const hatchInput = await resolveHatchInput(command, answers, deps)
