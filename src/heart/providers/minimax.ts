@@ -24,7 +24,13 @@ const SPENT_BALANCE = /insufficient[ _](?:account[ _])?(?:balance|credit)/i
 
 /** A failure MiniMax wrote into a reply. `status` and `headers` are the reply's own, and absent when it came as a success. */
 class MinimaxRefusal extends Error {
-  constructor(message: string, readonly refusalCode?: number, readonly status?: number, readonly headers?: Headers) { super(message) }
+  readonly status?: number
+  readonly headers?: Headers
+  constructor(message: string, readonly refusalCode?: number, failed?: Response) {
+    super(message)
+    this.status = failed?.status
+    this.headers = failed?.headers
+  }
 }
 
 /** Carries a refusal out of the client, which wraps whatever its fetch throws and reads "timeout" in the words as its own. */
@@ -34,9 +40,8 @@ class RefusedReply extends Error {
 
 function throwIfRefused(reply: unknown, response?: Response): void {
   const { base_resp: base, error } = (reply ?? {}) as { base_resp?: { status_code?: unknown; status_msg?: unknown } | null; error?: { message?: unknown } | string | null }
-  const failed = response && !response.ok ? [response.status, response.headers] as const : []
   const code = Number(base?.status_code ?? 0)
-  if (code !== 0) throw new MinimaxRefusal(`${base!.status_msg || "MiniMax refused the request"} (${code})`, code, ...failed)
+  if (code !== 0) throw new MinimaxRefusal(`${base!.status_msg || "MiniMax refused the request"} (${code})`, code, response?.ok ? undefined : response)
   // With a failed status the client reads this one itself.
   if (error && response?.ok) throw new MinimaxRefusal(typeof error === "string" ? error : String(error.message ?? JSON.stringify(error)))
 }
