@@ -70,9 +70,10 @@ struct Source {
 }
 
 /// The friend directory, which also knows people by the other addresses on their contact card.
+#[derive(Clone)]
 pub struct SavedContacts {
     friends: Arc<dyn FriendDirectory>,
-    source: OnceLock<Source>,
+    source: Arc<OnceLock<Source>>,
     /// What the contacts said, by address.
     looked: Arc<(Mutex<HashMap<String, Looked>>, Condvar)>,
     /// The `(friend id, address)` pairs already asked to be saved.
@@ -83,7 +84,7 @@ impl SavedContacts {
     pub fn new(friends: Arc<dyn FriendDirectory>) -> Self {
         Self {
             friends,
-            source: OnceLock::new(),
+            source: Arc::default(),
             looked: Arc::default(),
             linked: Arc::default(),
         }
@@ -124,6 +125,7 @@ impl SavedContacts {
         let asks = !unread.is_empty();
         if asks {
             let (contacts, book) = (Arc::clone(&source.contacts), Arc::clone(&self.looked));
+            let directory = self.clone();
             std::thread::spawn(move || {
                 let said = ouro_core::panics::catch(|| contacts.cards(&unread));
                 let mut looked = lock(&book.0);
@@ -137,7 +139,11 @@ impl SavedContacts {
                         entry.due_ms = now_ms + TRY_AGAIN;
                     }
                 }
+                drop(looked);
                 book.1.notify_all();
+                if matches!(said, Ok(Ok(_))) {
+                    directory.save_cached();
+                }
             });
         }
         // Cards add nothing to a chat of people the records already name, so it doesn't wait.
@@ -154,6 +160,16 @@ impl SavedContacts {
         if asks && !people.iter().all(known) {
             self.wait_for(&people, FOR_NAMES);
         }
+        if !asks {
+            self.save_addresses(source, &people);
+        }
+    }
+
+    pub(crate) fn save_cached(&self) {
+        let Some(source) = self.source.get() else {
+            return;
+        };
+        let people = lock(&self.looked.0).keys().cloned().collect::<Vec<_>>();
         self.save_addresses(source, &people);
     }
 
@@ -279,12 +295,15 @@ impl FriendDirectory for SavedContacts {
         let first = cards.first().filter(|_| transport == "imessage")?;
         let mut names: Vec<&str> = Vec::new();
         for card in &cards {
-            if !names.iter().any(|n| n.eq_ignore_ascii_case(&card.name)) {
+            if !card.name.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(&card.name)) {
                 names.push(&card.name);
             }
         }
         let whose = first.whose.as_deref().unwrap_or("the family member");
-        let name = format!("saved as {} in {whose}'s contacts", names.join(" and as "));
+        let name = match names.is_empty() {
+            true => String::new(),
+            false => format!("saved as {} in {whose}'s contacts", names.join(" and as ")),
+        };
         let fits = self.fits(external_id, &cards);
         let unsure = (fits.len() > 1 && one_person(&cards, external_id)).then(|| {
             let ids = fits
@@ -295,7 +314,7 @@ impl FriendDirectory for SavedContacts {
                 ids.collect::<Vec<_>>().join(" and ")
             )
         });
-        Some(SavedAs { name, unsure })
+        (!name.is_empty() || unsure.is_some()).then_some(SavedAs { name, unsure })
     }
 
     fn current_did(&self, external_id: &str) -> Option<String> {

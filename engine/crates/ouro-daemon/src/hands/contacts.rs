@@ -163,14 +163,12 @@ fn read(home: &Path, addresses: &[String], whose: Option<&str>) -> Result<Vec<Ca
                     shared.push(address.clone());
                 }
             }
-            if !card.name.is_empty() {
-                cards.push(Card {
-                    name: card.name,
-                    whose: whose.map(str::to_string),
-                    addresses: own,
-                    shared,
-                });
-            }
+            cards.push(Card {
+                name: card.name,
+                whose: whose.map(str::to_string),
+                addresses: own,
+                shared,
+            });
         }
         Ok(cards)
     };
@@ -417,9 +415,24 @@ mod tests {
             &[("Kit", &[phone, email]), ("", &[phone])],
         );
         let cards = read(home.path(), &[phone.into()], None).unwrap();
-        assert_eq!(cards.len(), 1);
+        assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].addresses, [email]);
         assert_eq!(cards[0].shared, [phone]);
+        assert!(cards[1].name.is_empty());
+        assert!(cards[1].addresses.is_empty());
+        assert_eq!(cards[1].shared, [phone]);
+    }
+
+    #[test]
+    fn an_unnamed_unique_card_keeps_its_addresses() {
+        let home = tempfile::tempdir().unwrap();
+        let (phone, email) = ("+15550100001", "kit@example.test");
+        account(home.path(), "Sources/one", &[("", &[phone, email])]);
+        let cards = read(home.path(), &[phone.into()], Some("Pat")).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].name.is_empty());
+        assert_eq!(cards[0].addresses, [phone, email]);
+        assert!(cards[0].shared.is_empty());
     }
 
     #[test]

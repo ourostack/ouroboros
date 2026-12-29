@@ -184,7 +184,7 @@ pub fn owner_of(records: impl IntoIterator<Item = FriendRecord>) -> Option<Frien
 /// What a family member's contacts say of an address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedAs {
-    /// `saved as Kit in Pat's contacts`.
+    /// `saved as Kit in Pat's contacts`, or empty when only ambiguity is known.
     pub name: String,
     /// Which friend records the card fits, when that is more than one.
     pub unsure: Option<String>,
@@ -194,6 +194,7 @@ impl std::fmt::Display for SavedAs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.name)?;
         match &self.unsure {
+            Some(unsure) if self.name.is_empty() => f.write_str(unsure),
             Some(unsure) => write!(f, "; {unsure}"),
             None => Ok(()),
         }

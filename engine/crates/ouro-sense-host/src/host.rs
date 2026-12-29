@@ -2849,6 +2849,7 @@ impl Host {
                 })
             },
         );
+        self.inner.friends.save_cached();
         ctx.refusal_settled
             || (finished && store.complete_turn(&job.key).is_ok())
             || (job.sense_id == "voice"
@@ -2908,6 +2909,9 @@ impl Host {
         };
         let told = match saved {
             // Whoever saved the name could have put anything in it.
+            Some(saved) if saved.name.is_empty() => {
+                format!("{told}. {}", saved.to_string().replace('\n', " "))
+            }
             Some(saved) => format!("{told}. They are {}", saved.to_string().replace('\n', " ")),
             None => told,
         };
