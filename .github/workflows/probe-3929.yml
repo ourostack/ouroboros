@@ -11,8 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: main
-          fetch-depth: 100
+          ref: 2c9b1d991f6783d2eae4fec389decfca1a8201b8
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
@@ -20,14 +20,52 @@ jobs:
       - name: Verify the reviewed branch and release metadata
         run: |
           set -euo pipefail
-          git switch --detach a5a8cfcfece4ddc58746b159c65687b3153734c3
-          git merge-base --is-ancestor aec54c3c61c9588079ca1e617fccea8c38db7bb4 HEAD
-          git fetch --no-tags --depth=3 origin refs/heads/arimendelow-foreground-deadlines
-          test "$(git rev-parse FETCH_HEAD)" = bdc38aec7b77a1192e5e684607b7958dd9f3290b
-          git -c user.name=preflight -c user.email=preflight@localhost cherry-pick 58c85731800efd15e3cc3996def91751aaef1bcd bdc38aec7b77a1192e5e684607b7958dd9f3290b
-          git rev-parse HEAD^{tree}
-          test "$(git rev-parse HEAD^{tree})" = b5434dda44ff6ddf43e7d3da13c0d23597536f01
+          test "$(git rev-parse HEAD^)" = beaf40c417d10ab352a28d3b1fb6fb4282c17118
           git log -2 --format='%H %s'
           npm run worktree:bootstrap
-          npm run release:preflight -- --base-ref a5a8cfcfece4ddc58746b159c65687b3153734c3
+          npm run release:preflight -- --base-ref beaf40c417d10ab352a28d3b1fb6fb4282c17118
           npm run check:cards
+  foreground:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 2c9b1d991f6783d2eae4fec389decfca1a8201b8
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require an explicit timeout executable
+        run: |
+          set -eu
+          git rev-parse HEAD
+          if [ "$RUNNER_OS" = macOS ]; then
+            sw_vers
+            brew list coreutils >/dev/null 2>&1 || brew install -q coreutils
+          fi
+          test -x /usr/bin/timeout || test -x /opt/homebrew/bin/gtimeout || test -x /usr/local/bin/gtimeout
+      - name: Check ordinary stops, discovery failure, output, control survival and command liveness
+        working-directory: engine
+        run: |
+          set -eo pipefail
+          cargo test --locked -p ouro-sandbox --no-fail-fast -- foreground:: exec::tests:: partial_discovery_still_stops_the_known_worker macos_stopping_a_call_stops_what_timeout_runs macos_commands_have_a_timeout our_timeout_runs_host_commands a_guest_can_run_the_timeout --nocapture 2>&1 | tee "$RUNNER_TEMP/foreground.log"
+          grep -F 'partial_discovery_still_stops_the_known_worker ... ok' "$RUNNER_TEMP/foreground.log"
+          grep -F 'deadline_and_cancel_stop_a_nested_timeout_and_its_worker ... ok' "$RUNNER_TEMP/foreground.log"
+          grep -F 'cancellation_does_not_signal_an_unrelated_group_a_worker_joined ... ok' "$RUNNER_TEMP/foreground.log"
+          grep -F 'cancellation_stops_a_worker_in_its_own_session ... ok' "$RUNNER_TEMP/foreground.log"
+          cargo fmt -p ouro-sandbox --check
+          cargo clippy --locked -p ouro-sandbox --all-targets -- -D warnings
+      - name: Check the disposable combined tree with the pause change
+        run: |
+          set -eo pipefail
+          git fetch --no-tags --depth=2 origin 71b733b32d2f6fd481e4abb62b2a783da7ec5957
+          git diff --binary HEAD^ FETCH_HEAD | git apply --index --3way
+          git write-tree
+          test "$(git write-tree)" = 7b2756eb9380437ed8049683bf92aeb24654f097
+          cd engine
+          cargo test --locked -p ouro-sandbox --no-fail-fast -- foreground:: partial_discovery_still_stops_the_known_worker a_paused_command_they_stop_cleans_up_and_leaves_nothing_frozen a_command_is_held_with_the_groups_under_it_and_nothing_else --nocapture 2>&1 | tee "$RUNNER_TEMP/paused.log"
+          grep -F 'a_paused_command_they_stop_cleans_up_and_leaves_nothing_frozen ... ok' "$RUNNER_TEMP/paused.log"
