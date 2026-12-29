@@ -574,11 +574,13 @@ impl MemoryTools {
         let left = |s: &Value| s["done"].is_null();
         let number = step_number(input, &id, steps)?;
         let step = &steps[number - 1];
-        let (wanted, compared) = (step["step"].clone(), step["compared"].clone());
+        let (wanted, compared) = (step["step"].clone(), &step["compared"]);
+        // Up to when this session has compared what they were told.
+        let seen = compared["newest"].as_u64();
+        let seen = seen.filter(|_| compared["in"] == ctx.session_id.as_str());
         let now = format_iso8601_utc(self.clock.now_ms());
-        if let Some(told) = self.told_about(&body, &wanted)?
-            && (compared["in"] != ctx.session_id.as_str()
-                || compared["newest"].as_u64() < Some(told.newest))
+        if let Some(told) = self.told_about(&body, &wanted, seen)?
+            && seen < Some(told.newest)
         {
             body["steps"][number - 1]["compared"] =
                 json!({"in": ctx.session_id, "newest": told.newest});
@@ -918,8 +920,13 @@ impl MemoryTools {
     }
 
     /// What the person has been told about `step` since they asked: a step's own words can be met
-    /// with less than a later message said they'd get.
-    fn told_about(&self, body: &Value, step: &Value) -> Result<Option<ToldAbout>, String> {
+    /// with less than a later message said they'd get. Those sent after `seen` come first.
+    fn told_about(
+        &self,
+        body: &Value,
+        step: &Value,
+        seen: Option<u64>,
+    ) -> Result<Option<ToldAbout>, String> {
         let Some(person) = self.asker(body) else {
             return Ok(None);
         };
@@ -946,7 +953,10 @@ impl MemoryTools {
             return Ok(None);
         };
         // The newest is always among them: it can be what holds the step open.
-        hits.sort_by_key(|(shared, m)| std::cmp::Reverse((m.at_ms == newest, *shared, m.at_ms)));
+        hits.sort_by_key(|(shared, m)| {
+            let at = m.at_ms;
+            std::cmp::Reverse((at == newest, Some(at) > seen, *shared, at))
+        });
         hits.truncate(MAX_TOLD);
         hits.sort_by_key(|(_, m)| m.at_ms);
         let said: Vec<Value> = (hits.iter())
