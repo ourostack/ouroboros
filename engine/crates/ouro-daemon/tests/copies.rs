@@ -4934,10 +4934,23 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     assert!(done.get("unsent_lines").is_none(), "{done}");
     // Its matched lines come back too, whether or not this machine has a record of it.
     let unknown = lines("echo READY unknown; sleep 604");
+    // So do those an earlier run of its command had printed too.
+    let mut monitor = first.store.get_record("job_monitors", &unsent).unwrap();
+    let monitor = monitor.as_mut().unwrap();
+    monitor.body["repeats"] = json!(["READY before"]);
+    first
+        .store
+        .cas_update("job_monitors", &unsent, monitor.generation, &monitor.body)
+        .unwrap();
     for (id, line) in [(&unsent, "READY copied"), (&unknown, "READY unknown")] {
         let done = until_sent(&w, &up, cancel(&second, id)).unwrap();
         assert_eq!(done["job"], "stopped on mini");
         assert_eq!(done["unsent_lines"], json!([line]), "{done}");
+        assert_eq!(
+            done.get("unsent_repeats").is_some(),
+            id == &unsent,
+            "{done}"
+        );
     }
     // One whose cancel was left for that machine has them once it is cancelled again.
     let after = until_sent(&w, &up, cancel(&second, &left)).unwrap();
@@ -4946,6 +4959,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     // The answer may have been lost, so asking again gives them again.
     let again = until_sent(&w, &up, cancel(&second, &unsent)).unwrap();
     assert_eq!(again["unsent_lines"], json!(["READY copied"]), "{again}");
+    assert_eq!(again["unsent_repeats"], json!(["READY before"]), "{again}");
     w.pass(15 * SECOND, &up);
     assert!(!runs(&kept_job));
     assert_eq!(listed(&second, &kept).0, "cancelled");
