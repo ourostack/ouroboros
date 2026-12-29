@@ -6,5 +6,5 @@ case "$(uname -s)-$(uname -m)" in Darwin-arm64) T=aarch64-apple-darwin;; Darwin-
 mkdir -p "$2"; cd "$2"; F="ouro-v2-$1-$T.$E"
 gh release download "$1" -R ourostack/ouroboros -p "$F" -p SHA256SUMS.txt
 grep -F "$F" SHA256SUMS.txt | tr -d '\r' | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
-if [ $E = zip ]; then unzip -q "$F" -d x; mv "$(dirname "$(find x -name ouro-v2.exe)")" bin; else tar xzf "$F"; mv "${F%.tar.gz}" bin; fi
+if [ $E = zip ]; then python -m zipfile -e "$F" x; mv "$(dirname "$(find x -name ouro-v2.exe)")" bin; else tar xzf "$F"; mv "${F%.tar.gz}" bin; fi
 echo "$2/bin:"; ls bin; bin/ouro-v2 --version
