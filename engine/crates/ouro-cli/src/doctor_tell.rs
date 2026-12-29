@@ -1418,8 +1418,11 @@ mod tests {
                 ),
             ];
             for _ in 0..2 {
-                assert!(to_say(&red, &at, due - 1).is_empty());
-                for notices in [to_say(&red, &BTreeMap::new(), 0), to_say(&red, &at, due)] {
+                assert!(to_say(&red, &at, &BTreeSet::new(), due - 1).is_empty());
+                for notices in [
+                    to_say(&red, &BTreeMap::new(), &BTreeSet::new(), 0),
+                    to_say(&red, &at, &BTreeSet::new(), due),
+                ] {
                     assert_eq!(notices.len(), 1);
                     assert_eq!(notices[0].1.ssh.as_deref(), Some("box"));
                 }
@@ -1438,11 +1441,11 @@ mod tests {
                 "the habit `standup` isn't running as written",
             )],
         )];
-        let said = to_say(&red, &BTreeMap::new(), 0);
+        let said = to_say(&red, &BTreeMap::new(), &BTreeSet::new(), 0);
         assert_eq!(said.len(), 1);
         let at = BTreeMap::from([(said[0].0.clone(), 0)]);
         let later = 10 * peers::SAY_AGAIN.as_millis() as u64;
-        assert!(to_say(&red, &at, later).is_empty());
+        assert!(to_say(&red, &at, &BTreeSet::new(), later).is_empty());
     }
 
     #[test]
