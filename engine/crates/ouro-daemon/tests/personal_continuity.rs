@@ -660,7 +660,8 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
         n.set(n.get() + 1);
         let id = format!("ep-{}", n.get());
         let timestamp = if when.len() == 10 {
-            format!("{when}T00:00:00Z")
+            // The same day from Honolulu to Auckland, wherever the test runs.
+            format!("{when}T10:30:00Z")
         } else {
             when.to_string()
         };

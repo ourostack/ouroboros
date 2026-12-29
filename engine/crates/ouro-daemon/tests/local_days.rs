@@ -149,7 +149,7 @@ fn an_evening_line_belongs_to_that_evening() {
 #[test]
 fn a_note_carries_the_day_it_was_written() {
     let home = Home::new("America/Los_Angeles", TUESDAY_EVENING);
-    let note = json!({"friend": "friend-robin", "text": "Robin plays the oboe."});
+    let note = json!({"friend": "robin", "text": "Robin plays the oboe."});
     home.tool("friend_note_write", &note);
     let line = day_and("2026-06-09", "- 2026-06-09: Robin plays the oboe.");
     let oboe = json!({"query": "oboe"});
@@ -170,7 +170,7 @@ fn a_note_keeps_its_day_when_its_owner_flies_west() {
         if old {
             write(&home.root, file, &format!("{line}\n"));
         } else {
-            let note = json!({"friend": "friend-robin", "text": "Robin's oboe exam is tomorrow."});
+            let note = json!({"friend": "robin", "text": "Robin's oboe exam is tomorrow."});
             home.tool("friend_note_write", &note);
         }
         home.saved_now(file);
@@ -178,7 +178,7 @@ fn a_note_keeps_its_day_when_its_owner_flies_west() {
         for later in [false, true] {
             if later {
                 home.clock.advance(48 * HOUR);
-                let note = json!({"friend": "friend-robin", "text": "Robin likes figs."});
+                let note = json!({"friend": "robin", "text": "Robin likes figs."});
                 home.tool("friend_note_write", &note);
                 home.saved_now(file);
             }
@@ -231,18 +231,18 @@ fn what_is_kept_about_somebody_goes_by_the_owners_days() {
 #[test]
 fn the_last_thing_written_comes_first_in_both_searches() {
     let home = Home::new("Asia/Tokyo", TUESDAY_EVENING);
-    for (id, name) in [("friend-sam", "Sam"), ("friend-odile", "Odile")] {
-        let friend = json!({"id": id, "name": name}).to_string();
-        write(&home.root, &format!("friends/{id}.json"), &friend);
+    for (id, name) in [("sam", "Sam"), ("odile", "Odile")] {
+        let friend = json!({"id": format!("friend-{id}"), "name": name}).to_string();
+        write(&home.root, &format!("friends/friend-{id}.json"), &friend);
     }
     let notes = |id: &str, text: &str| {
         home.tool("friend_note_write", &json!({"friend": id, "text": text}));
-        home.saved_now(&format!("desk/_record/notes/{id}.md"));
+        home.saved_now(&format!("desk/_record/notes/friend-{id}.md"));
     };
-    notes("friend-odile", "Odile plays the lute.");
+    notes("odile", "Odile plays the lute.");
     home.clock.advance(HOUR);
     home.moves_to("America/Los_Angeles");
-    notes("friend-sam", "Sam mends a lute.");
+    notes("sam", "Sam mends a lute.");
     let sam = "- 2026-06-09: Sam mends a lute.";
     let odile = "- 2026-06-10: Odile plays the lute.";
     let found = home.tool(
@@ -265,7 +265,7 @@ fn the_last_thing_written_comes_first_in_both_searches() {
 #[test]
 fn a_note_that_starts_with_tomorrows_date_is_todays() {
     let home = Home::new("America/Los_Angeles", TUESDAY_EVENING + 21 * HOUR);
-    let note = json!({"friend": "friend-robin", "text": "2026-06-11: Robin's recital"});
+    let note = json!({"friend": "robin", "text": "2026-06-11: Robin's recital"});
     home.tool("friend_note_write", &note);
     home.saved_now("desk/_record/notes/friend-robin.md");
     let search = json!({"query": "recital", "kinds": ["notes"], "until": "2026-06-10"});
