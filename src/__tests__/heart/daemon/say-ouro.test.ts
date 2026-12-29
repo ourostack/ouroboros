@@ -119,6 +119,7 @@ describe("what ouro passes on from ouro-v2", () => {
     ["senses", "unexpected argument `nosuch`. Fix: use `ouro-v2 senses --agent ada --json`.", "ouro senses --json --agent ada"],
     ["models", "Fix: store the credential with `ouro-v2 auth --bundle /b/ada.ouro --provider github-copilot --credential-stdin`.", "sign in with `ouro auth --agent ada --provider github-copilot`"],
     ["auth", "Fix: pipe the credential into `ouro-v2 auth --provider github-copilot --credential-stdin --bundle /b/ada.ouro`.", "sign in with `ouro auth --agent ada --provider github-copilot`"],
+    ["auth", "Fix: pipe the credential into `ouro-v2 auth --bundle /b/ada.ouro --provider minimax --credential-stdin`.", "pipe the credential into `ouro auth --agent ada --provider minimax --api-key-file /dev/stdin`"],
   ])("passes actionable %s errors through to the terminal", async (name, message, expected) => {
     const said = await passedOn(name, [name, "--bundle", "/b/ada.ouro"], `echo '${message}' >&2; exit 1`)
     expect(said.err).toContain(expected)
