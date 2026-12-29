@@ -1901,8 +1901,9 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
 
 /// Leaves word for the other machines that the agent stopped here, once its daemon's process is
 /// gone: one that a signal ended left none, and they would wait for it as for one that went quiet.
-/// `gone` says whether it still is, and is asked again just before the word goes out. Whether other
-/// machines have that word now, from here or from the daemon itself; `false` when there are none.
+/// `gone` says whether it still is, and is asked again just before the word goes out. Whether that
+/// word is on the remote now, from here or from the daemon itself; `false` when this machine never
+/// left a note there or the agent runs again.
 pub fn say_stopped(daemon: &Daemon, gone: &dyn Fn() -> bool) -> Result<bool, String> {
     let Some(place) = Place::of(daemon.bundle().root()) else {
         return Ok(false);
@@ -1923,18 +1924,13 @@ pub fn say_stopped_from(
 ) -> Result<bool, String> {
     let log = Arc::new(ouro_core::telemetry::NullSink);
     let copies = Copies::new(place, store, clock, Box::new(Here::default), log);
-    let read = copies.read(&[]);
+    // Word goes out also when no other machine is known: the agent may be moving to its first.
+    copies.read(&[])?;
     let _git = lock(&copies.git);
     let now = copies.clock.now_ms();
     let (notes, unread) =
         read_notes(&copies.place).ok_or("the machines' notes can't be listed here")?;
     let mine = &copies.place.machine;
-    let is_other = |machine: &str, at: u64| machine != mine && now.saturating_sub(at) < FORGOTTEN;
-    let others = notes.iter().any(|n| is_other(&n.machine, n.at_ms))
-        || unread.iter().any(|(m, at)| is_other(m, *at));
-    if !others {
-        return Ok(false);
-    }
     if unread.iter().any(|(m, _)| m == mine) {
         return Err("state/copies.key can't read this machine's own note".into());
     }
@@ -1944,7 +1940,6 @@ pub fn say_stopped_from(
     if last.stopped {
         return Ok(true);
     }
-    read?;
     // Its work as the store has it now, or another machine would do again what ended since the
     // last note. What only the daemon that ran could tell is as it last said.
     let note = Note {

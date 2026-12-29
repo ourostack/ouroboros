@@ -162,13 +162,6 @@ fn an_agent_put_down_tells_its_other_machines_however_its_daemon_ended() {
             serde_json::from_slice(&std::fs::read(root.join("agent.json")).unwrap()).unwrap();
         agent["sync"] = json!({"enabled": true, "remote": "origin"});
         std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
-        // Another machine is known there, or there would be nobody to tell. Its note is one that the
-        // agent's key can't read, as after a leaked key was replaced on one machine only.
-        let tree = git(&remote, &["hash-object", "-t", "tree", "-w", "/dev/null"]);
-        let ident = ["-c", "user.name=ouro", "-c", "user.email=twin@ouro.local"];
-        let commit = [&ident[..], &["commit-tree", &tree, "-m", "sealed"]].concat();
-        let commit = git(&remote, &commit);
-        git(&remote, &["update-ref", "refs/ouro/copies/laptop", &commit]);
         // The process's own home: the machine's id is made there.
         let mut daemon = Daemon(
             Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
@@ -181,7 +174,7 @@ fn an_agent_put_down_tells_its_other_machines_however_its_daemon_ended() {
                 .spawn()
                 .unwrap(),
         );
-        // Another machine of the agent, with the same key. It reads the remote itself.
+        // Another machine, new to the agent and with the same key. It reads the remote itself.
         let laptop = dir.path().join("laptop.ouro");
         std::fs::create_dir_all(laptop.join("state")).unwrap();
         std::os::unix::fs::symlink(&remote, laptop.join("state/copies.git")).unwrap();
