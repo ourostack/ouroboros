@@ -8200,7 +8200,9 @@ mod approval_durability_tests {
         fn descriptors(&self) -> Vec<ToolDescriptor> {
             vec![
                 ToolDescriptor::new("deploy", "Deploy a release", json!({"type": "object"}))
-                    .with_effect(Effect::Consequential, true),
+                    .with_effect(Effect::Consequential, true)
+                    // So that an iMessage turn holds it too.
+                    .in_chat(),
             ]
         }
 
@@ -8348,7 +8350,7 @@ mod approval_durability_tests {
                 say("I'll deploy v9.", Some("deploy"))
             }));
             let card = d.run_turn(&ask("original", "deploy it"), &asks).unwrap();
-            let card = card.approval.unwrap();
+            let card = card.approval.expect(transport);
             let before: &[&str] = if listed { &["I'll deploy v9."] } else { &[] };
             assert_eq!(answered(&d), before, "{transport}");
             drop(d);
