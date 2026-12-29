@@ -810,7 +810,11 @@ fn started_work_takeover(kind: &str, finished: bool) {
     let mut first = Some(std::thread::spawn(move || scheduler.tick()));
     wait_for_model_calls(&a, calls + 2);
     assert!(a.asked(words) > 0);
-    assert_eq!(a.sent(), 1, "the scheduled original sent before going quiet");
+    assert_eq!(
+        a.sent(),
+        1,
+        "the scheduled original sent before going quiet"
+    );
     w.clock.advance(1);
     a.copies.beat();
     b.copies.beat();
