@@ -98,16 +98,20 @@ impl Here {
             answers: &|_, switch| {
                 let asked = format!("asked {}/{}", switch.provider, switch.model);
                 let answered = self.step("answers", asked);
-                let cause = match self.fails.get() {
-                    "too busy" => Silence::Busy,
-                    "no network" => Silence::Unreachable,
-                    _ if answered => return Ok(()),
-                    _ => Silence::SignInRefused,
-                };
-                Err(SwitchError::TestFailed {
+                let failed = |cause| SwitchError::TestFailed {
                     lane: LaneName::Inner,
                     error: "the provider's own words".into(),
                     cause,
+                };
+                let limited = |retry_after_ms| failed(TestFailure::RateLimited { retry_after_ms });
+                Err(match self.fails.get() {
+                    "limited" => limited(None),
+                    "limited for an hour" => limited(Some(3_600_000)),
+                    "outage" => failed(TestFailure::Unavailable),
+                    "no network" => failed(TestFailure::Unreachable),
+                    "disk full" => SwitchError::Write("no space".into()),
+                    _ if answered => return Ok(()),
+                    _ => failed(TestFailure::Refused),
                 })
             },
             start: &|daemon| ran("start", format!("started {}", daemon.bundle().agent.name)),
@@ -290,8 +294,11 @@ fn a_model_that_doesnt_answer_leaves_nothing_behind() {
 fn what_to_do_about_a_silent_model_fits_why_it_is_silent() {
     let here = Here::new();
     for (why, fix) in [
-        ("too busy", "wait a few minutes"),
+        ("limited", "wait a few minutes"),
+        ("limited for an hour", "wait 60 minutes"),
+        ("outage", "`baseUrl`"),
         ("no network", "network connection"),
+        ("disk full", "disk has room"),
         ("answers", "credential in the answers file is current"),
     ] {
         here.fails.set(why);
