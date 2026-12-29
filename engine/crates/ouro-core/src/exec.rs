@@ -247,7 +247,7 @@ pub struct Answers {
     /// For a turn beside a busy one: the session its messages belong to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chat: Option<String>,
-    /// Who asked, as the turn knows them.
+    /// Who in a group asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asker: Option<String>,
     /// One of its messages stays unanswered, for another turn, unless this one replies.

@@ -1042,6 +1042,25 @@ fn an_order_stays_until_a_turn_on_its_message_replies() {
     has(&turn(&["m6"], true, Some("Done.")), "ordered #2");
 }
 
+/// Another conversation's try, turned down, says nothing of what a turn that is gone was shown.
+#[test]
+fn a_try_turned_down_does_not_count_for_a_turn_that_was_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), BUSY, "looks");
+    orders_in(&shop, &on(Answering::new("m1")), "s", "k1", "lamp");
+    let second = on(Answering::new("m2"));
+    let shown = orders_in(&shop, &second, "s", "k2", "lamp");
+    says(&shown, true, &["never answered", "order #1"]);
+    drop(second);
+    let other = on(Answering::new("m3"));
+    orders_in(&shop, &other, "kit", "k3", "lamp");
+    let busy = orders_in(&shop, &other, "kit", "k3", "lamp");
+    says(&busy, true, &["too many requests"]);
+    let again = on(Answering::new("m2"));
+    let shown = orders_in(&shop, &again, "s", "k2", "lamp");
+    says(&shown, true, &["never answered", "order #1"]);
+}
+
 /// Everybody in a group shares its conversation.
 #[test]
 fn a_guest_in_a_group_is_not_shown_the_details_of_what_somebody_else_ordered() {
@@ -1068,19 +1087,33 @@ fn a_guest_in_a_group_is_not_shown_the_details_of_what_somebody_else_ordered() {
             completes(&shop, turn);
             said
         };
-        assert_eq!(guest("k2", "m2", "bob", "lamp"), ["ordered #2"]);
+        // Bob hears only that there is one, and may want his own.
+        let hidden = |said: &str| {
+            assert!(
+                said.contains("somebody else in this conversation"),
+                "{said}"
+            );
+            assert!(
+                !said.contains("lamp") && !said.contains("order #1"),
+                "{said}"
+            );
+        };
+        let said = guest("k2", "m2", "bob", "lamp");
+        hidden(&said[0]);
+        assert_eq!(said[1], "ordered #2");
         // It is hers.
         let said = guest("k4", "m4", "nora", "a lamp");
         assert!(said[0].contains("order #1"), "{said:?}");
         assert!(!said[0].contains("order #2"), "{said:?}");
-        // Asked to do what she asked for, he hears that there is one.
+        // Asked to do what she asked for, he tries the one that never answered again.
         let said = guest("k3", "m1", "bob", "lamp");
-        assert!(said[0].contains("somebody else asked for"), "{said:?}");
-        assert!(
-            !said[0].contains("lamp") && !said[0].contains("order #1"),
-            "{said:?}"
-        );
-        assert_eq!(said[1], "ordered #4");
+        hidden(&said[0]);
+        if mode == DROPS {
+            assert_eq!(said[1], "ordered #1");
+            assert_eq!(orders(dir.path()).len(), 3);
+        } else {
+            assert_eq!(said[1], "ordered #4");
+        }
     }
 }
 

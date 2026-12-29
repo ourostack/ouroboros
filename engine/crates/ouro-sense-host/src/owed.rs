@@ -173,8 +173,35 @@ impl Host {
             for line in heading.iter().map(String::as_str).chain(words.lines()) {
                 out.push_str(&format!("  > {line}\n"));
             }
+            // What it says was done was done, even if nobody read it.
+            for reply in self.unconfirmed_reply(m) {
+                let reply = clip(&reply, OWED_QUOTE_CHARS);
+                out.push_str("  Your reply was:\n");
+                for line in reply.lines() {
+                    out.push_str(&format!("  > {line}\n"));
+                }
+            }
         }
         out
+    }
+
+    /// The words of a reply to `m` that may not have arrived, oldest first.
+    fn unconfirmed_reply(&self, m: &OwedMessage) -> Vec<String> {
+        if m.last_error.as_deref() != Some(REPLY_UNCONFIRMED) {
+            return Vec::new();
+        }
+        let p = &m.payload["params"];
+        let its_own = super::sql_text(&format!("out:{}:", m.inbound_key));
+        let sent = self.recent_sends(
+            &format!("j.receipt IS NULL AND instr(j.idempotency_key, {its_own}) = 1"),
+            p["transport"].as_str().unwrap_or_default(),
+            p["conversation_id"].as_str().unwrap_or_default(),
+            0,
+            super::RECENT_SENDS,
+        );
+        let mut words: Vec<String> = sent.into_iter().rev().map(|(_, text)| text).collect();
+        words.dedup();
+        words
     }
 
     /// Who sent a message: their friend record's name, else their id on the transport.
@@ -276,14 +303,19 @@ impl Host {
     }
 
     /// For a recovery turn: the message that failed and the chat's other owed messages. A
-    /// replay of owed messages has no message of its own, so its newest owed one stands in.
+    /// replay of owed messages has no message of its own, so its newest owed one stands in. If
+    /// that had a reply, it stays among the owed ones too, which are quoted with theirs.
     pub(super) fn recovery_owed(&self, ctx: &Ctx<'_>) -> (String, Vec<OwedMessage>, bool) {
         let mut owed = self.owed_here(&ctx.job.params, &ctx.job.key);
         let check_first = ctx.check_imessage || owed.iter().any(uncertain_imessage);
         if is_owed_replay(&ctx.job.key)
             && let Some(newest) = owed.pop()
         {
-            return (message_text(&newest.payload), owed, check_first);
+            let asked = message_text(&newest.payload);
+            if newest.last_error.as_deref() == Some(REPLY_UNCONFIRMED) {
+                owed.push(newest);
+            }
+            return (asked, owed, check_first);
         }
         (ctx.asked.clone(), owed, check_first)
     }

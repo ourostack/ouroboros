@@ -6927,7 +6927,12 @@ impl Daemon {
             && (req.clean_context
                 || !also.is_empty()
                 || req.inbound_key.as_deref() != Some(answers));
-        let asker = req.friend_id.clone().or_else(|| req.sender_name.clone());
+        // Who asked matters only in a group. A turn on several messages there, or on one from
+        // somebody unknown, is nobody's in particular, so its orders are like no one else's.
+        let asker = req.group.as_ref().map(|_| match &req.friend_id {
+            Some(friend) if also.is_empty() => friend.clone(),
+            _ => hands::unanswered::fresh_key(),
+        });
         let answering = answering.along_with(also).sent_by(asker).owing(owes);
         cfg.message = Some(Arc::new(match &req.beside_in {
             Some(chat) => answering.beside(chat.clone()),
