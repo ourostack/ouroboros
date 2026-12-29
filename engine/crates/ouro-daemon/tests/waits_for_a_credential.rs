@@ -637,6 +637,8 @@ fn a_turn_with_only_the_spare_notices_a_new_primary_even_if_already_cached() {
 fn a_finished_reply_does_not_wait_for_a_sign_in_to_be_looked_at_again() {
     use ouro_core::Message;
     let r = Revoked::new();
+    // Only a daemon that serves has its turns wait for a sign-in.
+    let _server = serve(&r.w);
     let look = format!("{} Nora wrote]", ouro_core::waiting::LOOK_AGAIN);
     let history = [
         Message::user_text("is the van back?").with_id("turn:van"),
