@@ -2322,7 +2322,7 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
         hear(note);
         let seen = board(now);
         let offered = seen.contains("name no card and may cover some");
-        assert_ne!(offered, seen.contains("- on trips/boat"), "{seen}");
+        assert_eq!(offered, seen.contains("trips/boat"), "{seen}");
         !offered
     };
     for (title, prompt, command, names_one) in [

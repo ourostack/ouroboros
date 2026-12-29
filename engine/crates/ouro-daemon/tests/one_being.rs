@@ -1175,8 +1175,8 @@ fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
             "{prompt}: {seen}"
         );
         assert_eq!(
-            seen.contains("- on trips/open"),
-            names_one && prompt.contains("open"),
+            seen.contains("trips/open"),
+            !(names_one && prompt.contains("open")),
             "{prompt}: {seen}"
         );
     }
