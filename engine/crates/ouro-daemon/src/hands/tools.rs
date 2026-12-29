@@ -2165,7 +2165,7 @@ impl ToolExecutor for DaemonTools {
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
                     "properties": {
-                        AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it, and what they'd want now, as things are."},
+                        AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it, and what they'd want now, as things are. If they asked how everything or the rest is, write that list here first; each one on it is in the text, if only by name."},
                         "sense": {"type": "string", "description": "Target sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key; an agent in Family also gets your board, which `ouro-v2 peer-board` shows). A session id (`<sense>:<conversation_id>`) works too."},
                         "in_reply_to": {"type": "string", "description": IN_REPLY_TO},

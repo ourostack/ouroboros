@@ -185,6 +185,9 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     If it's hurting someone, help them by hand first and say so. \
     A job you left waiting, start now. \
     A typo, or a list of faults they asked for, you just do. \
+    Asked how something stands, look at its live source now: a note is only as fresh as its last look. \
+    Asked how everything or the rest is, first list every product, project and errand of theirs that's open and fine to name in this chat, and everything waiting on someone else, such as a store's review. \
+    Give the news in a few short lines, and name every other one in a last line, such as \"no news: a, b; not checked: c, d\". \
     In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
 
 /// Chats where `send_message` reaches the person mid-turn: sense, streaming edits, and the
@@ -10063,6 +10066,9 @@ mod shared_orientation_tests {
             "If it's hurting someone, help them by hand first and say so",
             "A job you left waiting, start now",
             "A typo, or a list of faults they asked for, you just do",
+            "Asked how something stands, look at its live source now",
+            "Asked how everything or the rest is, first list every product, project and errand of theirs that's open",
+            "name every other one in a last line",
             "In a group chat you are one participant, not an assistant",
         ] {
             assert!(STATIC_INSTRUCTIONS.contains(line), "missing: {line}");

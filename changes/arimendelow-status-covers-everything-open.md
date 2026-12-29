@@ -1,0 +1,1 @@
+Ask an agent how everything is going and the answer now covers everything you have open: a few short lines of news, then the rest by name, such as "no news: a, b; not checked: c, d". Before, it told you about what it had touched last and called that "the rest". Asked for an update on one thing, it looks at the live source rather than an old note.
