@@ -5,7 +5,9 @@
 //! "One answer per message").
 
 use crate::copy_repos::{git, init_bundle, init_remote};
-use ouro_arc::{ArcStore, ScheduledTask, extract_habit_status};
+#[cfg(unix)]
+use ouro_arc::extract_habit_status;
+use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
