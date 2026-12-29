@@ -167,6 +167,10 @@ struct InboundApprovalBinding {
     /// isn't confirmed may still be the one the person means.
     #[serde(default = "known_delivered")]
     delivered: bool,
+    /// Whether it was answered already and that answer's turn wasn't over. A bare "approve" may
+    /// be the same answer again; its numbers can't mean another card.
+    #[serde(default)]
+    answered: bool,
 }
 
 /// An older version kept only cards the chat was known to have.
@@ -175,6 +179,12 @@ fn known_delivered() -> bool {
 }
 
 impl InboundApprovalBinding {
+    /// Whether `text`, sent while this card was open or being acted on, may answer it.
+    fn may_mean(&self, text: &str) -> bool {
+        is_typed_approval_reply(self.first, text)
+            && !(self.answered && compose::reply_number(text).is_some())
+    }
+
     fn is(&self, pending: &PendingApproval) -> bool {
         self.checkpoint_id == pending.prompt.checkpoint_id
             && ct_eq_bytes(self.digest.as_bytes(), pending.prompt.digest.as_bytes())
@@ -2573,8 +2583,7 @@ impl Host {
         if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
             return Err(RpcError::new(code::BACKPRESSURE, "too many turns queued"));
         }
-        let bound_approval =
-            self.capture_approval_bindings(&conv_key(&p.transport, &p.conversation_id));
+        let bound_approval = self.capture_approval_bindings(&p.transport, &p.conversation_id);
         let seq = self
             .admit(sense_id, p, bound_approval)
             .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
@@ -2666,23 +2675,53 @@ impl Host {
     }
 
     /// The cards a message arriving now could be answering: none until one is known to have
-    /// reached the chat, then every one that waits.
-    fn capture_approval_bindings(&self, ck: &str) -> IngressApprovalContext {
-        let cards = self.waiting_cards(ck);
+    /// reached the chat, then every one that waits, and those whose answer is still being acted
+    /// on: an "approve" sent again because nothing has come back must not grant another card.
+    fn capture_approval_bindings(
+        &self,
+        transport: &str,
+        conversation: &str,
+    ) -> IngressApprovalContext {
+        // Read before the answers: an answer is recorded before its card is let go, so a card
+        // answered meanwhile is in one or the other.
+        let cards = self.waiting_cards(&conv_key(transport, conversation));
         if !cards.iter().any(|p| p.delivered) {
             return IngressApprovalContext::NoneOpen;
         }
-        IngressApprovalContext::new(
-            cards
-                .into_iter()
-                .map(|p| InboundApprovalBinding {
-                    checkpoint_id: p.prompt.checkpoint_id,
-                    digest: p.prompt.digest,
-                    first: p.first,
-                    delivered: p.delivered,
-                })
-                .collect(),
-        )
+        let answers = match self.decisions().in_progress(transport, conversation) {
+            Ok(answers) => answers,
+            Err(e) => {
+                // Which card a word means can't be told, so it answers none.
+                self.decision_store_failed("in_progress", &e);
+                return IngressApprovalContext::Unrecorded;
+            }
+        };
+        let mut bound: Vec<_> = cards
+            .into_iter()
+            .map(|p| InboundApprovalBinding {
+                checkpoint_id: p.prompt.checkpoint_id,
+                digest: p.prompt.digest,
+                first: p.first,
+                delivered: p.delivered,
+                answered: false,
+            })
+            .collect();
+        for (turn, answer) in answers {
+            let waits = bound
+                .iter()
+                .any(|b| b.checkpoint_id == answer.checkpoint_id);
+            // Once its reply has reached the chat, the person has heard back.
+            if !waits && !self.answered(&turn) {
+                bound.push(InboundApprovalBinding {
+                    checkpoint_id: answer.checkpoint_id,
+                    digest: answer.digest,
+                    first: decisions::first_reply(),
+                    delivered: true,
+                    answered: true,
+                });
+            }
+        }
+        IngressApprovalContext::new(bound)
     }
 
     /// Admits a job to its conversation, unless the same job is already in flight.
@@ -4423,10 +4462,7 @@ impl Host {
         let open = self.waiting_cards(ck);
         let now = self.now();
         let sent_to = ctx.job.bound_approval.cards();
-        let meant: Vec<_> = sent_to
-            .iter()
-            .filter(|b| is_typed_approval_reply(b.first, text))
-            .collect();
+        let meant: Vec<_> = sent_to.iter().filter(|b| b.may_mean(text)).collect();
         let several = meant.len() > 1;
         let waiting: Vec<_> = open
             .iter()
