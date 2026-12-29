@@ -8,7 +8,7 @@ pub(super) struct Active {
     key: String,
     peers: Vec<Started>,
     token: Option<CancelToken>,
-    prepared: bool,
+    notice: Option<String>,
 }
 
 struct Started {
@@ -41,6 +41,9 @@ impl Copies {
         if !crate::heart::scheduler::is_occurrence(key) {
             return;
         }
+        if state.takeovers.get(session).is_some_and(|a| a.key == key) {
+            return;
+        }
         let peers = state
             .peers
             .values()
@@ -67,18 +70,26 @@ impl Copies {
                     key: key.into(),
                     peers,
                     token: None,
-                    prepared: false,
+                    notice: None,
                 },
             );
         }
     }
 
-    pub(super) fn forget_unstarted_takeovers(state: &mut State) {
+    pub(super) fn forget_ended_takeover(state: &mut State, key: &str) {
+        state
+            .takeovers
+            .retain(|_, active| active.notice.is_some() || active.key != key);
+    }
+
+    pub(super) fn forget_unstarted_takeovers(state: &mut State, pending: &[String]) {
         let State {
             takeovers, acting, ..
         } = state;
         takeovers.retain(|session, active| {
-            active.prepared || acting.values().any(|(chat, _)| chat == session)
+            active.notice.is_some()
+                || pending.contains(&active.key)
+                || acting.values().any(|(chat, _)| chat == session)
         });
     }
 
@@ -166,7 +177,7 @@ impl Copies {
         );
         req.message.insert_str(0, &notice);
         active.key = key.into();
-        active.prepared = true;
+        active.notice = Some(notice);
         state.takeovers.insert(req.session.clone(), active);
         drop(state);
         self.log.emit(
@@ -183,6 +194,10 @@ impl Copies {
             copies: self,
             session: req.session.clone(),
         }))
+    }
+
+    pub(crate) fn takeover_notice(&self, session: &str) -> Option<String> {
+        lock(&self.state).takeovers.get(session)?.notice.clone()
     }
 
     pub(crate) fn takeover_mailbox(&self, session: &str, token: &CancelToken) {
@@ -288,11 +303,45 @@ mod tests {
         let mut manual = TurnRequest::new("cli", "Not scheduled");
         assert!(here.taking_over(&mut manual).unwrap().is_none());
 
-        for status in ["running", "done", "absent"] {
+        let task = serde_json::from_value(json!({
+            "id": "example", "title": "Synthetic wake", "prompt": "Check results",
+            "schedule": format_iso8601_utc(now), "next_run_ms": now,
+            "enabled": true, "one_shot": true, "status": "active"
+        }))
+        .unwrap();
+        here.store.create_scheduled_task(&task).unwrap();
+        here.store
+            .put_record(
+                ouro_arc::KIND_JOB_MONITORS,
+                "example",
+                &json!({
+                    "job_id": "synthetic-ended-job", "command": "synthetic", "cwd": ".",
+                    "wake_on": "exit", "expires_at_ms": now, "max_wakes": 1, "wakes": 1,
+                    "done": true, "wake": {"reason": "exited", "last": true, "at_ms": now}
+                }),
+            )
+            .unwrap();
+        for (alone, status) in [false, true]
+            .into_iter()
+            .flat_map(|alone| ["running", "done", "absent"].map(|status| (alone, status)))
+        {
+            if alone {
+                clock.advance(GONE);
+                let mut state = lock(&here.state);
+                state.read_ms = clock.now_ms();
+                state.settle_until = 0;
+            }
             lock(&here.state)
                 .peers
                 .insert("first".into(), Peer::new(note.clone(), now, None));
-            Copies::remember_takeover(&mut lock(&here.state), &key, "scheduled:example");
+            assert!(here.tasks_to_leave().unwrap().is_empty());
+            let claim = here
+                .store
+                .claim_due_scheduled_task(clock.now_ms(), "held", false, &[])
+                .unwrap()
+                .unwrap();
+            assert!(here.tasks_to_leave().unwrap().is_empty());
+            here.ended("scheduled:unrelated:0");
             let mut returned = note.clone();
             returned.at_ms = now + 1;
             if status == "absent" {
@@ -304,6 +353,7 @@ mod tests {
             lock(&here.state)
                 .peers
                 .insert("first".into(), Peer::new(returned, now + 1, None));
+            assert!(here.tasks_to_leave().unwrap().is_empty());
             let mut req = TurnRequest::new("scheduled:example", "Check results");
             req.inbound_key = Some(key.clone());
             let guard = here.taking_over(&mut req).unwrap().unwrap();
@@ -332,6 +382,7 @@ mod tests {
             assert!(lock(&here.state).takeovers.is_empty());
             here.tell_takeovers();
             assert_eq!(token.steering_len(), 0);
+            here.store.release_scheduled_task_claim(&claim).unwrap();
         }
     }
 }

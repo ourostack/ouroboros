@@ -1305,7 +1305,7 @@ impl Copies {
     fn ended(&self, key: &str) {
         let mut state = lock(&self.state);
         state.acting.remove(key);
-        Self::forget_unstarted_takeovers(&mut state);
+        Self::forget_ended_takeover(&mut state, key);
         drop(state);
         self.kick();
     }
@@ -1588,12 +1588,20 @@ impl Copies {
     /// copy's to run.
     pub fn tasks_to_leave(&self) -> ouro_arc::Result<Vec<String>> {
         let mut leave = Vec::new();
-        if self.alone() && lock(&self.state).unread.is_empty() {
+        let now = self.clock.now_ms();
+        let (alone, no_takeover_evidence) = {
+            let state = lock(&self.state);
+            (
+                state.alone(now) && state.unread.is_empty(),
+                state.peers.is_empty() && state.takeovers.is_empty(),
+            )
+        };
+        if alone && no_takeover_evidence {
             return Ok(leave);
         }
-        let now = self.clock.now_ms();
         let mut on = None;
         let mut running = Vec::new();
+        let mut pending = Vec::new();
         for task in self.store.list_scheduled_tasks()? {
             if let Some(at) = task.next_run_ms.filter(|_| task.status == "running") {
                 running.push(task_run(&task.id, at));
@@ -1603,11 +1611,13 @@ impl Copies {
             let Some(due) = due.filter(|_| task.enabled && task.status == "active") else {
                 continue;
             };
-            if crate::heart::monitors::of(&self.store, &task.id).is_some() {
-                continue;
-            }
             let key = task_run(&task.id, due);
             let chat = format!("scheduled:{}", task.id);
+            if alone || crate::heart::monitors::of(&self.store, &task.id).is_some() {
+                Self::remember_takeover(&mut lock(&self.state), &key, &chat);
+                pending.push(key);
+                continue;
+            }
             let home = task.machine_id.as_deref();
             if on.is_some() || self.turn_of(&key, &chat, None, home) == Say::Wait {
                 leave.push(task.id);
@@ -1621,7 +1631,8 @@ impl Copies {
         state.acting.retain(|key, _| {
             !key.starts_with("scheduled:") || on.as_ref() == Some(key) || running.contains(key)
         });
-        Self::forget_unstarted_takeovers(&mut state);
+        pending.extend(running);
+        Self::forget_unstarted_takeovers(&mut state, &pending);
         Ok(leave)
     }
 

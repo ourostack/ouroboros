@@ -6946,7 +6946,12 @@ impl Daemon {
             push_line(&mut evidence, &injected.join("\n"));
         }
         let user_message = match cut_off {
-            Some((_, ask)) => Message::user_text(ask),
+            Some((_, mut ask)) => {
+                if let Some(notice) = self.copies().and_then(|c| c.takeover_notice(&req.session)) {
+                    ask.insert_str(0, &notice);
+                }
+                Message::user_text(ask)
+            }
             None => self.build_user_message(req),
         };
         let topic = Topic::opening(&user_message, &history);
