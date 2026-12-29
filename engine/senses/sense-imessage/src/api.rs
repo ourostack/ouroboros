@@ -556,7 +556,7 @@ impl BlueBubblesApi {
         };
         let verdict = verdict_of(&row);
         if let Some(guid) = row["guid"].as_str()
-            && (verdict.is_some() || row["isSent"] == true)
+            && (verdict.is_some() || has_delivery_evidence(&row))
         {
             self.send_health.record_found(send, guid, verdict.as_ref());
         }
@@ -1328,6 +1328,14 @@ fn encode_segment(seg: &str) -> String {
         }
     }
     out
+}
+
+/// Whether a BlueBubbles message was delivered. BlueBubbles doesn't pass on whether Messages has
+/// only sent it, so one still on its way has no evidence.
+pub(crate) fn has_delivery_evidence(message: &Value) -> bool {
+    message["error"] == 0
+        && (message["dateDelivered"].as_u64().is_some_and(|at| at > 0)
+            || message["isDelivered"] == true)
 }
 
 /// Messages' verdict in a BlueBubbles message: its error, or when it was delivered.
