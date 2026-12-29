@@ -3882,6 +3882,8 @@ impl Host {
 
     fn try_close_spent_approvals(&self, ending: Option<&str>) -> ouro_arc::Result<()> {
         let mut left = self.inner.store.list_approvals(None)?;
+        // A job's question is the scheduler's: it tells the job what came of it, then closes it.
+        left.retain(|cp| !cp.session_id.starts_with("scheduled:"));
         let mut kept: Vec<ApprovalCheckpoint> = Vec::new();
         let follows =
             |next: &ApprovalCheckpoint, id: &str| next.predecessor_id.as_deref() == Some(id);

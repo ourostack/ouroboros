@@ -2642,4 +2642,16 @@ fn an_approval_nobody_answers_tells_its_job() {
     );
 }
 
+#[test]
+fn a_job_hears_that_nobody_answered_though_its_chat_talks_first() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    clock.advance(16 * 60 * 1000);
+    world.ari_says("Is it raining?");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    let job = world.job_said("dinner");
+    assert!(job.contains("Nobody answered in time"), "{job}");
+    assert!(job.contains("Done with the table."), "it went on: {job}");
+}
+
 mod handed_sends;
