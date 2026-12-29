@@ -31,7 +31,76 @@ fn approval_disposition_key(checkpoint_id: &str) -> String {
     format!("{APPROVAL_DISPOSITION_PREFIX}{checkpoint_id}")
 }
 
+fn approval_disposition_payload(
+    conn: &rusqlite::Connection,
+    id: &str,
+    disposition: ApprovalDisposition,
+) -> Result<String> {
+    let session: Option<String> = conn
+        .query_row(
+            "SELECT session_id FROM approvals WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut payload = serde_json::json!({"disposition": disposition});
+    if let Some(session) = session {
+        payload["session_id"] = serde_json::Value::String(session);
+    }
+    Ok(serde_json::to_string(&payload)?)
+}
+
+fn write_approval_disposition(conn: &rusqlite::Connection, key: &str, payload: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2)
+         ON CONFLICT(idempotency_key) DO UPDATE SET
+           payload = json_set(side_effect_payloads.payload, '$.session_id',
+                              json_extract(excluded.payload, '$.session_id'))
+         WHERE json_extract(side_effect_payloads.payload, '$.session_id') IS NULL
+           AND json_extract(excluded.payload, '$.session_id') IS NOT NULL",
+        params![key, payload],
+    )?;
+    Ok(())
+}
+
 impl Tx<'_> {
+    /// Unknown outcomes retain their session after the original checkpoint has been retired.
+    /// A legacy outcome without that linkage is returned as unassigned, not presumed unrelated.
+    pub fn unresolved_approval_outcomes(&self) -> Result<Vec<(String, Option<String>)>> {
+        #[derive(serde::Deserialize)]
+        struct Outcome {
+            disposition: ApprovalDisposition,
+            #[serde(default)]
+            session_id: Option<String>,
+        }
+        let upper = format!("{};", APPROVAL_DISPOSITION_PREFIX.trim_end_matches(':'));
+        let mut stmt = self.conn().prepare(
+            "SELECT idempotency_key, payload FROM side_effect_payloads
+             WHERE idempotency_key >= ?1 AND idempotency_key < ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![APPROVAL_DISPOSITION_PREFIX, upper], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut outcomes = Vec::new();
+        for (key, payload) in rows {
+            let outcome: Outcome =
+                serde_json::from_str(&payload).map_err(|error| ArcError::CorruptRow {
+                    table: "side_effect_payloads".into(),
+                    id: key.clone(),
+                    detail: error.to_string(),
+                })?;
+            if outcome.disposition == ApprovalDisposition::InterruptedUnknown {
+                outcomes.push((
+                    key[APPROVAL_DISPOSITION_PREFIX.len()..].to_string(),
+                    outcome.session_id,
+                ));
+            }
+        }
+        Ok(outcomes)
+    }
+
     /// Reads approval facts in the caller's snapshot, without opening another transaction.
     pub fn get_approval_checkpoint_and_disposition(
         &self,
@@ -391,8 +460,14 @@ impl ArcStore {
         checkpoint_id: &str,
         disposition: ApprovalDisposition,
     ) -> Result<()> {
-        let payload = serde_json::json!({ "disposition": disposition });
-        self.save_side_effect_payload(&approval_disposition_key(checkpoint_id), &payload)
+        self.transaction(|tx| {
+            let payload = approval_disposition_payload(tx.conn(), checkpoint_id, disposition)?;
+            write_approval_disposition(
+                tx.conn(),
+                &approval_disposition_key(checkpoint_id),
+                &payload,
+            )
+        })
     }
 
     /// Reads the authoritative final [`ApprovalDisposition`] for `checkpoint_id` from shared
@@ -447,13 +522,9 @@ impl ArcStore {
             });
         }
         let key = approval_disposition_key(id);
-        let body = serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
         self.transaction(|tx| {
-            tx.conn().execute(
-                "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
-                 ON CONFLICT(idempotency_key) DO NOTHING",
-                params![key, body],
-            )?;
+            let body = approval_disposition_payload(tx.conn(), id, disposition)?;
+            write_approval_disposition(tx.conn(), &key, &body)?;
             tx.conn()
                 .execute("DELETE FROM approvals WHERE id = ?1", params![id])?;
             Ok(())
@@ -504,8 +575,7 @@ impl ArcStore {
             }
             let gen_i64 = to_i64(expected_generation, "generation")?;
             let key = approval_disposition_key(id);
-            let body = serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
-            prepared_retirements.push((id, gen_i64, key, body));
+            prepared_retirements.push((id, gen_i64, key, disposition));
         }
         let mut prepared_updates = Vec::with_capacity(updates.len());
         for &(expected_generation, updated) in updates {
@@ -528,7 +598,8 @@ impl ArcStore {
         }
         let mut guard = self.lock_conn();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (id, expected_gen, key, body) in &prepared_retirements {
+        for (id, expected_gen, key, disposition) in &prepared_retirements {
+            let body = approval_disposition_payload(&tx, id, *disposition)?;
             let deleted = tx.execute(
                 "DELETE FROM approvals WHERE id = ?1 AND generation = ?2",
                 params![id, expected_gen],
@@ -537,11 +608,7 @@ impl ArcStore {
                 tx.rollback()?;
                 return Ok(false);
             }
-            tx.execute(
-                "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
-                 ON CONFLICT(idempotency_key) DO NOTHING",
-                params![key, body],
-            )?;
+            write_approval_disposition(&tx, key, &body)?;
         }
         for (session_id, expires_at_ms, body, id, expected_gen) in &prepared_updates {
             let changed = tx.execute(
@@ -1061,19 +1128,15 @@ impl ArcStore {
         refusal: Option<(&str, &ouro_core::SteerNotes, u64)>,
     ) -> Result<bool> {
         let key = approval_disposition_key(id);
-        let body = serde_json::to_string(&serde_json::json!({ "disposition": disposition }))?;
         let gen_i64 = to_i64(expected_generation, "generation")?;
         self.transaction(|tx| {
+            let body = approval_disposition_payload(tx.conn(), id, disposition)?;
             let n = tx.conn().execute(
                 "DELETE FROM approvals WHERE id = ?1 AND generation = ?2",
                 params![id, gen_i64],
             )?;
             if n == 1 {
-                tx.conn().execute(
-                    "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2) \
-                     ON CONFLICT(idempotency_key) DO NOTHING",
-                    params![key, body],
-                )?;
+                write_approval_disposition(tx.conn(), &key, &body)?;
                 if let Some((reason, notes, now)) = refusal {
                     let code = ouro_core::ModelError::refusal_category(reason).unwrap_or("refusal");
                     if let Some(direct) = self.direct_approval.as_ref().filter(|d| d.checkpoint == id) {

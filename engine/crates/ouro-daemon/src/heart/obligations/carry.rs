@@ -162,27 +162,59 @@ pub(crate) fn share(arc: &ArcStore) -> ouro_arc::Result<Vec<Value>> {
         } else {
             Vec::new()
         };
+        let unresolved = if states.iter().any(|(_, _, state)| !state.closed) {
+            tx.unresolved_approval_outcomes()?
+        } else {
+            Vec::new()
+        };
         states
             .into_iter()
             .map(|(id, generation, mut state)| {
                 if !state.closed {
+                    let ask = tx.get_record(KIND_OBLIGATIONS, &state.ask)?;
+                    let coherent = ask.is_some_and(|ask| {
+                        if state.step == 0 {
+                            !report_ended(&ask.body)
+                        } else {
+                            ask.body["status"] == ASKED
+                                && ask.body["steps"]
+                                    .get(state.step - 1)
+                                    .is_some_and(|step| step["done"].is_null())
+                        }
+                    });
+                    if !coherent {
+                        return Err(ouro_arc::ArcError::Invalid {
+                            what: "promise continuation",
+                            detail: format!(
+                                "Continuation {id} needs its current promise outcome reconciled. \
+                                 Agent-runnable: run `ouro-v2 doctor` and retry the existing \
+                                 sweep before sharing; do not repeat finished work."
+                            ),
+                        });
+                    }
                     let before = state.clone();
                     for checkpoint in &checkpoints {
-                        if state.proof.sessions.contains(&checkpoint.session_id)
-                            || checkpoint
-                                .session_id
-                                .starts_with(&format!("scheduled:{id}-"))
+                        if approval_session(&state, &id, &checkpoint.session_id)
                             || state.approvals.contains_key(&checkpoint.id)
                             || state.resolved.contains(&checkpoint.id)
-                            || (state.step == 0
-                                && state.report.as_ref().is_some_and(|body| {
-                                    body["origin"]["key"].as_str()
-                                        == Some(checkpoint.session_id.as_str())
-                                }))
                         {
                             state
                                 .approvals
                                 .insert(checkpoint.id.clone(), checkpoint_wait(checkpoint));
+                        }
+                    }
+                    for (approval, session) in &unresolved {
+                        if session
+                            .as_ref()
+                            .is_none_or(|session| approval_session(&state, &id, session))
+                        {
+                            state
+                                .approvals
+                                .entry(approval.clone())
+                                .or_insert(ApprovalWait {
+                                    until: 0,
+                                    guarded: true,
+                                });
                         }
                     }
                     let known: BTreeSet<_> = state
@@ -247,6 +279,23 @@ pub(crate) fn share(arc: &ArcStore) -> ouro_arc::Result<Vec<Value>> {
         });
     }
     Ok(shared)
+}
+
+fn approval_session(state: &Carry, id: &str, session: &str) -> bool {
+    state.proof.sessions.contains(session)
+        || session.starts_with(&format!("scheduled:{id}-"))
+        || (state.step == 0
+            && state.report.as_ref().is_some_and(|body| {
+                body["origin"]["key"].as_str() == Some(session)
+                    || body["steps"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .any(|(i, _)| {
+                            session.starts_with(&format!("scheduled:{}-", stem(&state.ask, i + 1)))
+                        })
+            }))
 }
 
 fn checkpoint_wait(checkpoint: &ouro_core::policy::ApprovalCheckpoint) -> ApprovalWait {
@@ -351,7 +400,7 @@ impl Begun {
 /// One scan, with no model or network call. An unreadable source fails explicitly; it must
 /// never make a live helper look absent.
 pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
-    if daemon.is_paused() || daemon.copies().is_some_and(|c| !c.observing()) {
+    if daemon.is_paused() {
         return Ok(0);
     }
     let _publication = publication_lock()?;
@@ -386,8 +435,29 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
         if report_needed(&ask.body) && remember_report(&arc, ask, &begun)? {
             daemon.mark_snapshots_dirty();
         }
+        if ask.body["status"] != ASKED {
+            continue;
+        }
+        for (i, step) in ask.body["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if !step["done"].is_null() {
+                continue;
+            }
+            if let Some(work) = begun.get(&format!("{}#{}", ask.id, i + 1))
+                && remember(&arc, ask, i + 1, work)?
+            {
+                daemon.mark_snapshots_dirty();
+            }
+        }
     }
     let mut changed = tidy(&arc, &tasks, &asks)?;
+    if daemon.copies().is_some_and(|c| !c.observing()) {
+        return Ok(changed);
+    }
     let now = daemon.clock().now_ms();
     let mut stopped = Vec::new();
     let mut carry_part = |ask: &ouro_arc::Record, step, trust, sessions: &BTreeSet<String>| {
@@ -432,9 +502,6 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
                 continue;
             };
             let Some(trust) = work.trust else { continue };
-            if remember(&arc, &ask, i + 1, work)? {
-                daemon.mark_snapshots_dirty();
-            }
             changed += carry_part(&ask, i + 1, trust, &work.sessions)?;
         }
     }
@@ -888,191 +955,208 @@ fn awaiting_approval(
     now: u64,
 ) -> ouro_arc::Result<bool> {
     let id = stem(&ask.id, step);
-    let previous = arc.get_record(KIND, &id)?;
-    let generation = previous.as_ref().map(|r| r.generation);
-    let mut state: Carry = previous
-        .map(|r| serde_json::from_value(r.body))
-        .transpose()?
-        .unwrap_or_default();
-    if state.closed {
-        return Ok(false);
-    }
-    let mut approvals = BTreeMap::new();
-    let mut unknown = BTreeSet::new();
-    let mut resolved = state.resolved.clone();
-    let mut contradictory = BTreeSet::new();
-    // Share wait facts, not checkpoints or authority. An expired execution lease does not
-    // prove the outside action stopped: only original approval recovery can settle that.
-    let known: BTreeSet<_> = state
-        .approvals
-        .keys()
-        .chain(state.resolved.iter())
-        .cloned()
-        .collect();
-    for id in &known {
-        let (checkpoint, disposition) = arc.get_approval_checkpoint_and_disposition(id)?;
-        let wait = state.approvals.get(id).cloned().unwrap_or(ApprovalWait {
-            until: checkpoint
-                .as_ref()
-                .map_or(now, |checkpoint| checkpoint.expires_at_ms),
-            guarded: true,
-        });
-        if checkpoint.is_some() && state.resolved.contains(id) {
-            contradictory.insert(id.clone());
+    let (waiting, unknown, changed) = arc.transaction(|tx| {
+        let previous = tx.get_record(KIND, &id)?;
+        let generation = previous.as_ref().map(|r| r.generation);
+        let mut state: Carry = previous
+            .map(|r| serde_json::from_value(r.body))
+            .transpose()?
+            .unwrap_or_default();
+        if state.closed {
+            return Ok((false, BTreeSet::new(), false));
         }
-        match disposition {
-            Some(ouro_core::policy::ApprovalDisposition::InterruptedUnknown) => {
-                approvals.insert(
-                    id.clone(),
-                    ApprovalWait {
-                        until: wait.until,
-                        guarded: true,
-                    },
-                );
-                unknown.insert(id.clone());
-                contradictory.insert(id.clone());
-            }
-            Some(_) if checkpoint.is_none() => {
-                resolved.insert(id.clone());
-            }
-            Some(_) => {
-                approvals.insert(id.clone(), wait);
-                contradictory.insert(id.clone());
-            }
-            None if state.resolved.contains(id) && checkpoint.is_none() => {}
-            None if wait.guarded || now >= wait.until => {
-                approvals.insert(
-                    id.clone(),
-                    ApprovalWait {
-                        until: wait.until,
-                        guarded: true,
-                    },
-                );
-                if now >= wait.until {
-                    unknown.insert(id.clone());
-                }
-            }
-            None => {
-                approvals.insert(id.clone(), wait);
+        let before = state.clone();
+        for (approval, session) in tx.unresolved_approval_outcomes()? {
+            if session.as_ref().is_none_or(|session| {
+                sessions.contains(session) || approval_session(&state, &id, session)
+            }) {
+                state.approvals.entry(approval).or_insert(ApprovalWait {
+                    until: 0,
+                    guarded: true,
+                });
             }
         }
-    }
-    let continuation = state.task.as_ref().map(|id| format!("scheduled:{id}"));
-    for checkpoint in arc.list_approvals(None)? {
-        if sessions.contains(&checkpoint.session_id)
-            || state.proof.sessions.contains(&checkpoint.session_id)
-            || (step == 0
-                && ask.body["origin"]["key"].as_str() == Some(checkpoint.session_id.as_str()))
-            || continuation.as_deref() == Some(checkpoint.session_id.as_str())
-            || state.approvals.contains_key(&checkpoint.id)
-            || state.resolved.contains(&checkpoint.id)
-        {
-            use ouro_core::policy::ApprovalStage;
-            let owner = match &checkpoint.stage {
-                ApprovalStage::Pending => checkpoint.pending_hold.as_ref().map(|h| {
-                    (
-                        h.owner_pid,
-                        h.owner_host.as_str(),
-                        h.claim_id.as_str(),
-                        h.lease_expires_at_ms,
-                    )
-                }),
-                ApprovalStage::Executing {
-                    owner_pid,
-                    owner_host,
-                    claim_id,
-                    lease_expires_at_ms,
-                    ..
-                }
-                | ApprovalStage::Executed {
-                    owner_pid,
-                    owner_host,
-                    claim_id,
-                    lease_expires_at_ms,
-                    ..
-                }
-                | ApprovalStage::Expiring {
-                    owner_pid,
-                    owner_host,
-                    claim_id,
-                    lease_expires_at_ms,
-                    ..
-                } => Some((
-                    *owner_pid,
-                    owner_host.as_str(),
-                    claim_id.as_str(),
-                    *lease_expires_at_ms,
-                )),
-            };
-            let live = owner.is_some_and(|(pid, host, claim, lease)| {
-                ouro_core::turn::is_execution_owner_live(
-                    pid,
-                    host,
-                    claim,
-                    lease,
-                    now,
-                    ouro_core::turn::local_host_id(),
-                    &ouro_core::turn::is_os_pid_alive,
-                )
+        let mut approvals = BTreeMap::new();
+        let mut unknown = BTreeSet::new();
+        let mut resolved = state.resolved.clone();
+        let mut contradictory = BTreeSet::new();
+        // Share wait facts, not checkpoints or authority. An expired execution lease does not
+        // prove the outside action stopped: only original approval recovery can settle that.
+        let known: BTreeSet<_> = state
+            .approvals
+            .keys()
+            .chain(state.resolved.iter())
+            .cloned()
+            .collect();
+        for id in &known {
+            let (checkpoint, disposition) = tx.get_approval_checkpoint_and_disposition(id)?;
+            let wait = state.approvals.get(id).cloned().unwrap_or(ApprovalWait {
+                until: checkpoint
+                    .as_ref()
+                    .map_or(now, |checkpoint| checkpoint.expires_at_ms),
+                guarded: true,
             });
-            if owner.is_some() {
-                let until = checkpoint
-                    .expires_at_ms
-                    .max(owner.map_or(0, |(_, _, _, lease)| lease));
-                approvals.insert(
-                    checkpoint.id.clone(),
-                    ApprovalWait {
-                        until,
-                        guarded: true,
-                    },
-                );
-                if live {
-                    unknown.remove(&checkpoint.id);
-                } else {
-                    unknown.insert(checkpoint.id);
-                }
-            } else if arc.approval_disposition(&checkpoint.id)?
-                == Some(ouro_core::policy::ApprovalDisposition::InterruptedUnknown)
-            {
-                approvals.insert(
-                    checkpoint.id.clone(),
-                    ApprovalWait {
-                        until: checkpoint.expires_at_ms,
-                        guarded: true,
-                    },
-                );
-                unknown.insert(checkpoint.id);
-            } else {
-                unknown.remove(&checkpoint.id);
-                if now < checkpoint.expires_at_ms {
+            if checkpoint.is_some() && state.resolved.contains(id) {
+                contradictory.insert(id.clone());
+            }
+            match disposition {
+                Some(ouro_core::policy::ApprovalDisposition::InterruptedUnknown) => {
                     approvals.insert(
-                        checkpoint.id,
+                        id.clone(),
                         ApprovalWait {
-                            until: checkpoint.expires_at_ms,
-                            guarded: false,
+                            until: wait.until,
+                            guarded: true,
                         },
                     );
-                } else {
-                    unknown.insert(checkpoint.id.clone());
+                    unknown.insert(id.clone());
+                    contradictory.insert(id.clone());
+                }
+                Some(_) if checkpoint.is_none() => {
+                    resolved.insert(id.clone());
+                }
+                Some(_) => {
+                    approvals.insert(id.clone(), wait);
+                    contradictory.insert(id.clone());
+                }
+                None if state.resolved.contains(id) && checkpoint.is_none() => {}
+                None if wait.guarded || now >= wait.until => {
                     approvals.insert(
-                        checkpoint.id,
+                        id.clone(),
+                        ApprovalWait {
+                            until: wait.until,
+                            guarded: true,
+                        },
+                    );
+                    if now >= wait.until {
+                        unknown.insert(id.clone());
+                    }
+                }
+                None => {
+                    approvals.insert(id.clone(), wait);
+                }
+            }
+        }
+        for checkpoint in tx.list_approvals(None)? {
+            if sessions.contains(&checkpoint.session_id)
+                || approval_session(&state, &id, &checkpoint.session_id)
+                || (step == 0
+                    && ask.body["origin"]["key"].as_str() == Some(checkpoint.session_id.as_str()))
+                || state.approvals.contains_key(&checkpoint.id)
+                || state.resolved.contains(&checkpoint.id)
+            {
+                use ouro_core::policy::ApprovalStage;
+                let owner = match &checkpoint.stage {
+                    ApprovalStage::Pending => checkpoint.pending_hold.as_ref().map(|h| {
+                        (
+                            h.owner_pid,
+                            h.owner_host.as_str(),
+                            h.claim_id.as_str(),
+                            h.lease_expires_at_ms,
+                        )
+                    }),
+                    ApprovalStage::Executing {
+                        owner_pid,
+                        owner_host,
+                        claim_id,
+                        lease_expires_at_ms,
+                        ..
+                    }
+                    | ApprovalStage::Executed {
+                        owner_pid,
+                        owner_host,
+                        claim_id,
+                        lease_expires_at_ms,
+                        ..
+                    }
+                    | ApprovalStage::Expiring {
+                        owner_pid,
+                        owner_host,
+                        claim_id,
+                        lease_expires_at_ms,
+                        ..
+                    } => Some((
+                        *owner_pid,
+                        owner_host.as_str(),
+                        claim_id.as_str(),
+                        *lease_expires_at_ms,
+                    )),
+                };
+                let live = owner.is_some_and(|(pid, host, claim, lease)| {
+                    ouro_core::turn::is_execution_owner_live(
+                        pid,
+                        host,
+                        claim,
+                        lease,
+                        now,
+                        ouro_core::turn::local_host_id(),
+                        &ouro_core::turn::is_os_pid_alive,
+                    )
+                });
+                if owner.is_some() {
+                    let until = checkpoint
+                        .expires_at_ms
+                        .max(owner.map_or(0, |(_, _, _, lease)| lease));
+                    approvals.insert(
+                        checkpoint.id.clone(),
+                        ApprovalWait {
+                            until,
+                            guarded: true,
+                        },
+                    );
+                    if live {
+                        unknown.remove(&checkpoint.id);
+                    } else {
+                        unknown.insert(checkpoint.id);
+                    }
+                } else if tx
+                    .get_approval_checkpoint_and_disposition(&checkpoint.id)?
+                    .1
+                    == Some(ouro_core::policy::ApprovalDisposition::InterruptedUnknown)
+                {
+                    approvals.insert(
+                        checkpoint.id.clone(),
                         ApprovalWait {
                             until: checkpoint.expires_at_ms,
                             guarded: true,
                         },
                     );
+                    unknown.insert(checkpoint.id);
+                } else {
+                    unknown.remove(&checkpoint.id);
+                    if now < checkpoint.expires_at_ms {
+                        approvals.insert(
+                            checkpoint.id,
+                            ApprovalWait {
+                                until: checkpoint.expires_at_ms,
+                                guarded: false,
+                            },
+                        );
+                    } else {
+                        unknown.insert(checkpoint.id.clone());
+                        approvals.insert(
+                            checkpoint.id,
+                            ApprovalWait {
+                                until: checkpoint.expires_at_ms,
+                                guarded: true,
+                            },
+                        );
+                    }
                 }
             }
         }
-    }
-    let waiting = !approvals.is_empty();
-    unknown.extend(contradictory);
-    if approvals != state.approvals || resolved != state.resolved {
-        state.ask.clone_from(&ask.id);
-        state.step = step;
-        state.approvals = approvals;
-        state.resolved = resolved;
-        arc.transaction(|tx| save(tx, &id, generation, &state))?;
+        let waiting = !approvals.is_empty();
+        unknown.extend(contradictory);
+        let changed = approvals != before.approvals || resolved != before.resolved;
+        if changed {
+            state.ask.clone_from(&ask.id);
+            state.step = step;
+            state.approvals = approvals;
+            state.resolved = resolved;
+            save(tx, &id, generation, &state)?;
+        }
+        Ok((waiting, unknown, changed))
+    })?;
+    if changed {
         daemon.mark_snapshots_dirty();
     }
     if !unknown.is_empty() {
@@ -1419,6 +1503,69 @@ mod tests {
                 .cas_update(KIND_SCHEDULED_TASKS, &task.id, record.generation, &body)
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn an_unknown_retired_before_any_observation_blocks_local_and_shared_replacement() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        scan(&w.daemon).unwrap();
+        let task = w.wakes().into_iter().find(|task| task.enabled).unwrap();
+        let checkpoint = w.approval(&format!("scheduled:{}", task.id));
+        w.arc
+            .retire_approval_with_disposition(
+                &checkpoint.id,
+                ouro_core::policy::ApprovalDisposition::InterruptedUnknown,
+            )
+            .unwrap();
+        w.end_wake();
+        assert!(
+            scan(&w.daemon)
+                .unwrap_err()
+                .to_string()
+                .contains(&checkpoint.id)
+        );
+        assert_eq!(w.wakes().len(), 1);
+        let other = World::new();
+        other.take_from(&w);
+        assert!(
+            scan(&other.daemon)
+                .unwrap_err()
+                .to_string()
+                .contains(&checkpoint.id)
+        );
+        assert!(other.wakes().iter().all(|task| !task.enabled));
+    }
+
+    #[test]
+    fn publication_refuses_a_terminal_task_ahead_of_its_canonical_completion() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        scan(&w.daemon).unwrap();
+        w.end_wake();
+        let ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        let mut body = ask.body;
+        body["steps"][0]["done"] = json!("Finished synthetic work.");
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+            .unwrap();
+        assert!(
+            share(&w.arc)
+                .unwrap_err()
+                .to_string()
+                .contains("reconciled")
+        );
+        scan(&w.daemon).unwrap();
+        assert!(
+            share(&w.arc)
+                .unwrap()
+                .iter()
+                .all(|value| value["state"]["closed"] == true)
+        );
     }
 
     #[test]

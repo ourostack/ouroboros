@@ -661,6 +661,10 @@ fn two_copies_start_one_follow_up() {
         let w = World::new();
         let (a, b) = (w.start("mini"), w.start("studio"));
         w.pass(3 * MINUTE, &[&a, &b]);
+        if source_disappears {
+            w.clock.advance(8 * MINUTE);
+            assert!(!a.copies.observing());
+        }
         for (i, copy) in [&a, &b].into_iter().enumerate() {
             copy.store
                 .put_record(
@@ -765,7 +769,7 @@ fn two_copies_start_one_follow_up() {
 
 #[test]
 fn two_copies_start_one_follow_up_but_not_past_a_lost_approval() {
-    for interrupted in [false, true] {
+    for (interrupted, before_first_publish) in [(false, false), (true, false), (true, true)] {
         let w = World::new();
         let (a, b) = (w.start("mini"), w.start("studio"));
         w.pass(3 * MINUTE, &[&a, &b]);
@@ -845,6 +849,14 @@ fn two_copies_start_one_follow_up_but_not_past_a_lost_approval() {
                 &body,
             )
             .unwrap();
+        if before_first_publish {
+            a.store
+                .retire_approval_with_disposition(
+                    &checkpoint.id,
+                    ouro_core::policy::ApprovalDisposition::InterruptedUnknown,
+                )
+                .unwrap();
+        }
         a.copies.beat();
         let facts = a.store.list("promise_carries").unwrap();
         assert!(
@@ -857,7 +869,7 @@ fn two_copies_start_one_follow_up_but_not_past_a_lost_approval() {
                 .iter()
                 .all(|record| !record.body.to_string().contains("synthetic-private-input"))
         );
-        if interrupted {
+        if interrupted && !before_first_publish {
             a.store
                 .retire_approval_with_disposition(
                     &checkpoint.id,
@@ -887,6 +899,84 @@ fn two_copies_start_one_follow_up_but_not_past_a_lost_approval() {
             0
         );
     }
+}
+
+#[test]
+fn two_copies_start_one_follow_up_but_retire_a_notification_completed_while_unsure() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    for (i, copy) in [&a, &b].into_iter().enumerate() {
+        copy.store
+            .put_record(
+                ouro_arc::KIND_OBLIGATIONS,
+                "proof",
+                &json!({
+                    "status": if i == 0 { "kept" } else { "asked" },
+                    "told":false, "words":"Bring the synthetic proofs.",
+                    "origin":{"friendId":"asker", "key":"imessage:synthetic-chat"},
+                    "steps":[{"step":"bring the proofs", "done":"Delivered the synthetic proofs."}]
+                }),
+            )
+            .unwrap();
+    }
+    let mut turn = TurnRequest::new("carry-check", "Check previously finished work.");
+    turn.trust = Trust::Own;
+    a.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    for _ in 0..4 {
+        w.clock.advance(15 * SECOND);
+        a.copies.beat();
+        b.copies.beat();
+    }
+    b.copies.take_in_tasks().unwrap();
+    assert!(!b.store.list("promise_carries").unwrap().is_empty());
+    w.clock.advance(8 * MINUTE);
+    assert!(!a.copies.observing());
+    *w.tool.lock().unwrap() = Some((
+        "track_promise",
+        json!({
+            "action":"close", "id":"proof", "outcome":"kept", "told":"not needed"
+        }),
+    ));
+    let mut ending = TurnRequest::new(
+        "notification-completed",
+        "Record that the result needs no further message.",
+    );
+    ending.trust = Trust::Own;
+    a.daemon.run_turn(&ending, a.model.as_ref()).unwrap();
+    assert_eq!(
+        a.store
+            .get_record(ouro_arc::KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap()
+            .body["told"],
+        "not needed"
+    );
+    a.copies.beat();
+    b.copies.beat();
+    b.copies.take_in_tasks().unwrap();
+    drop(a);
+    for _ in 0..20 {
+        w.clock.advance(15 * SECOND);
+        b.copies.beat();
+        let report = b.scheduler.tick();
+        assert!(
+            report
+                .tasks_ran
+                .iter()
+                .all(|id| !id.starts_with("promise-carry-")),
+            "{:?}",
+            report.tasks_ran
+        );
+    }
+    assert_eq!(b.asked("The work is finished, but nobody has been told"), 0);
+    assert!(
+        b.store
+            .list("promise_carries")
+            .unwrap()
+            .iter()
+            .all(|record| record.body["closed"] == true)
+    );
 }
 
 #[test]
