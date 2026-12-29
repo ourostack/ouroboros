@@ -3105,7 +3105,14 @@ impl Host {
             Ok(decided) => decided,
             Err(e) => {
                 self.decision_store_failed("replay", &e);
-                return false;
+                // A first attempt has no replay booked yet to look again.
+                return ctx.attempt == 1
+                    && self.on_failure(
+                        ctx,
+                        true,
+                        false,
+                        &format!("failed to read this turn's decision: {e}"),
+                    );
             }
         };
         if let Some(Decided::Approval(approved)) = decided {
