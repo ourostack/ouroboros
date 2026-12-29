@@ -1249,7 +1249,14 @@ fn an_imessage_approval_continuation_does_not_echo_an_unconfirmed_tool_send() {
             .with_extra_tools(Arc::new(Book)),
     );
     let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
-        |_, step| {
+        |request, step| {
+            let last = request.messages.last().unwrap().text();
+            if last.contains(ouro_core::waiting::LOOK_AGAIN) {
+                return Ok(vec![
+                    ModelEvent::TextDelta("NO_REPLY".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]);
+            }
             let call = match step {
                 0 => Block::tool_use("book", "book", json!({})),
                 1 => Block::tool_use(

@@ -634,6 +634,30 @@ fn a_turn_with_only_the_spare_notices_a_new_primary_even_if_already_cached() {
 }
 
 #[test]
+fn a_finished_reply_does_not_wait_for_a_sign_in_to_be_looked_at_again() {
+    use ouro_core::Message;
+    let r = Revoked::new();
+    let look = format!("{} Nora wrote]", ouro_core::waiting::LOOK_AGAIN);
+    let history = [
+        Message::user_text("is the van back?").with_id("turn:van"),
+        Message::assistant_text("At 10."),
+        Message::user_text(look),
+    ];
+    let history = serde_json::to_string(&history).unwrap();
+    let saved = r.w.store.put_session_history_blob_cas("van", &history, 0);
+    saved.unwrap().unwrap();
+    let mut turn = TurnRequest::new("van", "is the van back?");
+    turn.inbound_key = Some("van".into());
+    let (daemon, model) = (Arc::clone(&r.w.daemon), Arc::clone(&r.w.model));
+    let (sent, reply) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(daemon.run_turn(&turn, model.as_ref()).unwrap().text);
+    });
+    assert_eq!(reply.recv_timeout(PATIENCE).unwrap(), "At 10.");
+    assert!(!r.asked.lock().unwrap().is_empty(), "the look was refused");
+}
+
+#[test]
 fn an_unchanged_sign_in_keeps_its_refusal_and_the_wait_can_still_be_cancelled() {
     let clock = Arc::new(ManualClock::new(SystemClock.now_ms()));
     let r = Revoked::with_clock(clock.clone());

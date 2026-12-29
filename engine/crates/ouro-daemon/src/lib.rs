@@ -7782,6 +7782,10 @@ impl Daemon {
         );
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
+        // An approval's answer may not say that its chat is a group, where no one person waits.
+        if let Some(waiting) = cfg.waiting.as_mut().filter(|_| group) {
+            waiting.who = None;
+        }
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(

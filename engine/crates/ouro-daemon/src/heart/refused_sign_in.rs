@@ -2,7 +2,8 @@
 //!
 //! The wait is inside the turn, at the model call that was refused, so every kind of turn has it
 //! and none of the turn's work is lost. Three things end it: the lane gets another credential or
-//! another model, the model answers after all, or the turn or daemon is stopped.
+//! another model, the model answers after all, or the turn or daemon is stopped. A turn that has
+//! its reply, and asks only for a second look at it, doesn't wait.
 
 use crate::credentials::{
     CredentialError, CredentialLookup, CredentialManager, SECOND_COPILOT, is_copilot,
@@ -11,6 +12,7 @@ use crate::heart::copies::Copies;
 use crate::providers::{LOOK_AGAIN, LaneExecutorRegistry, LiveLanes, parse_lane_fallbacks};
 use ouro_arc::ArcStore;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::turn::held_reply;
 use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, NotYet};
 use ouro_mind::LaneName;
 use ouro_mind::bundle::BundleWatcher;
@@ -413,6 +415,10 @@ where
                     return answered;
                 }
             };
+            // A finished reply needs no model to go out, and this refusal lets it.
+            if held_reply(&request.messages).is_some() {
+                return Err(ModelError::SignInRefused { provider, why });
+            }
             let provider = provider.unwrap_or_else(|| {
                 sign_ins
                     .live()

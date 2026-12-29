@@ -3073,6 +3073,44 @@ fn a_turn_that_dies_after_an_approval_goes_on_without_asking_again() {
     host.shutdown();
 }
 
+/// Stands still in every second look.
+struct StuckLook(Arc<Scene>);
+
+impl ModelExecutor for StuckLook {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let asked = serde_json::to_string(&req.messages).unwrap();
+        if !asked.contains(ouro_core::waiting::LOOK_AGAIN) {
+            return self.0.complete(req, cancel);
+        }
+        let begun = std::iter::once(Ok(ModelEvent::TextDelta("And".into())));
+        Ok(Box::new(begun.chain(std::iter::from_fn(|| {
+            std::thread::sleep(PATIENCE);
+            None
+        }))))
+    }
+}
+
+#[test]
+fn a_reply_goes_out_though_every_second_look_at_it_stands_still() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let scene = Scene::new(vec![Act::Say(REPLY), Act::Say("What did you ask?")]);
+    let brain = Arc::new(StuckLook(Arc::clone(&scene))) as Arc<dyn ModelExecutor>;
+    let hands = QuietTools::new(&root) as Arc<dyn ToolExecutor>;
+    let (_daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    say(&sense, "m1", "note it", NOON);
+    until("a reply", &root, || !outbox.0.lock().unwrap().is_empty());
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(*outbox.0.lock().unwrap(), [REPLY]);
+    assert_eq!(scene.asked().len(), 1, "it was not written again");
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// The step it thinks harder for is still to do when the turn is picked up.
 #[test]
 fn a_dead_turn_goes_on_at_the_effort_it_chose_and_the_next_one_does_not() {
