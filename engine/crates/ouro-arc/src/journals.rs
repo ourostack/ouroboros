@@ -90,12 +90,15 @@ pub type ForwardedReminder = (String, String, Option<u64>);
 #[derive(Default)]
 pub struct ReminderHandoffs {
     pub outcome: Option<ReminderRelay>,
+    /// One confirmed send is an action even if a different line never arrived.
+    pub any_delivered: bool,
     pub forwarded: Vec<ForwardedReminder>,
 }
 
 impl ReminderHandoffs {
     fn include(&mut self, next: ReminderRelay) {
         use ReminderRelay::*;
+        self.any_delivered |= next == Delivered;
         self.outcome = Some(match (self.outcome, next) {
             (Some(Waiting), _) | (_, Waiting) => Waiting,
             (Some(Unconfirmed), _) | (_, Unconfirmed) => Unconfirmed,
@@ -505,6 +508,22 @@ pub struct ModelWake {
     pub wake_ms: u64,
 }
 
+impl Tx<'_> {
+    pub(crate) fn note_model_call_outcome(&self, turn_id: &str, acted: bool) -> Result<()> {
+        if acted {
+            self.conn().execute(
+                "INSERT OR IGNORE INTO model_turn_actions VALUES (?1)",
+                [turn_id],
+            )?;
+        }
+        self.conn().execute(
+            "UPDATE model_calls SET outcome = ?2 WHERE turn_id = ?1 AND outcome IS NOT 'acted'",
+            params![turn_id, if acted { "acted" } else { "rested" }],
+        )?;
+        Ok(())
+    }
+}
+
 impl ArcStore {
     /// One provider attempt, saved before any tools or checkpoints can interrupt the turn.
     /// A repeated provider response can fill in a partial reading, never add to its totals.
@@ -602,19 +621,7 @@ impl ArcStore {
 
     /// An executed write survives later silence, including after a restart or an approval.
     pub fn note_model_call_outcome(&self, turn_id: &str, acted: bool) -> Result<()> {
-        self.transaction(|tx| {
-            if acted {
-                tx.conn().execute(
-                    "INSERT OR IGNORE INTO model_turn_actions VALUES (?1)",
-                    [turn_id],
-                )?;
-            }
-            tx.conn().execute(
-                "UPDATE model_calls SET outcome = ?2 WHERE turn_id = ?1 AND outcome IS NOT 'acted'",
-                params![turn_id, if acted { "acted" } else { "rested" }],
-            )?;
-            Ok(())
-        })
+        self.transaction(|tx| tx.note_model_call_outcome(turn_id, acted))
     }
 
     /// A child may finish after its parent. Only settle inline wakes in this session, and

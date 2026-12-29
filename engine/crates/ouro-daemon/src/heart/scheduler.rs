@@ -1257,7 +1257,8 @@ impl BackgroundScheduler {
         if !reclaimed && saved.is_none() {
             return Ok(false);
         }
-        let Some(relay) = arc.reminder_handoffs(&run)?.outcome else {
+        let handoffs = arc.reminder_handoffs(&run)?;
+        let Some(relay) = handoffs.outcome else {
             return Ok(false);
         };
         // Recovery can release an old sender after the hand-off receipt was saved.
@@ -1297,7 +1298,8 @@ impl BackgroundScheduler {
             receipt.outcome = "undelivered".into();
             receipt.summary = truncate_summary(&format!("Not delivered: {diagnostic}"));
         }
-        if !arc.finish_handed_reminder(claim, &receipt)? {
+        let delivered_for = handoffs.any_delivered.then_some(run.as_str());
+        if !arc.finish_handed_reminder(claim, &receipt, delivered_for)? {
             return Ok(true);
         }
         self.daemon.mark_snapshots_dirty();
