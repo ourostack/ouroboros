@@ -3910,7 +3910,13 @@ impl HabitRunner for LiveHabitRunner {
             None,
             false,
         );
-        let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
+        let own_jobs = OwnJobs::of_turn(
+            &self.store,
+            &self.redactor,
+            &session,
+            &cancel,
+            self.clock.now_ms(),
+        );
         let prompt = Message::user_text(prompt);
         let said = applies.as_ref().and_then(|applies| {
             applies.opening(

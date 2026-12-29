@@ -3268,6 +3268,143 @@ fn finished_watch(daemon: &Daemon, id: &str, session: &str) {
     .unwrap();
 }
 
+#[derive(Default)]
+struct Overlap {
+    older_started: AtomicBool,
+    newer_started: AtomicBool,
+    let_older_finish: AtomicBool,
+    older_finished: AtomicBool,
+}
+
+struct OverlappingReply {
+    daemon: Arc<Daemon>,
+    overlap: Arc<Overlap>,
+    older: bool,
+    steps: Mutex<usize>,
+}
+
+impl ModelExecutor for OverlappingReply {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let mut step = self.steps.lock().unwrap();
+        *step += 1;
+        let events = if self.older {
+            self.overlap.older_started.store(true, Ordering::SeqCst);
+            assert!(wait_for(|| self
+                .overlap
+                .let_older_finish
+                .load(Ordering::SeqCst)));
+            vec![
+                ModelEvent::TextDelta("The earlier reply ended.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        } else if *step == 1 {
+            finished_watch(&self.daemon, "newer", "cli:overlap");
+            self.overlap.newer_started.store(true, Ordering::SeqCst);
+            assert!(wait_for(|| self
+                .overlap
+                .older_finished
+                .load(Ordering::SeqCst)));
+            assert!(
+                scan(&self.daemon, self.daemon.clock().now_ms())
+                    .fired
+                    .is_empty()
+            );
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use(
+                    "keep-working",
+                    "list_scheduled_tasks",
+                    json!({}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            assert_eq!(*step, 2);
+            let latest = req.messages.last().unwrap().text();
+            assert!(latest.contains("news-newer"), "{latest}");
+            vec![
+                ModelEvent::TextDelta("The newer reply handled its job.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+#[test]
+fn a_stuck_reply_ending_after_a_newer_reply_started_leaves_job_news_in_the_newer_reply() {
+    let w = world();
+    let overlap = Arc::new(Overlap::default());
+    let model = |older| OverlappingReply {
+        daemon: Arc::clone(&w.daemon),
+        overlap: Arc::clone(&overlap),
+        older,
+        steps: Mutex::new(0),
+    };
+    let mut req = TurnRequest::new("cli:overlap", "Handle the command result.");
+    req.trust = Trust::Family;
+    std::thread::scope(|scope| {
+        let older = scope.spawn(|| {
+            let result = w
+                .daemon
+                .run_turn_unjournaled(&req, &model(true), CancelToken::new());
+            overlap.older_finished.store(true, Ordering::SeqCst);
+            result
+        });
+        assert!(wait_for(|| overlap.older_started.load(Ordering::SeqCst)));
+        let newer = scope.spawn(|| {
+            w.daemon
+                .run_turn_unjournaled(&req, &model(false), CancelToken::new())
+        });
+        assert!(wait_for(|| overlap.newer_started.load(Ordering::SeqCst)));
+        overlap.let_older_finish.store(true, Ordering::SeqCst);
+        older.join().unwrap().unwrap();
+        let result = newer.join().unwrap().unwrap();
+        assert!(
+            result.reply.contains("The newer reply handled its job."),
+            "{result:?}"
+        );
+    });
+    assert!(w.record("newer").done);
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+}
+
+#[test]
+fn an_abandoned_reply_still_in_a_model_call_does_not_hold_its_jobs_news() {
+    let w = world();
+    let overlap = Arc::new(Overlap::default());
+    let cancel = CancelToken::new();
+    let model = OverlappingReply {
+        daemon: Arc::clone(&w.daemon),
+        overlap: Arc::clone(&overlap),
+        older: true,
+        steps: Mutex::new(0),
+    };
+    let mut req = TurnRequest::new("cli:overlap", "Handle the command result.");
+    req.trust = Trust::Family;
+    std::thread::scope(|scope| {
+        let older = scope.spawn(|| w.daemon.run_turn_unjournaled(&req, &model, cancel.clone()));
+        assert!(wait_for(|| overlap.older_started.load(Ordering::SeqCst)));
+        finished_watch(&w.daemon, "abandoned", "cli:overlap");
+        cancel.abandon();
+        assert_eq!(
+            scan(&w.daemon, w.daemon.clock().now_ms()).fired,
+            ["abandoned"]
+        );
+        let tick = w.scheduler.tick();
+        overlap.let_older_finish.store(true, Ordering::SeqCst);
+        assert_eq!(tick.tasks_ran, ["abandoned"]);
+        let _ = older.join().unwrap();
+    });
+    assert!(w.record("abandoned").done);
+    assert!(
+        w.model
+            .all()
+            .iter()
+            .any(|prompt| prompt.contains("news-abandoned"))
+    );
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+}
+
 #[test]
 fn an_unrelated_later_chat_turn_does_not_take_over_an_old_watch() {
     let w = world();
