@@ -137,6 +137,9 @@ const ANSWER = "the queue is empty."
 const LOOK = { type: "function", function: { name: "look", description: "look", parameters: { type: "object", properties: {} } } }
 
 const settle = (answer: string, id = "s") => makeChunk(undefined, [{ index: 0, id, function: { name: "settle", arguments: JSON.stringify({ answer, intent: "complete" }) } }])
+/** The same answer with its arguments in pieces. */
+const settlePieces = (answer: string, size = 5) => (JSON.stringify({ answer, intent: "complete" }).match(new RegExp(`[\\s\\S]{1,${size}}`, "g")) ?? [])
+  .map((part, index) => makeChunk(undefined, [index === 0 ? { index: 0, id: "s", function: { name: "settle", arguments: part } } : { index: 0, function: { arguments: part } }]))
 /** The text in pieces of a few characters, as a stream brings it. */
 const pieces = (text: string, size = 5) => (text.match(new RegExp(`[\\s\\S]{1,${size}}`, "g")) ?? []).map((part) => makeChunk(part))
 
@@ -213,8 +216,73 @@ describe("a tool call MiniMax wrote out as text", () => {
     const { result } = await turn([[makeChunk(undefined, [{ index: 0, id: "l", function: { name: "look", arguments: JSON.stringify({ q: PRINTED }) } }])], [settle(`one sec ${PRINTED}`, "a")], [settle(ANSWER, "b")]], { execTool })
     expect(result.outcome).toBe("settled")
     expect(execTool).toHaveBeenCalledTimes(1)
-    expect(visible).toBe(ANSWER)
+    expect([shown, visible]).toEqual([`one sec ${ANSWER}`, ANSWER])
     expect(JSON.stringify(mockCreate.mock.calls[2][0].messages)).toContain("a tool call written out as text")
+  })
+
+  it("never reaches a place that can't take text back, however the call and the answer around it arrive", async () => {
+    const bare = '<invoke name="media_queue">\n<parameter name="limit">5</parameter>\n</invoke>'
+    const cases: Array<[any[], string]> = [
+      [[makeChunk(bare)], ""],
+      [pieces(bare, 1), ""],
+      [pieces(`<think>look it up</think>\n${bare}`, 3), "\n"],
+      [pieces(`Let me check.\n\n  ${bare}`), "Let me check.\n\n  "],
+      [pieces(`\`\`\`\n${bare}\n\`\`\`\n${bare}`), `\`\`\`\n${bare}\n\`\`\`\n`],
+      [pieces(`Let me check. ${bare}`, 1), "Let me check. "],
+      [pieces(`Let me check.<think>hm</think>${bare}`, 2), "Let me check."],
+      [pieces(`\t${bare}`), "\t"],
+      [pieces(`\`\`\`ls\`\`\`\n${bare}`), "```ls```\n"],
+      [pieces(`\`\`\`\n~~~\n\`\`\`\n${bare}`), "```\n~~~\n```\n"],
+      [[settle(bare, "a")], ""],
+      [settlePieces(bare, 1), ""],
+      [settlePieces(PRINTED), ""],
+      [settlePieces(`Let me check.\n${bare}`, 3), "Let me check.\n"],
+      [settlePieces(`one sec ${PRINTED}`, 3), "one sec "],
+    ]
+    for (const [reply, before] of cases) {
+      mockCreate.mockReset()
+      shown = visible = ""
+      const { result } = await turn([reply, [settle(ANSWER)]])
+      expect(result.outcome).toBe("settled")
+      expect([shown, visible]).toEqual([before + ANSWER, ANSWER])
+      expect(mockCreate).toHaveBeenCalledTimes(2)
+    }
+  })
+
+  it("lets an answer talk about a call, show one in a code block, or hold other tags", async () => {
+    for (const answer of [
+      'A call starts with <invoke name="look"> and ends with </invoke>.',
+      'Like this:\n```xml\n<invoke name="look">\n</invoke>\n```\nThat is all.',
+      '````md\n```\n<invoke name="look">\n</invoke>\n```\n````',
+      '```\n~~~\n<invoke name="look">\n</invoke>\n```',
+      'Written `<invoke name="look"></invoke>` or ``<invoke name="look"></invoke>``, it does nothing.',
+      'A backtick in it is fine: `` ` <invoke name="look"></invoke> ``',
+      'It may stop at <invoke name="look"> <b>so</b>, or at <invoke name="look',
+      "<b>hi</b>\n<invoice name=\"may\">\n<inv",
+      "a ]<] in the title, and the last bit: ]<]mini",
+    ]) {
+      for (const size of [1, 7]) {
+        mockCreate.mockReset()
+        shown = visible = ""
+        const { result } = await turn([settlePieces(answer, size)])
+        expect(result.outcome).toBe("settled")
+        expect([shown, visible]).toEqual([answer, answer])
+        expect(mockCreate).toHaveBeenCalledTimes(1)
+        shown = ""
+        await turn([pieces(answer, size)])
+        expect(shown).toBe(answer)
+      }
+    }
+  })
+
+  it("keeps a printed call out when the finished answer replaces what was streamed", async () => {
+    const { SettleStreamer } = await import("../../heart/streaming")
+    const { MINIMAX_CALL_MARKS } = await import("../../heart/printed-tool-calls")
+    const streamer = new SettleStreamer(makeCallbacks({ onTextChunk: (text) => { shown += text } }), true, MINIMAX_CALL_MARKS)
+    streamer.activate()
+    streamer.processDelta('{"answer":"draft')
+    streamer.finish(JSON.stringify({ answer: `Checking. ${PRINTED}` }))
+    expect(shown).toBe("draftChecking. ")
   })
 
   it("lets ordinary text through that only looks like the start of it", async () => {
@@ -238,5 +306,6 @@ describe("a tool call MiniMax wrote out as text", () => {
     const { printedCallCorrection } = await import("../../heart/printed-tool-calls")
     expect(printedCallCorrection({ printedToolCall: true, toolCalls: [] }, "minimax", false)).toContain("No tools are available now. Answer in plain words.")
     expect(printedCallCorrection({ toolCalls: [{ name: "settle", arguments: PRINTED }] }, "anthropic", true)).toBeNull()
+    expect(printedCallCorrection({ toolCalls: [{ name: "settle", arguments: PRINTED }] }, "minimax", true)).toContain("Make the call itself")
   })
 })

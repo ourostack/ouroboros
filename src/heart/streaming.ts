@@ -377,10 +377,13 @@ export class SettleStreamer {
   private mode: "retractable_buffer" | "final_only";
   private observedArguments = "";
   private eagerAnswer = "";
+  // The end of the answer so far that may be the start of a printed tool call.
+  private heldAnswer = "";
+  private printed = false;
   private terminalResult: SettleParserFinishResult | undefined;
   private cancelled = false;
 
-  constructor(callbacks: ChannelCallbacks, enabled = true) {
+  constructor(callbacks: ChannelCallbacks, enabled = true, private readonly callMarks: readonly string[] = []) {
     this.callbacks = callbacks;
     this.enabled = enabled;
     // Production callback owners declare their mode explicitly. Retain the
@@ -406,10 +409,20 @@ export class SettleStreamer {
     if (this.cancelled || this.terminalResult) return;
     this.observedArguments += delta;
     const text = this.parser.process(delta);
-    if (text && this.mode === "retractable_buffer") {
-      this.callbacks.onTextChunk(text);
-      this.eagerAnswer += text;
-    }
+    if (text && this.mode === "retractable_buffer") this.show(text, false);
+  }
+
+  /** Text a caller can't take back goes out only once it is known not to begin a printed tool call. */
+  private show(text: string, last: boolean): void {
+    if (this.printed) return;
+    const waiting = this.heldAnswer + text;
+    const mark = printedCallAt(waiting, this.callMarks, this.eagerAnswer);
+    this.printed = mark !== -1;
+    const upTo = this.printed ? mark : waiting.length - (last ? 0 : heldBackForMark(waiting, this.callMarks));
+    this.heldAnswer = waiting.slice(upTo);
+    if (upTo === 0) return;
+    this.callbacks.onTextChunk(waiting.slice(0, upTo));
+    this.eagerAnswer += waiting.slice(0, upTo);
   }
 
   /** Validate the completed provider arguments exactly once, then commit or
@@ -447,9 +460,11 @@ export class SettleStreamer {
     if (this.mode === "retractable_buffer") {
       if (replacedObservedArguments) {
         this.callbacks.onClearText?.();
-        this.callbacks.onTextChunk(result.answer);
-      } else if (finalSuffix) {
-        this.callbacks.onTextChunk(finalSuffix);
+        this.eagerAnswer = this.heldAnswer = "";
+        this.printed = false;
+        this.show(result.answer, true);
+      } else {
+        this.show(finalSuffix, true);
       }
       this._streamed = true;
     }
@@ -727,7 +742,7 @@ export async function streamChatCompletion(
   let usage: UsageData | undefined;
   let finishReason: ProviderFinishReason | null = null;
   let refused = false;
-  const answerStreamer = new SettleStreamer(callbacks, eagerSettleStreaming);
+  const answerStreamer = new SettleStreamer(callbacks, eagerSettleStreaming, callMarks);
   const textOutput = new ProviderTextOutput(callbacks);
 
   // State machine for parsing inline <think> tags (MiniMax pattern)
@@ -737,7 +752,9 @@ export async function streamChatCompletion(
   const CLOSE_TAG = "</think>";
   // Where in `content` the model began to write a tool call out as text; everything from there on is dropped.
   let printedFrom = -1;
+  let shownText = "";
   const emitText = (text: string): void => {
+    shownText += text;
     if (text) textOutput.emit(text);
   };
 
@@ -772,7 +789,7 @@ export async function streamChatCompletion(
         }
       } else {
         const start = contentBuf.indexOf(OPEN_TAG);
-        const mark = printedCallAt(contentBuf, callMarks);
+        const mark = printedCallAt(contentBuf, callMarks, shownText);
         if (mark !== -1 && (start === -1 || mark < start)) {
           emitText(contentBuf.slice(0, mark));
           printedFrom = content.length - contentBuf.length + mark;
@@ -783,7 +800,7 @@ export async function streamChatCompletion(
           inThinkTag = true;
         } else {
           // The buffer may end with the first characters of a <think> tag or a mark: hold them until the rest arrives.
-          const retain = flush ? 0 : heldBackForMark(contentBuf, [OPEN_TAG, ...callMarks]);
+          const retain = flush ? 0 : heldBackForMark(contentBuf, callMarks, [OPEN_TAG]);
           emitText(contentBuf.slice(0, contentBuf.length - retain));
           contentBuf = contentBuf.slice(contentBuf.length - retain);
           if (retain > 0) return;
