@@ -432,6 +432,7 @@ describe("ouro-version-manager", () => {
       }
       const copy = (tree: string) => path.join(home, ".cache", "ouroboros", "desk", tree, "server.js")
       const [oldTree, newTree] = ["a".repeat(40), "b".repeat(40)]
+      vi.stubEnv("NODE_COMPILE_CACHE", "")
       const wholeMiB = (preserve: string[] = []) => Math.floor(bytesFreedWithoutPrevious(home, preserve) / mib)
       try {
         expect(bytesFreedWithoutPrevious(home, [])).toBe(0)
@@ -451,15 +452,22 @@ describe("ouro-version-manager", () => {
         expect(wholeMiB()).toBe(3)
         expect(wholeMiB(["1"])).toBe(0)
 
+        vi.stubEnv("NODE_COMPILE_CACHE", path.join(home, "elsewhere"))
+        const chosen = path.join(home, "elsewhere", "v22.24.0-arm64-0a1b2c3d-501", "0a1b2c3d")
+        fill(chosen)
+        fill(path.join(home, "elsewhere", "my-notes", "0a1b2c3d"))
+        expect(wholeMiB()).toBe(4)
+
         const unreadable = path.join(dir("1"), "unreadable")
         fs.mkdirSync(unreadable, { mode: 0 })
-        expect(wholeMiB()).toBe(3)
+        expect(wholeMiB()).toBe(4)
         fs.chmodSync(unreadable, 0o700)
 
         pruneOldVersions(0, { homeDir: home, releasePrevious: true })
-        expect([path.join(dir("1"), "own"), copy(oldTree), path.join(cli, "cache", "node-compile")].filter((file) => fs.existsSync(file))).toEqual([])
+        expect([path.join(dir("1"), "own"), copy(oldTree), chosen, path.join(cli, "cache", "node-compile")].filter((file) => fs.existsSync(file))).toEqual([])
         expect(fs.existsSync(copy(newTree))).toBe(true)
       } finally {
+        vi.unstubAllEnvs()
         fs.rmSync(home, { recursive: true, force: true })
       }
     })
