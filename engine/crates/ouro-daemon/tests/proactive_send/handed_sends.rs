@@ -15,6 +15,7 @@ use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::runner::TurnRunner;
+use ouro_sense_sdk::AttachmentRef;
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -1081,7 +1082,19 @@ fn check_trimmed_retry(phone: &str, cut: usize, tokens: u64, overflow: bool) {
             1 => step(ContentBlock::tool_use("look", "sense_status", json!({}))),
             _ => Err(ModelError::Unavailable("down".into())),
         })));
-    assert!(world.deliver_from(phone, "bridge", ASK));
+    let staging = world.dir.path().join("companion.ouro/state/senses/staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let path = staging.join("gate.png");
+    let png = b"\x89PNG\r\n\x1a\npixels";
+    std::fs::write(&path, png).unwrap();
+    let picture = AttachmentRef {
+        handle: "attachment:imessage:gate".into(),
+        mime: "image/png".into(),
+        bytes: png.len() as u64,
+        name: Some("gate.png".into()),
+        path: Some(path.to_string_lossy().into()),
+    };
+    assert!(world.deliver_with(phone, "bridge", ASK, vec![picture]));
     assert!(host.wait_idle(WAIT));
     let told = || {
         let sent = world.outbox.sent();
@@ -1132,5 +1145,9 @@ fn check_trimmed_retry(phone: &str, cut: usize, tokens: u64, overflow: bool) {
     assert_eq!(requests.len(), before + 1);
     let retried = &requests[before];
     assert!(retried.messages[0].text().contains(ASK));
+    let pictures = retried.messages[0].content.iter().filter(|block| {
+        matches!(block, ContentBlock::Media { handle, .. } if handle.starts_with("data:image/png;base64,"))
+    });
+    assert_eq!(pictures.count(), 1);
     assert_eq!((shown(retried, "tell"), shown(retried, "look")), (1, 1));
 }
