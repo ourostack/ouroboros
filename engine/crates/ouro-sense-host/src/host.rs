@@ -1135,7 +1135,12 @@ impl Host {
             Err(e) => return self.stop_unread(ctx, &e),
         }
         // A clean start is told what they wrote, which no attempt got as far as reading.
+        self.read_files(ctx.job);
         ctx.asked = written(&ctx.job.params);
+        for note in ctx.job.file_notes() {
+            ctx.asked.push('\n');
+            ctx.asked.push_str(&note);
+        }
         let detail = format!("failed to read this turn's decision: {e}");
         self.on_failure(ctx, true, false, &detail)
     }
