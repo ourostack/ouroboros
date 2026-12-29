@@ -24,6 +24,7 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     ["ouro-v2 status --bundle /b/ada.ouro", "ouro status --agent ada"],
     ["ouro-v2 chat", "ouro chat ada"],
     ["ouro-v2 clone https://x.example/ada.git --agent ada", "ouro clone https://x.example/ada.git --agent ada"],
+    ["ouro-v2 clone '/My Drive/ada.git' --agent ada", "ouro clone '/My Drive/ada.git' --agent ada"],
     ["ouro-v2 update", "ouro update"],
     ["ouro-v2 update --check", "ouro update --check"],
     ["ouro-v2 connect-messages", "ouro connect-messages"],

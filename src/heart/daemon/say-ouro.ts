@@ -18,7 +18,7 @@ const RENAMED: Readonly<Record<string, Translate>> = {
     return `ouro auth --agent ${agent} --provider ${provider}${piped ? " --api-key-file /dev/stdin" : ""}`
   },
   // Its remote and nothing else: "--agent <another name>" is for the reader to fill in.
-  "clone": (rest, agent) => (/^\S+$/.test(rest) ? `ouro clone ${rest} --agent ${agent}` : null),
+  "clone": (rest, agent) => (/^(?:'[^']*'|\\.|[^\s'\\])+$/.test(rest) ? `ouro clone ${rest} --agent ${agent}` : null),
   "chat": alone((agent) => `ouro chat ${agent}`),
   "connect-messages": alone(() => "ouro connect-messages"),
   "doctor": (rest, agent) => {

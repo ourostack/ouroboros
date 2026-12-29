@@ -59,7 +59,7 @@ export async function askUntil(
   }
 }
 
-/** `text` with the `ouro` commands it suggests given as `ouro` runs here. */
+/** `text` with the `ouro` commands it suggests given as `ouro` runs here. "`…` there" and "`…` on each of them" are for another computer. */
 export function commandsHere(text: string, ouro: string): string {
-  return text.replace(/(^|[`\s(])ouro (?=(?:approvals|auth|backup|cancel|chat|clone|connect|connect-messages|doctor|hatch|logs|models|repair|restart|senses|status|stop|up|update|vault)(?![\w-]))/gm, (_whole, before: string) => `${before}${ouro} `)
+  return text.replace(/(^|[`\s(])ouro (?=(?:approvals|auth|backup|cancel|chat|clone|connect|connect-messages|doctor|git|hatch|logs|models|repair|restart|senses|status|stop|up|update|use|vault)(?![\w-]))(?![^`\n]*` (?:there|on)\b)/gm, (_whole, before: string) => `${before}${ouro} `)
 }
