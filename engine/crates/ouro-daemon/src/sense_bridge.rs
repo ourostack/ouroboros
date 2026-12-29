@@ -330,6 +330,7 @@ impl DaemonTurnRunner {
         turn.reply_to = req.reply_to.clone();
         turn.clean_context = req.clean_context;
         turn.answers = req.answers.clone();
+        turn.askers.clone_from(&req.askers);
         turn.inbound_key = req.inbound_key.clone();
         turn
     }
@@ -537,6 +538,7 @@ impl TurnRunner for DaemonTurnRunner {
             .map(|tool| format!("That turn's last tool call: {tool}.\n"));
         turn.message = format!("{}\n{}{so_far}", req.text, tool.unwrap_or_default());
         turn.beside = Some(beside.takes);
+        turn.beside_in = Some(self.daemon.canonical_session(&beside.session).into_owned());
         // The key its history is saved under, by which its deliveries are found if it fails.
         let key = turn.inbound_key.clone();
         let key = key.unwrap_or_else(|| format!("sense:{}", random_hex(&OsRng, 12)));

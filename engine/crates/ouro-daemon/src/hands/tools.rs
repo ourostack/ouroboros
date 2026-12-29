@@ -3329,6 +3329,10 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         cfg.deadline_ms = spec.timeout_ms.map(|ms| now.saturating_add(ms));
 
         let (message, session) = (cfg.message.clone(), cfg.session_id.clone());
+        let begun = message.clone().map(|message| (message, session.clone()));
+        if let Some((message, session)) = &begun {
+            message.starts(session);
+        }
         let rt = Arc::clone(&self.rt);
         let children = Arc::clone(&self.children);
         let child_id = id.clone();
@@ -3340,6 +3344,8 @@ impl SubagentSpawner for DaemonSubagentSpawner {
                     let why = format!("the sub-agent hit a bug and stopped: {said}");
                     ended(SubagentStatus::Interrupted, why)
                 });
+                // What it did is known to the conversation only once `subagent_wait` hands over its
+                // report.
                 if let Some(message) = message
                     && result.status != SubagentStatus::Completed
                 {
@@ -3355,6 +3361,9 @@ impl SubagentSpawner for DaemonSubagentSpawner {
                 children.finish(&child_id, result, finished_at);
             });
         if let Err(e) = started {
+            if let Some((message, session)) = &begun {
+                message.reported(session);
+            }
             self.children.finish(
                 &id,
                 ended(

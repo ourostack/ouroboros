@@ -2977,6 +2977,8 @@ impl Host {
             wrote: false,
             stalled: false,
             preface: None,
+            owed: Vec::new(),
+            askers: Vec::new(),
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -3084,6 +3086,7 @@ impl Host {
                 return true;
             }
             ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
+            ctx.owes(&owed);
             let brief = self.take_notes(ctx, &ck, &owed) + &self.owed_replay_brief(&owed);
             let session_id = ctx.session_id.clone();
             return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
@@ -3244,6 +3247,7 @@ impl Host {
         text.insert_str(0, &self.take_notes(ctx, &ck, &owed));
         if !owed.is_empty() {
             ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
+            ctx.owes(&owed);
             ctx.preface = Some(self.owed_preface(&owed));
         }
         let session_id = ctx.session_id.clone();
@@ -3286,6 +3290,12 @@ impl Host {
         };
         let cancel = CancelToken::new();
         self.open_mailbox(ck, session_id, &cancel);
+        let mut answers = vec![side::asked_in(&ctx.origin.key).to_string()];
+        for key in ctx.owed.iter().map(|key| side::asked_in(key)) {
+            if !answers.iter().any(|k| k == key) {
+                answers.push(key.into());
+            }
+        }
         let req = TurnRequest {
             session_id: session_id.to_string(),
             text,
@@ -3296,7 +3306,8 @@ impl Host {
             group: self.group_of(job),
             reply_to: self.reply_to(job, session_id),
             clean_context: ctx.recovering,
-            answers: Some(ctx.origin.key.clone()),
+            answers,
+            askers: ctx.askers.clone(),
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();
@@ -3836,6 +3847,7 @@ impl Host {
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
+        ctx.owes(&earlier);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         let heard = match (check_first, ctx.wrote) {
             (true, _) => Heard::Unsure,
@@ -7767,6 +7779,25 @@ struct Ctx<'a> {
     /// What the model is told before the turn's message (the chat's owed messages); never
     /// part of what a recovery turn quotes as the message.
     preface: Option<String>,
+    /// The chat's owed messages it was asked to answer too, by key.
+    owed: Vec<String>,
+    /// Who wrote its message and those, when that is several people.
+    askers: Vec<String>,
+}
+
+impl Ctx<'_> {
+    fn owes(&mut self, owed: &[OwedMessage]) {
+        let mut askers = vec![self.job.params.sender_external_id.clone()];
+        let wrote = |m: &OwedMessage| {
+            let who = m.payload["params"]["sender_external_id"].as_str();
+            who.unwrap_or_default().to_string()
+        };
+        askers.extend(owed.iter().map(wrote));
+        askers.sort();
+        askers.dedup();
+        self.askers = if askers.len() > 1 { askers } else { Vec::new() };
+        self.owed = owed.iter().map(|m| m.inbound_key.clone()).collect();
+    }
 }
 
 #[derive(Default)]

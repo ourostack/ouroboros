@@ -896,7 +896,8 @@ fn from_sam(session: &str, friend_id: Option<&str>, text: &str) -> SenseTurnRequ
         group: None,
         reply_to: None,
         clean_context: false,
-        answers: None,
+        answers: Vec::new(),
+        askers: Vec::new(),
         inbound_key: None,
     }
 }
@@ -1179,6 +1180,7 @@ fn a_side_turn_sees_what_the_busy_one_is_at_and_starts_nothing_that_is_not_its_o
             ask.clean_context = true;
             let beside = Beside {
                 chat: SAM_SESSION.into(),
+                session: SAM_SESSION.into(),
                 takes,
             };
             let reply = runner.run_beside(&ask, &beside);
@@ -1238,6 +1240,7 @@ fn a_side_turn_is_briefed_at_its_own_trust() {
             (ask.sender.friend_trust, ask.sender.effective) = (trust, trust);
             let beside = Beside {
                 chat: SAM_SESSION.into(),
+                session: SAM_SESSION.into(),
                 takes: false,
             };
             runner.run_beside(&ask, &beside);

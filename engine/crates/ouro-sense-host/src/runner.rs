@@ -44,9 +44,12 @@ pub struct TurnRequest {
     /// Run without the conversation's stored history, appending what the turn says to it: a
     /// recovery turn after a failure starts clean in case something stored caused it.
     pub clean_context: bool,
-    /// The inbound journal key of the message whose request this turn carries on. It differs from
-    /// `inbound_key` after an approval, where that is the reply that approved.
-    pub answers: Option<String>,
+    /// The inbound journal keys of the messages whose requests this turn carries on, its own first
+    /// and then those still owed an answer. The first differs from `inbound_key` when that is the
+    /// reply that approved, or the key an owed or handed back message came in again under.
+    pub answers: Vec<String>,
+    /// Who wrote those, by their ids on the sense, when that is several people.
+    pub askers: Vec<String>,
     /// The inbound journal key of the message this turn answers, so the turn can tell what came
     /// before it (`None` for a turn no journaled message started).
     pub inbound_key: Option<String>,
@@ -258,6 +261,8 @@ pub struct FrictionNote {
 pub struct Beside {
     /// Its session.
     pub chat: String,
+    /// The session the messages belong to, which differs when they came in another thread.
+    pub session: String,
     /// Whether it has read none of the messages, so what they ask may be done here. Otherwise
     /// this turn only looks things up.
     pub takes: bool,

@@ -5,7 +5,7 @@ use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
@@ -239,8 +239,23 @@ pub struct Answering {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Answers {
     key: String,
+    /// The other messages it was asked to answer along with that one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    also: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     afresh: Option<String>,
+    /// For a turn beside a busy one: the session its messages belong to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat: Option<String>,
+    /// Who in a group wrote the message it answers first, empty when that isn't known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asker: Option<String>,
+    /// Who wrote its messages, when that is several people.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    askers: Vec<String>,
+    /// One of its messages stays unanswered, for another turn, unless this one replies.
+    #[serde(default)]
+    owes: bool,
 }
 
 impl Answering {
@@ -248,7 +263,12 @@ impl Answering {
     pub fn new(key: &str) -> Self {
         Self::going_on(Answers {
             key: key.into(),
+            also: Vec::new(),
             afresh: None,
+            chat: None,
+            asker: None,
+            askers: Vec::new(),
+            owes: false,
         })
     }
 
@@ -256,8 +276,44 @@ impl Answering {
     pub fn afresh(key: &str, id: String) -> Self {
         Self::going_on(Answers {
             key: key.into(),
+            also: Vec::new(),
             afresh: Some(id),
+            chat: None,
+            asker: None,
+            askers: Vec::new(),
+            owes: false,
         })
+    }
+
+    /// It was asked to answer the messages `keys` too.
+    pub fn along_with(mut self, keys: &[String]) -> Self {
+        self.who.also = keys.to_vec();
+        self
+    }
+
+    /// It answers beside the turn of a busy chat, in a session of its own. The messages belong to
+    /// the session `chat`.
+    pub fn beside(mut self, chat: String) -> Self {
+        self.who.chat = Some(chat);
+        self
+    }
+
+    /// `asker` sent the message it answers.
+    pub fn sent_by(mut self, asker: Option<String>) -> Self {
+        self.who.asker = asker;
+        self
+    }
+
+    /// The `askers` wrote the messages it answers: nobody is named when that is one person.
+    pub fn written_by(mut self, askers: &[String]) -> Self {
+        self.who.askers = askers.to_vec();
+        self
+    }
+
+    /// Whether another turn gets one of its messages if this one `owes` a reply and gives none.
+    pub fn owing(mut self, owes: bool) -> Self {
+        self.who.owes = owes;
+        self
     }
 
     /// The turn that goes on after an approval saved with `who`.
@@ -276,6 +332,40 @@ impl Answering {
         &self.who.key
     }
 
+    /// The other messages it answers.
+    pub fn also(&self) -> &[String] {
+        &self.who.also
+    }
+
+    /// The session its messages belong to, when that isn't the one it runs in.
+    pub fn chat(&self) -> Option<&str> {
+        self.who.chat.as_deref()
+    }
+
+    pub fn asker(&self) -> Option<&str> {
+        self.who.asker.as_deref()
+    }
+
+    /// Who asked for what it does: empty when that can be any of several people.
+    pub fn asked_by(&self) -> Option<&str> {
+        self.asker()
+            .map(|one| if self.askers().is_empty() { one } else { "" })
+    }
+
+    /// Who wrote its messages, when that is several people.
+    pub fn askers(&self) -> &[String] {
+        &self.who.askers
+    }
+
+    pub fn owes(&self) -> bool {
+        self.who.owes
+    }
+
+    /// Whether the message `key` is among those the turn answers.
+    pub fn is_on(&self, key: &str) -> bool {
+        self.who.key == key || self.who.also.iter().any(|k| k == key)
+    }
+
     /// Whether the turn knows nothing of an earlier one that answered the same message.
     pub fn is_afresh(&self) -> bool {
         self.who.afresh.is_some()
@@ -288,18 +378,39 @@ impl Answering {
 
     /// The turn is saved and waits for an approval, after which it goes on from what it saved.
     pub fn pause(&self) {
-        self.ending.saved.store(PAUSED, Ordering::SeqCst);
+        self.ending.end(PAUSED);
     }
 
     /// The turn completed and is saved, so no other turn will answer the message.
     pub fn finish(&self) {
-        self.ending.saved.store(COMPLETED, Ordering::SeqCst);
+        self.ending.end(COMPLETED);
+    }
+
+    /// Another attempt has taken the turn's place, though this one may never end.
+    fn leave(&self) {
+        self.ending.end(LEFT);
+    }
+
+    /// A sub-agent starts in `session`, and may go on after the turn has ended.
+    pub fn starts(&self, session: &str) {
+        self.ending.running().push(session.into());
+        let mut unread = unread();
+        unread.retain(|(_, running)| running.strong_count() > 0);
+        unread.push((session.into(), Arc::downgrade(&self.ending.running)));
+    }
+
+    /// Whoever the sub-agent in `session` works for has read what it did.
+    pub fn reported(&self, session: &str) {
+        self.ending.running().retain(|s| s != session);
     }
 
     /// The sub-agent in `session` ended without a report, so nobody else knows what it did.
     pub fn lost(&self, session: &str) {
         let mut lost = (self.ending.lost.lock()).unwrap_or_else(PoisonError::into_inner);
         lost.push(session.into());
+        drop(lost);
+        // Only now, so at no moment does it look as if it had reported.
+        self.reported(session);
     }
 
     /// How the turn ended, for whoever outlives it.
@@ -308,8 +419,32 @@ impl Answering {
     }
 }
 
+/// Sub-agents by session, each still among those its turn is waiting to hear from.
+type Unread = Vec<(String, Weak<Mutex<Vec<String>>>)>;
+
+/// Every sub-agent of this process whose report nobody read, since a later turn may be the one
+/// that does.
+fn unread() -> MutexGuard<'static, Unread> {
+    static UNREAD: Mutex<Unread> = Mutex::new(Vec::new());
+    UNREAD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The report of the sub-agent with this `id`, the last part of its session, was read by whoever it
+/// works for.
+pub(crate) fn report_read(id: &str) {
+    let is_it = |session: &str| session.rsplit('/').next() == Some(id);
+    let read: Vec<_> = (unread().extract_if(.., |(session, _)| is_it(session))).collect();
+    for (session, running) in read {
+        if let Some(running) = running.upgrade() {
+            let mut running = running.lock().unwrap_or_else(PoisonError::into_inner);
+            running.retain(|s| *s != session);
+        }
+    }
+}
+
 const PAUSED: u8 = 1;
 const COMPLETED: u8 = 2;
+const LEFT: u8 = 3;
 
 /// How a turn ended: neither until it does, nor when it failed or was cut off.
 #[derive(Debug, Clone, Default)]
@@ -317,9 +452,31 @@ pub struct Ending {
     saved: Arc<AtomicU8>,
     /// The sessions of the sub-agents that ended without a report.
     lost: Arc<Mutex<Vec<String>>>,
+    /// Those of the sub-agents that haven't ended, or whose report nobody has read.
+    running: Arc<Mutex<Vec<String>>>,
 }
 
 impl Ending {
+    /// One that was left behind saves nothing any more, whatever it says of itself.
+    fn end(&self, how: u8) {
+        let was = |was| (was != LEFT).then_some(how);
+        let _ = (self.saved).try_update(Ordering::SeqCst, Ordering::SeqCst, was);
+    }
+
+    /// Nothing the turn was told since its last saved step reaches the attempt in its place.
+    pub fn left(&self) -> bool {
+        self.saved.load(Ordering::SeqCst) == LEFT
+    }
+
+    fn running(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the sub-agent in `session`, or one it works for, may still report.
+    pub fn awaits(&self, session: &str) -> bool {
+        self.running().iter().any(|of| within(session, of))
+    }
+
     pub fn paused(&self) -> bool {
         self.saved.load(Ordering::SeqCst) == PAUSED
     }
@@ -333,6 +490,13 @@ impl Ending {
     pub fn told(&self, session: &str, other: &str) -> bool {
         let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
         !(lost.iter()).any(|lost| within(other, lost) && !within(session, lost))
+    }
+
+    /// Whether `session` knows by now what `other`, in the same turn, did: every sub-agent that
+    /// `other` is or works for, and `session` doesn't, has reported.
+    pub fn reached(&self, session: &str, other: &str) -> bool {
+        let mut running = self.running().clone().into_iter();
+        !running.any(|of| within(other, &of) && !within(session, &of)) && self.told(session, other)
     }
 }
 
@@ -538,6 +702,9 @@ impl CancelToken {
     pub fn abandon(&self) {
         self.0.root().abandoned.store(true, Ordering::SeqCst);
         self.0.root().cancelled.store(true, Ordering::SeqCst);
+        if let Some(message) = self.message() {
+            message.leave();
+        }
     }
 
     pub fn is_abandoned(&self) -> bool {
