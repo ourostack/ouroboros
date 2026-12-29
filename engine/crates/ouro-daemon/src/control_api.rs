@@ -3830,11 +3830,9 @@ mod tests {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let (model, clock, daemon, server, client) = stalled(dir.path());
 
-        // With its client waiting it is left alone. It last made progress at minute one, so the
-        // count starts there even if the server has already looked at it.
+        // With its client waiting it is left alone. The first look finds its two steps, so the
+        // count starts there: before any minute has passed, whether this look or the server's own.
         step("sweeping with the client still connected");
-        clock.advance(60_000);
-        server.state.turns.token("desk").unwrap().beat();
         turns::sweep(&server.state);
         pass_minutes(&clock, &server, 14);
         step("checking the connected turn's status");
@@ -3852,7 +3850,7 @@ mod tests {
         assert_eq!(seen["state"], "running");
         assert_eq!(seen["model_steps"], 2);
         assert_eq!(seen["last_tool"], "arc_query");
-        assert_eq!(seen["running_ms"], 15 * 60_000);
+        assert_eq!(seen["running_ms"], 14 * 60_000);
         assert_eq!(seen["since_progress_ms"], 14 * 60_000);
         assert_eq!(seen["transport"], "cli");
         assert!(seen["stopping_ms"].is_null());
@@ -3860,7 +3858,9 @@ mod tests {
         // In the stall control, withhold the sweep that would let the same wait finish.
         if !turn_watchdog::stall_at("waiting for the detached turn without advancing the clock") {
             step("sweeping to stop the detached turn");
-            pass_minutes(&clock, &server, 1);
+            // One look adds at most a minute, so it has run for 16 but stood still for 15.
+            clock.advance(2 * 60_000);
+            turns::sweep(&server.state);
             step("waiting for the turn to stop");
         }
         until("the turn stopped", || {
