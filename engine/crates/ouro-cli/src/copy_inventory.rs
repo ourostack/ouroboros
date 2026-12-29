@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 mod shared;
-pub(crate) use shared::{confirm_gone, note_id, only_late, told_of};
+pub(crate) use shared::{Last, confirm_gone, last_word, note_id, only_late, told_of};
 
 const TEST: &str = "state/test-copy";
 

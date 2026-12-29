@@ -450,10 +450,61 @@ pub(crate) fn told_of(data: &Value, copy: &Value) -> bool {
     here.any(|closed| closed >= Some(seen))
 }
 
+/// What was last said of another copy that shows no life in its notes.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Last {
+    Stopped,
+    /// Somebody said its machine is gone for good.
+    Gone,
+    /// Nothing says it stopped, so it may be running.
+    Unheard,
+}
+
+/// The last word on `copy`, from its note or the start records of its machine, whichever is newer.
+/// A restarted copy can have an old note that says it stopped, and one that crashed before `down`
+/// has a note that doesn't.
+pub(crate) fn last_word(data: &Value, copy: &Value) -> Last {
+    let gone = data["reported_gone"].as_array().into_iter().flatten();
+    if note_id(copy).is_some_and(|id| gone.into_iter().any(|g| *g == id)) {
+        return Last::Gone;
+    }
+    let seen = copy["last_seen_ms"].as_u64();
+    let starts: Vec<_> = data["copy_starts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| copy["machine"].is_string() && s["machine"] == copy["machine"])
+        .collect();
+    let mut open = starts
+        .iter()
+        .filter(|s| s["stopped"] != true && s["reported_gone"].is_null());
+    let since = |at: &Value| at.as_u64().is_some_and(|at| Some(at) >= seen);
+    if copy["stopped"] == true {
+        return if open.any(|s| s["last_seen_ms"].as_u64() > seen) {
+            Last::Unheard
+        } else {
+            Last::Stopped
+        };
+    }
+    if open.next().is_some() {
+        Last::Unheard
+    } else if starts.iter().any(|s| since(&s["reported_gone"]["at_ms"])) {
+        Last::Gone
+    } else if starts
+        .iter()
+        .any(|s| s["stopped"] == true && since(&s["last_seen_ms"]))
+    {
+        Last::Stopped
+    } else {
+        Last::Unheard
+    }
+}
+
 /// Whether another copy's last note is no older than its start record may be before that counts as
 /// silent. A daemon on a busy machine or behind a slow remote can be this late.
 pub(crate) fn only_late(copy: &Value) -> bool {
     copy["stopped"] != true
+        && copy["unreadable"] != true
         && copy["seen_s_ago"]
             .as_u64()
             .is_some_and(|ago| ago < SILENT_MS / 1000)
