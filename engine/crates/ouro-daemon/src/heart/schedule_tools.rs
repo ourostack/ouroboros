@@ -214,12 +214,12 @@ impl ScheduleTools {
 
     /// `text` in brief, its links whole: for the session it came from.
     fn brief(&self, text: &str) -> String {
-        self.brief_for(text, true)
+        alarms::brief(&self.redactor, text)
     }
 
     /// `text` in brief, with working links only when it is the session's `own`.
     fn brief_for(&self, text: &str, own: bool) -> String {
-        alarms::brief(&self.redactor, text, own)
+        alarms::brief_for(&self.redactor, text, own)
     }
 
     /// `task` as a list shows it: what it is, when it runs next and how it last went. Its links
