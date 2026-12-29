@@ -48,7 +48,7 @@ pub use backup::{
 pub use bundle::{
     ENGINE_V2, RollbackReceipt, assert_state_ignored, rollback_to_v1, update_bundle_runtime_version,
 };
-pub use calendar::{Calendar, Written};
+pub use calendar::{Calendar, Filed};
 pub use error::{ArcError, Result};
 pub use export::{
     DebouncedSnapshotExporter, ExportOptions, ExportReceipt, SUMMARY_FILE, export_snapshots,

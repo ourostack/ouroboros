@@ -10,7 +10,7 @@
 //! It reads English, Spanish and Hebrew dates and warnings; every other language is matched by its
 //! words. It needs no network, model or index, and costs one pass over the text.
 
-use crate::calendar::Written;
+use crate::calendar::Filed;
 use jiff::ToSpan;
 use jiff::civil::Date;
 use std::borrow::Cow;
@@ -34,7 +34,7 @@ const OFFERED: f64 = 0.6;
 pub(crate) struct Line<'a> {
     pub title: &'a str,
     pub text: &'a str,
-    pub written: Written,
+    pub written: Filed,
     /// The line before this one is from the same file and was written at the same time.
     pub follows: bool,
 }

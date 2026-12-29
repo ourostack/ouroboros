@@ -10,7 +10,7 @@ const HOUR_MS: u64 = 3_600_000;
 /// When something was written, and the day it is kept under. The day is where its writer was then,
 /// so in the owner's zone today the time can fall on the day before or after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Written {
+pub struct Filed {
     pub at_ms: u64,
     pub day: Date,
 }
@@ -42,24 +42,25 @@ impl Calendar {
         self.date(at_ms).to_string()
     }
 
-    pub fn written(&self, at_ms: u64) -> Written {
+    pub fn written(&self, at_ms: u64) -> Filed {
         let day = self.date(at_ms);
-        Written { at_ms, day }
+        Filed { at_ms, day }
     }
 
     /// When a text that starts with a day or a time says it was written. A time with a zone is that
     /// moment; a day, or a time without one, keeps the day it says.
-    pub(crate) fn stamped(&self, text: &str) -> Option<Written> {
+    pub(crate) fn stamped(&self, text: &str) -> Option<Filed> {
         let day = day_named(text)?;
-        let stamp = text.split([' ', '"', ')', ']']).next()?;
-        let stamp = stamp.trim_end_matches([':', ',', '.', ';']);
+        let end = text.find(|c: char| !(c.is_ascii_digit() || "TZ:.+-".contains(c)));
+        let stamp = text.get(..end.unwrap_or(text.len()))?;
+        let stamp = stamp.trim_end_matches(|c: char| !(c.is_ascii_digit() || c == 'Z'));
         if let Ok(at) = stamp.parse::<Timestamp>() {
             let at_ms = u64::try_from(at.as_millisecond()).ok()?;
             return Some(self.written(at_ms));
         }
         let time = stamp.parse::<DateTime>().map(|said| said.time());
         let at_ms = self.at(day, time.unwrap_or(Time::midnight()))?;
-        Some(Written { at_ms, day })
+        Some(Filed { at_ms, day })
     }
 
     /// When the day `text` starts with begins, if it starts with one.
@@ -89,14 +90,7 @@ pub(crate) fn day_named(text: &str) -> Option<Date> {
     day.parse().ok()
 }
 
-/// Whether it was `day` somewhere in the world at `at_ms`: its first zone is 14 hours ahead of UTC,
-/// and its last 12 behind.
-pub(crate) fn was_day_somewhere(day: Date, at_ms: u64) -> bool {
-    began_somewhere(day, at_ms)
-        && Calendar::default().date(at_ms.saturating_sub(12 * HOUR_MS)) <= day
-}
-
-/// Whether `day` had begun somewhere in the world at `at_ms`.
+/// Whether `day` had begun anywhere in the world at `at_ms`: its first zone is 14 hours ahead of UTC.
 pub(crate) fn began_somewhere(day: Date, at_ms: u64) -> bool {
     day <= Calendar::default().date(at_ms.saturating_add(14 * HOUR_MS))
 }
@@ -140,6 +134,10 @@ mod tests {
                 "2026-06-10T01:00:00.000Z",
                 "2026-06-10T01:00Z: rang",
                 "2026-06-10T03:00:00+02:00 rang",
+                "2026-06-10T01:00:00Z** rang",
+                "2026-06-10T01:00:00Z] rang",
+                "2026-06-10T01:00Z - rang",
+                "2026-06-10T01:00Z—rang",
             ] {
                 let said = calendar.stamped(moment).unwrap();
                 assert_eq!(
@@ -151,6 +149,8 @@ mod tests {
             for (local, hours) in [
                 ("2026-06-10", 0),
                 ("2026-06-10: rang", 0),
+                ("2026-06-10** rang", 0),
+                ("2026-06-10-visit", 0),
                 ("2026-06-10T03:00:00 rang", 3),
                 ("2026-06-10T03:00", 3),
             ] {
@@ -162,12 +162,11 @@ mod tests {
     }
 
     #[test]
-    fn it_is_a_day_somewhere_for_fifty_hours() {
+    fn a_day_begins_first_fourteen_hours_before_utc() {
         let day = day_named("2026-06-10").unwrap();
         let noon = Calendar::default().noon("2026-06-10").unwrap();
-        let was = |at: u64| was_day_somewhere(day, at);
-        assert!(!was(noon - 26 * HOUR - 1) && was(noon - 26 * HOUR));
-        assert!(was(noon + 24 * HOUR - 1) && !was(noon + 24 * HOUR));
+        assert!(!began_somewhere(day, noon - 26 * HOUR - 1));
+        assert!(began_somewhere(day, noon - 26 * HOUR));
         assert!(began_somewhere(day, u64::MAX) && !began_somewhere(day, 0));
     }
 

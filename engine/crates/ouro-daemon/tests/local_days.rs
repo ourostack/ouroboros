@@ -37,7 +37,7 @@ impl Home {
         });
         write(&root, "agent.json", &agent.to_string());
         write(&root, "psyche/SOUL.md", "Remember.");
-        let owner = json!({"id": "friend-robin", "name": "Robin", "relationship": "creator", "trustLevel": "family"});
+        let owner = json!({"id": "friend-robin", "name": "Robin", "kind": "human", "trustLevel": "family", "externalIds": [{"provider": "local", "externalId": "robin"}]});
         write(&root, "friends/friend-robin.json", &owner.to_string());
         let clock = Arc::new(ManualClock::new(now_ms));
         let daemon = Daemon::open(&root)
@@ -225,6 +225,70 @@ fn what_is_kept_about_somebody_goes_by_the_owners_days() {
             "{zone}: {snippet}"
         );
     }
+}
+
+/// Written an hour apart, first in Tokyo on Wednesday and then in Los Angeles on Tuesday.
+#[test]
+fn the_last_thing_written_comes_first_in_both_searches() {
+    let home = Home::new("Asia/Tokyo", TUESDAY_EVENING);
+    for (id, name) in [("friend-sam", "Sam"), ("friend-odile", "Odile")] {
+        let friend = json!({"id": id, "name": name}).to_string();
+        write(&home.root, &format!("friends/{id}.json"), &friend);
+    }
+    let notes = |id: &str, text: &str| {
+        home.tool("friend_note_write", &json!({"friend": id, "text": text}));
+        home.saved_now(&format!("desk/_record/notes/{id}.md"));
+    };
+    notes("friend-odile", "Odile plays the lute.");
+    home.clock.advance(HOUR);
+    home.moves_to("America/Los_Angeles");
+    notes("friend-sam", "Sam mends a lute.");
+    let sam = "- 2026-06-09: Sam mends a lute.";
+    let odile = "- 2026-06-10: Odile plays the lute.";
+    let found = home.tool(
+        "recall_memory",
+        &json!({"query": "lute", "kinds": ["notes"]}),
+    );
+    let hits = found["hits"].as_array().unwrap();
+    let shown: Vec<_> = hits.iter().map(|hit| &hit["snippet"]).collect();
+    assert_eq!(shown, [sam, odile], "{found}");
+    assert!(
+        hits.iter().all(|hit| hit["newer_entry"].is_null()),
+        "{found}"
+    );
+    let found = home.tool("desk_search", &json!({"query": "lute"}));
+    let shown = [0, 1].map(|at| found["matches"][at]["snippet"].as_str().unwrap());
+    assert_eq!(shown, [sam, odile], "{found}");
+}
+
+/// A note about tomorrow was still written today.
+#[test]
+fn a_note_that_starts_with_tomorrows_date_is_todays() {
+    let home = Home::new("America/Los_Angeles", TUESDAY_EVENING + 21 * HOUR);
+    let note = json!({"friend": "friend-robin", "text": "2026-06-11: Robin's recital"});
+    home.tool("friend_note_write", &note);
+    home.saved_now("desk/_record/notes/friend-robin.md");
+    let search = json!({"query": "recital", "kinds": ["notes"], "until": "2026-06-10"});
+    let line = "- 2026-06-10: 2026-06-11: Robin's recital";
+    assert_eq!(home.finds(&search), [day_and("2026-06-10", line)]);
+}
+
+/// Yesterday's diary, brought in by a sync at 4am, isn't news.
+#[test]
+fn a_day_that_is_synced_later_is_still_older() {
+    let home = Home::new("America/Los_Angeles", TUESDAY_EVENING + 9 * HOUR);
+    home.notes("2026-06-10", "The boiler hums again.");
+    home.clock.advance(HOUR);
+    let yesterday = "desk/_record/diary/2026-06-09.md";
+    write(&home.root, yesterday, "The boiler is silent.\n");
+    home.saved_now(yesterday);
+    let found = home.tool(
+        "recall_memory",
+        &json!({"query": "boiler", "kinds": ["diary"]}),
+    );
+    let hits = &found["hits"];
+    assert_eq!(hits[0]["when"], "2026-06-10", "{found}");
+    assert_eq!(hits[1]["newer_entry"], "2026-06-10", "{found}");
 }
 
 fn sha256(text: &str) -> String {

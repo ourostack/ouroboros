@@ -347,15 +347,15 @@ mod tests {
     const NOW: u64 = 1_797_681_600_000;
 
     fn diary(root: &Path) -> String {
-        let day = crate::local_time::owner_calendar(root).day(NOW);
-        let file = format!("desk/_record/diary/{day}.md");
-        std::fs::read_to_string(root.join(file)).unwrap_or_default()
+        // Noon in UTC on the 19th is the 20th for the owner.
+        std::fs::read_to_string(root.join("desk/_record/diary/2026-12-20.md")).unwrap_or_default()
     }
 
     #[test]
     fn time_never_closes_a_promise_and_a_long_closed_one_goes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        crate::local_time::owner_in(root, "Pacific/Auckland");
         let arc = ArcStore::open_bundle(root).unwrap();
         let put = |kind: &str, id: &str, body: Value| arc.put_record(kind, id, &body).unwrap();
         // Due 2026-12-11: more than a week ago.
@@ -493,6 +493,7 @@ mod tests {
     fn a_promise_closes_once_its_task_has_told_them_and_a_done_card_puts_it_on_the_board() {
         let dir = tempfile::tempdir().unwrap();
         let (root, home_desk) = (dir.path().join("a.ouro"), dir.path().join("desk"));
+        crate::local_time::owner_in(&root, "Pacific/Auckland");
         let arc = ArcStore::open_bundle(&root).unwrap();
         std::fs::write(
             root.join("agent.json"),

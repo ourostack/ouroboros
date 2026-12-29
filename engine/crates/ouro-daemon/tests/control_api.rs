@@ -210,7 +210,7 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
     .unwrap();
     std::fs::write(
         record.join("diary/facts.jsonl"),
-        "{\"text\":\"Gatefold began\",\"createdAt\":\"2025-03-01T11:00:00Z\"}\n",
+        "{\"text\":\"Gatefold began\",\"createdAt\":\"2025-03-01T11:00:00\"}\n",
     )
     .unwrap();
     assert_eq!(

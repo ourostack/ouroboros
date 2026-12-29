@@ -47,6 +47,21 @@ pub(crate) fn owner_calendar(bundle_root: &Path) -> Calendar {
     Calendar::new(zone.unwrap_or_else(TimeZone::system))
 }
 
+/// Makes a bundle whose owner is in `zone`.
+#[cfg(test)]
+pub(crate) fn owner_in(bundle_root: &Path, zone: &str) {
+    let friends = bundle_root.join("friends");
+    std::fs::create_dir_all(friends.join("_rhythms")).unwrap();
+    let robin = serde_json::json!({
+        "id": "friend-robin", "name": "Robin", "kind": "human", "trustLevel": "family",
+        "externalIds": [{"provider": "local", "externalId": "robin"}],
+    });
+    std::fs::write(friends.join("friend-robin.json"), robin.to_string()).unwrap();
+    let rhythm = serde_json::json!({"timeZone": zone});
+    let file = friends.join("_rhythms/friend-robin.json");
+    std::fs::write(file, rhythm.to_string()).unwrap();
+}
+
 fn rhythm_path(bundle_root: &Path, friend_id: &str) -> Option<std::path::PathBuf> {
     let safe = !friend_id.is_empty()
         && !friend_id.starts_with('.')

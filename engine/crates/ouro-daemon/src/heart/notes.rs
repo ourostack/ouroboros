@@ -640,6 +640,7 @@ mod tests {
             "# T\n- Old way. Drop this line once a/tool#1 merges.\n- Soon. Drop this line once a/tool#2 merges.\n- Never. Drop this line once a/tool#3 merges.\n- Away. Drop this line after 2026-12-20.\n- Back. Drop this line after 2026-12-30.\n- Vague. Drop this line once it merges.\n- Both. Drop this line once a/tool#1 merges and a/tool#2 merges.\n- Undo. Drop this line once the revert of a/tool#1 merges.\n- Keep. Do not delete this line when a/tool#1 merges.\n- Plan. Drop this line when a/tool#5 closes.\n- Today. Drop this line after 2026-12-22.\n",
             &[],
         );
+        crate::local_time::owner_in(dir.path(), "Pacific/Auckland");
         assert_eq!(
             read(&dir),
             [
@@ -661,8 +662,8 @@ mod tests {
                 && left.ends_with("- Today. Drop this line after 2026-12-22.\n"),
             "{left}"
         );
-        let day = crate::local_time::owner_calendar(dir.path()).day(NOW);
-        let diary = dir.path().join(format!("desk/_record/diary/{day}.md"));
+        // Noon in UTC on the 22nd is the 23rd for the owner.
+        let diary = dir.path().join("desk/_record/diary/2026-12-23.md");
         let diary = fs::read_to_string(diary).unwrap();
         assert!(
             diary.contains("since a/tool#1 merged: - Old way."),

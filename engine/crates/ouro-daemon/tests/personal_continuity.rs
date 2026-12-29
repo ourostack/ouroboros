@@ -683,7 +683,7 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
     let kayak = record(
         "friend-jordan",
         "Kayak trip on Tomales Bay; Jordan capsized and laughed it off",
-        "2026-11-02T16:00:00Z",
+        "2026-11-02",
     );
     let thanksgiving = record(
         "friend-jordan",

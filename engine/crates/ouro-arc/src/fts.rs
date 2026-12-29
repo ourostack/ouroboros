@@ -18,7 +18,7 @@
 //! that provenance *before* ranking and truncation, so narrow questions ("what did I promise
 //! Jordan?") never lose matches that rank below the limit.
 
-use crate::calendar::{Calendar, Written, began_somewhere, day_named, was_day_somewhere};
+use crate::calendar::{Calendar, Filed, began_somewhere, day_named};
 use crate::error::{ArcError, Result};
 use crate::lines::{self, Line, Match};
 use crate::schedule::format_iso8601_utc;
@@ -591,8 +591,9 @@ fn extract_markdown_title(markdown: &str, rel_path: &str) -> String {
         .to_string()
 }
 
-/// When a diary or notes file was last written: its mtime, unless its name starts with a day the
-/// mtime can't have been anywhere, as a copy's can't. Then noon that day.
+/// When a diary or notes file was last written: its mtime, unless its name starts with a day that
+/// is over here by then, or hadn't begun anywhere. Then the mtime is a copy's or a sync's, or the
+/// owner has gone east since, and noon that day keeps the days in order.
 pub fn record_file_ms(rel_path: &str, full_path: &Path, calendar: &Calendar) -> Option<u64> {
     let mtime = file_mtime_ms(full_path);
     let Some((day, noon)) = day_named(file_name(rel_path)).zip(calendar.noon(file_name(rel_path)))
@@ -600,7 +601,7 @@ pub fn record_file_ms(rel_path: &str, full_path: &Path, calendar: &Calendar) -> 
         return mtime;
     };
     mtime
-        .filter(|ms| was_day_somewhere(day, *ms))
+        .filter(|ms| calendar.date(*ms) <= day && began_somewhere(day, *ms))
         .or(Some(noon))
 }
 
@@ -610,22 +611,23 @@ fn file_name(rel_path: &str) -> &str {
 
 /// When a file was written and the day it is kept under: the one its name starts with, wherever
 /// the owner is now.
-fn file_written(rel_path: &str, file_ms: u64, calendar: &Calendar) -> Written {
+fn file_written(rel_path: &str, file_ms: u64, calendar: &Calendar) -> Filed {
     let written = calendar.written(file_ms);
     let day = day_named(file_name(rel_path)).unwrap_or(written.day);
-    Written { day, ..written }
+    Filed { day, ..written }
 }
 
 /// Each line of a diary or notes file with when it was written. A file named for a day was written
 /// that day. Any other is dated by the ISO day or time that starts a line, or a JSON line's
 /// `createdAt`, at or above this one, so an old line in a note I still add to keeps its age. One
-/// from after the file was written isn't when the line was: the file's own time is.
+/// from after the file was written isn't when the line was: the file's own time is. The last day in
+/// a file was written when the file was, if it says no time and wasn't over here by then.
 pub fn dated_lines<'a>(
     rel_path: &str,
     text: &'a str,
     file_ms: u64,
     calendar: &Calendar,
-) -> impl Iterator<Item = (Written, &'a str)> {
+) -> impl Iterator<Item = (Filed, &'a str)> {
     let file = file_written(rel_path, file_ms, calendar);
     let by_name = day_named(file_name(rel_path)).is_some();
     let line_written = move |line: &str| {
@@ -636,14 +638,22 @@ pub fn dated_lines<'a>(
         let said = calendar.stamped(stamp).filter(|_| !by_name)?;
         let at_ms = said.at_ms.min(file_ms);
         Some(if began_somewhere(said.day, file_ms) {
-            Written { at_ms, ..said }
+            Filed { at_ms, ..said }
         } else {
             file
         })
     };
-    let mut written = text.lines().find_map(line_written).unwrap_or(file);
+    let stamps = || text.lines().filter_map(&line_written);
+    let mut written = stamps().next().unwrap_or(file);
+    let last = stamps().last().filter(|last| {
+        let bare = calendar.start(&last.day.to_string());
+        file.day <= last.day && bare.map(|at| at.min(file_ms)) == Some(last.at_ms)
+    });
     text.lines().map(move |line| {
         written = line_written(line).unwrap_or(written);
+        if last == Some(written) {
+            written.at_ms = file_ms;
+        }
         (written, line)
     })
 }
@@ -1081,18 +1091,18 @@ pub fn record_time_ms(body: &Value) -> Option<u64> {
 }
 
 /// When a record was written, by its own time. One that has only a day is kept under that day.
-pub fn record_written(body: &Value, calendar: &Calendar) -> Option<Written> {
+pub fn record_written(body: &Value, calendar: &Calendar) -> Option<Filed> {
     let (at_ms, said) = extract_timestamp(body)?;
     let day = said.as_str().map(str::trim).filter(|said| is_day(said));
     let noon = day.and_then(|day| Some((calendar.noon(day)?, day_named(day)?)));
     Some(match noon {
-        Some((at_ms, day)) => Written { at_ms, day },
+        Some((at_ms, day)) => Filed { at_ms, day },
         None => calendar.written(at_ms),
     })
 }
 
 /// When a document was written, as the index dates it: a file named for a day is kept under it.
-fn indexed_written(kind: &str, id: &str, at_ms: u64, calendar: &Calendar) -> Written {
+fn indexed_written(kind: &str, id: &str, at_ms: u64, calendar: &Calendar) -> Filed {
     if is_file(kind) {
         file_written(id, at_ms, calendar)
     } else {
@@ -1100,7 +1110,7 @@ fn indexed_written(kind: &str, id: &str, at_ms: u64, calendar: &Calendar) -> Wri
     }
 }
 
-fn shown_day(written: Written) -> Option<String> {
+fn shown_day(written: Filed) -> Option<String> {
     (written.at_ms > 0).then(|| written.day.to_string())
 }
 
@@ -1251,7 +1261,7 @@ fn record_hit(
 }
 
 /// A hit for a diary entry, note or friend profile, whose canonical copy is a bundle file.
-fn bundle_hit(kind: &str, id: &str, title: &str, written: Written) -> MemoryHit {
+fn bundle_hit(kind: &str, id: &str, title: &str, written: Filed) -> MemoryHit {
     let (friend_ids, people) = match kind {
         KIND_FRIENDS => {
             let mut people = Vec::new();
@@ -1415,13 +1425,13 @@ fn latest_line(
     body: &str,
     file_ms: u64,
     calendar: &Calendar,
-) -> Option<(Written, String)> {
+) -> Option<(Filed, String)> {
     let words: Vec<String> = extract_alnum_tokens(fts_query)
         .into_iter()
         .filter(|w| w != "OR")
         .map(|w| w.to_lowercase())
         .collect();
-    let weighed: Vec<(usize, Written, &str)> = dated_lines(name, body, file_ms, calendar)
+    let weighed: Vec<(usize, Filed, &str)> = dated_lines(name, body, file_ms, calendar)
         .map(|(written, line)| {
             let lower = line.to_lowercase();
             let matched = words.iter().filter(|w| lower.contains(w.as_str()));
