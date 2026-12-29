@@ -262,7 +262,9 @@ impl BlueBubblesApi {
         let send = temp.map(|temp| (to.chat, temp));
         let mut timed_out = false;
         json_response(path, resp, &self.password, send, || timed_out = true).map_err(|mut error| {
-            let uncertain = timed_out || (to.reply.is_some() && error.is_retryable());
+            let message_post = matches!(path, "api/v1/message/text" | "api/v1/message/attachment");
+            let uncertain =
+                timed_out || ((message_post || to.reply.is_some()) && error.is_retryable());
             if !uncertain || error.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
                 return error;
             }

@@ -1350,11 +1350,11 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
     assert!(body["last_success_ms"].is_null());
     assert!(body.get("last_error").is_none());
 
-    // 2. Single transient failure returns RETRYABLE and keeps /health 200 OK with count 1.
+    // 2. A server failure without a refusal leaves delivery unknown and /health 200 with count 1.
     let err1 = send_outbound(&host, &sense, &posts, 101, "fail-1", "first try")
         .unwrap()
         .unwrap_err();
-    assert_eq!(err1.code, code::RETRYABLE);
+    assert_eq!(err1.code, code::UNCONFIRMED);
     assert!(err1.message.contains("-1743"));
     let (status, body) = get_health(listen).unwrap();
     assert_eq!(status, 200);
@@ -1368,7 +1368,7 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
     let err2 = send_outbound(&host, &sense, &posts, 102, "fail-2", "second try")
         .unwrap()
         .unwrap_err();
-    assert_eq!(err2.code, code::RETRYABLE);
+    assert_eq!(err2.code, code::UNCONFIRMED);
     let (status, body) = get_health(listen).unwrap();
     assert_eq!(status, 503);
     assert_eq!(body["ok"], false);
@@ -1404,7 +1404,7 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
     let err3 = send_outbound(&host, &sense, &posts, 104, "fail-3", "blip")
         .unwrap()
         .unwrap_err();
-    assert_eq!(err3.code, code::RETRYABLE);
+    assert_eq!(err3.code, code::UNCONFIRMED);
     let (status, body) = get_health(listen).unwrap();
     assert_eq!(status, 200);
     assert_eq!(body["ok"], true);
@@ -1414,7 +1414,7 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
     let err4 = send_outbound(&host, &sense, &posts, 105, "fail-4", "down again")
         .unwrap()
         .unwrap_err();
-    assert_eq!(err4.code, code::RETRYABLE);
+    assert_eq!(err4.code, code::UNCONFIRMED);
     let (status, body) = get_health(listen).unwrap();
     assert_eq!(status, 503);
     assert_eq!(body["ok"], false);
@@ -1847,7 +1847,7 @@ fn a_send_failure_outlives_a_restart_until_a_receipt_or_a_later_message_disprove
         let err = send_outbound(host, sense, &posts, id, &format!("k-{id}"), "hi")
             .unwrap()
             .unwrap_err();
-        assert_eq!(err.code, code::RETRYABLE, "send {id}: {err}");
+        assert_eq!(err.code, code::UNCONFIRMED, "send {id}: {err}");
         assert!(
             err.message.contains("(Messages error 33)"),
             "send {id}: {err}"
