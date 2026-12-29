@@ -61,7 +61,7 @@ fn database(root: &Path, scope: &str, error: &ArcError) -> String {
         // The file may be fine: a passing fault, or one of ours, is no reason to go back to an
         // older copy.
         _ => format!(
-            "{keep}, since it may be fine. Start the agent again. If it stops the same way, run `{TOOL_NAME} update` and try once more. If that doesn't help, report this message at https://github.com/ourostack/ouroboros/issues"
+            "{keep}, since it may be fine. Start the agent again. If it stops the same way, run `{TOOL_NAME} update` and try once more. If that doesn't help, report it at https://github.com/ourostack/ouroboros/issues, which anyone can read: say what kind of error it is, and leave out paths, names and ids"
         ),
     }
 }
@@ -181,6 +181,12 @@ mod tests {
                     "{error:?}, {other}: {fix}"
                 );
             }
+            // A report is public, and the message names a person's folders and records.
+            assert_eq!(
+                fix.contains("/issues"),
+                fix.contains("leave out paths, names and ids"),
+                "{fix}"
+            );
             // Only a file SQLite can't read is swapped for an older copy.
             assert_eq!(fix.contains("Copy"), *mark == "can't be read.", "{fix}");
             if let DaemonError::Arc(_) = error {
