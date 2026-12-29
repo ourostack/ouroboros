@@ -1152,6 +1152,133 @@ fn the_chat_that_placed_an_order_is_told_that_another_one_got_the_answer() {
     }
 }
 
+/// They run at the same time and don't read each other.
+#[test]
+fn whoever_placed_an_order_is_told_that_another_of_the_same_chat_got_the_answer() {
+    let side = || on(Answering::afresh("m2", "f2".into()).beside("s".into()));
+    for (from, to) in [("s", "s#side"), ("s#side", "s"), ("s/sub-1", "s/sub-2")] {
+        let dir = tempfile::tempdir().unwrap();
+        let shop = agent(dir.path(), DROPS, "looks");
+        let main = on(Answering::new("m1"));
+        let turn = |session: &str| {
+            if session == "s#side" {
+                side()
+            } else {
+                main.clone()
+            }
+        };
+        let (first, second) = (turn(from), turn(to));
+        orders_in(&shop, &first, from, "k1", "lamp");
+        orders_in(&shop, &second, to, "k2", "lamp");
+        let made = orders_in(&shop, &second, to, "k2", "lamp");
+        says(&made, false, &["ordered #1"]);
+        // Whoever got the answer isn't held up by it.
+        let made = orders_in(&shop, &second, to, "k3", "lamp");
+        assert_eq!(made.content, "ordered #2", "{from}");
+        if from != "s/sub-1" {
+            completes(&shop, second);
+        }
+        let shown = orders_in(&shop, &first, from, "k4", "lamp");
+        says(&shown, true, &["was answered", "order #1"]);
+        let made = orders_in(&shop, &first, from, "k4", "lamp");
+        assert_eq!(made.content, "ordered #3", "{from}");
+    }
+}
+
+/// `m1` in `s` orders a lamp and `m9` in `kit` gets the answer. Returns that turn.
+fn answered_in_another_chat(shop: &McpClientTools) -> CancelToken {
+    orders_in(shop, &on(Answering::new("m1")), "s", "k1", "lamp");
+    let kit = on(Answering::new("m9"));
+    orders_in(shop, &kit, "kit", "k2", "lamp");
+    let made = orders_in(shop, &kit, "kit", "k2", "lamp");
+    says(&made, false, &["ordered #1"]);
+    kit
+}
+
+#[test]
+fn news_outlives_a_turn_that_fails_after_an_approval() {
+    for completed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let shop = agent(dir.path(), DROPS, "looks");
+        let kit = answered_in_another_chat(&shop);
+        completes(&shop, kit);
+        let third = on(Answering::new("m3"));
+        let shown = orders_in(&shop, &third, "s", "k3", "lamp");
+        says(&shown, true, &["was answered since", "order #1"]);
+        let after = goes_on(&shop, third);
+        let shop = agent(dir.path(), DROPS, "looks");
+        // It knows already.
+        let made = orders_in(&shop, &after, "s", "k4", "lamp");
+        assert_eq!(made.content, "ordered #2");
+        if completed {
+            completes(&shop, after);
+        } else {
+            drop(after);
+        }
+        let again = on(Answering::afresh("m3", "f3".into()));
+        let next = orders_in(&shop, &again, "s", "k5", "lamp");
+        if completed {
+            assert_eq!(next.content, "ordered #3");
+        } else {
+            says(&next, true, &["order #1", "order #2"]);
+        }
+    }
+}
+
+#[test]
+fn news_that_one_chat_learned_is_still_told_in_the_other() {
+    for restarted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shop = agent(dir.path(), DROPS, "looks");
+        drop(answered_in_another_chat(&shop));
+        // It replies and never learned of the order.
+        completes(&shop, on(Answering::afresh("m9", "f9".into())));
+        if restarted {
+            shop = agent(dir.path(), DROPS, "looks");
+        }
+        for (message, session) in [("m2", "s"), ("m10", "kit")] {
+            let turn = on(Answering::new(message));
+            let shown = orders_in(&shop, &turn, session, message, "lamp");
+            says(&shown, true, &["was answered", "order #1"]);
+            completes(&shop, turn);
+        }
+        for (message, session, nth) in [("m3", "s", 2), ("m11", "kit", 3)] {
+            let turn = on(Answering::new(message));
+            let made = orders_in(&shop, &turn, session, message, "lamp");
+            assert_eq!(made.content, format!("ordered #{nth}"));
+            completes(&shop, turn);
+        }
+    }
+}
+
+#[test]
+fn news_a_sub_agent_was_told_is_news_to_its_chat_only_if_it_never_reported() {
+    for lost in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let shop = agent(dir.path(), DROPS, "looks");
+        let kit = answered_in_another_chat(&shop);
+        completes(&shop, kit);
+        let second = on(Answering::new("m2"));
+        let shown = orders_in(&shop, &second, "s/sub-1", "k3", "lamp");
+        says(&shown, true, &["was answered since", "order #1"]);
+        let message = second.message().unwrap();
+        message.starts("s/sub-1");
+        if lost {
+            message.lost("s/sub-1");
+        } else {
+            message.reported("s/sub-1");
+        }
+        completes(&shop, second);
+        let third = on(Answering::new("m3"));
+        let next = orders_in(&shop, &third, "s/sub-2", "k4", "lamp");
+        if lost {
+            says(&next, true, &["was answered since", "order #1"]);
+        } else {
+            assert_eq!(next.content, "ordered #2");
+        }
+    }
+}
+
 /// The turn that was told so may fail, and the one in its place starts with nothing.
 #[test]
 fn news_that_an_order_was_answered_elsewhere_outlives_a_turn_that_fails() {
