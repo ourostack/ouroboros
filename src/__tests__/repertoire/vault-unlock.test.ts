@@ -904,7 +904,9 @@ describe("vault unlock local stores", () => {
     emitTestEvent("vault unlock windows dpapi ascii")
     const secret = "sk-é£😀 \"two\""
     const asked: string[] = []
-    const spawn = vi.fn((_command: string, _args: readonly string[], options: { input?: string } = {}) => {
+    const scripts = new Set<string>()
+    const spawn = vi.fn((_command: string, args: readonly string[], options: { input?: string } = {}) => {
+      scripts.add(args.at(-1)!)
       asked.push(options.input!)
       const payload = JSON.parse(options.input!) as { secret?: string; ciphertext?: string }
       return ok(payload.secret === undefined ? payload.ciphertext! : Buffer.from(payload.secret).toString("base64"))
@@ -915,6 +917,9 @@ describe("vault unlock local stores", () => {
     expect(readVaultUnlockSecret(config, deps).secret).toBe(secret)
     expect(asked[0]).toContain("sk-\\u00e9\\u00a3\\ud83d\\ude00")
     expect(asked.join("")).toMatch(/^[\x20-\x7e]+$/)
+    // The engine's tests run its copy on Windows, so this one has to be the same.
+    const engine = fs.readFileSync(path.join(process.cwd(), "engine/crates/ouro-vault/src/local.rs"), "utf8").replaceAll("\r", "")
+    expect([...scripts]).toEqual([/const DPAPI_SCRIPT: &str = r#"([^]*?)"#;/.exec(engine)![1]])
   })
 
   it("reuses legacy Windows DPAPI files without rewriting before validation", () => {
