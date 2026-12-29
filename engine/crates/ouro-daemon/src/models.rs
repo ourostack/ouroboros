@@ -3,10 +3,10 @@
 //! model has answered a test request on each lane it moves.
 
 use crate::credentials::CredentialManager;
-use crate::providers::{self, ProviderOffer};
+use crate::providers::{self, ProviderOffer, Silence};
+use ouro_core::Clock;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
-use ouro_core::{Clock, ModelError};
 use ouro_mind::{AgentConfig, Bundle, LaneName};
 use ouro_providers::{BuildContext, HttpTransport, Sleeper};
 use serde_json::Value;
@@ -180,39 +180,11 @@ pub struct Moved {
     pub answered_ms: u64,
 }
 
-/// Why a new model didn't answer its test request, as far as it decides what to do next.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TestFailure {
-    /// Over its rate limit, with the wait it asked for if it named one.
-    RateLimited { retry_after_ms: Option<u64> },
-    /// It answered with an outage, with something that isn't a model's answer, or not at all.
-    Unavailable,
-    /// No connection to it could be made.
-    Unreachable,
-    /// Anything else, such as a refused credential or no credit.
-    Refused,
-}
-
-impl From<&ModelError> for TestFailure {
-    fn from(error: &ModelError) -> Self {
-        match error {
-            ModelError::RateLimited { retry_after_ms } => Self::RateLimited {
-                retry_after_ms: *retry_after_ms,
-            },
-            ModelError::Unavailable(_) => Self::Unavailable,
-            ModelError::Unreachable(_) => Self::Unreachable,
-            _ => Self::Refused,
-        }
-    }
-}
-
-impl TestFailure {
-    /// How long to leave a rate limited provider: never less than it asked for.
-    pub fn leave_it(retry_after_ms: Option<u64>) -> String {
-        match retry_after_ms.unwrap_or(0).div_ceil(60_000) {
-            0..=2 => "wait a few minutes".into(),
-            minutes => format!("wait {minutes} minutes"),
-        }
+/// How long to leave a busy provider, given the wait it asked for if it named one.
+pub fn leave_it(retry_after_ms: Option<u64>) -> String {
+    match retry_after_ms.unwrap_or(0).div_ceil(60_000) {
+        0..=2 => "wait a few minutes".into(),
+        minutes => format!("wait at least {minutes} minutes"),
     }
 }
 
@@ -226,7 +198,9 @@ pub enum SwitchError {
     TestFailed {
         lane: LaneName,
         error: String,
-        cause: TestFailure,
+        cause: Silence,
+        /// The wait the provider asked for, if it named one.
+        retry_after_ms: Option<u64>,
     },
     /// `agent.json` changed while the test ran, so it was left as it is now.
     ChangedMeanwhile,

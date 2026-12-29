@@ -98,20 +98,19 @@ impl Here {
             answers: &|_, switch| {
                 let asked = format!("asked {}/{}", switch.provider, switch.model);
                 let answered = self.step("answers", asked);
-                let failed = |cause| SwitchError::TestFailed {
+                let failed = |cause, retry_after_ms| SwitchError::TestFailed {
                     lane: LaneName::Inner,
                     error: "the provider's own words".into(),
                     cause,
+                    retry_after_ms,
                 };
-                let limited = |retry_after_ms| failed(TestFailure::RateLimited { retry_after_ms });
                 Err(match self.fails.get() {
-                    "limited" => limited(None),
-                    "limited for an hour" => limited(Some(3_600_000)),
-                    "outage" => failed(TestFailure::Unavailable),
-                    "no network" => failed(TestFailure::Unreachable),
+                    "busy provider" => failed(Silence::Busy, None),
+                    "busy for an hour" => failed(Silence::Busy, Some(3_600_000)),
+                    "no network" => failed(Silence::Unreachable, None),
                     "disk full" => SwitchError::Write("no space".into()),
                     _ if answered => return Ok(()),
-                    _ => failed(TestFailure::Refused),
+                    _ => failed(Silence::SignInRefused, None),
                 })
             },
             start: &|daemon| ran("start", format!("started {}", daemon.bundle().agent.name)),
@@ -294,10 +293,13 @@ fn a_model_that_doesnt_answer_leaves_nothing_behind() {
 fn what_to_do_about_a_silent_model_fits_why_it_is_silent() {
     let here = Here::new();
     for (why, fix) in [
-        ("limited", "wait a few minutes"),
-        ("limited for an hour", "wait 60 minutes"),
-        ("outage", "`baseUrl`"),
-        ("no network", "network connection"),
+        ("busy provider", "wait a few minutes, then run"),
+        (
+            "busy provider",
+            "`. If it says the same again, check any `baseUrl`",
+        ),
+        ("busy for an hour", "wait at least 60 minutes"),
+        ("no network", "network connection and any `baseUrl`"),
         ("disk full", "disk has room"),
         ("answers", "credential in the answers file is current"),
     ] {

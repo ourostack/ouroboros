@@ -5,8 +5,8 @@ use ouro_core::ManualClock;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::MemorySink;
 use ouro_daemon::credentials::{CredentialManager, MemoryKeychain};
-use ouro_daemon::models::{self, Switch, SwitchError, TestFailure};
-use ouro_daemon::providers;
+use ouro_daemon::models::{self, Switch, SwitchError};
+use ouro_daemon::providers::{self, Silence};
 use ouro_mind::{Bundle, LaneName};
 use ouro_providers::{
     BuildContext, FakeResponse, FakeTransport, HttpRequest, HttpResponse, HttpTransport,
@@ -197,8 +197,10 @@ fn a_model_that_fails_its_test_leaves_agent_json_as_it_was_with_the_providers_er
     )
     .unwrap_err();
     match &err {
-        SwitchError::TestFailed { lane, error, cause } => {
-            assert_eq!((*lane, *cause), (LaneName::Outward, TestFailure::Refused));
+        SwitchError::TestFailed {
+            lane, error, cause, ..
+        } => {
+            assert_eq!((*lane, *cause), (LaneName::Outward, Silence::Refused));
             assert!(error.contains("effort high is not supported"), "{error}");
         }
         other => panic!("{other:?}"),
@@ -254,9 +256,14 @@ fn move_both(
     (moved, took, message_requests(&slow.replies).len())
 }
 
-fn why(moved: Result<Vec<models::Moved>, SwitchError>) -> TestFailure {
+/// What kept the model from answering, and the wait its provider asked for.
+fn why(moved: Result<Vec<models::Moved>, SwitchError>) -> (Silence, Option<u64>) {
     match moved {
-        Err(SwitchError::TestFailed { cause, .. }) => cause,
+        Err(SwitchError::TestFailed {
+            cause,
+            retry_after_ms,
+            ..
+        }) => (cause, retry_after_ms),
         other => panic!("{other:?}"),
     }
 }
@@ -276,40 +283,57 @@ fn a_provider_that_is_busy_for_a_moment_is_asked_again() {
 }
 
 #[test]
-fn a_model_that_thinks_for_a_minute_still_moves_both_lanes() {
+fn a_limit_that_resets_every_minute_is_waited_out() {
+    let named = vec![limited("60"), Ok(answer()), Ok(answer())];
+    let (moved, took, _) = move_both(named, 300);
+    assert_eq!(moved.unwrap().len(), 2);
+    assert_eq!(took, 60_900);
+    // Eleven refusals without a named wait take the asking past a minute.
+    let mut unnamed: Vec<_> = (0..11)
+        .map(|_| Ok(FakeResponse::new(429, "busy")))
+        .collect();
+    unnamed.extend([Ok(answer()), Ok(answer())]);
+    let (moved, took, _) = move_both(unnamed, 0);
+    assert_eq!(moved.unwrap().len(), 2);
+    assert!(took > 60_000, "{took}");
+}
+
+#[test]
+fn a_model_that_thinks_for_most_of_a_minute_still_moves_both_lanes() {
     let replies = vec![Ok(answer()), limited("5"), Ok(answer())];
     let (moved, ..) = move_both(replies, 50_000);
     assert_eq!(moved.unwrap().len(), 2);
 }
 
 #[test]
-fn both_lanes_together_lose_a_minute_at_most_to_a_busy_provider() {
+fn both_lanes_together_lose_75_seconds_at_most_to_a_busy_provider() {
     // The first lane is busy for 50 s, and the second never stops being busy.
     let mut replies: Vec<_> = (0..5).map(|_| limited("10")).collect();
     replies.push(Ok(answer()));
     replies.extend((0..60).map(|_| limited("1")));
     let (moved, took, _) = move_both(replies, 0);
-    let retry_after_ms = Some(1_000);
-    assert_eq!(why(moved), TestFailure::RateLimited { retry_after_ms });
-    assert!((50_000..=60_000).contains(&took), "{took}");
+    assert_eq!(why(moved), (Silence::Busy, Some(1_000)));
+    assert!((60_000..=75_000).contains(&took), "{took}");
 }
 
 #[test]
 fn a_provider_that_no_short_wait_helps_is_not_waited_for() {
-    // It asked for an hour.
-    let (moved, took, asked) = move_both(vec![limited("3600")], 0);
-    let retry_after_ms = Some(3_600_000);
-    assert_eq!(why(moved), TestFailure::RateLimited { retry_after_ms });
-    assert_eq!((took, asked), (0, 1));
+    // It asked for half an hour, over its limit or in an outage.
+    for status in [429, 503] {
+        let reply = FakeResponse::new(status, "busy").with_header("retry-after", "1800");
+        let (moved, took, asked) = move_both(vec![Ok(reply)], 0);
+        assert_eq!(why(moved), (Silence::Busy, Some(1_800_000)), "{status}");
+        assert_eq!((took, asked), (0, 1), "{status}");
+    }
     // It takes the request and never answers.
     let silent = vec![Err(TransportError::Timeout("read timed out".into()))];
     let (moved, took, asked) = move_both(silent, 120_000);
-    assert_eq!(why(moved), TestFailure::Unavailable);
+    assert_eq!(why(moved), (Silence::Busy, None));
     assert_eq!((took, asked), (120_000, 1));
     // There is no connection.
     let away = vec![Err(TransportError::Connect("connection refused".into()))];
     let (moved, took, asked) = move_both(away, 0);
-    assert_eq!(why(moved), TestFailure::Unreachable);
+    assert_eq!(why(moved), (Silence::Unreachable, None));
     assert_eq!((took, asked), (0, 1));
 }
 
