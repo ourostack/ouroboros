@@ -3045,6 +3045,7 @@ pub fn build_base_tools_with_credentials(
     );
     let skill_tools = SkillTools::new(spec.skills);
     let cards = cards_of(Arc::clone(&spec.store), spec.bundle_root.to_path_buf());
+    let store = Arc::clone(&spec.store);
     let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());
     let patch = PatchTools::new(place.clone());
@@ -3089,6 +3090,7 @@ pub fn build_base_tools_with_credentials(
     if let Some(home) = spec.messages_home {
         members.push(Arc::new(MessagesTools {
             home,
+            store,
             copies: spec.copies,
             kvm: crate::senses::peers::this_kvm,
             clock: spec.clock,

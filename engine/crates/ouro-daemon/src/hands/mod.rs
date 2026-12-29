@@ -2,6 +2,7 @@
 //! sub-agents), memory, chat history, the Mac's Messages chats, configured MCP servers, and the record of what it sent. The rest of the hands (shell, files,
 //! web, plugins, skills) are in `ouro-hands`.
 
+pub(crate) mod carry_on;
 pub(crate) mod chat_history;
 pub mod desk;
 pub mod mcp_client;
