@@ -252,7 +252,7 @@ Keep answered A2A messages' `transport_meta` whole. The [peer board](crates/ouro
 
 ### Daemon lifecycle & OS supervision (`ouro-v2`)
 
-For an agent in `~/AgentBundles` or `OURO_AGENT_HOME`, plain `ouro-v2 up` sets up automatic startup. On a Mac, the LaunchAgent `bot.ouro.v2.<agent>` starts the daemon at login. On Linux, `up` enables the systemd user service `ouro-v2-<agent>.service` and asks `loginctl` to start your user services at boot and keep them running after logout. If that fails, `up` says how to enable it. A locked disk, keychain or vault may still need someone to sign in. `up` changes no power or automatic login settings.
+For an agent in `~/AgentBundles` or `OURO_AGENT_HOME`, plain `ouro-v2 up` sets up automatic startup. On a Mac, the LaunchAgent `bot.ouro.v2.<agent>` starts the daemon at login. On Linux, `up` enables the systemd user service `ouro-v2-<agent>.service` and asks `loginctl` to start your user services at boot and keep them running after logout. If that fails, `up` says how to enable it. On Windows, `up` adds `ouro-v2.<agent>` to the startup list of the person who ran it, so the agent starts when they sign in. Task Manager shows it under Startup apps, where they can turn it off. [Starting before anyone signs in](#start-a-windows-copy-before-anyone-signs-in) takes more setup. A locked disk, keychain or vault may still need someone to sign in. `up` changes no power or automatic login settings.
 
 Run `up` again after an interruption. It finishes setup without replacing a running daemon. `ouro-v2 down` stops the service until the next `up` or automatic start. Flags that ask for a different setup, such as `--addr`, `--lane` or `--credential-stdin`, don't install a daemon service. Synthetic agents get no jobs.
 
