@@ -739,8 +739,8 @@ fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: 
     }
 }
 
-/// Tells the sense's handler of the pause or resume it starts with, if any, then runs it for each frame, in the order the
-/// host sent them.
+/// Tells the sense's handler of the pause or resume it starts with, if any, then runs it for each
+/// frame, in the order the host sent them.
 fn handle_loop(
     shared: &Arc<Shared>,
     conn: &Arc<Conn>,
