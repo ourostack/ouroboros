@@ -474,7 +474,7 @@ function runSpawnedProcess(command: string, args: string[], options: { env: Node
 }
 
 export async function createHermeticRuntimeHarness(
-  options: { providerMode?: HermeticProviderMode; reply?: HermeticReply; backup?: boolean } = {},
+  options: { providerMode?: HermeticProviderMode; reply?: HermeticReply; backup?: "available" | "missing" } = {},
 ): Promise<HermeticRuntimeHarness> {
   ensureBuildExists()
   const providerMode = options.providerMode ?? "ok"
@@ -527,7 +527,7 @@ export async function createHermeticRuntimeHarness(
       revisionDate: updatedAt,
     }],
   }
-  if (options.backup) {
+  if (options.backup === "available") {
     bwState.items.push({
       id: "provider-backup",
       name: "providers/anthropic",

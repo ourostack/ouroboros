@@ -13,9 +13,10 @@ describe("built daemon provider status after startup", () => {
     harness = null
   })
 
-  it.each([false, true])("tracks actual provider outcomes with backup configured=%s", async (backup) => {
+  it.each([undefined, "available", "missing"] as const)("tracks actual provider outcomes with backup=%s", async (backupMode) => {
+    const backup = backupMode === "available"
     harness = await createHermeticRuntimeHarness({
-      backup,
+      backup: backupMode,
       reply: () => ({ calls: [{ name: "settle", args: { answer: "Synthetic answer.", intent: "complete" } }] }),
     })
     expect((await harness.runCli(["up", "--no-repair"])).exitCode).toBe(0)
@@ -37,7 +38,7 @@ describe("built daemon provider status after startup", () => {
       const json = await harness!.runCli(["status", "--json"])
       expect(text.exitCode).toBe(0)
       expect(json.exitCode).toBe(0)
-      process.stdout.write(`\n${label} (backup=${backup})\n${text.stdout}\n`)
+      process.stdout.write(`\n${label} (backup=${backupMode ?? "none"})\n${text.stdout}\n`)
       const providers = JSON.parse(json.stdout).providers as Array<{ lane: string; readiness: string; detail?: string }>
       expect(providers).toHaveLength(2)
       expect(JSON.stringify(providers)).not.toContain("integration-token")

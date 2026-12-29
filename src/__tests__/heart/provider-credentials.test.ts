@@ -210,6 +210,7 @@ describe("provider credentials vault store", () => {
       provenance: { source: "manual" },
       now: new Date("2026-04-13T12:00:00.000Z"),
     })
+
     const azure = createProviderCredentialRecord({
       provider: "azure",
       credentials: { apiKey: "azure-key" },
@@ -263,6 +264,35 @@ describe("provider credentials vault store", () => {
     })
     expect(defaultTimestampRecord.updatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/)
     expect(defaultTimestampRecord.revision).toMatch(/^vault_/)
+  })
+
+  it.each(["missing", "malformed", "unavailable"])("keeps the main credential when the backup refresh is %s, without retaining a failed backup", async (failure) => {
+    emitTestEvent("provider backup credential failure stays scoped")
+    const main = createProviderCredentialRecord({
+      provider: "azure", credentials: { apiKey: "synthetic-main-key" }, config: {},
+      provenance: { source: "manual" },
+    })
+    const backup = createProviderCredentialRecord({
+      provider: "minimax", credentials: { apiKey: "synthetic-old-backup-key" }, config: {},
+      provenance: { source: "manual" },
+    })
+    cacheProviderCredentialRecords("slugger", [main, backup])
+    if (failure === "malformed") {
+      mockCredentialStore.items.set(providerCredentialItemName("minimax"), {
+        password: "not-json", createdAt: "2026-04-13T00:00:00.000Z",
+      })
+    } else if (failure === "unavailable") {
+      mockCredentialStore.store.getRawSecret.mockRejectedValueOnce(new Error("synthetic vault unavailable"))
+    }
+    const result = await refreshProviderCredentialPool("slugger", { providers: ["minimax"] })
+    expect(result.ok).toBe(false)
+    expect(readCachedProviderCredentialRecord("slugger", "azure")).toMatchObject({
+      ok: true, record: { revision: main.revision },
+    })
+    expect(readCachedProviderCredentialRecord("slugger", "minimax").ok).toBe(false)
+    mockCredentialStore.store.getRawSecret.mockClear()
+    expect(await readProviderCredentialRecord("slugger", "azure")).toMatchObject({ ok: true })
+    expect(mockCredentialStore.store.getRawSecret).not.toHaveBeenCalled()
   })
 
   it("can avoid a refresh when cached provider credentials are absent", async () => {
