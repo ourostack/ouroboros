@@ -3,9 +3,7 @@
 
 use crate::api::{BlueBubblesApi, ReplyTarget};
 use crate::format::Bubble;
-use ouro_sense_sdk::{
-    DELIVERY_UNCONFIRMED, DeliveryReceipt, OutboundParams, RpcError, code, now_ms,
-};
+use ouro_sense_sdk::{DeliveryReceipt, OutboundParams, RpcError, code, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -351,7 +349,8 @@ impl Delivery<'_> {
                 || !distinct.insert(guid.clone())
                 || since == 0
                 || until < since
-                || (receipt.delivered_at < since && receipt.delivered_at != DELIVERY_UNCONFIRMED)
+                || (receipt.delivered_at < since
+                    && receipt.delivered_at != ouro_sense_sdk::DELIVERY_UNCONFIRMED)
             {
                 return Err(invalid());
             }
@@ -548,7 +547,7 @@ impl Delivery<'_> {
 
     pub fn finish(&self, mut receipt: DeliveryReceipt) -> Result<DeliveryReceipt, RpcError> {
         if self.in_doubt.get() {
-            receipt.delivered_at = DELIVERY_UNCONFIRMED;
+            receipt.delivered_at = ouro_sense_sdk::DELIVERY_UNCONFIRMED;
         }
         let saved = SavedReceipt {
             proof: self.validate(&receipt)?,
