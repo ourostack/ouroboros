@@ -95,6 +95,7 @@ struct FakeCloud {
     refuse_sessions: AtomicBool,
     /// What the speech model was asked to say, in order.
     speech: Mutex<Vec<Value>>,
+    speech_arrivals: Mutex<Option<Sender<()>>>,
     speech_answers: Mutex<VecDeque<Said>>,
     /// Calls placed through `Calls.json`, which names each `CA-OUT<n>`.
     placed: AtomicUsize,
@@ -263,6 +264,9 @@ impl FakeCloud {
             return;
         }
         self.speech.lock().unwrap().push(asked);
+        if let Some(arrived) = self.speech_arrivals.lock().unwrap().as_ref() {
+            arrived.send(()).unwrap();
+        }
         let said = self.speech_answers.lock().unwrap().pop_front();
         let pcm = spoken();
         let (now, later) = pcm.split_at(pcm.len() / 2);
@@ -1300,6 +1304,10 @@ fn the_voice_reports_an_extra_word_without_replaying_or_logging_the_line() {
 
 #[test]
 fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
+    speech_model_readback(false);
+}
+
+fn speech_model_readback(late_observation: bool) {
     let (cloud, addr) = FakeCloud::start();
     let telemetry = Arc::new(MemorySink::default());
     let mut cfg = bridge_config(addr);
@@ -1402,6 +1410,8 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
 
     // Once the caller talks over a reply, its words aren't sent again.
     let before = asked();
+    let (arrived, arrivals) = mpsc::channel();
+    *cloud.speech_arrivals.lock().unwrap() = Some(arrived);
     let (go_on, rest) = mpsc::channel();
     say(
         8,
@@ -1409,12 +1419,17 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
         "One more thing.",
         vec![Said::LateOutage(rest)],
     );
+    if late_observation {
+        arrivals.recv_timeout(WAIT).unwrap();
+        arrivals.recv_timeout(2 * WAIT).unwrap();
+    }
     assert!(
         wait_until(WAIT, || asked() == before + 1),
         "before={before}; requests={:?}; events={:?}",
         cloud.speech.lock().unwrap(),
         telemetry.events()
     );
+    cloud.speech_arrivals.lock().unwrap().take();
     cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "again"}));
     assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
     go_on.send(()).unwrap();
@@ -1507,6 +1522,12 @@ fn speech_request_windows_investigation() {
         eprintln!("speech request trial {trial}");
         a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to();
     }
+}
+
+#[test]
+#[ignore = "Controlled late-observer reproduction for #4786"]
+fn speech_request_windows_late_observation() {
+    speech_model_readback(true);
 }
 
 #[test]
