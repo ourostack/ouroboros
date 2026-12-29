@@ -10,6 +10,10 @@ fn main() {
         return;
     }
     ouro_core::panics::end_process_on_panic();
+    if let Err(error) = ouro_cli::track_installation() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let stdout: Box<dyn std::io::Write + Send> = Box::new(std::io::stdout());
     let out = ouro_cli::run_with(

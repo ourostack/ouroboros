@@ -707,6 +707,7 @@ impl ArcStore {
         mut report: impl FnMut(String),
         mut timing: Option<&mut MigrationTiming>,
     ) -> Result<Self> {
+        let _installation = crate::compatibility::opening(path)?;
         if let Some(parent) = path.parent() {
             private_files::create_dir(parent).map_err(|e| io_err(parent, e))?;
         }
