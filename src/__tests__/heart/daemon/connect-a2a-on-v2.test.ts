@@ -209,14 +209,18 @@ describe("ouro connect a2a on ouro-v2", () => {
     await here.connect("a2a", "--port", "18962")
     const machine = path.join(dir, ".ouro-cli", "machine.json")
     fs.writeFileSync(machine, "{")
-    await here.connect("a2a", "--port", "18964")
+    await expect(here.connect("a2a", "--port", "18964")).rejects.toMatchObject({
+      code: "v1-vault-unread",
+      message: expect.stringMatching(/machine\.json.*unreadable or invalid. Nothing was changed.*\nTo go on without it, give all of --host, --port and --public-url\.$/),
+    })
+    await here.connect("a2a", "--host", "127.0.0.1", "--port", "18964", "--public-url", "https://ada.example")
     expect(fs.readFileSync(machine, "utf8")).toBe("{")
     fs.rmSync(machine)
     await here.connect("a2a", "--port", "18963")
     expect(fs.existsSync(machine)).toBe(false)
-    expect(store.get.mock.calls).toEqual([[item], [item], [item]])
+    expect(store.get.mock.calls).toEqual([[item], [item], [item], [item]])
     expect(store.key).toBeNull()
-    expect(here.asked()).toEqual(["--listen 127.0.0.1:18962", "--listen 127.0.0.1:18964", "--listen 127.0.0.1:18963"])
+    expect(here.asked()).toEqual(["--listen 127.0.0.1:18962", "--listen 127.0.0.1:18964 --public-url https://ada.example", "--listen 127.0.0.1:18963"])
   })
 
   it("listens where it is told, and keeps what isn't said", async () => {
@@ -251,6 +255,9 @@ describe("ouro connect a2a on ouro-v2", () => {
     expect(here.runV2Command).not.toHaveBeenCalled()
     expect(here.deps.writeStdout).not.toHaveBeenCalled()
     expect(files.map((file) => fs.readFileSync(file))).toEqual(before)
+    fs.writeFileSync(files[2], "{")
+    await expect(here.connect("a2a")).rejects.toMatchObject({ code: "v1-vault-unread", message: expect.stringContaining(files[2]) })
+    expect(here.runV2Command).not.toHaveBeenCalled()
     expect(store.key).toBe(own.seed)
   })
 
