@@ -199,7 +199,11 @@ impl Repo<'_> {
     /// A step that may take minutes, and that a stopping daemon ends.
     fn long(&self, args: &[&str]) -> Result<String, String> {
         #[cfg(test)]
-        let limit = tests::NETWORK_LIMIT.with(Cell::get);
+        let limit = if args.iter().any(|arg| matches!(*arg, "fetch" | "push")) {
+            tests::NETWORK_LIMIT.with(Cell::get)
+        } else {
+            LONG
+        };
         #[cfg(not(test))]
         let limit = LONG;
         self.run(args, None, limit, self.stopped)
@@ -1491,7 +1495,14 @@ mod tests {
         // A child test alone sees this git. Its two copies, commits, remote and repack are real.
         fn with_git(mode: &str) -> bool {
             if std::env::var_os("OURO_TEST_TIDY").is_some() {
-                NETWORK_LIMIT.with(|limit| limit.set(Duration::from_millis(200)));
+                // A loaded Mac exceeded 200 ms in ordinary Git work. Only hung-transfer tests
+                // need that budget; slow maintenance still outlasts its own transfer budget.
+                let budget = match mode {
+                    "fetch" | "push" => Duration::from_millis(200),
+                    "slow" => Duration::from_secs(2),
+                    _ => LONG,
+                };
+                NETWORK_LIMIT.with(|limit| limit.set(budget));
                 return true;
             }
             let bin = tempfile::tempdir().unwrap();
@@ -1519,7 +1530,7 @@ tidy() {
         echo 'controlled maintenance failure' >&2
         exit 1
     fi
-    sleep 0.4
+    sleep 3
     export GIT_TRACE2_EVENT="$root/state/maintenance-trace"
     git "$@"
     echo end >> "$root/state/tidy-tries"
@@ -1589,7 +1600,7 @@ exec git "$@"
                   git hash-object -w --stdin-paths < state/objects/list > /dev/null");
             let started = Instant::now();
             assert!(w.sync(), "{:?}", w.line());
-            assert!(started.elapsed() > Duration::from_millis(400));
+            assert!(started.elapsed() > Duration::from_secs(3));
             both_reached(&w);
             assert_eq!(w.sh("cat twin.ouro/state/tidy-tries"), "start\nend");
             assert!(!w.bundle().join("state/tidying").exists());
