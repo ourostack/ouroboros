@@ -772,6 +772,8 @@ struct Inner {
     /// When the shared wait runs out, start with the skipped send next time.
     next_check: Mutex<HashMap<String, String>>,
     approvals: Mutex<HashMap<String, PendingApproval>>,
+    /// The answered approvals an attempt left behind may still hold (see `leave_behind`).
+    left_approvals: Mutex<HashSet<String>>,
     actions: Mutex<HashMap<String, ActionEntry>>,
     action_cv: Condvar,
     action_seq: AtomicU64,
@@ -1049,6 +1051,7 @@ impl Host {
                 idle: (Mutex::new(HashSet::new()), Condvar::new()),
                 next_check: Mutex::default(),
                 approvals: Mutex::new(HashMap::new()),
+                left_approvals: Mutex::default(),
                 actions: Mutex::new(HashMap::new()),
                 action_cv: Condvar::new(),
                 action_seq: AtomicU64::new(1),
@@ -2899,11 +2902,7 @@ impl Host {
         let attempt = match self.inner.store.begin_turn(&job.key, max, self.now()) {
             Ok(TurnStart::Started { attempt }) => attempt,
             Ok(TurnStart::Exhausted { attempts }) => {
-                self.alert(
-                    "turn_abandoned",
-                    &job.key,
-                    &format!("gave up after {attempts} attempts"),
-                );
+                self.gave_up(&job.key, &format!("gave up after {attempts} attempts"));
                 return false;
             }
             Ok(_) | Err(_) => return false,
@@ -3802,11 +3801,8 @@ impl Host {
             }
         }
         if abandoned {
-            self.alert(
-                "turn_abandoned",
-                &ctx.job.key,
-                &format!("gave up after {} attempts", ctx.attempt),
-            );
+            let why = format!("gave up after {} attempts", ctx.attempt);
+            self.gave_up(&ctx.job.key, &why);
         }
         let owner = self.inner.friends.owner();
         if !finished {
@@ -3833,6 +3829,47 @@ impl Host {
         }
         self.tell_owner_of_failure(ctx, owner.as_ref(), true, false, &detail);
         finished
+    }
+
+    /// Turn `key` gets no further attempt: says so, and lets go of the approval it answered.
+    fn gave_up(&self, key: &str, why: &str) {
+        self.alert("turn_abandoned", key, why);
+        if let Err(e) = self.let_go_of_approval(key) {
+            self.decision_store_failed("let_go", &e);
+        }
+    }
+
+    /// Retires the approval that turn `key` answered, with what came of it. Nothing else would,
+    /// and while it is open its chat records no send. Its step never runs again.
+    fn let_go_of_approval(&self, key: &str) -> ouro_arc::Result<()> {
+        let Some(Decided::Approval(answered)) = self.decisions().decided(key)? else {
+            return Ok(());
+        };
+        let (store, id) = (&self.inner.store, answered.checkpoint_id.as_str());
+        // The attempt left behind still renews its hold, so the row can change in between.
+        while let Some(open) = store.get_approval_with_generation(id)? {
+            let stage = &open.checkpoint.stage;
+            let ours = lock(&self.inner.left_approvals).contains(id);
+            if !ours && ouro_core::turn::is_execution_owner_live_default(stage, self.now()) {
+                return Ok(());
+            }
+            // The approval its step went on to ask for retires both.
+            let session = store.list_session_approvals(&open.checkpoint.session_id)?;
+            if (session.iter()).any(|cp| cp.predecessor_id.as_deref() == Some(id)) {
+                return Ok(());
+            }
+            let Some(came_of_it) =
+                ouro_core::turn::given_up_disposition(&open.checkpoint, answered.approved)
+            else {
+                return Ok(());
+            };
+            let generation = open.generation;
+            if store.retire_approval_if_generation_with_disposition(id, generation, came_of_it)? {
+                break;
+            }
+        }
+        lock(&self.inner.left_approvals).remove(id);
+        Ok(())
     }
 
     /// Whether the turn wrote to the chat it answers, with `send_message`, before it failed.
@@ -4548,6 +4585,7 @@ impl Host {
                 }
                 let session = &approved.session_id;
                 self.leave_behind(&ctx.job.key, ctx.attempt, session, &cancel, still);
+                lock(&self.inner.left_approvals).insert(approved.checkpoint_id.clone());
                 left
             }
         };
@@ -7163,7 +7201,7 @@ impl Host {
             self.alert("turn_recovery_failed", sense_id, &e.to_string());
         }) {
             for key in turns.abandoned {
-                self.alert("turn_abandoned", &key, "too many failed attempts");
+                self.gave_up(&key, "too many failed attempts");
             }
             let stale_before = self
                 .now()
@@ -7183,7 +7221,7 @@ impl Host {
                 // However late, a handed line is sent or told about, never dropped unsaid.
                 if !handed && self.is_stale_unanswered(&t, stale_before) {
                     let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
-                    self.alert("turn_abandoned", &t.inbound_key, STALE_TURN_REASON);
+                    self.gave_up(&t.inbound_key, STALE_TURN_REASON);
                     continue;
                 }
                 replays.extend(self.replay_job(sense_id, t));
@@ -7467,7 +7505,7 @@ impl Host {
             }
         };
         for key in turns.abandoned {
-            self.alert("turn_abandoned", &key, "too many failed attempts");
+            self.gave_up(&key, "too many failed attempts");
         }
         let mut queued = 0;
         for t in turns.replay {

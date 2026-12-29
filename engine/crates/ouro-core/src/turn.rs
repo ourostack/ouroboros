@@ -5574,6 +5574,28 @@ fn derive_disposition_from_results(
         .unwrap_or(ApprovalDisposition::InterruptedUnknown)
 }
 
+/// What came of an answered approval whose turn is given up: `answer` says whether the person
+/// said yes, for one whose step never began. `None` leaves an expiring one to its expiry.
+pub fn given_up_disposition(cp: &ApprovalCheckpoint, answer: bool) -> Option<ApprovalDisposition> {
+    Some(match &cp.stage {
+        ApprovalStage::Expiring { .. } => return None,
+        ApprovalStage::Pending if answer => ApprovalDisposition::Cancelled,
+        ApprovalStage::Pending => ApprovalDisposition::Denied,
+        ApprovalStage::Executing { approved, .. } => {
+            derive_disposition_from_results(*approved, true, &[], &[], cp)
+        }
+        ApprovalStage::Executed {
+            approved,
+            results,
+            interrupted,
+            disposition,
+            ..
+        } => disposition.unwrap_or_else(|| {
+            derive_disposition_from_results(*approved, *interrupted, results, &[], cp)
+        }),
+    })
+}
+
 fn derive_successor_predecessor_disposition(
     approved: bool,
     successor: &ApprovalCheckpoint,
