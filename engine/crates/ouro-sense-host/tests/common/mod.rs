@@ -361,6 +361,8 @@ pub struct FnRunner {
     pub arrived_read: Mutex<Vec<Option<Vec<String>>>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
+    /// Whether its model's provider refuses the sign-in.
+    pub refused: std::sync::atomic::AtomicBool,
 }
 
 impl FnRunner {
@@ -375,11 +377,15 @@ impl FnRunner {
             arrived: Mutex::default(),
             arrived_read: Mutex::default(),
             wrote: false.into(),
+            refused: false.into(),
         })
     }
 }
 
 impl TurnRunner for FnRunner {
+    fn model_refused(&self) -> bool {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
+    }
     fn already_sent(
         &self,
         _: &str,

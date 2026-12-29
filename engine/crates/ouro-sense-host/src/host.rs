@@ -47,9 +47,9 @@ use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
     ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
-    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, PauseParams,
-    ReactionParams, RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle,
-    code, method,
+    HealthReport, HeartbeatAnswer, InboundAck, InboundParams, OutboundKind, OutboundParams,
+    PauseParams, ReactionParams, RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction,
+    UiFact, UiStyle, code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1152,6 +1152,11 @@ impl Host {
 
     pub fn health(&self, sense_id: &str) -> Option<HealthReport> {
         lock(&self.inner.health).get(sense_id).cloned()
+    }
+
+    /// Whether the model's provider refuses the agent's sign-in ([`TurnRunner::model_refused`]).
+    pub fn model_refused(&self) -> bool {
+        self.inner.runner.model_refused()
     }
 
     pub fn is_connected(&self, sense_id: &str) -> bool {
@@ -2437,7 +2442,11 @@ impl Host {
                     }
                     drop(links);
                     // Tells the plugin this daemon still runs: a frozen one keeps its socket open.
-                    let _ = link.notify(method::HEALTH, &SenseLink::blank_meta());
+                    let answer = HeartbeatAnswer {
+                        meta: SenseLink::blank_meta(),
+                        model_login_rejected: self.model_refused(),
+                    };
+                    let _ = link.notify(method::HEALTH, &answer);
                 }
                 method::ACTION_RESULT => {
                     if let Ok(result) = serde_json::from_value::<ActionResult>(params) {

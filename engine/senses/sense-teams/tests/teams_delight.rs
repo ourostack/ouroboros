@@ -157,10 +157,12 @@ fn health_reports_the_link_routes_last_inbound_and_redacted_rejections() {
             "last_inbound_ms",
             "last_success_ms",
             "last_webhook_rejection",
+            "model_login_rejected",
             "ok",
             "persisted_routes",
             "probes",
             "rejected_webhooks",
+            "teams_ok",
         ]
     );
     assert_eq!(first.body["app_id"], APP_ID);
@@ -414,10 +416,34 @@ fn a_recorded_rejection_keeps_no_query_and_no_secret() {
     assert_eq!(snapshot.last_webhook_rejection, Some(blank));
 
     // `ok` needs both a healthy sender and a live host link.
-    assert!(HealthReport::new(snapshot.clone(), true, 3).ok);
-    let down = HealthReport::new(snapshot, false, 3);
+    assert!(HealthReport::new(snapshot.clone(), true, false, 3).ok);
+    let down = HealthReport::new(snapshot.clone(), false, false, 3);
     assert!(!down.ok && !down.connected);
     assert_eq!(down.persisted_routes, 3);
+    // Teams itself works while the model refuses the sign-in, and nobody is answered.
+    let refused = HealthReport::new(snapshot, true, true, 3);
+    assert!(!refused.ok && refused.connected && refused.teams_ok);
+}
+
+#[test]
+fn health_is_503_while_the_host_says_the_model_refuses_the_sign_in() {
+    let s = stack();
+    for refused in [true, false] {
+        let answer = json!({"model_login_rejected": refused});
+        assert!(s.host.push("sense.health", &answer, None));
+        let deadline = std::time::Instant::now() + T;
+        let mut report = health(s.addr);
+        while report.body["model_login_rejected"] != refused {
+            assert!(std::time::Instant::now() < deadline, "{}", report.body);
+            std::thread::sleep(Duration::from_millis(10));
+            report = health(s.addr);
+        }
+        assert_eq!(report.status, if refused { 503 } else { 200 });
+        assert_eq!(report.body["ok"], !refused);
+        assert_eq!(report.body["connected"], true);
+        assert_eq!(report.body["teams_ok"], true);
+    }
+    s.sense.stop();
 }
 
 // ---------------------------------------------------------------------------------------------
