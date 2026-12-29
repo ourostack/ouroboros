@@ -6,4 +6,4 @@ Reopening a closed ask in the CLI labels unfinished steps and saved next actions
 
 A saved discussion now explicitly says there is no go to start work, instead of only saying nothing has started. The board, lookup and details share that decision; existing approval and readiness rules are unchanged.
 
-Open, sourced discussions now distinguish answering the question from starting the proposed work. The saved-ask comparison separates blank replies, deliberate rest, legacy silence and other control outcomes, and checks delivery to an in-memory recipient through the real sense host without sending anything real.
+Open, sourced discussions now distinguish answering the question from starting the proposed work. The rest tool makes clear that its reason is not a delivered reply: answer an exploratory question or report a result rather than ending quietly. The saved-ask comparison separates blank replies, deliberate rest, legacy silence and other control outcomes, and checks delivery to an in-memory recipient through the real sense host without sending anything real.
