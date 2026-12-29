@@ -270,7 +270,10 @@ describe("tool loop guard", () => {
   it.each([
     ["in a sentence", (n: number) => `No guests found for "word \\"${n}\\""`],
     ["in JSON", (n: number) => JSON.stringify({ query: `word "${n}"`, results: [] })],
-    ["under a name of its own", (n: number) => `No guests found for "word \\"${n}\\""`, "name"],
+    ...[
+      (n: string) => `No guests found for "${n}"`, (n: string) => `No guest named "${n}"`, (n: string) => `no guests for ${n}`, (n: string) => `Nothing matched "${n}"`,
+      (n: string) => `Could not find ${n}`, (n: string) => `Couldn't find ${n}`, (n: string) => JSON.stringify({ name: n, guests: [] }), (n: string) => JSON.stringify({ name: n, total: 0 }),
+    ].map((says) => [`under a name of its own: ${says("x")}`, (n: number) => says(`word "${n}"`), "name"] as const),
   ])("ends a search whose empty answer repeats its words %s", async (_kind, answer, name = "query") => {
     const { NOTHING_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
     const state = createToolLoopState()
@@ -288,6 +291,11 @@ describe("tool loop guard", () => {
     ["printf", (n: number) => `printf '%s\\n' "look ${n}"; gh pr checks 12`, (n: number) => `look ${n}\npending`],
     ["a time in its own format", (n: number) => `date "+%d %b, %H.%M"; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `29 Dec, 10.${10 + n % 50}\npending`],
     ["a bare time", (n: number) => `date +%H%M%S; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `1000${10 + n}\npending`],
+    ["an ISO time", (n: number) => `date -Iseconds; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `2027-01-01T10:00:${10 + n}+00:00\npending`],
+    ["a time without its zeros", (n: number) => `date +%-H:%M:%S; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `9:00:${10 + n}\npending`],
+    ["a time in milliseconds", (n: number) => `date +%s%3N; gh pr checks ${n % 2 ? 12 : "12 "}`, (n: number) => `1800000000${100 + n}\npending`],
+    ["a variable", (n: number) => `N=${n}; echo "look $N"; gh pr checks 1`, (n: number) => `look ${n}\npending`],
+    ["a time in backticks", (n: number) => `echo "look ${n} at \`date\`"; gh pr checks 1`, (n: number) => `look ${n} at Fri Jan  1 10:00:${10 + n} UTC 2027\npending`],
   ])("ends shell checks headed by %s", async (_kind, command, answer) => {
     const { NOTHING_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
     const state = createToolLoopState()
@@ -315,11 +323,22 @@ describe("tool loop guard", () => {
     ["counts down beside the time", "date; ls queue | wc -l", (n: number) => `Fri Jan  1 10:00:01 UTC 2027\n${90 - n}`],
     ["counts down beside a bare time", "ls queue | wc -l; date +%s", (n: number) => `${90 - n}\n1${800000000 + n}`],
     ["counts commits by date", "git log --date=short --oneline | wc -l", (n: number) => `${n}`],
+    ["counts up beside the day", "date +%d; ls queue | wc -l", (n: number) => `29\n${11 + n}`],
+    ["sees a file change", "date +%s; stat -f %m out", (n: number) => `1800000${100 + n}\n1700000${100 + n}`],
+    ["reads a log that grows", "date; tail -1 log", (n: number) => `Fri Jan  1 10:00:01 UTC 2027\n09:00:${10 + n} tick`],
+    ["prints a time in a way not known here", "date +%c%M", (n: number) => `Fri ${10 + n}`],
     ["reads when a file last changed", "date -r build.log", (n: number) => `Fri Jan  1 10:00:${10 + n} UTC 2027`],
   ])("keeps going while a shell check %s", async (_kind, command, answer) => {
     const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
     const state = createToolLoopState()
     expect(Array.from({ length: 30 }, (_, n) => recordToolOutcome(state, "shell", { command }, answer(n), true, false)).every(Boolean)).toBe(true)
+  })
+
+  it("reads a long answer without spaces at once, whatever time was asked for", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const from = Date.now()
+    recordToolOutcome(createToolLoopState(), "shell", { command: "date +%A%B%a%b%d%M; cat bundle.min.js" }, "Abcdefgh".repeat(20_000), true, false)
+    expect(Date.now() - from).toBeLessThan(5_000)
   })
 
   it.each([
