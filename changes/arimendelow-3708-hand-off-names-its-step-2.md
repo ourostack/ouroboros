@@ -1,0 +1,1 @@
+A job handed off with `hand_off` that opens with `Promise-Step: id#number` now shows on the now board as the work doing that step. Before, the step showed as `nobody linked` while the job ran, so an agent could start the same work twice.
