@@ -240,10 +240,11 @@ fn bluebubbles(services: Value, formatted_status: u16) -> (IMessageHandler, Call
             };
             let path = req.url().split('?').next().unwrap_or_default().to_string();
             log.lock().unwrap().push((path, body.clone()));
-            let reply = json!({"status": status, "data": {"guid": format!("m-{}", log.lock().unwrap().len()), "participants": people,
-                "chatGuid":body["chatGuid"], "tempGuid":body["tempGuid"],
-                "isFromMe":true, "isSent":status != 400,
-                "error": if status == 500 { 33 } else { 0 }}});
+            let reply = json!({"status": status, "data": if status == 200 { json!({
+                "guid": format!("m-{}", log.lock().unwrap().len()), "participants": people,
+                "chats": [{"guid": body["chatGuid"]}], "text": body["message"],
+                "isFromMe": true, "isDelivered": false, "error": 0
+            }) } else { Value::Null }});
             let _ = req.respond(
                 tiny_http::Response::from_string(reply.to_string()).with_status_code(status),
             );
@@ -337,13 +338,20 @@ fn an_unformatted_message_asks_nothing_extra_of_the_server() {
 }
 
 #[test]
-fn a_server_that_refuses_formatting_still_delivers_the_words_once() {
+fn an_error_without_a_message_does_not_retry_formatted_text() {
     let chat = "iMessage;-;+15550100123";
     let (handler, calls) = bluebubbles(json!([]), 400);
-    handler.outbound(message(chat, "**Yes**")).unwrap();
+    assert!(handler.outbound(message(chat, "**Yes**")).is_err());
     let sends = sent(&calls);
-    assert_eq!(sends.len(), 2);
-    assert_eq!(sends[1], ("Yes".to_string(), Value::Null));
+    assert_eq!(sends.len(), 1);
+    assert_eq!(
+        handler
+            .recover_outbound(message(chat, "**Yes**"))
+            .unwrap_err()
+            .code,
+        ouro_sense_sdk::code::UNCONFIRMED
+    );
+    assert_eq!(sent(&calls).len(), 1);
 
     // A failure that can pass may have sent it: the host's retry decides, not a second send.
     let (handler, calls) = bluebubbles(json!([]), 500);

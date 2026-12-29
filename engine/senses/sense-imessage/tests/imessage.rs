@@ -1736,8 +1736,9 @@ fn a_part_refused_again_does_not_hide_the_one_that_went() {
     };
     let refused = |key: &str| {
         let body = json!({"status": 500, "error": {"message": "Message failed to send!"},
-            "data": {"guid": "g", "error": 22, "chatGuid": chat, "isFromMe": true, "isSent": false,
-                "tempGuid": format!("ouro:{key}:0")}});
+            "data": {"guid": "g", "error": 22, "chats": [{"guid": chat}], "isFromMe": true,
+                "text": if key == "alone" { "hi".to_string() } else { "a".repeat(1_500) },
+                "dateDelivered": null, "dateRead": null, "isDelivered": false}});
         ScriptedReply::Status(500, body.to_string())
     };
     let (bb, _) = start_scripted_bb(vec![
