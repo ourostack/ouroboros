@@ -363,6 +363,11 @@ export interface ToolDefinition {
   mcpServer?: string;
   mcpBinding?: McpToolBinding;
   /**
+   * For an MCP tool whose server or name says it only looks things up. It decides only whether a repeated call counts as
+   * getting somewhere, never what the tool may do: the server's word isn't trusted for that, so `riskProfile` stays as it is.
+   */
+  looksUp?: true;
+  /**
    * The tool's own admission check. The dispatcher calls it after the arguments pass the advertised schema and before
    * relationship authorization and the handler, and a throw rejects the call before the handler, with the error's message.
    */

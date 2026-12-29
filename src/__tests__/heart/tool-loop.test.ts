@@ -241,6 +241,41 @@ describe("tool loop guard", () => {
     expect([edit(), edit("/a"), edit("/b"), edit("/a")]).toEqual([true, true, true, false])
   })
 
+  it("counts another agent's new words as progress, not new ids, times, wordings or a longer history of the same words", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    let asked = 0
+    const history: unknown[] = []
+    const ask = (friend: string, reply: string, status: Record<string, unknown> = {}, more: Record<string, unknown> = {}) => {
+      history.push({ role: "ROLE_USER", messageId: `ask-${++asked}`, parts: [{ text: `any news? ${asked}` }] }, { role: "agent", messageId: `reply-${asked}`, parts: [{ text: reply }] })
+      const task = JSON.stringify({ id: `task-${asked}`, status: { state: "TASK_STATE_COMPLETED", timestamp: `2027-01-01T00:00:0${asked}Z`, ...status }, history, ...more })
+      return recordToolOutcome(state, "a2a_send_message", { friend_id: friend, message: `any news? ${asked}` }, "[cut to fit]", true, true, false, task)
+    }
+    expect([ask("robin", "not yet"), ask("robin", "not yet"), ask("robin", "it's done"), ask("robin", "it's done")]).toEqual([true, false, true, false])
+    expect(ask("robin", "it's done", { message: { role: "ROLE_AGENT", parts: [{ text: "one question" }] } })).toBe(true)
+    expect(ask("robin", "it's done", {}, { artifacts: [{ artifactId: "a", parts: [{ text: "the plan" }] }] })).toBe(true)
+    expect(ask("sky", "it's done")).toBe(true)
+    const sealed = (n: number) => recordToolOutcome(state, "a2a_send_message", { friend_id: "wren", message: `hello ${n}` }, "sealed message delivered to Wren", true)
+    expect([sealed(1), sealed(2)]).toEqual([true, false])
+  })
+
+  it("tells what a shell check found from its own headings, the time and how long ago it was", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    const look = (command: string, answer: string) => recordToolOutcome(state, "shell", { command }, answer, true, false)
+    expect(look("gh run view 1 # first", "started about 3 minutes ago\nqueued")).toBe(true)
+    expect(look("gh run view 1 # second", "started about 4 minutes ago\nqueued")).toBe(false)
+    expect(look("gh run view 1 # third", "started about 5 minutes ago\ncompleted")).toBe(true)
+    // An echoed word takes away its own line only, so the same word from the check still counts.
+    expect(look("gh run view 2; echo completed", "queued\ncompleted")).toBe(true)
+    expect(look("gh run view 2; echo completed", "completed\ncompleted")).toBe(true)
+    expect(look("date; gh run view 3", "Fri Jan  1 10:00:01 UTC 2027\nrunning")).toBe(true)
+    expect(look("date; gh run view 3", "Fri Jan  1 10:00:31 UTC 2027\nrunning")).toBe(false)
+    // Without `date`, a time is part of the answer.
+    expect(look("cat next-train", "10:00")).toBe(true)
+    expect(look("cat next-train", "10:30")).toBe(true)
+  })
+
   it("counts a message as progress once for each person it goes to, whatever it says", async () => {
     const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
 

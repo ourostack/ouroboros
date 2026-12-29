@@ -1,6 +1,8 @@
 import * as crypto from "crypto"
 
+import type { A2AMessage, A2ATask } from "../a2a/types"
 import { emitNervesEvent } from "../nerves/runtime"
+import { shellWithoutComments } from "../repertoire/guardrails"
 
 export type ToolLoopDetectorKind =
   | "generic_repeat"
@@ -28,7 +30,7 @@ export interface ToolLoopState {
   history: ToolLoopRecord[]
   /** Every call that worked this turn, so one that repeats a call from long ago is still known as a repeat. A message counts by who gets it. */
   askedHashes: Set<string>
-  /** Every result each tool gave this turn. */
+  /** What each tool's answers said this turn. */
   outcomeHashes: Set<string>
   /** New lookups in a row that gave an answer their tool had already given this turn. */
   nothingNew: number
@@ -93,6 +95,38 @@ function normalizeOutcome(result: string, success: boolean): Record<string, unkn
     // mail_index_refresh stamps each answer with the time; that alone is no news.
     result: result.replace(/^indexed at: .*$/m, "").replace(/\s+/g, " ").trim(),
   }
+}
+
+/** What another agent said in its answer. The rest of a task (its id, its times, our own words handed back) is new each time and says nothing, and a history that grows by the same words says nothing new. */
+function agentSaid(answer: string): unknown {
+  try {
+    const task = JSON.parse(answer) as A2ATask
+    const said = (message?: A2AMessage) => message && !/user$/i.test(message.role) ? message.parts : []
+    return { state: task.status.state, said: [...new Set([...task.history.flatMap(said), ...said(task.status.message)].map(stableStringify))], made: (task.artifacts ?? []).map((artifact) => artifact.parts) }
+  } catch {
+    // A sealed message's receipt, or a refusal, is plain text.
+    return answer
+  }
+}
+
+/** A shell answer without what its own command put there: the headings it echoes, and the time when it asks for one. Ages ("5 minutes ago") only say that time passed. */
+function shellSaid(command: string, answer: string): string {
+  const lines = answer.split("\n").map((line) => line.trim())
+  for (const [, , quoted, bare] of command.matchAll(/\b(?:echo|printf)\s+(?:(["'])(.*?)\1|([^\s;&|"'][^;&|"'\n]*))/g)) {
+    const at = lines.indexOf((quoted ?? bare)!.replace(/\\n$/, "").trim())
+    if (at >= 0) lines.splice(at, 1)
+  }
+  const said = lines.join("\n").replace(/\b(?:an?|\d+) (?:second|minute|hour|day)s? ago\b/g, "")
+  return /\bdate\b/.test(command) ? said.replace(/\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?|\b1\d{9}\b/g, "") : said
+}
+
+/** What an answer says, without what is new in it every time whether or not anything happened. */
+function whatItSays(toolName: string, args: Record<string, string>, shown: string, full: string): unknown {
+  if (toolName === "a2a_send_message" || toolName === "a2a_get_task") return agentSaid(full)
+  if (toolName === "shell") return shellSaid(String(args.command), shown)
+  // Each look at a terminal is stamped with the time of the look.
+  if (toolName === "shepherd_overview") return full.replace(/("currentScreen":\s*\{\s*"at":\s*)"[^"]*"/g, "$1\"\"")
+  return shown
 }
 
 function isKnownPollTool(toolName: string, args: Record<string, string>): boolean {
@@ -210,10 +244,18 @@ const ADDRESSED_BY: Record<string, readonly string[]> = {
   report_failure: [],
 }
 
+/**
+ * What makes a message to another agent a new one: who gets it. Unlike a person, it can answer in the same call, so a
+ * message in new words still gets somewhere when its answer is new.
+ */
+const ANSWERED_BY: Record<string, string> = { a2a_send_message: "friend_id", coding_send_input: "sessionId" }
+
 function askedFor(toolName: string, args: Record<string, string>): Record<string, unknown> {
   const addressed = ADDRESSED_BY[toolName]
-  // How long it waited first doesn't make a shell command another command.
-  if (toolName === "shell") return { toolName, command: String(args.command).replace(/\bsleep\s+[\d.]+[smhd]?\s*(?:;|&&)?\s*/g, ""), cwd: args.cwd ?? "" }
+  const answeredBy = ANSWERED_BY[toolName]
+  // How long it waited first, or a comment, doesn't make a shell command another command.
+  if (toolName === "shell") return { toolName, command: shellWithoutComments(String(args.command)).replace(/\bsleep\s+[\d.]+[smhd]?\s*(?:;|&&)?\s*/g, ""), cwd: args.cwd ?? "" }
+  if (answeredBy) return { toolName, to: args[answeredBy] }
   if (addressed) return { toolName, to: addressed.map((name) => args[name] ?? "") }
   // A reason says why it asks, so another wording of it asks for the same thing.
   const { reason: _reason, ...asked } = args
@@ -226,6 +268,7 @@ function askedFor(toolName: string, args: Record<string, string>): Record<string
  * - so does a new call that changes something;
  * - a new lookup with an old answer (a search that finds nothing again) does until NOTHING_NEW_LIMIT of them come in a row;
  * - an answer that says the call failed is never something new, however it is worded, so it counts as an old one;
+ * - what only looks new (a time, our own words handed back, another wording for the same agent) is not;
  * - a failed call, and one that repeats both an earlier call and an earlier result, does not.
  */
 export function recordToolOutcome(
@@ -236,10 +279,13 @@ export function recordToolOutcome(
   success: boolean,
   changesState = true,
   saysItFailed = false,
+  /** The whole answer, when `result` is what the model was shown of it. */
+  fullResult = result,
 ): boolean {
   const callHash = digest(normalizeArgs(toolName, args))
   const outcomeHash = digest(normalizeOutcome(result, success))
-  const outcomeKey = `${toolName}:${outcomeHash}`
+  const says = whatItSays(toolName, args, result, fullResult)
+  const outcomeKey = `${toolName}:${digest(normalizeOutcome(typeof says === "string" ? says : stableStringify(says), success))}`
   // Kept apart, so the retry that works after an answer that says it failed is still a new call.
   const askedHash = `${saysItFailed ? "failed:" : ""}${digest(askedFor(toolName, args))}`
   const newCall = !state.askedHashes.has(askedHash)

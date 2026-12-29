@@ -2160,3 +2160,38 @@ describe("the sync key is closed to the read-only file tools; git in the bundle 
     expect(guardInvocation("read_file", { path: path.join(tmp, "loop") }, { readPaths: new Set() })).toEqual({ allowed: false, reason: "that path is protected — i can't read it." })
   })
 })
+
+describe("shell commands that only look, for what counts as progress", () => {
+  it.each([
+    "gh pr checks 12", "gh -R sample/repo run view 7 --json jobs --jq '.jobs[] | select(.x > 1)'", "gh search issues \"a && b\"",
+    "gh api repos/sample/repo/pulls/1", "gh api -X GET search/issues -f q=x", "gh api graphql -f query='query { viewer { login } }'",
+    "curl -sSfL https://example.com", "curl -s -o /dev/null -w '%{http_code}' https://example.com", "curl -XGET https://example.com", "curl --request HEAD https://example.com",
+    "for i in 1 2; do sleep 5; ps aux | grep build; done", "until test -f /tmp/done; do sleep 1; done", "timeout 30 gh run watch 7",
+    "STATE=$(gh pr view 1 --json state --jq .state); echo \"$STATE\"", "echo $(date +$(cat fmt))", "npm view sample version 2>/dev/null", "git fetch origin && git rev-parse origin/main",
+    "/usr/bin/lsof -i :80 2>&1 | head", "cat notes # > not a write", "grep it\\'s notes", "ouro-v2 doctor", "FOO=1", "time cat notes", "grep x notes \\",
+  ])("sees that %s only looks", async (command) => {
+    const { shellCommandLooksUp } = await import("../../repertoire/guardrails")
+    expect(shellCommandLooksUp(command)).toBe(true)
+  })
+
+  it.each([
+    "gh pr merge 12", "gh api -X POST repos/sample/repo/issues", "gh api --method=DELETE repos/sample/repo", "gh api repos/sample/repo/issues -f title=x", "gh api graphql -f query='mutation { x }'",
+    "curl -d a=b https://example.com", "curl -X POST https://example.com", "curl -o page https://example.com", "curl https://example.com -X",
+    "for i in 1 2; do rm $i; done", "timeout rm notes", "echo $(rm notes)", "echo `rm notes`", "echo hi > notes", "ps aux | tee notes", "find . -delete", "npm install", "git push", "books library remove 4",
+  ])("sees that %s may change something", async (command) => {
+    const { shellCommandLooksUp } = await import("../../repertoire/guardrails")
+    expect(shellCommandLooksUp(command)).toBe(false)
+  })
+
+  it("leaves what counts as a plain read for permission as it was", async () => {
+    const { shellCommandOnlyReads } = await import("../../repertoire/guardrails")
+    expect(["gh pr checks 12", "ps aux", "curl https://example.com", "STATE=$(cat a)"].map(shellCommandOnlyReads)).toEqual([false, false, false, false])
+  })
+
+  it("takes comments off a command, but not a # in quotes, in a word or in text handed over", async () => {
+    const { shellWithoutComments } = await import("../../repertoire/guardrails")
+    expect(shellWithoutComments("gh pr checks 12 # look 2")).toBe("gh pr checks 12")
+    expect(shellWithoutComments("# first\nls # second\npwd")).toBe("ls \npwd")
+    for (const whole of ["echo '# kept' \"# too\"", "echo a#b $#", "cat <<X\n# kept\nX"]) expect(shellWithoutComments(whole)).toBe(whole)
+  })
+})
