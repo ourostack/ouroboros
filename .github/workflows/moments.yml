@@ -195,7 +195,7 @@ jobs:
       # Match the existing moments lane's model-account rate-limit allowance.
       max-parallel: 2
       matrix:
-        kind: [ask, three, ordinary, coding]
+        kind: [ask, card, three, ordinary, coding]
         version: [before, after]
     steps:
       - uses: actions/checkout@v6

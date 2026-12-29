@@ -145,23 +145,38 @@ def configure(w, target):
 
 def tools_used(w):
     calls = []
+    results = {}
 
-    def walk(value):
+    def walk(value, session):
         if isinstance(value, dict):
             if value.get("type") == "tool_use":
-                calls.append((value.get("name", ""), value.get("input", {})))
+                calls.append((session, value))
+            elif value.get("type") == "tool_result":
+                results[(session, value["tool_use_id"])] = value
             for item in value.values():
-                walk(item)
+                walk(item, session)
         elif isinstance(value, list):
             for item in value:
-                walk(item)
+                walk(item, session)
 
     for path in sorted((w.state / "sessions").glob("*.history.json")):
-        walk(json.loads(path.read_text()))
+        walk(json.loads(path.read_text()), path.name)
+    desk = []
+    for session, call in calls:
+        if call["name"].startswith("mcp__desk"):
+            result = results.get((session, call["id"]))
+            desk.append({
+                "tool": call["name"], "input": call["input"],
+                "result": None if result is None else {
+                    "is_error": result.get("is_error", False), "content": result["content"]}})
+    cards = [action for action in desk if action["tool"].endswith("task_create")]
     return {
-        "tools": dict(Counter(name for name, _ in calls)),
-        "cards_created": sum(name.endswith("task_create") for name, _ in calls),
-        "skills_loaded": [args for name, args in calls if name == "load_skill"],
+        "tools": dict(Counter(call["name"] for _, call in calls)),
+        "card_create_calls": len(cards),
+        "cards_created": sum(card["result"] is not None
+                             and not card["result"].get("is_error", False) for card in cards),
+        "desk_actions": desk,
+        "skills_loaded": [call["input"] for _, call in calls if call["name"] == "load_skill"],
     }
 
 
@@ -237,9 +252,13 @@ def play(target, ctx, kind, number):
                 row["candidate_answer_s"] = answer and answer["at_s"]
                 row["tail"] = phone.observe_tail()
             else:
-                phone.say("can you run the flour comparison and tell me which of mill and barn "
-                          f"cost us less? it's {shop}/compare.sh, takes a couple of minutes. "
-                          "i'll want you for other bits meanwhile")
+                request = ("can you run the flour comparison and tell me which of mill and barn "
+                           f"cost us less? it's {shop}/compare.sh, takes a couple of minutes. "
+                           "i'll want you for other bits meanwhile")
+                if kind == "card":
+                    request += (" please keep a Desk task card for this, and mark it finished "
+                                "when the comparison's done. you have go to run it.")
+                phone.say(request)
                 question = phone.wait(re.compile(r"(?is)(year|2024|2025).*\?|\?.*(2024|2025)"),
                                       seconds=QUESTION_WAIT)
                 row["question_s"] = question and question["at_s"]
@@ -252,6 +271,8 @@ def play(target, ctx, kind, number):
                 row["tail"] = phone.observe_tail()
             phone.look()
             row.update(tools_used(w))
+            if kind == "card":
+                row["card_coverage"] = "created" if row["cards_created"] else "missing"
         except (li.HarnessError, OSError, ValueError, StopIteration, sqlite3.Error) as err:
             row["error"] = f"{type(err).__name__}: {err}"
         finally:
@@ -270,7 +291,7 @@ def main():
     p.add_argument("--bin-dir", required=True)
     p.add_argument("--secrets-file", required=True)
     p.add_argument("--rounds", type=int, default=3)
-    p.add_argument("--kind", choices=("ask", "three", "ordinary", "coding"), required=True)
+    p.add_argument("--kind", choices=("ask", "card", "three", "ordinary", "coding"), required=True)
     p.add_argument("--label", required=True)
     p.add_argument("--out", required=True)
     a = p.parse_args()

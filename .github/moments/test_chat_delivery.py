@@ -130,6 +130,24 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(len(shown), 22)
         self.assertEqual(shown[-1]["text"], late)
 
+    def test_card_counts_require_successful_results_from_the_same_session(self):
+        create = lambda id: {"type": "tool_use", "id": id, "name": "mcp__desk__task_create",
+                             "input": {"title": "Synthetic flour comparison"}}
+        result = lambda id, failed: {"type": "tool_result", "tool_use_id": id,
+                                    "is_error": failed, "content": "synthetic result"}
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            (state / "sessions").mkdir()
+            (state / "sessions/first.history.json").write_text(json.dumps([
+                {"content": [create("ok"), create("failed"), create("pending")]},
+                {"content": [result("ok", False), result("failed", True)]}]))
+            (state / "sessions/second.history.json").write_text(json.dumps([
+                {"content": [create("ok"), result("ok", True)]}]))
+            used = trial.tools_used(SimpleNamespace(state=state))
+        self.assertEqual(used["card_create_calls"], 4)
+        self.assertEqual(used["cards_created"], 1)
+        self.assertIsNone(used["desk_actions"][2]["result"])
+
 
 if __name__ == "__main__":
     unittest.main()
