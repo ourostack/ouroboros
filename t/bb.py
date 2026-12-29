@@ -30,6 +30,9 @@ class B(lived.BlueBubblesMock):
             return h.send_json(200, {"status": 200, "message": "Success", "data": {"private_api": C["private"], "helper_connected": C["private"], "server_version": "1.9.9", "os_version": "26.0", "proxy_service": "dynamic-dns", "detected_icloud": "agent@example.test" if C["signed"] else None, "detected_imessage": "agent@example.test" if C["signed"] else None}})
         if p == "/api/v1/icloud/account" and ok and not C["signed"]: return h.send_json(200, {"status": 200, "message": "Success", "data": {"apple_id": None, "account_name": None, "active_alias": None, "login_status_message": "Signed out", "vetted_aliases": []}})
         if p == "/api/v1/icloud/account" and ok: return h.send_json(200, {"status": 200, "message": "Success", "data": {"apple_id": "agent@example.test", "account_name": "Made Up", "active_alias": "agent@example.test", "login_status_message": "Connected", "sms_forwarding_capable": False, "sms_forwarding_enabled": False, "vetted_aliases": [{"Alias": "agent@example.test", "Status": 3}]}})
+        if p == "/api/v1/message/query" and ok:
+            ask = json.loads(lived.read_request_body(h) or b"{}")
+            return h.send_json(200, {"status": 200, "message": "Success", "data": [], "metadata": {"offset": 0, "limit": ask.get("limit", 100), "total": 0, "count": 0}})
         if p == "/api/v1/ping" and ok: return h.send_json(200, {"status": 200, "message": "Ping received!", "data": "pong"})
         return super().handle(h, m)
 B("right-password").start(); print("bluebubbles up", flush=True); threading.Event().wait()

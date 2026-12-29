@@ -6,7 +6,7 @@ if [ "$1" = fix ]; then
 fi
 A=im4758; bundle $A; cred $A; run ouro up --agent $A | tail -1
 bb() { perl -MPOSIX -e 'setsid; exec @ARGV' python3 t/bb.py 1234 >../w/bb.out 2>&1 &
-  for i in $(seq 1 40); do curl -s -m 2 http://127.0.0.1:1234/_hooks >/dev/null && { echo "stand-in up"; return; }; sleep 1; done
+  for i in $(seq 1 40); do curl -s -m 2 http://127.0.0.1:1234/_hooks >/dev/null && { echo "stand-in up"; curl -s -m 5 -X POST -H 'Content-Type: application/json' -d '{"limit":1}' 'http://127.0.0.1:1234/api/v1/message/query?password=right-password'; echo; return; }; sleep 1; done
   echo "stand-in never came up"; cat ../w/bb.out; exit 1; }
 doc() { echo "=== $1"; run ouro doctor --agent $A > ../w/doc.txt; grep -i 'imessage\|bluebubbles\|^\[exit' ../w/doc.txt; }
 bb; printf right-password | T=150 run ouro connect imessage --agent $A --api-key-file /dev/stdin || exit 1
