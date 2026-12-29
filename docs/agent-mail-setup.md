@@ -213,7 +213,7 @@ Do not enable autonomous native-agent sending without final explicit human confi
 
 Before calling an Agent Mail rollout complete for an agent, verify these paths:
 
-1. Send and receive agent mail through Screener: unknown sender enters Screener, family authorizes allow/discard, future sender policy behaves correctly, and discarded mail remains recoverable.
+1. Send and receive agent mail through Screener: mail from an address nobody has let in enters Screener, a friend's included, family authorizes allow/discard, future sender policy behaves correctly, and discarded mail remains recoverable.
 2. React to mail through another sense, for example text the family member on iMessage after an email decision.
 3. Audit the whole story with the mail tools: inbound, Screener decisions, outbound draft/send records, and access logs.
 
