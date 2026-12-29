@@ -5615,13 +5615,52 @@ fn a_copy_that_takes_over_a_turn_gets_the_receipt_of_what_it_had_sent_elsewhere(
     w.pass(MINUTE, &up);
     // Another message there is another call, and is told of the first.
     let said = until_sent(&w, &up, send(&third, "message-2")).unwrap_err();
-    assert!(said.contains("may already have sent"), "{said}");
-    let receipt = until_sent(&w, &up, send(&third, "message-1")).unwrap();
+    assert!(said.contains("not sent yet: your copy on studio"), "{said}");
+    // The remote is out of reach when it first looks.
+    let (remote, away) = (
+        w.dir.path().join("remote.git"),
+        w.dir.path().join("away.git"),
+    );
+    move_dir(&remote, &away);
+    let again = send(&third, "message-1");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!again.is_finished(), "{:?}", again.join());
+    move_dir(&away, &remote);
+    let receipt = until_sent(&w, &up, again).unwrap();
     assert_eq!(
         (&receipt["delivered"], &receipt["via"]),
         (&json!(true), &json!("mini"))
     );
     assert_eq!(*teams.sent.lock().unwrap(), ["ready"]);
+}
+
+/// A machine sends to a guest itself and dies. The one that takes over its turn has to go through
+/// a third, where nothing knows of that send.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_takes_over_a_turn_is_told_of_what_it_had_sent_directly() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let teams = w.teams_on(&first);
+    w.pass(MINUTE, &[&first, &second]);
+    let send = |copy: &Copy| {
+        let daemon = Arc::clone(&copy.daemon);
+        let input = json!({"sense": "teams", "conversation_id": "guest-01", "text": "ready"});
+        std::thread::spawn(move || tool_for(&daemon, "message-1", "send_message", &input))
+    };
+    until_sent(&w, &[&first, &second], send(&first)).unwrap();
+    w.pass(MINUTE, &[&first, &second]);
+    assert_eq!(sent_by(&teams), 1);
+    teams.sense.shutdown();
+    drop(first);
+    let there = w.teams_on(&second);
+    w.bundle("air");
+    let third = w.start("air");
+    let up = [&second, &third];
+    w.pass(MINUTE, &up);
+    let said = until_sent(&w, &up, send(&third)).unwrap_err();
+    assert!(said.contains("already sent this"), "{said}");
+    assert_eq!(sent_by(&there), 0);
 }
 
 /// `send_message` with two files from `from`, on a thread of its own.

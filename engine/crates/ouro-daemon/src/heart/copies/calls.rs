@@ -1120,13 +1120,21 @@ impl Copies {
     }
 
     /// Whether the call `key` of `session` was left for another machine and is still there to ask
-    /// about. When the remote can't be asked it may be, and [`Self::send_through_another`], which
-    /// looks again, sends nothing until it can tell.
-    pub(crate) fn was_left(&self, session: &str, key: &str, cancel: &CancelToken) -> bool {
-        !matches!(
-            self.left_before(&call_id(session, key), false, cancel),
-            Ok(None)
-        )
+    /// about. Fails when the remote can't be asked for as long as a call waits.
+    pub(crate) fn was_left(
+        &self,
+        session: &str,
+        key: &str,
+        cancel: &CancelToken,
+    ) -> Result<bool, String> {
+        let _within = cancel.within(Duration::from_millis(WAIT) + GIT_LIMIT);
+        let left = self.left_before(&call_id(session, key), true, cancel);
+        left.map(|left| left.is_some()).map_err(|why| {
+            format!(
+                "not sent now: another of your copies may already have sent this, and the git \
+                 remote can't be reached to see ({why}). Look in the chat before you send it again."
+            )
+        })
     }
 
     /// Whether a call waited as long as one does. The clock may be set back meanwhile.

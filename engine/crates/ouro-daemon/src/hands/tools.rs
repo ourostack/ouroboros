@@ -1181,7 +1181,9 @@ impl DaemonTools {
     }
 
     /// Refuses, once, a message to a chat where another copy already sent these words, or may
-    /// have sent something. Not when `answerable`: then this very call can still be asked about.
+    /// have sent something. Not when that was this very call, by its key, and it is `left` where
+    /// it can still be asked about.
+    #[allow(clippy::too_many_arguments)]
     fn not_sent_by_a_copy(
         &self,
         copies: &Copies,
@@ -1189,12 +1191,13 @@ impl DaemonTools {
         to: &Destination<'_>,
         text: &str,
         said: &str,
-        answerable: impl FnOnce() -> bool,
+        this: &str,
+        left: impl FnOnce() -> Result<bool, String>,
     ) -> Result<(), String> {
         let Some((key, note)) = copies.sent_elsewhere(to.sense, to.conversation_id, said) else {
             return Ok(());
         };
-        if answerable() {
+        if key == this && left()? {
             return Ok(());
         }
         let call = (
@@ -1279,9 +1282,9 @@ impl DaemonTools {
                 if let Some(copies) = told {
                     if !copies.announced(&idempotency_key) {
                         // A copy whose turn this one took over may have left this same call.
-                        let left = || copies.was_left(&ctx.session_id, &idempotency_key, cancel);
-                        let session = &ctx.session_id;
-                        self.not_sent_by_a_copy(copies, session, &to, text, &said, left)?;
+                        let (session, key) = (&ctx.session_id, &idempotency_key);
+                        let left = || copies.was_left(session, key, cancel);
+                        self.not_sent_by_a_copy(copies, session, &to, text, &said, key, left)?;
                     }
                     let from = &ctx.session_id;
                     // It logs why it couldn't, and the send goes anyway.
@@ -1355,7 +1358,8 @@ impl DaemonTools {
         }
         let copies = told;
         if let Some(copies) = copies.filter(|_| !tried) {
-            self.not_sent_by_a_copy(copies, &ctx.session_id, &to, text, &said, || false)?;
+            let (session, key) = (&ctx.session_id, &idempotency_key);
+            self.not_sent_by_a_copy(copies, session, &to, text, &said, key, || Ok(false))?;
         }
         {
             let content = sent_content(&to, text);
