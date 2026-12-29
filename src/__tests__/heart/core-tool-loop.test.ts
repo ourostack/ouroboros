@@ -2919,6 +2919,23 @@ describe("runAgent tool loop guard", () => {
       expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/iteration limit exhausted.*no way to report/) }), "terminal")
     })
 
+    it.each([
+      ["a turn with no tools", { tools: [], hardDisableTools: true }, /before tool execution/],
+      ["a last report", {}, /before the progress report settled/],
+    ])("leaves no text on screen when %s ends on a work call it can't make", async (_which, options, ending) => {
+      always((step) => makeStream([makeChunk("Let me look that up.", [{ index: 0, id: `call_${step}`, function: { name: "probe", arguments: JSON.stringify({ value: "same" }) } }])]))
+      let onScreen = ""
+      const callbacks = Object.assign(makeCallbacks(), {
+        onTextChunk: vi.fn((text: string) => { onScreen += text }),
+        onClearText: vi.fn(() => { onScreen = "" }),
+      })
+      const result = await runWith("cli", options, callbacks)
+      expect(callbacks.onTextChunk).toHaveBeenCalled()
+      expect(onScreen).toBe("")
+      expect(result.outcome).toBe("errored")
+      expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(ending) }), "terminal")
+    })
+
     it("takes a rest whose arguments were put right after the last report was turned down for them", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       always((step) => step <= MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : step === MAX_PROVIDER_ITERATIONS + 1 ? rawCall("rest", "null") : restCall("one probe done"))

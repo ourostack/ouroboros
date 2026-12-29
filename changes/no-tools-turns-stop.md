@@ -1,1 +1,1 @@
-When a turn ends because every closing call was turned down, the text of the last refused reply is cleared from a live-typing screen before the error appears.
+When a turn runs out of steps on a call that was turned down, the text it had been typing is cleared before the error appears. In the terminal app, a reply that was turned down no longer stays in the chat above the one that was accepted.
