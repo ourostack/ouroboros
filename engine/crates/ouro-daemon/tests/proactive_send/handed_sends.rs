@@ -1205,7 +1205,7 @@ fn a_refused_turn_leaves_the_chat_as_small_as_it_was() {
         let ask = format!("Read this: {}", "harbour ".repeat(long));
         let model = ScriptedModel::new(Box::new(move |_, _| Ok(reply(tokens))));
         turn(&world, "Anything new?", Trust::Family, &model);
-        let mut request = TurnRequest::new(CHAT, ask);
+        let mut request = TurnRequest::new(CHAT, &ask);
         request.inbound_key = Some(world.next_key("turn"));
         request.trust = Trust::Family;
         let refusing = ScriptedModel::new(Box::new(|_, step| match step {
