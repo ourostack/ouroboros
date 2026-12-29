@@ -206,14 +206,17 @@ export function materializeApprovalTerminal(input: {
       revision: messagesRevision(messages),
     }
   }
-  const content = input.record.state === "succeeded" || input.record.state === "failed"
-    ? input.record.result
+  const content = input.record.state === "failed" && input.record.result?.startsWith("[mcp error]")
+    ? `error: ${input.record.result}`
+    : input.record.state === "succeeded" || input.record.state === "failed"
+      ? input.record.result
     : APPROVAL_TERMINAL_TEXT[input.record.state]
   if (!content) throw new Error(`approval state ${input.record.state} cannot be materialized`)
   const resumeProvider = input.record.state === "succeeded" || input.record.state === "failed" || input.record.state === "denied"
   // A denial materialized before the stable code was added still counts as materialized.
   const exactPair = hasExactMaterializedApprovalPair(messages, input.checkpoint, input.record.toolCallId, content)
     || (input.record.state === "denied" && hasExactMaterializedApprovalPair(messages, input.checkpoint, input.record.toolCallId, content.replace(/^approval-denied: /, "")))
+    || (input.record.state === "failed" && !!input.record.result && hasExactMaterializedApprovalPair(messages, input.checkpoint, input.record.toolCallId, input.record.result))
   if (exactPair) {
     return {
       messages,
