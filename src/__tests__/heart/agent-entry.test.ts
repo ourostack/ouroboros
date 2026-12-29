@@ -112,15 +112,15 @@ describe("agent entrypoint", () => {
     argvSpy.mockRestore()
   })
 
-  it("ends its habits' commands before it exits, on a signal or when the daemon goes", async () => {
+  it("ends its commands before it exits, on a signal or when the daemon goes", async () => {
     vi.resetModules()
     mockWorkerModules()
     vi.doMock("../../nerves/cli-logging", () => ({ configureCliRuntimeLogger: vi.fn() }))
     vi.doMock("../../heart/runtime-credentials", () => runtimeCredentialMock())
     let ended!: () => void
-    const endHabitCommands = vi.fn(() => new Promise<void>((resolve) => { ended = resolve }))
-    const endHabitCommandsOnTerm = vi.fn()
-    vi.doMock("../../repertoire/habit-commands", () => ({ endHabitCommands, endHabitCommandsOnTerm }))
+    const endCommands = vi.fn(() => new Promise<void>((resolve) => { ended = resolve }))
+    const endCommandsOnTerm = vi.fn()
+    vi.doMock("../../repertoire/running-commands", () => ({ endCommands, endCommandsOnTerm }))
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "agent-entry.js", "--agent", "slugger"])
     const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never)
     // The entry listens once per process, so give it a process of its own.
@@ -131,7 +131,7 @@ describe("agent entrypoint", () => {
     const before = { message: process.listeners("message"), disconnect: process.listeners("disconnect") }
     try {
       await import("../../heart/agent-entry")
-      expect(endHabitCommandsOnTerm).toHaveBeenCalledOnce()
+      expect(endCommandsOnTerm).toHaveBeenCalledOnce()
       const onDisconnect = process.listeners("disconnect").find((each) => !before.disconnect.includes(each))!
       onDisconnect()
       await Promise.resolve()
@@ -142,7 +142,7 @@ describe("agent entrypoint", () => {
       for (const each of process.listeners("message")) if (!before.message.includes(each)) process.removeListener("message", each)
       for (const each of process.listeners("disconnect")) if (!before.disconnect.includes(each)) process.removeListener("disconnect", each)
       globals[key] = state
-      vi.doUnmock("../../repertoire/habit-commands")
+      vi.doUnmock("../../repertoire/running-commands")
     }
   })
 
