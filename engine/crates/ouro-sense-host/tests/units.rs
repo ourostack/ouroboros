@@ -5,7 +5,7 @@ use ouro_sense_host::compose::{Rendered, match_reply, render, text_fallback};
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::control::{ControlIntent, classify};
 use ouro_sense_host::friends::{
-    BundleFriends, ExternalId, FriendDirectory, FriendRecord, StaticFriends,
+    BundleFriends, ExternalId, FriendDirectory, FriendRecord, StaticFriends, shared_senders,
 };
 use ouro_sense_host::identity::{
     BindError, GroupChat, Participant, bind, bind_in_tenant, bind_inbound, group_chat, let_in,
@@ -982,5 +982,37 @@ fn a_sender_two_friend_files_claim_gets_the_lowest_access_whatever_the_files_are
                 .unwrap();
             assert_eq!((found.id.as_str(), found.trust_level), ("noa", trust));
         }
+    }
+}
+
+/// An address or a key in two files is one sender on every channel, and a group they are in isn't.
+#[test]
+fn two_friends_share_a_sender_when_the_id_is_one_persons() {
+    let with = |provider: &str, id: &str| FriendRecord {
+        kind: None,
+        admission_state: None,
+        id: "f".into(),
+        name: "F".into(),
+        trust_level: Trust::Friend,
+        external_ids: vec![ExternalId {
+            provider: provider.into(),
+            external_id: id.into(),
+            tenant_id: None,
+        }],
+    };
+    for (provider, id, kind) in [
+        ("aad", "0f8fad5b-d9cb-469f-a165-70867728950e", Some("teams")),
+        ("teams", "29:1abc-DEF_g", Some("teams")),
+        ("teams", "19:abc@thread.v2", None),
+        ("imessage-handle", "Pat@Example.com", Some("imessage")),
+        ("imessage-handle", "book club, 555", None),
+        ("email-address", "pat@example.com", Some("mail")),
+        ("a2a-agent", "did:key:z6MkExample", Some("a2a")),
+        ("telegram-user", "123456789", Some("telegram")),
+        ("telegram-user", "-1001234567890", None),
+    ] {
+        let kinds = shared_senders(&with(provider, id), &with(provider, id));
+        assert_eq!(kinds.first().map(String::as_str), kind, "{provider} {id}");
+        assert!(kinds.len() <= 1, "{provider} {id}: {kinds:?}");
     }
 }
