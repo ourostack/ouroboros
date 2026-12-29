@@ -283,6 +283,24 @@ fn an_answer_goes_out_at_once_on_the_connection_a_restarted_sense_came_back_on()
     second.shutdown();
 }
 
+/// A stopping daemon waits for these, and `down` waits only seconds for it.
+#[test]
+fn a_host_that_stops_between_retries_ends_the_wait_and_keeps_the_answer_for_recovery() {
+    let runner = FnRunner::new(|_, _| TurnReply::Text(ANSWER.into()));
+    let rig = rig_with(runner, |c| c.outbound_retry_ms = vec![600_000]);
+    let sense = Scripted::new(|_, _| Err(network_error()));
+    let client = connect_scripted(&rig, sense.clone());
+    client.send_inbound(&dm("t1", "tell me")).unwrap();
+    wait_for("the wait before a retry", || {
+        rig.sink.events().iter().any(|e| e.name == "outbound_retry")
+    });
+
+    rig.host.shutdown();
+    assert!(rig.host.wait_idle(T), "the turn sat out its wait");
+    assert_eq!(attempted(&rig), 1, "the next start settles it");
+    client.shutdown();
+}
+
 #[test]
 fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
     let (rig, turns) = rig_and_turns();

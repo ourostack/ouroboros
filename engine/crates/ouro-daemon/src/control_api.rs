@@ -349,6 +349,8 @@ struct ServerState {
     lanes: LaneExecutorRegistry,
     sense_host: Option<Host>,
     sense_socket: Option<String>,
+    /// The server of `sense_socket`, once [`ControlServer::own_sense_socket`] has it.
+    sense_socket_server: Mutex<Option<crate::SenseSocketServer>>,
     token: String,
     default_lane: LaneName,
     started_at_ms: u64,
@@ -367,6 +369,18 @@ impl ServerState {
         crate::installation::full_disk_access(&home, self.daemon.bundle().root())
     }
 
+    /// A second caller waits for the first: once the descriptor is gone, the next daemon binds
+    /// this path, and it fails to start while anything still answers there.
+    fn stop_sense_socket(&self) {
+        let mut held = self
+            .sense_socket_server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut server) = held.take() {
+            server.stop();
+        }
+    }
+
     fn request_shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         #[cfg(windows)]
@@ -376,6 +390,8 @@ impl ServerState {
         if let Some(copies) = self.daemon.copies() {
             copies.stop_calls();
         }
+        // Before the scheduler, whose turn may be waiting for a sense to confirm a message.
+        self.stop_sense_socket();
         if let Some(sched) = self
             .scheduler
             .lock()
@@ -463,6 +479,7 @@ impl ControlServer {
             lanes: lanes.clone(),
             sense_host,
             sense_socket: sense_socket.clone(),
+            sense_socket_server: Mutex::new(None),
             token: token.clone(),
             default_lane: config.default_lane,
             started_at_ms,
@@ -590,8 +607,26 @@ impl ControlServer {
         ControlClient::new(self.base_url(), self.token.clone())
     }
 
+    /// Stops `server` with this one, before the descriptor goes.
+    pub fn own_sense_socket(&self, server: crate::SenseSocketServer) {
+        *self
+            .state
+            .sense_socket_server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(server);
+        if self.is_stopped() {
+            self.state.stop_sense_socket();
+        }
+    }
+
     pub fn shutdown(&mut self) {
         self.state.request_shutdown();
+    }
+
+    /// [`Self::shutdown`] for another thread, since it waits for the work that runs.
+    pub fn closer(&self) -> impl FnOnce() + Send + 'static {
+        let state = Arc::clone(&self.state);
+        move || state.request_shutdown()
     }
 }
 
@@ -1077,6 +1112,8 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     "paused": state.daemon.is_paused(),
                     // A minder outside asks whether the timers still move (`ouro-v2 mind`).
                     "scheduler_tick_ms_ago": crate::heart::scheduler::ticked_ms_ago(now),
+                    // `ouro-v2 clone` restarts a daemon that started before `sync` was on.
+                    "meets_copies": state.daemon.copies().is_some(),
                 }),
             )
         }
@@ -1306,7 +1343,15 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
             Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
         },
         ("POST", ["v1", "mcp", "sign-ins"]) => {
-            HttpResp::json(200, "OK", &state.daemon.mcp_tools().sign_ins())
+            let servers = state.daemon.mcp_tools();
+            let ask: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            if ask["start"] == true {
+                servers.ensure_connected();
+                if let Some(copies) = state.daemon.copies() {
+                    copies.kick();
+                }
+            }
+            HttpResp::json(200, "OK", &servers.sign_ins())
         }
         ("GET", ["v1", "senses"]) => HttpResp::json(
             200,
@@ -2734,6 +2779,12 @@ impl ControlClient {
     pub fn mcp_sign_ins(&self) -> std::result::Result<Value, String> {
         // A server that has just stopped is started again first.
         expect_200(self.post_turn("/v1/mcp/sign-ins", &json!({})))
+    }
+
+    /// Starts the MCP servers that no turn has started yet, for `doctor --moved`, and waits for
+    /// them. A daemon from before this starts none.
+    pub fn start_mcp_servers(&self) -> std::result::Result<(), String> {
+        expect_200(self.post_turn("/v1/mcp/sign-ins", &json!({"start": true}))).map(|_| ())
     }
 
     /// The sense's live round trip (`verb` "probe", for `doctor --probe`) or its own repair

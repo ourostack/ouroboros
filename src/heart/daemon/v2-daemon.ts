@@ -172,12 +172,14 @@ export function v2AuthArgs(provider: string, from: "stdin" | "vault"): string[] 
  * The ouro-v2 commands whose answers are about the setup and suggest what to type next. The others print what an agent
  * said, remembers or asks approval for, which must reach the reader as it is.
  */
-const SUGGESTS = new Set(["auth", "backup", "cancel", "doctor", "models", "restart", "senses"])
+const SUGGESTS = new Set(["auth", "backup", "cancel", "clone", "doctor", "models", "restart", "senses"])
 
 /** The agent whose answer should name `ouro` commands, or undefined when it is passed on untouched. */
 function suggestsFor(args: string[]): string | undefined {
-  const bundle = args[args.indexOf("--bundle") + 1]
-  return SUGGESTS.has(args[0]!) && args.includes("--bundle") && !args.includes("--json") && bundle ? path.basename(bundle, ".ouro") : undefined
+  // `clone` names the agent, whose bundle may not be here yet.
+  const flag = args[0] === "clone" ? "--agent" : "--bundle"
+  const named = args[args.indexOf(flag) + 1]
+  return SUGGESTS.has(args[0]!) && args.includes(flag) && !args.includes("--json") && named ? path.basename(named, ".ouro") : undefined
 }
 
 /**

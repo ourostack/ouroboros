@@ -203,6 +203,309 @@ fn a_live_monitor_and_a_running_turn_stay_on_their_machine() {
     assert_eq!((starts(&watched), starts(&asked)), (1, 1), "ran again");
 }
 
+/// The tool server is installed on the first machine only, and that machine is then gone.
+#[test]
+fn a_moved_agent_is_told_what_stayed_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+    let mut first = Machine::new(dir.path(), "old-mac", "old-mac");
+    let mut second = Machine::new(dir.path(), "new-mac", "old-mac");
+    let installed = std::env::current_exe().unwrap();
+    for (machine, command) in [
+        (&first, installed),
+        (&second, dir.path().join("not-installed")),
+    ] {
+        let path = machine.root().join("agent.json");
+        let mut agent: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        agent["mcpServers"] = json!({"notes": {
+            "command": command,
+            "args": ["--ignored", "--exact", "mcp_cli::mock_mcp_server", "--nocapture"],
+            "env": {"MOCK_CALLS": dir.path().join("calls.log")},
+        }});
+        std::fs::write(&path, agent.to_string()).unwrap();
+    }
+    let moved = |machine: &Machine| -> (Option<i32>, Value) {
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["doctor", "--moved", "--json", "--bundle"])
+            .arg(machine.root())
+            .env("HOME", &machine.home)
+            .output()
+            .unwrap();
+        let said: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), said["data"].clone())
+    };
+    let notes = |said: &Value| {
+        let all = said["abilities"].as_array().unwrap();
+        let mut found = all.iter().filter(|a| a["name"] == "notes tools");
+        found.next().cloned().unwrap_or_else(|| panic!("{said}"))
+    };
+
+    first.start();
+    let (_, said) = moved(&first);
+    let here = notes(&said);
+    assert_eq!(here["state"], "untried", "{said}");
+    assert!(here["says"].as_str().unwrap().starts_with("running here"));
+    let down = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["down", "--bundle"])
+        .arg(first.root())
+        .env("HOME", &first.home)
+        .status();
+    assert!(down.unwrap().success());
+    first.daemon.take().unwrap().wait().unwrap();
+
+    second.start();
+    let said = wait_for("the old one's note", Duration::from_secs(90), || {
+        let (code, said) = moved(&second);
+        assert_eq!(said["ok"], false, "{said}");
+        assert_eq!(code, Some(3), "{said}");
+        let heard = said["compared_with"]["machines"].as_array()?;
+        (!heard.is_empty()).then_some(said)
+    });
+    let left = notes(&said);
+    assert_eq!(left["state"], "not_here", "{said}");
+    let says = left["says"].as_str().unwrap();
+    assert!(says.contains(" had it "), "{says}");
+    assert!(left["fix"].is_string(), "{said}");
+}
+
+/// A temporary folder whose path leaves room for a socket's: macOS allows 103 bytes, and its own
+/// temporary folder takes about half of them.
+fn short_dir() -> tempfile::TempDir {
+    tempfile::tempdir_in("/tmp").unwrap()
+}
+
+/// `ouro-v2 clone` run on a computer whose home folder is `home`: its exit code and its answer.
+fn clone_to(home: &Path, args: &[&str]) -> (Option<i32>, Value) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["clone", "--json"])
+        .args(args)
+        .env("HOME", home)
+        .env("OURO_VAULT_UNLOCK_STORE", "plaintext-file")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    let answer = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {said}"));
+    (out.status.code(), answer)
+}
+
+/// Stops the daemon `ouro-v2 clone` left running, also when the test fails.
+struct StopsAt(PathBuf, PathBuf);
+
+impl Drop for StopsAt {
+    fn drop(&mut self) {
+        let _ = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["down", "--bundle"])
+            .arg(&self.1)
+            .env("HOME", &self.0)
+            .output();
+    }
+}
+
+/// An agent whose old computer ran it with a tool server and is now gone: its remote.
+fn left_a_computer(world: &Path, vault: Option<&str>) -> String {
+    git(world, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    let program = world.join("notes-server");
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &program).unwrap();
+    let mut first = Machine::new(world, "old-mac", "old-mac");
+    let path = first.root().join("agent.json");
+    let mut agent: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    if let Some(url) = vault {
+        agent["vault"] = json!({"email": "twin@example.com", "serverUrl": url});
+    }
+    agent["mcpServers"] = json!({"notes": {
+        "command": program,
+        "args": ["--ignored", "--exact", "mcp_cli::mock_mcp_server", "--nocapture"],
+        "env": {"MOCK_CALLS": world.join("calls.log")},
+    }});
+    std::fs::write(&path, agent.to_string()).unwrap();
+    git(&first.root(), &["add", "-A"]);
+    let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    git(
+        &first.root(),
+        &[&who[..], &["commit", "-q", "-m", "agent"]].concat(),
+    );
+    git(&first.root(), &["push", "-q", "origin", "main"]);
+    first.start();
+    wait_for("its tool server", Duration::from_secs(60), || {
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["doctor", "--moved", "--json", "--bundle"])
+            .arg(first.root())
+            .env("HOME", &first.home)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .contains("running here")
+            .then_some(())
+    });
+    let down = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["down", "--bundle"])
+        .arg(first.root())
+        .env("HOME", &first.home)
+        .status();
+    assert!(down.unwrap().success());
+    first.daemon.take().unwrap().wait().unwrap();
+    std::fs::remove_file(&program).unwrap();
+    world.join("remote.git").to_str().unwrap().to_string()
+}
+
+#[test]
+fn a_clone_stops_at_a_locked_vault_goes_on_from_there_and_names_what_stayed_behind() {
+    let dir = short_dir();
+    let world = dir.path();
+    let vault = ouro_vault::stand_in::StandIn::start("twin@example.com", "correct horse");
+    let key = format!("{}=", "A".repeat(43));
+    vault.put("runtime/copies-key", "twin", &key);
+    let remote = left_a_computer(world, Some(&vault.url));
+    let remote = remote.as_str();
+
+    let home = world.join("new-mac");
+    let bundle = home.join("AgentBundles/twin.ouro");
+    std::fs::create_dir_all(&home).unwrap();
+    let _stops = StopsAt(home.clone(), bundle.clone());
+    let (code, said) = clone_to(&home, &[remote, "--agent", "twin"]);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(said["error"]["code"], "vault_locked", "{said}");
+    assert_eq!(said["error"]["repair"]["actor"], "human-required", "{said}");
+    let fix = said["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains("`ouro vault unlock --agent twin`"), "{fix}");
+    assert!(
+        fix.contains(&format!("clone {remote} --agent twin`")),
+        "{fix}"
+    );
+    assert!(bundle.join("agent.json").is_file());
+    assert!(!bundle.join("state/ouro.db").exists(), "it didn't start");
+
+    vault.vault(&home, "twin");
+    let (code, said) = clone_to(&home, &[remote, "--agent", "twin"]);
+    let data = &said["data"];
+    assert_eq!(data["fetched"], false, "{said}");
+    assert_eq!(data["compared"], true, "{said}");
+    let all = data["moved"]["abilities"].as_array().unwrap();
+    let left = all.iter().find(|a| a["name"] == "notes tools").unwrap();
+    assert_eq!(left["state"], "not_here", "{said}");
+    assert!(
+        left["says"].as_str().unwrap().contains(" had it "),
+        "{said}"
+    );
+    assert_eq!(code, Some(3), "{said}");
+    assert!(
+        said["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("`twin` is here and running.")
+    );
+}
+
+#[test]
+fn a_clone_says_when_it_compared_nothing_and_a_running_daemon_takes_up_sync() {
+    let dir = short_dir();
+    let world = dir.path();
+    let remote = left_a_computer(world, None);
+    let home = world.join("new-mac");
+    let bundle = home.join("AgentBundles/twin.ouro");
+    std::fs::create_dir_all(&home).unwrap();
+    let _stops = StopsAt(home.clone(), bundle.clone());
+    let v2 = |words: &[&str]| {
+        let ran = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(words)
+            .arg("--bundle")
+            .arg(&bundle)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{words:?}: {ran:?}");
+    };
+
+    // Without a vault, this computer makes a key of its own.
+    let (_, said) = clone_to(&home, &[&remote, "--agent", "twin"]);
+    assert_eq!(said["data"]["fetched"], true, "{said}");
+    assert_eq!(said["data"]["compared"], false, "{said}");
+    let next = said["next"][0].to_string();
+    assert!(
+        next.contains("restart") && next.contains("copies key"),
+        "{said}"
+    );
+
+    v2(&["down"]);
+    let key = world.join("old-mac/twin.ouro/state/copies.key");
+    std::fs::copy(key, bundle.join("state/copies.key")).unwrap();
+    let path = bundle.join("agent.json");
+    let mut agent: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    agent["sync"]["enabled"] = json!(false);
+    std::fs::write(&path, agent.to_string()).unwrap();
+    v2(&["up"]);
+    // An earlier clone turned sync on, and stopped before the daemon took it up.
+    agent["sync"]["enabled"] = json!(true);
+    std::fs::write(&path, agent.to_string()).unwrap();
+    let (code, said) = clone_to(&home, &[&remote, "--agent", "twin"]);
+    assert_eq!(said["data"]["compared"], true, "{said}");
+    assert_eq!(code, Some(3), "{said}");
+}
+
+#[test]
+fn a_clone_that_cannot_be_an_agent_here_keeps_nothing_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path();
+    let home = world.join("home");
+    let kept = home.join("AgentBundles");
+    let publish = |name: &str, files: &[(&str, &str)]| {
+        let root = world.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        for (file, text) in files {
+            std::fs::write(root.join(file), text).unwrap();
+        }
+        git(&root, &["add", "-A"]);
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        git(&root, &[&who[..], &["commit", "-q", "-m", "all"]].concat());
+        root.to_str().unwrap().to_string()
+    };
+    let v2 = ("bundle-meta.json", r#"{"engine": "rust-v2"}"#);
+    let cases = [
+        (publish("notes", &[("README.md", "hi")]), "not_an_agent"),
+        (publish("old", &[("agent.json", "{}")]), "runs_on_v1"),
+        (
+            publish(
+                "trunk",
+                &[v2, ("agent.json", r#"{"sync": {"branch": "trunk"}}"#)],
+            ),
+            "branch_missing",
+        ),
+        (
+            world.join("nowhere.git").to_str().unwrap().to_string(),
+            "remote_unreachable",
+        ),
+    ];
+    for (remote, code) in &cases {
+        let (exit, said) = clone_to(&home, &[remote]);
+        assert_eq!(said["error"]["code"], *code, "{said}");
+        assert_eq!(exit, Some(1), "{said}");
+        let left = std::fs::read_dir(&kept).unwrap().count();
+        assert_eq!(left, 0, "{code} left something");
+    }
+
+    let remote = publish("ada.ouro", &[v2, ("agent.json", "{}")]);
+    let taken = kept.join("ada.ouro");
+    std::fs::create_dir_all(&taken).unwrap();
+    std::fs::write(taken.join("agent.json"), r#"{"mine": true}"#).unwrap();
+    let (_, said) = clone_to(&home, &[&remote]);
+    assert_eq!(said["error"]["code"], "folder_taken", "{said}");
+    let fix = said["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains("--agent <another name>"), "{fix}");
+    assert!(!fix.contains("sign-in"), "{fix}");
+    let (_, said) = clone_to(&home, &["https://me:s3cret@127.0.0.1:1/ada.git"]);
+    assert_eq!(said["error"]["code"], "folder_taken", "{said}");
+    let fix = said["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains("with the sign-in put back"), "{fix}");
+    assert!(!said.to_string().contains("s3cret"), "{said}");
+    let mine = std::fs::read_to_string(taken.join("agent.json")).unwrap();
+    assert_eq!(mine, r#"{"mine": true}"#);
+}
+
 /// It takes about 13 minutes, so it only runs when asked for:
 ///
 /// `cargo test -p ouro-cli --test ouro-cli two_machines -- --ignored --nocapture`
@@ -282,4 +585,58 @@ fn a_task_and_a_habit_stay_on_their_machine_until_it_stops() {
     for chat in &later {
         assert_eq!(second.ran(chat), 1, "{chat} ran again");
     }
+}
+
+/// launchd and systemd stop a daemon with SIGTERM, as `ouro-v2 down` and a shutdown do through them.
+#[test]
+fn a_daemon_ended_by_a_signal_tells_its_other_machines_unless_a_turn_is_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+    let mut first = Machine::new(dir.path(), "old-mac", "old-mac");
+    let mut second = Machine::new(dir.path(), "new-mac", "old-mac");
+    second.start();
+    let now = || ouro_core::Clock::now_ms(&ouro_core::SystemClock);
+    let seen = |alive: bool| {
+        let copies = ouro_daemon::heart::copies::report(&second.root(), now());
+        let mut all = copies.as_array().into_iter().flatten().cloned();
+        all.find(|c| c["machine"] == "machine_old-mac" && c["alive"] == alive)
+    };
+    let end = |machine: &mut Machine| {
+        let mut daemon = machine.daemon.take().unwrap();
+        let pid = daemon.id().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+        assert!(kill.success());
+        daemon.wait().unwrap();
+    };
+
+    first.start();
+    wait_for("its first note", Duration::from_secs(90), || seen(true));
+    end(&mut first);
+    // Going quiet takes three minutes to count, so only its own word shows this soon.
+    let gone = wait_for("its goodbye", Duration::from_secs(60), || seen(false));
+    assert_eq!(gone["stopped"], true, "{gone}");
+
+    first.start();
+    wait_for("its note after a start", Duration::from_secs(90), || {
+        seen(true)
+    });
+    let asked = dir.path().join("asked");
+    let command = format!("echo started >> {}; sleep 60", asked.display());
+    let desc = read_descriptor(&first.root()).unwrap();
+    let message = json!({"message": format!("/tool shell {}", json!({"command": command})),
+        "trust": "family", "inbound_key": "asked"});
+    let turn = std::thread::spawn(move || {
+        ControlClient::from_descriptor(&desc).post_message("terminal", &message)
+    });
+    wait_for("the command runs", Duration::from_secs(30), || {
+        (starts(&asked) == 1).then_some(())
+    });
+    end(&mut first);
+    assert!(turn.join().unwrap().is_err(), "it was cut off");
+    // The other machine reads the notes every 30 seconds.
+    std::thread::sleep(Duration::from_secs(40));
+    assert!(seen(true).is_some(), "it goes on with that turn itself");
 }

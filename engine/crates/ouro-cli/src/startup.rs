@@ -54,6 +54,10 @@ pub(crate) fn write_job(
     Ok(())
 }
 
+/// 20 s: Claude 12-28, launchd's own is 5 s (`launchctl print` on macOS 27.3), too short for a
+/// busy Mac to tell the agent's other machines that it stops; a guess.
+pub(crate) const ENDS_WITHIN_S: u64 = 20;
+
 fn mac_job(
     run: Runner<'_>,
     dir: &Path,
@@ -78,7 +82,7 @@ fn mac_job(
     let job = json!({
         "Label": label, "ProgramArguments": [exe, "up", "--foreground", "--bundle", bundle],
         "ProcessType": launchd::PROCESS_TYPE, "RunAtLoad": true, "KeepAlive": true,
-        "StandardOutPath": log, "StandardErrorPath": log,
+        "StandardOutPath": log, "StandardErrorPath": log, "ExitTimeOut": ENDS_WITHIN_S,
     });
     write_job(&plist, &job.to_string(), Some(run), false)?;
     service.loadable(run)?;

@@ -183,6 +183,13 @@ struct Note {
     /// The sign-ins that end soon that the agent was told of there.
     #[serde(default)]
     ends_told: Vec<EndTold>,
+    /// When each thing the agent can do last worked there ([`Had::key`]), however long ago.
+    /// Missing from a build before notes said.
+    #[serde(default)]
+    worked: Option<BTreeMap<String, u64>>,
+    /// The machine that had this one's id before it, when its home folder was copied here.
+    #[serde(default)]
+    before: Option<Before>,
 }
 
 /// A sign-in's end the agent was told of ([`peers::Ending`]).
@@ -191,6 +198,110 @@ struct EndTold {
     key: String,
     ends_ms: u64,
     told_ms: u64,
+}
+
+/// What a machine last said worked there.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Before {
+    name: String,
+    at_ms: u64,
+    /// By [`Had::key`].
+    worked: BTreeMap<String, u64>,
+    /// Its build didn't say which tool servers worked.
+    older: bool,
+}
+
+impl From<&Note> for Before {
+    fn from(note: &Note) -> Self {
+        let then = || {
+            let here = Here {
+                senses: note.senses.clone(),
+                answers: note.answers.clone().unwrap_or_default(),
+                ..Here::default()
+            };
+            let working = here.working().into_iter();
+            working.map(|key| (key, note.at_ms)).collect()
+        };
+        Self {
+            name: note.name.clone(),
+            at_ms: note.at_ms,
+            worked: note.worked.clone().unwrap_or_else(then),
+            older: note.worked.is_none(),
+        }
+    }
+}
+
+/// The machine whose note `own` is, when that was another one with this one's id.
+fn before(own: &Note, host: &str) -> Option<Before> {
+    let moved = !own.host.is_empty() && !host.is_empty() && own.host != host;
+    if !moved {
+        return own.before.clone();
+    }
+    let mut before = Before::from(own);
+    before.name += " (the machine this one was copied from)";
+    Some(before)
+}
+
+/// One thing the agent could do on another machine ([`had_elsewhere`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Had {
+    pub kind: Kind,
+    pub name: String,
+    /// The machine's name.
+    pub on: String,
+    /// How long ago that machine last had it working.
+    pub ago_ms: u64,
+    /// That machine is up, and it still worked there when its last note was written.
+    pub alive: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Sense,
+    /// A tool server from `mcpServers`, a plugin or Desk.
+    Server,
+    /// A tool that reads what only some machines have ([`Here::answers`]).
+    Reader,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::Sense, Self::Server, Self::Reader];
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Sense => "sense:",
+            Self::Server => "server:",
+            Self::Reader => "reader:",
+        }
+    }
+}
+
+impl Had {
+    fn key(kind: Kind, name: &str) -> String {
+        format!("{}{name}", kind.prefix())
+    }
+}
+
+/// What the agent's other machines last had working, and what of it can't be known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Elsewhere {
+    /// Each thing once, from the machine that had it last.
+    pub had: Vec<Had>,
+    /// The names of the machines whose notes were read.
+    pub machines: Vec<String>,
+    /// Other machines' notes that can't be read with the key here.
+    pub unreadable: usize,
+    /// Those of `machines` whose build didn't say which tool servers worked.
+    pub older: Vec<String>,
+    /// Why no machine leaves notes ([`report`]).
+    pub off: Option<String>,
+}
+
+impl Elsewhere {
+    pub fn find(&self, kind: Kind, name: &str) -> Option<&Had> {
+        let mut had = self.had.iter();
+        had.find(|h| h.kind == kind && h.name == name)
+    }
 }
 
 /// A run a restart cut off that won't be gone on with.
@@ -224,6 +335,8 @@ pub struct Here {
     pub addresses: Vec<String>,
     /// The home of the person whose Messages can be read here.
     pub messages_home: Option<PathBuf>,
+    /// Each tool server set up here and whether it is connected. `None` when that can't be told.
+    pub servers: Option<Vec<(String, bool)>>,
 }
 
 impl Here {
@@ -251,7 +364,21 @@ impl Here {
                 .map(|h| h.addresses)
                 .unwrap_or_default(),
             messages_home,
+            servers: Some(daemon.mcp_tools().connected()),
         }
+    }
+
+    /// The [`Had::key`] of each thing that works here now.
+    fn working(&self) -> Vec<String> {
+        let senses = self.senses.iter().map(|s| Had::key(Kind::Sense, s));
+        let servers = self.servers.iter().flatten().filter(|(_, up)| *up);
+        // Every machine lists its own tasks.
+        let everywhere = For::ListScheduledTasks.tool();
+        let readers = self.answers.iter().filter(|t| *t != everywhere);
+        senses
+            .chain(servers.map(|(s, _)| Had::key(Kind::Server, s)))
+            .chain(readers.map(|t| Had::key(Kind::Reader, t)))
+            .collect()
     }
 }
 
@@ -501,6 +628,12 @@ struct State {
     asked: HashMap<String, (u64, u64, u64)>,
     /// The texts timed here lately.
     shown: Vec<texts::ShownText>,
+    /// When each thing last worked here, for [`Note::worked`].
+    worked: BTreeMap<String, u64>,
+    /// What the last note that went out said worked here.
+    told_worked: HashSet<String>,
+    /// For [`Note::before`].
+    before: Option<Before>,
 }
 
 /// Where the notes go.
@@ -906,6 +1039,39 @@ impl Copies {
             .ok_or_else(|| "no key for the notes".into())
     }
 
+    /// Takes in what works here now, and says when each thing last did.
+    fn see_working(&self, here: &Here, now: u64) -> BTreeMap<String, u64> {
+        let mut state = lock(&self.state);
+        if let Some(servers) = &here.servers {
+            // One no longer set up here was taken away, which isn't something a move loses.
+            state.worked.retain(|key, _| {
+                let name = key.strip_prefix(Kind::Server.prefix());
+                name.is_none_or(|name| servers.iter().any(|(s, _)| s == name))
+            });
+        }
+        let working = here.working().into_iter();
+        state.worked.extend(working.map(|key| (key, now)));
+        state.worked.clone()
+    }
+
+    /// Takes over what this machine's last note said worked, which a restart would forget.
+    fn recall_working(&self) {
+        let (notes, _) = read_notes(&self.place).unwrap_or_default();
+        let own = notes.into_iter().find(|n| n.machine == self.place.machine);
+        let Some(own) = own else {
+            return;
+        };
+        let mut state = lock(&self.state);
+        state.before = before(&own, &self.place.host);
+        if !own.host.is_empty() && own.host != self.place.host {
+            return;
+        }
+        for (key, at) in own.worked.into_iter().flatten() {
+            let kept = state.worked.entry(key).or_insert(at);
+            *kept = at.max(*kept);
+        }
+    }
+
     /// This copy's note as things stand.
     fn note(&self, now: u64, stopped: bool) -> Result<Note, String> {
         // Taken before the store is read: work that ends in between still reads as going on.
@@ -955,6 +1121,7 @@ impl Copies {
             went_out: None,
         }));
         let here = (self.here)();
+        let worked = self.see_working(&here, now);
         for turn in turns.iter_mut().filter(|t| t.state == "running") {
             let progress = if let Some((session, progress)) = here.sessions.get(&turn.key) {
                 let kept = store.session_history_blob_with_generation(session);
@@ -1114,6 +1281,8 @@ impl Copies {
                     told_ms: end.at_ms,
                 })
                 .collect(),
+            worked: Some(worked),
+            before: lock(&self.state).before.clone(),
         })
     }
 
@@ -1125,6 +1294,7 @@ impl Copies {
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
         let (senses, teams) = (note.senses, note.teams);
+        let worked = note.worked.unwrap_or_default();
         // The remote can show the note before push returns, even if the reply is lost.
         for (sense, ms) in note.without {
             if ms >= SILENT {
@@ -1142,6 +1312,7 @@ impl Copies {
             let mut state = lock(&self.state);
             state.noted_ms = now;
             state.told_teams = teams;
+            state.told_worked = worked.into_keys().collect();
             let told = self.clock.now_ms();
             state.told_ms.retain(|sense, _| senses.contains(sense));
             for sense in senses {
@@ -1469,7 +1640,7 @@ impl Copies {
     }
 
     /// Has the note go out now.
-    fn kick(&self) {
+    pub(crate) fn kick(&self) {
         *lock(&self.kicked.0) = true;
         self.kicked.1.notify_all();
     }
@@ -1796,21 +1967,25 @@ impl Copies {
             }
             // Whether this machine was here before shows only until its first note.
             let _ = self.read(&[]);
+            self.recall_working();
         } else {
             let _ = self.have_key();
         }
         let here = (self.here)();
+        let working = self.see_working(&here, self.clock.now_ms());
         let connected = here.senses;
         let (noted, news) = {
             let state = lock(&self.state);
             let more = connected.iter().any(|s| !state.told_ms.contains_key(s));
+            // This machine may go without a last word, and a move then needs to know of it.
+            let new = working.keys().any(|key| !state.told_worked.contains(key));
             // Doctor reads the note, so someone moving the bot sees each step a beat or two after
             // the look that found it.
             let same = match (&here.teams, &state.told_teams) {
                 (Some(now), Some(told)) => now.says_the_same(told),
                 (now, told) => now.is_none() && told.is_none(),
             };
-            (state.noted_ms, more || !same)
+            (state.noted_ms, more || new || !same)
         };
         let due = self.clock.now_ms().saturating_sub(noted) >= LONE_NOTE;
         if first || news || due || !self.alone() {
@@ -2047,6 +2222,68 @@ pub fn end_left_to_another(
     let mut live = others.iter().filter(|copy| copy["alive"] == true);
     live.any(|copy| place(copy).is_some_and(|theirs| theirs < own))
         .then_some(peers::HELD)
+}
+
+/// What the agent's other machines had working when they last said, however long ago that was: a
+/// machine that is gone for good still tells here what it could do.
+pub fn had_elsewhere(bundle: &Path, now: u64) -> Elsewhere {
+    match Place::find(bundle) {
+        Ok(place) => had_elsewhere_at(&place, now),
+        Err(why) => Elsewhere {
+            off: Some(why.into()),
+            ..Elsewhere::default()
+        },
+    }
+}
+
+/// [`had_elsewhere`] for a place given by hand, as [`report_at`].
+pub fn had_elsewhere_at(place: &Place, now: u64) -> Elsewhere {
+    let (mut notes, mut unread) = read_notes(place).unwrap_or_default();
+    unread.retain(|(m, _)| *m != place.machine);
+    let own = notes.iter().position(|n| n.machine == place.machine);
+    let own = own.map(|at| notes.remove(at));
+    let copied = own.and_then(|own| before(&own, &place.host));
+    let mut others: Vec<(Before, bool)> = copied.into_iter().map(|b| (b, false)).collect();
+    others.extend(notes.iter().map(|note| {
+        let quiet = now.saturating_sub(note.at_ms) >= SILENT + 2 * MINUTE;
+        (Before::from(note), !note.stopped && !quiet)
+    }));
+    others.sort_by_key(|(n, _)| std::cmp::Reverse(n.at_ms));
+    let mut had: Vec<Had> = Vec::new();
+    for (note, alive) in &others {
+        for (key, &at) in &note.worked {
+            let found = Kind::ALL.into_iter().find_map(|kind| {
+                let name = key.strip_prefix(kind.prefix())?;
+                Some((kind, name.to_string()))
+            });
+            // A newer build may name a kind this one doesn't know.
+            let Some((kind, name)) = found else {
+                continue;
+            };
+            let this = Had {
+                kind,
+                name,
+                on: note.name.clone(),
+                ago_ms: now.saturating_sub(at),
+                alive: *alive && at >= note.at_ms,
+            };
+            let mut known = had.iter_mut();
+            match known.find(|h| h.kind == this.kind && h.name == this.name) {
+                // One that still does it says more than one that did it last and is gone.
+                Some(known) if (!known.alive, known.ago_ms) <= (!this.alive, this.ago_ms) => {}
+                Some(known) => *known = this,
+                None => had.push(this),
+            }
+        }
+    }
+    let older = others.iter().filter(|(n, _)| n.older);
+    Elsewhere {
+        had,
+        older: older.map(|(n, _)| n.name.clone()).collect(),
+        machines: others.iter().map(|(n, _)| n.name.clone()).collect(),
+        unreadable: unread.len(),
+        off: None,
+    }
 }
 
 /// The machines the agent in `bundle` is known to run on, by id and name, this one first.

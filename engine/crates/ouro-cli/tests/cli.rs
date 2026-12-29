@@ -2538,7 +2538,8 @@ fn down_unloads_the_agents_launchd_job_and_up_loads_it_again() {
         format!(
             "case \"$1 $2\" in\n\
              print\\ */bot.*) [ -f '{at}/loaded' ];;\n\
-             bootout*) kill \"$(cat '{at}/loaded')\"; rm '{at}/loaded';;\n\
+             bootout*) pid=\"$(cat '{at}/loaded')\"; kill \"$pid\"; rm '{at}/loaded'\n\
+             while kill -0 \"$pid\" 2>/dev/null; do sleep 0.1; done;;\n\
              bootstrap*) '{exe}' up --foreground --bundle '{b}' >/dev/null 2>&1 & echo $! > '{at}/loaded';;\n\
              esac"
         ),
@@ -2568,6 +2569,8 @@ fn down_unloads_the_agents_launchd_job_and_up_loads_it_again() {
     let down = ouro("down");
     assert_eq!(down["data"]["was_running"], true, "{down}");
     assert_eq!(down["data"]["launch_agent"], label);
+    // The daemon took its record away as it ended, and `down` still says which one it stopped.
+    assert!(down["data"]["pid"].is_u64(), "{down}");
     assert!(!home.join("loaded").exists() && !running());
 }
 
@@ -2603,7 +2606,9 @@ fn foreground_up_loads_the_minder_for_a_kept_bundle() {
         "launchctl",
         r#"case "$1 $2" in
             "print gui/501/"*) exit 1 ;;
-            "bootstrap gui/501") /bin/cp "$3" "$HOME/loaded" ;;
+            "bootstrap gui/501")
+                /bin/cp "$3" "$HOME/job" && /bin/mv "$HOME/job" "$HOME/loading"
+                while [ -d "$HOME" ]; do /bin/sleep 0.1; done ;;
         esac"#,
     );
     script(
@@ -2613,7 +2618,9 @@ fn foreground_up_loads_the_minder_for_a_kept_bundle() {
         case "$*" in
             "--user show --property=FragmentPath --value "*) [ ! -e "$units/$5" ] || echo "$units/$5" ;;
             "--user enable --now ouro-v2-minder-synthetic.timer")
-                /bin/cp "$units/ouro-v2-minder-synthetic.service" "$HOME/loaded" ;;
+                /bin/cp "$units/ouro-v2-minder-synthetic.service" "$HOME/job"
+                /bin/mv "$HOME/job" "$HOME/loading"
+                while [ -d "$HOME" ]; do /bin/sleep 0.1; done ;;
         esac"#,
     );
     let up = || {
@@ -2627,22 +2634,28 @@ fn foreground_up_loads_the_minder_for_a_kept_bundle() {
         cmd
     };
     assert!(up().arg("--check").status().unwrap().success());
-    assert!(!home.join("loaded").exists());
+    assert!(!home.join("loading").exists());
     let mut daemon = Foreground(up().spawn().unwrap());
-    let start = Instant::now();
-    let desc = loop {
-        if let Some(desc) = ouro_daemon::read_descriptor(&root)
-            && !ouro_daemon::control_api::Startup::in_progress(&root)
-        {
-            break desc;
+    let soon = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(15), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(daemon.0.try_wait().unwrap().is_none());
-        assert!(start.elapsed() < Duration::from_secs(15));
-        std::thread::sleep(Duration::from_millis(10));
     };
+    // The minder never finishes loading here. The next `up` is let in all the same.
+    soon("the daemon isn't up", &mut || {
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        ouro_daemon::read_descriptor(&root).is_some()
+            && !ouro_daemon::control_api::Startup::in_progress(&root)
+    });
+    let desc = ouro_daemon::read_descriptor(&root).unwrap();
     let client = ouro_daemon::ControlClient::from_descriptor(&desc);
     client.health().unwrap();
-    let loaded = std::fs::read_to_string(home.join("loaded")).expect("no minder was loaded");
+    soon("no minder was loaded", &mut || {
+        home.join("loading").exists()
+    });
+    let loaded = std::fs::read_to_string(home.join("loading")).unwrap();
     if cfg!(target_os = "macos") {
         let job: Value = serde_json::from_str(&loaded).unwrap();
         assert_eq!(
@@ -2656,7 +2669,14 @@ fn foreground_up_loads_the_minder_for_a_kept_bundle() {
             root.display()
         )));
     }
-    client.shutdown().unwrap();
+    // Nor does a stop wait for it.
+    let pid = daemon.0.id().to_string();
+    let sent = Command::new("/bin/kill").args(["-TERM", &pid]).status();
+    assert!(sent.unwrap().success());
+    soon("the daemon didn't stop", &mut || {
+        daemon.0.try_wait().unwrap().is_some()
+    });
+    assert!(ouro_daemon::read_descriptor(&root).is_none());
 }
 
 /// It can't look there, so it must not say that all is well.
