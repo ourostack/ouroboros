@@ -77,6 +77,13 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     expect(sayOuro(said, "bo")).toBe(said)
   })
 
+  it.each([
+    "Fix: run `ouro-v2 doctor --bundle /b/bea.ouro --json` or `ouro-v2 up --bundle /b/bea.ouro --foreground` to inspect startup.",
+    "Fix: pipe the credential into `ouro-v2 auth --bundle /b/bea.ouro --provider github-copilot --credential-stdin`.",
+  ])("keeps a command for another agent's bundle: %s", (text) => {
+    expect(sayOuro(text, "ada")).toBe(text)
+  })
+
   it("says a Copilot sign-in once when ouro-v2 offers two ways", () => {
     const said = "sign in with `ouro auth --agent ada --provider github-copilot`, or pipe its credential into `ouro-v2 auth --bundle /b/ada.ouro --provider github-copilot --credential-stdin`, then run the same command again"
     expect(sayOuro(said, "ada")).toBe("sign in with `ouro auth --agent ada --provider github-copilot`, then run the same command again")
