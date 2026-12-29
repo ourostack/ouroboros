@@ -1773,7 +1773,8 @@ fn run_update_beside(
     }
     if let Some((_, Some(commit))) = candidate {
         for (name, path) in &staged_binaries {
-            if !ouro_daemon::installation::Record::read_binary(path, name)
+            let binary = name.strip_suffix(opts.target.exe_suffix).unwrap_or(name);
+            if !ouro_daemon::installation::Record::read_binary(path, binary)
                 .is_some_and(|record| record.commit == commit)
             {
                 return Err(format!(
