@@ -1,0 +1,42 @@
+name: published windows build makes an agent
+# For #4134. The person is made up; the model is live.
+on: { push: { branches: ["probe/4134-windows-sign-in"] } }
+permissions: { contents: read }
+jobs:
+  hatch:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - name: Get the published build and check it against its checksums
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          $f = 'ouro-v2-v2-2.0.43-x86_64-pc-windows-msvc.zip'
+          mkdir dl | Out-Null; cd dl
+          gh release download v2-2.0.43 -R ourostack/ouroboros -p $f -p SHA256SUMS.txt; if ($LASTEXITCODE) { exit 1 }
+          $want = ((Select-String -Path SHA256SUMS.txt -SimpleMatch $f).Line -split '\s+')[0]
+          $got = (Get-FileHash $f -Algorithm SHA256).Hash; "checksum matches: $($got -eq $want)"; if ($got -ne $want) { exit 1 }
+          Expand-Archive $f out; $exe = (Get-ChildItem out -Recurse -Filter ouro-v2.exe).DirectoryName
+          mkdir "$env:USERPROFILE\.local\bin" -Force | Out-Null; Copy-Item "$exe\*" "$env:USERPROFILE\.local\bin" -Recurse -Force
+          & "$env:USERPROFILE\.local\bin\ouro-v2.exe" --version
+      - name: Make Walt's agent and talk to it
+        env: { S: "${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}" }
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $o = "$env:USERPROFILE\.local\bin\ouro-v2.exe"
+          $s = $env:S | ConvertFrom-Json; Remove-Item Env:S
+          $all = if ($s.providerContract) { $s.providerContract } else { @($s.providerCheck) }
+          $e = $all | Where-Object { $_.provider -in 'copilot', 'github-copilot' } | Select-Object -First 1
+          if (!$e) { "no Copilot entry in the secret"; exit 1 }
+          $t = if ($e.config.githubToken) { $e.config.githubToken } else { $e.config.token }; "::add-mask::$t"
+          $a = "$env:USERPROFILE\answers.json"
+          @{ agentName = 'Clover'; humanName = 'Walt'; helpWith = 'letters and appointments'; computer = (hostname); provider = 'github-copilot'; model = $e.model; credentials = @{ githubToken = $t } } | ConvertTo-Json | Set-Content $a
+          "== hatch"; & $o hatch --answers $a --json; $first = $LASTEXITCODE; "exit $first"
+          "== the same command again"; & $o hatch --answers $a --json; "exit $LASTEXITCODE"
+          Remove-Item $a
+          "== status"; & $o status --agent Clover
+          "== Walt says hello"
+          $r = & $o run-turn --agent Clover --session walt --trust family --from Walt --message 'Hello, it is Walt. What do you know I want help with?' 2>&1 | Out-String; $talk = $LASTEXITCODE; $r; "exit $talk"
+          "== files left holding the key"; Get-ChildItem $env:USERPROFILE\*.json, $env:USERPROFILE\AgentBundles -Recurse -File -ErrorAction SilentlyContinue | Where-Object Length -lt 100000 | Where-Object { Select-String -Path $_.FullName -SimpleMatch $t -Quiet -ErrorAction SilentlyContinue } | ForEach-Object FullName
+          & $o down --agent Clover; "down: exit $LASTEXITCODE"
+          if ($first -or $talk -or $r -notmatch 'letter|appointment') { exit 1 }
