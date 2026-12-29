@@ -12,6 +12,7 @@ use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
 use ouro_core::{Message, SteerNotes};
 use ouro_sense_host::host::{Host, ask_send_key};
+use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
@@ -38,6 +39,14 @@ const JOB: &str = "scheduled:";
 /// there from before the decision is used until a turn of the job's has ended with it, so neither a
 /// failed model nor a daemon that stops leaves the job halfway.
 const OWED: &str = "asks_owed:";
+
+/// Keeps which message of which session made a decided call, by checkpoint id: it outlives the
+/// approval, and finds the job's turn again.
+const STEP: &str = "asks_step:";
+
+/// Marks a job whose model refused to go on when saving that failed, by checkpoint id, so a daemon
+/// that starts again doesn't ask the model either.
+const UNSAVED: &str = "asks_refused:";
 
 /// Marks a job cancelled from outside its own session, by task id. Without it the question is still
 /// asked, and nothing runs without a yes.
@@ -268,11 +277,15 @@ fn cancelled(arc: &ArcStore, session: &str) -> bool {
     let Some(id) = session.strip_prefix(JOB) else {
         return false;
     };
-    let name = format!("{DROPPED}{id}");
-    let dropped = arc.counters_with_prefix(&name);
     let task = arc.get_scheduled_task(id).ok().flatten();
     task.is_some_and(|t| t.body.status == "cancelled")
-        && dropped.is_ok_and(|all| all.iter().any(|(found, _)| *found == name))
+        && marked(arc, &format!("{DROPPED}{id}")).unwrap_or_default()
+}
+
+/// Whether the counter `name` is there.
+fn marked(arc: &ArcStore, name: &str) -> Result<bool, String> {
+    let all = arc.counters_with_prefix(name).map_err(|e| e.to_string())?;
+    Ok(all.iter().any(|(found, _)| found == name))
 }
 
 /// Whether the call behind an approval that is used up never ran.
@@ -292,7 +305,7 @@ fn step(
     refused: bool,
 ) -> Result<(), Again> {
     let host = daemon.sense_host().ok_or("no senses are running")?;
-    if refused {
+    if refused || marked(arc, &format!("{UNSAVED}{}", due.id()))? {
         return stop_refused(daemon, arc, &host, due.id());
     }
     let cp = match due {
@@ -328,6 +341,11 @@ fn step(
     }
     if daemon.is_session_taken(&cp.session_id) {
         return Err("its session is busy".into());
+    }
+    if let Some(step) = &cp.assistant_message_id {
+        let made = json!({"session": cp.session_id, "step": step});
+        arc.save_side_effect_payload(&format!("{STEP}{}", cp.id), &made)
+            .map_err(|e| e.to_string())?;
     }
     let tries = arc.incr_counter(&format!("{OWED}{}", cp.id), 1);
     if tries.map_err(|e| e.to_string())? > TRIES && !pending {
@@ -452,7 +470,11 @@ fn stop_refused(
     host: &Host,
     checkpoint_id: &str,
 ) -> Result<(), Again> {
-    save_refusal(daemon, arc, checkpoint_id).map_err(Again::Refused)?;
+    if let Err(why) = save_refusal(daemon, arc, checkpoint_id) {
+        // When this fails too, only this process knows.
+        let _ = arc.incr_counter(&format!("{UNSAVED}{checkpoint_id}"), 1);
+        return Err(Again::Refused(why));
+    }
     give_up(daemon, arc, host, checkpoint_id, REFUSED)
 }
 
@@ -505,11 +527,40 @@ fn save_refusal(daemon: &Daemon, arc: &ArcStore, checkpoint_id: &str) -> Result<
     Ok(())
 }
 
-/// Where the turn that sent the message `step` opens in `history`.
+/// Where the turn that sent the message `step` opens in `history`: its first attempt, which has the
+/// task.
 fn opening_of(history: &[Message], step: &str) -> Option<usize> {
     let at = (history.iter()).rposition(|m| m.id.as_deref() == Some(step))?;
-    let opened = resume::opened(&history[..=at]);
-    (opened <= at).then_some(opened)
+    let key = history[..=at].iter().rev().find_map(resume::turn_key)?;
+    (history.iter()).position(|m| resume::turn_key(m) == Some(key))
+}
+
+/// Where each turn opens in which the job that sent the message `step` came to it. One that went on
+/// with the job says only what came of its question: the task is in the turn that asked it.
+fn turns_of(arc: &ArcStore, history: &[Message], step: &str) -> ouro_arc::Result<Vec<usize>> {
+    let mut turns = Vec::new();
+    let mut next = opening_of(history, step);
+    while let Some(at) = next {
+        turns.push(at);
+        let went_on =
+            resume::turn_key(&history[at]).and_then(|key| key.strip_prefix(OWED)?.rsplit_once(':'));
+        let made = match went_on {
+            Some((id, _)) => arc.side_effect_payload(&format!("{STEP}{id}"))?,
+            None => None,
+        };
+        next = made.and_then(|made| opening_of(history, made["step"].as_str()?));
+    }
+    Ok(turns)
+}
+
+/// Each decided call of `session`: its checkpoint id, and the message that made it.
+fn decided(arc: &ArcStore, session: &str) -> ouro_arc::Result<Vec<(String, String)>> {
+    let sql = "SELECT json_group_array(json_array(substr(idempotency_key, length(?1) + 1), \
+               json_extract(payload, '$.step'))) FROM side_effect_payloads \
+               WHERE idempotency_key > ?1 AND idempotency_key < ?1 || '~' \
+               AND json_extract(payload, '$.session') = ?2";
+    let found = arc.find_payload(sql, &[STEP, session])?;
+    Ok(serde_json::from_value(found.unwrap_or_else(|| json!([])))?)
 }
 
 /// The first message of `history` that a job in `session` still needs: the task of the earliest
@@ -533,30 +584,67 @@ pub(crate) fn still_needed(
     let mut steps = Vec::new();
     for cp in arc.list_session_approvals(session)? {
         // As long as `due` still brings the job back for it.
-        let wanted = now < cp.expires_at_ms.saturating_add(STILL_WANTED_MS);
+        let wanted = now < cp.expires_at_ms.saturating_add(STILL_WANTED_MS)
+            && question_chat(arc, &cp).is_some();
         if cp.stage.is_pending() && (wanted || asked(&cp.id)?.is_some()) {
             steps.extend(cp.assistant_message_id);
         }
     }
-    for (name, _) in arc.counters_with_prefix(OWED)? {
-        let ask = asked(name.strip_prefix(OWED).unwrap_or_default())?;
-        steps.extend(ask.filter(|a| a.session == session).and_then(|a| a.step));
+    let owed = arc.counters_with_prefix(OWED)?;
+    if !owed.is_empty() {
+        let mut decided = decided(arc, session)?;
+        decided.retain(|(id, _)| {
+            owed.iter()
+                .any(|(o, _)| o.strip_prefix(OWED) == Some(id.as_str()))
+        });
+        steps.extend(decided.into_iter().map(|(_, step)| step));
     }
     let mut first = None;
-    while let Some(step) = steps.pop() {
-        let Some(at) = opening_of(history, &step) else {
-            continue;
-        };
-        first = Some(first.map_or(at, |first: usize| first.min(at)));
-        // A turn that went on with the job says only what came of its question: the task is in the
-        // turn that asked it.
-        let went_on =
-            resume::turn_key(&history[at]).and_then(|key| key.strip_prefix(OWED)?.rsplit_once(':'));
-        if let Some((id, _)) = went_on {
-            steps.extend(asked(id)?.and_then(|a| a.step));
-        }
+    for step in steps {
+        let turns = turns_of(arc, history, &step)?;
+        first = turns.into_iter().chain(first).min();
     }
     Ok(first)
+}
+
+/// Whether a question of the job in `session` is still open. Another run of the job would put its
+/// own messages after the call that waits, which then couldn't run on a yes.
+pub(super) fn waits_for_answer(daemon: &Daemon, arc: &ArcStore, session: &str) -> bool {
+    let now = daemon.clock().now_ms();
+    let open = |cp: &ApprovalCheckpoint| cp.stage.is_pending() && now < cp.expires_at_ms;
+    arc.list_session_approvals(session)
+        .is_ok_and(|all| all.iter().any(open))
+}
+
+/// Whether a call that a person approved for the job behind `checkpoint_id`, in `session`, ran or
+/// may have: the last one it asked for, or one before.
+fn may_have_run(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    host: &Host,
+    checkpoint_id: &str,
+    session: &str,
+) -> Result<bool, Again> {
+    let ran = |id: &str| {
+        let approved = host.ask_answer(id)?.is_some_and(|a| a.approved);
+        Ok::<_, Again>(approved && !never_ran(arc, id)?)
+    };
+    if ran(checkpoint_id)? {
+        return Ok(true);
+    }
+    let decided = decided(arc, session).map_err(|e| e.to_string())?;
+    let Some((_, step)) = decided.iter().find(|(id, _)| id == checkpoint_id) else {
+        return Ok(false);
+    };
+    // The chat hears that the job stopped even when its history can't be read.
+    let history = daemon.load_history(session).unwrap_or_default();
+    let turns = turns_of(arc, &history, step).map_err(|e| e.to_string())?;
+    for (id, step) in &decided {
+        if opening_of(&history, step).is_some_and(|at| turns.contains(&at)) && ran(id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Tells the chat that its job stopped and why, and leaves the job.
@@ -569,8 +657,7 @@ fn give_up(
 ) -> Result<(), Again> {
     emit(daemon, "ask_given_up", checkpoint_id, why);
     if let Some(ask) = host.asked(checkpoint_id)? {
-        let approved = host.ask_answer(checkpoint_id)?.is_some_and(|a| a.approved);
-        let ran = match approved && !never_ran(arc, checkpoint_id)? {
+        let ran = match may_have_run(daemon, arc, host, checkpoint_id, &ask.session)? {
             true => " What you approved may already have run.",
             false => "",
         };
@@ -594,7 +681,9 @@ fn give_up(
 
 /// The job behind `checkpoint_id` is owed nothing more.
 fn settled(arc: &ArcStore, checkpoint_id: &str) -> Result<(), Again> {
-    let gone = forget(arc, &format!("{OWED}{checkpoint_id}"));
+    // The debt first: without it, what is left of the mark means nothing.
+    let gone = forget(arc, &format!("{OWED}{checkpoint_id}"))
+        .and_then(|()| forget(arc, &format!("{UNSAVED}{checkpoint_id}")));
     gone.map_err(|e| Again::Soon(e.to_string()))
 }
 
