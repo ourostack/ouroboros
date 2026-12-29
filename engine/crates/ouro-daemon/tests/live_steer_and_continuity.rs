@@ -1323,6 +1323,64 @@ fn what_a_side_turn_finished_is_not_done_again() {
     assert_eq!(got, ["Looking now.", "Booked for two."]);
 }
 
+/// What a side turn sends with `send_message` answers only what he wrote before it started. He
+/// writes again while it runs, and a second side turn answers that.
+#[test]
+fn a_message_a_side_turn_sends_is_no_answer_to_what_came_while_it_ran() {
+    let clock = Arc::new(ManualClock::new(NOW));
+    let beside = Arc::new(Gate::default());
+    let held = beside.clone();
+    let call = |name: &str, input: Value| {
+        vec![
+            ModelEvent::Block(ouro_core::ContentBlock::tool_use(name, name, input)),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]
+    };
+    let model = ScriptedModel::new(Box::new(move |req, nth| {
+        let brief = |m: &Message| own_words(m).contains("answering beside yourself");
+        let last = req.messages.last().map(own_words).unwrap_or_default();
+        Ok(match req.messages.iter().any(brief) {
+            false if nth == 0 => call("lookup", json!({})),
+            true if req.messages.last().is_some_and(brief) => {
+                if last.contains("and from where?") {
+                    return Ok(says("The front gate."));
+                }
+                held.pass();
+                let to = json!({
+                    "sense": "imessage",
+                    "conversation_id": SAM_CHAT,
+                    "text": "At 15:40.",
+                });
+                call("send_message", to)
+            }
+            _ => says("NO_REPLY"),
+        })
+    }));
+    let w = SenseWorld::with(Arc::new(model), clock.clone());
+    let ended = || events(&w.daemon, "sense_host", "side_turn").len();
+    let got = || -> Vec<String> { w.outbox.sent().into_iter().map(|(_, text)| text).collect() };
+    w.sam_writes("k1", "make the album");
+    w.gate.wait_reached(1);
+    clock.advance(1_000);
+    w.host
+        .send_proactive("imessage", SAM_CHAT, "On it.", "w1")
+        .unwrap();
+    clock.advance(1_000);
+    w.sam_writes("k2", "what time's the van?");
+    clock.advance(46_000);
+    beside.wait_reached(1);
+    w.sam_writes("k3", "and from where?");
+    clock.advance(5_000);
+    beside.release();
+    wait_for("the side turn's end", || ended() == 1);
+    assert_eq!(got(), ["On it.", "At 15:40."]);
+    clock.advance(40_000);
+    wait_for("the second side turn's end", || ended() == 2);
+    assert_eq!(got(), ["On it.", "At 15:40.", "The front gate."]);
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+}
+
 const TRAIN: &str = "Your train is at 9, from platform 2.";
 
 /// Sam's chat, busy with a lookup when another session gives it the train line to say. The turn

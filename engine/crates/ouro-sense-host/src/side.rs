@@ -123,8 +123,6 @@ pub(super) struct Unheard {
     writing: bool,
     /// The streamed words that last showed. They are journaled only once they are all written.
     shown: Option<Reached>,
-    /// The keys side turns sent under, each turn's own first: those are no word from the busy one.
-    side_keys: Vec<String>,
     /// When a side turn last ended. What came while it ran waits from then.
     from_ms: u64,
     /// When the turn last started, or last waited for a model that is out.
@@ -310,7 +308,6 @@ impl Conv {
             }
             key += &format!("@{now_ms}");
         }
-        self.unheard.side_keys.push(key.clone());
         let busy = self.snapshot(now_ms);
         let opening = &self.turn.opening;
         let asked = (jobs.iter().all(|job| job.key != opening.key))
@@ -446,17 +443,36 @@ impl Host {
         let (transport, chat) = self.goes_to(sense, conversation_id);
         let ck = conv_key(&transport, &chat);
         if from == session(&ck) {
-            self.on_conv(&ck, |conv| conv.unheard.side_keys.push(key.into()));
+            self.note_side_key(&ck, key);
+        }
+    }
+
+    fn note_side_key(&self, ck: &str, key: &str) {
+        let mut chats = lock(&self.inner.side_keys);
+        chats.entry(ck.into()).or_default().push(key.into());
+    }
+
+    /// The keys side turns sent under in the chat `ck`, each turn's own before what it sent for
+    /// itself: those are no word from the busy turn.
+    fn side_keys(&self, ck: &str) -> Vec<String> {
+        let chats = lock(&self.inner.side_keys);
+        chats.get(ck).cloned().unwrap_or_default()
+    }
+
+    /// Forgets those once the chat has neither a turn nor a side turn: whoever writes next does so
+    /// after all of them.
+    pub(super) fn forget_sides(&self, convs: &HashMap<String, Conv>, ck: &str) {
+        if !convs.contains_key(ck) && !lock(&self.inner.active_keys).contains(&session(ck)) {
+            lock(&self.inner.side_keys).remove(ck);
         }
     }
 
     /// What reached the chat of `p` since `since_ms`, other than from its side turns.
     fn reached(&self, p: &InboundParams, since_ms: u64) -> Option<Reached> {
         let ck = conv_key(&p.transport, &p.conversation_id);
-        let seen = |conv: &mut Conv| (conv.unheard.shown, conv.unheard.side_keys.clone());
-        let (shown, but) = self.on_conv(&ck, seen).unwrap_or_default();
+        let shown = self.on_conv(&ck, |conv| conv.unheard.shown).flatten();
         let store = &self.inner.store;
-        let sent = store.last_reached(&p.conversation_id, since_ms, &but);
+        let sent = store.last_reached(&p.conversation_id, since_ms, &self.side_keys(&ck));
         let shown = shown.filter(|shown| shown.landed_ms >= since_ms);
         let all = sent.ok().flatten().into_iter().chain(shown);
         all.reduce(|a, b| Reached {
@@ -497,7 +513,10 @@ impl Host {
         }
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let errand = self.on_conv(ck, |conv| conv.errand(ck, now)).flatten();
-        errand.iter().for_each(|errand| self.keep_back(errand));
+        for errand in &errand {
+            self.note_side_key(ck, &errand.key);
+            self.keep_back(errand);
+        }
         let (host, ck) = (self.clone(), ck.to_string());
         std::thread::spawn(move || {
             if let Some(errand) = errand {
@@ -505,6 +524,7 @@ impl Host {
                 host.end_beside(&ck, &errand, ended.unwrap_or("panicked"));
             }
             host.release(&key);
+            host.forget_sides(&lock(&host.inner.convs), &ck);
         });
     }
 
@@ -636,12 +656,9 @@ impl Host {
     /// Whether anything the side turn `side`, the last in the chat `ck`, sent there may have
     /// arrived.
     fn side_went(&self, ck: &str, side: &str) -> bool {
-        let its = |conv: &mut Conv| {
-            let keys = conv.unheard.side_keys.iter().skip_while(|key| *key != side);
-            keys.skip(1).cloned().collect::<Vec<_>>()
-        };
-        let sent = self.on_conv(ck, its).unwrap_or_default();
-        let mut keys = std::iter::once(side).chain(sent.iter().map(String::as_str));
+        let keys = self.side_keys(ck);
+        let sent = keys.iter().skip_while(|key| *key != side).skip(1);
+        let mut keys = std::iter::once(side).chain(sent.map(String::as_str));
         keys.any(|key| self.side_words(key).is_some())
     }
 
