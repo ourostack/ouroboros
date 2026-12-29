@@ -181,8 +181,19 @@ fn known_delivered() -> bool {
 impl InboundApprovalBinding {
     /// Whether `text`, sent while this card was open or being acted on, may answer it.
     fn may_mean(&self, text: &str) -> bool {
-        is_typed_approval_reply(self.first, text)
+        compose::match_reply(&typed_answers(), self.first, text).is_some()
             && !(self.answered && compose::reply_number(text).is_some())
+    }
+
+    /// Whether `text` has this card's number with the other answer's word ("deny 3" where 3
+    /// approves), so it answers nothing.
+    fn disagrees(&self, text: &str) -> bool {
+        !self.answered && compose::disagrees(&typed_answers(), self.first, text)
+    }
+
+    /// Whether `text` is about this card, even when its word and number disagree.
+    fn is_named_by(&self, text: &str) -> bool {
+        self.may_mean(text) || self.disagrees(text)
     }
 
     fn is(&self, pending: &PendingApproval) -> bool {
@@ -805,6 +816,12 @@ impl PendingApproval {
     /// The first number after its own replies.
     fn next(&self) -> usize {
         self.first + self.ui.actions.len()
+    }
+
+    /// Whether `text` answers this card, or has its number with the other answer's word.
+    fn is_named_by(&self, text: &str) -> bool {
+        compose::match_reply(&self.ui, self.first, text).is_some()
+            || compose::disagrees(&self.ui, self.first, text)
     }
 
     fn shares_numbers(&self, other: &Self) -> bool {
@@ -4510,6 +4527,7 @@ impl Host {
         let sent_to = ctx.job.bound_approval.cards();
         let meant: Vec<_> = sent_to.iter().filter(|b| b.may_mean(text)).collect();
         let several = meant.len() > 1;
+        let disagrees = sent_to.iter().any(|b| b.disagrees(text));
         let waiting: Vec<_> = open
             .iter()
             .filter(|p| meant.iter().any(|b| b.is(p)))
@@ -4534,9 +4552,7 @@ impl Host {
         let fits: Vec<_> = if several {
             waiting
         } else {
-            open.iter()
-                .filter(|p| compose::match_reply(&p.ui, p.first, text).is_some())
-                .collect()
+            open.iter().filter(|p| p.is_named_by(text)).collect()
         };
         let (expired, live): (Vec<_>, Vec<_>) = fits.into_iter().partition(|p| p.expired(now));
         for card in &expired {
@@ -4544,7 +4560,7 @@ impl Host {
         }
         let reply = match live.last() {
             None if !expired.is_empty() => "That approval expired, so I did nothing.".to_string(),
-            None if meant.is_empty() => return None,
+            None if meant.is_empty() && !disagrees => return None,
             None => "That approval isn't current, so I did nothing.".to_string(),
             Some(_) if several => {
                 self.emit(
@@ -4552,7 +4568,15 @@ impl Host {
                     Level::Info,
                     &[("waiting", json!(live.len()))],
                 );
-                which_request(&live)
+                which_request("I can't tell which request you mean", &live)
+            }
+            Some(card) if compose::disagrees(&card.ui, card.first, text) => {
+                self.emit(
+                    "approval_reply_unclear",
+                    Level::Info,
+                    &[("waiting", json!(1))],
+                );
+                which_request("The word and the number you sent don't match", &[*card])
             }
             // It fits a card that was never confirmed delivered or that opened after it was
             // sent, or its journal entry lacks an ingress-time binding (legacy fail-closed).
@@ -5174,7 +5198,7 @@ impl Host {
         let answers_card = self
             .waiting_cards(&ck)
             .iter()
-            .any(|p| p.delivered && compose::match_reply(&p.ui, p.first, &words).is_some());
+            .any(|p| p.delivered && p.is_named_by(&words));
         if answers_card {
             return None;
         }
@@ -8001,10 +8025,9 @@ fn sense_pause_flag(sense_id: &str) -> String {
 /// Why a recovered turn that was last alive before the replay window is abandoned.
 const STALE_TURN_REASON: &str = "it stopped running too long ago to go on with";
 
-/// Asks which of the requests still waiting a word like "approve" was for.
-fn which_request(waiting: &[&PendingApproval]) -> String {
-    let mut out =
-        "I can't tell which request you mean, so I did nothing. Still waiting:\n".to_string();
+/// Asks which of the requests still waiting an answer was for, after saying `why` it did nothing.
+fn which_request(why: &str, waiting: &[&PendingApproval]) -> String {
+    let mut out = format!("{why}, so I did nothing. Still waiting:\n");
     for p in waiting {
         let answers: Vec<_> = (p.ui.actions.iter().enumerate())
             .map(|(i, a)| format!("{} to {}", p.first + i, a.label.to_lowercase()))
@@ -8019,9 +8042,9 @@ fn which_request(waiting: &[&PendingApproval]) -> String {
     out
 }
 
-/// Whether `text` answers an approval card whose replies are numbered from `first`.
-fn is_typed_approval_reply(first: usize, text: &str) -> bool {
-    let template = ComposedUi {
+/// The answers every approval card takes, to read a typed one against.
+fn typed_answers() -> ComposedUi {
+    ComposedUi {
         title: String::new(),
         body: String::new(),
         facts: Vec::new(),
@@ -8039,8 +8062,7 @@ fn is_typed_approval_reply(first: usize, text: &str) -> bool {
                 approval_digest: None,
             },
         ],
-    };
-    compose::match_reply(&template, first, text).is_some()
+    }
 }
 
 /// Whether an inline reply stays part of one ongoing conversation: the turn joins the

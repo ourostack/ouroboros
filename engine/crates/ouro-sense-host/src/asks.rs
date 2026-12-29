@@ -356,8 +356,15 @@ impl Host {
         self.read_words(sense, p, cards, text, &words)
             .unwrap_or_else(|e| {
                 self.alert("asks_unread", &p.idempotency_key, &e);
-                // It may be for a question, so it can't be left to answer a card either.
-                let answers = words.outright || (words.says.is_some() && words.number.is_some());
+                // It may be for a question, so it can't be left to answer a card either. A low
+                // number is never a question's.
+                let answers = match words.number {
+                    Some(n) if n <= NUMBERED_AFTER => {
+                        matches!(cards, IngressApprovalContext::NoneOpen) && words.says.is_some()
+                    }
+                    Some(_) => words.says.is_some(),
+                    None => words.outright,
+                };
                 answers.then(|| {
                     AskReading::nothing(
                         "[This approved and denied nothing: which requests wait here couldn't be \
@@ -421,9 +428,11 @@ impl Host {
                 };
         }
         // Cards number upwards while any waits, so one can reach a question's number.
-        let picks_card = words.says.is_none() && cards.cards().iter().any(|c| c.may_mean(text));
+        // Shared, it answers neither.
+        let names_card =
+            words.number.is_some() && cards.cards().iter().any(|card| card.is_named_by(text));
         let chosen = match (words.number, words.says) {
-            (Some(_), _) if picks_card => None,
+            (Some(_), _) if names_card => None,
             (Some(n), _) => open.iter().find(|o| o.ask.number == n),
             (None, Some(_)) if replied.is_some() => replied,
             // One they may never have seen needs its number.
@@ -439,7 +448,7 @@ impl Host {
         let elsewhere = match words.number {
             // Low numbers are the cards' own.
             Some(n) if n <= NUMBERED_AFTER => has_card || open.is_empty(),
-            Some(n) if picks_card => open.iter().all(|o| o.ask.number != n),
+            Some(n) if names_card => open.iter().all(|o| o.ask.number != n),
             // A number on its own may answer anything the two were talking about.
             Some(_) => words.says.is_none() && open.is_empty(),
             None => (open.is_empty() && !another) || (has_card && !words.outright),

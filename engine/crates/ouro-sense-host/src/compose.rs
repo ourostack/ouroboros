@@ -46,18 +46,53 @@ fn reply_word(text: &str) -> String {
         .to_lowercase()
 }
 
-/// The number a typed reply picks an action by, when it is one.
-pub fn reply_number(text: &str) -> Option<usize> {
-    reply_word(text).parse().ok()
+/// A typed reply's word and number: "approve", "3", or the two together, "approve 3".
+fn reply_parts(text: &str) -> (Option<String>, Option<usize>) {
+    let said = reply_word(text);
+    if let Ok(n) = said.parse() {
+        return (None, Some(n));
+    }
+    if let Some((word, number)) = said.rsplit_once(char::is_whitespace)
+        && let Ok(n) = reply_word(number).parse()
+    {
+        return (Some(reply_word(word)), Some(n));
+    }
+    (Some(said), None)
 }
 
-/// Maps a typed reply ("1", "approve") onto one of the card's actions, numbered from `first`.
+/// The number a typed reply picks an action by, when it has one.
+pub fn reply_number(text: &str) -> Option<usize> {
+    reply_parts(text).1
+}
+
+/// The actions a typed reply's word and number each name, when they name one.
+fn named<'a>(
+    ui: &'a ComposedUi,
+    first: usize,
+    (word, number): &(Option<String>, Option<usize>),
+) -> (Option<&'a UiAction>, Option<&'a UiAction>) {
+    let called = |t: &String| {
+        ui.actions
+            .iter()
+            .find(|a| a.label.to_lowercase() == *t || a.id.to_lowercase() == *t)
+    };
+    let at = |n: usize| n.checked_sub(first).and_then(|i| ui.actions.get(i));
+    (word.as_ref().and_then(called), number.and_then(at))
+}
+
+/// Maps a typed reply ("1", "approve", "approve 1") onto one of the card's actions, numbered from
+/// `first`. A word and a number together must name the same one.
 pub fn match_reply<'a>(ui: &'a ComposedUi, first: usize, text: &str) -> Option<&'a UiAction> {
-    if let Some(n) = reply_number(text) {
-        return n.checked_sub(first).and_then(|i| ui.actions.get(i));
+    let parts = reply_parts(text);
+    let (by_word, by_number) = named(ui, first, &parts);
+    match parts {
+        (Some(_), Some(_)) => by_word.filter(|a| by_number.is_some_and(|b| a.id == b.id)),
+        _ => by_word.or(by_number),
     }
-    let t = reply_word(text);
-    ui.actions
-        .iter()
-        .find(|a| a.label.to_lowercase() == t || a.id.to_lowercase() == t)
+}
+
+/// Whether a typed reply has this card's number with the word for another of its actions, such as
+/// "deny 1" where 1 approves.
+pub fn disagrees(ui: &ComposedUi, first: usize, text: &str) -> bool {
+    matches!(named(ui, first, &reply_parts(text)), (Some(a), Some(b)) if a.id != b.id)
 }

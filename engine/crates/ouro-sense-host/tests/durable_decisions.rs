@@ -1182,6 +1182,86 @@ fn a_job_and_two_cards_waiting_in_one_chat_are_each_answered_by_their_own_number
 }
 
 #[test]
+fn the_word_with_a_cards_number_answers_that_card_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    said("m1", "/ask deploy");
+    said("m2", "/ask publish");
+    let job = job_asks(&rig, &clock, "book");
+
+    assert_eq!(said("m3", "Approve 3."), "cp-publish approved=true");
+    assert_eq!(job_approved(&rig, &job), None);
+    assert_eq!(said("m4", "deny #2"), "cp-deploy approved=false");
+    assert_eq!(job_approved(&rig, &job), None);
+    let told = said("m5", "approve 101");
+    assert!(told.contains("[This approved request 101"), "{told}");
+    assert_eq!(job_approved(&rig, &job), Some(true));
+    stop(rig, client);
+}
+
+#[test]
+fn a_word_that_disagrees_with_its_number_answers_nothing_and_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    said("m1", "/ask deploy");
+    said("m2", "/ask publish");
+    let asks = "The word and the number you sent don't match, so I did nothing. Still waiting:\n\n\
+                - Run `publish`: reply 3 to approve or 4 to deny";
+    assert_eq!(said("m3", "deny 3"), asks);
+    let job = job_asks(&rig, &clock, "book");
+    assert_eq!(said("m4", "approve 4"), asks);
+    assert_eq!(job_approved(&rig, &job), None);
+
+    // Every request still waits.
+    assert_eq!(said("m5", "approve 3"), "cp-publish approved=true");
+    assert_eq!(said("m6", "approve 1"), "cp-deploy approved=true");
+    assert_eq!(job_approved(&rig, &job), None);
+    stop(rig, client);
+}
+
+#[test]
+fn a_number_that_a_card_and_a_job_share_answers_neither() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    // Each card takes two numbers, so the last of these is 101 to approve and 102 to deny.
+    for n in 0..=50 {
+        said(&format!("ask-{n}"), &format!("/ask step-{n}"));
+    }
+    assert!(said("m0", "deny 101").contains("reply 101 to approve or 102 to deny"));
+    let job = job_asks(&rig, &clock, "book");
+    for (key, text) in [("m1", "approve 101"), ("m2", "deny 101"), ("m3", "101")] {
+        let told = said(key, text);
+        assert!(told.contains("approved and denied nothing"), "{told}");
+        assert_eq!(job_approved(&rig, &job), None, "{text}");
+    }
+    // The card is still open under its other number.
+    assert_eq!(said("m4", "deny 102"), "cp-step-50 approved=false");
+    assert_eq!(job_approved(&rig, &job), None);
+    stop(rig, client);
+}
+
+#[test]
 fn an_approve_sent_again_while_a_card_is_acted_on_never_answers_a_job() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
@@ -1503,7 +1583,7 @@ fn an_approve_answers_nothing_while_the_job_questions_cannot_be_read() {
     let told = said("m2", "approve");
     assert!(told.contains("couldn't be read"), "{told}");
     // The card's own number needs no question to be read.
-    assert_eq!(said("m3", "1"), "cp-deploy approved=true");
+    assert_eq!(said("m3", "approve 1"), "cp-deploy approved=true");
     stop(rig, client);
 }
 

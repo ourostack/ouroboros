@@ -1,7 +1,7 @@
 use ouro_arc::{ArcStore, BackoffPolicy};
 use ouro_core::exec::Trust;
 use ouro_sense_host::auth::Authenticator;
-use ouro_sense_host::compose::{Rendered, match_reply, render, text_fallback};
+use ouro_sense_host::compose::{Rendered, disagrees, match_reply, render, text_fallback};
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::control::{ControlIntent, classify};
 use ouro_sense_host::friends::{
@@ -148,6 +148,24 @@ fn composed_ui_renders_natively_or_as_mobile_safe_text() {
         match_reply(&card(), 3, "2").is_none(),
         "another card's number"
     );
+    for (text, id) in [("approve 3", "approve"), ("Deny #4.", "deny")] {
+        assert_eq!(match_reply(&card(), 3, text).unwrap().id, id, "{text}");
+        assert!(!disagrees(&card(), 3, text), "{text}");
+    }
+    for text in ["deny 3", "approve, 4"] {
+        assert!(match_reply(&card(), 3, text).is_none(), "{text}");
+        assert!(disagrees(&card(), 3, text), "{text}");
+    }
+    for text in [
+        "approve 1",
+        "approve it 3",
+        "section 3",
+        "approve 3 4",
+        "approve 3.5",
+    ] {
+        assert!(match_reply(&card(), 3, text).is_none(), "{text}");
+        assert!(!disagrees(&card(), 3, text), "{text}");
+    }
 }
 
 fn binding() -> SenseBinding {
