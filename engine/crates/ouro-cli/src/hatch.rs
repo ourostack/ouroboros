@@ -704,9 +704,13 @@ fn code_line(person: &str, code: &Code) -> String {
 
 /// A time by this computer's clock, with its zone and day: it may be read late, or somewhere else.
 fn clock_time(ms: u64) -> String {
-    let at = jiff::Timestamp::from_millisecond(ms.try_into().unwrap_or(i64::MAX));
-    at.unwrap_or(jiff::Timestamp::MAX)
-        .to_zoned_datetime(jiff::tz::TimeZone::system())
+    let at = i64::try_from(ms)
+        .ok()
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok());
+    let Some(at) = at else {
+        return "GitHub ends it".into();
+    };
+    at.to_zoned_datetime(jiff::tz::TimeZone::system())
         .strftime("%H:%M %Z on %-d %B")
         .to_string()
 }
