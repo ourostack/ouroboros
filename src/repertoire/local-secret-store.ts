@@ -143,7 +143,9 @@ let keychainSilent = false
 
 function security(deps: LocalSecretDeps, args: string[], haveCopy: boolean, input?: string): Ran {
   const ran = run(deps, "security", args, input, haveCopy || keychainSilent ? KEYCHAIN_SHORT_WAIT_MS : KEYCHAIN_WAIT_MS)
-  keychainSilent = ran.timedOut
+  // Only success shows it is open: a locked keychain still says that an item isn't there.
+  if (ran.timedOut) keychainSilent = true
+  else if (ran.status === 0) keychainSilent = false
   return ran
 }
 
@@ -151,9 +153,7 @@ function security(deps: LocalSecretDeps, args: string[], haveCopy: boolean, inpu
  * Whether this account has no default keychain, or names one whose file is gone. Saving then opens macOS's
  * "Keychain Not Found" dialog, whose default button resets the person's keychains. Asking opens nothing.
  */
-function lacksDefaultKeychain(deps: LocalSecretDeps): boolean {
-  // Not through `security()`: a locked keychain answers this too, so it says nothing about whether the next command will be.
-  const ran = run(deps, "security", ["default-keychain"], undefined, KEYCHAIN_SHORT_WAIT_MS)
+function lacksDefaultKeychain(ran: Ran): boolean {
   if (/default keychain could not be found/i.test(ran.detail)) return true
   const file = ran.stdout.replace(/^"|"$/g, "")
   if (ran.status !== 0 || !path.isAbsolute(file)) return false
@@ -175,7 +175,10 @@ function macosKeychain(deps: LocalSecretDeps): LocalSecretStore {
       read: (slot, haveCopy) => security(deps, ["find-generic-password", ...item(slot), "-w"], haveCopy),
       // The secret goes in on standard input: any process can see another's command line.
       write: (slot, secret, replace, haveCopy) => {
-        if (lacksDefaultKeychain(deps)) {
+        // Not through `security()`: a locked keychain answers this too.
+        const asked = run(deps, "security", ["default-keychain"], undefined, KEYCHAIN_SHORT_WAIT_MS)
+        if (asked.timedOut) return asked
+        if (lacksDefaultKeychain(asked)) {
           throw new Error(`failed to store ${slot.noun} in macOS Keychain: this account has no default keychain. Fix: choose one in Keychain Access, then try again.`)
         }
         return security(deps, ["-i"], haveCopy, `${["add-generic-password", ...(replace ? ["-U"] : []), ...[...item(slot), "-w", secret].map(quoteSecurityArg)].join(" ")}\n`)

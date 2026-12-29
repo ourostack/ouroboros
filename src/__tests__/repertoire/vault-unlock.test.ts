@@ -476,14 +476,19 @@ describe("vault unlock local stores", () => {
     expect(() => readVaultUnlockSecret(config, { platform: "darwin", spawnSync })).toThrow("Blocked by the sandbox this command runs in")
   })
 
-  it("reports a timed-out keychain read rather than treating the vault secret as missing", () => {
+  it("reports a timed-out keychain read or removal rather than treating the vault secret as missing", () => {
     emitTestEvent("vault unlock keychain read timeout")
     const spawnSync = vi.fn(() => ({
       status: null, stdout: "", stderr: "",
       error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }),
     })) as VaultUnlockDeps["spawnSync"]
+    expect(() => clearVaultUnlockSecret(config, { platform: "darwin", spawnSync }))
+      .toThrow("failed to clear vault unlock secret from macOS Keychain: the keychain did not respond")
+    expect(spawnSync).toHaveBeenCalledWith("security", expect.arrayContaining(["delete-generic-password"]), { encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL" })
     expect(() => readVaultUnlockSecret(config, { platform: "darwin", spawnSync }))
       .toThrow("the keychain did not respond; it may be locked")
+    // Answer once, so the next test's keychain gets the long wait again.
+    readVaultUnlockSecret(config, { platform: "darwin", spawnSync: vi.fn(() => ok("secret")) as VaultUnlockDeps["spawnSync"] })
   })
 
   it("renders no-agent repair guidance for missing secure stores and locked stores", () => {
