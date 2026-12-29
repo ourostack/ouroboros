@@ -5037,7 +5037,7 @@ fn a_handed_line_waits_a_little_and_goes_out_once_when_its_machine_wakes_offline
 fn a_reminder_the_other_machine_sent_by_imessage_counts_as_delivered() {
     let w = World::new();
     let first = w.start("mini");
-    w.pass(MINUTE, &[&first]);
+    w.pass(3 * MINUTE, &[&first]);
     let _hangs = w.hang_next();
     first.hear(w.message("one"));
     let until = std::time::Instant::now() + Duration::from_secs(30);
