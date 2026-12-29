@@ -8,6 +8,7 @@
 //! [`submit_restart`] hands the reload to a launchd job of its own. The daemon submits it
 //! (`POST /v1/actions/restart`), since the sandbox an agent's commands run in may not.
 
+use ouro_core::exec::OutputOnceEnded;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -80,7 +81,7 @@ pub type Runner<'a> = &'a dyn Fn(&str, &[&str]) -> Result<String, String>;
 pub fn system(program: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(program)
         .args(args)
-        .output()
+        .output_once_ended()
         .map_err(|e| format!("can't run `{program}`: {e}"))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());

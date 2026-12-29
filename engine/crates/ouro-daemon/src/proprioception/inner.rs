@@ -12,6 +12,7 @@ use ouro_arc::{
     record_due_ms, record_time_ms,
 };
 use ouro_core::ModelExecutor;
+use ouro_core::exec::OutputOnceEnded;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::{OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS};
 use ouro_sense_host::steer::ActiveTurn;
@@ -67,7 +68,7 @@ pub fn disk_of(path: &Path) -> Option<Disk> {
     let out = std::process::Command::new("df")
         .arg("-Pk")
         .arg(path)
-        .output()
+        .output_once_ended()
         .ok()?;
     parse_df(&String::from_utf8_lossy(&out.stdout))
 }

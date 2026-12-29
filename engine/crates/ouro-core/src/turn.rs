@@ -9,8 +9,9 @@
 use crate::breaker::{BreakReason, LoopBreaker};
 use crate::exec::{
     Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest,
-    Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome,
-    Trust, Usage, collect_response, collect_response_streaming, offered_tools, random_hex,
+    OutputOnceEnded, Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext,
+    ToolExecutor, ToolOutcome, Trust, Usage, collect_response, collect_response_streaming,
+    offered_tools, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
@@ -431,7 +432,7 @@ fn detect_local_host_id() -> String {
         }
     }
     #[cfg(unix)]
-    if let Ok(out) = std::process::Command::new("hostname").output()
+    if let Ok(out) = std::process::Command::new("hostname").output_once_ended()
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);
@@ -448,7 +449,7 @@ fn detect_local_host_id() -> String {
         }
     }
     #[cfg(windows)]
-    if let Ok(out) = std::process::Command::new("hostname").output()
+    if let Ok(out) = std::process::Command::new("hostname").output_once_ended()
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);
@@ -487,7 +488,7 @@ pub fn is_os_pid_alive(pid: u32) -> bool {
     {
         let Ok(out) = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
+            .output_once_ended()
         else {
             return true;
         };
