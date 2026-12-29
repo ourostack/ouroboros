@@ -84,6 +84,8 @@ pub struct TurnConfig {
     pub trust: Trust,
     /// Who approved the call this turn resumes with. Only that call runs with their trust.
     pub approver: Option<Trust>,
+    /// The turn whose approval this one answers, when it goes on with that turn's work.
+    pub goes_on: Option<crate::effort::GoesOn>,
     pub approval_ttl_ms: u64,
     /// Renewable lease duration for an in-flight [`ApprovalStage::Executing`] claim.
     pub execution_lease_ms: u64,
@@ -156,6 +158,7 @@ impl TurnConfig {
             effort: None,
             trust: Trust::Friend,
             approver: None,
+            goes_on: None,
             approval_ttl_ms: 15 * 60 * 1000,
             execution_lease_ms: DEFAULT_EXECUTION_LEASE_MS,
             subagent_depth: 0,
@@ -5961,6 +5964,19 @@ fn drive(
         let mut tools = offered_tools(deps.tools, cfg.trust);
         sort_tool_descriptors(&mut tools);
 
+        let with_choice;
+        let goes_on = cfg.goes_on.as_ref();
+        let cfg = match crate::effort::chosen_effort(history, dctx.turn_start, goes_on) {
+            None => cfg,
+            chosen => {
+                with_choice = TurnConfig {
+                    effort: chosen,
+                    ..cfg.clone()
+                };
+                &with_choice
+            }
+        };
+
         let mut system = cfg.system.clone();
         if let Some(bounds) = format_bound_orientation(cfg, breaker.steps(), usage, now_ms) {
             append_uncached_system_note(&mut system, bounds);
@@ -5975,9 +5991,6 @@ fn drive(
 
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
-        }
-        if let Some(chosen) = crate::effort::chosen_effort(history, dctx.turn_start) {
-            request.effort = Some(chosen);
         }
         // A request the provider refuses outright fails the same way every time, so a stored
         // block it no longer accepts would sink every later turn: send it repaired, once.

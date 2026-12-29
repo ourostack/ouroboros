@@ -1749,6 +1749,14 @@ impl Host {
         }
     }
 
+    /// The key of the turn that asked for the approval `turn_key` answers.
+    pub fn answered_for(&self, turn_key: &str) -> Option<String> {
+        let Ok(Some(Decided::Approval(approved))) = self.decisions().decided(turn_key) else {
+            return None;
+        };
+        approved.origin.map(|asked| asked.key)
+    }
+
     /// A resumed session can be answering a card from another thread. Its mailbox,
     /// not the session name or the original request, identifies the answer in flight.
     pub fn mailbox_turn(&self, token: &CancelToken) -> Option<String> {

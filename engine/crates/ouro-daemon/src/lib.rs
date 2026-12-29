@@ -6487,6 +6487,17 @@ impl Daemon {
         .for_trust(cfg.trust)
     }
 
+    /// The work a turn goes on with when it answers an approval: the turn `key` answers for, and
+    /// `key` itself when that `asked` for the approval.
+    fn goes_on(&self, key: &str, asked: bool, from: usize) -> Option<ouro_core::effort::GoesOn> {
+        let host = self.sense_host();
+        let before = host.and_then(|host| host.answered_for(key));
+        let keys: Vec<String> = (before.into_iter())
+            .chain(asked.then(|| key.into()))
+            .collect();
+        (!keys.is_empty()).then_some(ouro_core::effort::GoesOn { keys, from })
+    }
+
     /// The config a conversation turn runs with. Its one system block is cached and the same on
     /// every turn: the psyche, the instructions and the turn-context contract. The turn's
     /// evidence rides on its user message instead ([`attach_turn_context`]), so each turn reuses
@@ -7447,6 +7458,9 @@ impl Daemon {
         }
         // Trimming only drops messages from before the turn's own.
         let mine = own - trim.messages_dropped;
+        if !req.clean_context {
+            cfg.goes_on = self.goes_on(key, false, mine);
+        }
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
         let mut looped = TrimmingExecutor::new(
@@ -8111,6 +8125,9 @@ impl Daemon {
             w.thread = None;
         }
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
+        if let Some(key) = original_key.as_deref() {
+            cfg.goes_on = self.goes_on(key, true, history.len());
+        }
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
             model,

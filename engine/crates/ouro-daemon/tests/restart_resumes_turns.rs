@@ -2923,6 +2923,8 @@ enum Act {
     Say(&'static str),
     /// Sends this much of a reply, then nothing more.
     Halfway(&'static str),
+    /// The provider is down.
+    Down,
     /// Says nothing for [`QUIET`], then answers.
     Think(&'static str),
 }
@@ -2966,6 +2968,7 @@ impl ModelExecutor for Scene {
                 ModelEvent::Stop(StopReason::ToolUse),
             ],
             Act::Say(words) => said(words),
+            Act::Down => return Err(ModelError::Unavailable("the model is down".into())),
             Act::Think(words) => {
                 std::thread::sleep(QUIET);
                 said(words)
@@ -3264,6 +3267,45 @@ fn an_approved_turn_that_dies_keeps_the_effort_it_chose() {
     assert!(host.wait_idle(PATIENCE));
     let high = Some(Effort::High);
     assert_eq!(model.efforts(), [None, high, high, high]);
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// The approved call ran and its approval is spent, so a turn of its own carries on.
+#[test]
+fn an_approved_turn_whose_model_fails_keeps_the_effort_it_chose() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
+        Act::Call("set_effort", json!({"effort": "high", "for": "turn"})),
+        Act::Call("sign", json!({})),
+        Act::Down,
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, outbox, clock) = connected_with(&root, hands, brain, NOON, None);
+    let replied = || outbox.0.lock().unwrap().iter().any(|text| text == REPLY);
+    say(&sense, "m1", "note it", NOON);
+    until("a card", &root, || outbox.0.lock().unwrap().len() == 1);
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m2", "approve", NOON);
+    until("the outage", &root, || model.efforts().len() >= 3);
+    assert!(host.wait_idle(PATIENCE));
+    assert!(!replied());
+    until("a reply", &root, || {
+        clock.advance(15_000);
+        host.poll_outage_replays();
+        replied()
+    });
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m3", "thanks", clock.now_ms());
+    until("the next turn", &root, || model.efforts().len() == 5);
+    assert!(host.wait_idle(PATIENCE));
+    let high = Some(Effort::High);
+    assert_eq!(model.efforts(), [None, high, high, high, None]);
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(notes.lines().count(), 1, "it ran once: {notes}");
     sense.shutdown();
     host.shutdown();
 }

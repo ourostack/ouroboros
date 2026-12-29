@@ -52,11 +52,26 @@ fn effort_told(reply: &str) -> Option<(Effort, bool)> {
     Some((Effort::parse(level)?, span.starts_with(THIS_TURN)))
 }
 
+/// The turn whose approval a turn answers. The answer has a key of its own, and other turns can have
+/// run in between.
+#[derive(Debug, Clone)]
+pub struct GoesOn {
+    /// The keys the work ran under so far, the oldest first.
+    pub keys: Vec<String>,
+    /// Where the answering turn's own messages start in the history.
+    pub from: usize,
+}
+
 /// The effort the turn running from `turn_start` asked its next request to have: the last
 /// [`SET_EFFORT`] call that worked, while it lasts. `None` leaves the lane's setting. A turn
 /// resumed at one of the harness's own prompts is read from the message it answers, without the
-/// turns that ran in between, and without attempts from before one that started clean.
-pub fn chosen_effort(history: &[Message], turn_start: usize) -> Option<Effort> {
+/// turns that ran in between, and without attempts from before one that started clean. One that
+/// answers an approval is read from the turn that asked for it.
+pub fn chosen_effort(
+    history: &[Message],
+    turn_start: usize,
+    goes_on: Option<&GoesOn>,
+) -> Option<Effort> {
     let opened = |m: &Message| m.id.clone().filter(|id| id.starts_with(TURN_MARK));
     let mut start = turn_start;
     while let Some(message) = history.get(start)
@@ -68,21 +83,38 @@ pub fn chosen_effort(history: &[Message], turn_start: usize) -> Option<Effort> {
     {
         start = earlier;
     }
-    let this = history.get(start).and_then(opened);
-    if this.is_some() {
+    let mut this: Vec<String> = history.get(start).and_then(opened).into_iter().collect();
+    if let Some(GoesOn { keys, from }) = goes_on {
+        this = history.get(*from).and_then(opened).into_iter().collect();
+        this.extend(keys.iter().map(|key| format!("{TURN_MARK}{key}")));
+        start = keys
+            .iter()
+            .find_map(|key| {
+                let id = format!("{TURN_MARK}{key}");
+                (history.iter()).rposition(|m| m.id.as_ref() == Some(&id) && !same_step(m))
+            })
+            .unwrap_or(*from);
+    } else if !this.is_empty() {
         // A pickup opens with a harness prompt; what it picks up opened with a message.
         start = history[..=start]
             .iter()
-            .rposition(|m| opened(m) == this && !same_step(m))
+            .rposition(|m| opened(m).as_ref() == this.first() && !same_step(m))
             .unwrap_or(start);
     }
     let mut own = true;
     // `spent` is the choice of a step that is over, unless the next message has it go on.
     let (mut step, mut rest, mut spent) = (None, None, None);
     let mut calls = Vec::new();
-    for message in &history[start..] {
+    for (at, message) in history.iter().enumerate().skip(start) {
         if let Some(turn) = opened(message) {
-            own = this.as_ref().is_none_or(|this| *this == turn);
+            own = this.is_empty() || this.contains(&turn);
+            if !own && goes_on.is_some_and(|goes_on| at < goes_on.from) {
+                // The call that waits for the approval was the step it was for.
+                step = None;
+            }
+        } else if goes_on.is_some_and(|goes_on| goes_on.from == at) {
+            // The approved call's results come after whatever ran while it waited.
+            own = true;
         }
         // What another part of the agent sent or left here meanwhile is no step of this turn.
         if !own || message.proactive_outbound {
@@ -147,19 +179,19 @@ mod tests {
         let mut history = vec![Message::user_text("Nora's puzzle")];
         history.extend(set("a", json!({"effort": "medium", "for": "turn"})));
         history.extend(set("b", json!({"effort": "high"})));
-        assert_eq!(chosen_effort(&history, 0), high);
+        assert_eq!(chosen_effort(&history, 0, None), high);
 
         // The step it was raised for is still under way, wherever the turn is read from.
         for prompt in [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, GO_ON] {
             let mut cut = history.clone();
             cut.push(Message::user_text(format!("{prompt} And more.")));
-            assert_eq!(chosen_effort(&cut, 0), high, "{prompt}");
-            assert_eq!(chosen_effort(&cut, cut.len() - 1), high, "{prompt}");
+            assert_eq!(chosen_effort(&cut, 0, None), high, "{prompt}");
+            assert_eq!(chosen_effort(&cut, cut.len() - 1, None), high, "{prompt}");
             cut.extend(looked.clone());
-            assert_eq!(chosen_effort(&cut, 0), medium, "{prompt}");
+            assert_eq!(chosen_effort(&cut, 0, None), medium, "{prompt}");
             // That step is done, so a later pickup doesn't bring its effort back.
             cut.push(Message::user_text(GO_ON));
-            assert_eq!(chosen_effort(&cut, cut.len() - 1), medium, "{prompt}");
+            assert_eq!(chosen_effort(&cut, cut.len() - 1, None), medium, "{prompt}");
         }
         let mut cut_call = history.clone();
         cut_call.push(looked[0].clone());
@@ -167,7 +199,7 @@ mod tests {
             ContentBlock::tool_result("look", "cut", true),
             ContentBlock::text(CUT_CALL_PROMPT),
         ]));
-        assert_eq!(chosen_effort(&cut_call, 0), high);
+        assert_eq!(chosen_effort(&cut_call, 0, None), high);
 
         // A turn picked up after another one ran goes on with its own choice, not that one's.
         let opens = |text: &str, id: &str| Message::user_text(text).with_id(id);
@@ -177,11 +209,11 @@ mod tests {
         between.extend(set("c", json!({"effort": "low", "for": "turn"})));
         between.push(Message::assistant_text("done"));
         between.push(opens(GO_ON, "turn:nora"));
-        assert_eq!(chosen_effort(&between, between.len() - 1), high);
+        assert_eq!(chosen_effort(&between, between.len() - 1, None), high);
         between.extend(looked.clone());
-        assert_eq!(chosen_effort(&between, between.len() - 3), medium);
+        assert_eq!(chosen_effort(&between, between.len() - 3, None), medium);
         between.push(opens(GO_ON, "turn:frank"));
-        assert_eq!(chosen_effort(&between, between.len() - 1), None);
+        assert_eq!(chosen_effort(&between, between.len() - 1, None), None);
 
         // What another conversation leaves or sends here meanwhile is no step of this turn.
         let mut left = history.clone();
@@ -189,27 +221,27 @@ mod tests {
         left.push(opens("Kit left word.", "note:1"));
         left.push(Message::assistant_text("Tea is on.").with_proactive_outbound());
         left.push(opens(GO_ON, "turn:nora"));
-        assert_eq!(chosen_effort(&left, left.len() - 1), high);
+        assert_eq!(chosen_effort(&left, left.len() - 1, None), high);
 
         // A start that is clean leaves out what a failed attempt chose, and so does its pickup.
         let mut clean = left.clone();
         clean.push(opens("Nora's puzzle", "turn:nora"));
-        assert_eq!(chosen_effort(&clean, clean.len() - 1), None);
+        assert_eq!(chosen_effort(&clean, clean.len() - 1, None), None);
         clean.extend(looked.clone());
         clean.push(opens(GO_ON, "turn:nora"));
-        assert_eq!(chosen_effort(&clean, clean.len() - 1), None);
+        assert_eq!(chosen_effort(&clean, clean.len() - 1, None), None);
         clean.extend(set("d", json!({"effort": "medium", "for": "turn"})));
         clean.push(opens(GO_ON, "turn:nora"));
         clean.push(opens(GO_ON, "turn:nora"));
-        assert_eq!(chosen_effort(&clean, clean.len() - 1), medium);
+        assert_eq!(chosen_effort(&clean, clean.len() - 1, None), medium);
 
         // Handing an answer back is a new step of the same turn.
         history.push(Message::assistant_text("four"));
         history.push(Message::user_text(NOT_SENT));
-        assert_eq!(chosen_effort(&history, history.len() - 1), medium);
+        assert_eq!(chosen_effort(&history, history.len() - 1, None), medium);
 
         history.push(Message::user_text("Kit's next question"));
-        assert_eq!(chosen_effort(&history, history.len() - 1), None);
+        assert_eq!(chosen_effort(&history, history.len() - 1, None), None);
     }
 
     #[test]
@@ -230,12 +262,75 @@ mod tests {
         for (whole_turn, later) in [(true, Some(Effort::Medium)), (false, None)] {
             let told = format!("{} And more.", effort_set(Effort::Medium, whole_turn));
             let mut history = history(told).to_vec();
-            assert_eq!(chosen_effort(&history, 0), Some(Effort::Medium));
+            assert_eq!(chosen_effort(&history, 0, None), Some(Effort::Medium));
             history.extend(look.clone());
-            assert_eq!(chosen_effort(&history, 0), later);
+            assert_eq!(chosen_effort(&history, 0, None), later);
         }
         // A hook can also replace the reply, and then nothing says what the tool took.
         let replaced = history("Seen by a hook.".into());
-        assert_eq!(chosen_effort(&replaced, 0), None);
+        assert_eq!(chosen_effort(&replaced, 0, None), None);
+    }
+
+    #[test]
+    fn a_turn_that_answers_an_approval_goes_on_at_the_effort_of_the_one_that_asked() {
+        let opens = |text: &str, id: &str| Message::user_text(text).with_id(id);
+        let step = |id: &str, name: &str, input: Value, reply: &str| {
+            [
+                Message::assistant(vec![ContentBlock::tool_use(id, name, input)]),
+                Message::user(vec![ContentBlock::tool_result(id, reply, false)]),
+            ]
+        };
+        let set = |id: &str, effort: Effort, whole_turn: bool| {
+            let told = effort_set(effort, whole_turn);
+            step(id, SET_EFFORT, json!({}), &told)
+        };
+        let from = |keys: &[&str], from: usize| {
+            let keys = keys.iter().map(|key| (*key).into()).collect();
+            Some(GoesOn { keys, from })
+        };
+        let (low, medium, high) = (Some(Effort::Low), Some(Effort::Medium), Some(Effort::High));
+        let mut asked = vec![opens("Nora's booking", "turn:nora")];
+        asked.extend(set("a", Effort::Medium, true));
+        asked.extend(set("b", Effort::High, false));
+        // Another turn ran while the call waited.
+        asked.push(opens("Kit's question", "turn:kit"));
+        asked.extend(set("c", Effort::Low, true));
+        asked.push(Message::assistant_text("done"));
+
+        // The approved call runs, and the turn goes on under its own key.
+        let at = asked.len();
+        let mut resumed = asked.clone();
+        resumed.extend(step("sign", "sign", json!({}), "signed"));
+        let goes_on = from(&["nora"], at);
+        assert_eq!(chosen_effort(&resumed, 3, goes_on.as_ref()), medium);
+        let mut later = resumed.clone();
+        later.extend(set("d", Effort::High, false));
+        assert_eq!(chosen_effort(&later, 3, goes_on.as_ref()), high);
+
+        // The model failed after the call, so the answer opens a turn that carries on.
+        let at = resumed.len();
+        resumed.push(opens("[approved earlier: sign]", "turn:yes"));
+        let goes_on = from(&["nora"], at);
+        assert_eq!(chosen_effort(&resumed, at, goes_on.as_ref()), medium);
+        resumed.extend(set("e", Effort::Low, true));
+        // It dies too, and is picked up after another turn.
+        resumed.push(opens("Kit again", "turn:kit"));
+        resumed.extend(set("f", Effort::High, true));
+        resumed.push(opens(GO_ON, "turn:yes"));
+        let last = resumed.len() - 1;
+        assert_eq!(chosen_effort(&resumed, last, goes_on.as_ref()), low);
+
+        // It asks for another approval, and still goes on with what the first one chose.
+        let mut again = asked[..5].to_vec();
+        again.push(opens("[approved earlier: sign]", "turn:yes"));
+        let at = again.len();
+        again.extend(step("send", "send", json!({}), "sent"));
+        let goes_on = from(&["nora", "yes"], at);
+        assert_eq!(chosen_effort(&again, 5, goes_on.as_ref()), medium);
+
+        // The one that asked has been trimmed away: nobody else's choice stands in.
+        let left = asked[5..].to_vec();
+        let goes_on = from(&["nora"], left.len());
+        assert_eq!(chosen_effort(&left, 0, goes_on.as_ref()), None);
     }
 }
