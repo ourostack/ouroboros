@@ -7220,7 +7220,7 @@ impl Daemon {
         }
         let note_ran = |history: &[Message]| {
             let tools = receipts::ran(history.get(mine..).unwrap_or_default());
-            self.steering.note_ran(&req.session, tools);
+            self.steering.note_ran(&req.session, &cancel, tools);
         };
         note_ran(&history);
         let mut checkpoint = |history: &[Message]| {
@@ -7835,6 +7835,11 @@ impl Daemon {
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, &brief, mailbox);
+        let note_ran = |history: &[Message]| {
+            let tools = receipts::ran(history.get(opened..).unwrap_or_default());
+            self.steering.note_ran(&req.session, &cancel, tools);
+        };
+        note_ran(&history);
         let approvals = if listing.is_some()
             && let Some(key) = original_key.as_deref()
         {
@@ -7939,6 +7944,7 @@ impl Daemon {
             self.tell_wrote(req, key, &deliveries(&steps), &wrote, true);
         }
         let mut saved_step = |history: &[Message]| {
+            note_ran(history);
             if let Some((host, key)) = &answering {
                 host.turn_saved(key);
                 let turn = history.get(opened..).unwrap_or_default();

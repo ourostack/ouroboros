@@ -902,7 +902,7 @@ fn heard(history: &[Message], id: &str, n: u32) -> Option<bool> {
     answered_since(history, |text| text.contains(&mark))
 }
 
-type Running = HashMap<(PathBuf, String), Trust>;
+type Running = HashMap<(PathBuf, String), Vec<Trust>>;
 
 /// The trust of the turns running in this process, by their bundle's database and session.
 fn running_turns() -> MutexGuard<'static, Running> {
@@ -913,8 +913,9 @@ fn running_turns() -> MutexGuard<'static, Running> {
 
 /// Whether a turn runs in `session` that may hear what a job with `trust` says.
 fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
-    let turn = running_turns().get(&turn_key(arc, session)).copied();
-    turn.is_some_and(|turn| turn >= trust)
+    running_turns()
+        .get(&turn_key(arc, session))
+        .is_some_and(|turns| turns.iter().any(|turn| *turn >= trust))
 }
 
 /// A running turn's hold on the news of the jobs its chat handed off, and on what its own job is
@@ -934,7 +935,7 @@ impl<'a> InTurn<'a> {
         trust: Trust,
     ) -> Self {
         let key = turn_key(arc, session);
-        running_turns().insert(key.clone(), trust);
+        running_turns().entry(key.clone()).or_default().push(trust);
         Self {
             arc,
             redactor,
@@ -960,7 +961,99 @@ impl<'a> InTurn<'a> {
 
 impl Drop for InTurn<'_> {
     fn drop(&mut self) {
-        running_turns().remove(&self.key);
+        let mut running = running_turns();
+        if let Some(turns) = running.get_mut(&self.key) {
+            if let Some(index) = turns.iter().position(|trust| *trust == self.trust) {
+                turns.remove(index);
+            }
+            if turns.is_empty() {
+                running.remove(&self.key);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod turn_tests {
+    use super::*;
+
+    #[test]
+    fn an_older_turn_ending_leaves_the_newer_turn_to_hear_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let redactor = SecretRedactor::new();
+        let older = InTurn::begin(&arc, &redactor, "chat", Trust::Friend);
+        let newer = InTurn::begin(&arc, &redactor, "chat", Trust::Family);
+        drop(older);
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Family));
+        drop(newer);
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend));
+    }
+
+    #[test]
+    fn overlapping_turns_hold_only_news_they_may_hear() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let redactor = SecretRedactor::new();
+        let older = InTurn::begin(&arc, &redactor, "chat", Trust::Family);
+        let newer = InTurn::begin(&arc, &redactor, "chat", Trust::Friend);
+        let another = InTurn::begin(&arc, &redactor, "chat", Trust::Friend);
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Family));
+        drop(older);
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Family));
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Friend));
+        drop(newer);
+        assert!(turn_that_may_hear(&arc, "chat", Trust::Friend));
+        drop(another);
+        assert!(!turn_that_may_hear(&arc, "chat", Trust::Friend));
+    }
+
+    #[test]
+    fn news_waits_for_the_remaining_turn_then_wakes_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let redactor = SecretRedactor::new();
+        let task = arc.wake_task("job".into(), "Job".into(), "Work".into(), "family", 1);
+        arc.put_record(
+            KIND_SCHEDULED_TASKS,
+            "job",
+            &serde_json::to_value(task).unwrap(),
+        )
+        .unwrap();
+        let mut job = HandOff {
+            asker: "chat".into(),
+            job: "Work".into(),
+            ..HandOff::default()
+        };
+        job.tell(Kind::Asks, "Which one?".into());
+        arc.put_record(KIND_HAND_OFFS, "job", &serde_json::to_value(&job).unwrap())
+            .unwrap();
+        let record = arc.list(KIND_HAND_OFFS).unwrap().pop().unwrap();
+        let mut row = Row {
+            id: "job".into(),
+            generation: record.generation,
+            kept: job.clone(),
+            job,
+            task: arc.get_scheduled_task("job").unwrap(),
+        };
+        let older = InTurn::begin(&arc, &redactor, "chat", Trust::Family);
+        let newer = InTurn::begin(&arc, &redactor, "chat", Trust::Family);
+        drop(older);
+        let mut scan = Scan::default();
+        wake(&arc, &mut row, 2, &mut scan).unwrap();
+        assert!(scan.fired.is_empty());
+        assert!(
+            newer
+                .news(&[])
+                .iter()
+                .any(|text| text.contains("Which one?"))
+        );
+        drop(newer);
+        wake(&arc, &mut row, 3, &mut scan).unwrap();
+        assert_eq!(scan.fired, ["wake-job-1"]);
+        let wake = arc.get_scheduled_task("wake-job-1").unwrap().unwrap();
+        assert!(wake.body.prompt.contains("Which one?"));
     }
 }
 
