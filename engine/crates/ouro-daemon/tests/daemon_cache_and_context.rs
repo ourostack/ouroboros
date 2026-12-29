@@ -6,9 +6,10 @@
 //!   later turn resends every earlier one exactly as it was cached.
 //! - A turn reports the prompt-cache reads and writes of all its steps, in its report and in
 //!   its `turn_usage` telemetry.
-//! - Before a turn the oldest messages are dropped while the session measures over
-//!   `maxTokens × (1 − contextMargin/100)`, and after a provider `ContextOverflow` they are
-//!   dropped once more and the step sent again; nothing is summarized (docs/design/context.md).
+//! - Before a turn, while the session measures over `maxTokens × (1 − contextMargin/100)`, old
+//!   tool output leaves and then the oldest messages, and after a provider `ContextOverflow` the
+//!   same goes once more and the step is sent again; nothing is summarized
+//!   (docs/design/context.md).
 //! - Images leave a request before any message does: the oldest go once they outgrow it, and
 //!   more go when a provider still refuses its size, each leaving a note that says how to see
 //!   it again.
@@ -574,6 +575,152 @@ fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() 
     let usage_events = events(&d, "turn_usage");
     assert_eq!(attr(&usage_events[0], "overflow_retries"), 1);
     assert_eq!(attr(&usage_events[0], "trimmed_messages"), 3);
+}
+
+/// Nora's request, a long listing the agent then read, and the answer she got.
+fn noras_request_and_a_listing() -> Vec<Message> {
+    vec![
+        attach_turn_context(
+            &Message::user_text("Keep the back door locked while Kit is away."),
+            "time_utc: 2025-12-31T09:00:00Z\nsense: cli\ntrust: Family",
+        ),
+        Message::assistant(vec![ContentBlock::tool_use(
+            "list-1",
+            "fetch_report",
+            json!({}),
+        )]),
+        Message::user(vec![ContentBlock::tool_result(
+            "list-1",
+            "shed/a.txt\n".repeat(8_000),
+            false,
+        )]),
+        Message::assistant_text("It is locked."),
+    ]
+}
+
+/// `sent` holds the whole earlier chat, but for what the listing said.
+fn assert_only_the_listing_left(sent: &[Message], earlier: &[Message]) {
+    assert_eq!(unmarked(&sent[..2]), unmarked(&earlier[..2]));
+    let ContentBlock::ToolResult { content, .. } = &sent[2].content[0] else {
+        panic!("the call lost its result: {:?}", sent[2]);
+    };
+    assert_eq!(content, ouro_mind::context::OUTPUT_LEFT);
+    assert_eq!(unmarked(&sent[3..4]), unmarked(&earlier[3..4]));
+}
+
+#[test]
+fn old_tool_output_leaves_before_the_turn_and_every_word_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(
+        dir.path(),
+        json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
+    );
+    let earlier = noras_request_and_a_listing();
+    seed_history(&root, "house", &earlier);
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|_, _| reply("Still locked.", usage(900, 10, 0, 0)));
+
+    let report = d
+        .run_turn(&turn("house", "And now?", "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    assert_eq!(report.trimmed_messages, 0);
+    let sent = &model.requests(Call::Loop)[0].messages;
+    assert_only_the_listing_left(sent, &earlier);
+    // The output's own line says it left; no message did, so nothing says one had.
+    assert!(!unmarked(sent).contains(CUT));
+    let saved = saved_history(&root, "house");
+    assert_eq!(saved.len(), earlier.len() + 2);
+    assert_only_the_listing_left(&saved, &earlier);
+    let trimmed = events(&d, "context_trimmed");
+    assert_eq!(trimmed.len(), 1);
+    assert_eq!(attr(&trimmed[0], "outputs_dropped"), 1);
+    assert_eq!(attr(&trimmed[0], "messages_dropped"), 0);
+}
+
+#[test]
+fn an_overflow_drops_old_tool_output_for_the_rest_of_the_turn_and_keeps_the_turns_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let earlier = noras_request_and_a_listing();
+    seed_history(&root, "house", &earlier);
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ReportTool { len: 4_000 }));
+    let model = Scripted::new(|n, _| match n {
+        0 => Err(overflow()),
+        1 => tool_call("call-1", "fetch_report", usage(900, 12, 0, 0)),
+        _ => reply("Still locked.", usage(900, 12, 0, 0)),
+    });
+
+    let report = d
+        .run_turn(&turn("house", "And now?", "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    assert_eq!((report.overflow_retries, report.trimmed_messages), (1, 0));
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(unmarked(&calls[0].messages[..4]), unmarked(&earlier));
+    let saved = saved_history(&root, "house");
+    for sent in [&calls[1].messages, &calls[2].messages, &saved] {
+        assert_only_the_listing_left(sent, &earlier);
+        assert!(!unmarked(sent).contains(CUT), "no message left");
+    }
+    let own = |messages: &[Message]| {
+        let last = messages.iter().rev().flat_map(|m| m.content.iter());
+        last.into_iter().find_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+    };
+    for held in [&calls[2].messages, &saved] {
+        assert!(own(held).unwrap().starts_with("Batch 7 row reconciled"));
+    }
+    let retries = events(&d, "context_overflow_retry");
+    assert_eq!(attr(&retries[0], "outputs_dropped"), 1);
+}
+
+/// A turn that goes on after a restart may have filled the window itself. With nothing older to
+/// take, its earlier attempt's output goes, or no attempt could ever finish.
+#[test]
+fn a_retried_turn_gives_up_its_earlier_output_when_nothing_older_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let mut earlier = noras_request_and_a_listing();
+    earlier.truncate(3);
+    earlier[0].id = Some("turn:k1".into());
+    let hello = attach_turn_context(
+        &Message::user_text("Good morning."),
+        "time_utc: 2025-12-31T08:00:00Z\nsense: cli\ntrust: Family",
+    );
+    earlier.splice(0..0, [hello, Message::assistant_text("Morning, Nora.")]);
+    seed_history(&root, "house", &earlier);
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|n, _| match n {
+        0 => Err(overflow()),
+        _ => reply("It is locked.", usage(900, 12, 0, 0)),
+    });
+    let asked = "Keep the back door locked while Kit is away.";
+
+    let report = d
+        .run_turn(&turn("house", asked, "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    assert_eq!((report.overflow_retries, report.trimmed_messages), (1, 2));
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls[1].messages[0].id, calls[0].messages[2].id);
+    let result = calls[1].messages.iter().flat_map(|m| &m.content);
+    let left: Vec<_> = result
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(left, [ouro_mind::context::OUTPUT_LEFT]);
+    // Messages left in the same cut, so the notice says so.
+    cut_notice(&calls[1]);
 }
 
 #[test]
@@ -1842,4 +1989,127 @@ fn a_refused_stored_item_is_named_removed_by_the_recovery_turn_and_the_next_turn
         .unwrap();
     assert_completed(&next);
     assert_eq!(next.text, "All set.");
+}
+
+/// Where the result of the call about `row` is in `messages`.
+fn result_for(messages: &[Message], row: u64) -> usize {
+    let asks = |m: &Message| {
+        (m.content.iter())
+            .any(|b| matches!(b, ContentBlock::ToolUse { input, .. } if input["row"] == row))
+    };
+    messages.iter().position(asks).expect("the call is there") + 1
+}
+
+/// A provider that sends no call ids has the same one stored for every step, so once output has
+/// left, results differ only in where they are.
+#[test]
+fn a_trimmed_chat_removes_and_names_the_right_result_when_every_call_has_one_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(
+        dir.path(),
+        json!({"context": {"maxTokens": 24_000, "contextMargin": 20}}),
+    );
+    // Too long even without its output, so the first rows leave and the last ones stay.
+    let stored: Vec<_> = (0..20)
+        .flat_map(|row| {
+            let call = ContentBlock::tool_use("call_0", "fetch_report", json!({"row": row}));
+            let found = format!("Row {row} matched. ").repeat(100);
+            [
+                Message::user_text(format!("What is in row {row}?")),
+                Message::assistant(vec![call]),
+                Message::user(vec![ContentBlock::tool_result("call_0", found, false)]),
+                Message::assistant_text("Progress. ".repeat(440)),
+            ]
+        })
+        .collect();
+    seed_history(&root, "ledger", &stored);
+    let (d, _) = daemon(&root);
+    // Items are numbered from 1.
+    let remove = result_for(&stored, 17) + 1;
+    let model = Scripted::new(move |n, request| {
+        if n == 0 {
+            return stream(vec![
+                Ok(ModelEvent::Block(ContentBlock::tool_use(
+                    "call_0",
+                    "chat_history",
+                    json!({"remove": remove}),
+                ))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]);
+        }
+        let refused = result_for(&request.sendable().messages, 18);
+        Err(ModelError::InvalidRequest(format!(
+            "HTTP 400: messages.{refused}.content.0: this block is refused"
+        )))
+    });
+
+    let failed = d
+        .run_turn(&turn("ledger", "And row 20?", "k1"), model.as_ref())
+        .unwrap_err()
+        .to_string();
+
+    let trimmed = events(&d, "context_trimmed");
+    assert!(attr(&trimmed[0], "messages_dropped").as_u64().unwrap() > 0);
+    let saved = saved_history(&root, "ledger");
+    let marked: Vec<_> = (0..saved.len())
+        .filter(|&i| saved[i].removed.is_some())
+        .collect();
+    assert_eq!(marked, [result_for(&saved, 17)]);
+    let named = format!("[stored history item {}]", result_for(&saved, 18) + 1);
+    assert!(failed.contains(&named), "{failed}");
+}
+
+/// When a result's save fails, no stored item is it, though older results with the same id whose
+/// output has left look like it.
+#[test]
+fn a_refused_result_that_was_never_saved_is_not_named_as_an_older_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let left = ouro_mind::context::OUTPUT_LEFT;
+    let stored = [
+        Message::user_text("What is in row 1?"),
+        Message::assistant(vec![ContentBlock::tool_use(
+            "call_0",
+            "fetch_report",
+            json!({"row": 1}),
+        )]),
+        Message::user(vec![ContentBlock::tool_result("call_0", left, false)]),
+        Message::assistant_text("Row 1 matched."),
+    ];
+    seed_history(&root, "ledger", &stored);
+    let (d, _) = daemon(&root);
+    let other = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    let text = serde_json::to_string(&stored).unwrap();
+    let model = Scripted::new(move |n, request| {
+        if n == 0 {
+            // Another writer saves the chat first, so none of this turn's own saves go through.
+            let row = other
+                .session_history_blob_with_generation("ledger")
+                .unwrap();
+            let generation = row.map_or(0, |row| row.generation);
+            let saved = other.put_session_history_blob_cas("ledger", &text, generation);
+            assert!(saved.unwrap().is_some());
+            return stream(vec![
+                Ok(ModelEvent::Block(ContentBlock::tool_use(
+                    "call_0",
+                    "chat_history",
+                    json!({}),
+                ))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]);
+        }
+        let result = request.sendable().messages.len() - 1;
+        Err(ModelError::InvalidRequest(format!(
+            "HTTP 400: messages.{result}.content.0: this block is refused"
+        )))
+    });
+
+    let failed = d
+        .run_turn(&turn("ledger", "And row 2?", "k1"), model.as_ref())
+        .unwrap_err()
+        .to_string();
+
+    assert!(!events(&d, "history_checkpoint_failed").is_empty());
+    assert!(failed.contains("this block is refused"), "{failed}");
+    assert!(!failed.contains("[stored history item"), "{failed}");
 }
