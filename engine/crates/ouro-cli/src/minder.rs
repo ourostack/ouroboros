@@ -486,15 +486,18 @@ impl Host for Here<'_> {
         let desc = read_descriptor(self.bundle).filter(|d| d.started_at_ms == started);
         let desc = desc.ok_or("another daemon has taken its place")?;
         // Bringing it back matters more than saying why: trouble with the note goes to the log.
-        let noted = |did: std::io::Result<()>| {
-            if let Err(e) = did {
-                let _ = writeln!(std::io::stderr(), "can't note why process {pid} stops: {e}");
-            }
+        let trouble = |e: std::io::Error| {
+            let _ = writeln!(std::io::stderr(), "can't note why process {pid} stops: {e}");
         };
-        noted(interruptions::note_frozen(self.bundle, pid, since, why));
+        let wrote = interruptions::note_frozen(self.bundle, pid, since, why)
+            .map_err(trouble)
+            .unwrap_or(false);
         // Frozen, it can't stop itself; turns go on from their last saved step.
         if let Err(why) = (self.run)("kill", &["-KILL", &pid.to_string()]) {
-            noted(interruptions::forget_frozen(self.bundle));
+            // An earlier kill's note stays: that one worked, and this process was only slow to go.
+            if wrote {
+                let _ = interruptions::forget_frozen(self.bundle).map_err(trouble);
+            }
             return Err(why);
         }
         let gone = || crate::nobody_listens(&desc.addr);
@@ -1328,13 +1331,29 @@ mod tests {
         let mut agent = Agent::new(Some(PLAIN));
         agent.up = Err("one still runs");
         agent.lingers.set(true);
-        for _ in 0..5 {
+        let state = agent.bundle().join("state");
+        let run = json!({"id": 1, "pid": std::process::id(), "started_at_ms": 7});
+        let record = json!({"active": run, "last": null, "seen_panic": null});
+        std::fs::write(state.join("daemon-run.json"), record.to_string()).unwrap();
+        // Left by a minder that died before it killed anything; the daemon has run on since.
+        let stale = json!({"run": 1, "since_ms": 1, "stopped_at_ms": 1, "why": "old"});
+        std::fs::write(state.join("daemon-frozen.json"), stale.to_string()).unwrap();
+        std::fs::write(state.join("daemon-running.lock"), "").unwrap();
+        let note = || std::fs::read_to_string(state.join("daemon-frozen.json")).unwrap();
+        let first_frozen = agent.now.get() + 60_000;
+        for _ in 0..3 {
             agent.look();
         }
+        let first = note();
+        let noted: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(noted["since_ms"], first_frozen);
+        agent.look();
+        agent.look();
         agent.lingers.set(false);
         agent.gone_at_kill = true;
         let second = agent.look().unwrap();
         assert!(second.failed && second.said.contains("no such process"));
+        assert_eq!(note(), first, "the first kill's note is what happened");
         agent.up = Ok(());
         agent.revive.set(true);
         let retry = agent.look().expect("still owes the first restart");

@@ -48,23 +48,47 @@ struct Frozen {
     why: String,
 }
 
+impl Frozen {
+    /// Whether the daemon ran on after this note, because the kill it announced never came.
+    fn outlived(&self, last_seen_at_ms: u64) -> bool {
+        last_seen_at_ms > self.stopped_at_ms + SEEN_EVERY_MS
+    }
+}
+
+/// When the daemon last touched its lock, or 0.
+fn last_touched_ms(root: &Path) -> u64 {
+    std::fs::metadata(root.join(LOCK))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |at| at.as_millis() as u64)
+}
+
 /// Says why the daemon running as `pid` is about to be killed, for the next start to tell the
-/// agent. Does nothing for a daemon that isn't recorded.
-pub fn note_frozen(root: &Path, pid: u32, since_ms: u64, why: &str) -> io::Result<()> {
+/// agent. Returns whether it wrote that: not for a daemon that isn't recorded, nor for one an
+/// earlier kill already stopped, whose note stands.
+pub fn note_frozen(root: &Path, pid: u32, since_ms: u64, why: &str) -> io::Result<bool> {
     let record = read::<Record>(&root.join(RECORD))?.unwrap_or_default();
     let Some(run) = record.active.filter(|run| run.pid == pid) else {
-        return Ok(());
+        return Ok(false);
     };
+    // One that can't be read is replaced.
+    if let Ok(Some(earlier)) = read::<Frozen>(&root.join(FROZEN))
+        && earlier.run == run.id
+        && !earlier.outlived(last_touched_ms(root))
+    {
+        return Ok(false);
+    }
     let frozen = Frozen {
         run: run.id,
         since_ms,
         stopped_at_ms: SystemClock.now_ms(),
         why: why.to_owned(),
     };
-    save(root, FROZEN, &frozen)
+    save(root, FROZEN, &frozen).map(|()| true)
 }
 
-/// Takes back [`note_frozen`], when the daemon could not be killed.
+/// Takes back the note [`note_frozen`] wrote, when the daemon could not be killed.
 pub fn forget_frozen(root: &Path) -> io::Result<()> {
     match std::fs::remove_file(root.join(FROZEN)) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
@@ -92,14 +116,10 @@ fn duration(ms: u64) -> String {
 
 impl Interruption {
     fn new(root: &Path, mut run: Run, restarted_at_ms: Option<u64>) -> Self {
-        let touched = std::fs::metadata(root.join(LOCK))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |at| at.as_millis() as u64);
-        // One that ran on after the note, because the minder died before the kill, ended otherwise.
-        let ran_on = |frozen: &Frozen| touched > frozen.stopped_at_ms + SEEN_EVERY_MS;
-        run.frozen = (run.frozen).filter(|frozen| run.panic_at_ms.is_none() && !ran_on(frozen));
+        let touched = last_touched_ms(root);
+        // One that outlived its note ended otherwise.
+        run.frozen =
+            (run.frozen).filter(|frozen| run.panic_at_ms.is_none() && !frozen.outlived(touched));
         let last_seen_at_ms = (run.panic_at_ms.is_none() && run.frozen.is_none())
             .then(|| touched.max(run.started_at_ms));
         Self {
