@@ -1172,6 +1172,55 @@ fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
 }
 
 #[test]
+fn an_approval_answer_stopped_by_a_refusal_ends_there_though_its_attempt_then_stands_still() {
+    let kept: Arc<std::sync::OnceLock<ouro_arc::ArcStore>> = Arc::default();
+    let store = kept.clone();
+    let answer = "chat:chat-dm:decision";
+    let runner = Scripted::with_resume(
+        |req, _| {
+            if req.text == "deploy it" {
+                return TurnReply::NeedsApproval(ApprovalPrompt {
+                    checkpoint_id: "cp1".into(),
+                    digest: "dig1".into(),
+                    summary: "Run `deploy`".into(),
+                    min_trust: Trust::Friend,
+                    expires_at_ms: u64::MAX,
+                });
+            }
+            TurnReply::Text(format!("re: {}", req.text))
+        },
+        move |_, _| {
+            let store = store.get().unwrap();
+            store.stop_refused_answer(answer, 1, &[]).unwrap();
+            std::thread::sleep(T);
+            TurnReply::RefusalUnconfirmed
+        },
+    );
+    let rig = rig_with(runner, |config| {
+        config.stall_ms = 200;
+        config.max_turn_attempts = 1;
+    });
+    kept.set(rig.store.clone()).ok().unwrap();
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("ask", "deploy it")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&dm("decision", "1")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let decision = rig.store.turn_attempt(answer).unwrap().unwrap();
+    assert_eq!(
+        (decision.status, decision.attempts),
+        (TurnStatus::Completed, 1)
+    );
+    // No clean start answers in its place.
+    assert!(host_events(&rig, "recovery_turn").is_empty());
+    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    client.send_inbound(&dm("next", "status?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts()[1..], ["re: status?"]);
+    client.shutdown();
+}
+
+#[test]
 fn a_message_taken_in_by_a_turn_that_asks_for_approval_gets_its_own_answer() {
     let gate = Arc::new(Gate::default());
     let g = gate.clone();
