@@ -1244,7 +1244,14 @@ mod tests {
         w.began("helper", Trust::Own);
         scan(&w.daemon).unwrap();
         let task = w.wakes().pop().unwrap();
-        w.arc.delete_record(KIND_SCHEDULED_TASKS, &task.id).unwrap();
+        let record = w
+            .arc
+            .get_record(KIND_SCHEDULED_TASKS, &task.id)
+            .unwrap()
+            .unwrap();
+        w.arc
+            .delete_record(KIND_SCHEDULED_TASKS, &task.id, record.generation)
+            .unwrap();
         let error = scan(&w.daemon).unwrap_err().to_string();
         assert!(error.contains("missing, not finished"), "{error}");
         assert!(w.wakes().is_empty());
