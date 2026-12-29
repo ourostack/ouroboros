@@ -974,6 +974,61 @@ fn doctor_sees_the_watched_peers_only_with_the_a2a_sense_on() {
 }
 
 #[test]
+fn a_gap_receipt_failure_leaves_other_peer_tracking_and_local_alerts_running() {
+    use ouro_daemon::senses::peers::lock_doctor_said;
+
+    for corrupt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(
+            parse_iso8601_utc_ms("2026-12-29T10:00:00Z").unwrap(),
+        ));
+        let daemon = a2a_daemon(dir.path(), two_peers()).with_clock(clock.clone());
+        let root = daemon.bundle().root();
+        let held = (!corrupt).then(|| lock_doctor_said(root).unwrap());
+        if corrupt {
+            std::fs::create_dir_all(root.join("state")).unwrap();
+            std::fs::write(doctor_said(root), "broken JSON").unwrap();
+        }
+        let probe = |peer: &Peer| {
+            if peer.name == "Ouroboros" {
+                Ok(json!({"name":"ouroboros", "metadata":{"ouro":{"machine":"synthetic"}}}))
+            } else {
+                Err("synthetic outage".into())
+            }
+        };
+        let read = |_: &str, _: &str| {
+            Ok(vec![
+                json!({"area":"events","ok":false,"says":"dropped 3 events",
+                "problem":"missed relayed events at 7"}),
+                json!({"area":"mail","ok":false,"says":"mail is off","actor":"agent-runnable"}),
+            ])
+        };
+        for _ in 0..DARK_AFTER {
+            check(&daemon, &probe, &unasked, &idle, &no_kvm, &read).unwrap();
+            clock.advance(CHECK_EVERY.as_millis() as u64);
+        }
+        let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
+        assert_eq!(
+            tasks.len(),
+            2,
+            "the mail alert and the other peer's outage both wake"
+        );
+        let state: Value = serde_json::from_slice(
+            &std::fs::read(root.join("state/events/a2a-peers.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state["The-Butler"]["dark"], true);
+        assert!(
+            state["Ouroboros"]["doctor"]["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("doctor notice:")
+        );
+        drop(held);
+    }
+}
+
+#[test]
 fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(
