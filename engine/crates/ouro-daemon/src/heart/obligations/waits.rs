@@ -24,7 +24,16 @@ const FILE: &str = "state/waits.json";
 /// One wait: a reference, a commit's release or a day. Its repository has to be named in full.
 const WAIT: &str = r"(?:(?:https://github\.com/[\w-]+/[\w.-]+/(?:pull|issues)/\d+|[\w-]+/[\w.-]+(?:#\d+|@[0-9a-f]{7,40}))(?: to (?:close|merge|land|be (?:closed|merged)|be released(?: in [\w./-]*[\w*])?))?|\d{4}-\d\d-\d\d)";
 const FOR: &str = r"(?:wait(?:s|ing)? (?:for|on|until|till)|await(?:s|ing)?)";
-static SAYS: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r"(?i)\b{FOR}\b")));
+/// Anything that says it waits, whether or not this can check it.
+static SAYS: LazyLock<Regex> =
+    LazyLock::new(|| pattern(&format!(r"(?i)\b(?:{FOR}|waits|waiting|blocked)\b")));
+/// What says that something else is waited for too, in the words around a wait: `Needs Sam's ok.`
+static NEEDS: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(r"(?i)\b(?:needs?|requires?|depends?|pending|not before|until|till)\b")
+});
+/// What may turn a denied wait into a live one: `no longer waits for a/b#1 but for a/b#2`.
+static TURNS: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)\b(?:and|but|now|still|yet|instead|only)\b"));
 /// What comes right before it when nothing is waiting.
 static NOT: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
@@ -130,11 +139,17 @@ fn waits(evidence: &str) -> Says {
     for at in SAYS.find_iter(&evidence).map(|m| m.start()) {
         let (before, from) = evidence.split_at(at);
         if NOT.is_match(before) {
+            if TURNS.is_match(from) {
+                return Says::Words;
+            }
             continue;
         }
-        let Some(clause) = WAITS.captures(from).filter(|_| NOW.is_match(before)) else {
+        let (Some(clause), Some(now)) = (WAITS.captures(from), NOW.find(before)) else {
             return Says::Words;
         };
+        if NEEDS.is_match(&before[..now.start()]) {
+            return Says::Words;
+        }
         let last = LAST.captures(&clause["after"]);
         if !last.is_some_and(|c| c.name("whom").is_none_or(|w| !MORE.is_match(w.as_str()))) {
             return Says::Words;
@@ -786,6 +801,41 @@ mod tests {
                 "waits for a/tool#3, then tell Sam once released",
                 Some(RowWait::Words),
             ),
+            (
+                "Blocked on Sam's answer; waits for a/tool#3",
+                Some(RowWait::Words),
+            ),
+            ("Needs Sam's ok. Waits for a/tool#3", Some(RowWait::Words)),
+            (
+                "Not before 2027-01-04; waits for a/tool#3",
+                Some(RowWait::Words),
+            ),
+            (
+                "tell them once a/tool#3 is out; waits for a/tool#3",
+                over("a/tool#3 closed 10h ago"),
+            ),
+            (
+                "Fixed. It needs to wait for a/tool#1",
+                left("a/tool#1 to close"),
+            ),
+            // The first wait is past, and another goes on.
+            (
+                "was waiting for a/tool#6 to merge, now for its release",
+                Some(RowWait::Words),
+            ),
+            (
+                "no longer waits for a/tool#3 but for a/tool#1",
+                Some(RowWait::Words),
+            ),
+            (
+                "was waiting for a/tool#3 and still is",
+                Some(RowWait::Words),
+            ),
+            // It waits, in words nothing here can check.
+            ("waits only for a/tool#3", Some(RowWait::Words)),
+            ("waiting to hear from Sam", Some(RowWait::Words)),
+            ("waits to be released", Some(RowWait::Words)),
+            ("blocked on a/tool#3", Some(RowWait::Words)),
             // It may be waiting, or not.
             ("I'll wait for a/tool#3", Some(RowWait::Words)),
             ("the plan is to wait for a/tool#3", Some(RowWait::Words)),
