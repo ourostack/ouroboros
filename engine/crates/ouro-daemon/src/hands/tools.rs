@@ -23,7 +23,9 @@ use crate::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
-use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
+use crate::hands::outbound_record::{
+    OutboundRecorder, Sent, SessionRecord, is_unconfirmed, note_read, say_unconfirmed, sent_text,
+};
 use crate::hands::self_facts::{self, LanesNow};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::monitors::OwnJobs;
@@ -1411,7 +1413,9 @@ impl DaemonTools {
         let mut receipt = sent.receipt(sense, conversation_id);
         // From the journal, so a retry says when it first went.
         let journaled = host.store().get_side_effect(&idempotency_key);
-        if let Some(first) = journaled.ok().flatten().and_then(|row| row.receipt) {
+        if sent.confirmed
+            && let Some(first) = journaled.ok().flatten().and_then(|row| row.receipt)
+        {
             receipt["delivered_at"] = first["delivered_at"].clone();
         }
         if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
@@ -2725,6 +2729,9 @@ pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
         "delivered_at": receipt["delivered_at"],
         "replayed": true,
     });
+    if is_unconfirmed(receipt) {
+        say_unconfirmed(&mut result);
+    }
     report_text_only(&mut result);
     result.to_string()
 }
@@ -3387,6 +3394,24 @@ mod web_search_wiring_tests {
             let said: Value = serde_json::from_str(&said.unwrap()).unwrap();
             assert_eq!(said["delivered"] == true, call == "sent", "{said}");
             assert_eq!(said["handed"] == true, call == "handed", "{said}");
+        }
+    }
+
+    /// A Mac that is very full can hold a text for minutes after Messages took it.
+    #[test]
+    fn a_text_not_known_to_have_arrived_says_so_and_still_counts_as_sent() {
+        let input = json!({"sense": "imessage", "conversation_id": "chat", "text": "on my way"});
+        for (at, confirmed) in [(ouro_sense_sdk::DELIVERY_UNCONFIRMED, false), (7, true)] {
+            let said = said_receipt(
+                &input,
+                &json!({"external_message_id": "m1", "delivered_at": at}),
+            );
+            let said: Value = serde_json::from_str(&said).unwrap();
+            assert_eq!(said["delivered"], true, "it went: {said}");
+            assert_eq!(said["confirmed"] == false, !confirmed, "{said}");
+            assert_eq!(said["note"].is_string(), !confirmed, "{said}");
+            assert_eq!(said["delivered_at"].as_u64(), confirmed.then_some(7));
+            assert!(crate::Delivered::from_receipt(&input, &said).is_some());
         }
     }
 

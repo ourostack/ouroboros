@@ -17,9 +17,9 @@ use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
-    ActionName, ActionRequest, ActionResult, AttachmentRef, DeliveryReceipt, OutboundKind,
-    OutboundParams, ReactionParams, RpcError, SenseHandler, TypingParams, TypingState, code,
-    now_ms,
+    ActionName, ActionRequest, ActionResult, AttachmentRef, DELIVERY_UNCONFIRMED, DeliveryReceipt,
+    OutboundKind, OutboundParams, ReactionParams, RpcError, SenseHandler, TypingParams,
+    TypingState, code, now_ms,
 };
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -533,10 +533,14 @@ impl IMessageHandler {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
         let mut guids = self.post_parts(p, &mut delivery, &parts, started, mode)?;
-        self.check_none_failed(p, &delivery, &parts, &guids, started)?;
+        let in_doubt = self.check_none_failed(p, &delivery, &parts, &guids, started)?;
         delivery.finish(DeliveryReceipt {
             external_message_id: guids.remove(primary),
-            delivered_at: now_ms(),
+            delivered_at: if in_doubt {
+                DELIVERY_UNCONFIRMED
+            } else {
+                now_ms()
+            },
             other_message_ids: guids,
         })
     }
@@ -544,6 +548,7 @@ impl IMessageHandler {
     /// BlueBubbles accepts a text before Messages has sent it, and seldom posts that one failed,
     /// so each is looked up until Messages delivers or fails it. Those it fails are forgotten, so
     /// a retry sends them again and not the rest, and the agent hears what didn't go out.
+    /// Whether one may not have arrived: on a very busy Mac a text can wait there for minutes.
     fn check_none_failed(
         &self,
         p: &OutboundParams,
@@ -551,13 +556,18 @@ impl IMessageHandler {
         parts: &[Part],
         guids: &[String],
         started: Instant,
-    ) -> Result<(), RpcError> {
+    ) -> Result<bool, RpcError> {
+        // Messages gives no receipts in a group, so there none is missing.
+        let direct = p.conversation_id.contains(";-;");
         let wait = VERDICT_BY
             .saturating_sub(started.elapsed())
             .min(self.cfg.verdict_wait);
         let until = Instant::now() + wait;
-        if wait.is_zero() || !self.api.is_imessage(&p.conversation_id, Some(wait)) {
-            return Ok(());
+        if wait.is_zero() {
+            return Ok(direct);
+        }
+        if !self.api.is_imessage(&p.conversation_id, Some(wait)) {
+            return Ok(false);
         }
         let mut waiting: Vec<usize> = (0..parts.len()).collect();
         let sent = waiting.len();
@@ -592,7 +602,7 @@ impl IMessageHandler {
             );
         }
         let Some(mut why) = why else {
-            return Ok(());
+            return Ok(direct && delivered.len() < sent);
         };
         if sent > 1 {
             unknown.extend(waiting.into_iter().map(|slot| parts[slot].label()));
@@ -1425,6 +1435,50 @@ mod tests {
         assert!(probe(signed_in, json!({})).is_ok());
         // Without its Private API, BlueBubbles can't tell.
         assert!(probe(json!({}), json!({})).is_ok());
+    }
+
+    /// On a very busy Mac a text can sit there for minutes after BlueBubbles took it.
+    #[test]
+    fn a_text_messages_has_not_delivered_is_not_said_to_have_arrived() {
+        // Every message, delivered at `at`; a chat's people are on iMessage.
+        let bluebubbles = |at: serde_json::Value| {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+            std::thread::spawn(move || {
+                for req in server.incoming_requests() {
+                    let data = if req.url().starts_with("/api/v1/message") {
+                        json!({"guid": "m1", "error": 0, "dateDelivered": at})
+                    } else {
+                        json!({"participants": [{"service": "iMessage"}]})
+                    };
+                    let reply = json!({"status": 200, "data": data}).to_string();
+                    let _ = req.respond(tiny_http::Response::from_string(reply));
+                }
+            });
+            url
+        };
+        let send = |at: serde_json::Value, chat: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut h = handler(&bluebubbles(at)).with_delivery_dir(dir.path().to_path_buf());
+            h.cfg.verdict_wait = Duration::from_millis(300);
+            let mut p = message("k", "See you soon.", None);
+            p.conversation_id = chat.into();
+            let receipt = h.outbound(p.clone()).unwrap();
+            assert_eq!(
+                h.recover_outbound(p).unwrap(),
+                receipt,
+                "a retry sends nothing"
+            );
+            receipt.delivered_at
+        };
+        let (person, group) = ("iMessage;-;+15550100002", "iMessage;+;chat100");
+        assert_eq!(send(json!(null), person), DELIVERY_UNCONFIRMED);
+        assert_ne!(send(json!(now_ms()), person), DELIVERY_UNCONFIRMED);
+        assert_ne!(
+            send(json!(null), group),
+            DELIVERY_UNCONFIRMED,
+            "a group gives no receipts"
+        );
     }
 
     #[test]

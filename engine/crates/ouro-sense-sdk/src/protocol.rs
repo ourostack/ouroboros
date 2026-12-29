@@ -486,11 +486,16 @@ pub struct OutboundParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryReceipt {
     pub external_message_id: String,
+    /// When it was delivered, or [`DELIVERY_UNCONFIRMED`].
     pub delivered_at: u64,
     /// The ids of its other files and parts, when it went out as several messages.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_message_ids: Vec<String>,
 }
+
+/// The `delivered_at` of a message its service took but hasn't said it delivered. It went, so it
+/// is never sent again.
+pub const DELIVERY_UNCONFIRMED: u64 = 0;
 
 /// A2A receipts name the route in the external id. Keep the text-only outcome there
 /// too so a journal replay returns the same answer, even after the peer upgrades.

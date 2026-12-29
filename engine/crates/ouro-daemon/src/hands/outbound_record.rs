@@ -71,6 +71,24 @@ pub struct ProactiveSend {
     pub record: SessionRecord,
     /// True when a turn running in that conversation was handed the send as guidance.
     pub steered: bool,
+    /// False when its service took it but hasn't said it was delivered.
+    pub confirmed: bool,
+}
+
+/// Has `result`, of a message that went, say its service hasn't confirmed it arrived.
+/// `delivered` stays true: the daemon, and an older copy of the agent on another machine, read
+/// it to know that a message went and must not go again.
+pub(crate) fn say_unconfirmed(result: &mut Value) {
+    result["confirmed"] = json!(false);
+    result["delivered_at"] = Value::Null;
+    result["note"] = json!(
+        "It went to the messaging service, which hasn't said it arrived. It may still be waiting to leave this machine, or their device may be off. Don't send it again."
+    );
+}
+
+/// Whether the journaled `receipt` leaves open that the message arrived.
+pub(crate) fn is_unconfirmed(receipt: &Value) -> bool {
+    receipt["delivered_at"] == ouro_sense_sdk::DELIVERY_UNCONFIRMED
 }
 
 impl ProactiveSend {
@@ -93,6 +111,9 @@ impl ProactiveSend {
         if let SessionRecord::Failed(error) = &self.record {
             out["session_record"] = json!("failed");
             out["session_record_error"] = json!(error);
+        }
+        if !self.confirmed {
+            say_unconfirmed(&mut out);
         }
         out
     }
@@ -334,12 +355,15 @@ impl OutboundRecorder {
                 "the sense host journaled no payload for `{idempotency_key}`"
             )),
         };
+        let journaled = host.store().get_side_effect(idempotency_key);
+        let receipt = journaled.ok().flatten().and_then(|row| row.receipt);
         Ok(ProactiveSend {
             message_id: delivered.message_id,
             session,
             replayed,
             record,
             steered,
+            confirmed: !receipt.is_some_and(|receipt| is_unconfirmed(&receipt)),
         })
     }
 
@@ -1326,6 +1350,7 @@ mod tests {
             replayed: false,
             record,
             steered: false,
+            confirmed: true,
         };
         let failed = send(SessionRecord::Failed(error.clone())).receipt("teams", "x");
         assert_eq!(failed["delivered"], true, "{failed}");
