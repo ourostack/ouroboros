@@ -5,7 +5,7 @@
 //! restart, asking again starts one afresh.
 
 use ouro_core::{CancelToken, Clock, OsRng, random_hex};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -26,8 +26,8 @@ struct Look {
     asked: String,
     began: Instant,
     ended: Option<(Instant, Answer)>,
-    /// The sessions that wait for its answer, each until it has it, and whether a watch tells it.
-    waits: HashMap<String, bool>,
+    /// The sessions that wait for its answer, each until it has it.
+    waits: HashSet<String>,
 }
 
 static LOOKS: Mutex<Vec<Look>> = Mutex::new(Vec::new());
@@ -40,12 +40,8 @@ fn looks() -> MutexGuard<'static, Vec<Look>> {
 pub(crate) enum Looked {
     /// Its answer, and how long ago it was found.
     Done(Answer, Duration),
-    /// It still runs. `first` when `session` hadn't been told so before.
-    Runs {
-        job: String,
-        first: bool,
-        so_far: Duration,
-    },
+    /// It still runs.
+    Runs { job: String, so_far: Duration },
     /// The caller was told to stop. The look goes on.
     Stopped,
 }
@@ -74,7 +70,7 @@ pub(crate) fn look(
     let mut all = looks();
     all.retain(|l| l.ended.as_ref().is_none_or(|(at, _)| at.elapsed() < KEPT));
     // An answer is only for those who wait for it: anyone else wants what is true now.
-    let same = |l: &&Look| l.asked == asked && (l.ended.is_none() || l.waits.contains_key(session));
+    let same = |l: &&Look| l.asked == asked && (l.ended.is_none() || l.waits.contains(session));
     let job = match all.iter().find(same) {
         Some(running) => running.id.clone(),
         None => {
@@ -84,10 +80,10 @@ pub(crate) fn look(
                 asked: asked.into(),
                 began,
                 ended: None,
-                waits: HashMap::new(),
+                waits: HashSet::new(),
             });
             let id = job.clone();
-            std::thread::spawn(move || {
+            let started = std::thread::Builder::new().spawn(move || {
                 let answer = catch_unwind(AssertUnwindSafe(look))
                     .unwrap_or_else(|_| Err("it broke off with a bug in Ouro".into()));
                 if let Some(this) = looks().iter_mut().find(|l| l.id == id) {
@@ -95,6 +91,12 @@ pub(crate) fn look(
                 }
                 ENDED.notify_all();
             });
+            // Left in the list, it would seem to run for good.
+            if let Err(e) = started {
+                all.retain(|l| l.id != job);
+                let why = format!("this computer couldn't start it ({e}); ask again");
+                return Looked::Done(Err(why), Duration::ZERO);
+            }
             job
         }
     };
@@ -107,21 +109,19 @@ pub(crate) fn look(
             let done = Looked::Done(answer.clone(), at.elapsed());
             match asker {
                 Asker::Session(_) => this.waits.remove(session),
-                Asker::Far(_) => this.waits.insert(session.into(), false),
+                Asker::Far(_) => this.waits.insert(session.into()),
             };
             return done;
         }
         if cancel.is_cancelled() {
-            this.waits.entry(session.into()).or_insert(false);
+            this.waits.insert(session.into());
             return Looked::Stopped;
         }
         let by_clock = Duration::from_millis(clock.now_ms().saturating_sub(from));
         if began.elapsed().max(by_clock) >= wait {
-            return Looked::Runs {
-                first: this.waits.insert(session.into(), true) != Some(true),
-                so_far: this.began.elapsed(),
-                job,
-            };
+            this.waits.insert(session.into());
+            let so_far = this.began.elapsed();
+            return Looked::Runs { job, so_far };
         }
         all = ENDED
             .wait_timeout(all, LOOK)
@@ -133,7 +133,7 @@ pub(crate) fn look(
 /// Keeps the answer of the look `job` for `woken` too, the session a watch wakes for it.
 pub(crate) fn wakes(job: &str, woken: String) {
     if let Some(this) = looks().iter_mut().find(|l| l.id == job) {
-        this.waits.insert(woken, true);
+        this.waits.insert(woken);
     }
 }
 
@@ -152,7 +152,7 @@ pub(crate) fn behind(job: &str, session: &str) -> Option<Behind> {
     job.strip_prefix(JOB)?;
     Some(match looks().iter().find(|l| l.id == job) {
         Some(l) if l.ended.is_none() => Behind::Runs,
-        Some(l) if !l.waits.contains_key(session) => Behind::Told,
+        Some(l) if !l.waits.contains(session) => Behind::Told,
         _ => Behind::AskAgain,
     })
 }

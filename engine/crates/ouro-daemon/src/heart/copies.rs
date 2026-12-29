@@ -52,7 +52,7 @@ use zeroize::Zeroizing;
 
 mod calls;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
-pub(crate) use calls::{FOR_ANOTHER, NO_FILES};
+pub(crate) use calls::{FOR_ANOTHER, NO_ANSWER, NO_FILES};
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 

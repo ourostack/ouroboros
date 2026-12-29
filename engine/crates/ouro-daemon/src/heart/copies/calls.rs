@@ -239,6 +239,9 @@ fn has_files(input: &Value) -> bool {
         .is_some_and(|files| !files.is_empty())
 }
 
+/// Ends why a machine that was asked isn't known to have answered.
+pub(crate) const NO_ANSWER: &str = " didn't answer";
+
 /// Begins why the files of an answer that came couldn't be brought here.
 pub(crate) const NO_FILES: &str = "the answer came, but not its files";
 
@@ -418,7 +421,7 @@ impl Copies {
                  `peek_session` before you steer again: once {on} answers, it lists the note if it \
                  got there"
             ),
-            End::Paused | End::Silent => format!("{on}{has} didn't answer"),
+            End::Paused | End::Silent => format!("{on}{has}{NO_ANSWER}"),
         };
         Err(NotThere { why, said: false })
     }

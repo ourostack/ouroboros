@@ -946,7 +946,8 @@ pub(crate) fn watched(
 }
 
 /// Has the session of `ctx` told, as of a job of its own, when the look `job` of
-/// [`carry_on`] ends. `what` is what it looks for, and `again` the call that gets the answer.
+/// [`carry_on`] ends, unless a watch it still has tells it. `what` is what it looks for, and
+/// `again` the call that gets the answer.
 pub(crate) fn watch_look(
     arc: &ArcStore,
     ctx: &ToolContext,
@@ -955,6 +956,19 @@ pub(crate) fn watch_look(
     again: &ToolCall,
     now_ms: u64,
 ) -> Result<(), String> {
+    // Two of a turn's calls can ask at once.
+    static SAVES: Mutex<()> = Mutex::new(());
+    let _one = SAVES.lock().unwrap_or_else(PoisonError::into_inner);
+    let tells = |id: &str| {
+        let task = arc.get_record(KIND_SCHEDULED_TASKS, id).ok().flatten();
+        task.is_some_and(|t| {
+            t.body["status"] == TASK_WATCHING
+                && t.body["created_by_session"] == ctx.session_id.as_str()
+        })
+    };
+    if (all(arc).iter()).any(|(id, m)| m.job_id == job && !m.done && tells(id)) {
+        return Ok(());
+    }
     let id = format!("watch-{now_ms}-{}", random_hex(&OsRng, 4));
     let task = ScheduledTask {
         id: id.clone(),
