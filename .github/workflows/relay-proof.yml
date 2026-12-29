@@ -1,0 +1,40 @@
+name: relay proof
+on:
+  push:
+    branches: [lane/chat-relay-4824]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  relay:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - name: Pinned Rust
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: relay-proof-windows-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-windows-latest-
+      - name: Format and retain the formatter's patch
+        run: |
+          cargo fmt --all
+          git diff --output=..\relay-format.patch
+      - name: Chat-owned handoffs
+        run: cargo test -p ouro-sense-host --locked one_me -- --nocapture
+      - name: One being
+        run: cargo test -p ouro-daemon --locked one_being -- --nocapture
+      - name: Jobs deliver through their chat
+        run: cargo test -p ouro-daemon --locked hand_off -- --nocapture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: relay-format-${{ github.sha }}
+          path: relay-format.patch
