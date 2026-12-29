@@ -2531,7 +2531,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             l.unread = true;
             if l.ok && unanswered {
                 l.says = format!(
-                    "{}; not proven yet: a text sent {ago} ago got no answer in time, so it may or may not have arrived. Look in the chat before sending it again",
+                    "{}; not proven yet: a text got no answer in time, and nothing in the last {ago} shows whether it arrived. Look in the chat before sending it again",
                     l.says
                 );
             } else if l.ok {
