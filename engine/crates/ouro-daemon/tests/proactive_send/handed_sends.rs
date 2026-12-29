@@ -1340,8 +1340,9 @@ fn check_trimmed_retry(phone: &str, cut: usize, tokens: u64, overflow: bool) {
 
     let long = ScriptedModel::new(Box::new(move |_, _| Ok(reply(tokens))));
     turn(&world, "Anything new?", Trust::Family, &long);
-    let later = ScriptedModel::new(Box::new(move |_, n| {
-        if overflow && n == 0 {
+    let later = ScriptedModel::new(Box::new(move |request, _| {
+        // The picture goes first, and the request is still too long without it.
+        if overflow && request.messages.iter().any(|m| m.text().contains(ASK)) {
             return Err(ModelError::ContextOverflow("too long".into()));
         }
         Ok(reply(1_000))
