@@ -5924,6 +5924,7 @@ fn picture_omissions(pictures: &[String]) -> Vec<Vec<&str>> {
 /// Only an accepted retry identifies pictures to leave out of later steps.
 fn retry_invalid_request(
     request: &ModelRequest,
+    handles: Vec<String>,
     why: &str,
     refused: &mut Vec<String>,
     mut send: impl FnMut(&ModelRequest) -> Result<crate::ModelStream, TurnError>,
@@ -5932,16 +5933,12 @@ fn retry_invalid_request(
     // Identify them once, then omit all copies in the same attempt.
     let mut ids = HashMap::new();
     let mut seen = HashSet::new();
-    let pictures: Vec<_> = request
-        .messages
-        .iter()
-        .rev()
-        .filter(|message| message.removed.is_none())
-        .flat_map(Message::media_handles)
+    let pictures: Vec<_> = handles
+        .into_iter()
         .map(|handle| {
-            ids.entry(handle)
-                .or_insert_with(|| picture_id(handle))
-                .clone()
+            let id = picture_id(&handle);
+            ids.insert(handle, id.clone());
+            id
         })
         .filter(|id| seen.insert(id.clone()))
         .collect();
@@ -6079,7 +6076,13 @@ fn drive(
                         .attr("step", breaker.steps())
                         .attr("error", why.as_str()),
                 );
-                retry_invalid_request(&request, &why, &mut dctx.refused_picture_ids, send)
+                retry_invalid_request(
+                    &request,
+                    deps.model.picture_handles(&request),
+                    &why,
+                    &mut dctx.refused_picture_ids,
+                    send,
+                )
             }
             other => other,
         };

@@ -2164,6 +2164,18 @@ impl<'a> TrimmingExecutor<'a> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn heard<'h>(&self, guarded: &'h [Message]) -> Cow<'h, [Message]> {
+        let (trust, room, sends) = &self.viewer;
+        recent_exchange::left_in(
+            *trust,
+            *room,
+            guarded,
+            self.guard.start,
+            sends,
+            &self.guard.attempts,
+        )
+    }
+
     /// `history` as it should be checkpointed and saved: defused, without what a step trimmed.
     fn saved<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
         let state = self.state();
@@ -2291,6 +2303,17 @@ impl<'a> TrimmingExecutor<'a> {
 }
 
 impl ModelExecutor for TrimmingExecutor<'_> {
+    fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
+        let guarded = self.guard.apply(&request.messages);
+        let heard = self.heard(&guarded);
+        let dropped = self.state().dropped;
+        let visible = ModelRequest {
+            messages: heard.get(dropped..).unwrap_or_default().to_vec(),
+            ..request.clone()
+        };
+        self.inner.picture_handles(&visible)
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -2300,19 +2323,11 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // The loop's history with the sender's look-alike tags defused and what an earlier step
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
-        let (trust, room, sends) = &self.viewer;
-        let mut heard = recent_exchange::left_in(
-            *trust,
-            *room,
-            &guarded,
-            self.guard.start,
-            sends,
-            &self.guard.attempts,
-        );
+        let mut heard = self.heard(&guarded);
         // A hidden name leaves nothing out, so such a request still measures the history.
         state.partial = matches!(heard, Cow::Owned(_));
-        if trust.is_guest() {
-            outbound_record::hide_sessions(&mut heard, *room);
+        if self.viewer.0.is_guest() {
+            outbound_record::hide_sessions(&mut heard, self.viewer.1);
         }
         let heard = match heard {
             Cow::Owned(heard) => Some(heard),
