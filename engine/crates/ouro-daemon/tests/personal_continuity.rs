@@ -295,10 +295,7 @@ fn a_deadline_in_local_time_is_read_and_said_back_in_that_zone() {
         "{bad}"
     );
     // A name two friends share is never guessed at; either's id still works.
-    for (id, name, zone) in [
-        ("sam-la", "Sam", la),
-        ("sam-uk", "Sam Fox", "Europe/London"),
-    ] {
+    for (id, name, zone) in [("sam-la", "Sam", la), ("sam", "Sam Fox", "Europe/London")] {
         let sam = json!({"id": id, "name": name, "trustLevel": "friend"});
         friend(&h.root, id, sam);
         let zone = json!({"timeZone": zone}).to_string();
@@ -307,11 +304,11 @@ fn a_deadline_in_local_time_is_read_and_said_back_in_that_zone() {
     let kept = h.store.list(KIND_OBLIGATIONS).unwrap().len();
     let either = open("2027-03-13T12:00", "Sam").unwrap_err();
     assert!(
-        either.contains("sam-la") && either.contains("sam-uk"),
+        either.contains("sam-la") && either.contains("Sam Fox"),
         "{either}"
     );
     assert_eq!(h.store.list(KIND_OBLIGATIONS).unwrap().len(), kept);
-    let one = open("2027-03-13T12:00", "sam-uk").unwrap();
+    let one = open("2027-03-13T12:00", "sam").unwrap();
     assert_eq!(one["due"], "2027-03-13T12:00:00Z", "{one}");
     let full = open("2027-03-13T12:00", "Sam Fox").unwrap();
     assert_eq!(full["due"], "2027-03-13T12:00:00Z", "{full}");

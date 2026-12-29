@@ -177,11 +177,8 @@ pub(crate) fn zone_named(root: Option<&Path>, name: &str) -> Result<(TimeZone, S
     // A guest's turn can read this error and the name in the reply, so only an exact id or full
     // name is looked up, and the error names nobody.
     let friend = root
-        .filter(|root| FriendRoster::load(root).resolve_reference(name).is_ok())
-        .and_then(|root| {
-            let mut friends = BundleFriends::new(root).records().into_iter();
-            friends.find(|f| f.id == name || f.name.eq_ignore_ascii_case(name))
-        })
+        .and_then(|root| FriendRoster::load(root).resolve_reference(name).ok())
+        .filter(|f| f.id == name || f.display_name().eq_ignore_ascii_case(name))
         .ok_or_else(|| {
             format!(
                 "`{name}` is neither an IANA time zone (like `America/Los_Angeles`) nor the id or \
@@ -197,10 +194,10 @@ pub(crate) fn zone_named(root: Option<&Path>, name: &str) -> Result<(TimeZone, S
         .ok_or_else(|| {
             format!(
                 "{}'s time zone isn't known yet: set it with set_time_zone, or pass an IANA zone",
-                friend.name
+                friend.display_name()
             )
         })?;
-    Ok((tz, format!("{}'s time", friend.name)))
+    Ok((tz, format!("{}'s time", friend.display_name())))
 }
 
 /// A local time in `tz` as UTC milliseconds: `HH:MM` (24-hour) or `9am`/`9:30pm` is its next
