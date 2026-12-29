@@ -280,6 +280,7 @@ pub fn switch_lanes(
             answered_ms,
         });
     }
+    let _saving = ouro_arc::saving(root);
     let now = std::fs::read_to_string(&path)
         .map_err(|e| SwitchError::Write(format!("could not read {}: {e}", path.display())))?;
     if now != before {

@@ -84,6 +84,7 @@ pub(crate) fn set_zone(
             ));
         }
     };
+    let _saving = ouro_arc::saving(bundle_root);
     let mut file: Value = std::fs::read_to_string(&path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -130,6 +131,7 @@ pub(crate) fn drop_quiet_hours(bundle_root: &Path, errors: &mut Vec<String>) -> 
     let Ok(entries) = std::fs::read_dir(bundle_root.join("friends").join("_rhythms")) else {
         return 0;
     };
+    let _saving = ouro_arc::saving(bundle_root);
     let mut changed = 0;
     for path in entries.flatten().map(|entry| entry.path()) {
         match drop_quiet_hours_in(&path) {

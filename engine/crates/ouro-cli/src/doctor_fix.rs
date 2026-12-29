@@ -608,7 +608,10 @@ fn apply(root: &Path, repair: &Repair) -> io::Result<()> {
         },
         Action::AddFrontmatter {
             original, bytes, ..
-        } => replace_file(&path, original, bytes),
+        } => {
+            let _saving = ouro_arc::saving(root);
+            replace_file(&path, original, bytes)
+        }
     }
 }
 

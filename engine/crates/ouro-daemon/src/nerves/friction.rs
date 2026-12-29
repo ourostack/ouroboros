@@ -80,7 +80,7 @@ fn is_open(entry: &Value) -> bool {
 
 // Renaming a file protects readers, not two writers that read the same occurrence or offer.
 // The lock belongs to this bundle on this machine, not to its synced desk.
-fn writer(root: &Path) -> Result<File, String> {
+fn writer(root: &Path) -> Result<(File, Option<File>), String> {
     let state = root.join("state");
     let lock = std::fs::create_dir_all(&state)
         .and_then(|()| {
@@ -93,7 +93,7 @@ fn writer(root: &Path) -> Result<File, String> {
         .map_err(|e| format!("cannot open the friction queue lock: {e}"))?;
     lock.lock()
         .map_err(|e| format!("cannot lock the friction queue: {e}"))?;
-    Ok(lock)
+    Ok((lock, ouro_arc::saving(root)))
 }
 
 fn write_entry(dir: &Path, file_name: &str, entry: &Value) -> Result<(), String> {

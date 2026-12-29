@@ -70,6 +70,7 @@ pub(crate) fn edit_mcp(
         || std::fs::read_to_string(&path).map_err(|e| format!("cannot read agent.json: {e}"));
     let save = |before: &str, after: &str| -> Result<(), String> {
         let write = |e| format!("cannot write agent.json: {e}");
+        let _saving = ouro_arc::saving(root);
         let mut new = tempfile::NamedTempFile::new_in(root).map_err(write)?;
         new.write_all(after.as_bytes()).map_err(write)?;
         let permissions = std::fs::metadata(&path).map_err(write)?.permissions();
@@ -101,6 +102,7 @@ pub fn enable_sense(
     sense: &str,
     setting: Option<(&str, &str)>,
 ) -> Result<bool, String> {
+    let _saving = ouro_arc::saving(root);
     let path = root.join("agent.json");
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
@@ -232,6 +234,80 @@ fn member(text: &str, object: usize, key: &str) -> Option<Range<usize>> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Every save the daemon renames into a synced file, held back while sync replaces files and
+    /// then made on what sync put there.
+    #[test]
+    fn saves_wait_for_bundle_sync_and_keep_what_it_brought() {
+        type Save = fn(&Path);
+        let saves: [(&str, &str, &str, Save); 5] = [
+            ("agent.json", r#"{"note": 1}"#, r#"{"note": 2}"#, |root| {
+                assert!(enable_sense(root, "teams", None).unwrap())
+            }),
+            (
+                "agent.json",
+                r#"{"mcpServers": {"x": {"args": []}}}"#,
+                r#"{"note": 2, "mcpServers": {"x": {"args": []}}}"#,
+                |root| {
+                    // Its caller read the file before the merge, so it says so and writes nothing.
+                    let before = r#"{"mcpServers": {"x": {"args": []}}}"#;
+                    let no = edit_mcp(root, before, "x", McpEdit::AutoUpdate(true), || true);
+                    assert!(no.unwrap_err().contains("agent.json changed"));
+                },
+            ),
+            (
+                "friends/_rhythms/sam.json",
+                r#"{"note": 1}"#,
+                r#"{"note": 2}"#,
+                |root| {
+                    let zone = "Asia/Tokyo";
+                    crate::local_time::set_zone(root, "sam", "Sam", zone, "person", 1).unwrap();
+                },
+            ),
+            (
+                "friends/_rhythms/sam.json",
+                r#"{"note": 1, "quietHours": 1}"#,
+                r#"{"note": 2, "quietHours": 1}"#,
+                |root| assert_eq!(crate::local_time::drop_quiet_hours(root, &mut vec![]), 1),
+            ),
+            (
+                "desk/_friction/fp-1.json",
+                r#"{"fingerprint": "fp-1", "note": 1}"#,
+                r#"{"fingerprint": "fp-1", "note": 2}"#,
+                |root| {
+                    let report = crate::nerves::friction::Report {
+                        component: "door".into(),
+                        severity: "low".into(),
+                        symptom: "It sticks.".into(),
+                        fingerprint: Some("fp-1".into()),
+                        evidence: None,
+                        suggested_fix: None,
+                        board: None,
+                    };
+                    crate::nerves::friction::record(root, report, "chat", 1).unwrap();
+                },
+            ),
+        ];
+        for (file, before, merged, save) in saves {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, before).unwrap();
+            let sync = ouro_arc::saves_lock(dir.path()).unwrap();
+            sync.lock().unwrap();
+            std::thread::scope(|s| {
+                let saving = s.spawn(|| save(dir.path()));
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "{file}");
+                std::fs::write(&path, merged).unwrap();
+                sync.unlock().unwrap();
+                saving.join().unwrap();
+            });
+            let now: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(now["note"], 2, "{file}: {now}");
+        }
+    }
 
     #[test]
     fn an_mcp_switch_honours_a_new_pin_and_undoes_a_failed_handoff() {

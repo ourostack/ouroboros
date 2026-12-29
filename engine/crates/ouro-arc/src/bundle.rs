@@ -4,9 +4,12 @@ use crate::error::{ArcError, Result, io_err};
 use crate::store::bundle_db_path;
 use crate::util::{pretty_json, write_atomic};
 use serde_json::{Map, Value};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 pub const ENGINE_V2: &str = "rust-v2";
+/// Only ever locked, never read. It stays, since a new one would be another lock.
+const SAVES_LOCK: &str = "bundle-sync.lock";
 pub(crate) const META_FILE: &str = "bundle-meta.json";
 pub(crate) const MIGRATIONS_KEY: &str = "migrations";
 pub(crate) const ARC_IMPORT_KEY: &str = "arcV1Import";
@@ -34,6 +37,28 @@ pub(crate) fn read_meta(path: &Path) -> Result<Map<String, Value>> {
     }
 }
 
+/// Opens the lock that keeps saves out while bundle sync has git replace files. Sync takes it
+/// alone, and every save shares it.
+pub fn saves_lock(bundle_dir: &Path) -> std::io::Result<File> {
+    let state = bundle_dir.join("state");
+    std::fs::create_dir_all(&state)?;
+    let mut open = File::options();
+    open.create(true).write(true).truncate(false);
+    open.open(state.join(SAVES_LOCK))
+}
+
+/// Waits until bundle sync isn't replacing files, and keeps it from starting until the result is
+/// dropped. Take it before you read a file you will write back, or the save undoes what sync put
+/// there meanwhile. Git compares a file with what it expects and then replaces it, so a file
+/// renamed into place between the two would be gone.
+///
+/// `None` when sync never ran here, and when the lock can't be had: then the save goes on.
+pub fn saving(bundle_dir: &Path) -> Option<File> {
+    let lock = File::open(bundle_dir.join("state").join(SAVES_LOCK)).ok()?;
+    lock.lock_shared().ok()?;
+    Some(lock)
+}
+
 /// Writes only when the bytes would change, so an idempotent re-run touches nothing.
 pub(crate) fn write_meta(path: &Path, meta: Map<String, Value>) -> Result<()> {
     let text = pretty_json(&Value::Object(meta))?;
@@ -50,6 +75,7 @@ pub fn update_bundle_runtime_version(bundle_dir: &Path, version: &str) -> Result
     if version.is_empty() {
         return Ok(false);
     }
+    let _saving = saving(bundle_dir);
     let path = meta_path(bundle_dir);
     let existed = path.is_file();
     let mut meta = read_meta(&path)?;
@@ -74,6 +100,7 @@ pub struct RollbackReceipt {
 /// snapshots first if v2-only records should stay reviewable. Close every [`crate::ArcStore`]
 /// on the bundle before calling (Windows cannot delete an open database).
 pub fn rollback_to_v1(bundle_dir: &Path) -> Result<RollbackReceipt> {
+    let _saving = saving(bundle_dir);
     let path = meta_path(bundle_dir);
     let mut meta = read_meta(&path)?;
     let mut restored = None;

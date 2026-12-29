@@ -266,6 +266,7 @@ pub fn export_snapshots_with_options(
     if options.require_state_ignored {
         assert_state_ignored(bundle_dir)?;
     }
+    let _saving = crate::saving(bundle_dir);
     let arc = bundle_dir.join("arc");
     let prev_manifest = load_manifest(store);
     let mut next_manifest = BTreeMap::new();

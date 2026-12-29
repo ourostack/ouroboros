@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, thread};
 
-use ouro_arc::not_live_db;
+use ouro_arc::{not_live_db, saves_lock};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::heart::git::{SYNC_STALE_MS, address, bytes_until, git_in};
 use serde_json::{Value, json};
@@ -181,6 +181,8 @@ struct Repo<'a> {
     to: &'a Settings,
     stopped: &'a AtomicBool,
     email: Option<String>,
+    /// Locked while git replaces files.
+    saves: fs::File,
 }
 
 impl Repo<'_> {
@@ -1582,8 +1584,13 @@ impl Repo<'_> {
             from,
             to,
         ])?;
+        // The engine's own saves wait here, so none can land in the middle.
+        self.saves
+            .lock()
+            .map_err(|e| format!("could not hold off saves: {e}"))?;
         self.hold(&changing);
         let result = apply();
+        let _ = self.saves.unlock();
         // If this can't be told now, the next try does it.
         let _ = self.settle_held();
         result
@@ -1591,7 +1598,8 @@ impl Repo<'_> {
 
     /// Gives each file a merge is about to replace a second name. Git checks them all for edits
     /// first and then replaces them one by one, so an edit in between would be in no file and no
-    /// commit. This catches one made in place, not one that swaps a new file in by rename.
+    /// commit. This catches one made in place. The engine's own saves rename a new file in, and wait
+    /// for the merge ([`ouro_arc::saving`]). Another program's rename in that moment is still lost.
     fn hold(&self, paths: &[String]) {
         for path in paths {
             let (file, held) = (self.root.join(path), self.root.join(HOLD).join(path));
@@ -1737,6 +1745,8 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
         to,
         stopped,
         email: None,
+        // Made here, long before a merge replaces files, so that every save finds it by then.
+        saves: saves_lock(root).map_err(|e| format!("could not open the lock on saves: {e}"))?,
     };
     let theirs = repo.tracking_ref();
     repo.email = Some(address(|args| repo.git(args), &to.agent, &theirs));
@@ -1879,6 +1889,8 @@ pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
     Some(last)
 }
 
+const KEPT: &str = ". Warning: a file was edited while a merge replaced it; the edited copy is in state/bundle-sync-kept";
+
 fn size(bytes: &Value) -> String {
     let mb = bytes.as_f64().unwrap_or(0.0) / (1024.0 * 1024.0);
     if mb < 1.0 {
@@ -1892,6 +1904,11 @@ fn size(bytes: &Value) -> String {
 /// left out is said, with a fix, but is not a failure.
 pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
     if let Some(why) = report["problem"].as_str() {
+        let kept = if report["kept"] == json!(true) {
+            KEPT
+        } else {
+            ""
+        };
         let fix = if report["stopped"] == json!(true) {
             "check the daemon is up and on this build (`ouro-v2 status`)"
         } else {
@@ -1899,7 +1916,7 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
         };
         return (
             false,
-            format!("the bundle is not reaching its git remote: {why}"),
+            format!("the bundle is not reaching its git remote: {why}{kept}"),
             Some(fix.into()),
         );
     }
@@ -1938,9 +1955,7 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
         });
     }
     if report["kept"] == json!(true) {
-        said.push_str(
-            ". Warning: a file was edited while a merge replaced it; the edited copy is in state/bundle-sync-kept",
-        );
+        said.push_str(KEPT);
         fix.get_or_insert_with(|| {
             "bring what is missing back into the bundle's own files, then delete state/bundle-sync-kept".to_string()
         });
@@ -2052,6 +2067,46 @@ git rev-parse HEAD > state/writer"#;
               git config filter.race.smudge 'sh state/write.sh'
               git config filter.race.clean cat && git config filter.race.required true",
         );
+    }
+
+    #[test]
+    fn a_save_while_git_replaces_files_lands_on_the_merged_one() {
+        let w = World::new();
+        w.sh(r#"cd other && echo 1 > a.md && echo '{"note": 1, "runtimeVersion": "1"}' > bundle-meta.json
+                git add -A && git commit -qm 1 && git push -q && git -C ../twin.ouro pull -q origin main
+                echo 2 > a.md && echo '{"note": 2, "runtimeVersion": "1"}' > bundle-meta.json
+                git commit -qam 2 && git push -q"#);
+        // Git writes a.md through this after it has compared bundle-meta.json and before it
+        // replaces it. It gives the save three seconds to land in between.
+        fs::write(
+            w.bundle().join("state/gap.sh"),
+            "touch state/gap
+             for i in 1 2 3 4 5 6; do test -e state/saved || sleep 0.5; done
+             exec cat",
+        )
+        .unwrap();
+        w.sh(
+            "cd twin.ouro && echo 'a.md filter=gap' > .git/info/attributes
+              git config filter.gap.smudge 'sh state/gap.sh'",
+        );
+        let bundle = w.bundle();
+        thread::scope(|s| {
+            let save = s.spawn(|| {
+                let since = Instant::now();
+                while !bundle.join("state/gap").exists() {
+                    assert!(since.elapsed() < Duration::from_secs(60), "no merge began");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                ouro_arc::update_bundle_runtime_version(&bundle, "2").unwrap();
+                fs::write(bundle.join("state/saved"), "").unwrap();
+            });
+            assert!(w.sync(), "{:?}", w.line());
+            save.join().unwrap();
+        });
+        assert!(w.sync(), "{:?}", w.line());
+        let meta = w.sh("git -C remote.git show main:bundle-meta.json");
+        let meta: Value = serde_json::from_str(&meta).unwrap();
+        assert_eq!(meta, json!({"note": 2, "runtimeVersion": "2"}));
     }
 
     #[test]
@@ -4202,6 +4257,13 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             ok && said.contains("bundle-sync-kept") && fix.is_some(),
             "{said}"
         );
+
+        // Said while something else is wrong, too.
+        let mut report = last(&w.bundle());
+        report["kept"] = json!(true);
+        report["problem"] = json!("no network");
+        let (ok, said, _) = says(&report);
+        assert!(!ok && said.contains("no network") && said.contains("bundle-sync-kept"));
 
         // What a daemon that died in a merge left: only the edited one is worth keeping.
         w.sh("rm -r twin.ouro/state/bundle-sync-kept && mkdir -p twin.ouro/state/bundle-sync-hold/deep
