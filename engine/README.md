@@ -145,7 +145,7 @@ After `up` reports a sense socket, `status --json` keeps that path in `data.sens
 | --- | --- |
 | `true` | A model answered the last call that says anything about the next one, the lane's own or a `providerFallback` one. |
 | `false` | It can't, and `data.cannot_answer.reason` says why. |
-| `null` | Not known: nothing was asked since the daemon started or the lane or its credential changed, the last call failed for another reason such as an outage, or the daemon is starting or isn't answering. |
+| `null` | Not known: nothing was asked since the daemon started or the lane or its credential changed, the last call failed for another reason such as an outage, the daemon is starting or isn't answering, or the agent is on v1. |
 
 | `cannot_answer.reason` | Meaning |
 | --- | --- |

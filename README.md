@@ -55,6 +55,8 @@ If no password works, you may have mistyped it the first time. Move that keyring
    npx ouro.bot@latest
    ```
 
+To try it first with no account and no API key, run `~/.local/bin/ouro-v2 up --synthetic` after step 2. With no agent yet, it makes one called `tryout` and says how to talk to it and remove it. A stand-in answers instead of an AI and repeats back what you write, so you see how ouro-v2 runs, not what an agent is like.
+
 If an update breaks something, `~/.local/bin/ouro-v2 rollback` puts back the release you had before it.
 
 ## Try v2 from source
@@ -69,7 +71,7 @@ Try a branch from its build directory. For a shared binary, [install a published
 ./engine/target/release/ouro-v2 run-turn --bundle ~/AgentBundles/<agent>.ouro --message "what do I owe people this week?"
 ```
 
-To try it with no account and no API key, run `ouro-v2 up --synthetic`. With no agent yet, it makes one called `tryout` and says how to talk to it and remove it. A stand-in answers instead of an AI and repeats back what you write, so you see how ouro-v2 runs, not what an agent is like. `run-turn`, `mcp-serve` and `acp-serve` take `--synthetic` too, for an agent you have. Add `--json` to any command for machine-readable output and `--help` for what it takes; `ouro-v2 help --json` lists every command. Measured budgets, the full CLI and release packaging are in [`engine/README.md`](engine/README.md).
+`up`, `run-turn`, `mcp-serve` and `acp-serve` take `--synthetic`, which answers with a stand-in instead of an AI and needs no API key. Add `--json` to any command for machine-readable output and `--help` for what it takes; `ouro-v2 help --json` lists every command. Measured budgets, the full CLI and release packaging are in [`engine/README.md`](engine/README.md).
 
 ## What v2 is good at
 

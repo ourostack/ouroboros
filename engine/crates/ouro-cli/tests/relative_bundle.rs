@@ -186,6 +186,10 @@ fn a_command_with_no_flag_finds_the_only_agent_on_ouro_v2() {
     assert_eq!(old["summary"], "agent old: not running on ouro-v2", "{old}");
     assert_eq!(old["data"]["ready"], true, "{old}");
     assert_eq!(old["data"]["status"], "on_v1", "{old}");
+    // v1 may be answering there, so ouro-v2 doesn't say it can't.
+    let data = old["data"].as_object().unwrap();
+    assert!(data["can_answer"].is_null(), "{old}");
+    assert!(data["cannot_answer"].is_null(), "{old}");
     assert!(!old["next"].to_string().contains("ouro-v2 up"), "{old}");
     let nobody = typed(&home, &elsewhere, &["status", "--agent", "nobody"]);
     let fix = nobody["error"]["fix"].as_str().unwrap();

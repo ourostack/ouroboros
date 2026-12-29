@@ -1373,6 +1373,10 @@ fn help(topic: Option<&str>) -> std::result::Result<ExecResult, Usage> {
         });
     };
     let words: Vec<&str> = topic.split_whitespace().collect();
+    // `no_roster` answers v1's commands, so they aren't unknown, but the catalog has no page for them.
+    if matches!(words.first(), Some(&("move" | "presence"))) && lookup(&words).is_none() {
+        return help(None);
+    }
     if let Some((command, _)) = lookup(&words) {
         return Ok(ExecResult::Help {
             text: command_help(command),
