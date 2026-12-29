@@ -74,8 +74,7 @@ use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
 use ouro_mind::context::{
-    SESSION_MEDIA_SCHEME, drop_tool_outputs, estimate_sent_tokens, session_media_path,
-    trim_report,
+    SESSION_MEDIA_SCHEME, drop_tool_outputs, estimate_sent_tokens, session_media_path, trim_report,
 };
 use ouro_mind::prompt::{
     TURN_CONTEXT_CLOSE, attach_turn_context, neutralize_turn_context_tags, render_turn_context,
