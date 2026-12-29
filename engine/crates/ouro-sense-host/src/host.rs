@@ -24,7 +24,7 @@ use crate::identity::{self, BoundSender};
 use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
-use crate::outage_replay::{Booking, Replays};
+use crate::outage_replay::{Booking, OutageReplayPolicy, Replays};
 use crate::relay::{self, Handed, Relayed};
 use crate::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, ReplyTo, ResumeReply, TurnReply,
@@ -4396,14 +4396,7 @@ impl Host {
             let attempt = retries
                 .get(sense_id)
                 .map_or(1, |(attempt, _)| attempt.saturating_add(1));
-            // Fallback chosen 2026-12-29 to match the default first outage wait and avoid
-            // hot-looping when store recovery is enabled but outage replay is disabled.
-            let wait_ms = self
-                .inner
-                .config
-                .outage_replay
-                .wait_after(attempt)
-                .unwrap_or(15_000);
+            let wait_ms = self.recovery_wait_ms(attempt);
             let due_ms = now.saturating_add(wait_ms);
             retries.insert(sense_id.to_string(), (attempt, due_ms));
             (attempt, due_ms)
@@ -4419,6 +4412,15 @@ impl Host {
         );
         self.inner.replays.request_sweep();
         self.start_replay_thread();
+    }
+
+    fn recovery_wait_ms(&self, attempt: u32) -> u64 {
+        self.inner
+            .config
+            .outage_replay
+            .wait_after(attempt)
+            .or_else(|| OutageReplayPolicy::default().wait_after(attempt))
+            .unwrap_or(0)
     }
 
     fn poll_recovery_retries(&self) -> usize {
@@ -7583,10 +7585,13 @@ impl Host {
         let turns = match turns {
             Ok(turns) => turns,
             Err(e) => {
-                let wait_ms = self.inner.config.outage_replay.wait_after(1).unwrap_or(0);
                 for (key, booking) in &claimed {
+                    let attempt = booking.retry_attempt.saturating_add(1);
+                    let wait_ms = self.recovery_wait_ms(attempt);
                     let due_ms = now.saturating_add(wait_ms);
-                    self.inner.replays.book(key, &booking.sense_id, due_ms);
+                    self.inner
+                        .replays
+                        .book_retry(key, &booking.sense_id, due_ms, attempt);
                     self.alert(
                         "outage_replay_failed",
                         key,

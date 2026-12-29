@@ -583,6 +583,53 @@ fn outage_replay_does_not_answer_a_turn_past_the_replay_window() {
 }
 
 #[test]
+fn repeated_store_failures_back_off_while_a_replay_claim_is_blocked() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |c| {
+        c.turn_replay_window_ms = 2 * 3_600_000;
+    });
+    let (client, rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
+    db.execute_batch(
+        "ALTER TABLE turn_attempts RENAME TO turn_attempts_hidden; \
+         CREATE VIEW turn_attempts AS SELECT * FROM missing_recovery_table;",
+    )
+    .unwrap();
+    clock.advance(15_000);
+    rig.host.poll_outage_replays();
+
+    for _ in 0..240 {
+        clock.advance(15_000);
+        rig.host.poll_outage_replays();
+    }
+    let attempts = host_events(&rig, "alert")
+        .iter()
+        .filter(|event| event.attrs["kind"] == "outage_replay_failed")
+        .count();
+    assert_eq!(attempts, 17, "retry attempts during one hour");
+
+    db.execute_batch(
+        "DROP VIEW turn_attempts; \
+         ALTER TABLE turn_attempts_hidden RENAME TO turn_attempts;",
+    )
+    .unwrap();
+    provider.set_down(false);
+    clock.advance(240_000);
+    rig.host.poll_outage_replays();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn(&rig, KEY).0, TurnStatus::Completed);
+    assert_eq!(
+        rec.texts()
+            .iter()
+            .filter(|text| text.as_str() == "answer: are you there?")
+            .count(),
+        1
+    );
+    client.shutdown();
+}
+
+#[test]
 fn a_turn_another_machine_took_in_before_the_database_was_copied_is_left_to_it() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |_| {});
