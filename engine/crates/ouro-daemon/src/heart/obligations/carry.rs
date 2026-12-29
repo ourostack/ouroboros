@@ -448,9 +448,17 @@ fn carry(
         state.ask.clone_from(&ask.id);
         state.step = step;
         if let Some(id) = &state.task {
-            if tx.get_record(KIND_SCHEDULED_TASKS, id)?.is_some_and(|r| {
-                matches!(r.body["status"].as_str(), Some("active" | "running" | "watching" | "paused"))
-            }) {
+            let task = tx.get_record(KIND_SCHEDULED_TASKS, id)?.ok_or_else(|| {
+                ouro_arc::ArcError::Invalid {
+                    what: "promise continuation",
+                    detail: format!(
+                        "Continuation {id} is missing, not finished. Agent-runnable: sync the \
+                         bundle and reconcile that occurrence before retrying; do not start \
+                         a replacement round."
+                    ),
+                }
+            })?;
+            if matches!(task.body["status"].as_str(), Some("active" | "running" | "watching" | "paused")) {
                 return Ok(0);
             }
             state.task = None;
@@ -556,7 +564,8 @@ fn awaiting_approval(
     // Share wait facts, not checkpoints or authority. An expired execution lease does not
     // prove the outside action stopped: only original approval recovery can settle that.
     for (id, wait) in &state.approvals {
-        match arc.approval_disposition(id)? {
+        let (checkpoint, disposition) = arc.get_approval_checkpoint_and_disposition(id)?;
+        match disposition {
             Some(ouro_core::policy::ApprovalDisposition::InterruptedUnknown) => {
                 approvals.insert(
                     id.clone(),
@@ -568,8 +577,14 @@ fn awaiting_approval(
                 unknown.insert(id.clone());
             }
             Some(_) => {}
-            None if wait.guarded => {
-                approvals.insert(id.clone(), wait.clone());
+            None if wait.guarded || (checkpoint.is_none() && now >= wait.until) => {
+                approvals.insert(
+                    id.clone(),
+                    ApprovalWait {
+                        until: wait.until,
+                        guarded: true,
+                    },
+                );
                 if now >= wait.until {
                     unknown.insert(id.clone());
                 }
@@ -1191,6 +1206,55 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_foreign_pending_mirror_does_not_prove_its_owner_stopped() {
+        use ouro_core::policy::{ApprovalDisposition, ApprovalStage, ApprovalStore};
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        let mut checkpoint = w.approval("helper");
+        scan(&w.daemon).unwrap();
+        ouro_arc::export_snapshots(&w.arc, w.dir.path()).unwrap();
+        let other = World::new();
+        ouro_arc::rebuild_from_snapshots(w.dir.path(), &other.arc).unwrap();
+        checkpoint.stage = ApprovalStage::Executing {
+            approved: true,
+            owner_pid: 0,
+            owner_host: "synthetic-remote".into(),
+            claim_id: "synthetic-claim".into(),
+            lease_expires_at_ms: NOW + 2_000,
+        };
+        ApprovalStore::put(&w.arc, &checkpoint).unwrap();
+        other.clock.advance(1_001);
+        assert!(scan(&other.daemon).is_err());
+        assert!(other.wakes().is_empty());
+        w.clock.advance(1_001);
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        w.arc
+            .retire_approval_with_disposition(&checkpoint.id, ApprovalDisposition::Executed)
+            .unwrap();
+        assert_eq!(scan(&w.daemon).unwrap(), 1);
+        ouro_arc::export_snapshots(&w.arc, w.dir.path()).unwrap();
+        ouro_arc::rebuild_from_snapshots(w.dir.path(), &other.arc).unwrap();
+        assert_eq!(scan(&other.daemon).unwrap(), 0);
+        assert_eq!(other.wakes().len(), 1);
+    }
+
+    #[test]
+    fn a_missing_task_is_not_a_terminal_turn_or_permission_for_a_new_round() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        scan(&w.daemon).unwrap();
+        let task = w.wakes().pop().unwrap();
+        w.arc.delete_record(KIND_SCHEDULED_TASKS, &task.id).unwrap();
+        let error = scan(&w.daemon).unwrap_err().to_string();
+        assert!(error.contains("missing, not finished"), "{error}");
+        assert!(w.wakes().is_empty());
+        let state = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
+        assert_eq!(state.body["task"], task.id);
+        assert_eq!(state.body["round"], 1);
+        assert_eq!(state.body["unchanged"], 0);
+    }
+
+    #[test]
     fn an_unknown_approval_outcome_is_not_resolution() {
         let w = World::new();
         w.began("helper", Trust::Own);
@@ -1341,8 +1405,8 @@ mod tests {
             .unwrap();
         assert_eq!(state.body["unchanged"], 0);
         other.clock.advance(1_001);
-        assert_eq!(scan(&other.daemon).unwrap(), 1);
-        assert_eq!(other.wakes().len(), 2);
+        assert!(scan(&other.daemon).is_err());
+        assert_eq!(other.wakes().len(), 1);
 
         let ask = w
             .arc
