@@ -3156,6 +3156,31 @@ fn a_reply_goes_out_though_every_second_look_at_it_stands_still() {
     host.shutdown();
 }
 
+#[test]
+fn an_approved_turns_reply_goes_out_though_every_second_look_at_it_stands_still() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let scene = Scene::new(vec![
+        Act::Call("sign", json!({})),
+        Act::Say(REPLY),
+        Act::Say("What did you ask?"),
+    ]);
+    let brain = Arc::new(StuckLook(Arc::clone(&scene))) as Arc<dyn ModelExecutor>;
+    let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let (_daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    let sent = || outbox.0.lock().unwrap().len();
+    say(&sense, "m1", "note it", NOON);
+    until("a card", &root, || sent() == 1);
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m2", "approve", NOON);
+    until("a reply", &root, || sent() == 2);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(outbox.0.lock().unwrap()[1], REPLY);
+    assert_eq!(scene.asked().len(), 2, "it was not written again");
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// The step it thinks harder for is still to do when the turn is picked up.
 #[test]
 fn a_dead_turn_goes_on_at_the_effort_it_chose_and_the_next_one_does_not() {

@@ -499,6 +499,10 @@ impl Look {
                 ContentBlock::text(GO_ON),
             ])
         };
+        let opening = Message {
+            id: history.first().and_then(|m| m.id.clone()),
+            ..opening
+        };
         let out = run_turn_observed(&deps, &cfg, &mut history, opening, observer).unwrap();
         let TurnOutcome::Completed { text, .. } = out else {
             panic!("{out:?}");
@@ -851,4 +855,25 @@ fn a_guest_is_told_the_way_to_keep_an_ask_that_a_guest_has() {
         nora.contains("track_promise") && !nora.contains("schedule_task"),
         "{nora}"
     );
+}
+
+/// Two turns of a chat were cut off, and the other was picked up and answered first.
+#[test]
+fn forgetting_a_quiet_look_keeps_what_another_turn_answered() {
+    let look = format!("{LOOK_AGAIN} Ari wrote:\n- \"go\"]");
+    let history = vec![
+        Message::user_text("go").with_id(format!("{TURN_MARK}van")),
+        Message::assistant_text("At 10."),
+        Message::user_text(look),
+        Message::user_text(GO_ON).with_id(format!("{TURN_MARK}milk")),
+        Message::assistant_text("Milk is on the list."),
+    ];
+    let (text, history, ..) = Look {
+        history,
+        ..Look::new(vec![Ok(says("NO_REPLY"))])
+    }
+    .run();
+    assert_eq!(text, "At 10.");
+    let kept = |m: &Message| m.text() == "Milk is on the list.";
+    assert!(history.iter().any(kept), "{history:?}");
 }
