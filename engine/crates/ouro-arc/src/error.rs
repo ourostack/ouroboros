@@ -1,5 +1,6 @@
 //! Typed errors. Corrupt data and conflicts always surface; nothing is swallowed.
 
+use rusqlite::ErrorCode;
 use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
