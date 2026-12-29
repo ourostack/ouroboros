@@ -172,7 +172,8 @@ type Read = Vec<(Member, Vec<Line>)>;
 
 /// What the agent hears of the line told as `key` once it is no longer red: when the agent was
 /// first and last told of it, in `since` and `at`. Its words then are marked as such, since their
-/// ages and counts were only true at that moment. `results` says whether its area is green now.
+/// ages and counts were only true at that moment. `results` says whether its area is green now:
+/// while it is red, a newer or worse problem may only hide this one.
 fn cleared_line(key: &str, told: &str, since: u64, at: u64, results: &Read) -> String {
     let name = key.split_once(": ").map_or(key, |(name, _)| name);
     let others = results.iter().any(|(m, lines)| {
@@ -180,7 +181,7 @@ fn cleared_line(key: &str, told: &str, since: u64, at: u64, results: &Read) -> S
         lines.iter().any(here)
     });
     let now = match others {
-        true => "one problem is over, and it is still red for another",
+        true => "still red, but no longer for this, which may not be over",
         false => "green now",
     };
     let said = told.strip_prefix(&format!("{name}: ")).unwrap_or(told);
@@ -247,7 +248,7 @@ pub(crate) fn message(
         }
     }
     if !cleared.is_empty() {
-        out.push("Doctor: cleared:".into());
+        out.push("Doctor: no longer listed as red:".into());
         out.extend(cleared.iter().map(|c| format!("- {c}")));
     }
     if !repaired.is_empty() {
@@ -684,7 +685,7 @@ mod tests {
         assert_eq!(
             runs.sent.borrow()[1],
             format!(
-                "Doctor: cleared:\n\
+                "Doctor: no longer listed as red:\n\
                  - slugger work: green now. You were first told at {since}. It said then: {says}\n\
                  The whole picture: `ouro-v2 doctor --agent slugger`."
             )
@@ -914,13 +915,50 @@ mod tests {
         let green = read(vec![]);
         assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
-        assert!(sent[1].contains("- slugger work: one problem is over, and it is still red for another. You were first told at "), "{}", sent[1]);
+        assert!(sent[1].contains("- slugger work: still red, but no longer for this, which may not be over. You were first told at "), "{}", sent[1]);
         assert!(sent[1].contains(": turn a failed"), "{}", sent[1]);
         assert!(
             sent[2].contains("- slugger work: green now. "),
             "{}",
             sent[2]
         );
+    }
+
+    #[test]
+    fn a_problem_another_one_hides_is_not_called_over() {
+        let read = |data: Value| {
+            let mut lines = crate::doctor_report::lines(&data);
+            lines.retain(|l| l.area == "teams" || l.area == "work");
+            lines.push(line("lanes", true, "ok"));
+            vec![(member("slugger"), lines)]
+        };
+        let sense = |code: &str, says: &str| {
+            read(json!({"senses": [{"sense": "teams", "ok": false, "code": code, "says": says}]}))
+        };
+        let failed = |at: u64, says: &str| {
+            read(
+                json!({"self_healing": {"failed_turns": {"latest_started_ms": at}},
+                "diagnostics": [{"severity": "warning", "code": "turn_failed_recently",
+                    "message": says, "repair": "fix it", "actor": "agent-runnable"}]}),
+            )
+        };
+        let waits =
+            "the latest message came in 12 min ago and has no reply; no turn started for it";
+        for (before, after) in [
+            (
+                sense("sense_message_unanswered", waits),
+                sense("sense_disconnected", "not connected"),
+            ),
+            (failed(7, "1 turn(s) failed"), failed(9, "2 turn(s) failed")),
+        ] {
+            let runs = runs();
+            assert_eq!(runs.run(None, &before, &before)["new_red"], 1);
+            let did = runs.run(None, &after, &after);
+            assert_eq!((&did["new_red"], &did["cleared"]), (&json!(1), &json!(1)));
+            let sent = runs.sent.borrow();
+            assert!(sent[1].contains("which may not be over"), "{}", sent[1]);
+            assert!(!sent[1].contains("green now"), "{}", sent[1]);
+        }
     }
 
     #[test]
