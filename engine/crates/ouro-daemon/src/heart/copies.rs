@@ -58,6 +58,7 @@ pub(crate) mod cancels;
 pub(crate) mod loss;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
+mod takeover;
 
 const REFS: &str = "refs/ouro/copies/";
 const MINUTE: u64 = 60_000;
@@ -508,6 +509,7 @@ struct State {
     acts_blind: bool,
     /// Work this copy is on, with its chat and when it began.
     acting: HashMap<String, (String, u64)>,
+    takeovers: HashMap<String, takeover::Active>,
     /// Since when each piece of shared work waits its turn, when it was last asked about here, and
     /// when it was first.
     asked: HashMap<String, (u64, u64, u64)>,
@@ -1340,6 +1342,9 @@ impl Copies {
         state.acts_blind |= blind;
         let last_note = state.peers.values().map(|p| p.note.at_ms).max();
         drop(state);
+        if fetched.is_ok() {
+            self.tell_takeovers();
+        }
         for (machine, send, status) in relay_answers {
             self.store
                 .settle_forwarded_reminder(&machine, &send, status)
@@ -1433,7 +1438,10 @@ impl Copies {
 
     /// Work begun with [`Say::Act`] whose end the store doesn't show has ended.
     fn ended(&self, key: &str) {
-        lock(&self.state).acting.remove(key);
+        let mut state = lock(&self.state);
+        state.acting.remove(key);
+        Self::forget_unstarted_takeovers(&mut state);
+        drop(state);
         self.kick();
     }
 
@@ -1718,6 +1726,7 @@ impl Copies {
         }
         state.asked.remove(key);
         state.acting.insert(key.into(), (chat.into(), now));
+        Self::remember_takeover(&mut state, key, chat);
         drop(state);
         self.kick();
         Say::Act
@@ -1771,6 +1780,7 @@ impl Copies {
         state.acting.retain(|key, _| {
             !key.starts_with("scheduled:") || on.as_ref() == Some(key) || running.contains(key)
         });
+        Self::forget_unstarted_takeovers(&mut state);
         Ok(leave)
     }
 

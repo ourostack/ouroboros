@@ -5240,6 +5240,9 @@ impl Daemon {
                         },
                     },
                 );
+                if let Some(copies) = self.copies() {
+                    copies.takeover_mailbox(session, &token);
+                }
                 let listing = OwnTurnListing {
                     daemon: self,
                     session: session.to_string(),
@@ -6807,7 +6810,7 @@ impl Daemon {
     ) -> Result<Option<TurnReport>> {
         self.refresh_bundle();
         self.check_ready_for_scheduled_lane(req.lane)?;
-        let canonical = self.canonical_request(req);
+        let mut canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
         let (model_name, pinned) = self.pin_turn(req.lane, model.as_ref())?;
         let model = pinned.unwrap_or(model);
@@ -6819,6 +6822,12 @@ impl Daemon {
         if self.is_session_in_doubt(&req.session) {
             return Ok(None);
         }
+        let _takeover = self
+            .copies()
+            .map(|copies| copies.taking_over(canonical.to_mut()))
+            .transpose()?
+            .flatten();
+        let req: &TurnRequest = &canonical;
         self.adopt_turn_executor(req.lane, &model);
         let m_ref = Arc::clone(&model);
         self.run_journaled(
