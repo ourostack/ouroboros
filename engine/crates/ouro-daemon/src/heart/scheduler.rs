@@ -2474,17 +2474,18 @@ impl HabitRunner for LiveHabitRunner {
         let mut news = |history: &[Message], step: &mut ouro_core::turn::NewsStep| {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
+            let jobs = handed_off.news(history);
             if !std::mem::take(&mut first) {
                 news.extend(crate::local_time::news_clock(
                     bundle.root(),
                     &self.redactor,
                     self.clock.as_ref(),
                     step,
-                    !news.is_empty(),
+                    !news.is_empty() || !jobs.is_empty(),
                 ));
             }
             news.extend(own_jobs.news(history));
-            news.extend(handed_off.news(history));
+            news.extend(jobs);
             Ok(news)
         };
         let observer = TurnObserver {

@@ -400,7 +400,7 @@ fn migrating_from_v1_is_not_a_rollback() {
 #[test]
 fn a_turn_left_behind_for_dead_leaves_the_notice_to_the_next() {
     let dir = bundle(Some("v2-alpha.9"));
-    let daemon = Daemon::open(&dir.path().join("reader.ouro")).unwrap();
+    let daemon = Daemon::open(dir.path().join("reader.ouro")).unwrap();
     let (asked, hung) = std::sync::mpsc::channel();
     let (let_go, stay) = std::sync::mpsc::channel::<()>();
     let (asked, stay) = (Mutex::new(asked), Mutex::new(stay));

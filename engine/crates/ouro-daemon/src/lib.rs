@@ -7359,13 +7359,14 @@ impl Daemon {
             }
             let mut news = waiting(history)?;
             news.extend(self.news(req, &shared.arc));
+            let jobs = handed_off.news(history);
             // A blank reply can be retried with new guidance on the very same message.
             if !std::mem::take(&mut opening) {
-                let from_peer = !news.is_empty();
+                let from_peer = !news.is_empty() || !jobs.is_empty();
                 news.extend(self.news_clock(step, from_peer));
             }
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
-            news.extend(handed_off.news(history));
+            news.extend(jobs);
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
             Ok(news)
@@ -8032,7 +8033,8 @@ impl Daemon {
         let mut news = |history: &[Message], step: &mut NewsStep| {
             let mut news = waiting(history)?;
             let said = view.news(self.clock.now_ms());
-            let from_peer = !news.is_empty() || said.is_some();
+            let jobs = handed_off.news(history);
+            let from_peer = !news.is_empty() || said.is_some() || !jobs.is_empty();
             news.extend(own_jobs.news(history));
             news.extend(said.map(|text| self.redactor.redact(&text)));
             news.extend(self.news_clock(step, from_peer));
@@ -8042,7 +8044,7 @@ impl Daemon {
                     .into_iter()
                     .flatten(),
             );
-            news.extend(handed_off.news(history));
+            news.extend(jobs);
             Ok(news)
         };
         let answering = self
