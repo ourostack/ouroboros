@@ -324,8 +324,10 @@ pub fn switch_lanes(
 
 pub(crate) fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let saving = ouro_arc::Saving::of(path.parent().unwrap_or(path), path);
     std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, path))
+        .map(|()| saving.made(text.as_bytes()))
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("could not write {}: {e}", path.display())

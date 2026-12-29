@@ -15,7 +15,7 @@ use ouro_arc::{
     ArcStore, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, day_from_ms,
     format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_time_ms,
 };
-use ouro_mind::{DeskKind, DeskRecord};
+use ouro_mind::DeskKind;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -331,7 +331,8 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
     if !swept.kept.is_empty() {
         // The closures are in the store either way; a diary that cannot be written only loses
         // the lines, which the records' `latestNote` also says.
-        let _ = DeskRecord::new(bundle_root).append(
+        let _ = super::notes::record(
+            bundle_root,
             DeskKind::Diary,
             &day_from_ms(now_ms),
             &swept.kept.join("\n"),

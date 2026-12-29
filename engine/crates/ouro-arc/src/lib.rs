@@ -31,6 +31,7 @@ mod places;
 mod query;
 mod retention;
 mod runtime;
+mod saves;
 mod schedule;
 mod schema;
 mod store;
@@ -93,6 +94,7 @@ pub use runtime::{
     ChatNote, FencedHistoryCommit, NoticeDecision, NoticePolicy, OutboundHistoryCommit,
     SessionHistoryTail, StoredSessionHistory,
 };
+pub use saves::{MERGING, MERGING_FILES, SAVED, Saving, merging};
 pub use schedule::{
     ClaimedScheduledTask, CronExpr, HabitDue, HabitReceipt, ScheduleExpr, ScheduledTask,
     UtcDateTime, extract_habit_after_activity_ms, extract_habit_last_run_ms,

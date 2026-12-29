@@ -27,6 +27,7 @@ use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_
 use crate::hands::self_facts::{self, LanesNow};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::monitors::OwnJobs;
+use crate::heart::notes;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
 use crate::proprioception::receipts;
@@ -2294,26 +2295,21 @@ impl ToolExecutor for DaemonTools {
                 .as_str()
                 .ok_or_else(|| "`text` is required".to_string())
                 .and_then(|text| {
-                    self.desk
-                        .append(
-                            DeskKind::Diary,
-                            &ouro_arc::day_from_ms(self.clock.now_ms()),
-                            text,
-                        )
+                    let today = ouro_arc::day_from_ms(self.clock.now_ms());
+                    notes::record(&self.bundle_root, DeskKind::Diary, &today, text)
                         .map(|p| format!("appended to {}", p.display()))
                         .map_err(|e| e.to_string())
                 }),
             "friend_note_write" => {
                 match (call.input["friend"].as_str(), call.input["text"].as_str()) {
-                    (Some(friend), Some(text)) => self
-                        .desk
-                        .append(
-                            DeskKind::Notes,
-                            &format!("friend-{friend}"),
-                            &self.dated(text),
-                        )
-                        .map(|p| format!("appended to {}", p.display()))
-                        .map_err(|e| e.to_string()),
+                    (Some(friend), Some(text)) => notes::record(
+                        &self.bundle_root,
+                        DeskKind::Notes,
+                        &format!("friend-{friend}"),
+                        &self.dated(text),
+                    )
+                    .map(|p| format!("appended to {}", p.display()))
+                    .map_err(|e| e.to_string()),
                     _ => Err("`friend` and `text` are required".into()),
                 }
             }

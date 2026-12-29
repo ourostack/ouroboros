@@ -78,9 +78,8 @@ impl DeskRecord {
             .collect()
     }
 
-    /// Appends `text` (newline-terminated) to the named file, creating it if needed.
-    /// A name without an extension gets `.md`. Existing content is never rewritten.
-    pub fn append(&self, kind: DeskKind, name: &str, text: &str) -> Result<PathBuf, DeskError> {
+    /// The named file. A name without an extension gets `.md`.
+    pub fn file(&self, kind: DeskKind, name: &str) -> Result<PathBuf, DeskError> {
         let plain =
             !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':', '\0']);
         if !plain {
@@ -91,13 +90,18 @@ impl DeskRecord {
         } else {
             format!("{name}.md")
         };
-        let dir = self.kind_dir(kind);
-        let path = dir.join(file);
+        Ok(self.kind_dir(kind).join(file))
+    }
+
+    /// Appends `text` (newline-terminated) to the named file, creating it if needed.
+    /// Existing content is never rewritten.
+    pub fn append(&self, kind: DeskKind, name: &str, text: &str) -> Result<PathBuf, DeskError> {
+        let path = self.file(kind, name)?;
         let io_err = |source| DeskError::Io {
             path: path.clone(),
             source,
         };
-        fs::create_dir_all(&dir).map_err(io_err)?;
+        fs::create_dir_all(self.kind_dir(kind)).map_err(io_err)?;
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)

@@ -40,7 +40,7 @@ pub(crate) fn write_meta(path: &Path, meta: Map<String, Value>) -> Result<()> {
     if std::fs::read_to_string(path).ok().as_deref() == Some(text.as_str()) {
         return Ok(());
     }
-    write_atomic(path, text.as_bytes())
+    write_atomic(path.parent().unwrap_or(path), path, text.as_bytes())
 }
 
 /// Updates `bundle-meta.json`'s `runtimeVersion` to `version` while preserving every existing

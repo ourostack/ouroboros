@@ -19,7 +19,7 @@ pub(super) fn move_to_page(arc: &ArcStore, root: &Path, now: &str) -> (usize, Op
         Err(e) => return (0, Some(e.to_string())),
     };
     records.retain(|r| r.body["movedTo"] != PAGE);
-    if let Err(e) = append(&root.join(PAGE), &records) {
+    if let Err(e) = append(root, &records) {
         return (0, Some(e));
     }
     let (mut moved, mut error) = (0, None);
@@ -38,11 +38,13 @@ pub(super) fn move_to_page(arc: &ArcStore, root: &Path, now: &str) -> (usize, Op
     (moved, error)
 }
 
-/// Adds a line to the page at `path` for each of `records` that has none there yet.
-fn append(path: &Path, records: &[Record]) -> Result<(), String> {
+/// Adds a line to the page under `root` for each of `records` that has none there yet.
+fn append(root: &Path, records: &[Record]) -> Result<(), String> {
     if records.is_empty() {
         return Ok(());
     }
+    let path = &root.join(PAGE);
+    let saving = ouro_arc::Saving::of(root, path);
     let failed = |e: std::io::Error| format!("{}: {e}", path.display());
     let page = match std::fs::read_to_string(path) {
         Ok(page) => page,
@@ -65,16 +67,19 @@ fn append(path: &Path, records: &[Record]) -> Result<(), String> {
         p if p.ends_with('\n') => "\n",
         _ => "\n\n",
     };
+    let text = format!("{gap}From my old care records:\n{new}");
     // Appended, so that a line the agent is writing at this moment isn't lost.
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .and_then(|mut file| {
-            file.write_all(format!("{gap}From my old care records:\n{new}").as_bytes())?;
+            file.write_all(text.as_bytes())?;
             file.sync_all()
         })
-        .map_err(failed)
+        .map_err(failed)?;
+    saving.added(text.as_bytes());
+    Ok(())
 }
 
 /// One care as a line of the page: what it is and why, how it stands, when to look again and who

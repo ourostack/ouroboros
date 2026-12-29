@@ -9,6 +9,7 @@
 use ouro_mind::origins::unowned_limits;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, thread};
 
-use ouro_arc::not_live_db;
+use ouro_arc::{MERGING as INTERRUPTED, MERGING_FILES as HALF, SAVED, Saving, not_live_db};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::heart::git::{SYNC_STALE_MS, address, bytes_until, git_in};
 use serde_json::{Value, json};
@@ -40,8 +41,6 @@ const INDEX_WAIT: Duration = Duration::from_secs(10);
 
 /// Where the files a merge is replacing have their second names meanwhile.
 const HOLD: &str = "state/bundle-sync-hold";
-/// A failed checkout can change files without changing the index. Survives daemon restarts.
-const INTERRUPTED: &str = "state/bundle-sync-interrupted";
 
 struct Settings {
     agent: String,
@@ -55,8 +54,6 @@ const HELD: &str = "index.lock': File exists";
 /// Starts the marker of an index that lacks what commits after the one it names changed.
 const BEHIND: &str = "behind ";
 
-/// Starts the marker of a merge that was replacing files, as `Half` writes it.
-const HALF: &str = "files ";
 const RESTAGED: &str = "the staged files changed during sync; check `git status`";
 
 /// What `git merge --ff-only` says when it stops before it changes any file or the index.
@@ -442,7 +439,10 @@ impl Repo<'_> {
 
     fn clear(&self) -> Result<(), String> {
         fs::remove_file(self.root.join(INTERRUPTED))
-            .map_err(|e| format!("could not clear the pending bundle update: {e}"))
+            .map_err(|e| format!("could not clear the pending bundle update: {e}"))?;
+        // If this can't be done now, the next pass does it.
+        let _ = self.settle_saved();
+        Ok(())
     }
 
     /// The remote's commit that a marker without one was about: the last one fetched, unless that
@@ -1591,7 +1591,9 @@ impl Repo<'_> {
 
     /// Gives each file a merge is about to replace a second name. Git checks them all for edits
     /// first and then replaces them one by one, so an edit in between would be in no file and no
-    /// commit. This catches one made in place, not one that swaps a new file in by rename.
+    /// commit. This catches one made in place, and
+    /// [`Saving`] what the engine itself saves. What another program then renames in, or writes to
+    /// a path the merge adds, is still lost.
     fn hold(&self, paths: &[String]) {
         for path in paths {
             let (file, held) = (self.root.join(path), self.root.join(HOLD).join(path));
@@ -1619,11 +1621,18 @@ impl Repo<'_> {
             let ids = self.run(&["hash-object", "--stdin-paths"], Some(&names), LONG, &none)?;
             let known = self.run(&["cat-file", "--batch-check"], Some(&ids), LONG, &none)?;
             let kept = kept_path(self.root).join(SystemClock.now_ms().to_string());
+            let saves = self.saves();
+            let ours = |text: &[u8], file: &Path| {
+                let now = |save: &PathBuf| fs::read(save.join("now").join(file));
+                saves.iter().any(|s| now(s).is_ok_and(|now| now == text))
+            };
             for (file, known) in files.iter().zip(known.lines()) {
                 let held = hold.join(file);
                 let text = |p: &Path| not_live_db(p).and_then(fs::read).ok();
-                let same = text(&held) == text(&self.root.join(file));
-                if known.ends_with(" missing") && !same {
+                let has = text(&held);
+                let same = has == text(&self.root.join(file));
+                // `settle_saved` sees to the engine's own.
+                if known.ends_with(" missing") && !same && !has.is_some_and(|t| ours(&t, file)) {
                     let to = kept.join(file);
                     to.parent()
                         .map_or(Ok(()), fs::create_dir_all)
@@ -1634,6 +1643,120 @@ impl Repo<'_> {
         }
         let _ = fs::remove_dir_all(&hold);
         Ok(())
+    }
+
+    /// The copies of what the engine saved during a merge, oldest first.
+    fn saves(&self) -> Vec<PathBuf> {
+        let entries = fs::read_dir(self.root.join(SAVED));
+        let mut saves: Vec<PathBuf> = entries
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .map(|entry| entry.path())
+            .collect();
+        saves.sort();
+        saves
+    }
+
+    /// Goes over what the engine saved during a merge ([`Saving`]). What git then replaced is
+    /// changed again in the merged file, or kept when the two don't fit.
+    fn settle_saved(&self) -> Result<(), String> {
+        let saves = self.saves();
+        if saves.is_empty() || self.stopped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        // While a merge isn't finished only what is in its file is done with, and nothing while
+        // git may still replace files, as one does that a dead daemon started.
+        let half = ouro_arc::merging(self.root);
+        if half && self.root.join(".git/index.lock").exists() {
+            return Ok(());
+        }
+        let mut files: BTreeMap<PathBuf, Vec<&PathBuf>> = BTreeMap::new();
+        for save in &saves {
+            for path in files_in(&save.join("now")) {
+                files.entry(path).or_default().push(save);
+            }
+        }
+        for (path, saves) in &files {
+            self.settle_file(path, saves, half)
+                .map_err(|e| format!("could not settle a save of {}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn settle_file(&self, path: &Path, saves: &[&PathBuf], half: bool) -> std::io::Result<()> {
+        let file = self.root.join(path);
+        let text = |p: &Path| not_live_db(p).and_then(fs::read).ok();
+        let disk = text(&file);
+        // Back from the file as it is: a save that the next one, or the file, didn't start from was
+        // replaced, and so were those it was made on.
+        let (mut next, mut lost, mut gone) = (disk.clone(), Vec::new(), false);
+        for save in saves.iter().rev() {
+            gone |= next != Some(fs::read(save.join("now").join(path))?);
+            if gone {
+                lost.push(*save);
+            } else {
+                fs::remove_dir_all(save)?;
+            }
+            next = fs::read(save.join("was").join(path)).ok();
+        }
+        if half {
+            return Ok(());
+        }
+        let (mut whole, mut unfit) = (disk.clone(), Vec::new());
+        for save in lost.iter().rev() {
+            match whole
+                .as_ref()
+                .and_then(|on| self.change_again(save, path, on))
+            {
+                Some(with) => whole = Some(with),
+                None => unfit.push(save),
+            }
+        }
+        if whole != disk
+            && let Some(whole) = whole
+            && let Some(folder) = file.parent()
+        {
+            let mut new = tempfile::NamedTempFile::new_in(folder)?;
+            new.write_all(&whole)?;
+            new.as_file()
+                .set_permissions(fs::metadata(&file)?.permissions())?;
+            let saving = Saving::of(self.root, &file);
+            if text(&file) != disk {
+                return Ok(()); // Saved again just now. The next pass starts from that.
+            }
+            new.persist(&file).map_err(|e| e.error)?;
+            saving.made(&whole);
+        }
+        for save in unfit {
+            let kept = kept_path(self.root).join(save.file_name().unwrap_or_default());
+            let to = kept.join(path);
+            to.parent().map_or(Ok(()), fs::create_dir_all)?;
+            fs::rename(save.join("now").join(path), &to)?;
+        }
+        lost.iter().try_for_each(fs::remove_dir_all)
+    }
+
+    /// `on` with what `save` changed in `path`, unless that no longer fits.
+    fn change_again(&self, save: &Path, path: &Path, on: &[u8]) -> Option<Vec<u8>> {
+        let (was, now) = (save.join("was").join(path), save.join("now").join(path));
+        if fs::read(&now).ok()? == on {
+            return Some(on.to_vec());
+        }
+        let merged = save.join("on");
+        fs::write(&merged, on).ok()?;
+        let args = [
+            "merge-file",
+            "-p",
+            merged.to_str()?,
+            was.to_str()?,
+            now.to_str()?,
+        ];
+        let with = self.run_with(&[], &args, None, SHORT, self.stopped).ok()?;
+        // Lines that fit can still make JSON that nobody can read.
+        let json = path.extension().is_some_and(|e| e == "json");
+        (!json || serde_json::from_slice::<Value>(&with).is_ok()).then_some(with)
     }
 }
 
@@ -1742,6 +1865,7 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
     repo.email = Some(address(|args| repo.git(args), &to.agent, &theirs));
     clear_dead_lock(root);
     repo.settle_held()?;
+    repo.settle_saved()?;
     repo.ready()?;
     let mut left_out = repo.commit(&mut again)?;
 
@@ -1879,6 +2003,8 @@ pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
     Some(last)
 }
 
+const KEPT: &str = ". Warning: a file was edited while a merge replaced it; the edited copy is in state/bundle-sync-kept";
+
 fn size(bytes: &Value) -> String {
     let mb = bytes.as_f64().unwrap_or(0.0) / (1024.0 * 1024.0);
     if mb < 1.0 {
@@ -1892,6 +2018,11 @@ fn size(bytes: &Value) -> String {
 /// left out is said, with a fix, but is not a failure.
 pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
     if let Some(why) = report["problem"].as_str() {
+        let kept = if report["kept"] == json!(true) {
+            KEPT
+        } else {
+            ""
+        };
         let fix = if report["stopped"] == json!(true) {
             "check the daemon is up and on this build (`ouro-v2 status`)"
         } else {
@@ -1899,7 +2030,7 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
         };
         return (
             false,
-            format!("the bundle is not reaching its git remote: {why}"),
+            format!("the bundle is not reaching its git remote: {why}{kept}"),
             Some(fix.into()),
         );
     }
@@ -1938,9 +2069,7 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
         });
     }
     if report["kept"] == json!(true) {
-        said.push_str(
-            ". Warning: a file was edited while a merge replaced it; the edited copy is in state/bundle-sync-kept",
-        );
+        said.push_str(KEPT);
         fix.get_or_insert_with(|| {
             "bring what is missing back into the bundle's own files, then delete state/bundle-sync-kept".to_string()
         });
@@ -2052,6 +2181,147 @@ git rev-parse HEAD > state/writer"#;
               git config filter.race.smudge 'sh state/write.sh'
               git config filter.race.clean cat && git config filter.race.required true",
         );
+    }
+
+    /// Takes in `theirs` as the remote's agent.json, and makes `save` after git has compared the
+    /// bundle's `ours` with what it expects and before it replaces it.
+    fn save_while_git_replaces(ours: &str, theirs: &str, save: impl Fn(&Path) + Sync) -> World {
+        let w = World::new();
+        fs::write(w.dir.path().join("other/agent.json"), ours).unwrap();
+        w.sh(
+            "cd other && echo 1 > a.md && git add -A && git commit -qm 1 && git push -q
+              git -C ../twin.ouro pull -q origin main",
+        );
+        fs::write(w.dir.path().join("other/agent.json"), theirs).unwrap();
+        w.sh("cd other && echo 2 > a.md && git commit -qam 2 && git push -q");
+        // Git writes a.md through this, before it replaces agent.json. It gives the save a minute.
+        fs::write(
+            w.bundle().join("state/gap.sh"),
+            "touch state/gap
+             i=0; while ! test -e state/saved && test $i -lt 600; do i=$((i+1)); sleep 0.1; done
+             exec cat",
+        )
+        .unwrap();
+        w.sh(
+            "cd twin.ouro && echo 'a.md filter=gap' > .git/info/attributes
+              git config filter.gap.smudge 'sh state/gap.sh'",
+        );
+        let bundle = w.bundle();
+        thread::scope(|s| {
+            let saving = s.spawn(|| {
+                let since = Instant::now();
+                while !bundle.join("state/gap").exists() {
+                    assert!(since.elapsed() < Duration::from_secs(60), "no merge began");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                save(&bundle);
+                fs::write(bundle.join("state/saved"), "").unwrap();
+            });
+            assert!(w.sync(), "{:?}", w.line());
+            saving.join().unwrap();
+        });
+        assert!(!bundle.join(SAVED).read_dir().unwrap().any(|_| true));
+        w
+    }
+
+    const OURS: &str = r#"{
+  "sync": {
+    "enabled": true
+  },
+  "one": 1,
+  "two": 2,
+  "three": 3
+}
+"#;
+
+    #[test]
+    fn a_save_while_git_replaces_files_lands_on_the_merged_one() {
+        let theirs = OURS.replace("3\n", "4\n");
+        let w = save_while_git_replaces(OURS, &theirs, |bundle| {
+            for sense in ["mail", "teams"] {
+                assert!(ouro_daemon::agent_json::enable_sense(bundle, sense, None).unwrap());
+            }
+        });
+        assert!(w.sync(), "{:?}", w.line());
+        let now = w.sh("git -C remote.git show main:agent.json");
+        let now: Value = serde_json::from_str(&now).unwrap();
+        assert_eq!(now["three"], 4, "{now}");
+        for sense in ["mail", "teams"] {
+            assert_eq!(now["senses"][sense]["enabled"], true, "{now}");
+        }
+        assert!(!kept_path(&w.bundle()).exists());
+    }
+
+    #[test]
+    fn a_save_that_no_longer_fits_the_merged_file_is_kept_and_named() {
+        let theirs = OURS.replace("{\n  \"sync", "{\n  \"zero\": 0,\n  \"sync");
+        let w = save_while_git_replaces(OURS, &theirs, |bundle| {
+            assert!(ouro_daemon::agent_json::enable_sense(bundle, "mail", None).unwrap());
+        });
+        assert_eq!(w.sh("cat twin.ouro/agent.json"), theirs.trim());
+        let kept = w.sh("cat twin.ouro/state/bundle-sync-kept/*/agent.json");
+        assert!(kept.contains("mail"), "{kept}");
+        assert!(w.line().1.contains("bundle-sync-kept"), "{:?}", w.line());
+    }
+
+    #[test]
+    fn only_a_save_that_git_replaced_is_made_again() {
+        let w = World::new();
+        let bundle = w.bundle();
+        let file = bundle.join("n.md");
+        let marker = bundle.join(INTERRUPTED);
+        let save = |from: &str, to: &str| {
+            fs::write(&file, from).unwrap();
+            let saving = Saving::of(&bundle, &file);
+            fs::write(&file, to).unwrap();
+            saving.made(to.as_bytes());
+        };
+        let left = || bundle.join(SAVED).read_dir().map_or(0, Iterator::count);
+        let (first, second) = ("a\nb\nc\nd\ne\n", "A\nb\nc\nd\ne\n");
+        let merged = "a\nb\nc\nd\nE\n";
+
+        save(first, second);
+        assert_eq!(left(), 0, "nothing was replacing files");
+
+        // Git replaced the first save, and the second was made on what git wrote.
+        fs::write(&marker, HALF).unwrap();
+        save(first, second);
+        save(merged, "a\nb\nc!\nd\nE\n");
+        // While git may still be at it, both stay. Then only what git replaced does.
+        fs::write(bundle.join(".git/index.lock"), "").unwrap();
+        let to = settings(&bundle).unwrap();
+        let stopped = AtomicBool::new(false);
+        let repo = Repo {
+            root: &bundle,
+            to: &to,
+            stopped: &stopped,
+            email: None,
+        };
+        repo.settle_saved().unwrap();
+        assert_eq!(left(), 2);
+        fs::remove_file(bundle.join(".git/index.lock")).unwrap();
+        repo.settle_saved().unwrap();
+        assert_eq!(left(), 1);
+        repo.clear().unwrap();
+        assert_eq!(left(), 0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "A\nb\nc!\nd\nE\n");
+
+        // Taken back by the agent itself: nothing git did.
+        fs::write(&marker, HALF).unwrap();
+        save(first, second);
+        save(second, first);
+        repo.clear().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), first);
+        assert_eq!(left(), 0);
+
+        // Git replaced both, the second made on the first.
+        fs::write(&marker, HALF).unwrap();
+        save(first, second);
+        save(second, "A!\nb\nc\nd\ne\n");
+        fs::write(&file, merged).unwrap();
+        repo.clear().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "A!\nb\nc\nd\nE\n");
+        assert!(!kept_path(&bundle).exists());
     }
 
     #[test]
@@ -4202,6 +4472,13 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             ok && said.contains("bundle-sync-kept") && fix.is_some(),
             "{said}"
         );
+
+        // Said while something else is wrong, too.
+        let mut report = last(&w.bundle());
+        report["kept"] = json!(true);
+        report["problem"] = json!("no network");
+        let (ok, said, _) = says(&report);
+        assert!(!ok && said.contains("no network") && said.contains("bundle-sync-kept"));
 
         // What a daemon that died in a merge left: only the edited one is worth keeping.
         w.sh("rm -r twin.ouro/state/bundle-sync-kept && mkdir -p twin.ouro/state/bundle-sync-hold/deep

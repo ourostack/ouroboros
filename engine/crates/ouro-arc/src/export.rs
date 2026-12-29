@@ -282,7 +282,7 @@ pub fn export_snapshots_with_options(
                 next_manifest.insert(rel.clone(), prev_sha.clone());
             }
         } else {
-            write_atomic(&path, rendered.as_bytes())?;
+            write_atomic(bundle_dir, &path, rendered.as_bytes())?;
             receipt.written.push(rel.clone());
             if rel != SUMMARY_FILE {
                 next_manifest.insert(rel.clone(), sha256_hex(rendered.as_bytes()));

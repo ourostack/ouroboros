@@ -278,15 +278,25 @@ impl Place {
         content: &[u8],
         mode: Option<&Permissions>,
     ) -> std::io::Result<()> {
+        let saving = self.saving(path);
         let Some(mode) = mode else {
             self.make(path, trust)?;
-            return plain::replace(path, trust, content);
+            plain::replace(path, trust, content)?;
+            saving.made(content);
+            return Ok(());
         };
         plain::make(path, trust, self.is_shareable(path), true)?;
         let mut file = plain::open(path, trust, How::Replace)?;
         // Before the content is in it. Best effort: a disk that keeps no modes still keeps the file.
         let _ = file.set_permissions(mode.clone());
-        file.write_all(content)
+        file.write_all(content)?;
+        saving.made(content);
+        Ok(())
+    }
+
+    /// Before each write, so that bundle sync can't lose it.
+    fn saving(&self, path: &Path) -> ouro_arc::Saving {
+        ouro_arc::Saving::of(&self.bundle, path)
     }
 
     fn chat(&self, ctx: &ToolContext) -> String {
@@ -844,6 +854,7 @@ impl FsTools {
     fn write_file(&self, a: &Value, ctx: &ToolContext, append: bool) -> Result<String, String> {
         let path = reach(&self.place, str_arg(a, "path")?, ctx, Access::Write)?;
         let content = str_arg(a, "content")?;
+        let saving = self.place.saving(&path);
         let made = self.place.make(&path, ctx.trust);
         made.map_err(|e| e.to_string())?;
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -888,22 +899,25 @@ impl FsTools {
         let mut said = if append {
             let file = plain::open(&path, ctx.trust, How::Append);
             let mut last = *b"\n";
+            let mut added = content.as_bytes().to_vec();
             file.and_then(|mut f| {
                 if f.metadata()?.len() > 0 {
                     f.seek(SeekFrom::End(-1))?;
                     f.read_exact(&mut last)?;
                 }
                 if &last != b"\n" && !content.starts_with('\n') {
-                    f.write_all(b"\n")?;
+                    added.insert(0, b'\n');
                 }
-                f.write_all(content.as_bytes())
+                f.write_all(&added)
             })
             .map_err(|e| e.to_string())?;
+            saving.added(&added);
             format!(
                 "added {bytes} bytes on a new line at the end of {shown}, after the {had} it had"
             )
         } else {
             plain::replace(&path, ctx.trust, content.as_bytes()).map_err(|e| e.to_string())?;
+            saving.made(content.as_bytes());
             match had {
                 0 => format!("wrote {bytes} bytes to {shown}"),
                 _ if adjusted => format!("replaced {had} bytes with {bytes} bytes in {shown}"),
@@ -972,7 +986,9 @@ impl FsTools {
                 if updated == text && wanted != replacement {
                     return Err("the original habit attribution is kept; edit the habit's instructions or rhythm instead".into());
                 }
+                let saving = self.place.saving(&path);
                 plain::replace(&path, ctx.trust, updated.as_bytes()).map_err(|e| e.to_string())?;
+                saving.made(updated.as_bytes());
                 // Where each replacement now starts: earlier ones shift the later ones.
                 let shift =
                     replacement.matches('\n').count() as i64 - wanted.matches('\n').count() as i64;

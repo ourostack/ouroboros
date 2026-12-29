@@ -72,7 +72,7 @@ pub(crate) fn is_day(s: &str) -> bool {
         })
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(bundle: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
     use crate::error::io_err;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
@@ -83,7 +83,10 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.tmp-ouro"));
     std::fs::write(&tmp, bytes).map_err(|e| io_err(&tmp, e))?;
-    std::fs::rename(&tmp, path).map_err(|e| io_err(path, e))
+    let saving = crate::Saving::of(bundle, path);
+    std::fs::rename(&tmp, path).map_err(|e| io_err(path, e))?;
+    saving.made(bytes);
+    Ok(())
 }
 
 pub(crate) fn pretty_json(value: &serde_json::Value) -> Result<String> {
