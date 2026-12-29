@@ -5654,11 +5654,6 @@ pub fn is_owner_live(owner: &ExecutionOwner, now_ms: u64) -> bool {
     )
 }
 
-/// Whether `owner` is this very process.
-pub fn is_owner_this_process(owner: &ExecutionOwner) -> bool {
-    owner.owner_pid == std::process::id() && owner.owner_host == local_host_id()
-}
-
 fn derive_successor_predecessor_disposition(
     approved: bool,
     successor: &ApprovalCheckpoint,
