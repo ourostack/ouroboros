@@ -522,6 +522,64 @@ fn a_cancel_barges_in_and_the_next_prompts_keep_their_order() {
 }
 
 #[test]
+fn a_resume_starts_the_next_queued_message_in_each_chat_with_no_turn_running() {
+    let (sense, host, _) = start(None);
+    let mut a = Ws::client(sense.local_addr(), "app");
+    let other = sense.hub().register_session("Other", &[]);
+    let busy = a.ok("subscribe", json!({"channel": other}))["snapshot"]["state"]["defaultChat"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let queue = |id: &str| {
+        json!({"type": "chat/pendingMessageSet", "kind": "queued", "id": id,
+            "message": {"text": format!("follow-up {id}"), "origin": {"kind": "user"}}})
+    };
+    for (seq, chat, action) in [
+        (1, PRIMARY_CHAT, prompt("t1", "Plan the trip")),
+        (2, PRIMARY_CHAT, queue("q1")),
+        (3, PRIMARY_CHAT, queue("q2")),
+        (4, busy.as_str(), prompt("b1", "Write a long report")),
+        (5, busy.as_str(), queue("b2")),
+    ] {
+        a.ok(
+            "dispatchAction",
+            json!({"channel": chat, "clientSeq": seq, "action": action}),
+        );
+    }
+    for id in ["t1", "b1"] {
+        assert!(next_inbound(&host).idempotency_key.ends_with(id));
+    }
+    let mut waiting = |chat: &str| -> Vec<String> {
+        let snap = a.ok("subscribe", json!({"channel": chat}));
+        let queued = snap["snapshot"]["state"]["queuedMessages"].as_array();
+        let ids = queued.into_iter().flatten();
+        ids.map(|q| q["id"].as_str().unwrap().to_string()).collect()
+    };
+    let done = |id: u64, chat: &str| {
+        let key = format!("r{id}");
+        host_push(&host, id, outbound(chat, &key, "message", None, "Done."));
+    };
+
+    sense.hub().set_paused(true);
+    done(1, PRIMARY_CHAT);
+    assert_eq!(waiting(PRIMARY_CHAT), ["q1", "q2"], "held while paused");
+
+    sense.hub().set_paused(false);
+    assert_eq!(waiting(PRIMARY_CHAT), ["q2"], "one starts");
+    assert_eq!(waiting(&busy), ["b2"], "its turn is still running");
+    assert!(next_inbound(&host).idempotency_key.ends_with(":q1"));
+
+    // Neither another resume nor the turns that follow start it again.
+    sense.hub().set_paused(false);
+    assert_eq!(waiting(PRIMARY_CHAT), ["q2"]);
+    done(2, PRIMARY_CHAT);
+    assert!(next_inbound(&host).idempotency_key.ends_with(":q2"));
+    done(3, &busy);
+    assert!(next_inbound(&host).idempotency_key.ends_with(":b2"));
+    sense.shutdown();
+}
+
+#[test]
 fn a_client_that_stops_reading_never_holds_up_cancels_or_other_clients() {
     let (sense, host, _) = start(None);
     let addr = sense.local_addr();
