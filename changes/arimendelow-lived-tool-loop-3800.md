@@ -1,0 +1,1 @@
+The lived-in release gate now checks that a repeated, unchanged tool call warns the model and eventually stops for no progress, while 60 useful changing results complete in the same daemon without a step cap. The scenario stays bounded even without the production stop, and isolated removal proofs distinguish the warning and stop from normal completion.

@@ -1408,6 +1408,85 @@ class HelperTests(unittest.TestCase):
                               "damaged-65536.db"])
 
 
+class LoopScenarioTests(unittest.TestCase):
+    """The AE scorecard must not mistake a bounded fallback or a timeout for a loop stop."""
+
+    def run_case(self, warning: bool = True, stops: bool = True,
+                 useful: bool = True, closes: bool = True,
+                 useful_status: str = "completed") -> Tuple[li.ScenarioResult, Any]:
+        with tempfile.TemporaryDirectory() as tmp:
+            world = mock.MagicMock()
+            world.__enter__.return_value = world
+            world.bundle = Path(tmp)
+            with mock.patch.object(li, "LoopbackServer"):
+                world.model = li.ModelMock()
+            world.daemon.pid = 123
+            world.daemon.poll.return_value = None
+            world.turn.return_value = {"status": "completed", "attempts": 1}
+
+            def drive(body: Dict[str, Any], timeout: float) -> Any:
+                loop = body["inbound_key"] == "li-ae-loop"
+                count = (51 if stops else 71) if loop else (61 if useful else 12)
+                content, role = body["message"], "user"
+                for n in range(count):
+                    request = li.ModelRequest(n, "/chat/completions", {
+                        "messages": [{"role": role, "content": content}]}, {})
+                    reply = world.model._pick(request)
+                    world.model.requests.append(request)
+                    if reply.tool_name == "read_file":
+                        content = (world.bundle / reply.tool_args["path"]).read_text()
+                        if loop and warning and n >= 2:
+                            content += (f"\n[same call {n + 1} times this turn; "
+                                        "the result has not changed since the last one]")
+                        role = "tool"
+                data = {"id": body["inbound_key"], "session": body["session"],
+                        "status": ("loop_broken" if stops else "completed")
+                        if loop else useful_status,
+                        "text": ("50 calls in a row repeated earlier ones and got the same results"
+                                 if loop and stops else "NO_REPLY")}
+                done = li.SseEvent("done", data, 0)
+                stream = mock.Mock(status=200)
+                stream.wait_closed.return_value = closes
+                stream.last.return_value = done
+                stream.named.side_effect = lambda name: [done] if name == "done" else []
+                stream.snapshot.return_value = [done]
+                return stream
+
+            world.stream_turn.side_effect = drive
+            with mock.patch.object(li, "World", return_value=world):
+                result = li.scenario_ae(li.Context(Path(".")))
+            return result, world
+
+    def test_real_warning_and_stop_with_all_useful_results_pass(self) -> None:
+        result, _ = self.run_case()
+        self.assertTrue(result.passed, result.to_json())
+
+    def test_fallback_completion_is_not_a_no_progress_stop(self) -> None:
+        result, _ = self.run_case(stops=False)
+        self.assertEqual([c.name for c in result.checks if not c.passed],
+                         ["unchanged_work_stops_without_fallback"])
+
+    def test_missing_warning_and_truncated_useful_work_fail_their_checks(self) -> None:
+        result, _ = self.run_case(warning=False, useful=False)
+        self.assertEqual([c.name for c in result.checks if not c.passed],
+                         ["model_sees_repeated_call_warning",
+                          "changing_results_keep_going_without_a_step_cap"])
+
+    def test_a_deadline_cancels_each_turn_and_cannot_pass(self) -> None:
+        result, world = self.run_case(closes=False)
+        self.assertFalse(result.passed)
+        self.assertEqual(world.control.call_args_list, [
+            mock.call("POST", "/v1/turns/cli:li-ae-loop/cancel", {}, timeout=5),
+            mock.call("POST", "/v1/turns/cli:li-ae-useful/cancel", {}, timeout=5)])
+
+    def test_useful_work_must_complete_not_merely_emit_a_terminal_event(self) -> None:
+        for status in ("loop_broken", "timed_out", "budget_exceeded", "cancelled"):
+            with self.subTest(status=status):
+                result, _ = self.run_case(useful_status=status)
+                self.assertEqual([c.name for c in result.checks if not c.passed],
+                                 ["changing_results_keep_going_without_a_step_cap"])
+
+
 class TurnStreamTests(unittest.TestCase):
     """Scenario X's reader of the Control API's turn stream, against a stand-in that writes the
     stream a piece at a time."""
