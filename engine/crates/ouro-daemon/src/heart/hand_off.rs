@@ -651,6 +651,12 @@ pub(crate) fn scan(
     Ok(())
 }
 
+/// What a job wrote before it was over. It wrote that for itself, so its links' keys are hidden;
+/// what it asks or finishes with is for the chat, links and all.
+fn last_wrote(text: &str) -> String {
+    format!("The last thing it wrote:\n{}", hide_link_keys(text))
+}
+
 fn how_it_ended(ended: &Ended) -> String {
     let text = ended.text.trim();
     match (&ended.stopped, text.is_empty()) {
@@ -660,8 +666,8 @@ fn how_it_ended(ended: &Ended) -> String {
             format!("It stopped early: {why}. It wrote nothing, so all of it may be left.")
         }
         (Some(why), false) => format!(
-            "It stopped early: {why}. Whatever this doesn't show as done is left. The last thing it \
-             wrote:\n{text}"
+            "It stopped early: {why}. Whatever this doesn't show as done is left. {}",
+            last_wrote(text)
         ),
     }
 }
@@ -713,9 +719,7 @@ fn step(
                 let wrote = last_text(&saved_history(arc, &session));
                 let wrote = match wrote.trim() {
                     "" => String::new(),
-                    // It wrote this for itself. What it asks or ends with is for the chat, links and
-                    // all.
-                    wrote => format!(" The last thing it wrote:\n{}", hide_link_keys(wrote)),
+                    wrote => format!(" {}", last_wrote(wrote)),
                 };
                 job.tell(
                     Kind::Quiet,

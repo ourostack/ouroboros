@@ -313,11 +313,12 @@ fn a_jobs_question_shows_other_sessions_no_links_key() {
     let (own, _) = w.tool(Trust::Family, "list_scheduled_tasks", &json!({}));
     assert!(own.contains(&ask), "{own}");
     // Another session reads the list as the asker of a job nobody in it made.
-    let mut task = w.arc().get_scheduled_task(&id).unwrap().unwrap().body;
+    let arc = w.arc();
+    let rec = arc.get_scheduled_task(&id).unwrap().unwrap();
+    let mut task = rec.body;
     task.created_by_session = Some("cli:other".into());
     let body = serde_json::to_value(&task).unwrap();
-    let arc = w.arc();
-    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, &id, &body)
+    arc.cas_update(ouro_arc::KIND_SCHEDULED_TASKS, &id, rec.generation, &body)
         .unwrap();
     let (other, _) = w.tool(Trust::Family, "list_scheduled_tasks", &json!({}));
     let listed: Value = serde_json::from_str(&other).unwrap();
@@ -646,6 +647,33 @@ fn one_that_stops_early_says_why_and_can_go_on() {
     let sent = w.sent();
     assert_eq!(sent.len(), 2, "{sent:#?}");
     assert!(sent[1].contains("All fares are in."));
+}
+
+#[test]
+fn what_a_job_wrote_before_it_stopped_early_shows_no_links_key() {
+    for tries in [1, 2] {
+        let w = world(model(|_, request| {
+            if has_result(request) {
+                return Err(ModelError::Invalid("the tram site is down".into()));
+            }
+            let mut step = call("look", "list_scheduled_tasks", json!({}));
+            let note = say(&format!("Found {LINK} so far.")).remove(0);
+            step.insert(0, note);
+            Ok(step)
+        }));
+        let mut input = comparison();
+        input["tries"] = json!(tries);
+        w.hand_off(&input);
+        for _ in 0..4 {
+            w.settle();
+            w.clock.advance(6 * MINUTE);
+        }
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        let shown = "Found https://plans.example/s/[REDACTED:link-key] so far.";
+        assert_eq!(sent[0].matches(shown).count(), tries, "{}", sent[0]);
+        assert!(!sent[0].contains(LINK), "{}", sent[0]);
+    }
 }
 
 #[test]
