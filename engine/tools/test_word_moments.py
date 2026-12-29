@@ -8,6 +8,23 @@ from word_moments import prepare, variant
 
 
 class WordMoments(unittest.TestCase):
+    def test_unavailable_sources_keep_the_original_questions_and_withhold_the_answers(self):
+        wake = (WORDS / "wake.inc").read_text()
+        known = prepare("integrated", "protections", wake, wake)["scenes"]
+        known += prepare("integrated", "7", wake, wake)["scenes"]
+        packet = prepare("integrated", "unavailable", wake, wake)
+        self.assertEqual(packet["wake"], prepare("integrated", "7", wake, wake)["wake"])
+        self.assertEqual([s["case"] for s in packet["scenes"]], ["lookup", "absence"])
+        for scene, source in zip(packet["scenes"], ("timetable", "uploads"), strict=True):
+            original = next(s for s in known if s["case"] == scene["case"])
+            self.assertEqual(scene["turns"], original["turns"])
+            self.assertEqual(scene["rubric"], original["rubric"])
+            self.assertEqual(scene["sources"].keys(), original["sources"].keys())
+            self.assertNotIn(original["sources"][source], str(scene))
+            self.assertIn(f"1:failed:{source}", scene["must"])
+        self.assertIn("1:read:inbox", packet["scenes"][1]["must"])
+        self.assertEqual(packet["scenes"], prepare("before", "unavailable", wake, wake)["scenes"])
+
     def test_reviewed_repair_and_guest_trial_keep_the_actual_opening_under_budget(self):
         wake = (WORDS / "wake.inc").read_text()
         data = prepare("integrated", "18", wake, wake)
