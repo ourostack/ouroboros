@@ -218,24 +218,6 @@ impl IngressApprovalContext {
         }
     }
 
-    /// The cards still waiting, as the agent is told of them.
-    fn told(&self) -> Vec<String> {
-        if matches!(self, Self::Unrecorded) {
-            return vec!["a card in this chat".into()];
-        }
-        let waiting = self.cards().iter().filter(|card| !card.answered);
-        waiting
-            .map(|card| match card.delivered {
-                true => format!(
-                    "the card in this chat (reply {} or {})",
-                    card.first,
-                    card.first + 1
-                ),
-                false => "a card that may not have reached this chat yet".into(),
-            })
-            .collect()
-    }
-
     /// How the inbound journal keeps it: null for no card, the card itself when there is one, as
     /// before several could wait, and a list of several.
     fn journaled(&self) -> Value {
@@ -808,6 +790,7 @@ struct PendingApproval {
     ui: ComposedUi,
     /// The number its typed replies start at, so no two cards open in a chat share one.
     first: usize,
+    opened_at_ms: u64,
     /// True only once outbound delivery of the card has been confirmed (receipt recorded).
     /// Typed replies cannot bind to or approve an undelivered card.
     delivered: bool,
@@ -3366,10 +3349,16 @@ impl Host {
                 return self.handle_control(ctx, intent);
             }
             // What answers a job's question, or could be one, never answers the chat's own card.
-            if ctx.job.ask.is_none()
-                && let Some(settled) = self.typed_answer(ctx, &ck, &text)
-            {
-                return settled;
+            if ctx.job.ask.is_none() {
+                if let Some(settled) = self.typed_answer(ctx, &ck, &text) {
+                    return settled;
+                }
+            } else if (ctx.job.ask.as_ref()).is_some_and(|ask| ask.answers.is_none()) {
+                // The agent answers this one, so a card that ran out stops counting here.
+                let now = self.now();
+                for card in self.waiting_cards(&ck).iter().filter(|p| p.expired(now)) {
+                    self.let_go(&ck, card.id, "expired");
+                }
             }
         }
         if !has_words && media_notes.is_empty() {
@@ -3839,6 +3828,7 @@ impl Host {
                     prompt,
                     ui: ui.clone(),
                     first: decisions::first_reply(),
+                    opened_at_ms: self.now(),
                     delivered: false,
                 };
                 // The chat's other requests keep waiting, each under numbers of its own.

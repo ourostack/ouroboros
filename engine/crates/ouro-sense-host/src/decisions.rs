@@ -141,6 +141,9 @@ enum Card {
         ui: ComposedUi,
         #[serde(default = "first_reply")]
         first: usize,
+        /// Zero when none was kept, so it counts as open for as long as anything else.
+        #[serde(default)]
+        opened_at_ms: u64,
     },
 }
 
@@ -277,6 +280,7 @@ impl Decisions<'_> {
             expires_at_ms: p.expires_at_ms,
             ui: pending.ui.clone(),
             first: pending.first,
+            opened_at_ms: pending.opened_at_ms,
         })?;
         Ok(())
     }
@@ -485,6 +489,7 @@ impl Decisions<'_> {
                     expires_at_ms,
                     ui,
                     first,
+                    opened_at_ms,
                 }) if expires_at_ms > now_ms => {
                     let delivered = self.is_delivered(id, &checkpoint_id, &digest, &out_key)?;
                     let pending = PendingApproval {
@@ -501,6 +506,7 @@ impl Decisions<'_> {
                         },
                         ui,
                         first,
+                        opened_at_ms,
                         delivered,
                     };
                     approvals.retain(|(chat, older)| {

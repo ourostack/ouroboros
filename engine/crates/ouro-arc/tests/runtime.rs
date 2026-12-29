@@ -58,6 +58,25 @@ fn unsettled_turns_with_lists_only_that_chats_open_turns_that_saved_one() {
 }
 
 #[test]
+fn side_effect_payloads_with_lists_only_those_under_the_prefix_that_hold_the_value() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for (key, chat) in [
+        ("ask:2", "c1"),
+        ("ask:1", "c1"),
+        ("ask:3", "c2"),
+        ("ask_answer:1", "c1"),
+        ("as", "c1"),
+    ] {
+        s.save_side_effect_payload(key, &json!({"of": key, "chat": chat}))
+            .unwrap();
+    }
+    let found = s.side_effect_payloads_with("ask:", "$.chat", "c1").unwrap();
+    let found: Vec<_> = found.iter().map(|p| p["of"].as_str().unwrap()).collect();
+    assert_eq!(found, ["ask:1", "ask:2"]);
+}
+
+#[test]
 fn unsettled_turns_noting_lists_only_that_chats_open_turns_that_noted_text() {
     let b = bundle();
     let s = store_in(b.path());

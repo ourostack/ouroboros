@@ -1307,6 +1307,113 @@ fn a_word_never_answers_a_job_while_a_cards_delivery_is_unconfirmed() {
     stop(rig, client);
 }
 
+/// One chat where a job asks at the start, `then` asks ten minutes on, and six minutes later the
+/// job's question has run out. Returns what each of two bare words did.
+fn words_after_a_job_ran_out(then: impl Fn(&Rig, &SenseClient)) -> (Rig, [String; 2]) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let mut rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let job = job_asks(&rig, &clock, "book");
+    clock.advance(10 * 60 * 1000);
+    then(&rig, &client);
+    clock.advance(6 * 60 * 1000);
+    let said = ["w1", "w2"].map(|key| {
+        client.send_inbound(&dm(key, "approve")).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    });
+    assert_eq!(job_approved(&rig, &job), None);
+    client.shutdown();
+    // The caller still reads the store, so its folder outlives this function.
+    rig.dir = dir;
+    (rig, said)
+}
+
+#[test]
+fn a_word_for_a_job_that_ran_out_never_answers_the_card_still_waiting() {
+    let (rig, [first, second]) = words_after_a_job_ran_out(|rig, client| {
+        client.send_inbound(&dm("m1", "/ask deploy")).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(rig));
+    });
+    for part in ["request 101 (Run `book`), which ended", "(reply 1 or 2)"] {
+        assert!(first.contains(part), "{part} in {first}");
+    }
+    // Told so, they can only mean the one that waits.
+    assert_eq!(second, "cp-deploy approved=true");
+    rig.host.shutdown();
+}
+
+#[test]
+fn a_word_for_a_job_that_ran_out_never_answers_the_next_job() {
+    let clock = Arc::new(ManualClock::new(START_MS + 10 * 60 * 1000));
+    let (rig, [first, second]) = words_after_a_job_ran_out(|rig, _| {
+        job_asks(rig, &clock, "pay");
+    });
+    assert!(
+        first.contains("request 101 (Run `book`), which ended"),
+        "{first}"
+    );
+    assert!(second.contains("[This approved request 102"), "{second}");
+    rig.host.shutdown();
+}
+
+#[test]
+fn a_job_that_ran_out_before_a_card_opened_leaves_the_word_to_the_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let job = job_asks(&rig, &clock, "book");
+    clock.advance(16 * 60 * 1000);
+    let asked = rig.store.get_side_effect(&ask_send_key(&job)).unwrap();
+    let asked = asked.unwrap().receipt.unwrap()["external_message_id"].clone();
+    let said = |p: &InboundParams| {
+        client.send_inbound(p).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    said(&dm("m1", "/ask deploy"));
+    // Sent as a reply to the job's own message, it still isn't for the card.
+    let mut reply = dm("m2", "approve");
+    reply.transport_meta = json!({"reply_to": {"message_id": asked}});
+    let told = said(&reply);
+    assert!(told.contains("approved and denied nothing"), "{told}");
+    assert_eq!(said(&dm("m3", "approve")), "cp-deploy approved=true");
+    stop(rig, client);
+}
+
+#[test]
+fn an_approve_answers_nothing_while_the_job_questions_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    said("m1", "/ask deploy");
+    let call = ToolCall {
+        id: "call-1".into(),
+        name: "book".into(),
+        input: json!({}),
+    };
+    let (rng, now) = (SeqRng::default(), clock.now_ms());
+    let cp = ApprovalCheckpoint::new(&rng, "bundle", "s", &call, now, 60_000, 0, vec![]);
+    ApprovalStore::put(&rig.store, &cp).unwrap();
+    let key = format!("decisions:ask:{}", cp.id);
+    (rig.store)
+        .save_side_effect_payload(&key, &json!({"conversation": "not a question"}))
+        .unwrap();
+    let told = said("m2", "approve");
+    assert!(told.contains("couldn't be read"), "{told}");
+    // The card's own number needs no question to be read.
+    assert_eq!(said("m3", "1"), "cp-deploy approved=true");
+    stop(rig, client);
+}
+
 #[test]
 fn a_word_for_a_request_that_expired_never_answers_the_one_still_waiting() {
     let dir = tempfile::tempdir().unwrap();
