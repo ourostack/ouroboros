@@ -12494,18 +12494,28 @@ mod approval_durability_tests {
         let mut payload = json!(request);
         let owner = json!({"boot": "synthetic-prior-owner"});
         payload["owner"] = owner.clone();
-        store.record_inbound(&InboundEvent {
-            transport: "cli",
-            idempotency_key: "identity-replay",
-            payload: &payload,
-        }, 1).unwrap();
+        store
+            .record_inbound(
+                &InboundEvent {
+                    transport: "cli",
+                    idempotency_key: "identity-replay",
+                    payload: &payload,
+                },
+                1,
+            )
+            .unwrap();
         store.begin_turn("identity-replay", 3, 1).unwrap();
         let commands = root.join("state/foreground");
         std::fs::create_dir_all(&commands).unwrap();
         let command = commands.join("synthetic.json");
-        std::fs::write(&command, json!({
-            "owner": owner, "pid": null, "start": 42, "container": null,
-        }).to_string()).unwrap();
+        std::fs::write(
+            &command,
+            json!({
+                "owner": owner, "pid": null, "start": 42, "container": null,
+            })
+            .to_string(),
+        )
+        .unwrap();
         assert!(daemon.recover_turns(|_| true).unwrap().is_empty());
         assert!(daemon.has_turns_in_doubt());
         // Only this test's own unresolved record is removed; no process was inspected/signalled.

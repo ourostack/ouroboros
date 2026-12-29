@@ -219,14 +219,19 @@ impl JobManager {
     }
 
     fn identity(&self, job: &JobRecord, info: &ProcInfo) -> Option<bool> {
-        if let Some(same) = info.matches_start(job.start_time_ns, job.start_unix_us, i64::MAX as u64) {
+        if let Some(same) =
+            info.matches_start(job.start_time_ns, job.start_unix_us, i64::MAX as u64)
+        {
             return Some(same);
         }
         if !cfg!(target_os = "macos") {
             return (job.start_time_ns == 0).then_some(true);
         }
         // A runtime's host pid/arguments need not identify the process inside its container.
-        if !matches!(job.sandbox_profile.split(':').next(), Some("none" | "seatbelt")) {
+        if !matches!(
+            job.sandbox_profile.split(':').next(),
+            Some("none" | "seatbelt")
+        ) {
             return None;
         }
         // The bundle can be reopened through a path alias. Only the persisted launch spelling,
@@ -774,32 +779,64 @@ mod tests {
         for (container, recorded) in [(true, None), (true, Some(7)), (false, None)] {
             let dir = tempfile::tempdir().unwrap();
             let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
-            let child = std::process::Command::new("/bin/sh").args(["-c", "exit 137"]).spawn().unwrap();
+            let child = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 137"])
+                .spawn()
+                .unwrap();
             let pid = child.id();
-            store.register_job(&NewJob {
-                job_id: "job-client".into(), pid, pgid: None, start_time_ns: 0,
-                start_unix_us: None, command: "synthetic".into(),
-                sandbox_profile: if container { "container-docker:test" } else { "none:test" }.into(),
-                log_path: "out.log".into(),
-            }).unwrap();
+            store
+                .register_job(&NewJob {
+                    job_id: "job-client".into(),
+                    pid,
+                    pgid: None,
+                    start_time_ns: 0,
+                    start_unix_us: None,
+                    command: "synthetic".into(),
+                    sandbox_profile: if container {
+                        "container-docker:test"
+                    } else {
+                        "none:test"
+                    }
+                    .into(),
+                    log_path: "out.log".into(),
+                })
+                .unwrap();
             if let Some(code) = recorded {
                 std::fs::create_dir(dir.path().join("job-client")).unwrap();
                 std::fs::write(exit_file(dir.path(), "job-client"), code.to_string()).unwrap();
             }
             waited().get_or_insert_default().insert("job-client".into());
-            finish_waited(&store, dir.path(), "job-client", Detached {
-                pid, pgid: pid, backend: BackendKind::Unsandboxed, fell_back: false, child,
-                container: container.then(|| ContainerHandle { runtime: ContainerRuntime::Docker, name: "synthetic-not-created".into() }),
-            });
+            finish_waited(
+                &store,
+                dir.path(),
+                "job-client",
+                Detached {
+                    pid,
+                    pgid: pid,
+                    backend: BackendKind::Unsandboxed,
+                    fell_back: false,
+                    child,
+                    container: container.then(|| ContainerHandle {
+                        runtime: ContainerRuntime::Docker,
+                        name: "synthetic-not-created".into(),
+                    }),
+                },
+            );
             let job = store.get_job("job-client").unwrap().unwrap();
             if container && recorded.is_none() {
                 assert_eq!(job.status, JobStatus::Running);
                 let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
                 assert!(jobs.reconcile_with(|_| Ok(None)).unwrap().is_empty());
-                assert!(matches!(jobs.kill_with("job-client", |_| Ok(None)), Err(JobError::Unchecked(..))));
+                assert!(matches!(
+                    jobs.kill_with("job-client", |_| Ok(None)),
+                    Err(JobError::Unchecked(..))
+                ));
                 assert_eq!(store.running_job_count().unwrap(), 1);
             } else {
-                assert_eq!((job.status, job.exit_code), (JobStatus::Exited, recorded.or(Some(137))));
+                assert_eq!(
+                    (job.status, job.exit_code),
+                    (JobStatus::Exited, recorded.or(Some(137)))
+                );
             }
             assert!(!waits_here("job-client"));
         }
@@ -810,25 +847,35 @@ mod tests {
     fn process_identity_unknown_keeps_ownership_and_finishes_from_its_exit_file() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
-        store.register_job(&NewJob {
-            job_id: "job-unknown".into(),
-            pid: 2_000_000_000,
-            pgid: None,
-            start_time_ns: 42,
-            start_unix_us: None,
-            command: "synthetic".into(),
-            sandbox_profile: "container-docker:identity".into(),
-            log_path: "out.log".into(),
-        }).unwrap();
+        store
+            .register_job(&NewJob {
+                job_id: "job-unknown".into(),
+                pid: 2_000_000_000,
+                pgid: None,
+                start_time_ns: 42,
+                start_unix_us: None,
+                command: "synthetic".into(),
+                sandbox_profile: "container-docker:identity".into(),
+                log_path: "out.log".into(),
+            })
+            .unwrap();
         let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
-        let live = |_| Ok(Some(ProcInfo {
-            start_token: 43,
-            start_unix_us: Some(43),
-            zombie: false,
-        }));
+        let live = |_| {
+            Ok(Some(ProcInfo {
+                start_token: 43,
+                start_unix_us: Some(43),
+                zombie: false,
+            }))
+        };
         assert!(jobs.reconcile_with(live).unwrap().is_empty());
-        assert_eq!(jobs.status_with("job-unknown", live).unwrap().status, JobStatus::Running);
-        assert!(matches!(jobs.kill_with("job-unknown", live), Err(JobError::Unchecked(..))));
+        assert_eq!(
+            jobs.status_with("job-unknown", live).unwrap().status,
+            JobStatus::Running
+        );
+        assert!(matches!(
+            jobs.kill_with("job-unknown", live),
+            Err(JobError::Unchecked(..))
+        ));
         assert_eq!(store.running_job_count().unwrap(), 1);
         std::fs::create_dir(dir.path().join("job-unknown")).unwrap();
         std::fs::write(exit_file(dir.path(), "job-unknown"), "7").unwrap();
@@ -999,7 +1046,10 @@ mod tests {
                 }))
             })
             .unwrap();
-        assert_eq!(checked.into_inner(), (1..=50).filter(|pid| *pid != 3).collect::<Vec<_>>());
+        assert_eq!(
+            checked.into_inner(),
+            (1..=50).filter(|pid| *pid != 3).collect::<Vec<_>>()
+        );
         assert_eq!(dead, ["job-01", "job-02"]);
         let exited = store.get_job("job-03").unwrap().unwrap();
         assert_eq!(

@@ -99,7 +99,10 @@ fn job_columns(conn: &rusqlite::Connection) -> Result<String> {
         [],
         |r| r.get(0),
     )?;
-    Ok(format!("{JOB_COLS}, {}", if native { "start_unix_us" } else { "NULL" }))
+    Ok(format!(
+        "{JOB_COLS}, {}",
+        if native { "start_unix_us" } else { "NULL" }
+    ))
 }
 
 fn read_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
@@ -215,7 +218,9 @@ impl ArcStore {
                     job.sandbox_profile,
                     job.log_path,
                     remembered(tx)?,
-                    job.start_unix_us.map(|v| to_i64(v, "start_unix_us")).transpose()?
+                    job.start_unix_us
+                        .map(|v| to_i64(v, "start_unix_us"))
+                        .transpose()?
                 ],
             )?;
             // A job stays on its machine, and so does its source: this table is never exported.
@@ -245,7 +250,10 @@ impl ArcStore {
         self.read_transaction(|tx| {
             tx.conn()
                 .query_row(
-                    &format!("SELECT {} FROM jobs WHERE job_id = ?1", job_columns(tx.conn())?),
+                    &format!(
+                        "SELECT {} FROM jobs WHERE job_id = ?1",
+                        job_columns(tx.conn())?
+                    ),
                     params![job_id],
                     read_job,
                 )

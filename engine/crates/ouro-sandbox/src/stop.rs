@@ -342,30 +342,57 @@ mod identity_tests {
             zombie: false,
         };
         let record = |native: Value, container: Value| {
-            std::fs::write(&path, json!({
-                "owner": {"boot": "earlier-owner"}, "pid": 2_000_000_000u32, "start": 42,
-                "start_us": native, "container": container,
-            }).to_string()).unwrap();
+            std::fs::write(
+                &path,
+                json!({
+                    "owner": {"boot": "earlier-owner"}, "pid": 2_000_000_000u32, "start": 42,
+                    "start_us": native, "container": container,
+                })
+                .to_string(),
+            )
+            .unwrap();
         };
-        let run = |found: Option<procinfo::ProcInfo>| stop_left_with(
-            dir.path(), |_| true, |_| Ok(found.clone()),
-            |_| { calls.borrow_mut().push("kill"); true },
-        );
+        let run = |found: Option<procinfo::ProcInfo>| {
+            stop_left_with(
+                dir.path(),
+                |_| true,
+                |_| Ok(found.clone()),
+                |_| {
+                    calls.borrow_mut().push("kill");
+                    true
+                },
+            )
+        };
         record(json!(42), Value::Null);
-        assert_eq!(stop_left_with(
-            dir.path(), |_| true,
-            |_| Err(std::io::ErrorKind::PermissionDenied.into()),
-            |_| panic!("unchecked pid"),
-        ).stopped, 0);
+        assert_eq!(
+            stop_left_with(
+                dir.path(),
+                |_| true,
+                |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+                |_| panic!("unchecked pid"),
+            )
+            .stopped,
+            0
+        );
         assert!(path.exists());
         let refused = stop_left_with(
-            dir.path(), |_| true, |_| Ok(Some(process.clone())), |_| false,
+            dir.path(),
+            |_| true,
+            |_| Ok(Some(process.clone())),
+            |_| false,
         );
         assert_eq!(refused.stopped, 0);
         assert!(refused.blocks(&json!({"boot": "earlier-owner"})));
         assert!(path.exists());
         let container = json!({"runtime": "docker", "name": "synthetic-container"});
-        for found in [None, Some(process.clone()), Some(procinfo::ProcInfo { start_unix_us: Some(43), ..process.clone() })] {
+        for found in [
+            None,
+            Some(process.clone()),
+            Some(procinfo::ProcInfo {
+                start_unix_us: Some(43),
+                ..process.clone()
+            }),
+        ] {
             record(json!(42), container.clone());
             let result = run(found);
             assert_eq!(result.stopped, 0);
@@ -374,7 +401,10 @@ mod identity_tests {
             assert!(path.exists(), "a host pid cannot settle its container");
         }
         record(Value::Null, Value::Null);
-        assert_eq!(run(Some(process.clone())).stopped, if cfg!(target_os = "macos") { 0 } else { 1 });
+        assert_eq!(
+            run(Some(process.clone())).stopped,
+            if cfg!(target_os = "macos") { 0 } else { 1 }
+        );
         assert_eq!(path.exists(), cfg!(target_os = "macos"));
         calls.borrow_mut().clear();
         record(json!(42), Value::Null);
@@ -384,7 +414,13 @@ mod identity_tests {
         assert_eq!(*calls.borrow(), ["kill"]);
         assert!(!path.exists());
         calls.borrow_mut().clear();
-        for found in [None, Some(procinfo::ProcInfo { start_unix_us: Some(43), ..process })] {
+        for found in [
+            None,
+            Some(procinfo::ProcInfo {
+                start_unix_us: Some(43),
+                ..process
+            }),
+        ] {
             record(json!(42), Value::Null);
             assert_eq!(run(found).stopped, 0);
             assert!(!path.exists());

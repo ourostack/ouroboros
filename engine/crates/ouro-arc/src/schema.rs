@@ -451,7 +451,14 @@ fn migrate_locked(
         let version = SCHEMA_VERSION as usize;
         ensure_column(&tx, &mut step, version, table, "machine_id", "TEXT")?;
     }
-    ensure_column(&tx, &mut step, SCHEMA_VERSION as usize, "jobs", "start_unix_us", "INTEGER")?;
+    ensure_column(
+        &tx,
+        &mut step,
+        SCHEMA_VERSION as usize,
+        "jobs",
+        "start_unix_us",
+        "INTEGER",
+    )?;
     step(OpenPhase::InboundChatIndex);
     tx.execute_batch(INBOUND_CHAT)?;
     step(OpenPhase::InboundActivityIndex);
