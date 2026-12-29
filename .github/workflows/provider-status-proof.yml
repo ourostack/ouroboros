@@ -1,0 +1,23 @@
+name: provider status synthetic proof
+
+on:
+  push:
+    branches: [lane/backup-status-4782]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    # This proof runs two Node test files; ten minutes includes a cold dependency install.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npx vitest run src/__tests__/heart/core-provider-fallback.test.ts src/__tests__/heart/daemon/provider-cli-commands.test.ts

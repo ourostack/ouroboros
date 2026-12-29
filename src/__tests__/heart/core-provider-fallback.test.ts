@@ -363,6 +363,8 @@ describe("automatic provider fallback within a turn", () => {
   it("does not fall back without providerFallback in agent.json", async () => {
     vi.useFakeTimers()
     setConfig()
+    mockAnthropicCreate.mockResolvedValue(anthropicStream("healthy before failure"))
+    await runTurnWithTimers()
     mockAnthropicCreate.mockRejectedValue(CREDIT())
     mockOpenAICreate.mockResolvedValue(openAIStream("should not be used"))
 
@@ -375,6 +377,17 @@ describe("automatic provider fallback within a turn", () => {
     const durable = JSON.parse(fs.readFileSync(join(identity.getAgentRoot(), "state", "providers", "readiness.json"), "utf8"))
     expect(durable.lanes.outward).toMatchObject({ status: "failed", error: expect.stringContaining("credit") })
     expect(durable.lanes.outward.backup).toBeUndefined()
+  })
+
+  it("keeps the provider failure reason without persisting an echoed credential", async () => {
+    vi.useFakeTimers()
+    setConfig()
+    mockAnthropicCreate.mockRejectedValue(httpError("400 Your credit balance is too low; key=anthropic-test-key", 400))
+    await runTurnWithTimers()
+    const fs = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const saved = fs.readFileSync(join(identity.getAgentRoot(), "state", "providers", "readiness.json"), "utf8")
+    expect(saved).toContain("credit balance is too low")
+    expect(saved).not.toContain("anthropic-test-key")
   })
 
   it("does not fall back on an error that is not the provider's fault", async () => {
