@@ -3543,7 +3543,7 @@ impl Host {
                 // refused, don't answer another agent's identical receipt with one of our own.
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
-                    && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if text == crate::runner::REFUSAL_REPLY);
+                    && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if crate::runner::is_refusal_reply(text));
                 let notice = (!receipt)
                     .then(|| {
                         crate::runner::refusal_notice(
@@ -3597,16 +3597,7 @@ impl Host {
                     } else {
                         OutboundKind::Message
                     };
-                    let refusal =
-                        crate::runner::refusal_reply(store, &key, &self.inner.config.redactor, now)
-                            .unwrap_or_else(|error| {
-                                self.alert(
-                                    "refusal_request_context_unavailable",
-                                    &key,
-                                    &error.to_string(),
-                                );
-                                crate::runner::REFUSAL_REPLY.to_string()
-                            });
+                    let refusal = self.refusal_text(ctx, &joined);
                     if !self.deliver(ctx, kind, stream_id, &refusal, None) {
                         self.alert(
                             "refusal_reply_undelivered",
@@ -3716,6 +3707,53 @@ impl Host {
                 self.on_failure(ctx, retryable, outage, &detail)
             }
         }
+    }
+
+    /// What the person is told of a refusal. Told at once, it is plainly about what they just
+    /// wrote. Told on a later attempt, or once a newer message has been answered (one that isn't
+    /// among `read`, which the refused turn took in), it says which message it is about.
+    fn refusal_text(&self, ctx: &Ctx<'_>, read: &[String]) -> String {
+        let (store, p) = (&self.inner.store, &ctx.job.params);
+        let handed = ctx.job.is_handed();
+        let late = ctx.attempt > 1
+            || ctx.job.waited.is_some()
+            || store
+                .answered_since(&ctx.job.key, &p.transport, &p.conversation_id, read)
+                .unwrap_or(true);
+        if handed || !late {
+            return crate::runner::REFUSAL_REPLY.into();
+        }
+        let asked = store.inbound_received(&ctx.origin.key).unwrap_or_else(|e| {
+            self.alert("refused_message_unread", &ctx.origin.key, &e.to_string());
+            None
+        });
+        let asked = asked.and_then(|(payload, received)| {
+            let asked: InboundParams = serde_json::from_value(payload["params"].clone()).ok()?;
+            Some((asked, received))
+        });
+        // Its words stay in the chat they were written in.
+        let asked = asked.filter(|(asked, _)| {
+            asked.transport == p.transport && asked.conversation_id == p.conversation_id
+        });
+        let Some((mut asked, received)) = asked else {
+            return crate::runner::late_refusal_reply(None, None);
+        };
+        // Before the quote is cut, so half a secret never slips past.
+        let redactor = &self.inner.config.redactor;
+        for block in &mut asked.content_blocks {
+            if let ContentBlock::Text { text } = block {
+                *text = redactor.redact(text);
+            }
+        }
+        let sent = if asked.sent_at > 0 {
+            asked.sent_at
+        } else {
+            received
+        };
+        crate::runner::late_refusal_reply(
+            Some(self.now().saturating_sub(sent)),
+            describe_heard(&asked).as_deref(),
+        )
     }
 
     fn on_failure(&self, ctx: &mut Ctx<'_>, retryable: bool, outage: bool, detail: &str) -> bool {

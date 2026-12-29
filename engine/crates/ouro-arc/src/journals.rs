@@ -667,6 +667,55 @@ impl ArcStore {
         })
     }
 
+    /// The stored message `key` and when it came in.
+    pub fn inbound_received(&self, key: &str) -> Result<Option<(Value, u64)>> {
+        let found: Option<(String, i64)> = self.read_transaction(|tx| {
+            let sql =
+                "SELECT payload, received_at_ms FROM inbound_journal WHERE idempotency_key = ?1";
+            Ok(tx
+                .conn()
+                .query_row(sql, [key], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?)
+        })?;
+        found
+            .map(|(payload, at)| {
+                let at = from_i64(at, "inbound_journal", key, "received_at_ms")?;
+                Ok((serde_json::from_str(&payload)?, at))
+            })
+            .transpose()
+    }
+
+    /// Whether a message that came to `key`'s chat after it has been answered, leaving out those
+    /// in `except` and any the model refused.
+    pub fn answered_since(
+        &self,
+        key: &str,
+        transport: &str,
+        conversation_id: &str,
+        except: &[String],
+    ) -> Result<bool> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM inbound_journal i \
+                 JOIN turn_attempts t ON t.inbound_key = i.idempotency_key \
+                 WHERE i.transport = ?2 \
+                 AND json_extract(i.payload, '$.params.conversation_id') = ?3 \
+                 AND i.seq > (SELECT seq FROM inbound_journal WHERE idempotency_key = ?1) \
+                 AND t.status = 'completed' \
+                 AND i.idempotency_key NOT IN (SELECT value FROM json_each(?4)) \
+                 AND NOT EXISTS (SELECT 1 FROM control_flags f \
+                 WHERE f.name = 'turn-refused:' || i.idempotency_key AND f.value = 1))",
+                params![
+                    key,
+                    transport,
+                    conversation_id,
+                    serde_json::to_string(except)?
+                ],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// A resumed turn still belongs to its original sender, not the approver.
     pub fn turn_origin(
         &self,

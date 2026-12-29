@@ -954,7 +954,7 @@ fn a_refusal_after_an_approval_is_told_once_it_can_be_saved_and_never_read_befor
         let sent = world.outbox.sent();
         let notices = sent
             .iter()
-            .filter(|(_, text)| text == ouro_sense_host::runner::REFUSAL_REPLY);
+            .filter(|(_, text)| ouro_sense_host::runner::is_refusal_reply(text));
         notices.count()
     };
     assert_eq!(told(), 0);

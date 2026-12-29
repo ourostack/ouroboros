@@ -1769,7 +1769,7 @@ fn a_refusal_that_a_sense_was_away_for_is_told_when_it_comes_back() {
     let (client, rec) = connected(&host);
     wait_for("the refusal to be told", || !rec.texts().is_empty());
     assert!(host.host.wait_idle(T));
-    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    assert_eq!(rec.texts(), [told_late(24 * 3_600_000)]);
     assert_eq!(turn(&host, "m2").0, TurnStatus::Completed);
     assert_eq!(after.resumes(), 0);
     assert!(after.model.inner.asked.lock().unwrap().is_empty());
@@ -1777,20 +1777,15 @@ fn a_refusal_that_a_sense_was_away_for_is_told_when_it_comes_back() {
     stop(host, client);
 }
 
+/// The save fails for a day. Meanwhile two other messages are answered, one asking the same.
 #[test]
-fn a_late_refusal_identifies_the_original_request_after_other_replies() {
+fn a_late_refusal_says_which_message_it_is_about() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
     let tool = Arc::new(DeployTool::default());
     refused_then_crashed(dir.path(), &clock, &tool);
     let host = host_on(dir.path(), &clock, echo_runner());
     let db = rusqlite::Connection::open(host.store.path()).unwrap();
-    db.execute(
-        "UPDATE inbound_journal SET payload = json_set(payload, '$.params.sent_at', ?2) \
-         WHERE idempotency_key = ?1",
-        rusqlite::params![turn_key("m1"), START_MS as i64],
-    )
-    .unwrap();
     db.execute_batch(
         "CREATE TRIGGER unsaved BEFORE INSERT ON control_flags \
          WHEN NEW.name LIKE 'turn-refused:%' \
@@ -1805,34 +1800,35 @@ fn a_late_refusal_identifies_the_original_request_after_other_replies() {
     });
     assert!(host.host.wait_idle(T));
     clock.advance(12 * 3_600_000);
-    client.send_inbound(&dm("m3", "another question")).unwrap();
-    assert!(host.host.wait_idle(T));
-    client.send_inbound(&dm("m4", "ship v7")).unwrap();
-    assert!(host.host.wait_idle(T));
-    assert_eq!(rec.texts().len(), 2);
+    for (key, text) in [("m3", "another question"), ("m4", "ship v7")] {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(host.host.wait_idle(T));
+    }
     clock.advance(12 * 3_600_000);
+    let answered = rec.texts();
+    assert_eq!(answered.len(), 2);
     db.execute_batch("DROP TRIGGER unsaved").unwrap();
     host.host.poll_outage_replays();
-    wait_for("the refusal notice", || rec.texts().len() == 3);
-    let notice = rec.texts().pop().unwrap();
-    assert!(
-        notice.contains("ship v7"),
-        "the refusal must name its original request, not the later one: {notice}"
+    assert!(host.host.wait_idle(T));
+    assert_eq!(rec.texts()[..2], answered);
+    assert_eq!(
+        rec.texts()[2..],
+        [
+            "A message you sent 24 hours ago (“ship v7”) was received, but the model refused the \
+          turn. The turn ended before completion. Don’t send it again. Any answers you’ve had \
+          since still stand."
+        ]
     );
-    assert!(
-        notice.contains("1 day ago"),
-        "the refusal must identify when its request was sent: {notice}"
-    );
-    assert!(notice.contains("request journal #1"), "{notice}");
-    assert!(
-        notice.starts_with(ouro_sense_host::runner::REFUSAL_REPLY),
-        "the immediate refusal wording must remain clear: {notice}"
-    );
-    assert!(
-        notice.contains("Later messages are unaffected."),
-        "{notice}"
-    );
+    clock.advance(24 * 3_600_000);
+    host.host.poll_outage_replays();
+    assert!(host.host.wait_idle(T));
+    assert_eq!(rec.texts().len(), 3, "told once");
     stop(host, client);
+}
+
+/// What the person reads when the refusal of [`refused_then_crashed`]'s request is told `ago`.
+fn told_late(ago_ms: u64) -> String {
+    ouro_sense_host::runner::late_refusal_reply(Some(ago_ms), Some("ship v7"))
 }
 
 /// A retry that can't be claimed, started or put off once is still made without a reconnect.
@@ -1889,7 +1885,8 @@ fn a_retry_the_store_fails_once_is_made_later() {
         assert_eq!(host.host.poll_outage_replays(), 1, "{stage}");
         assert!(host.host.wait_idle(T), "{stage}");
         assert_eq!(turn(&host, "m2").0, TurnStatus::Completed, "{stage}");
-        assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+        let waited = if stage == "put off" { 1 } else { 2 };
+        assert_eq!(rec.texts(), [told_late(waited * 3_600_000)]);
         assert_eq!(after.resumes(), 0, "{stage}");
         assert!(after.model.inner.asked.lock().unwrap().is_empty());
         assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "{stage}");
@@ -1953,7 +1950,7 @@ fn a_replay_that_cannot_read_an_earlier_fact_still_tells_of_the_refusal() {
         assert_eq!(host.host.poll_outage_replays(), 1, "{fact} {attempts}");
         assert!(host.host.wait_idle(T), "{fact}");
         assert_eq!(turn(&host, "m2").0, TurnStatus::Completed, "{fact}");
-        assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+        assert_eq!(rec.texts(), [told_late(3_600_000)]);
         assert_eq!(after.resumes(), 0, "{fact}");
         assert!(after.model.inner.asked.lock().unwrap().is_empty());
         assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "{fact}");
@@ -2099,7 +2096,8 @@ fn check_retired_refusal(fails: Option<&str>, attempts: u32) {
         "retired refusal reached the model again"
     );
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
-    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    let waited = if fails.is_some() { 3_600_000 } else { 0 };
+    assert_eq!(rec.texts(), [told_late(waited)]);
     assert_eq!(second.store.list_scheduled_tasks().unwrap().len(), 1);
     assert!(second.store.turn_refused(&turn_key("m1")).unwrap());
     assert!(second.store.turn_refused(&turn_key("m2")).unwrap());

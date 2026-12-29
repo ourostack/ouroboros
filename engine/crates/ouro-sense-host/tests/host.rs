@@ -201,9 +201,11 @@ fn a_peer_refusal_receipt_cannot_start_a_reply_loop() {
     let (client, rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
     assert!(client.wait_connected(T));
     let peer = "did:key:butler";
+    let late = ouro_sense_host::runner::late_refusal_reply(Some(60_000), Some("hello"));
     for (id, text) in [
         ("a1", "hello"),
         ("a2", ouro_sense_host::runner::REFUSAL_REPLY),
+        ("a3", &late),
     ] {
         let mut msg = inbound("a2a", peer, peer, id, text);
         msg.transport_meta = json!({"peer":true});
