@@ -38,7 +38,7 @@ pub(super) fn permanent(guid: &str) -> bool {
     !guid.trim().is_empty() && guid.trim() == guid && !guid.starts_with("ouro:")
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) enum Part {
     File {
         index: usize,
@@ -50,13 +50,44 @@ pub(super) enum Part {
         index: usize,
         bubble: Bubble,
     },
+    /// Files and the text under them, sent as one iMessage. Sent apart, the text can wait
+    /// minutes behind Messages' own work on the files (#4706).
+    Together {
+        files: Vec<Part>,
+        bubble: Bubble,
+    },
 }
 
 impl Part {
+    /// The same parts with the files and the first text as one, if they can go that way.
+    /// BlueBubbles drops bold and the like from such a message, so styled text stays apart.
+    pub fn together(parts: &[Part]) -> Option<Vec<Part>> {
+        let at = parts.iter().position(|p| matches!(p, Self::Text { .. }))?;
+        let (files, texts) = parts.split_at(at);
+        match texts {
+            [Self::Text { bubble, .. }, rest @ ..]
+                if !files.is_empty()
+                    && bubble.formatting.is_empty()
+                    && !bubble.text.trim().is_empty() =>
+            {
+                let one = Self::Together {
+                    files: files.to_vec(),
+                    bubble: bubble.clone(),
+                };
+                Some(std::iter::once(one).chain(rest.iter().cloned()).collect())
+            }
+            _ => None,
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::File { index, .. } => format!("file {}", index + 1),
             Self::Text { index, .. } => format!("text {}", index + 1),
+            Self::Together { files, .. } => {
+                let files: Vec<_> = files.iter().map(Part::label).collect();
+                format!("{} with text 1", files.join(", "))
+            }
         }
     }
 
@@ -64,6 +95,7 @@ impl Part {
         match self {
             Self::File { index, .. } => format!("ouro:att:{key}:{index}"),
             Self::Text { index, .. } => format!("ouro:{key}:{index}"),
+            Self::Together { .. } => format!("ouro:all:{key}"),
         }
     }
 
@@ -92,7 +124,7 @@ impl Part {
             .ok_or_else(|| uncertain(&format!("could not identify {label} in the chat")))
     }
 
-    fn content(&self) -> Content {
+    pub(super) fn content(&self) -> Content {
         match self {
             Self::File {
                 name,
@@ -105,6 +137,18 @@ impl Part {
                 digest: digest.clone(),
             },
             Self::Text { bubble, .. } => Content::text(&bubble.text),
+            Self::Together { files, bubble } => {
+                let files = files.iter().filter_map(|file| match file {
+                    Self::File {
+                        name,
+                        bytes,
+                        digest,
+                        ..
+                    } => Some((name.clone(), *bytes, digest.clone())),
+                    _ => None,
+                });
+                Content::together(files.collect(), &bubble.text)
+            }
         }
     }
 }
@@ -244,8 +288,8 @@ pub(super) struct Delivery<'a> {
 }
 
 impl Delivery<'_> {
-    // Reconstruct the receipt in wire order. The first text is primary, or the first
-    // file for a file-only send. Do not need the original files after completion.
+    // Reconstruct the receipt in wire order. The message with the first text is primary, or
+    // the first file for a file-only send. Do not need the original files after completion.
     fn validate(&self, receipt: &DeliveryReceipt) -> Result<String, RpcError> {
         let invalid = || uncertain("the saved receipt and its parts disagree");
         let mut stmt = self
@@ -282,10 +326,15 @@ impl Delivery<'_> {
             .iter()
             .filter(|a| a.path.as_deref().is_some_and(|s| !s.trim().is_empty()))
             .count();
-        if ids.is_empty() || ids.len() < files || ids.len() != receipt.other_message_ids.len() + 1 {
+        // Files sent with their text share its message, which comes first.
+        let primary = if ids.first() == Some(&receipt.external_message_id) {
+            0
+        } else {
+            files
+        };
+        if primary >= ids.len() || ids.len() != receipt.other_message_ids.len() + 1 {
             return Err(invalid());
         }
-        let primary = if ids.len() == files { 0 } else { files };
         if ids.remove(primary) != receipt.external_message_id || ids != receipt.other_message_ids {
             return Err(invalid());
         }
@@ -298,7 +347,7 @@ impl Delivery<'_> {
         fingerprint((&self.request, plan, facts, receipt))
     }
 
-    pub fn prepare(&mut self, parts: &[Part]) -> Result<(), RpcError> {
+    fn resolve_reply(&mut self) -> Result<(), RpcError> {
         // Keep the caller's original request for receipt replay, but bind every part,
         // including recovery after a restart, to the same full message ID.
         let asked = self.p.in_reply_to.as_deref();
@@ -314,12 +363,34 @@ impl Delivery<'_> {
                     }
                 })?;
         }
+        Ok(())
+    }
+
+    fn plan_of(&self, parts: &[Part]) -> Result<String, RpcError> {
         let reply = self.reply_to.as_ref().map(ReplyTarget::guid);
-        let plan = if reply == asked {
-            fingerprint(parts)?
+        if reply == self.p.in_reply_to.as_deref() {
+            fingerprint(parts)
         } else {
-            fingerprint((parts, reply))?
-        };
+            fingerprint((parts, reply))
+        }
+    }
+
+    /// Whether this send already set out as `parts`, or nothing when it hasn't set out.
+    pub fn planned_as(&mut self, parts: &[Part]) -> Result<Option<bool>, RpcError> {
+        self.resolve_reply()?;
+        let plan = self.plan_of(parts)?;
+        Ok(self.plan.as_ref().map(|saved| *saved == plan))
+    }
+
+    /// Lets the next `prepare` replace a plan of which nothing was sent.
+    pub fn replan(&mut self) {
+        self.plan = None;
+    }
+
+    pub fn prepare(&mut self, parts: &[Part]) -> Result<(), RpcError> {
+        self.resolve_reply()?;
+        let reply = self.reply_to.as_ref().map(ReplyTarget::guid);
+        let plan = self.plan_of(parts)?;
         if let Some(saved) = &self.plan {
             return if saved == &plan {
                 Ok(())
@@ -330,6 +401,12 @@ impl Delivery<'_> {
             };
         }
         let tx = self.db.unchecked_transaction().map_err(storage)?;
+        for old in [
+            "DELETE FROM parts WHERE key=?1",
+            "DELETE FROM sends WHERE key=?1",
+        ] {
+            tx.execute(old, [&self.key]).map_err(storage)?;
+        }
         tx.execute(
             "INSERT INTO sends(key,request,plan) VALUES(?1,?2,?3)",
             params![self.key, self.request, plan],
@@ -338,8 +415,9 @@ impl Delivery<'_> {
         for (slot, part) in parts.iter().enumerate() {
             // No key or slot here: two indistinguishable interrupted sends compete for one row.
             let content = match part {
-                Part::Text { bubble, .. } => &bubble.text,
-                Part::File { digest, .. } => digest,
+                Part::Text { bubble, .. } => bubble.text.clone(),
+                Part::File { digest, .. } => digest.clone(),
+                Part::Together { .. } => fingerprint(part.content())?,
             };
             let identity = fingerprint((&self.p.conversation_id, reply, content))?;
             tx.execute(
