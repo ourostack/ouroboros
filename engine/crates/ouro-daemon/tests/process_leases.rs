@@ -246,7 +246,8 @@ fn a_stopped_process() -> (u32, u64) {
     let pid = process.id();
     let start =
         ouro_sandbox::inspect_process(pid).map_or(0, |info| info.start_token & ((1 << 53) - 1));
-    drop(process.stdin.take());
+    // Closing its input may not end it: on macOS another test's process can hold the pipe open.
+    writeln!(process.stdin.take().unwrap()).unwrap();
     process.wait().unwrap();
     (pid, start)
 }

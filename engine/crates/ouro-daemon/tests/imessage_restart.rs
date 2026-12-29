@@ -17,6 +17,7 @@ use ouro_sense_sdk::{ContentBlock, DeliveryReceipt, InboundParams, NullSink, cod
 use sense_imessage::{IMessageConfig, IMessageSense};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -830,7 +831,10 @@ impl Participant {
                 .spawn()
                 .unwrap(),
         );
-        serde_json::to_writer(child.0.stdin.take().unwrap(), &(port, send, phase)).unwrap();
+        // It reads one line. On macOS another test's process can hold the pipe open, so closing it
+        // isn't enough to end the line.
+        let told = serde_json::to_string(&(port, send, phase)).unwrap();
+        writeln!(child.0.stdin.take().unwrap(), "{told}").unwrap();
         child
     }
 }
