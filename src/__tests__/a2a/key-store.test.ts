@@ -116,7 +116,7 @@ describe("a2aKeySlot", () => {
   it("protects the key with DPAPI on Windows", () => {
     const { spawnSync } = tool((_args, input) => {
       const payload = JSON.parse(input!) as { mode: string; secret?: string; ciphertext?: string }
-      return { status: 0, stdout: payload.mode === "protect" ? Buffer.from(payload.secret!).toString("base64") : Buffer.from(payload.ciphertext!, "base64").toString("utf8") }
+      return { status: 0, stdout: payload.mode === "protect" ? Buffer.from(payload.secret!).toString("base64") : payload.ciphertext! }
     })
     const slot = a2aKeySlot("default", { platform: "win32", spawnSync, homeDir: home() })
     expect(slot.kind).toBe("windows-dpapi")

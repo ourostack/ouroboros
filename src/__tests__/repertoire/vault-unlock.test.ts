@@ -877,7 +877,7 @@ describe("vault unlock local stores", () => {
     const spawn = vi.fn((_command: string, _args: readonly string[], options: { input?: string } = {}) => {
       const payload = JSON.parse(options.input ?? "{}") as { mode: string }
       if (payload.mode === "protect") return ok("ciphertext\n")
-      if (payload.mode === "unprotect") return ok("local-unlock-material\n")
+      if (payload.mode === "unprotect") return ok(`${Buffer.from("local-unlock-material").toString("base64")}\n`)
       return fail("bad mode")
     })
     const deps: VaultUnlockDeps = { platform: "win32", homeDir, spawnSync: spawn as VaultUnlockDeps["spawnSync"] }
@@ -900,6 +900,23 @@ describe("vault unlock local stores", () => {
     expect(fs.readFileSync(emptyStore.location, "utf8")).toBe("\n")
   })
 
+  it("asks Windows DPAPI in plain ASCII, so no console's character set can change a secret", () => {
+    emitTestEvent("vault unlock windows dpapi ascii")
+    const secret = "sk-é£😀 \"two\""
+    const asked: string[] = []
+    const spawn = vi.fn((_command: string, _args: readonly string[], options: { input?: string } = {}) => {
+      asked.push(options.input!)
+      const payload = JSON.parse(options.input!) as { secret?: string; ciphertext?: string }
+      return ok(payload.secret === undefined ? payload.ciphertext! : Buffer.from(payload.secret).toString("base64"))
+    })
+    const deps: VaultUnlockDeps = { platform: "win32", homeDir: tempHome(), spawnSync: spawn as VaultUnlockDeps["spawnSync"] }
+
+    storeVaultUnlockSecret(config, secret, deps)
+    expect(readVaultUnlockSecret(config, deps).secret).toBe(secret)
+    expect(asked[0]).toContain("sk-\\u00e9\\u00a3\\ud83d\\ude00")
+    expect(asked.join("")).toMatch(/^[\x20-\x7e]+$/)
+  })
+
   it("reuses legacy Windows DPAPI files without rewriting before validation", () => {
     emitTestEvent("vault unlock windows dpapi alias fallback")
     const homeDir = tempHome()
@@ -910,7 +927,7 @@ describe("vault unlock local stores", () => {
 
     const spawn = vi.fn((_command: string, _args: readonly string[], options: { input?: string } = {}) => {
       const payload = JSON.parse(options.input ?? "{}") as { mode: string }
-      if (payload.mode === "unprotect") return ok("legacy-unlock-material\n")
+      if (payload.mode === "unprotect") return ok(`${Buffer.from("legacy-unlock-material").toString("base64")}\n`)
       if (payload.mode === "protect") return fail("unexpected rewrite")
       return fail("bad mode")
     })
