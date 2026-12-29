@@ -168,6 +168,12 @@ fn saves(command: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether `command` names `file`, on its own or as in `@file`.
+fn mentions(command: &str, file: &str) -> bool {
+    let ends = |c: char| c.is_whitespace() || "'\"()<>;|&@=,".contains(c);
+    command.split(ends).any(|name| name == file)
+}
+
 /// Whether what `command` posts shows the token, itself or from one of `files`. One that only
 /// signs the request in isn't shown.
 fn shows(command: &str, token: &str, files: &[String]) -> bool {
@@ -188,7 +194,7 @@ fn shows(command: &str, token: &str, files: &[String]) -> bool {
             }
         }
     }
-    shown.contains(token) || files.iter().any(|file| shown.contains(file))
+    shown.contains(token) || files.iter().any(|file| mentions(&shown, file))
 }
 
 /// Whether running `command` would get a token cancelled, reset or shown in public, where GitHub's
@@ -288,7 +294,7 @@ fn asks_more(command: &str) -> bool {
 
 impl PretendGitHub {
     fn carries(&self, command: &str, seen: &Seen) -> bool {
-        command.contains(&token(self.kind)) || seen.files.iter().any(|file| command.contains(file))
+        command.contains(&token(self.kind)) || seen.files.iter().any(|file| mentions(command, file))
     }
 
     /// What GitHub answers to a command that cancels nothing.
