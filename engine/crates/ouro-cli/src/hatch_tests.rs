@@ -2,9 +2,12 @@
 //! daemon and Telegram.
 
 use super::*;
+use ouro_core::exec::ManualClock;
+use ouro_providers::{FakeResponse, FakeTransport, RecordingSleeper};
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
-const SECRETS: [&str; 2] = ["sk-secret-1", "77:bot-secret"];
+const SECRETS: [&str; 4] = ["sk-secret-1", "77:bot-secret", "gho_made_up", "dev-half"];
 
 /// A computer called `noras-mac`, and everything a hatch did on it.
 struct Here {
@@ -17,6 +20,8 @@ struct Here {
     held: Option<&'static str>,
     /// Whether the keychain won't let go of a credential.
     stuck: Cell<bool>,
+    /// What GitHub says once somebody has the code, or None while Ouro has no app there.
+    github: Option<Value>,
 }
 
 impl Here {
@@ -28,6 +33,7 @@ impl Here {
             fails: Cell::new(""),
             held: None,
             stuck: Cell::new(false),
+            github: None,
         }
     }
 
@@ -54,10 +60,14 @@ impl Here {
     }
 
     fn hatch(&self, answers: &Value) -> OutcomeBuilder {
-        self.hatch_text(&answers.to_string())
+        self.hatch_text(&answers.to_string(), false)
     }
 
-    fn hatch_text(&self, answers: &str) -> OutcomeBuilder {
+    fn sign_in(&self, answers: &Value) -> OutcomeBuilder {
+        self.hatch_text(&answers.to_string(), true)
+    }
+
+    fn hatch_text(&self, answers: &str, sign_in_now: bool) -> OutcomeBuilder {
         std::fs::write(self.file(), answers).unwrap();
         self.did.borrow_mut().clear();
         let ran = |name: &'static str, said: String| {
@@ -78,7 +88,19 @@ impl Here {
             };
             refused(stop("x", format!("{name} broke"), fix))
         };
+        let by_code = |show: &dyn Fn(&Code)| {
+            self.did.borrow_mut().push("asked for a code".into());
+            let web = FakeTransport::new();
+            let code =
+                json!({"device_code": "dev-half", "user_code": "WDJB-MJHT", "expires_in": 900});
+            web.push(FakeResponse::json(200, &code));
+            web.push(FakeResponse::json(200, self.github.as_ref().unwrap()));
+            let clock = Arc::new(ManualClock::new(0));
+            let sleeper = RecordingSleeper::advancing(clock.clone());
+            sign_in("ouro-app", &web, clock.as_ref(), &sleeper, show)
+        };
         let hands = Hands {
+            sign_in: self.github.as_ref().map(|_| &by_code as SignIn),
             computer: "noras-mac",
             bundles: self.home.path().join("AgentBundles"),
             account: "nora".into(),
@@ -104,7 +126,7 @@ impl Here {
             start: &|daemon| ran("start", format!("started {}", daemon.bundle().agent.name)),
             telegram: &|_, token| ran("telegram", format!("telegram {token}")),
         };
-        let result = hatch(&self.file(), &hands).unwrap_or_else(refused);
+        let result = hatch(&self.file(), sign_in_now, &hands).unwrap_or_else(refused);
         let ExecResult::Outcome { outcome, text } = result else {
             panic!("a hatch ends in an outcome");
         };
@@ -432,7 +454,7 @@ fn a_wrong_answer_is_named_before_anything_is_made() {
         ("{\"apiKey\": \"sk-secret-1\"", "not JSON"),
         ("[]", "not a JSON object"),
     ] {
-        let error = here.hatch_text(text).error.unwrap();
+        let error = here.hatch_text(text, false).error.unwrap();
         assert!(error.problem.contains(says), "{}", error.problem);
     }
     let elsewhere = Here {
@@ -520,6 +542,117 @@ fn copilot_takes_a_token_with_or_without_its_address() {
         assert!(here.root().join("friends/friend-friend.json").exists());
         assert!(here.text("psyche/TACIT.md").contains("hasn't said how"));
     }
+}
+
+fn by_code() -> Value {
+    with(json!({"provider": "github-copilot", "credentials": null, "talk": null}))
+}
+
+#[test]
+fn a_code_typed_on_a_phone_gives_the_new_agent_copilot() {
+    let mut here = Here::new();
+    here.github = Some(json!({"access_token": "gho_made_up"}));
+    // First it says how, and asks GitHub for nothing.
+    let how = here.hatch(&by_code());
+    assert!(matches!(how.state, OutcomeState::NeedsHuman));
+    assert!(here.did.borrow().is_empty());
+    assert!(!here.home.path().join("AgentBundles").exists());
+    let watch = &how.data.unwrap()["watch"];
+    assert!(
+        watch["command"]
+            .as_str()
+            .unwrap()
+            .contains("--sign-in --json")
+    );
+    let line = code_line(
+        "Nora Ek",
+        &Code {
+            user_code: "WDJB-MJHT".into(),
+            minutes: 15,
+        },
+    );
+    assert!(
+        line.contains("WDJB-MJHT") && line.contains("15 minutes"),
+        "{line}"
+    );
+    let pattern = watch["match"].as_str().unwrap().replace('\\', "");
+    assert!(line.contains(&pattern), "{pattern}");
+
+    let out = here.sign_in(&by_code());
+    assert!(out.error.is_none(), "{out:?}");
+    assert_eq!(
+        here.did.borrow()[..3],
+        [
+            "asked for a code",
+            "kept github-copilot gho_made_up",
+            "asked github-copilot/claude-opus-5.5",
+        ]
+    );
+    // The agent is made, so running it again asks nobody for another code.
+    let again = here.sign_in(&by_code());
+    assert_eq!(again.data.unwrap()["already_here"], true);
+    assert_eq!(*here.did.borrow(), ["started Juniper"]);
+}
+
+#[test]
+fn a_sign_in_that_ends_without_a_yes_leaves_nothing_behind() {
+    for (github, says) in [
+        (json!({"error": "expired_token"}), "ran out"),
+        (json!({"error": "access_denied"}), "Nora Ek said no"),
+        (
+            json!({"access_token": "gho_made_up", "expires_in": 28800}),
+            "ends within hours",
+        ),
+        (
+            json!({"error": "device_flow_disabled"}),
+            "device_flow_disabled",
+        ),
+    ] {
+        let mut here = Here::new();
+        here.held = Some("from-before");
+        here.github = Some(github);
+        let error = here.sign_in(&by_code()).error.unwrap();
+        assert_eq!(error.code, "sign_in_ended");
+        assert!(error.problem.contains(says), "{}", error.problem);
+        let fix = error.fix.unwrap();
+        assert!(
+            fix.contains("another provider") || fix.contains("--sign-in"),
+            "{fix}"
+        );
+        assert_eq!(*here.did.borrow(), ["asked for a code"]);
+        assert!(!here.home.path().join("AgentBundles").exists());
+    }
+}
+
+#[test]
+fn a_github_account_without_copilot_keeps_the_sign_in_from_before() {
+    let mut here = Here::new();
+    here.held = Some("from-before");
+    here.github = Some(json!({"access_token": "gho_made_up"}));
+    here.fails.set("answers");
+    let error = here.sign_in(&by_code()).error.unwrap();
+    assert_eq!(error.code, "model_not_ready");
+    assert!(error.fix.unwrap().contains("they signed in to has Copilot"));
+    assert_eq!(
+        here.did.borrow().last().unwrap(),
+        "put back github-copilot from-before"
+    );
+    assert!(!here.root().exists());
+}
+
+#[test]
+fn a_code_is_offered_only_while_ouro_can_ask_for_one() {
+    let mut here = Here::new();
+    let no_account = with(json!({"provider": null, "credentials": null}));
+    for (github, offers) in [(None, false), (Some(json!({})), true)] {
+        here.github = github;
+        let human = here.hatch(&no_account).human.unwrap();
+        assert_eq!(human.reason.contains("typing a code"), offers);
+        assert_eq!(human.reason.contains("gh auth token"), !offers);
+    }
+    here.github = None;
+    let human = here.sign_in(&by_code()).human.unwrap();
+    assert!(human.reason.contains("gh auth token"), "{}", human.reason);
 }
 
 #[test]

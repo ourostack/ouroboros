@@ -843,6 +843,19 @@ fn from_credential_str_rejects_non_https_non_loopback_base_urls_fail_closed() {
 }
 
 #[test]
+fn a_token_from_an_app_the_exchange_does_not_know_goes_straight_to_copilot() {
+    let t = Arc::new(FakeTransport::new());
+    t.route("/models", FakeResponse::new(200, MODELS));
+    t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    t.push(FakeResponse::json(404, &json!({"message": "Not Found"})));
+    let cfg = CopilotConfig::from_credential_str("gho_made_up").unwrap();
+    let p = CopilotProvider::new(cfg, t.clone(), Arc::new(ManualClock::new(1_000)));
+    assert_eq!(text_of(&events(&p, &req("gemini-4-neon"))), "via chat");
+    let last = t.last_request().unwrap();
+    assert_eq!(last.header("authorization"), Some("Bearer gho_made_up"));
+}
+
+#[test]
 fn plain_github_token_falls_back_to_direct_bearer_when_exchange_returns_401_or_403() {
     // 1. Exchange returns 401 -> falls back to direct Bearer, succeeds, and caches direct mode.
     let t = Arc::new(FakeTransport::new());

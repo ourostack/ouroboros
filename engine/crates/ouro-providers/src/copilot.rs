@@ -414,7 +414,7 @@ impl CopilotProvider {
 
     /// Resolves `(bearer_token, api_base_url)`, exchanging and caching the short-lived Copilot
     /// API token in memory when configured with a GitHub OAuth/PAT token. Falls back to direct
-    /// bearer auth against `base_url` if `/copilot_internal/v2/token` rejects the token (401/403).
+    /// bearer auth against `base_url` if `/copilot_internal/v2/token` rejects the token (401/403/404).
     pub fn resolve_session(&self, force_refresh: bool) -> Result<(String, String), ModelError> {
         match self.resolve_session_internal(force_refresh)? {
             ResolvedSession::Direct { bearer, base_url }
@@ -878,8 +878,10 @@ fn is_auth_rejected(err: &ModelError) -> bool {
     matches!(err, ModelError::SignInRefused { .. })
 }
 
+/// A 404 counts too: GitHub hides what a token's app may not reach. Copilot itself then decides.
 fn is_exchange_auth_rejected(err: &ModelError) -> bool {
-    is_auth_rejected(err) || matches!(err, ModelError::Invalid(msg) if msg.contains("HTTP 403"))
+    is_auth_rejected(err)
+        || matches!(err, ModelError::Invalid(msg) if msg.contains("HTTP 403") || msg.starts_with("HTTP 404"))
 }
 
 impl ModelExecutor for CopilotProvider {

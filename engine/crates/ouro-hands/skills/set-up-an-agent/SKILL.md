@@ -38,8 +38,8 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
      doesn't come with one.
    - OpenAI: an API key from platform.openai.com. A ChatGPT subscription
      doesn't come with one.
-   - GitHub Copilot: a GitHub account that has Copilot. `gh auth token` gives
-     the token on a computer where they are signed in with `gh auth login`.
+   - GitHub Copilot: a GitHub account that has Copilot. Ask for no token:
+     leave `credentials` out, and `ouro-v2 hatch` says what they do.
    - MiniMax: an API key from platform.minimax.io.
 6. If the computer is a Mac, whether they want to talk to it on Telegram. They
    message @BotFather, send `/newbot` and give you the token it answers with,
@@ -74,7 +74,8 @@ Write the answers to a file on that computer that only they can read:
 ```
 
 `provider` is `anthropic`, `openai-codex`, `github-copilot` or `minimax`.
-Copilot takes `"credentials": {"githubToken": "..."}`. Leave out `manner` and
+Copilot takes no `credentials`, or `{"githubToken": "..."}` when `hatch` asks
+for a token. Leave out `manner` and
 `talk` when there is nothing to put in them, and add `model` only if they want
 a certain one. `computer` is what `hostname` prints there.
 
@@ -84,8 +85,11 @@ it writes anything, tests the account, starts the agent and connects Telegram.
 - It says what is wrong and what to do about it. Fix that and run the same
   command: it carries on from where it stopped.
 - If the shell doesn't find `ouro-v2`, use `~/.local/bin/ouro-v2`.
-- Read `state`, not the exit code: `needs-human` means they still have to get
-  an account. Tell them which ones do, and pick up here when they have it.
+- Read `state`, not the exit code: `needs-human` means they still have
+  something to do, and the reply says what. If it has `data.watch`, make that
+  `shell` call as it is: it wakes you with a code for them to type on their
+  phone, and again when the agent is made. Send the code only to them. If it
+  runs out, make the call again once they are ready.
 - `other_computer` means this isn't the computer in the answers. Don't change
   the answer to get past it. Ask them.
 
