@@ -2901,11 +2901,19 @@ describe("runAgent tool loop guard", () => {
       for (const [request] of mockCreate.mock.calls.slice(-2)) expect(JSON.stringify(request.messages)).toContain(`so the tools for more work are closed. call ${right} now`)
     })
 
-    it("ends a turn that keeps making a closing call it isn't offered", async () => {
+    it.each([
+      ["inner", "rest", () => restCall("done")],
+      ["cli", "settle", () => settleCall("done")],
+    ] as const)("ends a %s turn with no tools that keeps calling %s, and leaves no refused text on screen", async (channel, _call, next) => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
-      always(() => restCall("done"))
-      const callbacks = makeCallbacks()
-      const result = await runWith("inner", { hardDisableTools: true }, callbacks)
+      always(next)
+      let onScreen = ""
+      const callbacks = Object.assign(makeCallbacks(), {
+        onTextChunk: vi.fn((text: string) => { onScreen += text }),
+        onClearText: vi.fn(() => { onScreen = "" }),
+      })
+      const result = await runWith(channel, { tools: [], hardDisableTools: true }, callbacks)
+      expect(onScreen).toBe("")
       expect(result.outcome).toBe("errored")
       expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS)
       expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/iteration limit exhausted.*no way to report/) }), "terminal")
