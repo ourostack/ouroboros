@@ -95,8 +95,7 @@ pub(crate) fn refusal(command: &str, trust: Trust, bundle: &Path) -> Option<Stri
             let program = part.split_whitespace().next().map_or("", name);
             GET.is_match(part)
                 && (DEFINES.is_match(part)
-                    || !ONLY_MENTION.contains(&program)
-                        && !(said && ONLY_SAY.contains(&program)))
+                    || !ONLY_MENTION.contains(&program) && !(said && ONLY_SAY.contains(&program)))
         })
     });
     if !reads {
