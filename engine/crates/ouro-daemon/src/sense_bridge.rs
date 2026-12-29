@@ -994,6 +994,9 @@ pub fn host_config_from_daemon(daemon: &Daemon, extra_bindings: Vec<SenseBinding
 /// How often the accept loop checks for `stop()` while no sense is connecting.
 #[cfg(any(unix, windows))]
 const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+/// How often a wait for a socket to go looks again.
+#[cfg(any(unix, windows))]
+const SOCKET_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// The socket file a Unix server made, told by device, inode and change time from anything put at
 /// its path since, so `stop()` never removes a newer daemon's socket or anyone else's file.
@@ -1123,6 +1126,76 @@ fn no_af_unix_is_unsupported(e: std::io::Error) -> std::io::Error {
     e
 }
 
+/// Makes sure nothing is at `path`, waiting up to `within` for a live socket to go. A socket nobody
+/// listens on is removed.
+#[cfg(any(unix, windows))]
+fn clear_path(path: &Path, within: std::time::Duration) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let give_up = std::time::Instant::now() + within;
+    while let Ok(meta) = std::fs::symlink_metadata(path) {
+        if !may_take_over(&meta) {
+            // Windows takes over nothing, so there this may be a socket about to be removed.
+            if cfg!(unix) || std::time::Instant::now() >= give_up {
+                return Err(Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("refusing to replace `{}`: {NOT_TAKEN_OVER}", path.display()),
+                ));
+            }
+        } else {
+            #[cfg(unix)]
+            match SocketStream::connect(path) {
+                Ok(held) if closes_by(&held, path, give_up) => {}
+                Ok(_) => {
+                    return Err(Error::new(
+                        ErrorKind::AddrInUse,
+                        format!("sense socket `{}` is already in use", path.display()),
+                    ));
+                }
+                Err(e)
+                    if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) =>
+                {
+                    // A daemon that is stopping may remove its own socket first.
+                    return match std::fs::remove_file(path) {
+                        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+                        _ => Ok(()),
+                    };
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        std::thread::sleep(SOCKET_POLL);
+    }
+    Ok(())
+}
+
+/// Whether the listener that has `held` closes it, or `path` goes, before `give_up`. One connection
+/// is watched rather than many tried: a program that has stopped accepting keeps each try in its
+/// queue, and a Mac refuses the next one once that is full, just as it does for a dead socket.
+#[cfg(unix)]
+fn closes_by(mut held: &SocketStream, path: &Path, give_up: std::time::Instant) -> bool {
+    use std::io::{ErrorKind, Read};
+    while std::time::Instant::now() < give_up {
+        if std::fs::symlink_metadata(path).is_err() {
+            return true;
+        }
+        // A Mac refuses to set this on a connection the other end has closed.
+        if held.set_read_timeout(Some(SOCKET_POLL)).is_err() {
+            return true;
+        }
+        match held.read(&mut [0; 256]) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
 /// Unix domain socket listener bridging out-of-process sense plugins into `ouro_sense_host::Host`
 /// (an AF_UNIX socket file on Windows too).
 pub struct SenseSocketServer {
@@ -1144,6 +1217,16 @@ impl SenseSocketServer {
     /// a crashed process is removed first; anything else at `path`, and on Windows anything at
     /// all, is refused and left alone.
     pub fn bind(path: impl AsRef<Path>, host: Arc<Host>) -> std::io::Result<Self> {
+        Self::bind_within(path, host, std::time::Duration::ZERO)
+    }
+
+    /// [`Self::bind`], but waits up to `within` for what holds `path` to go. A program that still
+    /// has it by then keeps it.
+    pub fn bind_within(
+        path: impl AsRef<Path>,
+        host: Arc<Host>,
+        within: std::time::Duration,
+    ) -> std::io::Result<Self> {
         #[cfg(any(unix, windows))]
         {
             use ouro_sense_sdk::transport::Connection;
@@ -1154,36 +1237,7 @@ impl SenseSocketServer {
             {
                 std::fs::create_dir_all(parent)?;
             }
-            if let Ok(meta) = std::fs::symlink_metadata(&path) {
-                if !may_take_over(&meta) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!("refusing to replace `{}`: {NOT_TAKEN_OVER}", path.display()),
-                    ));
-                }
-                #[cfg(unix)]
-                match SocketStream::connect(&path) {
-                    Ok(_) => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::AddrInUse,
-                            format!("sense socket `{}` is already in use", path.display()),
-                        ));
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                        ) =>
-                    {
-                        // A daemon that is stopping may remove its own socket first.
-                        match std::fs::remove_file(&path) {
-                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-                            _ => {}
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            clear_path(&path, within)?;
             let listener = SocketListener::bind(&path).map_err(no_af_unix_is_unsupported)?;
             restrict_to_owner(&path)?;
             let made = made_file(&path);
@@ -1234,7 +1288,7 @@ impl SenseSocketServer {
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (path.as_ref(), host);
+            let _ = (path.as_ref(), host, within);
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 "sense sockets need Unix or Windows",

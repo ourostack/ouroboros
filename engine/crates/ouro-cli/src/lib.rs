@@ -2652,7 +2652,8 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 let senses = daemon.bundle().agent.senses.iter();
                 host.expect(senses.filter(|(_, s)| s.enabled).map(|(id, _)| id.clone()));
             }
-            match bind_once_closed(|| SenseSocketServer::bind(&sock_path, Arc::clone(host))) {
+            match SenseSocketServer::bind_within(&sock_path, Arc::clone(host), SOCKET_CLOSES_WITHIN)
+            {
                 Ok(srv) => {
                     sense_socket_str = Some(srv.path().to_string_lossy().into_owned());
                     sense_socket_server = Some(srv);
@@ -2999,28 +3000,10 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
     }
 }
 
-/// How long `up` waits for an old daemon's sense socket to go.
+/// How long `up` waits for an old daemon's sense socket to go. A stopping daemon removes its record
+/// just before it closes that socket, so `up` straight after `down` can find it still in use.
 // 5 s: slugger-mini 12-28, far above the 0.07 s a stopping daemon took on Ubuntu; a guess at a busy machine
 const SOCKET_CLOSES_WITHIN: Duration = Duration::from_secs(5);
-
-/// A stopping daemon removes its record just before it closes its sense socket, so `up` straight
-/// after `down` can find the socket still in use. Windows takes over nothing at the path, so there
-/// a socket still closing reads as a file that already exists.
-fn bind_once_closed(
-    bind: impl Fn() -> std::io::Result<SenseSocketServer>,
-) -> std::io::Result<SenseSocketServer> {
-    use std::io::ErrorKind::{AddrInUse, AlreadyExists};
-    let closing = |kind| kind == AddrInUse || (cfg!(windows) && kind == AlreadyExists);
-    let give_up = Instant::now() + SOCKET_CLOSES_WITHIN;
-    loop {
-        match bind() {
-            Err(e) if closing(e.kind()) && Instant::now() < give_up => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            bound => return bound,
-        }
-    }
-}
 
 /// `up`'s flags that ask for a daemon other than the one a LaunchAgent runs.
 const UP_SETUP: [&str; 7] = [
