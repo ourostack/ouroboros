@@ -121,7 +121,7 @@ pub(super) fn report_with(
         return data;
     }
     let status = crate::live_status_for(daemon.bundle().root());
-    let restarting = crate::auto_update::restarting_now();
+    let restarting = crate::auto_update::restarting_now(home);
     let mut data = bundle_report(daemon, status.as_ref(), restarting.as_ref());
     if let Some((pid, _)) = database {
         data["database"] = json!({"pid": pid, "locked": true});
