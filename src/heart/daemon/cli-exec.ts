@@ -2649,6 +2649,11 @@ async function handHatchToOuroV2(command: Extract<OuroCliCommand, { kind: "hatch
   if (!fs.statSync(file).isFile() || /^\/(?:dev\/(?:fd|stdin)|proc)(?:\/|$)/.test(path.resolve(file))) {
     throw hatchUsage(`The answers in ${file} are for ouro-v2, which reads them from an ordinary file. Nothing was changed. Save them in a file only you can read, run ${ouroCommand(deps)} hatch --answers <path>, and delete it once the agent is made.`)
   }
+  const takes = answers.provider === "github-copilot" ? ["githubToken", "baseUrl"] : ["apiKey"]
+  const unused = Object.keys(answers.credentials ?? {}).filter((key) => !takes.includes(key))
+  if (unused.length > 0) {
+    throw hatchUsage(`ouro-v2 can't use ${unused.map((key) => `"${key}"`).join(", ")} in the credentials of ${file}. Nothing was changed. Give ${takes[0]} for ${answers.provider ?? "the provider"} and leave out the rest, then run this again.`)
+  }
   const args = ["hatch", "--answers", file]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const help = await (deps.captureV2Command ?? captureV2Command)(["help", "--json"])

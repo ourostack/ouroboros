@@ -332,6 +332,28 @@ describe("ouro hatch with a file of answers only ouro-v2 understands", () => {
     await expect(named.done).rejects.toThrow(expect.not.stringContaining("sk-9"))
   })
 
+  it.each([
+    [{ provider: "openai-codex", credentials: { oauthAccessToken: "s-1" } }, '"oauthAccessToken"', "Give apiKey for openai-codex"],
+    [{ credentials: { apiKey: "s-1", setupToken: "s-2" } }, '"setupToken"', "Give apiKey for anthropic"],
+    [{ provider: "github-copilot", credentials: { apiKey: "s-1", githubToken: "s-2", baseUrl: "https://example.com" } }, '"apiKey"', "Give githubToken for github-copilot"],
+    [{ provider: undefined, credentials: { token: "s-1" } }, '"token"', "Give apiKey for the provider"],
+  ])("names a credential ouro-v2 would leave out: %j", async (over, named, fix) => {
+    const { done, deps } = run(["hatch", "--answers", answersFile({ ...FULL, ...over })])
+    const error = await done.catch((e: Error) => e) as Error
+    expect(error).toMatchObject({ code: "usage", message: expect.stringContaining(`can't use ${named} in the credentials`) })
+    expect(error.message).toContain(fix)
+    expect(error.message).not.toMatch(/s-[12]/)
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it("hands over GitHub Copilot's two fields, and answers with no credentials at all", async () => {
+    for (const credentials of [{ githubToken: "g", baseUrl: "https://example.com" }, undefined]) {
+      const { done, deps } = run(["hatch", "--answers", answersFile({ ...FULL, provider: "github-copilot", credentials })])
+      await done
+      expect(deps.runV2Command).toHaveBeenCalledTimes(1)
+    }
+  })
+
   it.skipIf(process.platform === "win32")("asks for an ordinary file where ouro-v2 couldn't open what it was given", async () => {
     const fd = fs.openSync(answersFile(FULL), "r")
     try {
