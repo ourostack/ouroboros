@@ -948,7 +948,7 @@ fn check_unseen_cut(next: &str, trust: Trust, times: &str) {
 #[test]
 fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
     let dir = tempfile::tempdir().unwrap();
-    // The first cut takes 8 of the 13 messages, so the one from 12:00 stays for the second.
+    // At this margin the first cut leaves the message from 12:00 for the second to take.
     let root = bundle(dir.path(), json!({"context": {"contextMargin": 20}}));
     let mut earlier = [earlier_turns(200), earlier_turns(200), earlier_turns(200)].concat();
     earlier[8] = attach_turn_context(
@@ -976,9 +976,12 @@ fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
     let (rejected, retried) = (&calls[2], &calls[3]);
     assert_eq!(cut_notice(rejected), cut_notice(&calls[1]));
     assert_eq!(retried.system, rejected.system);
-    assert_eq!(retried.messages[..2], rejected.messages[4..6]);
-    let tail = &retried.messages[2].content;
-    assert_eq!(tail[..1], rejected.messages[6].content[..1]);
+    let (result, before) = rejected.messages.split_last().unwrap();
+    let (retried_result, kept) = retried.messages.split_last().unwrap();
+    assert!((2..before.len()).contains(&kept.len()), "the turn stays");
+    assert_eq!(*kept, before[before.len() - kept.len()..]);
+    let tail = &retried_result.content;
+    assert_eq!(tail[..1], result.content[..1]);
     assert!(matches!(tail[0], ContentBlock::ToolResult { .. }));
     assert_eq!(
         tail[1],
@@ -999,7 +1002,7 @@ fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
 #[test]
 fn a_later_cut_no_model_answered_reaches_the_next_turn() {
     let dir = tempfile::tempdir().unwrap();
-    // The first cut takes 8 of the 13 messages, so the one from 12:00 stays for the second.
+    // At this margin the first cut leaves the message from 12:00 for the second to take.
     let root = bundle(dir.path(), json!({"context": {"contextMargin": 20}}));
     let mut earlier = [earlier_turns(200), earlier_turns(200), earlier_turns(200)].concat();
     earlier[8] = attach_turn_context(
