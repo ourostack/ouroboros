@@ -1738,7 +1738,7 @@ fn send_unanswered(handler: &sense_imessage::IMessageHandler, key: &str, text: &
     assert_eq!(error.code, code::UNCONFIRMED);
     std::thread::sleep(Duration::from_millis(5));
     json!({"guid": format!("row-{key}"), "isFromMe": true, "text": text,
-        "attachments": [], "error": 0, "isSent": true,
+        "attachments": [], "error": 0, "dateDelivered": null, "isDelivered": false,
         "dateCreated": ouro_sense_sdk::now_ms()})
 }
 
@@ -1859,6 +1859,23 @@ fn a_slow_send_of_files_and_text_together_is_found_by_all_it_held() {
 }
 
 #[test]
+fn a_slow_send_in_the_chat_is_settled_only_once_messages_says_it_was_delivered() {
+    let health = Arc::new(sense_imessage::SendHealth::new());
+    let (handler, rows) = unanswered_sends(Arc::clone(&health));
+    let row = send_unanswered(&handler, "slow", "Dinner is at seven");
+    rows.lock().unwrap().push(row);
+    let began = ouro_sense_sdk::now_ms();
+    handler.tick(began + 61_000);
+    assert_eq!(health.snapshot().unanswered_sends, 1, "still on its way");
+
+    // Delivered, with no time given.
+    rows.lock().unwrap()[0]["isDelivered"] = json!(true);
+    health.record_verdict("row-slow", &Ok(began));
+    handler.tick(began + 62_000);
+    assert_eq!(health.snapshot().unanswered_sends, 0);
+}
+
+#[test]
 fn slow_sends_that_failed_or_never_show_up_turn_health_red() {
     let health = Arc::new(sense_imessage::SendHealth::new());
     let (handler, _) = unanswered_sends(Arc::clone(&health));
@@ -1878,7 +1895,6 @@ fn slow_sends_that_failed_or_never_show_up_turn_health_red() {
     for key in ["three", "four"] {
         let mut row = send_unanswered(&handler, key, key);
         row["error"] = json!(22);
-        row["isSent"] = json!(false);
         rows.lock().unwrap().push(row);
     }
     handler.tick(ouro_sense_sdk::now_ms() + 61_000);

@@ -1,7 +1,7 @@
 //! The host owns the logical send. This book owns the individual BlueBubbles posts.
 //! Never hold a SQLite transaction across HTTP: the reservation must survive a kill.
 
-use crate::api::{BlueBubblesApi, ReplyTarget, post_budget, safe_name};
+use crate::api::{BlueBubblesApi, ReplyTarget, has_delivery_evidence, post_budget, safe_name};
 use crate::format::Bubble;
 use crate::outbound::lock;
 use crate::sent_row::{Content, Sought};
@@ -122,7 +122,7 @@ impl Part {
         .find(delivery.api, deadline)?;
         row["guid"]
             .as_str()
-            .filter(|_| row["error"] == 0 && row["isSent"] == true)
+            .filter(|_| has_delivery_evidence(&row))
             .map(Into::into)
             .ok_or_else(|| uncertain(&format!("could not identify {label} in the chat")))
     }
