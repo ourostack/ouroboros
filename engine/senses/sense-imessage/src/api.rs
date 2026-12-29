@@ -1168,39 +1168,30 @@ fn response_error(
     let mut error = classify_status(path, status, detail.as_deref());
     // A gateway or server error alone doesn't say whether Messages took the post.
     let data = &body["data"];
-    if let Some((chat, temp, text)) = send {
-        let linked_chat = data["chats"]
-            .as_array()
-            .is_some_and(|chats| !chats.is_empty() && chats.iter().all(|c| c["guid"] == chat));
-        let compatible_chats = data["chats"].is_null()
-            || data["chats"]
-                .as_array()
-                .is_some_and(|chats| chats.is_empty() || linked_chat);
-        let ours = path == "api/v1/message/text"
-            && status == 500
+    if let Some((chat, temp, text)) = send
+        && path == "api/v1/message/text"
+        && body["status"] == status
+    {
+        // BlueBubbles puts `tempGuid` on the message this request sent. Without it the message may
+        // be an older one with the same words, whose failure says nothing about this one.
+        let ours = data["tempGuid"] == temp
             && data["guid"].as_str().is_some_and(|s| !s.trim().is_empty())
             && data["isFromMe"] == true
-            && (data["tempGuid"].is_null() || data["tempGuid"] == temp)
             && (data["chatGuid"].is_null() || data["chatGuid"] == chat)
-            && compatible_chats
-            && (data["tempGuid"] == temp || linked_chat || data["chatGuid"] == chat)
+            && (data["chats"].is_null()
+                || data["chats"]
+                    .as_array()
+                    .is_some_and(|chats| chats.iter().all(|c| c["guid"] == chat)))
             && text.is_some_and(|text| data["text"] == text);
-        let rejected = matches!(verdict_of(data), Some(Err(_)));
-        let legacy_ours = data["chatGuid"] == chat
-            && data["tempGuid"] == temp
-            && data["isFromMe"] == true
-            && data["isSent"] == false;
-        // BlueBubbles rejects unsupported text formatting before dispatch with a 400.
-        let invalid_format =
-            path == "api/v1/message/text" && status == 400 && no_delivery_evidence(data);
-        if body["status"] == status
-            && (ours && rejected
-                || legacy_ours
-                    && (path != "api/v1/message/text" && rejected
-                        || invalid_format
-                            && compatible_chats
-                            && text.is_some_and(|text| data["text"] == text)))
-        {
+        let rejected = status == 500 && ours && matches!(verdict_of(data), Some(Err(_)));
+        // Checked before anything is sent. Other 400s stay uncertain: one says the same text is
+        // already on its way.
+        let formatting_refused = status == 400
+            && data.is_null()
+            && body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Text formatting is only supported on macOS"));
+        if rejected || formatting_refused {
             error.data = Some(json!({"not_sent": true}));
         }
     }
@@ -1373,12 +1364,12 @@ mod tests {
         let temp = "ouro:key:0";
         let message = json!({
             "guid": "message-1", "text": "hello", "error": 22, "isFromMe": true,
-            "chats": [{"guid": chat}], "dateDelivered": null, "dateRead": null,
+            "tempGuid": temp, "chats": [{"guid": chat}], "dateDelivered": null, "dateRead": null,
             "isDelivered": false
         });
         let result = |data: Value| {
-            let body = json!({"status": 500, "message": "Message Send Error",
-                "error": {"type": "iMessage Error", "message": "Failed to send message! See attached message error code."},
+            let body = json!({"status": 500, "message": "Message sent with an error. See attached message",
+                "error": {"type": "iMessage Error", "message": "Message failed to send!"},
                 "data": data});
             response_error(
                 "api/v1/message/text",
@@ -1392,8 +1383,6 @@ mod tests {
         assert_eq!(result(message.clone()), Some(json!({"not_sent": true})));
         let mut no_chats = message.clone();
         no_chats["chats"] = json!([]);
-        assert_eq!(result(no_chats.clone()), None);
-        no_chats["tempGuid"] = json!(temp);
         assert_eq!(result(no_chats), Some(json!({"not_sent": true})));
         for (field, value) in [
             ("text", json!("another text")),
@@ -1401,6 +1390,8 @@ mod tests {
             ("guid", json!(null)),
             ("isFromMe", json!(false)),
             ("tempGuid", json!("another-send")),
+            // An older message with the same words, matched by its text.
+            ("tempGuid", json!(null)),
             ("chatGuid", json!("another-chat")),
             ("chats", json!([{"guid": "another-chat"}])),
             ("chats", json!([{"guid": chat}, {"guid": "another-chat"}])),
@@ -1441,18 +1432,19 @@ mod tests {
             .data,
             None
         );
-        let body = json!({"status": 400, "data": {"guid": "message-1", "text": "hello",
-            "chatGuid": chat, "tempGuid": temp, "isFromMe": true, "isSent": false,
-            "chats": [{"guid": "another-chat"}]}});
+        let bad_request = |message: &str| {
+            let body = json!({"status": 400,
+                "message": "You've made a bad request! Please check your request params & body",
+                "error": {"type": "Validation Error", "message": message}});
+            let send = Some((chat, temp, Some("hello")));
+            response_error("api/v1/message/text", 400, &body, "", send).data
+        };
         assert_eq!(
-            response_error(
-                "api/v1/message/text",
-                400,
-                &body,
-                "",
-                Some((chat, temp, Some("hello"))),
-            )
-            .data,
+            bad_request("Text formatting is only supported on macOS Sequoia (15) and newer"),
+            Some(json!({"not_sent": true}))
+        );
+        assert_eq!(
+            bad_request("Message is already queued to be sent! (Temp GUID: ouro:key:0)"),
             None
         );
     }

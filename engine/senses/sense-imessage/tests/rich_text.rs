@@ -240,7 +240,12 @@ fn bluebubbles(services: Value, formatted_status: u16) -> (IMessageHandler, Call
             };
             let path = req.url().split('?').next().unwrap_or_default().to_string();
             log.lock().unwrap().push((path, body.clone()));
-            let reply = json!({"status": status, "data": if status == 200 { json!({
+            let error = if status == 400 {
+                "Text formatting is only supported on macOS Sequoia (15) and newer"
+            } else {
+                "scripted"
+            };
+            let reply = json!({"status": status, "error": {"message": error}, "data": if status == 200 { json!({
                 "guid": format!("m-{}", log.lock().unwrap().len()), "participants": people,
                 "chats": [{"guid": body["chatGuid"]}], "text": body["message"],
                 "isFromMe": true, "isDelivered": false, "error": 0
@@ -338,20 +343,13 @@ fn an_unformatted_message_asks_nothing_extra_of_the_server() {
 }
 
 #[test]
-fn an_error_without_a_message_does_not_retry_formatted_text() {
+fn a_server_that_refuses_formatting_still_delivers_the_words_once() {
     let chat = "iMessage;-;+15550100123";
     let (handler, calls) = bluebubbles(json!([]), 400);
-    assert!(handler.outbound(message(chat, "**Yes**")).is_err());
+    handler.outbound(message(chat, "**Yes**")).unwrap();
     let sends = sent(&calls);
-    assert_eq!(sends.len(), 1);
-    assert_eq!(
-        handler
-            .recover_outbound(message(chat, "**Yes**"))
-            .unwrap_err()
-            .code,
-        ouro_sense_sdk::code::UNCONFIRMED
-    );
-    assert_eq!(sent(&calls).len(), 1);
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[1], ("Yes".to_string(), Value::Null));
 
     // A failure that can pass may have sent it: the host's retry decides, not a second send.
     let (handler, calls) = bluebubbles(json!([]), 500);
