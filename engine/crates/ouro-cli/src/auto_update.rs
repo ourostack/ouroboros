@@ -1,9 +1,10 @@
 //! `ouro-v2 update --at-lull`: the launchd job a daemon starts once an hour while its agent's
 //! `autoUpdate` is on ([`ouro_daemon::heart::launchd::submit_update`]). It installs a newer
 //! `v2-*` release through the same [`updater::run_update`] as `ouro-v2 update`, and only at a
-//! lull: no turn running in any agent this install starts and no person messaging them for
+//! lull for ordinary releases: no turn running in any agent this install starts and no person messaging them for
 //! [`QUIET_MS`]. After waiting [`FALLBACK_MS`] for a lull it installs at its next check, busy or
-//! not: the new daemon goes on with the turns the restart cuts off. An agent on its way back from
+//! not. A verified priority fix takes that path at the next check, without the daily wait.
+//! The new daemon goes on with the turns the restart cuts off. An agent on its way back from
 //! a restart holds it either way, for up to [`BACK_LOOKS`]. Then it restarts each agent the old
 //! build ran, checks the new build answers and that every doctor line that was green still is, and
 //! puts the old binaries back when not.
@@ -147,13 +148,17 @@ pub(crate) trait Host {
     fn live(&self, agent: &Agent) -> Live;
     /// The newest release, when it is newer than what is installed.
     fn newer(&self) -> Result<Option<String>, String>;
+    /// Unknown metadata keeps the ordinary lull and daily fallback, and says why.
+    fn priority(&self, _tag: &str) -> Result<bool, String> {
+        Ok(false)
+    }
     /// The installed build: its release tag (or its commit) and its commit.
     fn installed(&self) -> Option<(String, String)>;
     /// Why updates wait, when someone went back to an older build.
     fn on_hold(&self) -> Option<Hold>;
-    /// Installs the newest release with [`updater::run_update`] when it is newer than what is
-    /// installed now, and returns its tag. The build it replaces is kept for [`Host::put_back`].
-    fn install(&self) -> Result<Option<String>, String>;
+    /// Installs the candidate through the verified automatic path only while it is still newest
+    /// and newer than the installed build. The replaced build is kept for [`Host::put_back`].
+    fn install(&self, tag: &str) -> Result<Option<String>, String>;
     fn put_back(&self) -> Result<(), String>;
     /// Restarts `agent`'s daemon and senses, and returns once a new daemon answers.
     fn restart(&self, agent: &Agent) -> Result<(), String>;
@@ -465,6 +470,8 @@ fn update(host: &dyn Host) -> Done {
         state.candidate = Some(tag.clone());
         host.save(&state);
     }
+    let priority = host.priority(&tag);
+    let urgent = priority == Ok(true);
     let mut look = 0;
     let mut back = BTreeMap::new();
     let (names, (running, late)) = loop {
@@ -475,12 +482,21 @@ fn update(host: &dyn Host) -> Done {
         if agents.is_empty() {
             return none();
         }
-        let why = match at_lull(host, &agents, state.overdue(host.now_ms()), &mut back) {
+        let why = match at_lull(
+            host,
+            &agents,
+            urgent || state.overdue(host.now_ms()),
+            &mut back,
+        ) {
             Ok(found) => {
                 let names: Vec<String> = agents.into_iter().map(|a| a.name).collect();
                 break (names, found);
             }
             Err(why) => why,
+        };
+        let why = match &priority {
+            Err(error) => format!("{why}; priority not verified: {error}"),
+            _ => why,
         };
         state.held = Some(why.clone());
         state.looked_ms = host.now_ms();
@@ -491,7 +507,7 @@ fn update(host: &dyn Host) -> Done {
         look += 1;
         host.pause(LOOK_EVERY);
     };
-    let cut = state.overdue(host.now_ms());
+    let cut = urgent || state.overdue(host.now_ms());
     // Those that answered at the lull, without asking again: one that has begun to restart since
     // is checked like the rest.
     let running: Vec<(Agent, BTreeSet<String>)> = running
@@ -522,7 +538,7 @@ fn update(host: &dyn Host) -> Done {
     if let Some(hold) = host.on_hold() {
         return Done::OnHold(hold);
     }
-    let tag = match host.install() {
+    let tag = match host.install(&tag) {
         Ok(Some(tag)) => tag,
         Ok(None) => return up_to_date(state),
         Err(e) => {
@@ -772,7 +788,11 @@ impl Mac {
         self.dir.join(self.target.main_binary_name())
     }
 
-    fn update(&self, check_only: bool) -> Result<updater::UpdateResult, String> {
+    fn update(
+        &self,
+        check_only: bool,
+        candidate: Option<&str>,
+    ) -> Result<updater::UpdateResult, String> {
         let options = updater::UpdateOptions {
             current_version: crate::cli_version().to_string(),
             repo: updater::DEFAULT_REPO.to_string(),
@@ -782,7 +802,7 @@ impl Mac {
             target: self.target,
         };
         let transport = updater::HttpsReleaseTransport::new(crate::cli_version());
-        updater::run_update(&options, &transport)
+        updater::run_update_for_candidate(&options, &transport, candidate)
     }
 }
 
@@ -853,12 +873,19 @@ impl Host for Mac {
     }
 
     fn newer(&self) -> Result<Option<String>, String> {
-        match self.update(true)? {
+        match self.update(true, None)? {
             updater::UpdateResult::Check(rep) if rep.update_available => {
                 Ok(Some(rep.latest_version))
             }
             _ => Ok(None),
         }
+    }
+
+    fn priority(&self, tag: &str) -> Result<bool, String> {
+        let (_, commit) = self
+            .installed()
+            .ok_or("the installed build could not be read")?;
+        updater::priority::released(&commit, tag)
     }
 
     fn installed(&self) -> Option<(String, String)> {
@@ -871,8 +898,8 @@ impl Host for Mac {
         previous::hold(&self.dir, self.now_ms())
     }
 
-    fn install(&self) -> Result<Option<String>, String> {
-        match self.update(false)? {
+    fn install(&self, tag: &str) -> Result<Option<String>, String> {
+        match self.update(false, Some(tag))? {
             updater::UpdateResult::Installed(rep) => {
                 // Where builds before this one kept the replaced build.
                 let _ = std::fs::remove_dir_all(self.state.join("auto-update-previous"));
@@ -1127,6 +1154,7 @@ mod tests {
         turns: RefCell<Vec<usize>>,
         last_inbound: Cell<Option<u64>>,
         release: Option<&'static str>,
+        priority: Result<bool, String>,
         installed: RefCell<&'static str>,
         /// A build someone installs by hand at the job's first pause.
         by_hand: Cell<Option<&'static str>>,
@@ -1180,6 +1208,7 @@ mod tests {
                 turns: RefCell::new(vec![0]),
                 last_inbound: Cell::new(None),
                 release: Some(NEW),
+                priority: Ok(false),
                 installed: RefCell::new(OLD),
                 by_hand: Cell::new(None),
                 good,
@@ -1286,6 +1315,9 @@ mod tests {
         fn newer(&self) -> Result<Option<String>, String> {
             Ok(self.release.map(str::to_string))
         }
+        fn priority(&self, _: &str) -> Result<bool, String> {
+            self.priority.clone()
+        }
         fn installed(&self) -> Option<(String, String)> {
             let tag = *self.installed.borrow();
             Some((tag.into(), format!("commit-of-{tag}")))
@@ -1293,10 +1325,11 @@ mod tests {
         fn on_hold(&self) -> Option<Hold> {
             self.hold.borrow().clone()
         }
-        fn install(&self) -> Result<Option<String>, String> {
+        fn install(&self, tag: &str) -> Result<Option<String>, String> {
             let idle = self.turns.borrow()[0] == 0;
             assert!(idle || self.may_cut, "installed during a running turn");
             let release = self.release.unwrap();
+            assert_eq!(tag, release);
             if !updater::is_newer(*self.installed.borrow(), release) {
                 return Ok(None);
             }
@@ -1742,6 +1775,59 @@ mod tests {
     }
 
     #[test]
+    fn priority_reaches_a_busy_agent_at_the_next_check_and_restarts_only_once() {
+        let mut world = never_idle(true, 0);
+        world.priority = Ok(true);
+        world.may_cut = true;
+        let now = world.now.get();
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(world.now.get(), now, "no lull or fallback wait");
+        assert_eq!(run(&world), Done::UpToDate);
+        assert_eq!(
+            *world.steps.borrow(),
+            ["install v2-alpha.48", "restart onto v2-alpha.48"]
+        );
+    }
+
+    #[test]
+    fn ordinary_and_unverified_priority_still_wait_then_use_the_daily_fallback() {
+        for priority in [Ok(false), Err("metadata unavailable".into())] {
+            let mut world = never_idle(true, 0);
+            world.priority = priority.clone();
+            let done = run(&world);
+            assert!(matches!(done, Done::Waiting(_)), "{done:?}");
+            assert!(world.steps.borrow().is_empty());
+            if priority.is_err() {
+                assert!(
+                    world
+                        .state()
+                        .held
+                        .unwrap()
+                        .contains("priority not verified: metadata unavailable")
+                );
+            }
+            world.now.set(world.state().seen_ms + FALLBACK_MS);
+            world.may_cut = true;
+            assert_eq!(run(&world), onto(NEW));
+        }
+    }
+
+    #[test]
+    fn priority_does_not_override_disabled_updates_or_a_restart_in_progress() {
+        let mut world = never_idle(true, 0);
+        world.priority = Ok(true);
+        world.may_cut = true;
+        world.auto_update.set(false);
+        assert!(matches!(run(&world), Done::Held(_)));
+        assert!(world.steps.borrow().is_empty());
+        world.auto_update.set(true);
+        let back = world.now.get() + 5 * MIN;
+        world.back_at.set(back);
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(world.now.get(), back);
+    }
+
+    #[test]
     fn a_restart_under_way_holds_the_release_after_the_day_too() {
         let world = never_idle(true, FALLBACK_MS);
         let back = world.now.get() + 5 * MIN;
@@ -1954,8 +2040,8 @@ mod tests {
             fn on_hold(&self) -> Option<Hold> {
                 self.0.on_hold()
             }
-            fn install(&self) -> Result<Option<String>, String> {
-                let done = self.0.install();
+            fn install(&self, tag: &str) -> Result<Option<String>, String> {
+                let done = self.0.install(tag);
                 *self.0.turns.borrow_mut() = vec![1, 1, 0];
                 done
             }
@@ -2015,8 +2101,8 @@ mod tests {
             fn on_hold(&self) -> Option<Hold> {
                 self.0.on_hold()
             }
-            fn install(&self) -> Result<Option<String>, String> {
-                let done = self.0.install();
+            fn install(&self, tag: &str) -> Result<Option<String>, String> {
+                let done = self.0.install(tag);
                 *self.0.turns.borrow_mut() = vec![1];
                 done
             }
@@ -2085,8 +2171,8 @@ mod tests {
             fn on_hold(&self) -> Option<Hold> {
                 self.0.on_hold()
             }
-            fn install(&self) -> Result<Option<String>, String> {
-                self.0.install()
+            fn install(&self, tag: &str) -> Result<Option<String>, String> {
+                self.0.install(tag)
             }
             fn put_back(&self) -> Result<(), String> {
                 self.0.put_back()
@@ -2221,8 +2307,8 @@ mod tests {
             fn on_hold(&self) -> Option<Hold> {
                 self.0.on_hold()
             }
-            fn install(&self) -> Result<Option<String>, String> {
-                self.0.install()
+            fn install(&self, tag: &str) -> Result<Option<String>, String> {
+                self.0.install(tag)
             }
             fn put_back(&self) -> Result<(), String> {
                 Err("disk full".into())
@@ -2353,6 +2439,8 @@ mod tests {
         good: bool,
         /// How many turns ran when it was installed.
         cut: Cell<usize>,
+        priority: Cell<bool>,
+        applied: Cell<bool>,
         /// Unloads the agent however the test ends, then removes the folder.
         _leave: Leave,
         dir: tempfile::TempDir,
@@ -2426,7 +2514,10 @@ mod tests {
             self.mac.live(agent)
         }
         fn newer(&self) -> Result<Option<String>, String> {
-            Ok(Some("v2-alpha.999".into()))
+            Ok((!self.applied.get()).then(|| "v2-alpha.999".into()))
+        }
+        fn priority(&self, _: &str) -> Result<bool, String> {
+            Ok(self.priority.get())
         }
         fn installed(&self) -> Option<(String, String)> {
             self.mac.installed()
@@ -2434,7 +2525,7 @@ mod tests {
         fn on_hold(&self) -> Option<Hold> {
             None
         }
-        fn install(&self) -> Result<Option<String>, String> {
+        fn install(&self, _: &str) -> Result<Option<String>, String> {
             if let Live::Up(status) = self.live(&self.agent) {
                 self.cut.set(turns(&status).unwrap_or(0));
             }
@@ -2442,10 +2533,13 @@ mod tests {
             std::fs::copy(&self.new, &staged).map_err(|e| e.to_string())?;
             let staged = [(TOOL_NAME.to_string(), staged)];
             updater::install_binaries_atomically(&self.mac.dir, &staged, true)?;
-            self.newer()
+            self.applied.set(true);
+            Ok(Some("v2-alpha.999".into()))
         }
         fn put_back(&self) -> Result<(), String> {
-            self.mac.put_back()
+            self.mac.put_back()?;
+            self.applied.set(false);
+            Ok(())
         }
         fn restart(&self, agent: &Agent) -> Result<(), String> {
             self.mac.restart(agent)
@@ -2486,7 +2580,7 @@ mod tests {
     /// A throwaway agent that launchd runs on the real release `release`, on a Mac no agent
     /// lives on.
     #[cfg(target_os = "macos")]
-    fn trial_on(release: &str, good: bool) -> Trial {
+    fn trial_on(release: Option<&str>, good: bool) -> Trial {
         let agents_dir = launchd::agents_dir();
         let ours = std::fs::read_dir(&agents_dir)
             .into_iter()
@@ -2512,15 +2606,27 @@ mod tests {
             );
         };
         let target = updater::current_target().unwrap();
-        let asset = target.archive_name(release);
-        let releases = format!(
-            "https://github.com/{}/releases/download",
-            updater::DEFAULT_REPO
-        );
-        sh(&format!(
-            "curl -fsSL -o old.tgz {releases}/{release}/{asset}; mkdir old bin; tar -xzf old.tgz -C old; \
-             cp \"$(find old -name ouro-v2 -type f)\" bin/ouro-v2; cp bin/ouro-v2 before"
-        ));
+        let built = std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .map(|dir| dir.join("ouro-v2"))
+            .find(|built| built.is_file())
+            .expect("this build's ouro-v2");
+        if let Some(release) = release {
+            let asset = target.archive_name(release);
+            let releases = format!(
+                "https://github.com/{}/releases/download",
+                updater::DEFAULT_REPO
+            );
+            sh(&format!(
+                "curl -fsSL -o old.tgz {releases}/{release}/{asset}; mkdir old bin; tar -xzf old.tgz -C old; \
+                 cp \"$(find old -name ouro-v2 -type f)\" bin/ouro-v2; cp bin/ouro-v2 before"
+            ));
+        } else {
+            std::fs::create_dir(dir.join("bin")).unwrap();
+            std::fs::copy(&built, dir.join("bin/ouro-v2")).unwrap();
+            std::fs::copy(&built, dir.join("before")).unwrap();
+        }
         let root = dir.join("twin.ouro");
         std::fs::create_dir_all(root.join("psyche")).unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
@@ -2565,14 +2671,11 @@ mod tests {
                 root: root.clone(),
                 auto_update: true,
             },
-            new: std::env::current_exe()
-                .unwrap()
-                .ancestors()
-                .map(|dir| dir.join("ouro-v2"))
-                .find(|built| built.is_file())
-                .expect("this build's ouro-v2"),
+            new: built,
             good,
             cut: Cell::new(0),
+            priority: Cell::new(false),
+            applied: Cell::new(false),
             _leave: Leave(
                 launchd::Service::new(&launchd::system, &label, plist.clone()).unwrap(),
                 plist,
@@ -2584,8 +2687,86 @@ mod tests {
             .0
             .load(&launchd::system, Duration::from_secs(1), true);
         loaded.unwrap();
-        assert!(trial.comes_up(&trial.before()), "{release} starts");
+        assert!(trial.comes_up(&trial.before()), "{release:?} starts");
         trial
+    }
+
+    /// Branch binaries and stand-in priority input, not a released-updater hourly acceptance run.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "adds a synthetic LaunchAgent; disposable GitHub runner only"]
+    fn priority_busy_disposable_runner_waits_for_ordinary_then_continues_once() {
+        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        let trial = trial_on(None, true);
+        let ran = trial.agent.root.join("ran.txt");
+        let work = json!({"command": format!("echo ran >> '{}'; sleep 600", ran.display())});
+        let store = ouro_arc::ArcStore::open_bundle(&trial.agent.root).unwrap();
+        let turn = || store.turn_attempt("priority-busy").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let desc = crate::read_descriptor(&trial.agent.root).unwrap();
+                let message = json!({"message": format!("/tool shell {work}"),
+                    "trust": "family", "inbound_key": "priority-busy"});
+                let _ = ControlClient::from_descriptor(&desc).post_message("terminal", &message);
+            });
+            for _ in 0..60 {
+                if ran.exists() {
+                    break;
+                }
+                trial.pause(Duration::ZERO);
+            }
+            assert!(ran.exists(), "the synthetic turn started");
+            let before = crate::read_descriptor(&trial.agent.root)
+                .unwrap()
+                .started_at_ms;
+            let ordinary = run(&trial);
+            assert!(matches!(ordinary, Done::Waiting(_)), "{ordinary:?}");
+            assert_eq!(trial.cut.get(), 0);
+            assert_eq!(
+                crate::read_descriptor(&trial.agent.root)
+                    .unwrap()
+                    .started_at_ms,
+                before
+            );
+            assert!(
+                matches!(trial.live(&trial.agent), Live::Up(status) if turns(&status) == Some(1))
+            );
+            eprintln!("ordinary control: waiting, turn still active, no install or restart");
+
+            trial.priority.set(true);
+            let started = std::time::Instant::now();
+            let urgent = run(&trial);
+            assert!(matches!(urgent, Done::Installed { .. }), "{urgent:?}");
+            assert_eq!(trial.cut.get(), 1);
+            let restarted = crate::read_descriptor(&trial.agent.root)
+                .unwrap()
+                .started_at_ms;
+            assert!(restarted > before);
+            eprintln!(
+                "priority next check: {urgent:?}; elapsed {:?}",
+                started.elapsed()
+            );
+            assert_eq!(run(&trial), Done::UpToDate);
+            assert_eq!(
+                crate::read_descriptor(&trial.agent.root)
+                    .unwrap()
+                    .started_at_ms,
+                restarted
+            );
+        });
+        for _ in 0..60 {
+            if turn().is_some_and(|t| t.status == ouro_arc::TurnStatus::Completed) {
+                break;
+            }
+            trial.pause(Duration::ZERO);
+        }
+        let end = turn().unwrap();
+        assert_eq!(end.status, ouro_arc::TurnStatus::Completed, "{end:?}");
+        assert_eq!(end.attempts, 2, "{end:?}");
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
+        eprintln!(
+            "continuation: one completed turn, two attempts, one side effect; repeated check did not restart"
+        );
     }
 
     /// Run it on a Mac no agent lives on, since it adds a LaunchAgent:
@@ -2594,7 +2775,7 @@ mod tests {
     #[test]
     #[ignore = "downloads a release and adds a LaunchAgent"]
     fn a_never_idle_agent_on_a_real_mac_is_updated_and_its_turn_finishes_once() {
-        let trial = trial_on("v2-2.0.7", true);
+        let trial = trial_on(Some("v2-2.0.7"), true);
         let ran = trial.agent.root.join("ran.txt");
         let work = json!({"command": format!("echo ran >> '{}'; sleep 600", ran.display())});
         let store = ouro_arc::ArcStore::open_bundle(&trial.agent.root).unwrap();
@@ -2643,7 +2824,7 @@ mod tests {
     #[test]
     #[ignore = "downloads a release and adds a LaunchAgent"]
     fn a_failed_update_goes_back_to_v2_alpha_74_on_the_same_database() {
-        let trial = trial_on("v2-alpha.74", false);
+        let trial = trial_on(Some("v2-alpha.74"), false);
         let (root, before) = (trial.agent.root.clone(), trial.before());
         let up = |binary: &Path| trial.comes_up(binary);
         trial.use_it("before");
@@ -2666,7 +2847,7 @@ mod tests {
             }
         };
         // This build opens it again: the rows v2-alpha.74 added are this machine's.
-        trial.install().unwrap();
+        trial.install("v2-alpha.999").unwrap();
         trial.restart(&trial.agent).unwrap();
         assert!(up(&trial.new), "this build runs again");
         trial.use_it("forward");
