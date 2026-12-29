@@ -1,1 +1,1 @@
-`ouro connect a2a` now stops instead of silently losing a saved address when the agent's vault cannot be read. An explicitly supplied public URL can still be used, with a warning if the saved host and port cannot be read.
+`ouro connect a2a` no longer drops an agent's saved address when its vault can't be read. It stops, says why and changes nothing. To go on without the vault, give all of `--host`, `--port` and `--public-url`.
