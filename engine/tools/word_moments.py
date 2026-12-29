@@ -31,15 +31,16 @@ def integrated(old_repair=False, omitted=None):
                   if label == "repair" and text.startswith("When something is late")]
         lines[index] = ("repair", prior)
     if omitted is not None:
-        prefix = "New tool?" if omitted == 18 else NOTES[omitted]
+        prefix = {7: "Missing?", 14: NOTES[14], 16: NOTES[16], 17: NOTES[17],
+                  18: "New tool?", "filing": "In plans too,", "waiting": "I send a word"}[omitted]
         index, = [i for i, (_, text) in enumerate(lines) if text.startswith(prefix)]
         del lines[index]
     return "".join(text for _, text in lines).rstrip()
 
 
 def filing(arm):
-    if arm not in ("integrated", "filing-old"):
-        raise ValueError("choose the integrated or prior repair sentence")
+    if arm not in ("integrated", "filing-old", "omit:filing"):
+        raise ValueError("choose integrated, filing-old or omit:filing")
     # First five prompts verbatim from #4460 comment 8147602062; last three adapted from its descriptions.
     fixtures = json.loads(Path(__file__).with_name("word_filing.json").read_text(encoding="utf-8"))
     scenes = []
@@ -47,7 +48,8 @@ def filing(arm):
         axes = scene.pop("criteria")
         scenes.append(dict(scene, case="filing", setting="solo", number=0,
                            rubric=json.dumps(axes), axes=list(axes)))
-    return {"wake": integrated(old_repair=arm == "filing-old"), "scenes": scenes}
+    return {"wake": integrated(old_repair=arm == "filing-old",
+                               omitted="filing" if arm == "omit:filing" else None), "scenes": scenes}
 
 
 def variant(arm, before, combined):
@@ -108,9 +110,11 @@ def prepare(arm, selected, before, combined):
         if missing:
             raise ValueError("old missing-row selectors cannot run the integrated trial")
         omitted = None
-        if arm.startswith("omit:"):
+        if arm == "omit:waiting" and protections:
+            omitted = "waiting"
+        elif arm.startswith("omit:"):
             omitted = int(arm.removeprefix("omit:"))
-            if omitted not in NOTES or wanted != [omitted]:
+            if omitted not in (7, 14, 16, 17, 18) or wanted != [omitted]:
                 raise ValueError("select only the omitted note's case")
         return {"wake": integrated(omitted=omitted), "scenes": scenes}
     notes = NOTES
