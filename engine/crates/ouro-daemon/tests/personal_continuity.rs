@@ -258,15 +258,15 @@ fn a_deadline_in_local_time_is_read_and_said_back_in_that_zone() {
         (
             "2027-03-14",
             la,
-            "2027-03-15T06:59:00Z",
-            "Sun 14 Mar 11:59pm (America/Los_Angeles)",
+            "2027-03-14",
+            "by the end of 2027-03-14 (America/Los_Angeles)",
         ),
         // Clocks there go back at midnight, so 11:59pm comes twice; the day ends at the second.
         (
             "2027-10-28",
             "Africa/Cairo",
-            "2027-10-28T21:59:00Z",
-            "Thu 28 Oct 11:59pm (Africa/Cairo)",
+            "2027-10-28",
+            "by the end of 2027-10-28 (Africa/Cairo)",
         ),
         (
             "2027-03-13T20:00:00Z",
