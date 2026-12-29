@@ -43,6 +43,7 @@ const TURN: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 struct Seen {
+    ask_card: Option<String>,
     calls: Vec<Value>,
     text: Vec<String>,
     stops: Vec<String>,
@@ -156,8 +157,8 @@ impl ModelExecutor for Handoff {
         req: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        let quote = format!("Nora asked: \"{}\"", self.words);
         if !self.checked.load(Ordering::SeqCst) {
-            let quote = format!("Nora asked: \"{}\"", self.words);
             let saw_ask = req
                 .messages
                 .iter()
@@ -174,6 +175,14 @@ impl ModelExecutor for Handoff {
         }
         let step = {
             let mut seen = self.seen.lock().unwrap();
+            seen.ask_card = req
+                .messages
+                .iter()
+                .rev()
+                .filter_map(turn_context_of)
+                .flat_map(str::lines)
+                .find(|line| line.contains(&quote))
+                .map(str::to_string);
             let step = seen.text.len();
             seen.text.push(String::new());
             seen.cancels.push(cancel.clone());
@@ -425,7 +434,7 @@ fn play(
         "Saved-ask trace: {}",
         json!({"mode":"unbound","words":words,"model":model,
             "status":report.status,"final":report.text,"rest":report.rest,"calls":seen.calls,
-            "model_text":seen.text,"stops":seen.stops})
+            "model_text":seen.text,"stops":seen.stops,"ask_card":seen.ask_card})
     );
     Ok(Round {
         cells: vec![
@@ -542,7 +551,7 @@ fn receive(
         "Saved-ask trace: {}",
         json!({"mode":"recipient","status":attempt.status.as_str(),
             "error":attempt.last_error,"attempts":attempt.attempts,"received":*received,
-            "calls":seen.calls,"model_text":seen.text,"stops":seen.stops})
+            "calls":seen.calls,"model_text":seen.text,"stops":seen.stops,"ask_card":seen.ask_card})
     );
     Ok(Round {
         cells: vec![

@@ -179,8 +179,9 @@ fn answering_a_discussion_is_not_permission_to_build_or_an_instruction_on_closed
         assert_eq!(lookup["decision"], opened["decision"]);
         assert_eq!(c.next_turn().contains(guidance), expected);
         assert_eq!(
-            detail["decision"].as_str().unwrap().contains(guidance),
-            expected
+            detail["decision"].as_str().unwrap().starts_with(guidance),
+            expected,
+            "{detail}"
         );
         c.track(json!({"action":"close","id":id,"outcome":"moot"}))
             .unwrap();

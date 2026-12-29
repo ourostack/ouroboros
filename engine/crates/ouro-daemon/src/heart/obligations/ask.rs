@@ -247,8 +247,9 @@ impl Ask {
                 .last()
                 .is_some_and(|d| d.state == State::Talking)
         {
-            line.push_str(
-                "; Answer the question or talk it through; don't start the proposed work.",
+            line = format!(
+                "Answer the question or talk it through; don't start the proposed work. \
+                 A go is needed to build, not to answer. Don't rest just because no work is approved. {line}"
             );
         }
         json!({"state":state,"covers":covers,"decision":line})
