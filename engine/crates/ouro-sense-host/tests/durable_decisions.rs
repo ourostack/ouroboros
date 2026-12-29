@@ -419,6 +419,8 @@ impl ModelExecutor for ShipModel {
 #[derive(Default)]
 struct DeployTool {
     runs: AtomicUsize,
+    /// A run that has this goes on only once it hears from it.
+    hold: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 impl ToolExecutor for DeployTool {
@@ -434,6 +436,10 @@ impl ToolExecutor for DeployTool {
             return ToolOutcome::error("refused: not approved");
         }
         let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        let hold = self.hold.lock().unwrap().take();
+        if let Some(go) = hold {
+            go.recv().unwrap();
+        }
         let release = call.input["release"].as_str().unwrap_or("unknown");
         ToolOutcome::ok(format!("deployed {release}, run {run}"))
     }
@@ -2428,7 +2434,7 @@ fn an_approval_nobody_will_take_further_is_closed_and_every_other_one_stays_open
     for (id, expected) in [
         ("unanswered", OPEN),
         ("expired", (false, Some(Expired))),
-        ("answered-elsewhere", OPEN),
+        ("answered-elsewhere", (false, Some(InterruptedUnknown))),
         ("expiring-dead", (false, Some(Expired))),
         ("expiring-elsewhere", OPEN),
         ("allowed", (false, Some(Cancelled))),
@@ -2508,6 +2514,90 @@ fn an_approval_whose_answer_waits_for_another_try_stays_open() {
         (false, Some(ApprovalDisposition::Cancelled))
     );
     stop(rig, client);
+}
+
+#[test]
+fn an_approval_at_work_through_another_door_stays_open_past_its_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let sessions = dir.path().join("sessions");
+    let runner = DiskCoreRunner::new(
+        store,
+        sessions,
+        tool.clone(),
+        clock.clone(),
+        ResumeCrash::None,
+    );
+    let rig = host_on(dir.path(), &clock, runner.clone());
+    let (client, _rec) = connected(&rig);
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    let cp = rig.store.list_approvals(None).unwrap().remove(0);
+
+    let (go, hold) = mpsc::channel();
+    *tool.hold.lock().unwrap() = Some(hold);
+    let decision = ApprovalDecision {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+        sender: None,
+        group: None,
+        reply_to: None,
+    };
+    let session = cp.session_id.clone();
+    let door = std::thread::spawn(move || runner.resume(&session, &decision, &CancelToken::new()));
+    wait_for("the approved step to begin", || {
+        tool.runs.load(Ordering::SeqCst) == 1
+    });
+    clock.advance(1_000_000);
+    let mut elsewhere = dm("m2", "hello");
+    elsewhere.conversation_id = "c2".into();
+    client.send_inbound(&elsewhere).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    let read = |id: &str| {
+        rig.store
+            .get_approval_checkpoint_and_disposition(id)
+            .unwrap()
+    };
+    let (open, came_of_it) = read(&cp.id);
+    assert!(open.is_some());
+    assert_eq!(came_of_it, None);
+
+    go.send(()).unwrap();
+    let said = door.join().unwrap();
+    assert_eq!(said, TurnReply::Text("Shipped: deployed v7, run 1".into()));
+    assert_eq!(read(&cp.id), (None, Some(ApprovalDisposition::Executed)));
+    stop(rig, client);
+}
+
+#[test]
+fn an_approval_answered_as_the_daemon_stops_waits_for_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let mut runner = approval_runner();
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(|_| TurnReply::Deferred);
+    let first = host_on(dir.path(), &clock, runner);
+    let (client, _rec) = connected(&first);
+    let asked = stored_approval("cp1", ApprovalStage::Pending, START_MS + 900_000);
+    first.store.put(&asked).unwrap();
+    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    client.send_inbound(&dm("m2", "1")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    assert_eq!(turn(&first, "m2").0, TurnStatus::Pending);
+    assert_eq!(first.store.list_approvals(None).unwrap().len(), 1);
+    stop(first, client);
+
+    let second = host_on(dir.path(), &clock, approval_runner());
+    let (client, rec) = connected(&second);
+    wait_for("the answer to be acted on", || {
+        turn(&second, "m2").0 == TurnStatus::Completed
+    });
+    assert_eq!(rec.texts(), ["approved=true"]);
+    stop(second, client);
 }
 
 fn host_on_with_attempts(
