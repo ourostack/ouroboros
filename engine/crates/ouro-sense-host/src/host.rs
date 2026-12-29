@@ -1134,12 +1134,16 @@ impl Host {
             Ok(false) => {}
             Err(e) => return self.stop_unread(ctx, &e),
         }
-        // A clean start is told what they wrote, which no attempt got as far as reading.
-        self.read_files(ctx.job);
-        ctx.asked = written(&ctx.job.params);
-        for note in ctx.job.file_notes() {
-            ctx.asked.push('\n');
-            ctx.asked.push_str(&note);
+        // A clean start is told what they wrote, which no attempt got as far as reading. An
+        // earlier attempt leaves the files alone: reading one that isn't ready asks for it in a
+        // follow-up message, which would then answer beside the next attempt.
+        if ctx.attempt >= self.inner.config.max_turn_attempts {
+            self.read_files(ctx.job);
+            ctx.asked = written(&ctx.job.params);
+            for note in ctx.job.file_notes() {
+                ctx.asked.push('\n');
+                ctx.asked.push_str(&note);
+            }
         }
         let detail = format!("failed to read this turn's decision: {e}");
         self.on_failure(ctx, true, false, &detail)
