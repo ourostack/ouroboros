@@ -80,7 +80,7 @@ pub use owed::{
 
 #[path = "side.rs"]
 mod side;
-pub use side::{BRIEF, HANDED_BACK};
+pub use side::{BACK, BRIEF, HANDED_BACK};
 
 use decisions::{
     ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, ResumedDisposition,
@@ -252,6 +252,13 @@ impl Job {
         let one = self.params.content_blocks.as_slice();
         matches!(one, [ContentBlock::Text { text }] if control::classify(text).is_some())
             && self.params.attachments.is_empty()
+    }
+
+    /// Whether it answers an approval card, which only the copy that asked can act on.
+    fn answers_card(&self) -> bool {
+        let blocks = &self.params.content_blocks;
+        matches!(self.bound_approval, IngressApprovalContext::Open(_))
+            || (blocks.iter()).any(|b| matches!(b, ContentBlock::ApprovalAnswer { .. }))
     }
 
     /// Whether the running turn can take it now: it steers, and its files are read.
@@ -2418,9 +2425,15 @@ impl Host {
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
             return;
         }
+        self.inner.queued.fetch_add(1, Ordering::SeqCst);
+        if self.answered_retry(&job) {
+            self.mark_peer_answer(&job.key);
+            self.complete_elsewhere(&job.key);
+            self.release(&job.key);
+            return;
+        }
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let transport = job.params.transport.clone();
-        self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
         let owed = (self.owes_a_word(&job, &ck)).then(|| (job.clone(), self.side_told(&job)));
@@ -3264,6 +3277,11 @@ impl Host {
         {
             return;
         }
+        // Teams can buffer the start of a stream before it shows any words.
+        if !stream.shown && self.answered_batch(ctx.job) {
+            self.end_stream(ctx, stream.id.take());
+            return;
+        }
         let kind = if stream.id.is_none() {
             if let Some(typing) = group_typing {
                 self.typing(ctx.link, &ctx.job.params, TypingState::Start);
@@ -3276,7 +3294,8 @@ impl Host {
         };
         // Streamed pieces are display only: the journaled final carries the whole text.
         let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
-        if sent.is_ok() {
+        if let Ok(receipt) = sent {
+            stream.shown |= !receipt.external_message_id.is_empty();
             self.note_writing(ctx.job, true, true);
         }
     }
@@ -3293,6 +3312,10 @@ impl Host {
         self.note_writing(ctx.job, false, false);
         let shows = &ctx.link.capabilities;
         if !shows.typing || !shows.streaming_edits {
+            return;
+        }
+        if !stream.shown && self.answered_batch(ctx.job) {
+            self.end_stream(ctx, std::mem::take(stream).id);
             return;
         }
         let said = std::mem::take(stream);
@@ -3317,6 +3340,14 @@ impl Host {
             if group_typing.is_none() {
                 self.typing(ctx.link, p, TypingState::Start);
             }
+        }
+    }
+
+    /// Ends a stream another copy's answer made needless. Its sense may still hold words it
+    /// couldn't show yet, and would show them later.
+    fn end_stream(&self, ctx: &Ctx<'_>, stream_id: Option<String>) {
+        if stream_id.is_some() {
+            let _ = self.send_outbound_unjournaled(ctx, OutboundKind::StreamFinal, stream_id, "");
         }
     }
 
@@ -3475,12 +3506,13 @@ impl Host {
             }
             TurnReply::Silent | TurnReply::Sent => {
                 if let (Some(id), Some(started)) = (stream_id, stream) {
+                    let peer_answered = !started.shown && self.answered_batch(ctx.job);
                     // Finish the display only. A failed edit must never resend it as a message.
                     let _ = self.send_outbound_unjournaled(
                         ctx,
                         OutboundKind::StreamFinal,
                         Some(id),
-                        &started.buffer,
+                        if peer_answered { "" } else { &started.buffer },
                     );
                 }
                 if sent {
@@ -3498,6 +3530,7 @@ impl Host {
             }
             TurnReply::NeedsApproval(prompt) => {
                 if ctx.sent == 0 && self.answered_elsewhere(ctx.job) {
+                    self.end_stream(ctx, stream_id);
                     return true;
                 }
                 let ui = approval_card(&prompt, &self.asked_arguments(&prompt));
@@ -5029,6 +5062,7 @@ impl Host {
     ) -> bool {
         ctx.sent += 1;
         if ctx.sent == 1 && self.answered_elsewhere(ctx.job) {
+            self.end_stream(ctx, stream_id);
             return true;
         }
         let key = answer_key(&ctx.job.key, ctx.sent);
@@ -7336,6 +7370,7 @@ struct Ctx<'a> {
 struct StreamState {
     id: Option<String>,
     buffer: String,
+    shown: bool,
 }
 
 /// The stream a turn's next message is written in. Each one closed before the turn's last took a

@@ -31,6 +31,10 @@ pub const REPLY_UNCONFIRMED: &str = "the reply was sent and may not have arrived
 /// same message and the copies settle between them which one answers.
 pub const HEARD_BY_EVERY_COPY: [&str; 2] = ["imessage", "mail"];
 
+/// Senses that bring each message to one machine, whose copy answers it, though a retry can bring it
+/// to another: that copy answers too unless this one's answer is known to have arrived.
+pub const ANSWERED_WHERE_IT_LANDS: [&str; 2] = ["teams", "a2a"];
+
 /// The flag that marks a failed turn as settled by an answer from its recovery turn.
 pub(crate) fn settled_flag(inbound_key: &str) -> String {
     format!("owed-settled:{inbound_key}")
@@ -100,9 +104,9 @@ impl OwedChat {
     }
 }
 
-/// Every turn received since `?1`, with what decides whether it is owed or answers what is.
-const OWED_SQL: &str = "\
-WITH turns AS (
+/// Both owed messages and copies' notes need the delivery of the turn the message joined.
+pub(crate) const TURNS_WITH_ANSWERER: &str = "\
+WITH turns AS NOT MATERIALIZED (
   -- The flag is sought by its name (see `joined_flag`): a join would walk every one for each turn.
   SELECT t.*, CASE WHEN t.attempts = 0 THEN coalesce(
       (SELECT substr(f.name, length('joined:' || t.inbound_key) + 2) FROM control_flags f
@@ -110,21 +114,30 @@ WITH turns AS (
        AND f.name < 'joined:' || t.inbound_key || char(11)),
       t.inbound_key) ELSE t.inbound_key END AS answerer
   FROM turn_attempts t
-),
-chat AS (
-  SELECT i.seq, i.idempotency_key AS k, i.transport AS tr,
-         json_extract(i.payload, '$.params.conversation_id') AS conv,
-         i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
-         EXISTS (SELECT 1 FROM control_flags f
-                 WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
-         EXISTS (SELECT 1 FROM side_effect_journal j
+)";
+
+/// Whether a part of the answer of the turn `t` (see [`TURNS_WITH_ANSWERER`]) may not have arrived.
+pub(crate) const LOST: &str = "\
+EXISTS (SELECT 1 FROM side_effect_journal j
                  WHERE j.idempotency_key > 'out:' || t.answerer || ':'
                  AND j.idempotency_key < 'out:' || t.answerer || ';'
                  AND j.status = 'unknown'
                  -- A stream that could not be finished is sent again whole, under its own key.
                  AND NOT EXISTS (SELECT 1 FROM side_effect_journal w
                                  WHERE w.idempotency_key = j.idempotency_key || ':whole'
-                                 AND (w.receipt IS NOT NULL OR w.status = 'attempted'))) AS lost,
+                                 AND (w.receipt IS NOT NULL OR w.status = 'attempted')))";
+
+/// Every turn received since `?1`, with what decides whether it is owed or answers what is.
+fn owed_sql() -> String {
+    format!(
+        "{TURNS_WITH_ANSWERER},
+chat AS (
+  SELECT i.seq, i.idempotency_key AS k, i.transport AS tr,
+         json_extract(i.payload, '$.params.conversation_id') AS conv,
+         i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
+         EXISTS (SELECT 1 FROM control_flags f
+                 WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
+         {LOST} AS lost,
          EXISTS (SELECT 1 FROM side_effect_journal j
                  WHERE j.idempotency_key > 'out:' || t.answerer || ':'
                  AND j.idempotency_key < 'out:' || t.answerer || ';'
@@ -136,6 +149,9 @@ chat AS (
   WHERE i.received_at_ms >= ?1
   AND NOT EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'turn-refused:' || i.idempotency_key AND f.value = 1)
+  -- Another copy answered it, but may not have seen what this chat was owed before it.
+  AND NOT EXISTS (SELECT 1 FROM control_flags f
+                  WHERE f.name = 'peer-answered:' || i.idempotency_key AND f.value = 1)
   -- A stopped approval answer is neither owed nor an answer to earlier debt.
   -- The stop belongs to this inbound, not to every message sharing its answerer.
   AND NOT EXISTS (SELECT 1 FROM side_effect_payloads p
@@ -158,7 +174,9 @@ WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
   AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
   AND NOT c.settled AND (c.lost OR NOT c.replied)
   AND c.seq > coalesce(a.s, 0)
-ORDER BY c.seq";
+ORDER BY c.seq"
+    )
+}
 
 impl ArcStore {
     /// The chats with owed messages among turns received since `since_ms`, in the order their
@@ -178,7 +196,7 @@ impl ArcStore {
         let since = to_i64(since_ms, "since_ms")?;
         let elsewhere = self.elsewhere();
         self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(OWED_SQL)?;
+            let mut stmt = tx.conn().prepare(&owed_sql())?;
             let rows = stmt
                 .query_map(params![since, REPLY_UNCONFIRMED], |r| {
                     Ok((
@@ -301,6 +319,13 @@ impl ArcStore {
         self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)
     }
 
+    /// Another copy answered this message, whatever became of it here. That answer settles
+    /// nothing else in the chat, and is never told on as this copy's own
+    /// ([`crate::RecentTurn::state`]).
+    pub fn mark_answered_elsewhere(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("peer-answered:{inbound_key}"), true, now_ms)
+    }
+
     /// Marks the failed turn `inbound_key` as settled by its recovery turn's answer.
     pub fn settle_owed(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&settled_flag(inbound_key), true, now_ms)
@@ -326,6 +351,7 @@ impl ArcStore {
                  (name > 'joined:' AND name < 'joined;') \
                  OR (name > 'owed-settled:' AND name < 'owed-settled;') \
                  OR (name > 'unanswered:' AND name < 'unanswered;') \
+                 OR (name > 'peer-answered:' AND name < 'peer-answered;') \
                  OR (name > 'unsent:' AND name < 'unsent;'))",
                 params![before],
             )?)
@@ -366,7 +392,7 @@ mod tests {
             store.set_flag(&flag, true, 1_000).unwrap();
         }
         let conn = store.lock_conn();
-        let mut stmt = conn.prepare(OWED_SQL).unwrap();
+        let mut stmt = conn.prepare(&owed_sql()).unwrap();
         let mut rows = stmt.query(params![0, REPLY_UNCONFIRMED]).unwrap();
         assert!(rows.next().unwrap().is_none(), "nothing failed");
         drop(rows);

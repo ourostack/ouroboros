@@ -10,7 +10,7 @@ use crate::backoff::{
 };
 use crate::error::{ArcError, Result};
 use crate::machine::remembered;
-use crate::owed::{joined_flag, waited_flag};
+use crate::owed::{LOST, TURNS_WITH_ANSWERER, joined_flag, waited_flag};
 use crate::store::{ArcStore, Tx};
 use crate::util::{day_from_ms, from_i64, to_i64};
 use rusqlite::{OptionalExtension, params, params_from_iter};
@@ -147,8 +147,8 @@ pub struct RecentTurn {
     /// `{transport}:{conversation_id}`, or the session of a turn no chat started.
     pub chat: String,
     pub started_ms: Option<u64>,
-    /// `done` (answered, or rightly left without an answer), `running`, `queued` (never started)
-    /// or `open` (it failed and may be tried again).
+    /// `done` (answered, or rightly left without an answer), `running`, `queued` (never started),
+    /// `open` (it failed and may be tried again) or `elsewhere` (left to another copy's answer).
     pub state: String,
     /// How far it has come: it grows with each saved step and whenever a tool or the model gets
     /// on, so a turn that hangs is one whose trail stands still. Here, only the saved steps of a
@@ -165,17 +165,24 @@ pub struct RecentTurn {
     /// ([`ArcStore::mark_unsent`]), `None` when it gave none or its build doesn't say.
     #[serde(default)]
     pub went_out: Option<bool>,
+    /// Whether an answer of its arrived as far as this copy knows: `false` when any part may be
+    /// lost, none has a receipt yet, its sender had no way to get one, or nobody took the message
+    /// up. `None` when it gave none or its build doesn't say.
+    #[serde(default)]
+    pub arrived: Option<bool>,
 }
 
 fn recent_turns_sql() -> String {
     let answered = crate::owed::answered_sql("i.idempotency_key");
     format!(
-        "\
+        "{TURNS_WITH_ANSWERER}
 SELECT i.idempotency_key,
        coalesce(i.transport || ':' || json_extract(i.payload, '$.params.conversation_id'),
                 json_extract(i.payload, '$.session'), ''),
        t.last_started_ms,
        CASE
+         WHEN EXISTS (SELECT 1 FROM control_flags WHERE name = 'peer-answered:' || t.inbound_key AND value = 1)
+           THEN 'elsewhere'
          WHEN (t.status = 'completed' AND t.last_error IS NULL) OR {answered}
            OR EXISTS (SELECT 1 FROM control_flags WHERE name = 'turn-refused:' || t.inbound_key AND value = 1)
            THEN 'done'
@@ -189,9 +196,34 @@ SELECT i.idempotency_key,
                         AND EXISTS (SELECT 1 FROM control_flags f
                                     WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
         FROM side_effect_journal j
-        WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
-        AND j.idempotency_key < 'out:' || i.idempotency_key || ';')
-FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+        WHERE j.idempotency_key > 'out:' || t.answerer || ':'
+        AND j.idempotency_key < 'out:' || t.answerer || ';'),
+       CASE
+         -- A stranger here may be known to another copy.
+         WHEN EXISTS (SELECT 1 FROM side_effect_journal WHERE idempotency_key = 'stranger:' || t.inbound_key)
+           THEN 0
+         -- A side turn took it, and it came in again under this key: unfinished, failed or lost
+         -- there, or the side turn's words may be lost, which a later answer needn't make up for.
+         WHEN EXISTS (SELECT 1 FROM turns b WHERE b.inbound_key = 'back:' || t.inbound_key
+                      AND (b.status <> 'completed' OR b.last_error IS NOT NULL
+                           OR EXISTS (SELECT 1 FROM side_effect_journal j
+                                      WHERE j.idempotency_key > 'out:' || b.answerer || ':'
+                                      AND j.idempotency_key < 'out:' || b.answerer || ';'
+                                      AND j.receipt IS NULL)
+                           OR EXISTS (SELECT 1 FROM inbound_journal o JOIN side_effect_journal j
+                                      ON j.idempotency_key = json_extract(o.payload, '$.side_turn')
+                                      WHERE o.idempotency_key = b.inbound_key
+                                      AND j.receipt IS NULL AND j.status <> 'cleared')))
+           THEN 0
+         -- sense-a2a had no address for its sender, and sent nothing.
+         ELSE (SELECT NOT {LOST} AND max(j.receipt IS NOT NULL
+                 AND coalesce(json_extract(j.receipt, '$.external_message_id'), '') NOT LIKE 'a2a-no-reply:%')
+               FROM side_effect_journal j
+               WHERE j.idempotency_key > 'out:' || t.answerer || ':'
+               AND j.idempotency_key < 'out:' || t.answerer || ';'
+               HAVING count(*) > 0)
+       END
+FROM inbound_journal i JOIN turns t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms >= ?1
 ORDER BY i.seq DESC LIMIT ?2"
     )
@@ -514,6 +546,7 @@ impl ArcStore {
                     call: 0,
                     limit_ms: 0,
                     went_out: r.get(5)?,
+                    arrived: r.get(6)?,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)

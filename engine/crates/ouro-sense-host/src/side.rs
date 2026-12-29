@@ -63,7 +63,7 @@ pub const HANDED_BACK: [&str; 2] = [
 pub const BRIEF: &str = "[You are answering beside yourself.";
 
 /// Starts the journal key of a message a side turn took, followed by the message's own.
-const BACK: &str = "back:";
+pub const BACK: &str = "back:";
 
 /// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
@@ -431,6 +431,10 @@ impl Host {
         {
             return;
         }
+        self.on_conv(ck, |conv| {
+            let waiting = &mut conv.unheard.waiting;
+            waiting.retain(|(_, job)| !self.answered_retry(job));
+        });
         let due = self.on_conv(ck, |conv| {
             let mailbox = conv.turn.mailbox.as_ref();
             if mailbox.is_some_and(|m| m.token.waits()) {
@@ -514,6 +518,9 @@ impl Host {
             in_reply_to: to.as_ref().and_then(|to| to.in_reply_to.as_deref()),
             key: &errand.key,
         };
+        if errand.jobs.iter().all(|job| self.answered_retry(job)) {
+            return "overtaken";
+        }
         let runner = &self.inner.runner;
         match runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed) {
             Ok(()) => "said",

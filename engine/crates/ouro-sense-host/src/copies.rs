@@ -1,7 +1,10 @@
 //! Messages that reach the agent on more than one machine.
 //!
-//! Most senses deliver a message to one machine, and the copy of the agent there answers it. The
-//! senses in [`HEARD_BY_EVERY_COPY`] read an account that several machines can be signed in to,
+//! Most senses deliver a message to one machine, and the copy of the agent there answers it.
+//! A Teams or A2A retry can reach another machine. It checks for an answer, but never waits
+//! for one: the other copies may never get the message.
+//!
+//! The senses in [`HEARD_BY_EVERY_COPY`] read an account that several machines can be signed in to,
 //! so every copy hears the same message. Those are held here until this copy knows it is the one
 //! to answer: at once when it is alone or first in line, later when the copies ahead of it stay
 //! silent, never when another copy has answered.
@@ -11,7 +14,7 @@
 //! had failed to answer.
 
 use super::*;
-use ouro_arc::HEARD_BY_EVERY_COPY;
+use ouro_arc::{ANSWERED_WHERE_IT_LANDS, HEARD_BY_EVERY_COPY};
 
 /// How often held messages are judged again.
 const JUDGE_EVERY: Duration = Duration::from_secs(2);
@@ -42,6 +45,11 @@ pub trait Copies: Send + Sync {
     }
     /// Whether another copy did the work `key`.
     fn done(&self, key: &str) -> bool;
+    /// Whether a repeat can be left unanswered: another copy's answer arrived, or it chose to
+    /// give none. An answer that may be lost doesn't count.
+    fn answered(&self, key: &str) -> bool {
+        self.done(key)
+    }
     /// Whether another copy gave an answer to the message `key`: `Done` when it did, `Wait` while
     /// its note can't be known yet, else `Act`.
     fn given(&self, key: &str) -> Say;
@@ -58,6 +66,68 @@ impl Host {
     /// Tells this host about the agent's other copies.
     pub fn set_copies(&self, copies: Arc<dyn Copies>) {
         let _ = self.inner.copies.set(copies);
+    }
+
+    /// A retry needs no turn if a note already read settles this exact message. A replay
+    /// of owed messages has its own check in `judge`: it can answer a whole chat.
+    pub(super) fn answered_retry(&self, job: &Job) -> bool {
+        // A card and a pause belong to one machine: no other copy can answer them for it.
+        if !ANSWERED_WHERE_IT_LANDS.contains(&job.sense_id.as_str())
+            || owed::is_owed_replay(&job.key)
+            || job.is_handed()
+            || job.is_control()
+            || job.answers_card()
+        {
+            return false;
+        }
+        let key = job.key.strip_prefix(side::BACK).unwrap_or(&job.key);
+        self.inner.copies.get().is_some_and(|c| c.answered(key))
+    }
+
+    /// A reply can also answer newer messages that joined this turn.
+    pub(super) fn answered_batch(&self, job: &Job) -> bool {
+        if !self.answered_retry(job) {
+            return false;
+        }
+        let chat = conv_key(&job.params.transport, &job.params.conversation_id);
+        self.on_conv(&chat, |conv| {
+            conv.turn.key == job.key && conv.turn.read().all(|other| self.answered_retry(other))
+        }) == Some(true)
+    }
+
+    pub(super) fn complete_elsewhere(&self, key: &str) {
+        if let Err(error) = self.inner.store.complete_turn(key) {
+            self.alert("turn_recovery_failed", key, &error.to_string());
+            return;
+        }
+        self.note_answer_elsewhere(key);
+    }
+
+    /// Keeps every message `job`'s turn read from counting as answered by this copy.
+    fn mark_batch(&self, job: &Job) {
+        let chat = conv_key(&job.params.transport, &job.params.conversation_id);
+        let joined = self.on_conv(&chat, |conv| {
+            let read = conv.turn.read();
+            read.map(|other| other.key.clone()).collect::<Vec<_>>()
+        });
+        self.mark_peer_answer(&job.key);
+        for key in joined.unwrap_or_default() {
+            self.mark_peer_answer(&key);
+        }
+    }
+
+    pub(super) fn mark_peer_answer(&self, key: &str) {
+        if let Err(error) = self.inner.store.mark_answered_elsewhere(key, self.now()) {
+            self.alert("owed_settle_failed", key, &error.to_string());
+        }
+    }
+
+    fn note_answer_elsewhere(&self, key: &str) {
+        self.emit(
+            "answered_by_another_copy",
+            Level::Info,
+            &[("key", json!(key))],
+        );
     }
 
     /// Admits a job now, or holds it while another copy may be the one to answer it.
@@ -119,12 +189,10 @@ impl Host {
                 if say == Say::Act {
                     self.start(job.clone());
                 } else {
-                    let _ = self.inner.store.complete_turn(&job.key);
-                    self.emit(
-                        "answered_by_another_copy",
-                        Level::Info,
-                        &[("key", json!(job.key))],
-                    );
+                    if ANSWERED_WHERE_IT_LANDS.contains(&job.sense_id.as_str()) {
+                        self.mark_peer_answer(&job.key);
+                    }
+                    self.complete_elsewhere(&job.key);
                 }
                 lock(&self.inner.held).retain(|held| held.key != job.key);
             }
@@ -146,7 +214,10 @@ impl Host {
             .owed_in_chat(&p.transport, &p.conversation_id, since);
         if let Ok(mut owed) = owed {
             owed.retain(|m| {
-                let done = copies.done(&m.inbound_key);
+                let done = match ANSWERED_WHERE_IT_LANDS.contains(&job.sense_id.as_str()) {
+                    true => copies.answered(&m.inbound_key),
+                    false => copies.done(&m.inbound_key),
+                };
                 if done {
                     let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
                 }
@@ -184,11 +255,7 @@ impl Host {
                 let _ = store.quarantine_side_effect(key, self.now());
             }
             let _ = store.settle_owed(turn, self.now());
-            self.emit(
-                "answered_by_another_copy",
-                Level::Info,
-                &[("key", json!(turn))],
-            );
+            self.note_answer_elsewhere(turn);
         }
         say
     }
@@ -199,6 +266,11 @@ impl Host {
     /// answer is held until the others have said, and no longer than [`HELD_BACK`]. A wrong guess
     /// makes an answer late or double, never lost.
     pub(super) fn answered_elsewhere(&self, job: &Job) -> bool {
+        if self.answered_batch(job) {
+            self.mark_batch(job);
+            self.note_answer_elsewhere(&job.key);
+            return true;
+        }
         let Some(copies) = self.inner.copies.get().filter(|copies| {
             HEARD_BY_EVERY_COPY.contains(&job.sense_id.as_str())
                 && !owed::is_owed_replay(&job.key)
@@ -212,11 +284,7 @@ impl Host {
         let began = self.now();
         loop {
             if copies.done(&job.key) {
-                self.emit(
-                    "answered_by_another_copy",
-                    Level::Info,
-                    &[("key", json!(job.key))],
-                );
+                self.note_answer_elsewhere(&job.key);
                 return true;
             }
             if self.now().saturating_sub(began) >= HELD_BACK
