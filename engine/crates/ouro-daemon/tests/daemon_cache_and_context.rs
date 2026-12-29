@@ -718,6 +718,12 @@ fn a_turn_cancelled_before_the_model_runs_leaves_its_cut_for_the_next_turn() {
     seed_history(&root, "ledger", &earlier);
     let (d, _) = daemon(&root);
     let model = Scripted::new(|_, _| reply("Checked.", usage(900, 12, 0, 0)));
+    // The chat's last request measured this much, and no later one says what the cut left.
+    write(
+        &root,
+        "state/session-usage/ledger.json",
+        r#"{"prompt_tokens":400000}"#,
+    );
     let cancelled = CancelToken::new();
     cancelled.cancel();
     let stopped = d

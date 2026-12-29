@@ -1196,6 +1196,29 @@ fn a_cut_is_made_once_whatever_becomes_of_the_turns_around_it() {
     assert!(texts.iter().any(|t| t.contains("And now?")));
 }
 
+/// What a refused turn read is hidden from later turns, so it doesn't count.
+#[test]
+fn a_refused_turn_leaves_the_chat_as_small_as_it_was() {
+    let (world, _) = World::at_send_time();
+    for tokens in [1_000, 400_000] {
+        // The second time the refused turn also cuts the chat.
+        let model = ScriptedModel::new(Box::new(move |_, _| Ok(reply(tokens))));
+        turn(&world, "Anything new?", Trust::Family, &model);
+        let mut request = TurnRequest::new(CHAT, "Read the long one");
+        request.inbound_key = Some(world.next_key("turn"));
+        request.trust = Trust::Family;
+        let refusing = ScriptedModel::new(Box::new(|_, step| match step {
+            0 => Ok(look_step(300_000)),
+            _ => Err(ModelError::Refused("safety".into())),
+        }));
+        let refused = world.daemon.run_turn(&request, &refusing).unwrap();
+        assert_eq!(refused.status, "refused");
+        let model = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+        let next = turn(&world, "And now?", Trust::Family, &model);
+        assert_eq!(next.trimmed_messages, 0, "{tokens}");
+    }
+}
+
 #[test]
 fn a_turn_too_long_for_the_model_keeps_its_question_and_steps_in_the_chat() {
     let (world, _) = World::at_send_time();
