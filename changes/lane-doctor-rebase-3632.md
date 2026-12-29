@@ -1,0 +1,1 @@
+Doctor keeps reporting credentials whose expiry is unknown, including fallback providers, alongside the independent Copilot vault-backup checks. Upgrading an existing backup warning leaves login and sign-in-expiry warnings intact, and each warning clears independently.
