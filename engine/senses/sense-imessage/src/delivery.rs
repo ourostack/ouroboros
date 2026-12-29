@@ -52,6 +52,10 @@ pub(super) enum Part {
     },
 }
 
+/// How far apart this machine's clock and the one Messages runs on may be. 2026-12-29, the agent
+/// that wrote this, a guess: Macs set their clocks from the network, so ten minutes is generous.
+const CLOCKS_DIFFER_MS: u64 = 600_000;
+
 impl Part {
     pub fn label(&self) -> String {
         match self {
@@ -67,14 +71,15 @@ impl Part {
         }
     }
 
-    fn matching_row(
+    /// Runs `look` with what this part looks like in the chat.
+    fn sought<T>(
         &self,
         delivery: &Delivery<'_>,
         since: u64,
         until: Option<u64>,
-        deadline: Instant,
-    ) -> Result<Value, RpcError> {
-        Sought {
+        look: impl FnOnce(&Sought<'_>) -> T,
+    ) -> T {
+        look(&Sought {
             label: &self.label(),
             chat: &delivery.p.conversation_id,
             reply: delivery.reply_to.as_ref().map(ReplyTarget::guid),
@@ -82,8 +87,7 @@ impl Part {
             temp: &self.temp_guid(&delivery.p.idempotency_key),
             since,
             until,
-        }
-        .find(delivery.api, deadline)
+        })
     }
 
     fn matching_guid(
@@ -93,7 +97,9 @@ impl Part {
         until: u64,
         deadline: Instant,
     ) -> Result<String, RpcError> {
-        let row = self.matching_row(delivery, since, Some(until), deadline)?;
+        let row = self.sought(delivery, since, Some(until), |sought| {
+            sought.find(delivery.api, deadline)
+        })?;
         row["guid"]
             .as_str()
             .filter(|_| row["error"] == 0 && row["isSent"] == true)
@@ -466,9 +472,10 @@ impl Delivery<'_> {
             .map_err(storage)
     }
 
-    /// Why Messages failed to send the part posted since then, when the chat shows that one
-    /// message and nothing that says it was delivered. Any doubt is `None`: calling a delivered
-    /// text not sent would have it sent twice.
+    /// Why Messages failed to send the part posted since then, when every copy of it in the chat
+    /// failed and none shows a sign of delivery. BlueBubbles doesn't say which copy is this one,
+    /// and its clock can differ from ours, so copies from around then count too. Any doubt is
+    /// `None`: calling a delivered text not sent would have it sent twice.
     fn failed_in_chat(
         &self,
         part: &Part,
@@ -477,10 +484,25 @@ impl Delivery<'_> {
         until: u64,
         deadline: Instant,
     ) -> Option<String> {
-        let row = part.matching_row(self, since, None, deadline).ok()?;
-        let why = verdict_of(&row)?.err()?;
-        let contested = self.contested(row["guid"].as_str()?, identity, since, until);
-        contested.is_ok_and(|contested| !contested).then_some(why)
+        let from = since.saturating_sub(CLOCKS_DIFFER_MS);
+        let copies = part.sought(self, from, None, |sought| {
+            let copies = sought.copies(self.api, deadline).ok()?;
+            Some(copies.into_iter().map(|(row, _)| row).collect::<Vec<_>>())
+        })?;
+        let mut why = None;
+        for row in copies {
+            let failure = verdict_of(&row)?.err()?;
+            if self
+                .contested(row["guid"].as_str()?, identity, since, until)
+                .ok()?
+            {
+                return None;
+            }
+            if row["dateCreated"].as_u64()? >= since {
+                why = Some(failure);
+            }
+        }
+        why
     }
 
     /// The parts that went out, and whether any other may have. An earlier try can have sent a
