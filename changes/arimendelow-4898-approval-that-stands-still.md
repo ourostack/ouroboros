@@ -1,1 +1,1 @@
-When an answered approval keeps failing until its turn is given up, the agent now closes it. Before, it stayed open for good, and the chat could forget every later message sent into it from another session. The approved step never runs twice.
+An approval that nobody can take further is now closed: one that expired without an answer, and one whose answer kept failing until the agent gave up. Before, it stayed open for good, and the agent forgot every later message sent into that chat from somewhere else. The approved step never runs twice.
