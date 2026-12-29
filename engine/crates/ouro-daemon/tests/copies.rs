@@ -5531,6 +5531,54 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
     );
 }
 
+/// A cancel that waited for its machine gives the lines of a wake that a restart there cut off.
+#[cfg(unix)]
+#[test]
+fn a_cancel_left_for_a_machine_keeps_the_lines_of_a_wake_it_was_cut_off_from() {
+    let w = World::new();
+    let gone = w.start("mini");
+    w.pass(MINUTE, &[&gone]);
+    let input = json!({"command": "sleep 600", "wake_on": "line", "match": "^READY",
+        "expires_in_minutes": 600});
+    let made = tool_on(&gone, "shell", input).unwrap();
+    let id = made["watch_id"].as_str().unwrap();
+    w.copy_database();
+    let copied = w.start("studio");
+    w.pass(2 * MINUTE, &[&gone, &copied]);
+    let change = |kind: &str, fields: Value| {
+        let mut row = gone.store.get_record(kind, id).unwrap().unwrap();
+        for (key, value) in fields.as_object().unwrap() {
+            row.body[key] = value.clone();
+        }
+        let done = gone.store.cas_update(kind, id, row.generation, &row.body);
+        done.unwrap();
+    };
+    let now = w.clock.now_ms();
+    let wake =
+        json!({"reason": "matched", "at_ms": now, "last": false, "lines": ["READY cut off"]});
+    change("job_monitors", json!({"wake": wake}));
+    change(
+        "scheduled_tasks",
+        json!({"status": "running", "claimed_at_ms": now}),
+    );
+    drop(gone);
+
+    w.pass(5 * MINUTE, &[&copied]);
+    let done = tool_on(&copied, "cancel_scheduled_task", json!({"id": id})).unwrap();
+    let job = done["job"].as_str().unwrap();
+    assert!(job.starts_with("not confirmed stopped: mini"), "{job}");
+    w.pass(MINUTE, &[&copied]);
+
+    let back = w.start("mini");
+    let up = [&back, &copied];
+    w.pass(2 * MINUTE, &up);
+    let (daemon, input) = (Arc::clone(&copied.daemon), json!({"id": id}));
+    let again = std::thread::spawn(move || tool_by(&daemon, "cancel_scheduled_task", &input));
+    let done = until_sent(&w, &up, again).unwrap();
+    assert_eq!(done["job"], "had already ended on mini");
+    assert_eq!(done["unsent_lines"], json!(["READY cut off"]), "{done}");
+}
+
 /// Work on a wake goes on past the watch's expiry, for as long as its machine can be heard.
 #[cfg(unix)]
 #[test]
