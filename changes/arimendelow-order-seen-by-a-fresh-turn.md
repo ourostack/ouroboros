@@ -1,0 +1,1 @@
+When a turn fails after placing an order and a later message in the same chat starts afresh, the agent is now shown that order before it places another. A turn that answers a message it still owed counts as answering that message, so it is shown what the first try ordered.

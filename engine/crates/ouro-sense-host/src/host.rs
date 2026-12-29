@@ -3149,7 +3149,8 @@ impl Host {
             group: self.group_of(job),
             reply_to: self.reply_to(job, session_id),
             clean_context: ctx.recovering,
-            answers: Some(ctx.origin.key.clone()),
+            // A turn that answers an owed message still answers that message.
+            answers: Some(ouro_arc::answers(&ctx.origin.key).into()),
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();

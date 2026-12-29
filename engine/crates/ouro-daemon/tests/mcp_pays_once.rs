@@ -653,6 +653,22 @@ fn a_turn_that_starts_afresh_is_shown_what_the_failed_one_ordered() {
     );
     says(&in_words("m1-7"), false, &["ordered #3"]);
 
+    // It answers a later message in the same chat, and knows nothing of the earlier one's turn.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let failed = turn(Answering::new("m1"));
+    assert_eq!(order(&shop, &failed, "m1-1").content, "ordered #1");
+    drop(failed);
+    let elsewhere = turn(Answering::afresh("kit1", "f1".into()));
+    assert_eq!(order(&shop, &elsewhere, "kit1-1").content, "ordered #2");
+    elsewhere.message().unwrap().finish();
+    drop(elsewhere);
+    let later = turn(Answering::afresh("m2", "f2".into()));
+    let shown = order(&shop, &later, "m2-1");
+    says(&shown, true, &["may not have seen the answer", "order #1"]);
+    assert_eq!(order(&shop, &later, "m2-1").content, "ordered #3");
+    assert_eq!(order(&shop, &later, "m2-2").content, "ordered #4");
+
     // Safe to repeat is only so under the first one's number, and this one gets its own.
     let dir = tempfile::tempdir().unwrap();
     let shop = agent(dir.path(), "", "repeats");
