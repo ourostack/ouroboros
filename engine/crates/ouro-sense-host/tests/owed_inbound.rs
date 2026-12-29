@@ -12,15 +12,15 @@
 
 use crate::common::*;
 use ouro_arc::{ArcStore, InboundEvent};
-use ouro_core::exec::{Clock, ManualClock, Trust};
+use ouro_core::exec::{CancelToken, Clock, ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::HostConfig;
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts, OWED_WINDOW_MS, owed_orientation};
-use ouro_sense_host::runner::{TurnReply, TurnRequest, TurnRunner};
+use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
 use ouro_sense_sdk::*;
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 /// 2026-12-20T15:00:00Z, when the group's first message failed.
 const T15: u64 = 1_797_778_800_000;
@@ -780,6 +780,94 @@ fn a_replay_that_fails_for_good_after_an_outage_is_not_tried_again() {
     assert!(calls[1] > calls[0], "tried once the outage was over");
     assert_eq!(calls[1..], [calls[1]; 3], "and not again");
     assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "for the next build");
+    stop(d, client);
+}
+
+#[test]
+fn a_replay_that_crashes_after_an_outage_is_not_tried_again() {
+    let down = Arc::new(Mutex::new(true));
+    let d2 = down.clone();
+    let (runner, seen) = model(move |_| {
+        let down = *d2.lock().unwrap();
+        assert!(down, "the turn crashes once the model is back");
+        unreachable_model()
+    });
+    let d = start_with(None, "v1", runner, T15, |c| c.max_turn_attempts = 2);
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T), "nothing owed yet to replay");
+    let next_try = || {
+        d.clock.advance(10 * 60 * 1000);
+        assert_eq!(d.rig.host.poll_outage_replays(), 1);
+        assert!(d.rig.host.wait_idle(T));
+    };
+    send(&d, &client, &in_group("e1", "juno-ext", "hello"));
+    next_try();
+    client.shutdown();
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(owed_turns(&seen).len(), 1, "stopped by the outage");
+    *down.lock().unwrap() = false;
+    next_try();
+    assert_eq!(owed_turns(&seen).len(), 2, "crashed");
+
+    client.shutdown();
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(owed_turns(&seen).len(), 2, "left for the next build");
+    stop(d, client);
+}
+
+/// A model that can't be asked until the test lets go of the other end of `ready`.
+struct SlowToReady {
+    runner: Arc<FnRunner>,
+    waiting: mpsc::Sender<()>,
+    ready: Mutex<mpsc::Receiver<()>>,
+}
+
+impl TurnRunner for SlowToReady {
+    fn wait_ready(&self) -> bool {
+        let _ = self.waiting.send(());
+        let _ = self.ready.lock().unwrap().recv();
+        true
+    }
+    fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        self.runner.run(req, on_delta)
+    }
+    fn resume(&self, session: &str, d: &ApprovalDecision, c: &CancelToken) -> TurnReply {
+        self.runner.resume(session, d, c)
+    }
+}
+
+#[test]
+fn a_replay_whose_sense_left_before_it_started_is_answered_when_it_returns() {
+    let (runner, _) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Still there?"));
+    let dir = stop(d, client);
+
+    let (waiting, waits) = mpsc::channel();
+    let (hold, ready) = mpsc::channel();
+    let runner = SlowToReady {
+        runner: fixed_build().0,
+        waiting,
+        ready: Mutex::new(ready),
+    };
+    let d = start(Some(dir), "v2", Arc::new(runner), T15 + HOUR);
+    let (client, _) = connected(&d);
+    waits.recv_timeout(T).unwrap();
+    client.shutdown();
+    wait_for("the sense to be gone", || {
+        d.rig.sink.names().iter().any(|n| n == "disconnected")
+    });
+    drop(hold);
+    assert!(d.rig.host.wait_idle(T));
+
+    d.clock.advance(HOUR);
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, GROUP).len(), 1);
+    assert!(owed(&d).is_empty());
     stop(d, client);
 }
 
