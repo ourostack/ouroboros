@@ -89,13 +89,13 @@ fn capture(
     turn: CancelToken,
     ended: Arc<AtomicBool>,
 ) -> JoinHandle<Vec<u8>> {
+    #[cfg(not(unix))]
+    drop(ended);
     std::thread::spawn(move || {
         let mut kept = Vec::new();
         let mut buf = [0u8; 8192];
         #[cfg(unix)]
         let mut left = None;
-        #[cfg(not(unix))]
-        let _ = ended;
         loop {
             #[cfg(unix)]
             let read = read_until_ended(&mut stream, &mut buf, &ended, &mut left);
@@ -255,12 +255,19 @@ pub fn run(
         // It still runs, so waiting for it or its output could take as long as it likes.
         let pid = child.id();
         std::thread::spawn(move || child.wait());
+        ended.store(true, Ordering::SeqCst);
         return Err(SandboxError::Cleanup(format!("process {pid}: {e}")));
     }
     let status = child.wait().ok();
     #[cfg(windows)]
     foreground.finish()?;
-    // It and all it started are gone, so whoever still holds its output isn't part of it.
+    // `timeout` runs its command in another group, and ends it a moment after it is ended itself.
+    // 2 s: slugger-mini-ouroboros-3590, 2026-12-29, an estimate, far more than that takes.
+    let by = Instant::now() + Duration::from_secs(2);
+    while interrupted && output_open() && Instant::now() < by {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The command is over, so whoever still holds its output isn't part of it.
     ended.store(true, Ordering::SeqCst);
     let join = |h: Option<JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
     let (out_bytes, err_bytes) = (join(out), join(err));
