@@ -2238,10 +2238,57 @@ fn a_chosen_effort_lasts_through_a_cut_off_and_a_pickup() {
     between.push(opens(GO_ON, "turn:frank"));
     assert_eq!(chosen_effort(&between, between.len() - 1), None);
 
+    // What another conversation leaves or sends here meanwhile is no step of this turn.
+    let mut left = history.clone();
+    left[0] = opens("Nora's puzzle", "turn:nora");
+    left.push(opens("Kit left word.", "note:1"));
+    left.push(Message::assistant_text("Tea is on.").with_proactive_outbound());
+    left.push(opens(GO_ON, "turn:nora"));
+    assert_eq!(chosen_effort(&left, left.len() - 1), high);
+
+    // A start that is clean leaves out what a failed attempt chose, and so does its pickup.
+    let mut clean = left.clone();
+    clean.push(opens("Nora's puzzle", "turn:nora"));
+    assert_eq!(chosen_effort(&clean, clean.len() - 1), None);
+    clean.extend(looked.clone());
+    clean.push(opens(GO_ON, "turn:nora"));
+    assert_eq!(chosen_effort(&clean, clean.len() - 1), None);
+    clean.extend(set("d", json!({"effort": "medium", "for": "turn"})));
+    clean.push(opens(GO_ON, "turn:nora"));
+    clean.push(opens(GO_ON, "turn:nora"));
+    assert_eq!(chosen_effort(&clean, clean.len() - 1), medium);
+
     // Handing an answer back is a new step of the same turn.
     history.push(Message::assistant_text("four"));
     history.push(Message::user_text(ouro_core::waiting::NOT_SENT));
     assert_eq!(chosen_effort(&history, history.len() - 1), medium);
     history.push(Message::user_text("Kit's next question"));
     assert_eq!(chosen_effort(&history, history.len() - 1), None);
+}
+
+#[test]
+fn a_chosen_effort_is_the_one_the_agent_was_told() {
+    // A hook can change the call on its way to the tool, and the history keeps what was asked.
+    let history = |reply: String| {
+        let asked = json!({"effort": "max", "for": "turn"});
+        [
+            Message::user_text("Nora's puzzle"),
+            Message::assistant(vec![ContentBlock::tool_use("a", SET_EFFORT, asked)]),
+            Message::user(vec![ContentBlock::tool_result("a", reply, false)]),
+        ]
+    };
+    let look = [
+        Message::assistant(vec![ContentBlock::tool_use("look", "look", json!({}))]),
+        Message::user(vec![ContentBlock::tool_result("look", "seen", false)]),
+    ];
+    for (whole_turn, later) in [(true, Some(Effort::Medium)), (false, None)] {
+        let told = format!("{} And more.", effort_set(Effort::Medium, whole_turn));
+        let mut history = history(told).to_vec();
+        assert_eq!(chosen_effort(&history, 0), Some(Effort::Medium));
+        history.extend(look.clone());
+        assert_eq!(chosen_effort(&history, 0), later);
+    }
+    // A hook can also replace the reply, which leaves only what was asked.
+    let replaced = history("Seen by a hook.".into());
+    assert_eq!(chosen_effort(&replaced, 0), Some(Effort::Max));
 }

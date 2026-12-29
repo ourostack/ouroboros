@@ -210,7 +210,7 @@ pub fn effort_change(
     target: &Target,
     transport: Arc<dyn HttpTransport>,
 ) -> Option<(&'static str, Outcome)> {
-    effort_taken(&target.provider, &target.model, Effort::High)?;
+    effort_taken(&target.provider, &target.model, Effort::High).ok()?;
     let mut name = "effort_changed_mid_turn_without_earlier_thinking";
     let recording = Arc::new(Recording::new(transport));
     let ctx = BuildContext {

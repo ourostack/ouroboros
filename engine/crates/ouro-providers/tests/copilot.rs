@@ -1238,3 +1238,64 @@ fn web_search_re_exchanges_a_refused_github_token_once() {
         Some("Bearer tid=fresh")
     );
 }
+
+/// What `set_effort` tells the agent has to be what its next request carries.
+#[test]
+fn the_effort_an_agent_is_told_is_the_one_sent() {
+    use ouro_providers::catalog::{NoEffort, effort_taken};
+    let (chat, claude) = ("/chat/completions", "/v1/messages");
+    let listed = json!({"data":[
+        {"id":"told-tiers","supported_endpoints":[chat],
+         "capabilities":{"supports":{"reasoning_effort":["low","medium","high"]}}},
+        {"id":"told-tall","supported_endpoints":[chat],
+         "capabilities":{"supports":{"reasoning_effort":["medium","high"]}}},
+        {"id":"told-none","supported_endpoints":[chat],
+         "capabilities":{"supports":{"reasoning_effort":[]}}},
+        {"id":"told-silent","supported_endpoints":[chat]},
+        {"id":"claude-opus-4.6","supported_endpoints":[claude]}
+    ]});
+    let t = Arc::new(FakeTransport::new());
+    t.route("/models", FakeResponse::json(200, &listed));
+    t.route(chat, FakeResponse::sse(CHAT_SSE));
+    t.route(claude, FakeResponse::sse(MSG_SSE));
+    let clock = Arc::new(ManualClock::new(0));
+    let p = CopilotProvider::new(CopilotConfig::new("test-key"), t.clone(), clock);
+    let models = [
+        "told-tiers",
+        "told-tall",
+        "told-none",
+        "told-silent",
+        "told-unlisted",
+        "claude-opus-4.6",
+    ];
+    for model in models {
+        for asked in [Effort::Low, Effort::Medium, Effort::Xhigh, Effort::Max] {
+            let mut r = req(model);
+            r.effort = Some(asked);
+            events(&p, &r);
+            let body = t.last_request().unwrap().body_json().unwrap();
+            let sent = body
+                .get("reasoning_effort")
+                .or(body.pointer("/output_config/effort"))
+                .and_then(|level| level.as_str().map(str::to_string));
+            for provider in ["github-copilot", "copilot"] {
+                let told = effort_taken(provider, model, asked);
+                assert_eq!(told.ok(), sent, "{model} at {asked:?}");
+            }
+        }
+    }
+    let told = |provider, model, asked| effort_taken(provider, model, asked);
+    assert_eq!(
+        told("copilot", "told-tall", Effort::Low),
+        Err(NoEffort::NoneSoLow(vec!["medium".into(), "high".into()]))
+    );
+    for model in ["told-none", "told-silent", "told-unlisted"] {
+        assert_eq!(
+            told("copilot", model, Effort::High),
+            Err(NoEffort::NoSetting)
+        );
+    }
+    // Copilot's levels for a model are not another provider's.
+    let codex = told("openai-codex", "told-tiers", Effort::Max);
+    assert_eq!(codex.as_deref(), Ok("xhigh"));
+}

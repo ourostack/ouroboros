@@ -6305,10 +6305,37 @@ fn same_step(message: &Message) -> bool {
     })
 }
 
+const EFFORT_IS: &str = "Effort is ";
+const THIS_TURN: &str = " for the rest of this turn.";
+
+/// How [`SET_EFFORT`]'s reply opens. [`chosen_effort`] reads the choice back from it, so what the
+/// agent was told is what it gets, even when a hook changed what it asked for.
+pub fn effort_set(effort: Effort, whole_turn: bool) -> String {
+    let span = if whole_turn {
+        THIS_TURN
+    } else {
+        " for your next step."
+    };
+    format!("{EFFORT_IS}{}{span}", effort.as_str())
+}
+
+/// The effort a [`SET_EFFORT`] call set, and whether for the whole turn: from its `reply`, or from
+/// its `input` when a hook has replaced the reply.
+fn effort_from(reply: &str, input: &Value) -> Option<(Effort, bool)> {
+    let said = reply.strip_prefix(EFFORT_IS).and_then(|rest| {
+        let (level, span) = rest.split_at(rest.find(' ')?);
+        Some((Effort::parse(level)?, span.starts_with(THIS_TURN)))
+    });
+    said.or_else(|| {
+        let asked = input["effort"].as_str().and_then(Effort::parse)?;
+        Some((asked, input["for"] == "turn"))
+    })
+}
+
 /// The effort the turn running from `turn_start` asked its next request to have: the last
 /// [`SET_EFFORT`] call that worked, while it lasts. `None` leaves the lane's setting. A turn
 /// resumed at one of the harness's own prompts is read from the message it answers, without the
-/// turns that ran in between.
+/// turns that ran in between, and without attempts from before one that started clean.
 pub fn chosen_effort(history: &[Message], turn_start: usize) -> Option<Effort> {
     let opened = |m: &Message| m.id.clone().filter(|id| id.starts_with(TURN_MARK));
     let mut start = turn_start;
@@ -6322,40 +6349,39 @@ pub fn chosen_effort(history: &[Message], turn_start: usize) -> Option<Effort> {
         start = earlier;
     }
     let this = history.get(start).and_then(opened);
-    if this.is_some() && same_step(&history[start]) {
-        start = history
+    if this.is_some() {
+        // A pickup opens with a harness prompt; what it picks up opened with a message.
+        start = history[..=start]
             .iter()
-            .position(|m| opened(m) == this)
+            .rposition(|m| opened(m) == this && !same_step(m))
             .unwrap_or(start);
     }
     let mut own = true;
+    // `spent` is the choice of a step that is over, unless the next message has it go on.
     let (mut step, mut rest, mut spent) = (None, None, None);
     let mut calls = Vec::new();
     for message in &history[start..] {
         if let Some(turn) = opened(message) {
             own = this.as_ref().is_none_or(|this| *this == turn);
         }
-        if !own {
+        // What another part of the agent sent or left here meanwhile is no step of this turn.
+        if !own || message.proactive_outbound {
             continue;
         }
         if message.role == Role::Assistant {
-            // A reply cut off by the token limit goes on in the same step.
-            if message.has_tool_use() {
-                spent = step.take();
-                calls = message.tool_uses();
-            }
+            spent = step.take();
+            calls = message.tool_uses();
             continue;
         }
+        let over = spent.take();
         if same_step(message) {
-            step = step.or(spent);
-        } else if !is_tool_result_message(message) {
-            step = None;
+            step = step.or(over);
         }
-        spent = None;
         for block in &message.content {
             let ContentBlock::ToolResult {
                 tool_use_id,
                 is_error: false,
+                content,
                 ..
             } = block
             else {
@@ -6367,11 +6393,10 @@ pub fn chosen_effort(history: &[Message], turn_start: usize) -> Option<Effort> {
             else {
                 continue;
             };
-            let effort = input["effort"].as_str().and_then(Effort::parse);
-            if input["for"] == "turn" {
-                (step, rest) = (None, effort);
-            } else {
-                step = effort;
+            match effort_from(content, input) {
+                Some((effort, true)) => (step, rest) = (None, Some(effort)),
+                Some((effort, false)) => step = Some(effort),
+                None => {}
             }
         }
     }

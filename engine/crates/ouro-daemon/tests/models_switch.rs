@@ -434,9 +434,7 @@ fn a_turn_can_raise_its_own_effort() {
     ]);
     let said = pip_asks(&d, &model);
     assert!(
-        said.contains(
-            "Effort on synthetic-1 is high for your next step, then back to what it was."
-        ),
+        said.contains("Effort is high for your next step. Then it goes back to what it was."),
         "{said}"
     );
     let (low, medium, high) = (Some(Effort::Low), Some(Effort::Medium), Some(Effort::High));
@@ -471,30 +469,67 @@ fn a_model_without_effort_says_so() {
     }
 }
 
+/// Pip's agent raises its effort and starts a child, which lowers its own.
+struct TwoMinds(std::sync::Mutex<Vec<(bool, Option<Effort>, bool)>>);
+
+impl ouro_core::ModelExecutor for TwoMinds {
+    fn complete(
+        &self,
+        r: &ouro_core::ModelRequest,
+        _: &ouro_core::CancelToken,
+    ) -> Result<ouro_core::ModelStream, ouro_core::ModelError> {
+        use ouro_core::{ContentBlock, ModelEvent, StopReason};
+        let child = format!("{:?}", r.messages[0]).contains("Look at Kit's list.");
+        let offered = r.tools.iter().any(|t| t.name == "set_effort");
+        let mut seen = self.0.lock().unwrap();
+        seen.push((child, r.effort, offered));
+        let nth = seen.iter().filter(|(who, ..)| *who == child).count();
+        let call = match (child, nth) {
+            (false, 1) => Some(("set_effort", json!({"effort": "high", "for": "turn"}))),
+            (false, 2) => Some(("subagent_spawn", json!({"task": "Look at Kit's list."}))),
+            (true, 1) => Some(("set_effort", json!({"effort": "medium", "for": "turn"}))),
+            _ => None,
+        };
+        let events = match call {
+            Some((name, input)) => vec![
+                Ok(ModelEvent::Block(ContentBlock::tool_use(
+                    format!("call_{}", seen.len()),
+                    name,
+                    input,
+                ))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ],
+            None => vec![
+                Ok(ModelEvent::TextDelta("done".into())),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ],
+        };
+        Ok(Box::new(events.into_iter()))
+    }
+}
+
 #[test]
 fn a_childs_effort_is_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let d = thinker(dir.path(), "synthetic", "synthetic-1");
-    let model = Arc::new(Scripted::new(vec![
-        ("set_effort", json!({"effort": "high", "for": "turn"})),
-        ("subagent_spawn", json!({"task": "Look at Kit's list."})),
-        // The child's first step, or the parent's: whichever asks first.
-        ("set_effort", json!({"effort": "medium", "for": "turn"})),
-    ]));
+    let model = Arc::new(TwoMinds(std::sync::Mutex::default()));
     let mut req = ouro_daemon::TurnRequest::new("pip", "Have Kit's list looked at.");
     req.trust = ouro_core::Trust::Family;
     d.run_turn_arc(&req, model.clone()).unwrap();
-    let from_the_child = |r: &&ouro_core::ModelRequest| {
-        format!("{:?}", r.messages[0]).contains("Look at Kit's list.")
+    let efforts = |child: bool| -> Vec<Option<Effort>> {
+        let seen = model.0.lock().unwrap();
+        let theirs = seen.iter().filter(|(who, ..)| *who == child);
+        theirs.map(|(_, effort, _)| *effort).collect()
     };
     let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        if let Some(first) = model.seen.lock().unwrap().iter().find(from_the_child) {
-            assert_eq!(first.effort, Some(Effort::Low));
-            assert!(first.tools.iter().any(|t| t.name == "set_effort"));
-            break;
-        }
-        assert!(std::time::Instant::now() < give_up, "no child ran");
+    while efforts(true).len() < 2 {
+        assert!(std::time::Instant::now() < give_up, "{:?}", efforts(true));
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let (low, medium, high) = (Some(Effort::Low), Some(Effort::Medium), Some(Effort::High));
+    assert_eq!(efforts(true), [low, medium]);
+    let own = efforts(false);
+    assert_eq!(own[0], low);
+    assert!(own[1..].iter().all(|effort| *effort == high), "{own:?}");
+    assert!(model.0.lock().unwrap().iter().all(|(.., offered)| *offered));
 }
