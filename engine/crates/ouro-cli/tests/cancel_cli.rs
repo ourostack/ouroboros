@@ -297,6 +297,8 @@ fn cancel_with_reply(reply: &str, early: bool, exit: i32) -> Value {
         .env("TMPDIR", dir.path())
         .env("TEMP", dir.path())
         .env("TMP", dir.path())
+        // Nothing listens here: a command for this machine's daemon must not go through a proxy.
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
         .current_dir(dir.path())
         .args(["cancel", "--bundle"])
         .arg(&root)
@@ -373,8 +375,8 @@ fn cancel_keeps_a_complete_reply_when_the_daemon_closes_immediately() {
 #[cfg(target_os = "macos")]
 #[test]
 fn cancel_reports_an_early_refusal_even_when_the_peer_leaves_the_request_unread() {
-    // A reset can reach the client before the refusal. Neither may abort the process.
-    cancel_with_reply(NOT_FOUND, true, EXIT_ERROR);
+    let refused = cancel_with_reply(NOT_FOUND, true, EXIT_ERROR);
+    assert_eq!(refused["error"]["problem"], "HTTP 404: request failed");
 }
 
 #[test]

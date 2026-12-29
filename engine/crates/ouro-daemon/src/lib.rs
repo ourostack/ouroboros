@@ -228,6 +228,35 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
     })
 }
 
+/// The chats whose turn hands work off, so a person's next message isn't kept waiting by it.
+const HANDS_OFF_IN: [&str; 3] = ["imessage", "teams", "telegram"];
+
+/// Told in those chats.
+const HANDS_OFF: &str = "You're the one who talks here, and whatever they write next waits while you're busy. So here you look things up, write things down, answer and hand off. The tools that do the work (shell, files, sub-agents) are in a job's session, also when you used them here before. As soon as you know what they want done, start it with hand_off, tell them you're on it and end the turn: you're woken with the result. When they add or change something, tell the job with hand_off's `id` and `say`; cancel_scheduled_task stops it.";
+
+/// Whether the turn for `req` hands work off. `hand_off` needs a friend, so a turn with less trust
+/// keeps the few tools it has.
+fn hands_off(req: &TurnRequest) -> bool {
+    HANDS_OFF_IN.contains(&turn_sense(req)) && req.trust >= Trust::Friend
+}
+
+/// The `tools` a turn for `req` holds. One in a chat has those that read and those marked for it.
+fn chat_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
+    let tools = beside_tools(req, tools);
+    if !hands_off(req) {
+        return tools;
+    }
+    held_in_chat(tools, None)
+}
+
+/// Those of `tools` a chat's turn holds, and `approved`, the one it waited for a yes to call.
+fn held_in_chat(tools: Arc<dyn ToolExecutor>, approved: Option<&str>) -> Arc<dyn ToolExecutor> {
+    let mut kept = tools.descriptors();
+    kept.retain(|d| d.effect == Effect::Read || d.in_chat || Some(d.name.as_str()) == approved);
+    let kept = kept.into_iter().map(|d| d.name).collect();
+    Arc::new(NarrowedTools::new(tools, kept))
+}
+
 /// The `tools` a turn for `req` holds: a side turn has none that asks for an approval, and only
 /// those that read when what it was asked is the busy turn's to do.
 fn beside_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
@@ -5793,6 +5822,10 @@ impl Daemon {
         if seen_as_written(req) {
             lines.push(SEEN_AS_WRITTEN.into());
         }
+        // A turn beside a busy one leaves the work to that one.
+        if hands_off(req) && req.beside.is_none() {
+            lines.push(HANDS_OFF.into());
+        }
         match (
             req.sender_name
                 .as_deref()
@@ -7003,7 +7036,7 @@ impl Daemon {
             saved
         };
         let hooks = Arc::new(self.hooks()?);
-        let child_model = child_model.filter(|_| req.beside.is_none());
+        let child_model = child_model.filter(|_| req.beside.is_none() && !hands_off(req));
         let mut cfg = self.conversation_turn_config(req, model_name);
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
@@ -7014,7 +7047,7 @@ impl Daemon {
                 &req.session,
                 Arc::new(CompositeTools::new(vec![
                     rest.clone(),
-                    rest.watch(beside_tools(
+                    rest.watch(chat_tools(
                         req,
                         self.tools_with_subagents(
                             self.new_habit_origin(
@@ -7466,6 +7499,7 @@ impl Daemon {
             return Arc::clone(&shared.base_tools);
         }
         let base = self.live_tools(shared);
+        let base = heart::hand_off::asked_by(origin.clone(), &shared.arc, base);
         let base = heart::scheduler::writing_for(origin, &shared.files, base);
         let Some(model) = child_model else {
             return base;
@@ -7739,19 +7773,24 @@ impl Daemon {
             Some(opened),
             &mut evidence,
         ));
+        // The yes can come from anywhere, so the session says which chat goes on.
+        let sense = req.session.split(':').next().unwrap_or_default();
+        let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
+        let mut tools = self.tools_with_subagents(
+            habit_origin,
+            shared,
+            &hooks,
+            self.subagent_turn_config(req, &model_name, &evidence),
+            child_model.filter(|_| !in_chat),
+        );
+        if in_chat {
+            let approved = checkpoint.as_ref().map(|cp| cp.tool_call.name.as_str());
+            tools = held_in_chat(tools, approved);
+        }
         let active_tools = self.with_experiments(
             shared,
             &req.session,
-            Arc::new(CompositeTools::new(vec![
-                rest.clone(),
-                rest.watch(self.tools_with_subagents(
-                    habit_origin,
-                    shared,
-                    &hooks,
-                    self.subagent_turn_config(req, &model_name, &evidence),
-                    child_model,
-                )),
-            ])),
+            Arc::new(CompositeTools::new(vec![rest.clone(), rest.watch(tools)])),
         );
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);

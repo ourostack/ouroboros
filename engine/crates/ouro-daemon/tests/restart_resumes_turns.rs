@@ -75,13 +75,15 @@ impl ToolExecutor for NoteTool {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![
             ToolDescriptor::new("note", "Writes a note.", json!({"type": "object"}))
-                .with_effect(Effect::Write, false),
+                .with_effect(Effect::Write, false)
+                .in_chat(),
             ToolDescriptor::new(
                 "sign",
                 "Writes a note someone okayed.",
                 json!({"type": "object"}),
             )
-            .with_effect(Effect::Consequential, true),
+            .with_effect(Effect::Consequential, true)
+            .in_chat(),
         ]
     }
 
@@ -348,6 +350,8 @@ const NOON: u64 = 1_798_113_600_000;
 const MIN: u64 = 60_000;
 const CHAT: &str = "imessage:imessage:m1";
 
+const SAM_MAIL: &str = "sam@example.com";
+
 /// Takes what the agent sends, except [`LOST`], at the clock's time.
 struct Outbox(Mutex<Vec<String>>, Arc<ManualClock>);
 
@@ -411,6 +415,24 @@ fn connected_with(
     Arc<Outbox>,
     Arc<ManualClock>,
 ) {
+    connected_in("imessage", root, tools, model, now, stall)
+}
+
+/// [`connected_with`], in `sense`.
+fn connected_in(
+    sense: &str,
+    root: &Path,
+    tools: Arc<dyn ToolExecutor>,
+    model: Arc<dyn ModelExecutor>,
+    now: u64,
+    stall: Option<Duration>,
+) -> (
+    Arc<Daemon>,
+    Host,
+    SenseClient,
+    Arc<Outbox>,
+    Arc<ManualClock>,
+) {
     let clock = Arc::new(ManualClock::new(now));
     let daemon = Daemon::open(root).unwrap().with_extra_tools(tools);
     let daemon = Arc::new(daemon.with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
@@ -432,7 +454,7 @@ fn connected_with(
         telemetry: Arc::new(MemorySink::default()),
     });
     daemon.attach_sense_host(host.clone());
-    let (_, token) = ensure_sense_token(root, "imessage").unwrap();
+    let (_, token) = ensure_sense_token(root, sense).unwrap();
     let (outbox, serving) = (
         Arc::new(Outbox(Mutex::default(), Arc::clone(&clock))),
         host.clone(),
@@ -444,7 +466,7 @@ fn connected_with(
         Ok(sense)
     };
     let sense = SenseClient::start(
-        ClientConfig::new("imessage", &token, Capabilities::default()),
+        ClientConfig::new(sense, &token, Capabilities::default()),
         Arc::new(connector),
         Arc::clone(&outbox) as Arc<dyn SenseHandler>,
         Arc::new(NullSink),
@@ -460,8 +482,13 @@ fn say(sense: &SenseClient, id: &str, text: &str, sent_at: u64) {
 
 /// [`say`], with what else the sense says of it.
 fn say_with(sense: &SenseClient, id: &str, text: &str, sent_at: u64, meta: Value) {
-    let message = json!({"idempotency_key": id, "transport": "imessage",
-        "conversation_id": "sam", "sender_external_id": "+15550100100", "sent_at": sent_at,
+    say_as(sense, ["imessage", "+15550100100"], id, text, sent_at, meta);
+}
+
+/// [`say_with`], in the sense and from the address in `from`.
+fn say_as(sense: &SenseClient, from: [&str; 2], id: &str, text: &str, sent_at: u64, meta: Value) {
+    let message = json!({"idempotency_key": id, "transport": from[0],
+        "conversation_id": "sam", "sender_external_id": from[1], "sent_at": sent_at,
         "transport_meta": meta,
         "content_blocks": [{"kind": "text", "text": text}], "attachments": []});
     let message = serde_json::from_value(message).unwrap();
@@ -473,10 +500,11 @@ fn chat_bundle(dir: &Path) -> PathBuf {
     let root = bundle(dir);
     let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
     let agent = json!({"name": "companion", "outward": lane, "inner": lane,
-        "senses": {"imessage": {"enabled": true}}});
+        "senses": {"imessage": {"enabled": true}, "mail": {"enabled": true, "trust_ceiling": "family"}}});
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
     let sam = json!({"id": "sam", "name": "Sam", "kind": "human", "trustLevel": "family",
-        "externalIds": [{"provider": "imessage", "externalId": "+15550100100"}]});
+        "externalIds": [{"provider": "imessage", "externalId": "+15550100100"},
+            {"provider": "mail", "externalId": SAM_MAIL}]});
     std::fs::create_dir_all(root.join("friends")).unwrap();
     std::fs::write(root.join("friends/sam.json"), sam.to_string()).unwrap();
     root
@@ -2871,6 +2899,7 @@ impl ToolExecutor for QuietTools {
             .map(|name| {
                 ToolDescriptor::new(name, "Takes its time.", json!({"type": "object"}))
                     .with_effect(Effect::Write, false)
+                    .in_chat()
             })
             .into()
     }
@@ -2907,16 +2936,32 @@ impl ToolExecutor for QuietTools {
 /// Runs Sam's message through `acts` and says how the turn went: what was sent, what the model
 /// was asked, what ran and how often the turn started.
 fn played(acts: Vec<Act>) -> (Vec<String>, Vec<String>, Vec<String>, u32) {
+    played_as(["imessage", "+15550100100"], acts)
+}
+
+/// [`played`], in the sense and from the address in `from`.
+fn played_as(from: [&str; 2], acts: Vec<Act>) -> (Vec<String>, Vec<String>, Vec<String>, u32) {
     let dir = tempfile::tempdir().unwrap();
     let root = chat_bundle(dir.path());
     let (tools, model) = (QuietTools::new(&root), Scene::new(acts));
     let hands = Arc::clone(&tools) as Arc<dyn ToolExecutor>;
     let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
-    let (daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
-    say(&sense, "m1", "note it", NOON);
+    let (daemon, host, sense, outbox, _) =
+        connected_in(from[0], &root, hands, brain, NOON, Some(STALL));
+    say_as(
+        &sense,
+        from,
+        "m1",
+        "note it",
+        NOON,
+        json!({"message_id": "m1"}),
+    );
     until("a reply", &root, || !outbox.0.lock().unwrap().is_empty());
     assert!(host.wait_idle(PATIENCE));
-    let turn = daemon.arc_store().unwrap().turn_attempt(CHAT);
+    let turn = daemon
+        .arc_store()
+        .unwrap()
+        .turn_attempt(&format!("{0}:{0}:m1", from[0]));
     let sent = outbox.0.lock().unwrap().clone();
     sense.shutdown();
     host.shutdown();
@@ -3128,11 +3173,15 @@ fn a_model_thinking_without_sending_is_left_alone() {
 
 #[test]
 fn the_new_strand_is_told_which_files_the_old_one_had_changed() {
-    let (sent, asked, _, starts) = played(vec![
-        Act::Call("write_file", json!({"path": "plan.md", "content": "one"})),
-        Act::Halfway("It is"),
-        Act::Say(REPLY),
-    ]);
+    // By mail, where a turn holds the file tools; a friend's chat hands that work off.
+    let (sent, asked, _, starts) = played_as(
+        ["mail", SAM_MAIL],
+        vec![
+            Act::Call("write_file", json!({"path": "plan.md", "content": "one"})),
+            Act::Halfway("It is"),
+            Act::Say(REPLY),
+        ],
+    );
     assert_eq!((sent, starts), (vec![REPLY.into()], 2));
     let told = "Files those steps changed. Read one again before you change it, \
                 so you build on what is there:\\nplan.md";

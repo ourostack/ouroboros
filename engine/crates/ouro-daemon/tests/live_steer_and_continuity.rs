@@ -161,7 +161,8 @@ impl ToolExecutor for TripTools {
         vec![
             ToolDescriptor::new("lookup", "find options", json!({"type": "object"})),
             ToolDescriptor::new("book", "book an option", json!({"type": "object"}))
-                .with_effect(Effect::Consequential, false),
+                .with_effect(Effect::Consequential, false)
+                .in_chat(),
         ]
     }
 

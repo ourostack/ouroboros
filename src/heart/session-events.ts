@@ -1,12 +1,15 @@
 import * as fs from "fs"
+import * as path from "node:path"
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import type OpenAI from "openai"
 import type { ApprovalRecord } from "./approval-store"
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval"
 import { emitNervesEvent } from "../nerves/runtime"
+import { readInboundOutcome } from "./session-path"
 import {
   extractStructuredOutputsFromEvents,
+  extractVisibleTextFromAssistantToolCalls,
   type StructuredOutput,
 } from "./structured-output"
 import { imageIdentity, leaveOldImages, leaveOldImagesBeforeSave } from "./saved-images"
@@ -77,8 +80,8 @@ export interface SessionEventProvenance {
   sourceMessageIndex: number | null
   /** Present on a message recorded after the agent sent it from outside this conversation's turn. */
   outbound?: SessionEventOutbound
-  /** Present on a friend's message whose transport gave it an id (an iMessage GUID). */
-  inbound?: { messageId: string }
+  /** A transport id, and for A2A, whether the journal confirmed the answer after the turn returned. */
+  inbound?: { messageId: string; answered?: true }
 }
 
 /**
@@ -1371,39 +1374,101 @@ export function extractEventText(event: SessionEvent): string {
   return contentText(event.content)
 }
 
+export const DIRECT_REPLY_DELIVERED = "direct reply delivered. resume the unresolved obligation now and keep working until you can finish or clearly report that you are blocked."
+
+function terminalResponse(event: SessionEvent, result: SessionEvent | undefined): "reply" | "silent" | "prepared" | null {
+  const [call] = event.toolCalls
+  // Terminal calls run alone. Call ids can recur on later turns, so only their own next result counts.
+  if (event.toolCalls.length !== 1 || !call || call.type !== "function" || !call.id.trim()
+    || result?.role !== "tool" || result.toolCallId !== call.id
+    || (result.relations.toolCallId !== null && result.relations.toolCallId !== call.id)
+    || typeof result.content !== "string") return null
+  if (call.function.name === "observe" && result.content === "(silenced)") return "silent"
+  if (call.function.name !== "settle" || !extractVisibleTextFromAssistantToolCalls(event.toolCalls)) return null
+  const ack = result.content
+  if (ack === DIRECT_REPLY_DELIVERED || /^\(delivered(?:; check-back \S+ filed for [^)]+)?\)$/.test(ack)) return "reply"
+  if (/^\(reply prepared; delivery unconfirmed(?:; check-back \S+ filed for [^)]+)?\)$/.test(ack)) return "prepared"
+  return null
+}
+
 export function deriveSessionChronology(events: SessionEvent[]): SessionChronology {
   events = selectEffectiveSessionEvents(events)
   let lastInboundAt: string | null = null
   let lastOutboundAt: string | null = null
   let lastReplyAt: string | null = null
   let lastActivityAt: string | null = null
-  let lastReplySequence = -1
+  let unansweredInboundCount = 0
+  let currentInbound: SessionEvent | undefined
+  let telegramRequest: string | undefined
+  const pendingTelegram = new Set<string>()
 
-  for (const event of events) {
+  for (const [index, event] of events.entries()) {
     if (event.role === "system") continue
     const at = bestEventTimestamp(event)
     lastActivityAt = at
     if (event.role === "user") {
       lastInboundAt = at
+      currentInbound = event
+      telegramRequest = event.relations.references.find((ref) => ref.startsWith("telegram-inbound:"))
+      if (telegramRequest) pendingTelegram.add(telegramRequest)
+      else unansweredInboundCount++
     }
-    if (event.role === "assistant") {
-      // A notice restarts the quiet period without answering a waiting sender.
+    if (event.role !== "assistant") continue
+    // A notice restarts the quiet period without answering a waiting sender.
+    if (event.provenance.outbound) {
       lastOutboundAt = at
-      if (event.provenance.outbound || event.toolCalls.length > 0) continue
-      if (!contentText(event.content).trim() && event.attachments.length === 0) continue
-      lastReplyAt = at
-      lastReplySequence = event.sequence
+      continue
     }
+    const response = event.toolCalls.length ? terminalResponse(event, events[index + 1]) : null
+    if (response === "silent") {
+      // Silence handles this message only. It cannot answer an earlier request.
+      if (telegramRequest) pendingTelegram.delete(telegramRequest)
+      else if (currentInbound) unansweredInboundCount--
+      telegramRequest = undefined
+      currentInbound = undefined
+      continue
+    }
+    if (event.toolCalls.length && !response) {
+      if (event.toolCalls.some((call) => call.function.name === "speak")) lastOutboundAt = at
+      continue
+    }
+    if (!response && !contentText(event.content).trim() && event.attachments.length === 0) continue
+    // Both transports save the model's answer before they send it. Neither the text nor the engine's
+    // acknowledgment proves delivery. Only a confirmed request can leave the waiting list.
+    const inbound = currentInbound?.provenance.inbound
+    const a2a = inbound?.messageId.startsWith("a2a:")
+    if (response === "prepared" && !a2a) continue
+    if (a2a && !inbound?.answered) continue
+    // A recovered reply can arrive after another request. A notice also has an artifact, but no answer binding.
+    const synthetic = event.provenance.captureKind === "synthetic"
+    const answerTo = synthetic
+      ? event.relations.references.find((ref) => ref.startsWith("answer:telegram-inbound:"))?.slice("answer:".length)
+      : telegramRequest
+    if (answerTo) {
+      if (!event.relations.references.some((ref) => ref.startsWith("telegram-artifact:")) || !pendingTelegram.delete(answerTo)) continue
+      lastOutboundAt = lastReplyAt = at
+      if (answerTo === telegramRequest) {
+        currentInbound = undefined
+        telegramRequest = undefined
+      }
+      continue
+    }
+    if (synthetic && (!currentInbound || telegramRequest)) {
+      lastOutboundAt = at
+      continue
+    }
+    lastOutboundAt = at
+    lastReplyAt = at
+    unansweredInboundCount = a2a ? unansweredInboundCount - 1 : 0
+    currentInbound = undefined
   }
-
-  const unansweredInboundCount = events.filter((event) => event.role === "user" && event.sequence > lastReplySequence).length
 
   return {
     lastInboundAt,
     lastOutboundAt,
     lastReplyAt,
     lastActivityAt,
-    unansweredInboundCount,
+    unansweredInboundCount: unansweredInboundCount + pendingTelegram.size,
   }
 }
 
@@ -1498,7 +1563,7 @@ function normalizeSessionEvent(event: Record<string, unknown>, index: number, re
       ...(isSessionEventOutbound(provenance?.outbound)
         ? { outbound: { origin: provenance.outbound.origin, deliveryId: provenance.outbound.deliveryId } }
         : {}),
-      ...(inboundMessageId ? { inbound: { messageId: inboundMessageId } } : {}),
+      ...(inboundMessageId ? { inbound: { messageId: inboundMessageId, ...(inbound?.answered === true ? { answered: true as const } : {}) } } : {}),
     },
   }
 }
@@ -1662,10 +1727,22 @@ export function loadSessionEnvelopeFile(filePath: string): SessionEnvelope | nul
     } catch {
       mtime = new Date().toISOString()
     }
-    return parseSessionEnvelope(JSON.parse(raw), {
+    const envelope = parseSessionEnvelope(JSON.parse(raw), {
       recordedAt: mtime,
       fileMtimeAt: mtime,
     })
+    // A busy session may not yet hold its receipt. The journal is authoritative across that gap.
+    if (envelope && path.basename(path.dirname(filePath)) === "a2a") {
+      const root = path.resolve(path.dirname(filePath), "../../../..")
+      for (const event of envelope.events) {
+        const inbound = event.provenance.inbound
+        if (!inbound?.messageId.startsWith("a2a:") || inbound.answered) continue
+        const id = inbound.messageId.slice("a2a:".length)
+        const receipt = readInboundOutcome(root, "a2a", id)
+        if (receipt?.id === id && receipt.sense === "a2a" && receipt.outcome === "answered") inbound.answered = true
+      }
+    }
+    return envelope
   } catch {
     return null
   }

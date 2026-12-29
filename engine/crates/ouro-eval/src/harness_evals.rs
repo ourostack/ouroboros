@@ -312,6 +312,7 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
     let model = PrefixCaptureModel::new();
 
     // Every turn is a guest's: they share one prefix, and Family's holds more of the psyche.
+    // None is a friend's in a chat, which holds fewer tools.
     // Turn 1: Day 1, cli, Alex (Friend)
     let mut r1 = TurnRequest::new("cache-sess", "Good morning.");
     r1.trust = Trust::Friend;
@@ -323,11 +324,11 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
         return fail(id, assertions, "turn 1 failed");
     }
 
-    // Turn 2: Day 2 (+24h), teams, Sam (Friend), triggers 2-step tool-use turn!
+    // Turn 2: Day 2 (+24h), mail, Sam (Friend), triggers 2-step tool-use turn!
     clock.advance(86_400_000);
     let mut r2 = TurnRequest::new("cache-sess", "TRIGGER_TOOL_TURN check project alpha");
     r2.trust = Trust::Friend;
-    r2.transport = Some("teams".into());
+    r2.transport = Some("mail".into());
     r2.sender_name = Some("Sam Synthetic".into());
     r2.friend_id = Some("friend-sam".into());
     r2.inbound_key = Some("cache-k2".into());
@@ -422,7 +423,7 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
         && v0.contains("Alex Synthetic")
         && v0.contains("trust: Friend")
         && v1.contains("2026-12-02T")
-        && v1.contains("sense: teams")
+        && v1.contains("sense: mail")
         && v1.contains("Sam Synthetic")
         && v1.contains("trust: Friend")
         && v3.contains("2026-12-03T")

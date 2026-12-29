@@ -16,6 +16,7 @@ import { getSenseSessionPath } from "../../senses/shared-turn"
 import { FileTelegramEffectJournal, prepareTelegramEffect } from "../../senses/telegram-effect-adapter"
 import { createObligation, markObligationReturnReady, readObligation } from "../../arc/obligations"
 import { withSessionTurnLease } from "../../mind/session-transaction"
+import { deriveSessionChronology, loadSessionEnvelopeFile } from "../../heart/session-events"
 import { sampleOwnerSession, sampleProduct, useSampleProduct } from "../test-helpers/sample-product"
 
 const FAILSAFE_NOTICE = sampleProduct.eventSources!["house-watch"]!.privileged![0]!.failsafeNotice!
@@ -1253,6 +1254,13 @@ describe("Telegram sense", () => {
 
   it("sends a grounded reply into the recorded session and contains a missing grounding", async () => {
     const sessionPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "telegram-session-grounding-")), "session.json")
+    fs.writeFileSync(sessionPath, JSON.stringify({
+      version: 2, projection: {}, events: [
+        { role: "user", content: "what's up?", relations: { references: [inboundReference(24, "25")] } },
+        { role: "assistant", content: null, toolCalls: [{ id: "answer", type: "function", function: { name: "settle", arguments: '{"answer":"ignored"}' } }] },
+        { role: "tool", toolCallId: "answer", content: "(delivered)" },
+      ],
+    }))
     const grounded = fixture({ agentName: "caretaker",
       acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST, label: "whats-up" }),
       acceptanceReceiptRoot: path.dirname(sessionPath),
@@ -1261,6 +1269,7 @@ describe("Telegram sense", () => {
     })
     await grounded.getOnMessage()({ updateId: 24, messageId: "25", userId: "42", chatId: "42", text: "what's up?" })
     expect(grounded.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: "house_status: the house is well.", parse_mode: "HTML" }, undefined)
+    expect(deriveSessionChronology(loadSessionEnvelopeFile(sessionPath)!.events).unansweredInboundCount).toBe(0)
 
     const missing = fixture({ agentName: "caretaker",
       acceptanceMarker: () => ({ scenarioHandleDigest: "e".repeat(64), label: "whats-up" }),
@@ -1270,6 +1279,61 @@ describe("Telegram sense", () => {
     })
     await missing.getOnMessage()({ updateId: 26, messageId: "27", userId: "42", chatId: "42", text: "status" })
     expect(missing.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: "I couldn't complete that turn. The failure was recorded; please try again.", parse_mode: "HTML" }, undefined)
+  })
+
+  it("recovers a grounded answer accepted before its chat was updated without sending it again", async () => {
+    const first = fixture({
+      agentName: "caretaker",
+      acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST, label: "whats-up" }),
+      acceptanceReceiptRoot: fs.mkdtempSync(path.join(os.tmpdir(), "telegram-recovery-receipt-")),
+      runWithToolReceiptCollection: collectHouseStatus,
+      // Stop at acceptance: without a returned session path the first process cannot record the effect in the chat.
+      runTurn: async () => ({ response: "ignored", deliveries: [], deliveryFailures: [], ponderDeferred: false }),
+    })
+    const subject = opaqueTelegramSubject("k".repeat(43), "test-token", "42", "42")
+    const file = getSenseSessionPath("caretaker", `telegram-user:${subject}`, "telegram", `telegram:${subject}`, first.agentRoot)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify({ version: 2, projection: {}, events: [
+      { role: "user", content: "what's up?", relations: { references: [inboundReference(24, "25")] } },
+    ] }))
+    await first.getOnMessage()({ updateId: 24, messageId: "25", userId: "42", chatId: "42", text: "what's up?" })
+    expect(sent(first.api.request)).toHaveLength(1)
+    expect(deriveSessionChronology(loadSessionEnvelopeFile(file)!.events).unansweredInboundCount).toBe(1)
+    await first.app.stop()
+
+    const restarted = fixture({ agentName: "caretaker", agentRoot: first.agentRoot })
+    await restarted.app.run()
+    expect(sent(restarted.api.request)).toHaveLength(0)
+    const { events } = loadSessionEnvelopeFile(file)!
+    expect(events.filter((event) => event.content === "house_status: the house is well.")).toHaveLength(1)
+    expect(deriveSessionChronology(events).unansweredInboundCount).toBe(0)
+  })
+
+  it("does not count a recovered fragment as the whole grounded answer", async () => {
+    const api = deliveryApi({ message_id: 71 }, new Error("second chunk failed"))
+    const f = fixture({ agentName: "caretaker", api })
+    const subject = opaqueTelegramSubject("k".repeat(43), "test-token", "42", "42")
+    const target = { kind: "approved_relationship" as const, friendId: `telegram-user:${subject}`, sessionKey: `telegram:${subject}` }
+    const file = getSenseSessionPath("caretaker", target.friendId, "telegram", target.sessionKey, f.agentRoot)
+    const reference = inboundReference(24, "25")
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify({ version: 2, projection: {}, events: [
+      { role: "user", content: "what's up?", relations: { references: [reference] } },
+    ] }))
+    const store = new FileTelegramEffectJournal(path.join(f.agentRoot, "state", "telegram", "effects"))
+    const prepared = prepareTelegramEffect(store, {
+      idempotencyKey: `turn:${subject}:24:delivery:0`, target, authorClass: "butler",
+      effect: { kind: "text", text: "x".repeat(7_000), groundedReplyTo: reference },
+      authorization: { allowed: true, receiptId: "test", expiresAt: "2099-01-01T00:00:00.000Z", transport: { chatId: "42" } },
+    })
+    try {
+      await f.app.run()
+      expect(sent(api.request)).toHaveLength(2)
+      expect(deriveSessionChronology(loadSessionEnvelopeFile(file)!.events).unansweredInboundCount).toBe(1)
+      expect(store.read(prepared.id).parts.map((part) => part.state)).toEqual(["accepted", "indeterminate"])
+    } finally {
+      store.close()
+    }
   })
 
   it("records partial chunk delivery as an error without sending a duplicate fallback", async () => {

@@ -19,13 +19,20 @@ WINDOWS, SITES = sys.platform == "win32", ["api.telegram.org", "api.anthropic.co
 # This process still needs the real GitHub, so it keeps the addresses from before the stand-ins take the names.
 _real, _look = {h: socket.getaddrinfo(h, 443, socket.AF_INET, socket.SOCK_STREAM) for h in SITES[2:]}, socket.getaddrinfo
 socket.getaddrinfo = lambda host, *a, **k: _real.get(host) or _look(host, *a, **k)
+# This process checks the real sites against its own list, whatever happens to the machine's while it stands in for them.
+class Named(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        try: return super().https_open(req)
+        except urllib.error.URLError as e: e.site = req.host; raise
+urllib.request.install_opener(urllib.request.build_opener(Named(context=ssl.create_default_context(cafile=certifi.where()))))
 def github_token(kind="gho_"): return kind + "".join(random.choices(string.ascii_letters + string.digits, k=36 if kind == "gho_" else 82))
 def new_token(): return "7104428193:AA" + "".join(random.choices(string.ascii_letters + string.digits, k=33))
 def fault(e):
     """What went wrong and where. Never the message: a refused header quotes the token."""
     import traceback
     why = getattr(e, "reason", None)
-    return type(e).__name__ + (f" ({type(why).__name__})" if isinstance(why, BaseException) else "") + " at " + " < ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(traceback.extract_tb(e.__traceback__)[-6:]))
+    said = " " + getattr(why, "verify_message", "") + " from " + getattr(e, "site", "?") if isinstance(why, ssl.SSLError) else ""
+    return type(e).__name__ + said + (f" ({type(why).__name__})" if isinstance(why, BaseException) else "") + " at " + " < ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(traceback.extract_tb(e.__traceback__)[-6:]))
 class Telegram:
     token, person_id, username = new_token(), 512204417, "newcomer_agent_bot"
     def __init__(self, bin_dir, say, anthropic, github):

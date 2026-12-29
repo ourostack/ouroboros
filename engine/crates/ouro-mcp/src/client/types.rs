@@ -39,6 +39,13 @@ impl Tool {
         self.hint("destructiveHint")
     }
 
+    /// It says that it destroys nothing, and doesn't say that it reaches outside. MCP reads a
+    /// missing `openWorldHint` as true, but Desk's tools for notes and tasks leave it out.
+    pub fn only_records(&self) -> bool {
+        let says_no = |a: &Value| a.get("destructiveHint").and_then(Value::as_bool) == Some(false);
+        self.annotations.as_ref().is_some_and(says_no) && !self.hint("openWorldHint")
+    }
+
     /// Calling it again with the same arguments changes nothing more.
     pub fn idempotent_hint(&self) -> bool {
         self.hint("idempotentHint")
@@ -189,6 +196,24 @@ pub enum ClientEvent {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_tool_only_records_when_it_says_it_destroys_nothing_and_reaches_nobody() {
+        let records = |annotations: Value| {
+            let tool = json!({"name": "t", "inputSchema": {}, "annotations": annotations});
+            serde_json::from_value::<Tool>(tool).unwrap().only_records()
+        };
+        assert!(records(
+            json!({"destructiveHint": false, "openWorldHint": false})
+        ));
+        assert!(records(json!({"destructiveHint": false})));
+        assert!(!records(
+            json!({"destructiveHint": false, "openWorldHint": true})
+        ));
+        assert!(!records(json!({"destructiveHint": true})));
+        assert!(!records(json!({"idempotentHint": true})));
+        assert!(!records(json!(null)));
+    }
 
     #[test]
     fn flattens_every_block_kind() {

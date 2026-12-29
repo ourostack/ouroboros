@@ -423,7 +423,8 @@ impl ToolExecutor for Danger {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![
             ToolDescriptor::new("wire_money", "Send money.", json!({"type": "object"}))
-                .with_effect(Effect::Consequential, true),
+                .with_effect(Effect::Consequential, true)
+                .in_chat(),
         ]
     }
 
@@ -697,6 +698,57 @@ fn check_habit_after_approval(session: &str, chat: bool, by: &str) {
         "{file}"
     );
     assert!(!file.contains("fixture-approver"));
+}
+
+#[test]
+fn a_chats_turn_holds_no_work_after_an_approval_either() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let daemon = Daemon::open(&root)
+        .unwrap()
+        .with_extra_tools(Arc::new(Danger(ran.clone())));
+    for (n, sense) in ["imessage", "mail"].into_iter().enumerate() {
+        let session = format!("{sense}:fixture-room");
+        let mut ask = TurnRequest::new(&session, "/tool wire_money {}");
+        ask.trust = Trust::Family;
+        ask.transport = Some(sense.into());
+        let asked = daemon.run_turn(&ask, &SyntheticModel).unwrap();
+        let approval = asked.approval.unwrap();
+        let answer = ApprovalAnswer {
+            checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+            digest: approval["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        // The yes comes from a terminal.
+        let mut yes = TurnRequest::new(&session, "");
+        yes.trust = Trust::Family;
+        let held = Mutex::new(Vec::new());
+        let model = Tools(&held);
+        daemon.resume(&yes, &answer, &model).unwrap();
+        assert_eq!(ran.load(Ordering::SeqCst), n + 1);
+        let held = held.lock().unwrap();
+        let has = |name: &str| held.iter().any(|t| t == name);
+        assert!(has("wire_money") && has("read_file"), "{sense}: {held:?}");
+        for work in ["shell", "write_file"] {
+            assert_eq!(has(work), sense == "mail", "{sense}: {work}");
+        }
+    }
+}
+
+/// Keeps the names of the tools of the last request.
+struct Tools<'a>(&'a Mutex<Vec<String>>);
+
+impl ModelExecutor for Tools<'_> {
+    fn complete(
+        &self,
+        req: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        *self.0.lock().unwrap() = req.tools.iter().map(|t| t.name.clone()).collect();
+        SyntheticModel.complete(req, cancel)
+    }
 }
 
 #[test]

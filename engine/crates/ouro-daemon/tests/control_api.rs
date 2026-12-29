@@ -1455,14 +1455,6 @@ fn spawn_delayed_http_server(
     (format!("http://{addr}"), handle)
 }
 
-fn is_timeout_error(err: &str) -> bool {
-    let lower = err.to_lowercase();
-    lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("os error 10060")
-        || lower.contains("did not properly respond after a period of time")
-}
-
 #[test]
 fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
     use ouro_daemon::ControlClient;
@@ -1487,12 +1479,12 @@ fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
     // Snappy control/read endpoints respect the short read timeout.
     let health_err = client.health().unwrap_err();
     assert!(
-        is_timeout_error(&health_err),
+        health_err.contains("timed out"),
         "expected read timeout for health(), got: {health_err}"
     );
     let status_err = client.status().unwrap_err();
     assert!(
-        is_timeout_error(&status_err),
+        status_err.contains("timed out"),
         "expected read timeout for status(), got: {status_err}"
     );
 
@@ -1521,11 +1513,113 @@ fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
         .post_message("s1", &json!({"message": "exceeds turn timeout"}))
         .unwrap_err();
     assert!(
-        is_timeout_error(&turn_err),
+        turn_err.contains("timed out"),
         "expected turn timeout for post_message(), got: {turn_err}"
     );
 
     server_handle.join().unwrap();
+}
+
+// Windows can discard a reply that has arrived once the peer resets the connection, so there
+// even a plain socket loses this race.
+#[cfg(not(windows))]
+#[test]
+fn control_client_keeps_replies_when_peer_closes_with_request_unread() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        // The timings and repetitions come from the macOS reproduction in issue #3507:
+        // a single immediate close often misses the race.
+        for unread in [false, true] {
+            for delay in [0, 5, 10, 20, 40, 80, 160] {
+                for _ in 0..500 {
+                    let (mut peer, _) = listener.accept().unwrap();
+                    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut head = Vec::new();
+                    let mut byte = [0];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        peer.read_exact(&mut byte).unwrap();
+                        head.push(byte[0]);
+                    }
+                    assert!(head.starts_with(b"POST /v1/turns/desk/cancel "));
+                    if unread {
+                        assert_eq!(peer.peek(&mut byte).unwrap(), 1);
+                    } else {
+                        let mut body = [0; 2];
+                        peer.read_exact(&mut body).unwrap();
+                        assert_eq!(&body, b"{}");
+                    }
+                    peer.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"error\":\"not here\"}")
+                        .unwrap();
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < Duration::from_micros(delay) {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+        listener.set_nonblocking(true).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    });
+
+    let client = ouro_daemon::ControlClient::new(format!("http://{address}"), "test");
+    for _ in 0..2 * 7 * 500 {
+        let reply = client.post("/v1/turns/desk/cancel", &json!({})).unwrap();
+        assert_eq!(reply, (404, json!({"error": "not here"})));
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn control_client_does_not_follow_a_redirect_after_a_command() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(peer.try_clone().unwrap());
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            head.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        assert!(head.starts_with("POST /v1/turns/desk/cancel "));
+        let mut body = [0; 2];
+        reader.read_exact(&mut body).unwrap();
+        peer.write_all(b"HTTP/1.1 302 Found\r\nLocation: /again\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+        drop(peer);
+        drop(reader);
+        listener.set_nonblocking(true).unwrap();
+        let until = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < until {
+            match listener.accept() {
+                Ok((mut second, _)) => {
+                    second
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .unwrap();
+                    return true;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+        false
+    });
+
+    let client = ouro_daemon::ControlClient::new(format!("http://{address}"), "test");
+    let result = client.post("/v1/turns/desk/cancel", &json!({}));
+    let repeated = server.join().unwrap();
+    assert!(!repeated, "the command was followed by another request");
+    assert_eq!(result.unwrap(), (302, json!({})));
 }
 
 /// A daemon must stop even when its sense socket file is already gone (a test's temp folder

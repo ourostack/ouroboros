@@ -513,7 +513,8 @@ impl ToolExecutor for WebTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
         ]
     }
 

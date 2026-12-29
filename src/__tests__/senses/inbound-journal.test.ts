@@ -180,6 +180,15 @@ describe("the shared inbound journal", () => {
     expect(readInboundOutcome(root, "test-sense", "new")).not.toBeNull()
   })
 
+  it("does not turn an unrelated outcome into a recorded answer", () => {
+    const root = agentRoot()
+    const journal = openInboundJournal(root, "a2a")
+    journal.record("lost", {})
+    journal.settle("lost", "failed", "disconnected")
+    expect(() => journal.recordedInSession("lost")).toThrow("missing pending session receipt")
+    expect(journal.outcome("lost")).toMatchObject({ outcome: "failed", detail: "disconnected" })
+  })
+
   it("serializes concurrent async spoke notes on the same inbound and ignores missing inbounds", async () => {
     const root = agentRoot()
     const journal = openInboundJournal<{ text: string }>(root, "test-sense")

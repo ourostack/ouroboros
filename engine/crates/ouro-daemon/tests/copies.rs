@@ -3989,8 +3989,18 @@ fn a_message_handed_to_a_running_turn_elsewhere_is_never_said_to_be_unsent() {
     }
     let hook = refusing(&w, "answers");
     let send = sending_to(&second, "a:chat", "ready", "call-1");
-    let until = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < until {
+    let journal = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
+    let was_handed = || {
+        let handed = "SELECT count(*) FROM turn_attempts WHERE inbound_key LIKE '%:relay:%'";
+        let rows: u32 = journal.query_row(handed, [], |row| row.get(0)).unwrap();
+        rows > 0
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while !was_handed() {
+        assert!(
+            std::time::Instant::now() < until,
+            "it was never handed over"
+        );
         first.copies.make_calls();
         std::thread::sleep(Duration::from_millis(100));
     }

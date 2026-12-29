@@ -43,7 +43,7 @@ vi.mock("../../repertoire/mcp-manager", async () => {
 
 import { resetConfigCache } from "../../heart/config"
 import { resetIdentity } from "../../heart/identity"
-import { loadSessionEnvelopeFile } from "../../heart/session-events"
+import { deriveSessionChronology, loadSessionEnvelopeFile } from "../../heart/session-events"
 import { saveSession } from "../../mind/context"
 import { createTelegramSenseApp, opaqueTelegramSubject } from "../../senses/telegram"
 import { sampleOwnerSession, sampleProduct, useSampleProduct } from "../test-helpers/sample-product"
@@ -106,6 +106,7 @@ describe("Telegram text-terminal delivery causality", () => {
   })
 
   afterEach(() => {
+    vi.restoreAllMocks()
     process.argv = originalArgv
     resetConfigCache()
     resetIdentity()
@@ -335,6 +336,32 @@ describe("Telegram text-terminal delivery causality", () => {
       await app.stop()
     }
   }, 20_000)
+
+  it.each([true, false])("counts a saved settle only when Telegram accepted its answer (accepted: %s)", async (accepted) => {
+    harness.runAgent.mockImplementationOnce(async (messages, callbacks) => {
+      callbacks.onModelStart()
+      callbacks.onToolStart("settle", { answer: FINAL })
+      callbacks.onTextChunk(FINAL)
+      callbacks.onToolEnd("settle", FINAL, true)
+      messages.push(
+        { role: "assistant", content: null, tool_calls: [{ id: "answer", type: "function", function: { name: "settle", arguments: JSON.stringify({ answer: FINAL }) } }] },
+        { role: "tool", tool_call_id: "answer", content: "(delivered)" },
+      )
+      return { outcome: "settled", completion: { answer: FINAL, intent: "complete" } }
+    })
+    const { app, onMessage } = createAuthorizedApp(vi.fn(async (method, params) => {
+      if (method === "sendMessage" && params.text === FINAL && !accepted) throw new Error("Telegram refused the answer")
+      return { message_id: 4245 }
+    }))
+    try {
+      await onMessage({ updateId: 4001, messageId: "4002", userId, chatId, text: "Is the shelf visible?" })
+      const { events } = loadOnlySession()
+      expect(events.some((event) => event.toolCallId === "answer" && event.content === "(delivered)")).toBe(true)
+      expect(deriveSessionChronology(events).unansweredInboundCount).toBe(accepted ? 0 : 1)
+    } finally {
+      await app.stop()
+    }
+  })
 
   it("reuses the canonical terminal event when the first final send fails before acceptance", async () => {
     const nerves = vi.spyOn(nervesRuntime, "emitNervesEvent")

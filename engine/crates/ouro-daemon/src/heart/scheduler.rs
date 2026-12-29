@@ -462,6 +462,11 @@ impl Daemon {
         at_ms: Option<u64>,
     ) -> Option<ouro_arc::HabitOrigin> {
         if matches!(req.transport.as_deref(), Some("habit" | "scheduler")) {
+            let job = hand_off::job_in(&req.session)
+                .and_then(|id| hand_off::of(&self.arc_store().ok()?, id));
+            if let Some(job) = job {
+                return job.origin;
+            }
             return Some(ouro_arc::HabitOrigin::SelfMade);
         }
         let known = |s: &Option<String>| {

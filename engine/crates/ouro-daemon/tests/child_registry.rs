@@ -21,6 +21,10 @@ use std::time::{Duration, Instant};
 /// Longer than any check here should take; a wait this long means the test is broken.
 const PATIENCE: Duration = Duration::from_secs(60);
 
+/// The timeout given to a wait that should end early. One that runs to it takes at least this long,
+/// so a test compares with it: a shorter limit would fail on a slow runner.
+const WAIT: Duration = Duration::from_secs(120);
+
 fn write_file(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -247,25 +251,25 @@ fn a_later_turn_waits_for_the_child_an_earlier_turn_started_in_one_call() {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             gate.open();
-            Instant::now()
         })
     };
+    let asked = Instant::now();
     let waited = call(
         &daemon,
         &model,
         "chat-1",
         "subagent_wait",
-        json!({"id": id, "timeout_ms": 120_000}),
+        json!({"id": id, "timeout_ms": WAIT.as_secs() * 1000}),
     );
-    let returned = Instant::now();
-    let opened = opener.join().unwrap();
+    let took = asked.elapsed();
+    opener.join().unwrap();
     assert_eq!(waited["status"], "completed", "{waited}");
     assert_eq!(
         waited["summary"],
         "child finished: HOLD: count the open loops"
     );
     assert!(
-        returned.saturating_duration_since(opened) < Duration::from_secs(10),
+        took < WAIT,
         "the wait ended when the child reported, not at its timeout"
     );
 
@@ -333,7 +337,7 @@ fn a_later_turn_cancels_the_child_an_earlier_turn_started() {
         &model,
         "chat-1",
         "subagent_wait",
-        json!({"id": id, "timeout_ms": 120_000}),
+        json!({"id": id, "timeout_ms": WAIT.as_secs() * 1000}),
     );
     assert_eq!(waited["status"], "cancelled", "{waited}");
     assert!(gate.saw_cancel.load(Ordering::SeqCst));
@@ -355,10 +359,10 @@ fn waiting_on_an_id_no_spawn_returned_answers_at_once() {
         &model,
         "chat-1",
         "subagent_wait",
-        json!({"id": "sub-never-spawned", "timeout_ms": 120_000}),
+        json!({"id": "sub-never-spawned", "timeout_ms": WAIT.as_secs() * 1000}),
     );
     assert!(waited.to_string().contains("no sub-agent"), "{waited}");
-    assert!(asked.elapsed() < Duration::from_secs(10));
+    assert!(asked.elapsed() < WAIT);
 }
 
 #[test]
@@ -426,10 +430,10 @@ fn a_child_a_stopped_daemon_left_running_reads_interrupted_after_restart() {
         &model,
         "chat-1",
         "subagent_wait",
-        json!({"id": "sub-1-orphan", "timeout_ms": 120_000}),
+        json!({"id": "sub-1-orphan", "timeout_ms": WAIT.as_secs() * 1000}),
     );
     assert_eq!(waited["status"], "interrupted", "{waited}");
-    assert!(asked.elapsed() < Duration::from_secs(10));
+    assert!(asked.elapsed() < WAIT);
 
     let legacy = call(
         &after,
@@ -485,7 +489,7 @@ fn another_daemon_starting_on_the_bundle_leaves_a_live_child_running() {
         &model,
         "chat-1",
         "subagent_wait",
-        json!({"id": id, "timeout_ms": 120_000}),
+        json!({"id": id, "timeout_ms": WAIT.as_secs() * 1000}),
     );
     assert_eq!(waited["status"], "cancelled", "{waited}");
 }
@@ -531,7 +535,7 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
         &model,
         "chat-1",
         "subagent_wait",
-        json!({"id": id, "timeout_ms": 120_000}),
+        json!({"id": id, "timeout_ms": WAIT.as_secs() * 1000}),
     );
     assert_eq!(waited["status"], "completed", "{waited}");
     assert_eq!(
@@ -552,7 +556,7 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
         &model,
         "chat-1",
         "subagent_wait",
-        json!({"id": writer, "timeout_ms": 120_000}),
+        json!({"id": writer, "timeout_ms": WAIT.as_secs() * 1000}),
     );
     assert_eq!(waited["status"], "completed", "{waited}");
     assert!(

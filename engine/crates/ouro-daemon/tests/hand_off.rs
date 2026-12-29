@@ -8,8 +8,10 @@ use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
 use ouro_core::{Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, Role, Trust};
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
+use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
@@ -641,4 +643,174 @@ fn a_hand_off_it_cannot_carry_is_refused_with_why() {
     let (text, is_error) = w.tool(Trust::Friend, "cancel_scheduled_task", &list);
     assert!(is_error, "{text}");
     assert_eq!(w.status(&id), TASK_WATCHING);
+}
+
+/// A message from Nora in her chat on `sense`.
+fn text_from_nora(sense: &str, trust: Trust, text: &str) -> TurnRequest {
+    let mut req = TurnRequest::new(&format!("{sense}:conv-nora"), text);
+    req.trust = trust;
+    req.transport = Some(sense.into());
+    req.sender_name = Some("Nora".into());
+    req.reply_to = Some(ReplyTo {
+        sense: sense.into(),
+        conversation_id: "conv-nora".into(),
+        message_id: None,
+        in_reply_to: None,
+    });
+    req
+}
+
+#[test]
+fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
+    let w = world(model(|_, _| Ok(say("Hi."))));
+    let holds = |sense: &str, trust: Trust| {
+        let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+        let req = text_from_nora(sense, trust, "hello");
+        w.daemon.run_turn_arc(&req, model).unwrap();
+        let request = w.model.requests().pop().unwrap();
+        let told = newest_prompt(&request).contains("start it with hand_off");
+        let tools: Vec<String> = request.tools.into_iter().map(|t| t.name).collect();
+        (tools, told)
+    };
+    let work = [
+        "shell",
+        "write_file",
+        "append_file",
+        "edit_file",
+        "apply_patch",
+        "voice_call",
+        "run_habit_now",
+        "subagent_spawn",
+        "subagent_wait",
+    ];
+    for trust in [Trust::Friend, Trust::Family] {
+        // The same everywhere, so the provider's cache of them holds from one chat to the next.
+        let (everywhere, _) = holds("imessage", trust);
+        for sense in ["imessage", "teams", "telegram"] {
+            let (tools, told) = holds(sense, trust);
+            assert!(told, "{sense}");
+            assert_eq!(tools, everywhere, "{sense}");
+            for name in [
+                "hand_off",
+                "cancel_scheduled_task",
+                "send_message",
+                "rest",
+                "track_promise",
+                "schedule_task",
+                "read_file",
+                "grep",
+                "web_search",
+                "fetch_url",
+                "job_status",
+                "job_kill",
+            ] {
+                assert!(tools.iter().any(|t| t == name), "{sense}: {name}");
+            }
+            let held: Vec<_> = work
+                .iter()
+                .filter(|n| tools.iter().any(|t| t == *n))
+                .collect();
+            assert!(held.is_empty(), "{sense}: {held:?}");
+        }
+    }
+    // A turn beside a busy one leaves the work to that one.
+    for takes in [true, false] {
+        w.clock.advance(1_000);
+        let mut req = text_from_nora("imessage", Trust::Family, "are you there?");
+        req.session = format!("imessage:conv-nora#side-{takes}");
+        req.beside = Some(takes);
+        let model = ScriptedModel::new(|_, _| Ok(say("Yes.")));
+        let asked = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        w.daemon.run_turn_arc(&req, asked).unwrap();
+        let requests = model.requests();
+        assert_eq!(requests.len(), 1);
+        let prompt = newest_prompt(&requests[0]);
+        assert!(!prompt.contains("start it with hand_off"), "{prompt}");
+    }
+    // Nobody's next message waits there, or the turn couldn't hand anything off.
+    for (sense, trust) in [
+        ("cli", Trust::Family),
+        ("mail", Trust::Family),
+        ("a2a", Trust::Family),
+        ("voice", Trust::Family),
+        ("teams", Trust::Acquaintance),
+    ] {
+        let (tools, told) = holds(sense, trust);
+        assert!(!told, "{sense}");
+        for name in work {
+            assert!(tools.iter().any(|t| t == name), "{sense}: {name}");
+        }
+    }
+}
+
+#[test]
+fn a_text_during_a_long_job_is_answered_by_the_chats_own_turn() {
+    let running = Arc::new(OnceLock::<Arc<Daemon>>::new());
+    let answered = Arc::new(OnceLock::<String>::new());
+    let (daemon, heard) = (Arc::clone(&running), Arc::clone(&answered));
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let command = format!("touch '{}'", ran.display());
+    let tried = AtomicBool::new(false);
+    let w = world(model(move |prompt, request| {
+        if prompt.contains("This job was handed to you") {
+            // The job is at work, and Nora writes.
+            let req = text_from_nora("teams", Trust::Family, "what time is the van?");
+            let chat = ScriptedModel::new(|_, _| Ok(say("At nine.")));
+            let report = daemon.get().unwrap().run_turn_arc(&req, chat).unwrap();
+            heard.set(report.text).unwrap();
+            return Ok(say("Tram A is 2 euros cheaper."));
+        }
+        // It tries to do the work itself first.
+        Ok(if !has_result(request) {
+            call("own", "shell", json!({"command": command}))
+        } else if !tried.swap(true, Ordering::SeqCst) {
+            call("off", "hand_off", comparison())
+        } else {
+            say("On it.")
+        })
+    }));
+    let _ = running.set(Arc::clone(&w.daemon));
+    let req = text_from_nora("teams", Trust::Family, "compare the trams");
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    let first = w.daemon.run_turn_arc(&req, model).unwrap();
+    assert_eq!(first.text, "On it.");
+    assert!(!ran.exists(), "the chat did the work itself");
+    assert!(answered.get().is_none());
+    w.settle();
+    assert_eq!(answered.get().map(String::as_str), Some("At nine."));
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("Tram A is 2 euros cheaper."));
+}
+
+#[test]
+fn a_habit_a_job_makes_says_who_asked_for_the_job() {
+    let habit = "---\ncadence: 1h\n---\nCheck the tide.";
+    let file = json!({"path": "habits/tide.md", "content": habit});
+    let w = world(model(move |prompt, request| {
+        Ok(
+            match (
+                prompt.contains("This job was handed to you"),
+                has_result(request),
+            ) {
+                (true, false) => call("make", "write_file", file.clone()),
+                (true, true) => say("It is made."),
+                (false, false) => call("off", "hand_off", comparison()),
+                (false, true) => say("On it."),
+            },
+        )
+    }));
+    let mut req = text_from_nora("teams", Trust::Family, "check the tide every hour");
+    req.friend_id = Some("friend-nora".into());
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    w.daemon.run_turn_arc(&req, model).unwrap();
+    w.settle();
+    let made = std::fs::read_to_string(w.root.join("habits/tide.md")).unwrap();
+    let origin = made.lines().find(|l| l.starts_with("habit_origin:"));
+    let origin = origin.unwrap();
+    assert!(
+        origin.contains("Nora (friend_id: friend-nora)") && origin.contains("teams:conv-nora"),
+        "{origin}"
+    );
 }

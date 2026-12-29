@@ -536,8 +536,8 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
         }
         return match ouro_daemon::Daemon::open(&root) {
             Ok(daemon) => {
-                let daemon = daemon.with_desk(crate::user_home_dir());
-                let data = doctor_report::report(&daemon, &m.agent, mode.probe);
+                let daemon = daemon.with_desk(home.map(Path::to_path_buf));
+                let data = doctor_report::report_in(home, &daemon, &m.agent, mode.probe);
                 lines_of_outcome(m, &json!({"data": data}))
             }
             Err(e) => vec![red(
@@ -1060,12 +1060,16 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "hi").unwrap();
         m.bundle = Some(root.to_string_lossy().into_owned());
-        let (out, text) = outcome(&[m], &[], None, Mode::default(), None);
+        let (out, text) = outcome(&[m], &[], Some(dir.path()), Mode::default(), None);
         // On one machine alone, its one red line is its copies.
         assert!(out.findings, "{text}");
         assert_eq!(text.lines().next().unwrap(), "fleet: 1 of 1 agents red");
         assert!(text.contains("  nobody  lanes   green"), "{text}");
-        let red: Vec<&str> = text.lines().filter(|l| l.contains("  red  ")).collect();
+        // The memory line is about the Mac running this test, which may be short of it.
+        let red: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("  red  ") && !l.starts_with("  nobody  memory "))
+            .collect();
         assert_eq!(red.len(), 1, "{text}");
         assert!(
             red[0].starts_with("  nobody  copies  red    `sync` is off"),
