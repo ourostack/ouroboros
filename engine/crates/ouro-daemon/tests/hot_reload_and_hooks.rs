@@ -211,7 +211,9 @@ fn a_habit_written_in_a_turn_can_be_run_in_it() {
     let root = bundle(dir.path());
     let d = Daemon::open(&root).unwrap();
     // A new habit, then the same one with its text changed.
-    for text in ["Tidy the notes.", "Tidy the photos."] {
+    // The link is made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    for text in ["Tidy the notes.", "Tidy the photos.", link] {
         let mut req = TurnRequest::new("s", r#"/tool run_habit_now {"id":"tidy"}"#);
         req.trust = Trust::Family;
         let none = CancelToken::new();
@@ -219,6 +221,9 @@ fn a_habit_written_in_a_turn_can_be_run_in_it() {
         let turn = d.run_turn_unjournaled_arc(&req, model.clone(), none);
         let said = turn.unwrap().text;
         assert!(said.contains("completed"), "{said}");
+        // The habit wrote it in a session of its own.
+        let hidden = said.contains("plans.example/s/[REDACTED:link-key]");
+        assert!(!said.contains(link) && hidden == (text == link), "{said}");
         let asked = model.2.lock().unwrap();
         assert!(asked.contains(text), "{asked}");
     }

@@ -88,7 +88,7 @@ fn omission_prompt(sense: &str, chat: &str, lines: &[&Omission<'_>], trust: Trus
             for reply in omission.got {
                 let number = numbers.entry(reply).or_insert_with(|| {
                     let n = replies.len() + 1;
-                    replies.push(format!("Reply {n}:\n{}", quoted(reply)));
+                    replies.push(format!("Reply {n}:\n{}", quoted(&hide_link_keys(reply))));
                     n
                 });
                 since.push(number.to_string());

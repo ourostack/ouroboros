@@ -1737,6 +1737,40 @@ fn a_shared_wake_distinguishes_replies_sent_before_a_later_line() {
     assert!(wake.prompt.contains("`m2`, replies 2"));
 }
 
+/// The wake runs in a session of its own, and may have to send the handed line.
+#[test]
+fn a_shared_wake_hides_the_keys_of_links_in_replies_and_keeps_the_handed_ones() {
+    // Made up: neither opens anything.
+    let handed = "https://trains.example/s/m4Xc9TqLw2RzB7nHj5VkYd8GsPf3uEaK6iQo1WtZ";
+    let replied = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ/week";
+    let line = |key, in_reply_to| Handed {
+        from: "cli",
+        text: handed,
+        key,
+        in_reply_to,
+    };
+    let got = [format!("Here it is: {replied}")];
+    for lines in [
+        vec![line("one", Some("m1"))],
+        vec![line("one", None), line("two", None)],
+    ] {
+        let chat = Conversation::new(&[]);
+        let omissions = lines.into_iter().map(|line| Omission { line, got: &got });
+        let omissions: Vec<_> = omissions.collect();
+        chat.runner
+            .left_out_together("imessage", SAM_CHAT, &omissions, Trust::Family)
+            .unwrap();
+        let store = chat.daemon.arc_store().unwrap();
+        let prompt = &store.list_scheduled_tasks().unwrap()[0].prompt;
+        assert!(prompt.contains(handed), "{prompt}");
+        let shown = "https://plans.example/s/[REDACTED:link-key]/week";
+        assert!(
+            prompt.contains(shown) && !prompt.contains(replied),
+            "{prompt}"
+        );
+    }
+}
+
 /// The same, for a turn that writes with `send_message` and then rests.
 #[test]
 fn a_handed_line_a_send_message_leaves_out_wakes_the_agent() {
