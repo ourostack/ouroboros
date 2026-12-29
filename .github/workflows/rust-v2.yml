@@ -135,12 +135,13 @@ jobs:
 
             # A push to main brings a commit the merge queue has already passed, so testing it again
             # only holds up scarce Mac runners. It still runs to save main's cargo cache: when the
-            # cache's key changed, or an OS has none. If GitHub can't answer, it runs.
+            # cache's key changed, or one of the `rust` jobs' five (Linux, macOS and three on Windows) is
+            # missing. If GitHub can't answer, it runs.
             if [ "$EVENT_NAME" = "push" ] && ! grep -Eq '^engine/(Cargo\.lock|rust-toolchain\.toml)$' "$CHANGED_FILE"; then
               ACTIONS="repos/$GITHUB_REPOSITORY/actions"
               PASSED="$(gh api "$ACTIONS/workflows/rust-v2.yml/runs?head_sha=$COMMIT_SHA&event=merge_group&status=success" --jq .total_count || echo 0)"
-              CACHED="$(gh api "$ACTIONS/caches?ref=refs/heads/main&key=rust-v2-&per_page=100" --jq '[.actions_caches[].key | capture("^rust-v2-(?<os>[a-z]+-latest)-").os] | unique | length' || echo 0)"
-              if [ "$PASSED" -gt 0 ] && [ "$CACHED" -eq 3 ]; then
+              CACHED="$(gh api "$ACTIONS/caches?ref=refs/heads/main&key=rust-v2-&per_page=100" --jq '[.actions_caches[].key | capture("^rust-v2-(?<os>[a-z]+-latest)-[0-9a-f]{64}(?<part>.*)$") | .os + .part] | unique | length' || echo 0)"
+              if [ "$PASSED" -gt 0 ] && [ "$CACHED" -eq 5 ]; then
                 emit "false" "the merge queue passed this exact commit"
               fi
             fi
@@ -198,8 +199,10 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - name: Cache cargo
-        uses: actions/cache@v4
+      # Only main saves this cache, in the last step: see "Save main's cargo cache".
+      - name: Restore main's cargo cache
+        id: cargo
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -250,6 +253,18 @@ jobs:
           cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json"
           python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
           test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
+
+      # The repository's caches share 10 GB. When every pull request and queue build saved its own, they pushed out
+      # main's within minutes, and only main's can be read by all of them (#3074).
+      - name: Save main's cargo cache
+        if: github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
 
   # Apart from `rust`, whose Linux job was close to its limit with these 8 minutes in it. It runs
   # without the `rust` job's cache; its slowest build starts fresh anyway.
