@@ -5946,6 +5946,20 @@ fn drive(
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
         let mut tools = offered_tools(deps.tools, cfg.trust);
         sort_tool_descriptors(&mut tools);
+        if cfg.rest_enabled
+            && cfg
+                .waiting
+                .as_ref()
+                .is_some_and(|w| w.who.is_some() && !w.streams)
+            && let Some(rest) = tools.iter_mut().find(|tool| tool.name == "rest")
+        {
+            let sent = if wrote {
+                "send_message reported success for this chat earlier in this turn; that alone does not say whether the question was answered."
+            } else {
+                "No send_message has reported success for this chat in this turn."
+            };
+            rest.description = format!("{sent} {}", rest.description);
+        }
 
         let mut system = cfg.system.clone();
         if let Some(bounds) = format_bound_orientation(cfg, breaker.steps(), usage, now_ms) {

@@ -458,12 +458,12 @@ impl ToolExecutor for Rest {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut args = json!({"type":"object","additionalProperties":false,
         "properties":{
-            "reason":{"type":"string","description":"Why stay quiet, in a few words your other sessions see. For example: already answered, or they're off to bed."},
+            "reason":{"type":"string","description":"Why the person needs no further reply, in a few words your other sessions see. Already answered means they actually received it, not that you drafted or intend it. Lack of work approval does not answer a question. This field is private."},
             "react":{"type":"string","description":"Optional tapback, such as heart, thumbs_up or laugh. No text fallback."},
             "react_to":{"type":"string","description":"The message the tapback goes on, by its id. Left out, it is the turn's `message_id`, not one that arrived later."}
         }});
         let mut about = String::from(
-            "End the turn without a message. For when you are listening, someone else was asked, or the conversation is over. Calls beside it run first; if one fails or needs approval, or a message comes, the turn goes on so you can read it. Before you rest in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, rest rather than inventing work. An owed answer or result needs a reply, not rest: no build permission is needed to discuss a proposal. Your reason is not delivered to the person, and a reply you intend to write has not been sent. Send the answer or finish with your final reply instead. Optionally react to a message on a supported chat (Friend trust).",
+            "Choose NO_REPLY, not an answer. This is not a finish button: to answer a question or report a result, end with that reply without calling rest, or actually send it with send_message first. A go is needed to build, not to answer a question. Your reason is private, not a reply, and drafting or intending an answer is not sending it. For when you are listening, someone else was asked, or the conversation is over. Calls beside it run first; if one fails or needs approval, or a message comes, the turn goes on so you can read it. Before you rest in a live conversation, ask whether it is alive, not only whether you owe an answer: with a friend, something you're curious about or want to tell them is reason enough to speak. If a heartbeat finds nothing surprising, rest rather than inventing work. Optionally react to a message on a supported chat (Friend trust).",
         );
         if self.call.is_some() {
             about.push_str(

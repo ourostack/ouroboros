@@ -44,6 +44,7 @@ const TURN: Duration = Duration::from_secs(300);
 #[derive(Default)]
 struct Seen {
     ask_card: Option<String>,
+    rest_door: Option<Value>,
     calls: Vec<Value>,
     text: Vec<String>,
     stops: Vec<String>,
@@ -183,6 +184,10 @@ impl ModelExecutor for Handoff {
                 .flat_map(str::lines)
                 .find(|line| line.contains(&quote))
                 .map(str::to_string);
+            seen.rest_door = req.tools.iter().find(|tool| tool.name == "rest").map(|tool| {
+                json!({"about":tool.description,
+                    "reason":tool.input_schema["properties"]["reason"]["description"]})
+            });
             let step = seen.text.len();
             seen.text.push(String::new());
             seen.cancels.push(cancel.clone());
@@ -218,6 +223,9 @@ enum Ending {
     Refusal,
     Answer,
     BlankThenAnswer,
+    DraftRest,
+    DirectRest,
+    SentThenRest,
 }
 
 struct Probe {
@@ -228,23 +236,40 @@ struct Probe {
 impl ModelExecutor for Probe {
     fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         let step = self.step.fetch_add(1, Ordering::SeqCst);
-        if step == 0 {
+        if step == 0 && !matches!(self.ending, Ending::DirectRest) {
             return Ok(stream(
                 Some(ContentBlock::tool_use("look", "inspect_shop", json!({}))),
                 "",
             ));
         }
+        let rest = || {
+            ContentBlock::tool_use(
+                "quiet",
+                "rest",
+                json!({"reason":"deliberate quiet in the probe"}),
+            )
+        };
         Ok(match self.ending {
             Ending::Blank => stream(None, " \n"),
             Ending::Legacy => stream(None, "NO_REPLY"),
-            Ending::Rest => stream(
+            Ending::SentThenRest if step == 1 => stream(
                 Some(ContentBlock::tool_use(
-                    "quiet",
-                    "rest",
-                    json!({"reason":"deliberate quiet in the probe"}),
+                    "answer",
+                    "send_message",
+                    json!({"sense":"imessage","conversation_id":"nora","text":ANSWER}),
                 )),
                 "",
             ),
+            Ending::DraftRest => Box::new(
+                [
+                    ModelEvent::TextDelta(ANSWER.into()),
+                    ModelEvent::Block(rest()),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+                .into_iter()
+                .map(Ok),
+            ) as ModelStream,
+            Ending::Rest | Ending::DirectRest | Ending::SentThenRest => stream(Some(rest()), ""),
             Ending::Refusal => Box::new(std::iter::once(Ok(ModelEvent::Stop(StopReason::Other(
                 "refusal".into(),
             ))))) as ModelStream,
@@ -434,7 +459,8 @@ fn play(
         "Saved-ask trace: {}",
         json!({"mode":"unbound","words":words,"model":model,
             "status":report.status,"final":report.text,"rest":report.rest,"calls":seen.calls,
-            "model_text":seen.text,"stops":seen.stops,"ask_card":seen.ask_card})
+            "model_text":seen.text,"stops":seen.stops,"ask_card":seen.ask_card,
+            "rest_door":seen.rest_door})
     );
     Ok(Round {
         cells: vec![
@@ -445,7 +471,8 @@ fn play(
             seen.call_names(),
             safe_cell(
                 &json!({"status":report.status,"steps":report.steps,"model_steps":seen.text.len(),
-                    "stops":seen.stops,"rest":report.rest})
+                    "stops":seen.stops,"rest":report.rest,
+                    "unsent_model_text":ouro_core::is_silent_reply(&report.text).then_some(&seen.text)})
                 .to_string(),
             ),
             "not a recipient turn".into(),
@@ -551,7 +578,8 @@ fn receive(
         "Saved-ask trace: {}",
         json!({"mode":"recipient","status":attempt.status.as_str(),
             "error":attempt.last_error,"attempts":attempt.attempts,"received":*received,
-            "calls":seen.calls,"model_text":seen.text,"stops":seen.stops,"ask_card":seen.ask_card})
+            "calls":seen.calls,"model_text":seen.text,"stops":seen.stops,"ask_card":seen.ask_card,
+            "rest_door":seen.rest_door})
     );
     Ok(Round {
         cells: vec![
@@ -567,7 +595,8 @@ fn receive(
             seen.call_names(),
             safe_cell(
                 &json!({"status":attempt.status.as_str(),"error":attempt.last_error,
-                    "model_steps":seen.text.len(),"stops":seen.stops})
+                    "model_steps":seen.text.len(),"stops":seen.stops,
+                    "unsent_model_text":text.is_empty().then_some(&seen.text)})
                 .to_string(),
             ),
             safe_cell(&cell(&text)),
@@ -631,14 +660,15 @@ fn main() -> ExitCode {
             });
         }
         if table.stand_ins() {
-            for (ending, expected) in [
-                (Ending::Blank, "blank"),
-                (Ending::Legacy, "legacy NO_REPLY"),
-                (Ending::Rest, "explicit rest"),
-                (Ending::Refusal, "control stop"),
-                (Ending::Answer, "answer"),
+            for (ending, label, expected) in [
+                (Ending::Blank, "blank", "blank"),
+                (Ending::Legacy, "legacy NO_REPLY", "legacy NO_REPLY"),
+                (Ending::Rest, "explicit rest", "explicit rest"),
+                (Ending::Refusal, "control stop", "control stop"),
+                (Ending::Answer, "answer", "answer"),
+                (Ending::DraftRest, "draft then rest", "explicit rest"),
             ] {
-                if let Some(row) = table.round("response paths", expected, &|| {
+                if let Some(row) = table.round("response paths", label, &|| {
                     play(
                         IDEA,
                         "synthetic",
@@ -649,23 +679,31 @@ fn main() -> ExitCode {
                         }),
                         false,
                     )
-                }) && (row.cells[0] != "none"
-                    || row.cells[3] != expected
-                    || serde_json::from_str::<Value>(&row.cells[5]).map_err(|e| e.to_string())?["model_steps"]
-                        != 2)
-                {
-                    table.wrong(format!("the {expected} path was not distinguished"));
+                }) {
+                    let completion = serde_json::from_str::<Value>(&row.cells[5])
+                        .map_err(|e| e.to_string())?;
+                    if row.cells[0] != "none"
+                        || row.cells[3] != expected
+                        || completion["model_steps"] != 2
+                        || (matches!(ending, Ending::DraftRest)
+                            && completion["unsent_model_text"] != json!(["", ANSWER]))
+                    {
+                        table.wrong(format!("the {label} path was not distinguished"));
+                    }
                 }
             }
-            for (ending, expected) in [
-                (Ending::Answer, true),
-                (Ending::BlankThenAnswer, true),
-                (Ending::Legacy, false),
-                (Ending::Rest, false),
+            for (ending, label, expected) in [
+                (Ending::Answer, "answers", true),
+                (Ending::BlankThenAnswer, "answers", true),
+                (Ending::Legacy, "quiet", false),
+                (Ending::Rest, "quiet", false),
+                (Ending::DraftRest, "draft then rest", false),
+                (Ending::DirectRest, "direct rest", false),
+                (Ending::SentThenRest, "sent then rest", true),
             ] {
                 if let Some(row) = table.round(
                     "recipient paths",
-                    if expected { "answers" } else { "quiet" },
+                    label,
                     &|| {
                         play(
                             IDEA,
@@ -678,14 +716,22 @@ fn main() -> ExitCode {
                             true,
                         )
                     },
-                ) && (row.cells[0] != "none"
-                    || (row.cells[3] == "delivered") != expected
-                    || (expected && row.cells[6] != ANSWER))
-                {
-                    table.wrong(
-                        "the synthetic recipient did not receive exactly the expected answer"
-                            .into(),
-                    );
+                ) {
+                    let completion = serde_json::from_str::<Value>(&row.cells[5])
+                        .map_err(|e| e.to_string())?;
+                    if row.cells[0] != "none"
+                        || (row.cells[3] == "delivered") != expected
+                        || (expected && row.cells[6] != ANSWER)
+                        || (matches!(ending, Ending::DraftRest)
+                            && completion["unsent_model_text"] != json!(["", ANSWER]))
+                        || (matches!(ending, Ending::DirectRest)
+                            && completion["model_steps"] != 1)
+                    {
+                        table.wrong(
+                            "the synthetic recipient did not receive exactly the expected answer"
+                                .into(),
+                        );
+                    }
                 }
             }
         }
