@@ -2217,6 +2217,38 @@ fn a_crash_before_tool_execution_resumes_and_executes_approved_tool_once() {
     stop(second, client);
 }
 
+#[test]
+fn an_approval_that_crashes_on_its_last_attempt_is_let_go() {
+    for (crash, runs, came_of_it) in [
+        (ResumeCrash::BeforeTool, 0, ApprovalDisposition::Cancelled),
+        (
+            ResumeCrash::DuringPostToolModel,
+            1,
+            ApprovalDisposition::Executed,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let tool = Arc::new(DeployTool::default());
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let sessions = dir.path().join("sessions");
+        let runner = DiskCoreRunner::new(store, sessions, tool.clone(), clock.clone(), crash);
+        let rig = host_on_with_attempts(dir.path(), &clock, runner, 1);
+        let (client, _rec) = connected(&rig);
+        client.send_inbound(&dm("m1", "ship v7")).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        let id = rig.store.list_approvals(None).unwrap()[0].id.clone();
+
+        client.send_inbound(&dm("m2", "1")).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        assert_eq!(turn(&rig, "m2"), (TurnStatus::Abandoned, 1));
+        assert_eq!(tool.runs.load(Ordering::SeqCst), runs);
+        let left = rig.store.get_approval_checkpoint_and_disposition(&id);
+        assert_eq!(left.unwrap(), (None, Some(came_of_it)));
+        stop(rig, client);
+    }
+}
+
 fn host_on_with_attempts(
     dir: &Path,
     clock: &Arc<ManualClock>,

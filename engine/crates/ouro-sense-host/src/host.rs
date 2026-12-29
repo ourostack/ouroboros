@@ -2554,11 +2554,16 @@ impl Host {
                 let why = format!("turn worker panicked: {said}");
                 let store = &self.inner.store;
                 let max = self.inner.config.max_turn_attempts;
-                if matches!(store.fail_turn(&key, &why, max), Ok(TurnStatus::Pending)) {
-                    let tried = store.turn_attempt(&key).ok().flatten();
-                    self.book_replay(&job, tried.map_or(1, |turn| turn.attempts));
-                }
+                let status = store.fail_turn(&key, &why, max);
                 self.alert("turn_panic", &key, &why);
+                match status {
+                    Ok(TurnStatus::Pending) => {
+                        let tried = store.turn_attempt(&key).ok().flatten();
+                        self.book_replay(&job, tried.map_or(1, |turn| turn.attempts));
+                    }
+                    Ok(TurnStatus::Abandoned) => self.gave_up(&key, "too many failed attempts"),
+                    _ => {}
+                }
                 false
             });
             let (absorbed, following) = self.finish_turn(ck);
@@ -3774,6 +3779,10 @@ impl Host {
         let Some(Decided::Approval(answered)) = self.decisions().decided(key)? else {
             return Ok(());
         };
+        // Stopped because another owner took the approval over: that one settles it.
+        if self.decisions().refused_answer_stopped(key)? {
+            return Ok(());
+        }
         let (store, id) = (&self.inner.store, answered.checkpoint_id.as_str());
         // The attempt left behind still renews its hold, so the row can change in between.
         while let Some(open) = store.get_approval_with_generation(id)? {
