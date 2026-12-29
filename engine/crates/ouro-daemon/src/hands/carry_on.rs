@@ -50,16 +50,27 @@ pub(crate) enum Looked {
     Stopped,
 }
 
+/// Who asks for a look.
+#[derive(Clone, Copy)]
+pub(crate) enum Asker<'a> {
+    /// A session here, which has the answer once it is given.
+    Session(&'a str),
+    /// One question of another Mac. Its answer can get lost on the way, so it is given as often
+    /// as it is asked for.
+    Far(&'a str),
+}
+
 /// What `look` finds, or that it still runs after `wait`, on the wall or by `clock`. `asked` says
 /// what is looked for: the same words from anyone are the same look.
 pub(crate) fn look(
     asked: &str,
-    session: &str,
+    asker: Asker,
     (clock, wait): (&dyn Clock, Duration),
     cancel: &CancelToken,
     look: impl FnOnce() -> Answer + Send + 'static,
 ) -> Looked {
     let (from, began) = (clock.now_ms(), Instant::now());
+    let (Asker::Session(session) | Asker::Far(session)) = asker;
     let mut all = looks();
     all.retain(|l| l.ended.as_ref().is_none_or(|(at, _)| at.elapsed() < KEPT));
     // An answer is only for those who wait for it: anyone else wants what is true now.
@@ -93,8 +104,12 @@ pub(crate) fn look(
             return Looked::Done(Err("its answer was lost; ask again".into()), Duration::ZERO);
         };
         if let Some((at, answer)) = &this.ended {
-            this.waits.remove(session);
-            return Looked::Done(answer.clone(), at.elapsed());
+            let done = Looked::Done(answer.clone(), at.elapsed());
+            match asker {
+                Asker::Session(_) => this.waits.remove(session),
+                Asker::Far(_) => this.waits.insert(session.into(), false),
+            };
+            return done;
         }
         if cancel.is_cancelled() {
             this.waits.entry(session.into()).or_insert(false);
@@ -153,7 +168,7 @@ mod tests {
         let long = Duration::from_secs(60);
         let broke = look(
             "breaks",
-            "s",
+            Asker::Session("s"),
             (&SystemClock, long),
             &CancelToken::new(),
             || panic!("on purpose"),
@@ -169,10 +184,16 @@ mod tests {
         stop.cancel();
         let (end, ends) = std::sync::mpsc::channel::<()>();
         let long = Duration::from_secs(60);
-        let stopped = look("stops", "s", (&SystemClock, long), &stop, move || {
-            let _ = ends.recv();
-            Ok(String::new())
-        });
+        let stopped = look(
+            "stops",
+            Asker::Session("s"),
+            (&SystemClock, long),
+            &stop,
+            move || {
+                let _ = ends.recv();
+                Ok(String::new())
+            },
+        );
         assert!(matches!(stopped, Looked::Stopped));
         drop(end);
         // Its answer is kept, though it came while nobody asked.
@@ -183,9 +204,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let go = CancelToken::new();
-        let again = look("stops", "s", (&SystemClock, long), &go, || {
-            Err("a second look".into())
-        });
+        let again = look(
+            "stops",
+            Asker::Session("s"),
+            (&SystemClock, long),
+            &go,
+            || Err("a second look".into()),
+        );
         assert!(matches!(again, Looked::Done(Ok(_), _)));
     }
 }

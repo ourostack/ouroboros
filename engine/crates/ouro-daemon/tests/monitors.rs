@@ -298,6 +298,7 @@ fn a_read_that_goes_on_wakes_the_agent_once_it_can_have_the_answer() {
     assert_eq!(*asked.lock().unwrap(), 2);
 
     // Once the session has its answer, nothing wakes it.
+    w.scheduler.tick();
     let holding = held.lock().unwrap();
     let id = outlasts();
     drop(holding);
@@ -306,6 +307,7 @@ fn a_read_that_goes_on_wakes_the_agent_once_it_can_have_the_answer() {
     assert!(w.scheduler.tick().tasks_ran.is_empty());
     assert_eq!(w.status(&id), "cancelled");
 
+    w.scheduler.tick();
     // A wake on its way when the chat asks for itself doesn't read again either.
     let holding = held.lock().unwrap();
     let id = outlasts();

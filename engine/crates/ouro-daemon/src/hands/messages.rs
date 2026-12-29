@@ -11,9 +11,9 @@
 //! Mac this is, so a direct caller could send or delete their messages. This file only reads:
 //! `read_chat` for the agent, and [`watch_own_texts`] for the texts its person sends the agent.
 
-use crate::hands::carry_on::{self, Looked};
+use crate::hands::carry_on::{self, Asker, Looked};
 use crate::hands::tools::{CopiesSlot, others};
-use crate::heart::copies::For;
+use crate::heart::copies::{For, NO_FILES};
 use crate::heart::launchd::{Runner, Service};
 use crate::heart::monitors::watch_look;
 use crate::installation::NO_KVM;
@@ -21,6 +21,7 @@ use crate::installation::give_access;
 use crate::local_time::ago;
 use ouro_arc::{ArcStore, parse_iso8601_utc_ms};
 use ouro_core::{CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor};
+use ouro_core::{OsRng, random_hex};
 use ouro_core::{ToolExecutor, ToolOutcome, Trust};
 use ouro_sense_host::transcribe::{Transcriber, set_up_soon, voice_note_line};
 use serde_json::{Value, json};
@@ -63,6 +64,8 @@ const FAR_WAIT: Duration = Duration::from_secs(60);
 /// 9 min: Claude 12-24, `WhisperCpp` gives each of its up to 3 programs 3 min; derived
 const HEARING: Duration = Duration::from_secs(540);
 
+/// The field of a call to another Mac that tells one question from the next.
+const QUESTION: &str = "question";
 /// How long to leave a Mac that missed a call before it is asked again.
 // 5 s: Claude 12-28, one known to be quiet is refused at once, so this keeps that from spinning; judgment
 const MISSED: Duration = Duration::from_secs(5);
@@ -573,7 +576,8 @@ impl MessagesTools {
         let count = input["limit"].as_u64().unwrap_or(50).max(1);
         let wanted = wanted_chat(input);
         // A longer number is a phone's.
-        let number = (wanted.parse().ok()).filter(|_| phone(&wanted).is_none());
+        let number =
+            (wanted.parse().ok()).filter(|_| phone(&wanted).is_none() && !wanted.starts_with('+'));
         let alone = match number {
             Some(number) => Chats::one(&self.home, self.kvm, number)?,
             None => None,
@@ -729,11 +733,16 @@ impl MessagesTools {
             return Err(why);
         };
         let from = &ctx.session_id;
+        // It keeps its answer to this question for as long as it is asked with the same id.
+        let mut input = call.input.clone();
+        if input.is_object() {
+            input[QUESTION] = json!(random_hex(&OsRng, 8));
+        }
         // The Mac that said it reads this, and when.
         let mut reads: Option<(String, u64)> = None;
         let there = loop {
-            let (tool, input) = (For::ReadChat, &call.input);
-            let there = match copies.ask_elsewhere(tool, from, ctx.trust, input, cancel) {
+            let tool = For::ReadChat;
+            let there = match copies.ask_elsewhere(tool, from, ctx.trust, &input, cancel) {
                 Ok(said) => break Ok(said),
                 Err(there) => there,
             };
@@ -742,9 +751,8 @@ impl MessagesTools {
                 reads = Some((on, now_ms));
                 continue;
             }
-            // One that missed a call reads on, and keeps its answer for whoever asks again.
             match &reads {
-                Some((on, at)) if !there.contains(&format!("{on} said: ")) => {
+                Some((on, at)) if missed(&there, on) => {
                     let since = now_ms.saturating_sub(*at);
                     if Duration::from_millis(since) >= carry_on::KEPT {
                         break Err(format!(
@@ -822,23 +830,21 @@ impl ToolExecutor for MessagesTools {
             ));
         }
         let far = for_another(call, ctx);
+        let asker = match text(&call.input, QUESTION) {
+            Some(question) if far => Asker::Far(question),
+            _ => Asker::Session(&ctx.session_id),
+        };
         let (tools, asks, by) = (self.clone(), call.clone(), ctx.clone());
         let looked = carry_on::look(
             &what_is_asked(&self.home, &call.input, far),
-            &ctx.session_id,
+            asker,
             (&*self.clock, if far { FAR_WAIT } else { FIRST_WAIT }),
             cancel,
             move || tools.find(&asks, &by),
         );
         let (job, first, so_far) = match looked {
-            Looked::Done(Ok(found), age) if age >= OLD && !far => {
-                return ToolOutcome::ok(format!(
-                    "Read {}; ask again for what came since.\n{found}",
-                    ago(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
-                ));
-            }
-            Looked::Done(Ok(found), _) => return ToolOutcome::ok(found),
-            Looked::Done(Err(why), _) => return ToolOutcome::error(why),
+            Looked::Done(Ok(found), age) => return ToolOutcome::ok(aged(found, age)),
+            Looked::Done(Err(why), age) => return ToolOutcome::error(aged(why, age)),
             Looked::Stopped => {
                 return ToolOutcome::error(
                     "Stopped waiting for the read. It goes on: asking again joins it.",
@@ -870,9 +876,31 @@ impl ToolExecutor for MessagesTools {
     }
 }
 
+/// `said`, what a read came to `age` ago, with its age when that matters.
+fn aged(said: String, age: Duration) -> String {
+    if age < OLD {
+        return said;
+    }
+    let age = ago(u64::try_from(age.as_millis()).unwrap_or(u64::MAX));
+    let when = format!("This was read {age}; ask again to read it afresh.");
+    // One with files is for the Mac that asked to list.
+    if let Ok(mut found) = serde_json::from_str::<Value>(&said)
+        && let Some(head) = text(&found, "head")
+    {
+        found["head"] = json!(format!("{when}\n{head}"));
+        return found.to_string();
+    }
+    format!("{when}\n{said}")
+}
+
 /// Whether another Mac asks this, for its own agent.
 fn for_another(call: &ToolCall, ctx: &ToolContext) -> bool {
     ctx.action_key.as_ref() == Some(&call.id)
+}
+
+/// Whether `on` missed a call, by `there`, why no Mac had an answer. It reads on meanwhile.
+fn missed(there: &str, on: &str) -> bool {
+    !there.contains(&format!("{on} said: ")) && !there.contains(NO_FILES)
 }
 
 /// The Mac that says in `there`, why no Mac had an answer, that it still reads.
@@ -1120,6 +1148,17 @@ mod tests {
         input: Value,
         trust: Trust,
     ) -> Result<String, String> {
+        said_to(tools, session, input, trust, None)
+    }
+
+    /// The same, for another Mac when there is an `action_key`.
+    fn said_to(
+        tools: &MessagesTools,
+        session: &str,
+        input: Value,
+        trust: Trust,
+        action_key: Option<String>,
+    ) -> Result<String, String> {
         let call = ToolCall {
             id: "call-1".into(),
             name: "read_chat".into(),
@@ -1131,7 +1170,7 @@ mod tests {
             trust,
             approved: false,
             subagent_depth: 0,
-            action_key: None,
+            action_key,
         };
         let out = tools.execute(&call, &ctx);
         match out.is_error {
@@ -1177,6 +1216,38 @@ mod tests {
         theirs.write_all(b"answer").unwrap();
         drop(theirs);
         assert_eq!(read_answer(ours).unwrap(), "answer");
+    }
+
+    #[test]
+    fn an_answer_lost_on_the_way_to_another_mac_is_given_again_not_read_again() {
+        let mac = busy_mac();
+        let tools = mac.tools();
+        let ask = |question: &str| {
+            let input = json!({"chat": "Ski trip", (QUESTION): question});
+            said_to(&tools, "s", input, Trust::Family, Some("call-1".into())).unwrap()
+        };
+        assert_eq!(ask("one"), ask("one"));
+        assert_eq!(mac.methods(), ["chats.list", "messages.history"]);
+        ask("two");
+        assert_eq!(mac.methods().len(), 4, "a new question is read afresh");
+    }
+
+    #[test]
+    fn only_a_missed_call_is_made_again() {
+        assert!(missed("mini didn't answer", "mini"));
+        assert!(!missed("mini said: no such chat", "mini"));
+        let files = format!("mini couldn't be asked ({NO_FILES}: too slow)");
+        assert!(!missed(&files, "mini"), "asking again would never end");
+    }
+
+    #[test]
+    fn an_answer_kept_for_long_says_when_it_was_read() {
+        let (soon, late) = (Duration::from_secs(5), Duration::from_secs(300));
+        assert_eq!(aged("hi".into(), soon), "hi");
+        assert!(aged("hi".into(), late).starts_with("This was read 5"));
+        let files = json!({"head": "h", "attachments": []}).to_string();
+        let files: Value = serde_json::from_str(&aged(files, late)).unwrap();
+        assert!(files["head"].as_str().unwrap().ends_with("\nh"), "{files}");
     }
 
     #[test]

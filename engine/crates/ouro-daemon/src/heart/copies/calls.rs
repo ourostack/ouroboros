@@ -236,6 +236,9 @@ fn has_files(input: &Value) -> bool {
         .is_some_and(|files| !files.is_empty())
 }
 
+/// Begins why the files of an answer that came couldn't be brought here.
+pub(crate) const NO_FILES: &str = "the answer came, but not its files";
+
 /// Whether `call`'s answer has files, a chat's.
 fn wants_files(tool: For, input: &Value) -> bool {
     tool == For::ReadChat && input["files"].is_string()
@@ -971,7 +974,7 @@ impl Copies {
                     *said = found.to_string();
                 }
                 Err(why) => {
-                    end = End::Never(format!("the answer came, but not its files: {why}"));
+                    end = End::Never(format!("{NO_FILES}: {why}"));
                 }
             }
         }
