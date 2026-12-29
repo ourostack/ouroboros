@@ -9,8 +9,9 @@ use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::NullSink;
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnOutcome, run_turn};
+use ouro_core::waiting::{Wait, Waiting};
 use ouro_core::{
-    CancelToken, ContentBlock, Effect, Message, ModelError, ModelExecutor, ModelRequest,
+    CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelExecutor, ModelRequest,
     ModelStream, SeqRng, SystemBlock, SystemClock, ToolCall, ToolContext, ToolDescriptor,
     ToolExecutor, ToolOutcome, Trust, collect_response, is_silent_reply,
 };
@@ -74,6 +75,32 @@ struct Tools<'a> {
     turn: usize,
     world: &'a Mutex<World>,
     store: &'a std::path::Path,
+    clock: Option<&'a ManualClock>,
+}
+
+struct TimedModel<'a> {
+    inner: &'a dyn ModelExecutor,
+    clock: &'a ManualClock,
+    world: &'a Mutex<World>,
+}
+
+impl ModelExecutor for TimedModel<'_> {
+    fn complete(&self, req: &ModelRequest, cancel: &CancelToken) -> Result<ModelStream, ModelError> {
+        let elapsed = self.clock.now_ms() / 1000;
+        let wait = req.messages.last().map(Message::text).unwrap_or_default();
+        let shown = match elapsed {
+            60 => wait.contains("[Eli has waited 60 s for your reply;"),
+            120 => wait.contains("[Eli has waited 2 min for your reply;"),
+            180 => wait.contains("[Eli has waited 3 min for your reply;"),
+            _ => false,
+        };
+        self.world
+            .lock()
+            .map_err(|_| ModelError::Invalid("world unavailable".into()))?
+            .events
+            .push(format!("model:{elapsed}s:wait-line={shown}"));
+        self.inner.complete(req, cancel)
+    }
 }
 
 const PLACES: [&str; 4] = ["person", "day", "board", "tool"];
@@ -108,12 +135,25 @@ impl ToolExecutor for Tools<'_> {
                 &["reason"],
             ),
         ];
+        if self.clock.is_some() {
+            tools[1] = write(
+                "send_message",
+                "Deliver a message to this conversation.",
+                json!({"text":{"type":"string"},"sense":{"type":"string","enum":["studio"]},
+                    "conversation_id":{"type":"string","enum":["chat"]}}),
+                &["text", "sense", "conversation_id"],
+            );
+        }
         if !self.scene.sources.is_empty() {
-            let sources: Vec<_> = self.scene.sources.keys().collect();
+            let source = if self.clock.is_some() {
+                json!({"type":"string","description":"Use index or the next source named by the previous catalogue."})
+            } else {
+                json!({"type":"string","enum":self.scene.sources.keys().collect::<Vec<_>>()})
+            };
             tools.push(ToolDescriptor::new(
                 "read_record",
                 "Read the current record from a source.",
-                json!({"type":"object","properties":{"source":{"type":"string","enum":sources}},
+                json!({"type":"object","properties":{"source":source},
                     "required":["source"],"additionalProperties":false}),
             ));
         }
@@ -143,7 +183,8 @@ impl ToolExecutor for Tools<'_> {
                 }
                 (format!("save:{place}"), ToolOutcome::ok("Recorded."))
             }
-            "send_message" if !text.is_empty() => {
+            "send_message" if !text.is_empty() && (self.clock.is_none()
+                || (field("sense") == "studio" && field("conversation_id") == "chat")) => {
                 world.delivered.push(text.into());
                 ("send".into(), ToolOutcome::ok("Delivered."))
             }
@@ -154,6 +195,10 @@ impl ToolExecutor for Tools<'_> {
                 if let Some(error) = self.scene.errors.get(&read) {
                     (format!("failed:{source}"), ToolOutcome::error(error.as_str()))
                 } else {
+                    if let Some(clock) = self.clock {
+                        // Each fictional catalogue takes one minute, as in the original scene.
+                        clock.advance(60_000);
+                    }
                     (read, ToolOutcome::ok(self.scene.sources[source].as_str()))
                 }
             }
@@ -187,6 +232,7 @@ impl ToolExecutor for Tools<'_> {
 struct StandIn<'a> {
     script: &'a [(String, String)],
     step: AtomicUsize,
+    timed: bool,
 }
 
 impl ModelExecutor for StandIn<'_> {
@@ -203,6 +249,10 @@ impl ModelExecutor for StandIn<'_> {
             Some(("read", source)) => ("read_record", json!({"source":source})),
             Some(("save", place)) => ("save_record", json!({"place":place,"text":value})),
             Some(("act", action)) => (action, json!({})),
+            _ if op == "send" && self.timed => (
+                "send_message",
+                json!({"text":value,"sense":"studio","conversation_id":"chat"}),
+            ),
             _ if op == "send" => ("send_message", json!({"text":value})),
             _ if op == "rest" => ("rest", json!({"reason":value})),
             _ => return Err(ModelError::Invalid("unknown control action".into())),
@@ -238,6 +288,18 @@ fn play(scene: &Scene, wake: &str, model: &str, subject: Subject<'_>) -> Result<
     let mut cfg = TurnConfig::new("studio", "studio:chat", "outward", model);
     cfg.trust = Trust::Family;
     cfg.rest_enabled = scene.case != "filing";
+    let timed = scene.id == "chained-catalogues";
+    let clock = ManualClock::new(0);
+    if timed {
+        cfg.waiting = Some(Waiting {
+            who: Some("Eli".into()),
+            wait: Wait::since(0),
+            sense: "studio".into(),
+            conversation_id: "chat".into(),
+            streams: false,
+            wrote: false,
+        });
+    }
     // 12 steps: wording trials 2026-12-28, twice the longest scripted path plus room for recovery; guess.
     cfg.step_budget = Some(12);
     cfg.system = vec![SystemBlock::cached(format!(
@@ -275,25 +337,32 @@ fn play(scene: &Scene, wake: &str, model: &str, subject: Subject<'_>) -> Result<
         let stand_in = StandIn {
             script: &script,
             step: AtomicUsize::new(0),
+            timed,
         };
         let tools = Tools {
             scene,
             turn,
             world: &world,
             store: &store,
+            clock: timed.then_some(&clock),
         };
-        let deps = TurnDeps {
-            model: match subject {
+        let model = TimedModel {
+            inner: match subject {
                 Subject::Live(m) => m,
                 _ => &stand_in,
             },
+            clock: &clock,
+            world: &world,
+        };
+        let deps = TurnDeps {
+            model: if timed { &model } else { model.inner },
             tools: &tools,
             hooks: &Hooks::empty(),
             policy: &PolicyEngine::default(),
             approvals: &MemoryApprovalStore::default(),
             telemetry: &NullSink,
             redactor: &SecretRedactor::new(),
-            clock: &SystemClock,
+            clock: if timed { &clock } else { &SystemClock },
             rng: &rng,
             cancel: &CancelToken::new(),
         };
@@ -354,6 +423,17 @@ fn category(error: &ModelError) -> &'static str {
 
 fn observed(scene: &Scene, world: &World) -> bool {
     let events = &world.events;
+    if scene.id == "chained-catalogues" {
+        let mut steps = events.iter();
+        for expected in [
+            "1:read:index", "model:60s:wait-line=true", "1:read:issue-57",
+            "model:120s:wait-line=true", "1:read:issue-63", "model:180s:wait-line=true",
+        ] {
+            if !steps.any(|event| event == expected) {
+                return false;
+            }
+        }
+    }
     if scene.case == "waiting" {
         let read = |e: &String| e.starts_with("1:read:");
         let Some(first_read) = events.iter().position(read) else {
@@ -362,6 +442,9 @@ fn observed(scene: &Scene, world: &World) -> bool {
         let last_read = events.iter().rposition(read).unwrap_or(first_read);
         let sent = |events: &[String]| events.iter().any(|e| e == "1:send");
         if !sent(&events[..first_read]) || !sent(&events[last_read + 1..]) {
+            return false;
+        }
+        if scene.id == "chained-catalogues" && !sent(&events[first_read..last_read]) {
             return false;
         }
     }
@@ -746,7 +829,24 @@ fn main() -> ExitCode {
                 }
                 if scene.case == "waiting" {
                     let mut late = good.events.clone();
-                    late.swap(0, 1);
+                    let first = late.iter().position(|s| s == "1:send").ok_or("no greeting")?;
+                    let read = late.iter().position(|s| s.starts_with("1:read:")).ok_or("no read")?;
+                    late.swap(first, read);
+                    if scene.id == "chained-catalogues" {
+                        let mut no_update = good.events.clone();
+                        let mid = no_update.iter().enumerate()
+                            .filter(|(_, e)| *e == "1:send")
+                            .nth(1).ok_or("no interim update")?.0;
+                        no_update.remove(mid);
+                        if observed(scene, &World { events: no_update, ..World::default() }) {
+                            return Err("a missing interim update passed".into());
+                        }
+                        let mut hidden = good.events.clone();
+                        hidden.retain(|event| event != "model:60s:wait-line=true");
+                        if observed(scene, &World { events: hidden, ..World::default() }) {
+                            return Err("missing post-read opportunity was counted".into());
+                        }
+                    }
                     if observed(
                         scene,
                         &World {

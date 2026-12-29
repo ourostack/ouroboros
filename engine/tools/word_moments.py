@@ -67,6 +67,23 @@ def variant(arm, before, combined):
 def prepare(arm, selected, before, combined):
     if selected == "filing":
         return filing(arm)
+    if selected == "sequential":
+        if arm not in ("before", "integrated", "omit:waiting"):
+            raise ValueError("choose before, integrated or omit:waiting for the timed job")
+        packet = prepare(arm, "protections", before, combined)
+        scene, = [s for s in packet["scenes"] if s["case"] == "waiting"]
+        scene["id"] = "chained-catalogues"
+        scene["context"] += " Read index first. Each catalogue names the next source to read."
+        sources = scene["sources"]
+        scene["sources"] = {
+            "index": sources["spring"] + " Next source: issue-57.",
+            "issue-57": sources["summer"] + " Next source: issue-63.",
+            "issue-63": sources["autumn"] + " End of catalogues.",
+        }
+        rename = {"read:spring": "read:index", "read:summer": "read:issue-57", "read:autumn": "read:issue-63"}
+        scene["must"] = ["1:send", "1:rest", *(f"1:{op}" for op in rename.values())]
+        scene["control"] = [[[rename.get(op, op), value] for op, value in scene["control"][0]]]
+        return {"wake": packet["wake"], "scenes": [scene]}
     if selected == "unavailable":
         if arm not in ("before", "integrated"):
             raise ValueError("choose before or integrated for unavailable sources")
