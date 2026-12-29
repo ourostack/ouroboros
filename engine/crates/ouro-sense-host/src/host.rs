@@ -4766,7 +4766,8 @@ impl Host {
     }
 
     /// A retired checkpoint can have a confirmed tool effect and a refused continuation.
-    /// Never ask the model to carry on when that decision is recorded or cannot be read.
+    /// Never ask the model to carry on when that decision is recorded or cannot be read. One
+    /// that cannot be read is looked at again later.
     fn finish_retired_refusal(
         &self,
         ctx: &mut Ctx<'_>,
@@ -4777,6 +4778,7 @@ impl Host {
             Ok(reason) => reason?,
             Err(e) => {
                 self.decision_store_failed("retired_refusal", &e);
+                self.book_replay(ctx.job, ctx.attempt);
                 return Some(false);
             }
         };
@@ -4791,6 +4793,7 @@ impl Host {
                     Ok(sent) => sent,
                     Err(error) => {
                         self.alert("refusal_delivery_unreadable", &ctx.job.key, &error);
+                        self.book_replay(ctx.job, ctx.attempt);
                         return Some(false);
                     }
                 }
