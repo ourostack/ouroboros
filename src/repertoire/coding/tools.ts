@@ -235,7 +235,7 @@ const codingSpawnTool: OpenAI.ChatCompletionTool = {
   type: "function",
   function: {
     name: "coding_spawn",
-    description: "Start a claude or codex coding agent with its own context. This is the one way to start a coding agent: by default it opens in Orca (its own worktree and terminal tab that a person can watch; a workdir that is already an Orca worktree gets a new tab there), and coding_status, coding_tail, coding_send_input and coding_kill drive it wherever it runs. Set backend only to override the agent's preferred one (agent.json coding.backend, default orca): local runs it headless as a child process, workbench hands it to Ouro Workbench. Give it a COMPLETE, SELF-CONTAINED task description -- it cannot see this conversation or what you've tried. Include what to do, why, which files are involved, what 'done' looks like, and any required verification steps or tests so it can prove the work is done. The worker knows only what the prompt says: name the specific file paths, line numbers and what to change, rather than 'based on the conversation, fix the bug'.",
+    description: "Start a claude or codex coding agent with its own context. This is the one way to start a coding agent: by default it opens in Orca (its own worktree and terminal tab that a person can watch; a workdir that is already an Orca worktree gets a new tab there), and coding_status, coding_tail and coding_kill work wherever it runs. coding_send_input reaches it in Orca or Workbench, but not a local worker, so keep work that may need an answer off local. Set backend only to override the agent's preferred one (agent.json coding.backend, default orca): local runs it headless as a child process, workbench hands it to Ouro Workbench. Give it a COMPLETE, SELF-CONTAINED task description -- it cannot see this conversation or what you've tried. Include what to do, why, which files are involved, what 'done' looks like, and any required verification steps or tests so it can prove the work is done. The worker knows only what the prompt says: name the specific file paths, line numbers and what to change, rather than 'based on the conversation, fix the bug'.",
     parameters: {
       type: "object",
       properties: {
@@ -286,7 +286,7 @@ const codingSendInputTool: OpenAI.ChatCompletionTool = {
   type: "function",
   function: {
     name: "coding_send_input",
-    description: "Send text to a coding worker, as if typed and submitted. The person who started it can answer later with the same permissions. A worker with no recorded permissions needs a private reply with full access.",
+    description: "Send text to a coding worker in Orca or Workbench, as if typed and submitted. A local worker takes only its first prompt, so nothing can be sent to it. The person who started it can answer later with the same permissions. A worker with no recorded permissions needs a private reply with full access.",
     parameters: {
       type: "object",
       properties: {
@@ -503,6 +503,7 @@ export const codingToolDefinitions: ToolDefinition[] = [
     ax: { id: "tool:coding_send_input", group: "turn-coding", when: "Pick this to answer a coding worker that is waiting on a question, or steer one mid-task; to begin new work, use coding_spawn.", effect: "write", errors: [
       { code: "missing-argument", means: "sessionId or input is missing or blank; the message names which.", fix: "Call coding_send_input again with both the session's id and the text to send." },
       { code: "input-not-allowed", means: "This turn can't use the worker's permissions. No input was sent.", fix: "Use coding_send_input from the original conversation with the same access, or have the owner answer privately." },
+      { code: "input-closed", means: "It is a local worker, which reads only its first prompt. No input was sent.", fix: "Read coding_tail, stop it with coding_kill if it still runs, then coding_spawn with your answer in the prompt." },
       { code: "session-not-found", means: "The JSON reply's code says no live session has that id, often because it already ended.", fix: "Check it with coding_status; if it ended, read coding_tail or spawn a new session." },
       { code: "orientation-hold", means: "This turn is on a correction hold, so input to a running worker waits.", fix: "Call orientation_get, settle the correction, then send the input if it still fits." },
     ] },
