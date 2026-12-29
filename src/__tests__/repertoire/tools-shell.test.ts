@@ -123,6 +123,18 @@ function mockShellOutput(output: string) {
   }) as typeof exec)
 }
 
+/** The shell a call with a context starts: it prints what `output` makes of the command, and ends well. */
+function spawnPrinting(output: (command: string) => string) {
+  vi.mocked(spawn).mockImplementation(((_file: string, args: string[]) => {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() })
+    queueMicrotask(() => {
+      child.stdout.emit("data", Buffer.from(output(args.at(-1)!)))
+      child.emit("close", 0, null)
+    })
+    return child
+  }) as never)
+}
+
 describe("shell tool", () => {
   let execTool: (name: string, args: any, ctx?: any) => Promise<string>
 
@@ -198,6 +210,7 @@ describe("shell tool", () => {
       if (explicit) {
         await expect(execTool("shell", { command: "pwd" }, { ...SHELL_OWNER, signin: async () => undefined })).rejects.toBe(error)
         expect(exec).not.toHaveBeenCalled()
+        expect(spawn).not.toHaveBeenCalled()
       } else {
         expect(await execTool("shell", { command: "pwd" })).toBe("legacy foreground")
         expect(exec).toHaveBeenCalledWith("pwd", expect.objectContaining({ timeout: 30000 }), expect.any(Function))
@@ -521,11 +534,13 @@ describe("shell tool", () => {
         name: "testagent", provider: "minimax", context: { maxTokens: 80000, contextMargin: 20 },
         shell: { defaultTimeout: owner?.agentRoot === "/bundles/a.ouro" ? 47000 : 30000 },
       }) as ReturnType<typeof loadAgentConfig>)
-      mockShellOutput("owned foreground")
+      spawnPrinting(() => "owned foreground")
+      const timer = vi.spyOn(globalThis, "setTimeout")
       const owner = { agentName: "owner-a", agentRoot: "/bundles/a.ouro" }
       expect(await execTool("shell", { command: "pwd" }, { ...owner, signin: async () => undefined })).toBe("owned foreground")
       expect(loadAgentConfig).toHaveBeenCalledWith(owner)
-      expect(exec).toHaveBeenCalledWith("pwd", expect.objectContaining({ timeout: 47000 }), expect.any(Function))
+      expect(timer).toHaveBeenCalledWith(expect.any(Function), 47000)
+      timer.mockRestore()
     })
 
     it("shell tool schema includes optional background parameter", async () => {
