@@ -1305,6 +1305,9 @@ fn begin(
             }
             // This one goes when macOS clears its crash reports away.
             before.remove(crate::launchd_check::MACOS_KILLS);
+            // And whether the agent's other machines can answer people: this one's own senses have
+            // their own line.
+            before.remove(crate::doctor_report::ANSWERING);
             (a, before)
         })
         .collect();
@@ -3001,6 +3004,8 @@ mod tests {
                 (crate::doctor_bluebubbles::AREA.into(), !new),
                 // A newer release has waited too long by the time this one is checked.
                 ("update".into(), !new),
+                // Another machine was paused meanwhile, which says nothing about this build.
+                (crate::doctor_report::ANSWERING.into(), !new),
             ];
             if !new {
                 lines.push((crate::launchd_check::MACOS_KILLS.into(), true));

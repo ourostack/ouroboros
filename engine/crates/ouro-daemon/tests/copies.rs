@@ -39,8 +39,8 @@ use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, OutboundParams,
-    RpcError, SenseClient, SenseHandler, code, now_ms,
+    Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, HealthStatus, InboundParams,
+    OutboundParams, RpcError, SenseClient, SenseHandler, code, now_ms,
 };
 use sense_a2a::crypto::{
     A2AIdentity, BindingOptions, FriendsKind, SealedEnvelope, message_envelope, message_id,
@@ -5488,6 +5488,66 @@ fn a_copy_whose_daemon_is_gone_is_said_to_have_stopped() {
         assert_eq!(after[kept], before[kept]);
     }
     assert_eq!(say(true), Ok(true), "they know already");
+}
+
+#[test]
+fn copy_readiness_requires_a_way_to_answer_on_each_machine() {
+    let w = World::with_remote();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let check = |paused: bool, ready: bool| {
+        w.clock.advance(SECOND);
+        b.copies.beat();
+        a.copies.beat();
+        b.copies.beat();
+        for machine in ["mini", "studio"] {
+            let seen = report_at(&w.place(machine, machine, machine), w.clock.now_ms());
+            let judged = health(&seen);
+            // The copies' own line stays about which are alive.
+            assert_eq!(judged.problem, None, "{seen}");
+            assert_eq!(judged.ready_hosts, if ready { 2 } else { 1 }, "{seen}");
+            let studio = seen
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "studio")
+                .unwrap();
+            assert_eq!(studio["paused"], paused, "{studio}");
+        }
+    };
+    b.daemon.set_paused(true).unwrap();
+    check(true, false);
+    b.daemon.set_paused(false).unwrap();
+    check(false, true);
+    b.daemon.set_sense_paused("imessage", true).unwrap();
+    check(false, false);
+    b.daemon.set_sense_paused("imessage", false).unwrap();
+    check(false, true);
+    // A linked sense that says it is broken takes nobody's messages.
+    for (status, ready) in [(HealthStatus::Error, false), (HealthStatus::Running, true)] {
+        b.sense.set_health(status, None);
+        crate::patience::until("the host hears how the sense does", || {
+            b.host
+                .health("imessage")
+                .is_some_and(|h| h.status == status)
+        });
+        check(false, ready);
+    }
+    b.sense.stop();
+    until_gone(&b, "imessage");
+    check(false, false);
+    // Other agents can reach it, but no person can.
+    let handler = Arc::new(Phone {
+        sent: Arc::clone(&b.sent),
+        chat: Arc::clone(&w.chat),
+        clock: w.clock.clone(),
+        unconfirmed: false,
+    });
+    let _peers = w.connect_as("a2a", &b, Capabilities::default(), handler);
+    check(false, false);
+    let seen = report_at(&w.place("mini", "mini", "mini"), w.clock.now_ms());
+    let mut copies = seen.as_array().unwrap().iter();
+    let studio = copies.find(|c| c["name"] == "studio").unwrap();
+    assert_eq!(studio["senses"], json!(["a2a"]), "{studio}");
 }
 
 /// The read it cuts off itself doesn't mean that its last note can't get through.

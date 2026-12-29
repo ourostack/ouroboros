@@ -7,11 +7,12 @@
 //! counts against the build.
 
 use crate::auto_update::Doctor;
-use crate::doctor_report::{HABITS, Line};
+use crate::doctor_report::{ANSWERING, HABITS, Line};
 use ouro_daemon::heart::copies::{
-    COPIES_TOO_FEW, COPY_NOT_HEARD, NOTES_OUT_OF_REACH, NOTES_UNREAD,
+    COPIES_TOO_FEW, COPY_NOT_HEARD, NOTES_OUT_OF_REACH, NOTES_UNREAD, Readiness, readiness,
 };
 use ouro_daemon::nerves::sense_checks::codes::{DAEMON_NOT_ANSWERING, SENSE_DISCONNECTED};
+use ouro_daemon::nerves::sense_checks::reaches_people;
 use serde_json::Value;
 
 /// What a red line says about the build.
@@ -68,6 +69,7 @@ pub(crate) fn settles(line: &Line, data: &Value) -> bool {
         }
         "waiting" => problem == Some(NOTES_OUT_OF_REACH),
         "teams bot" => agents && bot_settles(&data["copies"]),
+        ANSWERING => answering_settles(data),
         // Never one that can't run: its file is wrong.
         HABITS => problem.is_some_and(|p| p.ends_with(" late")),
         sense => data["senses"].as_array().is_some_and(|senses| {
@@ -79,6 +81,38 @@ pub(crate) fn settles(line: &Line, data: &Value) -> bool {
             })
         }),
     }
+}
+
+/// Whether the copy here is all that is missing, and only for want of time: its first note isn't
+/// out, or a sense for people or the first look at the Teams bot has yet to come back.
+fn answering_settles(data: &Value) -> bool {
+    let Some(copies) = data["copies"].as_array() else {
+        return false;
+    };
+    let Some(here) = copies.iter().find(|c| c["here"] == true) else {
+        return false;
+    };
+    let another = copies
+        .iter()
+        .any(|c| c["host"] != here["host"] && readiness(c) == Readiness::Ready);
+    another
+        && match readiness(here) {
+            Readiness::Stale => here["clock_ahead"] != true,
+            Readiness::NoSense => data["senses"].as_array().is_some_and(|senses| {
+                // One that has yet to connect here has no code while another copy has it too, nor has
+                // one that connected since the last note.
+                senses.iter().any(|s| {
+                    s["sense"].as_str().is_some_and(reaches_people)
+                        && matches!(
+                            s["code"].as_str(),
+                            None | Some(SENSE_DISCONNECTED | DAEMON_NOT_ANSWERING)
+                        )
+                })
+            }),
+            Readiness::TeamsUnclear => here["teams"].is_null(),
+            Readiness::TeamsUnproved => bot_settles(&data["copies"]),
+            _ => false,
+        }
 }
 
 /// Whether nothing the copies say of Teams needs more than time: each can read the others, no
@@ -268,6 +302,54 @@ mod tests {
         assert!(holds(&split(waiting(NOTES_OUT_OF_REACH)).0, "waiting"));
         let unreadable = ouro_daemon::heart::copies::COPY_UNREADABLE;
         assert!(holds(&split(waiting(unreadable)).1, "waiting"));
+    }
+
+    #[test]
+    fn answering_settles_only_while_the_copy_here_is_still_starting() {
+        let ready = |name: &str| {
+            let mut copy = copy(name, Value::Null);
+            copy["alive"] = json!(true);
+            copy["paused"] = json!(false);
+            copy["people_senses"] = json!(["imessage"]);
+            copy
+        };
+        let report = |here: Value, there: Value, code: &str| {
+            json!({"copies": [here, there], "senses": [{"sense": "imessage", "ok": false,
+                "code": code, "says": "a fault", "fix": "look", "actor": "agent-runnable"}]})
+        };
+        let with = |name: &str, field: &str, value: Value| {
+            let mut copy = ready(name);
+            copy[field] = value;
+            copy
+        };
+        let none = |name: &str| with(name, "people_senses", json!([]));
+        let gone = SENSE_DISCONNECTED;
+        for here in [
+            none("mini"),
+            with("mini", "seen_s_ago", json!(200)),
+            with("mini", "people_senses", json!(["teams"])),
+        ] {
+            let (settles, other) = split(report(here, ready("studio"), gone));
+            assert!(holds(&settles, ANSWERING), "{other:?}");
+        }
+        // The other copy has the sense too, it connected after the last note, or doctor got no answer.
+        for sense in [
+            json!({"sense": "imessage", "ok": true, "says": "runs on studio, not here",
+                "runs_on": "studio"}),
+            json!({"sense": "imessage", "ok": true, "says": "connected"}),
+            json!({"sense": "imessage", "ok": false, "says": "", "code": DAEMON_NOT_ANSWERING}),
+        ] {
+            let seen = json!({"copies": [none("mini"), ready("studio")], "senses": [sense]});
+            assert!(holds(&split(seen).0, ANSWERING));
+        }
+        for (here, there, code) in [
+            (none("mini"), ready("studio"), "sense_reports_error"),
+            (with("mini", "paused", json!(true)), ready("studio"), gone),
+            (ready("mini"), none("studio"), gone),
+            (none("mini"), none("studio"), gone),
+        ] {
+            assert!(holds(&split(report(here, there, code)).1, ANSWERING));
+        }
     }
 
     #[test]
