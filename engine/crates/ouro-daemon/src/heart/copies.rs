@@ -972,6 +972,7 @@ impl Copies {
             &self.place.bundle,
             &tasks,
             store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
+            now,
         );
         // A monitor watches a job on its own machine.
         tasks.retain(|t| !paused_here(t) && crate::heart::monitors::of(store, &t.id).is_none());
@@ -2118,20 +2119,52 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     let board = |at| view.board(at, None).render().unwrap();
     let mut note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
     hear(note.clone());
+    // Its job has no record, so the next scan starts it again.
     let seen = board(now);
     assert!(
         seen.contains("nobody linked: #1 front; watch print on studio: #2 back"),
+        "{seen}"
+    );
+    // Stopped by hand, nothing will wake the agent for the step.
+    let job = ouro_arc::NewJob {
+        job_id: "j".into(),
+        pid: 1,
+        pgid: None,
+        start_time_ns: 1,
+        command: "wait".into(),
+        sandbox_profile: String::new(),
+        log_path: String::new(),
+    };
+    peer.store.register_job(&job).unwrap();
+    peer.store
+        .set_job_status("j", 1, ouro_arc::JobStatus::Killed, None)
+        .unwrap();
+    note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
+    hear(note.clone());
+    let seen = board(now);
+    assert!(
+        seen.contains("nobody linked: #1 front; watch print on studio (not looking): #2 back"),
         "{seen}"
     );
     assert!(board(now + 1).contains("nobody linked: #1 front; #2 back"));
     note["watching"] = json!([{"what":"Promise-Step: proof#2", "cards":[], "standing":true}]);
     hear(note);
     assert!(board(now).contains("nobody linked: #1 front; #2 back"));
+    // A line it matched will wake the agent, whatever became of its job.
+    let kind = ouro_arc::KIND_JOB_MONITORS;
+    let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
+    row.body["matched"] = json!(["the proof is ready"]);
+    peer.store
+        .cas_update(kind, "print", row.generation, &row.body)
+        .unwrap();
+    hear(serde_json::to_value(peer.note(now, false).unwrap()).unwrap());
+    assert!(board(now).contains("watch print on studio: #2 back"));
     // The last wake can still be waiting for its starter to finish. A match
     // outlives the deadline for new matches, but an expiry notice isn't work.
     for reason in ["expired", "matched"] {
         let kind = ouro_arc::KIND_JOB_MONITORS;
         let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
+        row.body["matched"] = json!([]);
         row.body["wakes"] = json!(1);
         row.body["wake"] = json!({"reason":reason,"at_ms":now,"last":true});
         peer.store
