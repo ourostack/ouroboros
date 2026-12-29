@@ -21,6 +21,6 @@ jobs:
           done
           old=$(find "$RUNNER_TEMP/v2-2.0.30" -name ouro-v2 -type f)
           new=$(find "$RUNNER_TEMP/v2-2.0.37" -name ouro-v2 -type f)
-          python3 trial/freeze.py "$old" "$new"
+          python3 "$GITHUB_WORKSPACE/trial/freeze.py" "$old" "$new"
       - if: always()
         run: tail -n 40 /tmp/before.log /tmp/after.log || true
