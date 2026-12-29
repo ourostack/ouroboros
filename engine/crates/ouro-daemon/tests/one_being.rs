@@ -4436,6 +4436,24 @@ fn a_turn_starts_with_what_a_person_already_ruled_about_it() {
     assert!(!sam.contains("your open card"), "{sam}");
 }
 
+/// On 2026-12-28 one card made with no text yet hid every other card from every turn for a day.
+/// It scored 0/0. ARM's NaN sorts above every number and Intel's below, so without the fix this
+/// fails only on ARM.
+#[test]
+fn a_card_with_no_text_yet_hides_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    desk(&root);
+    write(
+        &root,
+        "desk/home/just-made/task.md",
+        "---\ntitle: just-made\nstatus: processing\n---\n\n\n",
+    );
+    let d = Daemon::open(&root).unwrap();
+    let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, BRIEF)[0]);
+    assert!(seen.contains(RULING), "{seen}");
+}
+
 /// On 2026-12-24 a turn was shown a message to send later, to another machine, as what its card
 /// said now. What it would have started was still waiting for something else to finish.
 #[test]
