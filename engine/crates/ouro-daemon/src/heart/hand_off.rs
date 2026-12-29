@@ -973,6 +973,88 @@ impl Drop for InTurn<'_> {
     }
 }
 
+/// What a running turn in `session` hasn't read yet: the news of the jobs its chat handed off,
+/// the questions that wait for an answer from there, and what its own job has been told.
+fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec<String> {
+    let mut news = Vec::new();
+    if let Some(id) = session.strip_prefix("scheduled:")
+        && let Some(job) = of(arc, id)
+    {
+        let task = arc.get_scheduled_task(id).ok().flatten();
+        let head = format!("{NEWS_PREFIX} this job (`{id}`) was cancelled.");
+        if task.is_some_and(|t| t.body.status == "cancelled") && answered(history, &head).is_none()
+        {
+            news.push(format!("{head} Stop now: nobody waits for its result."));
+        }
+        for said in &job.said {
+            if heard(history, id, said.n).is_none() {
+                let mark = mark(id, said.n);
+                news.push(format!(
+                    "{NEWS_PREFIX} the conversation this job came from tells you {mark}:\n{}",
+                    said.text
+                ));
+            }
+        }
+    }
+    for (id, job) in asked_here(arc, session, trust) {
+        let head = job.head(&id);
+        if answered(history, &head).is_some() {
+            continue;
+        }
+        let said = match (&job.news, &job.question) {
+            (Some(news), _) => job.body(&id, trust, news.kind, &news.text),
+            (None, Some(question)) => {
+                let text = format!("It asked, and still waits for the answer: {question}");
+                job.body(&id, trust, Kind::Asks, &text)
+            }
+            (None, None) => continue,
+        };
+        news.push(format!("{head}\n{said}"));
+    }
+    news
+}
+
+/// Marks what the model of a turn that finished in `session` answered after as told.
+fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
+    // Unsaved, it is told again: twice rather than never.
+    if let Some(id) = session.strip_prefix("scheduled:")
+        && of(arc, id).is_some_and(|job| !job.said.is_empty())
+    {
+        let _ = update(arc, id, |job, _| {
+            job.said.retain(|s| heard(history, id, s.n) != Some(true));
+            Ok(())
+        });
+    }
+    for (id, job) in asked_here(arc, session, trust) {
+        let head = job.head(&id);
+        if job.news.is_some() && answered(history, &head) == Some(true) {
+            let _ = update(arc, &id, |job, _| {
+                if job.head(&id) == head {
+                    job.told();
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+/// The unfinished jobs handed off in `session` that a turn with `trust` may hear of.
+fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandOff)> {
+    let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
+    let jobs = jobs.filter_map(|rec| {
+        let job: HandOff = serde_json::from_value(rec.body).ok()?;
+        if job.done || job.asker != session {
+            return None;
+        }
+        let task = arc.get_scheduled_task(&rec.id).ok()??.body;
+        let may = task.status != "cancelled"
+            && resolve_task_trust(&task) <= trust
+            && !arc.elsewhere()(task.machine_id.as_deref());
+        may.then_some((rec.id, job))
+    });
+    jobs.collect()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod turn_tests {
@@ -1055,86 +1137,4 @@ mod turn_tests {
         let wake = arc.get_scheduled_task("wake-job-1").unwrap().unwrap();
         assert!(wake.body.prompt.contains("Which one?"));
     }
-}
-
-/// What a running turn in `session` hasn't read yet: the news of the jobs its chat handed off,
-/// the questions that wait for an answer from there, and what its own job has been told.
-fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec<String> {
-    let mut news = Vec::new();
-    if let Some(id) = session.strip_prefix("scheduled:")
-        && let Some(job) = of(arc, id)
-    {
-        let task = arc.get_scheduled_task(id).ok().flatten();
-        let head = format!("{NEWS_PREFIX} this job (`{id}`) was cancelled.");
-        if task.is_some_and(|t| t.body.status == "cancelled") && answered(history, &head).is_none()
-        {
-            news.push(format!("{head} Stop now: nobody waits for its result."));
-        }
-        for said in &job.said {
-            if heard(history, id, said.n).is_none() {
-                let mark = mark(id, said.n);
-                news.push(format!(
-                    "{NEWS_PREFIX} the conversation this job came from tells you {mark}:\n{}",
-                    said.text
-                ));
-            }
-        }
-    }
-    for (id, job) in asked_here(arc, session, trust) {
-        let head = job.head(&id);
-        if answered(history, &head).is_some() {
-            continue;
-        }
-        let said = match (&job.news, &job.question) {
-            (Some(news), _) => job.body(&id, trust, news.kind, &news.text),
-            (None, Some(question)) => {
-                let text = format!("It asked, and still waits for the answer: {question}");
-                job.body(&id, trust, Kind::Asks, &text)
-            }
-            (None, None) => continue,
-        };
-        news.push(format!("{head}\n{said}"));
-    }
-    news
-}
-
-/// Marks what the model of a turn that finished in `session` answered after as told.
-fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
-    // Unsaved, it is told again: twice rather than never.
-    if let Some(id) = session.strip_prefix("scheduled:")
-        && of(arc, id).is_some_and(|job| !job.said.is_empty())
-    {
-        let _ = update(arc, id, |job, _| {
-            job.said.retain(|s| heard(history, id, s.n) != Some(true));
-            Ok(())
-        });
-    }
-    for (id, job) in asked_here(arc, session, trust) {
-        let head = job.head(&id);
-        if job.news.is_some() && answered(history, &head) == Some(true) {
-            let _ = update(arc, &id, |job, _| {
-                if job.head(&id) == head {
-                    job.told();
-                }
-                Ok(())
-            });
-        }
-    }
-}
-
-/// The unfinished jobs handed off in `session` that a turn with `trust` may hear of.
-fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandOff)> {
-    let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
-    let jobs = jobs.filter_map(|rec| {
-        let job: HandOff = serde_json::from_value(rec.body).ok()?;
-        if job.done || job.asker != session {
-            return None;
-        }
-        let task = arc.get_scheduled_task(&rec.id).ok()??.body;
-        let may = task.status != "cancelled"
-            && resolve_task_trust(&task) <= trust
-            && !arc.elsewhere()(task.machine_id.as_deref());
-        may.then_some((rec.id, job))
-    });
-    jobs.collect()
 }

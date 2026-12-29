@@ -13,6 +13,8 @@ use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+type TurnTools = (WeakTurn, Vec<String>);
+
 pub struct Steering {
     /// The turns running on tokens the daemon made, by canonical session.
     own: Mutex<HashMap<String, OwnTurn>>,
@@ -22,7 +24,7 @@ pub struct Steering {
     /// restart a session starts over with the board's first look.
     read: Mutex<HashMap<(String, bool), Read>>,
     /// The tools each live turn ran up to its last finished step.
-    ran: Mutex<HashMap<String, Vec<(WeakTurn, Vec<String>)>>>,
+    ran: Mutex<HashMap<String, Vec<TurnTools>>>,
 }
 
 /// Journal keys, and when each happened.
