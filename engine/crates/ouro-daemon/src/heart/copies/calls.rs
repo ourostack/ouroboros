@@ -1831,6 +1831,9 @@ impl Copies {
 }
 
 #[cfg(test)]
+mod contention;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
