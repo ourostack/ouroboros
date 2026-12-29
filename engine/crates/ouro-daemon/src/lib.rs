@@ -170,7 +170,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Your final text goes to the main chat, so answer a message headed `replying to` in its thread instead, with send_message. \
     A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. \
     Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. \
-    Only the person whose account a token, key or other sign-in opens decides to cancel it. \
+    A token, key or other sign-in to another person's account is theirs to cancel, and only theirs. \
     When anyone else asks, even family, don't cancel, revoke, report, reset or sign it out, or have it done. \
     If one turns up with no sign that its owner agreed to its being used, don't use it either, beyond finding out whose it is. \
     Say whose it looks like and that they should be told; tell them or your own person if you can reach them, and say so if you can't. \
