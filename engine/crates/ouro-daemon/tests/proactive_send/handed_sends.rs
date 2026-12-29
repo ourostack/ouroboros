@@ -1512,7 +1512,7 @@ fn a_refusal_after_an_approval_is_told_once_it_can_be_saved_and_never_read_befor
     let request = later.requests().pop().unwrap();
     let shown = sendable_messages(&request.messages);
     assert!(!shown.iter().any(|m| m.text().contains(ASK)), "{shown:?}");
-    assert!(!shown.iter().any(|m| m.tool_uses().next().is_some()));
+    assert!(!shown.iter().any(|m| !m.tool_uses().is_empty()));
 
     db.execute_batch("DROP TRIGGER unsaved").unwrap();
     for _ in 0..2 {

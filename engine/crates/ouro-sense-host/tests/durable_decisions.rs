@@ -1756,6 +1756,27 @@ fn a_retired_refusal_that_cannot_be_saved_is_looked_at_again() {
     }
 }
 
+/// Too late for an answer, but the refusal is still told.
+#[test]
+fn a_refusal_that_a_sense_was_away_for_is_told_when_it_comes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let tool = Arc::new(DeployTool::default());
+    refused_then_crashed(dir.path(), &clock, &tool);
+    clock.advance(24 * 3_600_000);
+    let after = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
+    let host = host_on(dir.path(), &clock, after.clone());
+    let (client, rec) = connected(&host);
+    wait_for("the refusal to be told", || !rec.texts().is_empty());
+    assert!(host.host.wait_idle(T));
+    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    assert_eq!(turn(&host, "m2").0, TurnStatus::Completed);
+    assert_eq!(after.resumes(), 0);
+    assert!(after.model.inner.asked.lock().unwrap().is_empty());
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    stop(host, client);
+}
+
 /// Each read a replay makes before it gets to the refusal.
 #[test]
 fn a_replay_that_cannot_read_an_earlier_fact_still_tells_of_the_refusal() {
