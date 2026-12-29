@@ -253,33 +253,18 @@ impl ModelExecutor for RetryingExecutor {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        let current = if request.silent_chat.is_some() {
-            Some(crate::silent_chat::start(
-                Arc::clone(&self.inner),
-                request,
-                cancel,
-                Arc::clone(&self.clock),
-                Arc::clone(&self.sink),
-            )?)
-        } else {
-            None
-        };
-        let mut request = request.clone();
-        request.silent_chat = None;
         let mut stream = RetryingStream {
             executor: self.clone(),
-            request,
+            request: request.clone(),
             cancel: cancel.clone(),
             started: self.clock.now_ms(),
             retries: 0,
             waited: 0,
-            current,
+            current: None,
             emitted_text: String::new(),
             released_tool: false,
         };
-        if stream.current.is_none() {
-            stream.open()?;
-        }
+        stream.open()?;
         Ok(Box::new(stream))
     }
 }
@@ -305,12 +290,21 @@ impl RetryingStream {
                 return Err(ModelError::Cancelled);
             }
             let request = continuation.as_ref().unwrap_or(&self.request);
-            match self
-                .executor
-                .inner
-                .complete(request, &self.cancel)
-                .and_then(prime_stream)
-            {
+            let opened = if request.silent_chat.is_some() {
+                crate::silent_chat::start(
+                    Arc::clone(&self.executor.inner),
+                    request,
+                    &self.cancel,
+                    Arc::clone(&self.executor.clock),
+                    Arc::clone(&self.executor.sink),
+                )
+            } else {
+                self.executor
+                    .inner
+                    .complete(request, &self.cancel)
+                    .and_then(prime_stream)
+            };
+            match opened {
                 Ok(stream) => {
                     self.current = Some(stream);
                     return Ok(());

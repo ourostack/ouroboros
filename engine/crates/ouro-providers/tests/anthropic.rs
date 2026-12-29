@@ -14,6 +14,59 @@ fn provider(t: &Arc<FakeTransport>) -> AnthropicProvider {
 }
 
 #[test]
+fn interrupted_stream_keeps_usage_already_received_without_double_counting_completion() {
+    let prefix = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":",
+        "{\"input_tokens\":11,\"output_tokens\":1,\"cache_read_input_tokens\":3,",
+        "\"cache_creation_input_tokens\":2}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,",
+        "\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+    );
+    let expected = Usage {
+        input_tokens: 11,
+        output_tokens: 1,
+        cache_read_tokens: 3,
+        cache_write_tokens: 2,
+    };
+    for cancelled in [true, false] {
+        let t = Arc::new(FakeTransport::new());
+        t.push(FakeResponse::sse(prefix));
+        let cancel = CancelToken::new();
+        let mut stream = provider(&t).complete(&req("m"), &cancel).unwrap();
+        assert_eq!(
+            stream.next(),
+            Some(Ok(ModelEvent::TextDelta("partial".into())))
+        );
+        if cancelled {
+            cancel.cancel();
+        }
+        assert_eq!(stream.next(), Some(Ok(ModelEvent::Usage(expected))));
+        assert!(matches!(
+            stream.next(),
+            Some(Err(ModelError::Cancelled | ModelError::Unavailable(_)))
+        ));
+        assert_eq!(stream.next(), None);
+    }
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(&format!(
+        "{prefix}data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":7}}}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )));
+    let response = ouro_core::collect_response(
+        provider(&t)
+            .complete(&req("m"), &CancelToken::new())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        response.usage,
+        Usage {
+            output_tokens: 7,
+            ..expected
+        }
+    );
+}
+
+#[test]
 fn streams_thinking_text_and_tool_use() {
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(STREAM).chunked(37));

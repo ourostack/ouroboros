@@ -2,7 +2,7 @@
 
 use super::*;
 use ouro_core::message::{Effect, ToolDescriptor};
-use ouro_core::telemetry::NullSink;
+use ouro_core::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_core::{ManualClock, SeqRng, StopReason, ToolCall, ToolOutcome};
 use ouro_providers::{RecordingSleeper, RetryPolicy, RetryingExecutor};
 use std::sync::mpsc;
@@ -86,8 +86,23 @@ impl ModelExecutor for Model {
         let stream = streams.remove(0);
         self.started.send(request.clone()).unwrap();
         Ok(Box::new(std::iter::from_fn(move || {
-            stream.recv_timeout(WATCHDOG).unwrap().map(Ok)
+            stream.recv().unwrap().map(Ok)
         })))
+    }
+}
+
+struct UsageSink {
+    ledger: Arc<surface_usage::LedgerSink>,
+    discarded: mpsc::Sender<()>,
+}
+
+impl TelemetrySink for UsageSink {
+    fn emit(&self, event: TelemetryEvent) {
+        let discarded = event.name == "silent_chat_discarded_usage";
+        self.ledger.emit(event);
+        if discarded {
+            self.discarded.send(()).unwrap();
+        }
     }
 }
 
@@ -112,93 +127,194 @@ impl ToolExecutor for Record {
 }
 
 #[test]
-fn either_attempt_runs_one_set_of_tools_without_waiting_for_the_loser() {
-    for winner in [0, 1] {
+fn an_unhedged_empty_chat_keeps_the_existing_empty_response_recovery() {
+    for (transport, ending) in ["teams", "cli"]
+        .into_iter()
+        .flat_map(|transport| ["stop", "usage-eof", "empty-eof"].map(|ending| (transport, ending)))
+    {
         let (_dir, daemon) = daemon();
         let clock = Arc::new(ManualClock::new(0));
-        let (events, streams): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel()).unzip();
+        let (events, incoming) = mpsc::channel();
         let (started, requests) = mpsc::channel();
-        let (ran, tools) = mpsc::channel();
         let model = RetryingExecutor::new(
             Arc::new(Model {
-                streams: Mutex::new(streams),
+                streams: Mutex::new(vec![incoming]),
                 started,
             }),
             RetryPolicy::default(),
             clock.clone(),
             Arc::new(SeqRng::default()),
             Arc::new(RecordingSleeper::new()),
-            Arc::new(NullSink),
+            daemon.sink.clone(),
         );
-        let daemon = daemon
-            .with_clock(clock.clone())
-            .with_tools(Box::new(Record(ran)));
+        let daemon = daemon.with_clock(clock);
         let (finished, outcome) = mpsc::channel();
-        let (delta, words) = mpsc::channel();
+        let transport = transport.to_string();
         let worker = std::thread::spawn(move || {
-            let mut request = TurnRequest::new("teams:synthetic", "record one note");
-            request.transport = Some("teams".into());
+            let mut request = TurnRequest::new("synthetic", "hello");
+            request.transport = Some(transport);
             request.trust = Trust::Family;
-            let result = daemon.run_turn_streaming(&request, &model, &mut |text| {
-                delta.send(text.to_string()).unwrap();
-            });
-            finished.send(result).unwrap();
+            finished
+                .send(daemon.run_turn_streaming(&request, &model, &mut |_| {}))
+                .unwrap();
         });
-        let first = requests.recv_timeout(WATCHDOG).unwrap();
-        clock.advance(29_999);
-        assert!(requests.try_recv().is_err());
-        clock.advance(1);
-        let second = requests.recv_timeout(WATCHDOG).unwrap();
-        assert_eq!(first, second);
-        let send = |id: usize, event| events[id].send(Some(event)).unwrap();
-        send(
-            winner,
-            ModelEvent::Block(ContentBlock::tool_use(
-                "winning",
-                "record",
-                json!({"attempt": winner}),
-            )),
-        );
-        send(
-            winner,
-            ModelEvent::Usage(ouro_core::Usage {
-                output_tokens: 5,
-                ..Default::default()
-            }),
-        );
-        send(winner, ModelEvent::Stop(StopReason::ToolUse));
-        events[winner].send(None).unwrap();
-        assert_eq!(
-            tools.recv_timeout(WATCHDOG).unwrap(),
-            json!({"attempt": winner})
-        );
-        // The real trimming and media wrappers, history store and turn loop have all run.
+        requests.recv_timeout(WATCHDOG).unwrap();
+        if ending != "empty-eof" {
+            events
+                .send(Some(ModelEvent::Usage(ouro_core::Usage {
+                    output_tokens: 3,
+                    ..Default::default()
+                })))
+                .unwrap();
+        }
+        if ending == "stop" {
+            events
+                .send(Some(ModelEvent::Stop(StopReason::EndTurn)))
+                .unwrap();
+        }
+        events.send(None).unwrap();
         let report = outcome.recv_timeout(WATCHDOG).unwrap().unwrap();
         assert_eq!(report.status, "completed");
         assert_eq!(report.text, "one answer");
-        assert_eq!(report.output_tokens, 5);
-        let loser = 1 - winner;
-        send(loser, ModelEvent::TextDelta("not another answer".into()));
-        send(
-            loser,
-            ModelEvent::Block(ContentBlock::tool_use(
-                "losing",
-                "record",
-                json!({"attempt": loser}),
-            )),
-        );
-        send(
-            loser,
-            ModelEvent::Usage(ouro_core::Usage {
-                output_tokens: 9,
-                ..Default::default()
-            }),
-        );
-        send(loser, ModelEvent::Stop(StopReason::ToolUse));
-        events[loser].send(None).unwrap();
         worker.join().unwrap();
-        assert!(tools.try_recv().is_err(), "losing tool must never run");
-        let said: String = words.try_iter().collect();
-        assert_eq!(said, "one answer");
+        assert!(requests.try_recv().is_err());
     }
+}
+
+#[test]
+fn the_original_attempt_runs_one_set_of_tools_without_waiting_for_the_loser() {
+    one_set_of_tools_without_waiting_for_the_loser(0);
+}
+
+#[test]
+fn the_second_attempt_runs_one_set_of_tools_without_waiting_for_the_loser() {
+    one_set_of_tools_without_waiting_for_the_loser(1);
+}
+
+fn one_set_of_tools_without_waiting_for_the_loser(winner: usize) {
+    let (_dir, daemon) = daemon();
+    let store = daemon.arc_store().unwrap();
+    let clock = Arc::new(ManualClock::new(0));
+    let (events, streams): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel()).unzip();
+    let (started, requests) = mpsc::channel();
+    let (ran, tools) = mpsc::channel();
+    let (discarded, accounted) = mpsc::channel();
+    let model = RetryingExecutor::new(
+        Arc::new(Model {
+            streams: Mutex::new(streams),
+            started,
+        }),
+        RetryPolicy::default(),
+        clock.clone(),
+        Arc::new(SeqRng::default()),
+        Arc::new(RecordingSleeper::new()),
+        Arc::new(UsageSink {
+            ledger: daemon.sink.clone(),
+            discarded,
+        }),
+    );
+    let daemon = daemon
+        .with_clock(clock.clone())
+        .with_tools(Box::new(Record(ran)));
+    let (finished, outcome) = mpsc::channel();
+    let (delta, words) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut request = TurnRequest::new("teams:synthetic", "record one note");
+        request.transport = Some("teams".into());
+        request.trust = Trust::Family;
+        let result = daemon.run_turn_streaming(&request, &model, &mut |text| {
+            delta.send(text.to_string()).unwrap();
+        });
+        finished.send(result).unwrap();
+    });
+    let first = requests.recv_timeout(WATCHDOG).unwrap();
+    clock.advance(29_999);
+    assert!(requests.try_recv().is_err());
+    clock.advance(1);
+    let second = match requests.recv_timeout(WATCHDOG) {
+        Ok(second) => second,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            for event in [
+                ModelEvent::TextDelta("initial request released for cleanup".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ] {
+                events[0].send(Some(event)).unwrap();
+            }
+            events[0].send(None).unwrap();
+            outcome
+                .recv_timeout(WATCHDOG)
+                .expect("fixture did not finish after releasing its initial request")
+                .unwrap();
+            worker.join().unwrap();
+            panic!("accepted silent chat had no second request after virtual 30000 ms");
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("fixture request channel disconnected before its second request");
+        }
+    };
+    assert_eq!(first, second);
+    let send = |id: usize, event| events[id].send(Some(event)).unwrap();
+    send(
+        winner,
+        ModelEvent::Block(ContentBlock::tool_use(
+            "winning",
+            "record",
+            json!({"attempt": winner}),
+        )),
+    );
+    send(
+        winner,
+        ModelEvent::Usage(ouro_core::Usage {
+            output_tokens: 5,
+            ..Default::default()
+        }),
+    );
+    send(winner, ModelEvent::Stop(StopReason::ToolUse));
+    events[winner].send(None).unwrap();
+    assert_eq!(
+        tools.recv_timeout(WATCHDOG).unwrap(),
+        json!({"attempt": winner})
+    );
+    // The real trimming and media wrappers, history store and turn loop have all run.
+    let report = outcome.recv_timeout(WATCHDOG).unwrap().unwrap();
+    assert_eq!(report.status, "completed");
+    assert_eq!(report.text, "one answer");
+    assert_eq!(report.output_tokens, 5);
+    assert!(store.counters_with_prefix("model-use:").unwrap().is_empty());
+    let loser = 1 - winner;
+    send(loser, ModelEvent::TextDelta("not another answer".into()));
+    send(
+        loser,
+        ModelEvent::Block(ContentBlock::tool_use(
+            "losing",
+            "record",
+            json!({"attempt": loser}),
+        )),
+    );
+    send(
+        loser,
+        ModelEvent::Usage(ouro_core::Usage {
+            output_tokens: 9,
+            ..Default::default()
+        }),
+    );
+    send(loser, ModelEvent::Stop(StopReason::ToolUse));
+    events[loser].send(None).unwrap();
+    worker.join().unwrap();
+    accounted
+        .recv_timeout(WATCHDOG)
+        .expect("loser usage did not reach the ledger after the winning turn ended");
+    let counters = store.counters_with_prefix("model-use:").unwrap();
+    assert_eq!(
+        counters
+            .iter()
+            .find(|(key, _)| key.ends_with(":discarded_output_tokens"))
+            .map(|(_, count)| *count),
+        Some(9)
+    );
+    assert_eq!(report.output_tokens, 5);
+    assert!(tools.try_recv().is_err(), "losing tool must never run");
+    assert!(requests.try_recv().is_err(), "no third request may start");
+    let said: String = words.try_iter().collect();
+    assert_eq!(said, "one answer");
 }

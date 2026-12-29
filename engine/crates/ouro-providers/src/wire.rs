@@ -730,6 +730,10 @@ pub trait Decoder: Send {
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ModelError>;
     /// True once the terminal event arrived; the driver stops reading.
     fn done(&self) -> bool;
+    /// Usage already received but not emitted when the response is interrupted.
+    fn interrupted_usage(&mut self) -> Option<Usage> {
+        None
+    }
 }
 
 pub struct DecodedStream<D: Decoder> {
@@ -759,6 +763,14 @@ impl<D: Decoder + 'static> DecodedStream<D> {
         })
     }
 
+    fn fail(&mut self, error: ModelError) {
+        self.finished = true;
+        if let Some(usage) = self.decoder.interrupted_usage() {
+            self.pending.push_back(Ok(ModelEvent::Usage(usage)));
+        }
+        self.pending.push_back(Err(error));
+    }
+
     fn decode(&mut self, events: Vec<SseEvent>) {
         for ev in events {
             match self.decoder.on_event(&ev) {
@@ -771,8 +783,7 @@ impl<D: Decoder + 'static> DecodedStream<D> {
                     self.pending.extend(out.into_iter().map(Ok));
                 }
                 Err(e) => {
-                    self.pending.push_back(Err(e));
-                    self.finished = true;
+                    self.fail(e);
                     return;
                 }
             }
@@ -789,11 +800,10 @@ impl<D: Decoder + 'static> DecodedStream<D> {
         if let Some(ev) = tail.iter().find(|ev| {
             !ev.is_done() && serde_json::from_str::<serde::de::IgnoredAny>(&ev.data).is_err()
         }) {
-            self.finished = true;
-            self.pending.push_back(Err(ModelError::Unavailable(format!(
+            self.fail(ModelError::Unavailable(format!(
                 "stream ended mid-event ({})",
                 event_shape(&ev.data)
-            ))));
+            )));
             return;
         }
         self.decode(tail);
@@ -803,7 +813,7 @@ impl<D: Decoder + 'static> DecodedStream<D> {
         self.finished = true;
         match self.decoder.on_eof() {
             Ok(out) => self.pending.extend(out.into_iter().map(Ok)),
-            Err(e) => self.pending.push_back(Err(e)),
+            Err(e) => self.fail(e),
         }
     }
 }
@@ -821,8 +831,8 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
                 return None;
             }
             if self.cancel.is_cancelled() {
-                self.finished = true;
-                return Some(Err(ModelError::Cancelled));
+                self.fail(ModelError::Cancelled);
+                continue;
             }
             match self.reader.read(&mut buf) {
                 Ok(0) => self.eof(),
@@ -862,10 +872,9 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
-                    self.finished = true;
-                    return Some(Err(ModelError::Unavailable(format!(
+                    self.fail(ModelError::Unavailable(format!(
                         "stream read failed: {e}"
-                    ))));
+                    )));
                 }
             }
         }
