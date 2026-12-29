@@ -79,6 +79,7 @@ class Telegram:
             do_GET = do_POST
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 8443), Handler); tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain("c.pem", "k.pem")
         server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False); threading.Thread(target=server.serve_forever, daemon=True).start()
+        server.handle_error = lambda *a: say("   (a program hung up on the stand-in sites)")
         self.forward = subprocess.Popen(["sudo", "python3", "-c", FORWARD]); time.sleep(2)
         say("pretend Telegram:", subprocess.run(["/usr/bin/curl", "-sS", f"https://api.telegram.org/bot{self.token}/getMe"], capture_output=True, text=True))
     def write(self, name, text):

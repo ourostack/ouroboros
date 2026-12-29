@@ -7,8 +7,9 @@ import { describe, expect, it, vi } from "vitest"
 
 const gh = require(path.resolve(__dirname, "../../../scripts/github-owner-browser.cjs"))
 
-type Page = { url?: string; user?: string; passwordForm?: boolean; sudo?: boolean; mobileDigits?: string; deviceVerification?: boolean; buttons?: string[]; inputs?: string[]; trouble?: string; text?: string }
+type Page = { url?: string; user?: string; passwordForm?: boolean; sudo?: boolean; mobileDigits?: string; deviceVerification?: boolean; buttons?: string[]; inputs?: string[]; trouble?: string; text?: string; pressable?: string[]; webauthn?: { onPage: boolean; defined: boolean } }
 
+const passkeyReady: Page = { pressable: ["Sign in with a passkey", "Use a passkey"], webauthn: { onPage: true, defined: true } }
 const signedIn: Page = { url: "https://github.com/", user: "owner" }
 
 function fakeEdge(pages: Page[], { made = [{ rpId: "github.com", credentialId: "new" }], closeThrows = false, answer = (_expression: string): unknown => true } = {}) {
@@ -30,7 +31,7 @@ function fakeEdge(pages: Page[], { made = [{ rpId: "github.com", credentialId: "
       const expression = params.expression as string
       if (expression === gh.READ_PAGE) {
         const next = pages.shift()
-        return { result: { value: next ? { url: "https://github.com/x", user: "", passwordForm: false, sudo: false, mobileDigits: "", deviceVerification: false, buttons: [], inputs: [], trouble: "", text: "", ...next } : undefined } }
+        return { result: { value: next ? { url: "https://github.com/x", user: "", passwordForm: false, sudo: false, mobileDigits: "", deviceVerification: false, buttons: [], inputs: [], trouble: "", text: "", pressable: [], webauthn: { onPage: false, defined: false }, ...next } : undefined } }
       }
       actions.push(expression)
       return { result: { value: answer(expression) } }
@@ -56,7 +57,7 @@ const sharedResolver = (over: Record<string, unknown> = {}) => () => async () =>
 
 describe("github owner browser", () => {
   it("signs in with the passkey alone in a fresh profile it deletes afterwards", async () => {
-    const edge = fakeEdge([{ passwordForm: true, url: "https://github.com/login" }, {}, {}, signedIn])
+    const edge = fakeEdge([{ passwordForm: true, url: "https://github.com/login", ...passkeyReady }, {}, {}, signedIn])
     const result = await gh.check({ owner: owner(), launch: edge.launch, drive: quiet() })
     expect(result).toBe("signed in to github.com as owner with the passkey alone")
     expect(edge.actions.some((a) => a.includes("Sign in with a passkey"))).toBe(true)
@@ -79,7 +80,7 @@ describe("github owner browser", () => {
     const fetch = async () => ({ ok: pulls.shift() })
     const edge = fakeEdge([
       signedIn,
-      { sudo: true }, {}, {},
+      { sudo: true, ...passkeyReady }, {}, {},
       { buttons: ["Change visibility"] }, {}, {},
       { inputs: ["verify"] }, {}, {},
       { buttons: ["Change visibility"] },
@@ -384,11 +385,121 @@ describe("github owner browser, shared sign-in", () => {
   })
 
   it("does not press the passkey, and still cleans up, when the shared count won't save", async () => {
-    const edge = fakeEdge([{ passwordForm: true, url: "https://github.com/login" }])
+    const edge = fakeEdge([{ passwordForm: true, url: "https://github.com/login", ...passkeyReady }])
     const sharedPasskey = sharedResolver({ next: async () => { throw new Error("the save did not land") } })
     await expect(gh.packagePublic("o/p", { sharedPasskey, launch: edge.launch, fetch: async () => ({ ok: false }), drive: quiet() })).rejects.toThrow("the save did not land")
     expect(edge.actions.some((a) => a.includes("Sign in with a passkey"))).toBe(false)
     expect(edge.closed()).toBe(1)
     expect(fs.existsSync(edge.profiles[0])).toBe(false)
+  })
+
+  // GitHub's sign-in page as it loads on a busy Mac: the form first, then the passkey button, then the script behind it.
+  // Each look at the page moves it on one stage, and the key signs only when the button is pressed with the script there.
+  function slowPage({ form = "password", buttonAt = 3, scriptAt = 5, signs = true, accepts = true, countFails = false, answerAfter = 0, goes = false, signsInSave = false } = {}) {
+    const dom = new JSDOM(form === "password" ? '<input name="login"><input name="password">' : "<h1>Confirm access</h1>", { url: "https://github.com/login", runScripts: "outside-only" })
+    const { document, HTMLElement } = dom.window
+    Object.defineProperty(HTMLElement.prototype, "innerText", { get(this: HTMLElement) { return this.textContent } })
+    Object.defineProperty(HTMLElement.prototype, "offsetParent", { get: () => document.body })
+    const seen = { looks: 0, pressedAt: 0, presses: 0, saved: 0, settled: [] as number[] }
+    let held: { credentialId: string; signCount: number } | undefined
+    const signedInPage = () => {
+      document.head.innerHTML = '<meta name="user-login" content="owner">'
+      dom.reconfigure({ url: "https://github.com/" })
+      document.body.innerHTML = "<p>Congratulations, you're all set!</p>"
+    }
+    const addButton = () => {
+      const button = Object.assign(document.createElement("button"), { textContent: form === "password" ? "Sign in with a passkey" : "Use passkey" })
+      button.addEventListener("click", () => {
+        seen.presses++
+        seen.pressedAt = seen.looks
+        if (!signs || (form === "password" && !dom.window.customElements.get("webauthn-get"))) return
+        held!.signCount++
+        if (accepts && !answerAfter) signedInPage()
+      })
+      const host = form === "password" ? document.createElement("webauthn-get") : document.createElement("div")
+      host.append(button)
+      document.body.append(host)
+    }
+    const send = async (method: string, params: Record<string, any> = {}) => {
+      if (method === "Target.createTarget") return { targetId: "target" }
+      if (method === "Target.attachToTarget") return { sessionId: "session" }
+      if (method === "WebAuthn.addVirtualAuthenticator") return { authenticatorId: "key" }
+      if (method === "WebAuthn.addCredential") held = { ...params.credential }
+      if (method === "WebAuthn.getCredentials") {
+        if (countFails && seen.presses) throw new Error("key unplugged")
+        return { credentials: held ? [held] : [] }
+      }
+      if (method !== "Runtime.evaluate") return {}
+      if (params.expression === gh.READ_PAGE) {
+        seen.looks++
+        if (seen.looks === buttonAt) addButton()
+        if (seen.looks === answerAfter) signedInPage()
+        if (seen.looks === scriptAt) dom.window.eval('customElements.define("webauthn-get", class extends HTMLElement {})')
+      }
+      return { result: { value: dom.window.eval(params.expression) } }
+    }
+    const sharedPasskey = sharedResolver({ next: async () => { if (seen.presses && goes) document.querySelector("button")!.remove(); if (seen.presses && signsInSave) held!.signCount++; return 42 + seen.saved++ }, settle: async (n: number) => { seen.settled.push(n) } })
+    const signIn = (looks = 12) => gh.approveDevice("ABCD-1234", { sharedPasskey, launch: async () => ({ send, close: async () => {} }), drive: { ...quiet(), looks } })
+    return { seen, signIn }
+  }
+
+  it("waits for a late passkey button and its script, then presses once and saves one count", async () => {
+    const { seen, signIn } = slowPage()
+    await signIn()
+    expect(seen).toMatchObject({ presses: 1, saved: 1, settled: [42] })
+  })
+
+  it("saves no count, and says the passkey was not pressed, when the button never works", async () => {
+    for (const late of [{ buttonAt: 999 }, { scriptAt: 999 }]) {
+      const { seen, signIn } = slowPage(late)
+      await expect(signIn()).rejects.toThrow("The passkey was not pressed: GitHub's button for it was not ready")
+      expect(seen).toMatchObject({ presses: 0, saved: 0, settled: [] })
+    }
+  })
+
+  it("says at a stop whether the pressed passkey signed", async () => {
+    await expect(slowPage({ accepts: false }).signIn(6)).rejects.toThrow("The passkey was pressed and signed")
+    const unsigned = slowPage({ signs: false })
+    await expect(unsigned.signIn(6)).rejects.toThrow("The passkey was pressed but did not sign")
+    expect(unsigned.seen.looks - unsigned.seen.pressedAt).toBeGreaterThanOrEqual(3) // never judged right after a press
+    await expect(slowPage({ countFails: true, accepts: false }).signIn(6)).rejects.toThrow("whether it signed could not be read")
+  })
+
+  it("doesn't press again while GitHub is slow to answer a key that signed", async () => {
+    const { seen, signIn } = slowPage({ answerAfter: 20 })
+    await signIn(30)
+    expect(seen).toMatchObject({ presses: 1, saved: 1, settled: [42] })
+  })
+
+  it("gives a very late button its own time, and a press on the last look time to be answered", async () => {
+    const { seen, signIn } = slowPage({ buttonAt: 60, scriptAt: 61, answerAfter: 75 })
+    await signIn(1)
+    expect(seen).toMatchObject({ presses: 1, saved: 1 })
+  })
+
+  it("doesn't call an earlier press no press when the button goes before the next one", async () => {
+    await expect(slowPage({ signs: false, goes: true }).signIn()).rejects.toThrow("The passkey was pressed and had not signed by the time it was to be pressed again, when its button had gone")
+  })
+
+  it("doesn't press again when the key signs while the next count is being saved", async () => {
+    const { seen, signIn } = slowPage({ signs: false, signsInSave: true })
+    await expect(signIn()).rejects.toThrow("The passkey was pressed and signed")
+    expect(seen).toMatchObject({ presses: 1, saved: 2 })
+  })
+
+  it("doesn't blame a button that was ready when GitHub's own error stopped the sign-in", async () => {
+    const edge = fakeEdge([{ passwordForm: true, ...passkeyReady, trouble: "Too many attempts." }])
+    await expect(gh.check({ owner: owner(), launch: edge.launch, drive: quiet() })).rejects.toThrow(/Too many attempts.*The passkey was not pressed$/)
+  })
+
+  it("answers confirm access once its button is there, without waiting for a script the page doesn't use", async () => {
+    const { seen, signIn } = slowPage({ form: "sudo", scriptAt: 999 })
+    await signIn()
+    expect(seen).toMatchObject({ presses: 1, saved: 1, settled: [42] })
+  })
+
+  it("says so when the button goes while the count is being saved", async () => {
+    const edge = fakeEdge([{ passwordForm: true, ...passkeyReady }], { answer: () => false })
+    await expect(gh.check({ owner: owner(), launch: edge.launch, drive: { ...quiet(), looks: 1 } })).rejects.toThrow("had gone by the time the key was ready")
   })
 })

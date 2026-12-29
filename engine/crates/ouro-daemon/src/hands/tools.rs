@@ -133,9 +133,11 @@ const PIN: &str = "[shared location: ";
 const LOCATE_WAIT: Duration = Duration::from_secs(80);
 /// The sense that reads and sends the agent's mail.
 const MAIL_SENSE: &str = "mail";
-/// How long `mail_sender` waits: the sense's own wait for the mail service (15 seconds) and
-/// the trip to it.
-const DECIDE_WAIT: Duration = Duration::from_secs(20);
+/// How long `mail_sender` waits: the mail service gets up to 15 seconds each for a mailbox read
+/// already under way, the decision, and each part of the sender's waiting mail, and the sense
+/// stops 15 seconds before the action's 60-second deadline to answer. Chosen by the agent fixing
+/// #4079 on 2026-12-27.
+const DECIDE_WAIT: Duration = Duration::from_secs(60);
 /// The sense that places phone calls.
 const VOICE_SENSE: &str = "voice";
 /// How long `voice_call` waits to hear whether the call was answered: the sense's own wait
@@ -882,15 +884,9 @@ impl DaemonTools {
         let reason = Some(reason)
             .filter(|reason| !reason.is_empty())
             .unwrap_or("No reason given.");
-        let (action, next) = match required_str(input, "decision")? {
-            "let_in" => (
-                "allow",
-                "Their mail starts a turn from now on, and what was waiting among your newest 25 messages does within a minute.",
-            ),
-            "turn_away" => (
-                "discard",
-                "Their mail is kept unread and starts nothing from now on.",
-            ),
+        let action = match required_str(input, "decision")? {
+            "let_in" => "allow",
+            "turn_away" => "discard",
             other => {
                 return Err(format!(
                     "`decision` is `let_in` or `turn_away`, not `{other}`"
@@ -917,16 +913,47 @@ impl DaemonTools {
         let result = host
             .wait_action_result(&request, DECIDE_WAIT)
             .ok_or_else(|| {
-                harness_gap("the mail sense didn't answer in time; it's safe to repeat")
+                harness_gap("the mail sense didn't answer in time. The decision may be saved, and turns on their waiting mail may have started; it's safe to repeat")
             })?;
         match (result.status, result.result) {
-            (ActionStatus::Ok, Some(done)) => Ok(json!({
-                "sender": sender,
-                "decision": input["decision"],
-                "changed": done["changed"],
-                "next": next,
-            })
-            .to_string()),
+            (ActionStatus::Ok, Some(done)) => {
+                let mut answer = json!({
+                    "sender": sender,
+                    "decision": input["decision"],
+                    "changed": done["changed"],
+                });
+                answer["next"] = json!(match (action, done["started"].as_u64()) {
+                    ("discard", _) =>
+                        "Their mail is kept unread and starts nothing from now on.".to_string(),
+                    (_, Some(started)) => {
+                        answer["waiting_messages_started"] = json!(started);
+                        let mut now = match started {
+                            0 => "No waiting message of theirs starts a turn now.".to_string(),
+                            1 => "The 1 message they had waiting starts a turn now.".to_string(),
+                            n => format!("The {n} messages they had waiting start turns now."),
+                        };
+                        if let Some(lost @ 1..) = done["could_not_start"].as_u64() {
+                            answer["waiting_messages_not_started"] = json!(lost);
+                            now += &format!(
+                                " {lost} could not: unreadable, or not proven to be theirs, or \
+                                 you don't take messages from them."
+                            );
+                        }
+                        if done["more"] == true {
+                            now += " There may be more: once you've answered these, repeat this \
+                                     to bring the rest.";
+                        }
+                        format!("{now} Their mail starts a turn from now on.")
+                    }
+                    // A mail sense from before it said how many.
+                    (_, None) =>
+                        "Their mail starts a turn from now on. The mail sense is an older \
+                                  version, so of what was waiting, only what is among your newest \
+                                  25 messages does too."
+                            .to_string(),
+                });
+                Ok(answer.to_string())
+            }
             _ => Err(result
                 .error
                 .map_or_else(|| "the mail sense gave no reason".into(), |e| e.message)),
@@ -2213,7 +2240,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "mail_sender",
-                "Let someone's mail reach you, or turn it away. Mail from an address nobody has decided on waits in the Screener, and you're told who wrote. `peek_session` on `mail:owner-private:mail-screener` shows who has written, decided on or not. Let them in and each message starts a turn, recent ones still waiting included; turn them away and nothing they send does. It takes effect at once, a later decision replaces it, and repeating one is safe. Decide when family asks, or when you know who it is. Family trust.",
+                "Let someone's mail reach you, or turn it away. Mail from an address nobody has decided on waits in the Screener, and you're told who wrote. `peek_session` on `mail:owner-private:mail-screener` shows who has written, decided on or not. Let them in and each message starts a turn, those still waiting included, however old, and the answer says how many; turn them away and nothing they send does. It takes effect at once, a later decision replaces it, and repeating one is safe. Decide when family asks, or when you know who it is. Family trust.",
                 json!({
                     "type": "object",
                     "required": ["sender", "decision"],

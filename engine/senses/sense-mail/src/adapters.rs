@@ -38,6 +38,14 @@ pub struct MailPoll {
     pub sender_policies: Vec<MailSenderPolicyRecord>,
 }
 
+/// Part of what one sender wrote while nobody had let them in, oldest first. `next` asks for the
+/// part after it; `None` ends it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct WaitingMail {
+    pub messages: Vec<MailPollItem>,
+    pub next: Option<String>,
+}
+
 /// One message to send. A reply carries the subject and RFC 5322 threading headers of the
 /// message it answers (see [`crate::threads`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,15 +73,24 @@ pub trait MailAdapter: Send + Sync {
         _action: MailSenderPolicyAction,
         _reason: &str,
     ) -> Result<bool, RpcError> {
-        Err(RpcError::new(
-            code::UNSUPPORTED,
-            format!(
-                "this mailbox is read through `{}`, which can't let senders in; only a hosted \
-                 mailbox (--work-substrate-url) can",
-                self.name()
-            ),
-        ))
+        Err(no_screener(self.name()))
     }
+
+    /// What `sender` wrote that is still waiting, however many messages have come since. `after`
+    /// is the last part's `next`.
+    fn waiting_from(&self, _sender: &str, _after: Option<&str>) -> Result<WaitingMail, RpcError> {
+        Err(no_screener(self.name()))
+    }
+}
+
+fn no_screener(name: &str) -> RpcError {
+    RpcError::new(
+        code::UNSUPPORTED,
+        format!(
+            "this mailbox is read through `{name}`, which can't let senders in; only a hosted \
+             mailbox (--work-substrate-url) can"
+        ),
+    )
 }
 
 // ---- 1. Hosted ouro-work-substrate adapter ----------------------------------------------
@@ -127,6 +144,42 @@ impl WorkSubstrateAdapter {
             agent,
         })
     }
+
+    /// The address of what this agent keeps about `sender`.
+    fn sender_url(&self, sender: &str) -> Url {
+        let mut url = self.base.clone();
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.pop_if_empty()
+                .extend(["v1", "mail", &self.agent_id, "senders", sender]);
+        }
+        url
+    }
+
+    /// Reads mail from `url`.
+    fn read<T: serde::de::DeserializeOwned>(&self, url: &Url) -> Result<T, RpcError> {
+        let resp = self
+            .agent
+            .get(url.as_str())
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .call();
+        match resp {
+            Ok(r) => serde_json::from_reader(BufReader::new(r.into_reader())).map_err(|e| {
+                RpcError::new(
+                    code::RETRYABLE,
+                    format!("work-substrate read {url} answered unreadable mail: {e}"),
+                )
+            }),
+            Err(ureq::Error::Status(s, r)) => Err(work_substrate_status_error(
+                &format!("work-substrate read {url}"),
+                s,
+                &read_bounded_body(r),
+            )),
+            Err(e) => Err(RpcError::new(
+                code::RETRYABLE,
+                format!("work-substrate read {url} unreachable: {}", e.kind()),
+            )),
+        }
+    }
 }
 
 const MAX_WORK_SUBSTRATE_BODY_BYTES: u64 = 64 * 1024;
@@ -174,31 +227,7 @@ impl MailAdapter for WorkSubstrateAdapter {
             .base
             .join(&format!("v1/mail/{}/messages", self.agent_id))
             .map_err(|e| RpcError::new(code::TERMINAL, e.to_string()))?;
-        let resp = self
-            .agent
-            .get(url.as_str())
-            .set("Authorization", &format!("Bearer {}", self.token))
-            .call();
-        match resp {
-            Ok(r) => {
-                let text = r.into_string().unwrap_or_default();
-                serde_json::from_str(&text).map_err(|e| {
-                    RpcError::new(
-                        code::RETRYABLE,
-                        format!("work-substrate read {url} answered unreadable mail: {e}"),
-                    )
-                })
-            }
-            Err(ureq::Error::Status(s, r)) => Err(work_substrate_status_error(
-                &format!("work-substrate read {url}"),
-                s,
-                &read_bounded_body(r),
-            )),
-            Err(e) => Err(RpcError::new(
-                code::RETRYABLE,
-                format!("work-substrate read {url} unreachable: {}", e.kind()),
-            )),
-        }
+        self.read(&url)
     }
 
     fn send_outbound(&self, req: &MailOutboundRequest) -> Result<String, RpcError> {
@@ -267,11 +296,7 @@ impl MailAdapter for WorkSubstrateAdapter {
         action: MailSenderPolicyAction,
         reason: &str,
     ) -> Result<bool, RpcError> {
-        let mut url = self.base.clone();
-        if let Ok(mut path) = url.path_segments_mut() {
-            path.pop_if_empty()
-                .extend(["v1", "mail", &self.agent_id, "senders", sender]);
-        }
+        let url = self.sender_url(sender);
         let resp = self
             .agent
             .put(url.as_str())
@@ -302,6 +327,17 @@ impl MailAdapter for WorkSubstrateAdapter {
                 ),
             )),
         }
+    }
+
+    fn waiting_from(&self, sender: &str, after: Option<&str>) -> Result<WaitingMail, RpcError> {
+        let mut url = self.sender_url(sender);
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.push("messages");
+        }
+        if let Some(after) = after {
+            url.query_pairs_mut().append_pair("after", after);
+        }
+        self.read(&url)
     }
 }
 

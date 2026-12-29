@@ -26,6 +26,7 @@ use ouro_core::{
 use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::steer::SteerError;
+use ouro_sense_sdk::polled::PolledStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
@@ -649,7 +650,7 @@ fn write_http(stream: &mut TcpStream, resp: &HttpResp) -> std::io::Result<()> {
     stream.flush()
 }
 
-fn read_line_capped(reader: &mut BufReader<TcpStream>) -> std::result::Result<String, HttpResp> {
+fn read_line_capped(reader: &mut BufReader<PolledStream>) -> std::result::Result<String, HttpResp> {
     let mut line = String::new();
     let n = reader
         .by_ref()
@@ -675,7 +676,9 @@ fn read_line_capped(reader: &mut BufReader<TcpStream>) -> std::result::Result<St
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn read_http_request(reader: &mut BufReader<TcpStream>) -> std::result::Result<HttpReq, HttpResp> {
+fn read_http_request(
+    reader: &mut BufReader<PolledStream>,
+) -> std::result::Result<HttpReq, HttpResp> {
     let req_line = read_line_capped(reader)?;
     let mut parts = req_line.split_whitespace();
     let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
@@ -859,7 +862,7 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
     let Ok(clone) = stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(clone);
+    let mut reader = BufReader::new(PolledStream::new(clone));
     let req = match read_http_request(&mut reader) {
         Ok(r) => r,
         Err(resp) => {
@@ -1961,8 +1964,7 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
     // Listed before the stream opens, so a client that sees it open can always stop the turn.
     let turn = listed(state, &turn_req, &stream);
     if unattended {
-        // The same as when a client closes its sending half: the turn counts as detached.
-        let _ = stream.shutdown(std::net::Shutdown::Read);
+        turn.unattended();
     }
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
                 Connection: close\r\n\r\n";
@@ -2334,7 +2336,7 @@ fn encode_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+fn read_ws_frame(reader: &mut BufReader<PolledStream>) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     let mut first = [0u8; 1];
     match reader.read(&mut first) {
         Ok(0) => {
@@ -2355,7 +2357,8 @@ fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<(u
     // Once a frame has started, give the rest of the frame a real deadline so a timeout
     // mid-frame closes the connection instead of desyncing the stream.
     let _ = reader
-        .get_mut()
+        .get_ref()
+        .get_ref()
         .set_read_timeout(Some(Duration::from_secs(5)));
     let res = (|| -> std::io::Result<(u8, Vec<u8>)> {
         let mut second = [0u8; 1];
@@ -2395,7 +2398,8 @@ fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<(u
         Ok((opcode, payload))
     })();
     let _ = reader
-        .get_mut()
+        .get_ref()
+        .get_ref()
         .set_read_timeout(Some(Duration::from_millis(500)));
     res.map(Some)
 }
@@ -2403,7 +2407,7 @@ fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<(u
 fn handle_websocket(
     state: &Arc<ServerState>,
     req: &HttpReq,
-    mut reader: BufReader<TcpStream>,
+    mut reader: BufReader<PolledStream>,
     mut stream: TcpStream,
 ) {
     let Some(key) = req.header("sec-websocket-key") else {
@@ -2431,7 +2435,8 @@ fn handle_websocket(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let _ = reader
-        .get_mut()
+        .get_ref()
+        .get_ref()
         .set_read_timeout(Some(Duration::from_millis(500)));
 
     let hello = json!({
@@ -4142,7 +4147,12 @@ mod tests {
             };
             peer.set_nonblocking(false).unwrap();
             peer.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
-            assert!(read_http_request(&mut BufReader::new(peer.try_clone().unwrap())).is_ok());
+            assert!(
+                read_http_request(&mut BufReader::new(PolledStream::new(
+                    peer.try_clone().unwrap()
+                )))
+                .is_ok()
+            );
             peer.write_all(sent).unwrap();
             if end < wire.len() {
                 peer.shutdown(std::net::Shutdown::Write).unwrap();

@@ -51,6 +51,9 @@ async function storePasskey(owner, credential, { vault = loadVault, now = () => 
   await vault().store(VAULT_ITEM, { password: JSON.stringify(payload) })
 }
 
+// The controls click() can press right now, as an expression inside a page script.
+const PRESSABLE = `[...document.querySelectorAll("button, a.btn, input[type=submit], summary")].filter((e) => e.offsetParent !== null && !e.disabled)`
+
 // What the page shows, in the terms the steps below act on.
 const READ_PAGE = `(() => {
   const text = document.body ? document.body.innerText : ""
@@ -64,6 +67,9 @@ const READ_PAGE = `(() => {
     mobileDigits: (text.match(/GitHub Mobile[\\s\\S]{0,200}?\\b(\\d{2,3})\\b/) || [])[1] || "",
     deviceVerification: /\\/sessions\\/verified-device/.test(location.pathname),
     buttons: controls.map(label).filter(Boolean),
+    pressable: ${PRESSABLE}.map(label).filter(Boolean),
+    // GitHub's own element behind its passkey buttons: on the page or not, and whether the script that makes it work has run.
+    webauthn: { onPage: !!document.querySelector("webauthn-get"), defined: !!customElements.get("webauthn-get") },
     inputs: [...document.querySelectorAll("input:not([type=hidden])")].filter((e) => e.offsetParent !== null).map((e) => e.name || e.id || e.type),
     // Only an error a person can see: GitHub keeps hidden error boxes in its pages, and innerText reads those too.
     trouble: [...document.querySelectorAll(".flash-error, .js-flash-alert, [role=alert]")].filter((e) => e.checkVisibility({ checkVisibilityCSS: true })).map((e) => e.innerText.trim()).find(Boolean) || "",
@@ -73,8 +79,7 @@ const READ_PAGE = `(() => {
 })()`
 
 const click = (pattern) => `(() => {
-  const target = [...document.querySelectorAll("button, a.btn, input[type=submit], summary")]
-    .filter((e) => e.offsetParent !== null && !e.disabled)
+  const target = ${PRESSABLE}
     .find((e) => ${pattern}.test((e.innerText || e.value || "").trim()))
   if (target) target.click()
   return !!target
@@ -93,6 +98,11 @@ const fill = (selector, value) => `(() => {
 /** What a stop keeps of the page, for saveStop(). */
 const pageShown = (state, steps, url) => ({ url: state?.url.split("?")[0] ?? url, steps, trouble: state?.trouble ?? "", buttons: state?.buttons ?? [], inputs: state?.inputs ?? [], text: state?.visible ?? "" })
 
+// Both chosen by the agent that fixed #4465, on 2026-12-28, from two page loads on one Mac at a load of about 800; a guess
+// with room to spare. One look is at least two seconds.
+const LOOKS_FOR_BUTTON = 150 // on top of a flow's own looks: the button came over a minute after the form
+const LOOKS_AFTER_PRESS = 20 // at least this many after the first press, so a press on the last look still gets its answer
+
 /**
  * Runs one GitHub flow: open `url`, then on each look at the page, finish when `done(state)` holds, or else take the
  * first of `steps` whose `when(state)` holds. Sign-in with the passkey and GitHub's "confirm access" (sudo) prompt are
@@ -102,32 +112,79 @@ async function drive(tab, { url, done, steps = [], looks = 45, wait = edge.sleep
   if (url) await tab.page("Page.navigate", { url })
   let last = null
   const acted = new Map()
-  // A stop says the steps taken and carries what the page showed, which main() saves: a real run is too costly to repeat for that.
-  const stopped = (message) => {
-    const steps = [...acted.keys()]
-    return Object.assign(new Error(`${message} (steps taken on this page: ${steps.join(", ") || "none"})`), { page: pageShown(last, steps, url) })
+  let press = null
+  // A stop says the steps taken and whether the passkey signed, and carries what the page showed, which main() saves: a
+  // real run is too costly to repeat for that.
+  const stopped = async (message) => {
+    const taken = [...acted.keys()]
+    const key = await passkeyAnswer(tab, press, last, steps)
+    return Object.assign(new Error(`${message} (steps taken on this page: ${taken.join(", ") || "none"})${key}`), { page: pageShown(last, taken, url) })
   }
-  for (let look = 0; look < looks; look++) {
+  let left = looks
+  let leftForButton = LOOKS_FOR_BUTTON
+  for (let look = 0; left > 0; look++, left--) {
     await wait(2000)
     last = await tab.evaluate(READ_PAGE)
     if (!last) continue
     if (done(last)) return last
-    if (last.trouble && !/passkey/i.test(last.trouble)) throw stopped(`GitHub said "${last.trouble}" at ${last.url.split("?")[0]}`)
+    if (last.trouble && !/passkey/i.test(last.trouble)) throw await stopped(`GitHub said "${last.trouble}" at ${last.url.split("?")[0]}`)
     const step = steps.find((s) => s.when(last))
+    if (!step && !press && leftForButton > 0 && steps.some((s) => s.button && s.asked(last))) {
+      leftForButton--
+      left++
+    }
     if (!step) continue
     // Give an action's answer a few looks to land before taking it again.
     if (look - (acted.get(step.name) ?? -Infinity) < 3) continue
+    if (step.button) {
+      // Once the key has signed, GitHub has its answer or is getting it: another press would only use up another count.
+      // The same when its count can't be read.
+      if (press?.step === step.name && await signed(tab, press).catch(() => true)) continue
+      // A repeat needs the same few looks after it for its answer.
+      if (press && left <= 3) continue
+      if (!press) left = Math.max(left, LOOKS_AFTER_PRESS + 1)
+    }
     acted.set(step.name, look)
-    await step.act(tab, last, say, stopped)
+    const result = await step.act(tab, last, say, stopped)
+    if (step.button && result) press = { ...result, step: step.name, earlier: press?.step === step.name && (press.pressed || press.earlier) }
   }
-  throw stopped(`GitHub did not get there; the page stayed at ${last?.url.split("?")[0] ?? url}, offering: ${last?.buttons.join(" | ") || "nothing"}`)
+  throw await stopped(`GitHub did not get there; the page stayed at ${last?.url.split("?")[0] ?? url}, offering: ${last?.buttons.join(" | ") || "nothing"}`)
 }
 
-// Passkey sign-in and "confirm access": the virtual key answers by itself once a passkey button is pressed. arm() runs
-// first every time, so a shared key saves its next count before the press and a failed save stops before any click.
+/** Whether the key signed after `press`: its count goes up by one for each signature. */
+const signed = async (tab, press) => press.pressed && (await tab.count()) > press.before
+
+/** What became of the passkey, for a stop's message; "" when the page never asked for it. */
+async function passkeyAnswer(tab, press, last, steps) {
+  if (!press) {
+    const waiting = last && steps.find((s) => s.button && s.asked(last))
+    if (!waiting) return ""
+    return `. The passkey was not pressed${waiting.when(last) ? "" : ": GitHub's button for it was not ready"}`
+  }
+  if (!press.pressed) return press.earlier ? ". The passkey was pressed and had not signed by the time it was to be pressed again, when its button had gone" : ". The passkey was not pressed: GitHub's button for it had gone by the time the key was ready"
+  try {
+    if (await signed(tab, press)) return ". The passkey was pressed and signed"
+    return `. The passkey was pressed but did not sign${press.earlier ? " on its last press" : ""}`
+  } catch (error) { return `. The passkey was pressed, but whether it signed could not be read: ${error.message}` }
+}
+
+// GitHub adds its passkey button from a script, on a busy Mac over a minute after the form (2026-12-28, #4465), and a press
+// before that does nothing. So a step waits for its button, and arm() runs only then: it saves a shared key's next count
+// before the press, a failed save stops before any click, and no count is saved for a press that can't happen. The virtual
+// key answers by itself once the button is pressed.
+const passkeyStep = (name, asked, button, scriptReady) => ({
+  name, asked, button,
+  when: (s) => asked(s) && scriptReady(s.webauthn) && s.pressable.some((label) => button.test(label)),
+  act: async (tab) => {
+    if (await tab.arm() === "signed") return null // the press before this one did it
+    const before = await tab.count()
+    return { before, pressed: await tab.evaluate(click(button)) }
+  },
+})
 const PASSKEY_STEPS = [
-  { name: "passkey sign-in", when: (s) => s.passwordForm, act: async (tab) => { await tab.arm(); return tab.evaluate(click("/^(Sign in with a passkey|Continue with passkey)$/i")) } },
-  { name: "confirm access", when: (s) => s.sudo, act: async (tab) => { await tab.arm(); return tab.evaluate(click("/passkey|security key/i")) } },
+  passkeyStep("passkey sign-in", (s) => s.passwordForm, /^(Sign in with a passkey|Continue with passkey)$/i, (w) => w.defined),
+  // Not seen on a real "Confirm access" page: whether it uses the same element. So its script is waited for only when the element is there.
+  passkeyStep("confirm access", (s) => s.sudo, /passkey|security key/i, (w) => w.defined || !w.onPage),
 ]
 
 // The settings page has two forms with a "verify" box, and the other one deletes the package. So every action names the visibility form.
@@ -256,7 +313,7 @@ function packagePublic(spec, { fetch = globalThis.fetch, ...options } = {}) {
           { name: "confirm", when: (s) => s.inputs.includes("verify"), act: async (t, s, _say, stopped) => {
             before = pageShown(s, ["open dialog"])
             const chosen = await t.evaluate(CHOOSE_PUBLIC)
-            if (chosen !== true) throw stopped(`Confirm was not pressed, so nothing changed. ${chosen}`)
+            if (chosen !== true) throw await stopped(`Confirm was not pressed, so nothing changed. ${chosen}`)
             await t.evaluate(typeName(name))
             confirmed = await t.evaluate(PRESS_CONFIRM)
           } },

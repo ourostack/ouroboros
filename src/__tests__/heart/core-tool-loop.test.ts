@@ -374,28 +374,81 @@ describe("relationship-scoped canonical option boundaries", () => {
     expect(execTool).not.toHaveBeenCalled()
   })
 
-  it("A001a coverage rejects every companion when one currently authorized batch member is revoked", async () => {
+  it.each([0, 1, 2])("returns the search and status in order when shell is refused at index %i", async (index) => {
     const { resolveToolDefinition } = await import("../../repertoire/tools")
     const toolContext = context()
-    const names = ["house_status", "house_chore"]
+    const calls: Array<{ name: string; args: Record<string, string> }> = [
+      { name: "web_search", args: { query: "fictional show" } },
+      { name: "house_status", args: {} },
+    ]
+    calls.splice(index, 0, { name: "shell", args: { command: "synthetic-request" } })
     toolContext.relationshipAuthorization.profileId = "sample-owner"
-    toolContext.relationshipAuthorization.advertisedToolNames.push("house_chore")
-    const authorizeTool = vi.fn(async (name: string) => name === "house_status"
+    toolContext.relationshipAuthorization.advertisedToolNames.push("shell", "web_search")
+    const authorizeTool = vi.fn(async (name: string) => name === "shell"
       ? { allowed: false as const, reason: "relationship revoked" }
       : { allowed: true as const, receiptId: "remaining-authority" })
-    const custom = vi.fn(async () => "must not run")
-    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, names.map((name, index) => ({
-      index, id: `blocked-batch-${index}`, function: { name, arguments: "{}" },
+    const custom = vi.fn(async (name: string) => `fixture result: ${name}`)
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk("unverified draft", calls.map(({ name, args }, index) => ({
+      index, id: `call-${name}`, function: { name, arguments: JSON.stringify(args) },
     })))]))
-    mockCreate.mockReturnValueOnce(call("settle", { answer: "blocked", intent: "blocked" }))
-    const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "read both statuses" }]
+    mockCreate.mockReturnValueOnce(call("settle", { answer: "Here are the two results." }))
+    const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Look up the show and check the house." }]
+    const persisted: ChatCompletionMessageParam[][] = []
+    const callbacks = makeCallbacks({ onToolDispatch: vi.fn(), onToolResult: (current) => persisted.push(structuredClone(current)) })
     const { runAgent } = await import("../../heart/core")
-    expect((await runAgent(messages, makeCallbacks(), "telegram", undefined, {
-      tools: names.map((name) => resolveToolDefinition(name)!.tool), execTool: custom,
+    await runAgent(messages, callbacks, "telegram", undefined, {
+      tools: calls.map(({ name }) => resolveToolDefinition(name)!.tool), execTool: custom,
       toolContext: { ...toolContext, relationshipAuthorization: { ...toolContext.relationshipAuthorization, authorizeTool } },
-    })).outcome).toBe("blocked")
-    expect(custom).not.toHaveBeenCalled()
-    expectRefusalKept(messages, "blocked-batch-1", "another call in this batch failed current authorization")
+    })
+    const receipts = calls.map(({ name }) => ({
+      role: "tool", tool_call_id: `call-${name}`,
+      content: name === "shell" ? expect.stringContaining("relationship revoked") : `fixture result: ${name}`,
+    }))
+    expect(mockCreate.mock.calls[1][0].messages.slice(-3)).toEqual(receipts)
+    expect(persisted.at(-1)?.slice(-3)).toEqual(receipts)
+    expect(messages.filter((message) => message.role === "tool").slice(0, 3)).toEqual(receipts)
+    expect(custom.mock.calls.map(([name]) => name)).toEqual(["web_search", "house_status"])
+    expect(callbacks.onToolDispatch).not.toHaveBeenCalledWith("shell")
+    expect(callbacks.onTextChunk).not.toHaveBeenCalledWith("unverified draft")
+    expect(JSON.stringify(messages)).not.toContain("unverified draft")
+  })
+
+  it.each(["preflight", "dispatch"])("keeps a stale binding refused at %s, holds a change and still reads status", async (when) => {
+    const { makeMcpView, shutdownMcpFixtures } = await import("../repertoire/mcp-fixture")
+    const { McpCallRejectedError } = await import("../../repertoire/mcp-tools")
+    const { runAgent } = await import("../../heart/core")
+    const toolContext = context()
+    toolContext.relationshipAuthorization.profileId = "sample-owner"
+    toolContext.relationshipAuthorization.advertisedToolNames.push("fixture_lookup", "fixture_record")
+    const view = makeMcpView([{ server: "fixture", tools: [
+      { name: "lookup", description: "Synthetic lookup", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+      { name: "record", description: "Record the result", inputSchema: { type: "object", properties: {} } },
+    ] }], undefined, undefined, { agentName: toolContext.agentName, agentRoot: toolContext.agentRoot })
+    let lookups = 0
+    vi.mocked(view.manager.validateToolBinding).mockImplementation(async (binding) => {
+      if (binding.rawName !== "lookup") return
+      lookups++
+      if (when === "preflight" || lookups > 1) throw new McpCallRejectedError("fixture binding changed")
+    })
+    const execTool = vi.fn(async (name: string) => `fixture result: ${name}`)
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [
+      { index: 0, id: "stale", function: { name: "fixture_lookup", arguments: "{}" } },
+      { index: 1, id: "change", function: { name: "fixture_record", arguments: "{}" } },
+      { index: 2, id: "status", function: { name: "house_status", arguments: "{}" } },
+    ])]))
+    mockCreate.mockReturnValueOnce(call("settle", { answer: "Only the status was available." }))
+    const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Record the lookup, and check the house." }]
+    try {
+      await runAgent(messages, makeCallbacks(), "telegram", undefined, { toolContext, execTool, mcpManager: view })
+      expect(lookups).toBe(when === "dispatch" ? 2 : 1)
+      expect(view.manager.callTool).not.toHaveBeenCalled()
+      expect(execTool.mock.calls.map(([name]) => name)).toEqual(["house_status"])
+      expectRefusalKept(messages, "stale", "fixture binding changed")
+      expectRefusalKept(messages, "change", "may depend on it")
+      expect(messages).toContainEqual({ role: "tool", tool_call_id: "status", content: "fixture result: house_status" })
+    } finally {
+      await shutdownMcpFixtures()
+    }
   })
 
   it.each([
@@ -2175,7 +2228,7 @@ describe("runAgent tool loop guard", () => {
     expect(result).toMatchObject({ outcome: "observed" })
   })
 
-  it("rejects an entire malformed tool batch before any handler without an approval coordinator", async () => {
+  it("does not assume an unclassified tool is independent of a malformed call", async () => {
     mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [
       { index: 0, id: "call_valid_probe", function: { name: "probe", arguments: JSON.stringify({ value: "safe" }) } },
       { index: 1, id: "call_invalid_probe", function: { name: "probe", arguments: "{" } },
@@ -2212,19 +2265,20 @@ describe("runAgent tool loop guard", () => {
 
     expect(result.outcome).toBe("settled")
     expect(execTool).not.toHaveBeenCalled()
-    // Only the settle after the rejection was shown as started, and nothing reached a handler.
     expect(callbacks.onToolDispatch).not.toHaveBeenCalled()
-    expectRefusalKept(messages, "call_valid_probe", "another call in this batch had invalid arguments")
+    expectRefusalKept(messages, "call_valid_probe", "may depend on it")
     expect(boundaryReceipts).toEqual([
-      expect.objectContaining({ name: "probe", reason: "invalid_arguments", invoked: false }),
+      expect.objectContaining({ name: "probe", reason: "dependency_rejected", invoked: false }),
       expect.objectContaining({ name: "probe", reason: "invalid_arguments", invoked: false }),
     ])
   })
 
   it("rejects duplicate provider tool-call ids before argument lookup or handlers", async () => {
+    const { resolveToolDefinition } = await import("../../repertoire/tools")
     mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [
       { index: 0, id: "duplicate", function: { name: "probe", arguments: JSON.stringify({ value: "first" }) } },
       { index: 1, id: "duplicate", function: { name: "probe", arguments: JSON.stringify({ value: "second" }) } },
+      { index: 2, id: "unique", function: { name: "web_search", arguments: '{"query":"fiction"}' } },
     ])]))
     mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{
       index: 0,
@@ -2243,13 +2297,14 @@ describe("runAgent tool loop guard", () => {
           description: "test probe",
           parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] },
         },
-      }],
+      }, resolveToolDefinition("web_search")!.tool],
       execTool,
       toolContext: { signin: async () => undefined },
     })
 
     expect(execTool).not.toHaveBeenCalled()
     expectProviderOnlyRejection(messages, "duplicate", "duplicate tool call id")
+    expectProviderOnlyRejection(messages, "unique", "Retry with distinct ids")
     expect(messages.filter((message) => message.role === "assistant")).toHaveLength(1)
     expect(messages.filter((message) => message.role === "user")).toHaveLength(1)
   })
@@ -3037,14 +3092,14 @@ describe("runAgent tool loop guard", () => {
       expectRefusalKept(messages, "call_schema_drift", expectedFragment)
     })
 
-    it("rejects every valid companion when one call in the batch has invalid arguments", async () => {
+    it("returns the independent read after a malformed shell call without proposing approval", async () => {
       mockCreate.mockReset()
       mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [
         { index: 0, id: "call_invalid", function: { name: "shell", arguments: "{}" } },
         { index: 1, id: "call_valid", function: { name: "read_file", arguments: JSON.stringify({ path: "/tmp/status" }) } },
       ])]))
-      mockCreate.mockReturnValueOnce(settled("batch rejected"))
-      const execTool = vi.fn()
+      mockCreate.mockReturnValueOnce(settled("status received"))
+      const execTool = vi.fn(async () => "synthetic status")
       const propose = vi.fn()
       const messages: any[] = [{ role: "user", content: "restart and inspect" }]
       const { runAgent } = await import("../../heart/core")
@@ -3055,9 +3110,10 @@ describe("runAgent tool loop guard", () => {
         approvalCoordinator: { propose },
       } as any)
 
-      expect(execTool).not.toHaveBeenCalled()
+      expect(execTool).toHaveBeenCalledExactlyOnceWith("read_file", { path: "/tmp/status" }, expect.anything())
       expect(propose).not.toHaveBeenCalled()
-      expectRefusalKept(messages, "call_valid", "another call in this batch had invalid arguments")
+      expectRefusalKept(messages, "call_invalid", "invalid tool arguments")
+      expect(messages).toContainEqual({ role: "tool", tool_call_id: "call_valid", content: "synthetic status" })
     })
 
     it("keeps genuinely non-protected low-risk shell calls unchanged", async () => {
@@ -3340,6 +3396,146 @@ describe("runAgent tool loop guard", () => {
       expect(messages.filter((message) => message.role === "user")).toEqual(before.filter((message) => message.role === "user"))
     })
 
+    const writeTool = { type: "function", function: { name: "write_file", description: "write", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } } } as const
+
+    it("still owes a failed change after a later step refused it beside a search that ran", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const args = { path: "note.txt", content: "approved" }
+      const tools = [writeTool, resolveToolDefinition("web_search")!.tool]
+      const request = { role: "user", content: "Write the note." } as const
+      const messages: ChatCompletionMessageParam[] = [
+        request,
+        { role: "assistant", content: null, tool_calls: [{ type: "function", id: "failed", function: { name: "write_file", arguments: JSON.stringify(args) } }] },
+        { role: "tool", tool_call_id: "failed", content: "error: write failed" },
+        { role: "user", content: "Look up the title too." },
+      ]
+      const execTool = vi.fn(async () => "ok")
+      const first = runtimeFor([
+        response("", [call("web_search", "lookup", { query: "fictional title" }), call("write_file", "refused", args)]),
+        response("The note still isn't written."),
+      ], messages)
+      await runAgent(messages, makeCallbacks(), undefined, undefined, {
+        providerRuntimeOverride: first.runtime, execTool, tools,
+        requiredToolCalls: { names: [], retryMessage: "unused", validateToolCallBeforeDispatch: (name) => name === "write_file" ? "No draft was approved." : undefined },
+      })
+      expect(execTool.mock.calls.map(([name]: unknown[]) => name)).toEqual(["web_search"])
+      expectRefusalKept(messages, "refused", "not run: No draft was approved.")
+
+      messages.push(request)
+      const second = runtimeFor([response("All done."), response("", [call("write_file", "retry", args)]), response("Written.")], messages)
+      await runAgent(messages, makeCallbacks(), undefined, undefined, { providerRuntimeOverride: second.runtime, execTool, tools })
+      expect(execTool.mock.calls.map(([name]: unknown[]) => name)).toEqual(["web_search", "write_file"])
+    })
+
+    it("doesn't force a change on a repeated request when its only attempt was held", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const request = { role: "user", content: "Write the note once the draft is approved." } as const
+      const messages: ChatCompletionMessageParam[] = [request]
+      const execTool = vi.fn(async () => "ok")
+      const options = {
+        execTool, tools: [writeTool, resolveToolDefinition("web_search")!.tool],
+        requiredToolCalls: { names: [], retryMessage: "unused", validateToolCallBeforeDispatch: (_name: string, args: Record<string, string>) => args.path === "note.txt" ? "No draft was approved." : undefined },
+      }
+      // One change waits for its draft, and one is held only because it stood beside that refusal.
+      const first = runtimeFor([
+        response("", [
+          call("web_search", "lookup", { query: "fictional draft" }),
+          call("write_file", "refused", { path: "note.txt", content: "draft" }),
+        ]),
+        response("", [
+          { name: "web_search", id: "malformed", arguments: "{" },
+          call("web_search", "again", { query: "another fictional draft" }),
+          call("write_file", "beside", { path: "other.txt", content: "draft" }),
+        ]),
+        response("The draft isn't approved yet."),
+      ], messages)
+      await runAgent(messages, makeCallbacks(), undefined, undefined, { ...options, providerRuntimeOverride: first.runtime })
+      expectRefusalKept(messages, "refused", "not run: No draft was approved.")
+      expectRefusalKept(messages, "beside", "not run: ")
+
+      messages.push(request)
+      const second = runtimeFor([response("Still waiting for the draft.")], messages)
+      await runAgent(messages, makeCallbacks(), undefined, undefined, { ...options, providerRuntimeOverride: second.runtime })
+      expect(second.views).toHaveLength(1)
+      expect(execTool.mock.calls.map(([name]: unknown[]) => name)).toEqual(["web_search", "web_search"])
+    })
+
+    it("answers a refused call even when the turn is stopped during the read before it", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Look it up, then write the note." }]
+      const controller = new AbortController()
+      const { runtime } = runtimeFor([
+        response("", [
+          call("web_search", "lookup", { query: "fictional draft" }),
+          call("write_file", "refused", { path: "note.txt", content: "draft" }),
+          call("web_search", "unstarted", { query: "another fictional draft" }),
+        ]),
+      ], messages)
+      const execTool = vi.fn(async () => { controller.abort(); return "found" })
+      const result = await runAgent(messages, makeCallbacks(), undefined, controller.signal, {
+        providerRuntimeOverride: runtime, execTool, tools: [writeTool, resolveToolDefinition("web_search")!.tool],
+        requiredToolCalls: { names: [], retryMessage: "unused", validateToolCallBeforeDispatch: (name) => name === "write_file" ? "No draft was approved." : undefined },
+      })
+      expect(result.outcome).toBe("aborted")
+      expect(execTool).toHaveBeenCalledOnce()
+      expectRefusalKept(messages, "refused", "not run: No draft was approved.")
+    })
+
+    it("keeps a call that isn't on the menu in history when an approval stops the rest of its batch", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Check and act." }]
+      const { runtime } = runtimeFor([
+        response("", [call("not_advertised", "unknown", {}), call("house_restart", "protected", {})]),
+        response("No action taken."),
+      ], messages)
+      const execTool = vi.fn()
+      const propose = vi.fn()
+      await runAgent(messages, makeCallbacks(), undefined, undefined, {
+        tools: [resolveToolDefinition("house_restart")!.tool], providerRuntimeOverride: runtime, execTool, approvalCoordinator: { propose },
+      })
+      expect(execTool).not.toHaveBeenCalled()
+      expect(propose).not.toHaveBeenCalled()
+      expectRefusalKept(messages, "unknown", "was not advertised")
+      expectRefusalKept(messages, "protected", "not run: approval-eligible tool must be the sole call")
+    })
+
+    it("still owes a failed change whose retry was held for a newer message", async () => {
+      const { FLOW_TOOL_REFUSALS } = await import("../../repertoire/tools-flow")
+      const { runAgent } = await import("../../heart/core")
+      const args = { path: "note.txt", content: "approved" }
+      const attempt = (id: string, content: string): ChatCompletionMessageParam[] => [
+        { role: "assistant", content: null, tool_calls: [{ type: "function", id, function: { name: "write_file", arguments: JSON.stringify(args) } }] },
+        { role: "tool", tool_call_id: id, content },
+      ]
+      const request = { role: "user", content: "Write the note." } as const
+      const messages: ChatCompletionMessageParam[] = [
+        request, ...attempt("failed", "error: write failed"), ...attempt("held", FLOW_TOOL_REFUSALS.newerMessageFirst), request,
+      ]
+      const { runtime } = runtimeFor([response("All done."), response("", [call("write_file", "retry", args)]), response("Written.")], messages)
+      const execTool = vi.fn(async () => "written")
+      await runAgent(messages, makeCallbacks(), undefined, undefined, { providerRuntimeOverride: runtime, execTool, tools: [writeTool] })
+      expect(execTool).toHaveBeenCalledExactlyOnceWith("write_file", args, undefined)
+    })
+
+    it("keeps a malformed call in history when the batch also breaks the only-call rule", async () => {
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "test batch" }]
+      const { runtime } = runtimeFor([
+        response("", [{ name: "probe", id: "malformed", arguments: "{" }, call("observe", "beside", {})]),
+        response("", [call("observe", "accepted", {})]),
+      ], messages)
+      const execTool = vi.fn(async () => "receipt")
+      const result = await runAgent(messages, makeCallbacks(), undefined, undefined, { tools: [probeTool], execTool, providerRuntimeOverride: runtime })
+      expect(result.outcome).toBe("observed")
+      expect(execTool).not.toHaveBeenCalled()
+      expectRefusalKept(messages, "malformed", "malformed JSON")
+      expectRefusalKept(messages, "beside", "observe must be the only tool call")
+    })
+
     it("uses source rather than the correction-text blacklist for the latest real human request", async () => {
       const realCorrectionText = "no tool was called this turn. you must end every turn by calling settle with your answer (or ponder/observe). emit the tool call now."
       const messages: ChatCompletionMessageParam[] = [
@@ -3359,7 +3555,7 @@ describe("runAgent tool loop guard", () => {
       ["unadvertised", [call("probe", "safe"), call("not_advertised", "invalid")]],
       ["sole-call", [call("probe", "safe"), call("observe", "invalid", {})]],
       ["required-dispatch", [call("probe", "safe"), call("probe", "invalid", { value: "blocked" })]],
-    ] as const)("rejects the entire %s batch before any sibling or handler runs", async (kind, batch) => {
+    ] as const)("does not run the unclassified probe in a %s batch", async (kind, batch) => {
       const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "test batch" }]
       const { runtime, callerViews, views } = runtimeFor([response("rejected prose", [...batch]), response("", [call("observe", "accepted", {})])], messages)
       const execTool = vi.fn(async () => "receipt")
@@ -3381,13 +3577,122 @@ describe("runAgent tool loop guard", () => {
       expect(callerViews[1]).toHaveLength(kept ? 4 : 1)
       expect(JSON.stringify([messages, capture.mock.calls])).not.toContain("rejected prose")
       if (kept) {
-        expectRefusalKept(messages, "safe", kind === "malformed" ? "another call in this batch had invalid arguments" : "was not advertised")
+        expectRefusalKept(messages, "safe", "may depend on it")
         expectRefusalKept(messages, "invalid", kind === "malformed" ? "malformed JSON" : "was not advertised")
       } else {
         expect(JSON.stringify(views[1])).toContain("rejected prose")
         expect(JSON.stringify([messages, capture.mock.calls])).not.toMatch(/invalid|dependency missing|"safe"/)
       }
       expect(messages.findLast((message) => message.role === "tool")).toEqual({ role: "tool", tool_call_id: "accepted", content: "(silenced)" })
+    })
+
+    it("keeps a dependent read blocked while an independent read satisfies its own requirement", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Look up a show and check its saved report." }]
+      const report = (id: string) => call("read_file", id, { path: "not-yet-created" })
+      const { runtime, views } = runtimeFor([
+        // A batch cannot use the sole-call retry allowance as evidence that the report exists.
+        response("", [report("first")]),
+        response("", [report("retry")]),
+        response("", [call("web_search", "lookup", { query: "fictional show" }), report("report")]),
+        response("The report isn't ready."),
+      ], messages)
+      const execTool = vi.fn(async () => "found the show")
+      const callbacks = makeCallbacks()
+      await runAgent(messages, callbacks, undefined, undefined, {
+        tools: ["read_file", "web_search"].map((name) => resolveToolDefinition(name)!.tool),
+        providerRuntimeOverride: runtime, execTool,
+        requiredToolCalls: {
+          names: ["web_search"], retryMessage: "Look up the show first.", requireSuccessfulResults: true,
+          validateToolCallBeforeDispatch: (name) => name === "read_file" ? "No report was created." : undefined,
+        },
+      })
+      expect(views).toHaveLength(4)
+      expect(views[3]?.slice(-2)).toEqual([
+        { role: "tool", tool_call_id: "lookup", content: "found the show" },
+        { role: "tool", tool_call_id: "report", content: "not run: No report was created. Send this call on its own when you retry it." },
+      ])
+      expect(execTool).toHaveBeenCalledExactlyOnceWith("web_search", { query: "fictional show" }, undefined)
+      expect(vi.mocked(callbacks.onToolEnd).mock.calls.slice(-2).map(([name, , success]) => [name, success])).toEqual([
+        ["web_search", true], ["read_file", false],
+      ])
+    })
+
+    it("keeps a loop refusal local to the repeated query, even with the same tool name", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Check both shows." }]
+      const repeat = (id: string) => call("web_search", id, { query: "first" })
+      const { runtime, views } = runtimeFor([
+        ...["a", "b", "c", "d"].map((id) => response("", [repeat(id)])),
+        response("", [repeat("stuck"), call("web_search", "fresh", { query: "second" })]),
+        response("Both checked."),
+      ], messages)
+      const execTool = vi.fn(async (_name: string, args: Record<string, string>) => `found ${args.query}`)
+      await runAgent(messages, makeCallbacks(), undefined, undefined, {
+        tools: [resolveToolDefinition("web_search")!.tool], providerRuntimeOverride: runtime, execTool,
+      })
+      expect(execTool.mock.calls.map(([, args]) => args.query)).toEqual(["first", "first", "first", "first", "second"])
+      expect(views[5]?.slice(-2)).toEqual([
+        { role: "tool", tool_call_id: "stuck", content: expect.stringContaining("loop guard:") },
+        { role: "tool", tool_call_id: "fresh", content: "found second" },
+      ])
+    })
+
+    it("keeps an excluded send off a no-send turn and retains the malformed call beside a safe result", async () => {
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Only inspect." }]
+      const { runtime, views } = runtimeFor([
+        response("unsent", [
+          call("send_file", "excluded", { path: "fixture" }),
+          { name: "web_search", id: "invalid", arguments: "{" },
+          call("web_search", "allowed", { query: "fiction" }),
+        ]),
+        response("Inspected."),
+      ], messages)
+      const execTool = vi.fn(async () => "synthetic result")
+      await runAgent(messages, makeCallbacks({ settleOutputMode: "final_only" }), "telegram", undefined, {
+        providerRuntimeOverride: runtime, execTool, toolContext: { signin: vi.fn(), noSend: true },
+      })
+      expect(execTool).toHaveBeenCalledExactlyOnceWith("web_search", { query: "fiction" }, expect.objectContaining({ noSend: true }))
+      expect(views[1]?.slice(-3)).toEqual([
+        { role: "tool", tool_call_id: "excluded", content: expect.stringContaining("this tool was not advertised") },
+        { role: "tool", tool_call_id: "invalid", content: expect.stringContaining("malformed JSON") },
+        { role: "tool", tool_call_id: "allowed", content: "synthetic result" },
+      ])
+      expect(messages.find((message) => message.role === "assistant")).toMatchObject({ content: null, tool_calls: expect.arrayContaining([
+        expect.objectContaining({ id: "invalid", function: { name: "web_search", arguments: "{" } }),
+      ]) })
+      expect(views[1]?.find((message) => message.role === "assistant")).toMatchObject({ tool_calls: expect.arrayContaining([
+        expect.objectContaining({ id: "invalid", function: { name: "web_search", arguments: "{}" } }),
+      ]) })
+    })
+
+    it("does not split off a read from an approval batch even if the protected call lacks evidence", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Check and act." }]
+      const { runtime, views } = runtimeFor([
+        response("", [call("house_status", "status", {}), call("house_restart", "protected", {})]),
+        response("No action taken."),
+      ], messages)
+      const execTool = vi.fn()
+      const propose = vi.fn()
+      await runAgent(messages, makeCallbacks(), undefined, undefined, {
+        tools: ["house_status", "house_restart"].map((name) => resolveToolDefinition(name)!.tool),
+        providerRuntimeOverride: runtime, execTool, approvalCoordinator: { propose },
+        requiredToolCalls: {
+          names: [], retryMessage: "Read first.",
+          validateToolCallBeforeDispatch: (name) => name === "house_restart" ? "Missing evidence." : undefined,
+        },
+      })
+      expect(execTool).not.toHaveBeenCalled()
+      expect(propose).not.toHaveBeenCalled()
+      expect(views[1]?.slice(-2)).toEqual([
+        { role: "tool", tool_call_id: "status", content: expect.stringContaining("must be the sole call") },
+        { role: "tool", tool_call_id: "protected", content: "not run: Missing evidence. Send this call on its own when you retry it." },
+      ])
     })
 
     it("still shows an agent its refused call several steps later", async () => {
@@ -3479,9 +3784,14 @@ describe("runAgent tool loop guard", () => {
 
     it("gives a provider that keeps its own copy of the turn the refusal too, so no call is left unanswered", async () => {
       const { toResponsesInput } = await import("../../heart/streaming")
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
       const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "make the card" }]
       const { runtime } = runtimeFor([], messages)
-      const turns = [[{ name: "probe", id: "refused", arguments: "{" }], [call("probe", "later")], []]
+      const turns = [
+        [{ name: "probe", id: "refused", arguments: "{" }],
+        [call("web_search", "lookup", { query: "fiction" }), { name: "functions.probe", id: "unknown", arguments: "{" }],
+        [],
+      ]
       const sent: Array<Array<Record<string, unknown>>> = []
       let native: Array<Record<string, unknown>> = []
       // The same bookkeeping as azure.ts, openai-codex.ts and github-copilot.ts on the Responses API.
@@ -3494,13 +3804,17 @@ describe("runAgent tool loop guard", () => {
         return { content: toolCalls.length > 0 ? "" : "the card was refused", toolCalls, outputItems: [] }
       })
       const { runAgent } = await import("../../heart/core")
-      await runAgent(messages, makeCallbacks(), undefined, undefined, { tools: [probeTool], execTool: vi.fn(async () => "receipt"), providerRuntimeOverride: runtime })
+      await runAgent(messages, makeCallbacks(), undefined, undefined, {
+        tools: [probeTool, resolveToolDefinition("web_search")!.tool], execTool: vi.fn(async () => "receipt"), providerRuntimeOverride: runtime,
+      })
       expect(sent).toHaveLength(3)
       for (const request of sent) {
         const ids = (type: string) => request.filter((item) => item.type === type).map((item) => item.call_id)
         expect(ids("function_call_output")).toEqual(ids("function_call"))
       }
       expect(sent[2]!.find((item) => item.type === "function_call_output" && item.call_id === "refused")?.output).toContain("malformed JSON")
+      expect(sent[2]).toContainEqual(expect.objectContaining({ type: "function_call_output", call_id: "lookup", output: "receipt" }))
+      expect(sent[2]).toContainEqual(expect.objectContaining({ type: "function_call", call_id: "unknown", name: "functions_probe", arguments: "{}" }))
     })
 
     it("keeps a refused settle out of the history, since its draft reached nobody", async () => {

@@ -515,10 +515,11 @@ pub fn pointed_message(detail: &str) -> Option<usize> {
 
 const STORED_ITEM: &str = "[stored history item ";
 
-/// `detail` saying that the message the provider pointed at is item `index` of the stored
-/// history, as the daemon writes it on a refusal so a recovery can name the item.
-pub fn with_stored_item(detail: &str, index: usize) -> String {
-    format!("{STORED_ITEM}{index}] {detail}")
+/// `detail` saying that the message the provider pointed at is item `number` of the stored
+/// history, counted as the `chat_history` tool counts, as the daemon writes it on a refusal so
+/// a recovery can name the item.
+pub fn with_stored_item(detail: &str, number: usize) -> String {
+    format!("{STORED_ITEM}{number}] {detail}")
 }
 
 /// The stored history item a refusal's `detail` names (see [`with_stored_item`]).

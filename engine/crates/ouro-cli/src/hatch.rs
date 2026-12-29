@@ -89,8 +89,6 @@ struct Hands<'a> {
     /// The person's account name here, which the agent's record of them keeps.
     account: String,
     mac: bool,
-    /// Whether this kind of computer can keep a credential.
-    keeps: bool,
     /// Keeps the credential on this computer.
     keep: &'a dyn Fn(&Daemon, &str, &str) -> Result<(), String>,
     /// The credential this computer already keeps for an agent of that name.
@@ -120,7 +118,6 @@ pub(crate) fn run(p: &Parsed) -> ExecResult {
         bundles,
         account: account.unwrap_or_else(|| "me".into()),
         mac: cfg!(target_os = "macos"),
-        keeps: cfg!(any(target_os = "macos", target_os = "linux")),
         keep: &|daemon, provider, secret| {
             let kept = daemon.credentials().store(provider, secret);
             kept.map(|_| ()).map_err(|e| e.to_string())
@@ -184,6 +181,7 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
     // finds the agent made.
     let _turn = take_turn(&hands.bundles).map_err(|e| not_made(agent, e))?;
     let resumed = root.exists();
+    let mut replaced = false;
     if resumed {
         let made: Value = std::fs::read_to_string(&marker)
             .ok()
@@ -202,7 +200,7 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
             return running(&answers, &root, hands, &word);
         }
     } else {
-        make(&answers, &root, hands, &again)?;
+        replaced = make(&answers, &root, hands, &again)?;
     }
 
     let half = |problem: String, fix: &str| {
@@ -273,8 +271,14 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
         }
         false => "",
     };
+    let older = match replaced {
+        true => {
+            " This computer kept an older model credential under that name, and the one in the answers replaced it."
+        }
+        false => "",
+    };
     let summary = format!(
-        "{agent} is {person}'s own agent now, running on {}. {meet}{kept} Delete {file}: it holds secrets.",
+        "{agent} is {person}'s own agent now, running on {}. {meet}{kept}{older} Delete {file}: it holds secrets.",
         hands.computer
     );
     let mut out = done(&answers, &root, &summary);
@@ -356,6 +360,35 @@ fn went_wrong(step: ExecResult) -> Option<(String, String)> {
     Some((error.problem, fix))
 }
 
+/// The text of a file, in UTF-8 or as PowerShell's `>` and `Set-Content -Encoding UTF8` save it.
+fn as_text(bytes: &[u8]) -> std::io::Result<Zeroizing<String>> {
+    let text = if let Some(utf16) = bytes.strip_prefix(b"\xff\xfe") {
+        let units = utf16.chunks(2).map(|pair| match pair {
+            [low, high] => u16::from_le_bytes([*low, *high]),
+            // Half a character, which no text ends with.
+            _ => 0xd800,
+        });
+        String::from_utf16(&Zeroizing::new(units.collect::<Vec<_>>())).ok()
+    } else {
+        let utf8 = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        std::str::from_utf8(utf8).ok().map(String::from)
+    };
+    text.map(Zeroizing::new)
+        .ok_or_else(|| std::io::Error::other("it isn't text; save it as UTF-8"))
+}
+
+/// Whether `chosen` names the computer called `here`. Windows cuts the name it gives programs to
+/// 15 characters, and `hostname` prints the whole one.
+fn same_computer(chosen: &str, here: &str, windows: bool) -> bool {
+    let short = |name: &str| {
+        let name = name.trim().to_lowercase();
+        let name = name.strip_suffix(".local").unwrap_or(&name);
+        let longest = if windows { 15 } else { usize::MAX };
+        name.chars().take(longest).collect::<String>()
+    };
+    short(chosen) == short(here)
+}
+
 /// The answers, checked against each other and this computer before anything is written; or, with
 /// no account for a model, what the person has to get.
 fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecResult>, Stop> {
@@ -367,8 +400,9 @@ fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecRe
         )
     };
     let as_shown = || format!("write the answers as {EXAMPLE}, then run `{again}`");
-    let text = std::fs::read_to_string(file)
+    let text = std::fs::read(file)
         .map(Zeroizing::new)
+        .and_then(|bytes| as_text(&bytes))
         .map_err(|e| bad(format!("{file} could not be read: {e}"), as_shown()))?;
     // The parser's own words can quote the file, and the file holds secrets.
     let given: Value = serde_json::from_str(&text).map_err(|e| {
@@ -422,17 +456,8 @@ fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecRe
     }
 
     let here = hands.computer;
-    let same = |a: &str| {
-        let short = |name: &str| {
-            let name = name.trim().to_lowercase();
-            name.strip_suffix(".local")
-                .map(String::from)
-                .unwrap_or(name)
-        };
-        short(a) == short(here)
-    };
     match word(&given["computer"]) {
-        Some(chosen) if same(&chosen) => {}
+        Some(chosen) if same_computer(&chosen, here, cfg!(windows)) => {}
         chosen => {
             let problem = match chosen {
                 Some(chosen) => {
@@ -453,14 +478,6 @@ fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecRe
     }
 
     let provider = word(&given["provider"]);
-    if !hands.keeps && provider.as_deref() != Some(SYNTHETIC_PROVIDER) {
-        return Err(stop(
-            "computer_cant",
-            "an agent's model credential can't be kept on this kind of computer yet; nothing was changed",
-            "choose a Mac or a Linux computer with them, and run this there",
-        ));
-    }
-
     let talk = match &given["talk"] {
         Value::Null => None,
         talk => {
@@ -604,8 +621,9 @@ fn not_made(agent: &str, e: std::io::Error) -> Stop {
 }
 
 /// Makes the whole agent out of sight and moves it into place once its model answers. Until then
-/// nobody can have used it, so a run that fails here leaves things as they were, the credential included.
-fn make(answers: &Answers, root: &Path, hands: &Hands, again: &str) -> Result<(), Stop> {
+/// nobody can have used it, so a run that fails here puts things back as they were, the credential
+/// included; one that is killed can leave its credential. Says whether it replaced another one.
+fn make(answers: &Answers, root: &Path, hands: &Hands, again: &str) -> Result<bool, Stop> {
     let staging = hands.bundles.join(format!(".{}.hatching", answers.agent));
     let not_made = |e| not_made(&answers.agent, e);
     if staging.exists() {
@@ -626,7 +644,7 @@ fn move_in(
     root: &Path,
     hands: &Hands,
     again: &str,
-) -> Result<(), Stop> {
+) -> Result<bool, Stop> {
     let Answers {
         agent,
         provider,
@@ -634,7 +652,9 @@ fn move_in(
         ..
     } = answers;
     let Some(credential) = &answers.credential else {
-        return std::fs::rename(staging, root).map_err(|e| not_made(agent, e));
+        return std::fs::rename(staging, root)
+            .map(|()| false)
+            .map_err(|e| not_made(agent, e));
     };
     let no_model = |problem: String, fix: &str| {
         stop(
@@ -650,27 +670,31 @@ fn move_in(
             "do what that asks",
         )
     })?;
-    (hands.keep)(&daemon, provider, credential).map_err(|e| {
-        no_model(
-            format!("this computer didn't keep the credential: {e}"),
-            "do what that asks",
-        )
-    })?;
     let switch = Switch {
         lanes: vec![LaneName::Outward, LaneName::Inner],
         provider: provider.clone(),
         model: model.clone(),
     };
-    let moved = (hands.answers)(&daemon, &switch)
+    // A save that says it failed may still have been kept, so it is put back too.
+    let moved = (hands.keep)(&daemon, provider, credential)
         .map_err(|e| {
             no_model(
-                format!("{model} on `{provider}`: {e}"),
-                "check that the credential in the answers file is current and its account can pay, or add a `model` that account has",
+                format!("this computer didn't keep the credential: {e}"),
+                "do what that asks",
             )
         })
+        .and_then(|()| {
+            (hands.answers)(&daemon, &switch).map_err(|e| {
+                no_model(
+                    format!("{model} on `{provider}`: {e}"),
+                    "check that the credential in the answers file is current and its account can pay, or add a `model` that account has",
+                )
+            })
+        })
         .and_then(|()| std::fs::rename(staging, root).map_err(|e| not_made(agent, e)));
-    moved.map_err(|mut why| {
-        let before = before.as_ref().map(|secret| secret.as_str());
+    let before = before.as_ref().map(|secret| secret.as_str());
+    let replaced = before.is_some_and(|before| before.trim() != credential.trim());
+    moved.map(|()| replaced).map_err(|mut why| {
         if !(hands.put_back)(&daemon, provider, before)
             && let Some(error) = &mut why.error
         {

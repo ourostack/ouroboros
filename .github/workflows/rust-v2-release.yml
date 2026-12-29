@@ -8,7 +8,7 @@ name: rust-v2-release
 #   waiting for the newest commit (the waiting runs it replaces show as cancelled). A failed release
 #   makes no tag; the next one carries its changes. A manual run on main releases main as it is.
 # - It builds stripped binaries across macOS (arm64 + x86_64),
-#   Linux (x86_64 + native arm64), and Windows (x86_64), signs the macOS ones, runs the lived-in release gate
+#   Linux (x86_64 + native arm64), and Windows (x86_64), signs and notarizes the macOS ones, runs the lived-in release gate
 #   (engine/tools/lived-in, strict) on the macOS arm64 and Linux x86_64 binaries before
 #   they are packaged, verifies engine/Dockerfile.v2 on native linux/amd64 and linux/arm64,
 #   emits deterministic archives + SHA256SUMS.txt, attests SLSA build provenance, and
@@ -359,6 +359,11 @@ jobs:
       # identifier it was signed with. An ad-hoc build is only its own hash, so each update lost its
       # grants. 743GT2AJ24 is the team Ouro MD ships with; a renewed certificate keeps the grants,
       # another team or identifier loses them on every Mac.
+      # Apple only notarizes programs with the hardened runtime. Under it, macOS refuses the calendar,
+      # contacts, photos, camera and microphone without asking, unless the program is signed with
+      # each one's entitlement (seen on macOS 15 and 26, #4090). ouro-v2 runs the owner's commands and
+      # answers for them, so it gets them, and by Apple's documentation those for location and for
+      # controlling other apps, which weren't seen refused.
       - name: Sign with the Developer ID
         if: endsWith(matrix.target, '-apple-darwin')
         working-directory: engine/target/${{ matrix.target }}/release
@@ -378,12 +383,59 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           read -ra BINS < "$GITHUB_WORKSPACE/engine/crates/ouro-core/release-binaries.txt"
           for b in "${BINS[@]}"; do
-            codesign --force --timestamp --identifier "bot.ouro.$b" \
+            ENTITLEMENTS=()
+            if [ "$b" = ouro-v2 ]; then
+              ENTITLEMENTS=(--entitlements "$GITHUB_WORKSPACE/engine/crates/ouro-cli/ouro-v2.entitlements")
+            fi
+            codesign --force --options runtime ${ENTITLEMENTS[@]+"${ENTITLEMENTS[@]}"} --timestamp --identifier "bot.ouro.$b" \
               --sign "Developer ID Application: Ari Mendelow (743GT2AJ24)" "$b"
             codesign --verify --strict "$b"
             codesign -d -r- "$b" 2>/dev/null | tee "$RUNNER_TEMP/requirement.txt"
             grep -qxF "designated => identifier \"bot.ouro.$b\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"743GT2AJ24\"" "$RUNNER_TEMP/requirement.txt"
           done
+
+      # macOS checks a program it hasn't met before with Apple. A bare binary can't carry its
+      # ticket, so each Mac looks it up online: when Apple is slower than the wait, the release goes
+      # on and the ticket counts from the moment Apple grants it. A refusal stops the release, and so
+      # does an Apple that won't sign us in, can't be reached in three tries, or hangs on an upload.
+      # Nothing asks again about a release that went on; the next one's own answer should show it.
+      - name: Notarize with Apple
+        if: endsWith(matrix.target, '-apple-darwin')
+        timeout-minutes: 15 # a guess, 2026-12-27, by the same agent as the wait below: 31 s was usual
+        working-directory: engine/target/${{ matrix.target }}/release
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          notary() {
+            xcrun notarytool "$@" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id 743GT2AJ24
+          }
+          ask() { # the field of Apple's answer, then the notarytool command
+            local field="$1" pause answer; shift
+            for pause in 10 20 0; do
+              if answer="$(notary "$@" --output-format json 2> "$RUNNER_TEMP/notary.err" | jq -er "$field")"; then echo "$answer"; return; fi
+              cat "$RUNNER_TEMP/notary.err" >&2
+              # Asking again with a sign-in Apple refused could lock the account.
+              if grep -qE '\b40[13]\b' "$RUNNER_TEMP/notary.err"; then return 1; fi
+              sleep "$pause"
+            done
+            return 1
+          }
+          read -ra BINS < "$GITHUB_WORKSPACE/engine/crates/ouro-core/release-binaries.txt"
+          mkdir "$RUNNER_TEMP/notary"
+          cp "${BINS[@]}" "$RUNNER_TEMP/notary/"
+          ditto -c -k "$RUNNER_TEMP/notary" "$RUNNER_TEMP/notary.zip"
+          ID="$(ask .id submit "$RUNNER_TEMP/notary.zip")"
+          # 5 minutes: chosen 2026-12-27 for #4090 by the agent that added this step, a guess that keeps
+          # a slow day at Apple from holding a release for long.
+          notary wait "$ID" --timeout 5m || true
+          STATUS="$(ask .status info "$ID")"
+          echo "Apple says $STATUS for submission $ID"
+          case "$STATUS" in
+            Accepted) ;;
+            "In Progress") echo "::warning::Apple hasn't finished notarizing submission $ID; the release goes on without waiting for it" ;;
+            *) notary log "$ID" || true; exit 1 ;;
+          esac
 
       - name: Smoke-verify binaries
         working-directory: engine

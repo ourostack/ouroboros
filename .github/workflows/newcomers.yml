@@ -6,7 +6,7 @@ jobs:
   newcomer:
     name: "${{ matrix.who }}"
     # max-parallel 2: moments.yml's limit, since six at once hit the model account's rate limit.
-    strategy: { fail-fast: false, max-parallel: 2, matrix: { who: [nora, omar, priya, walt, lena] } }
+    strategy: { fail-fast: false, max-parallel: 2, matrix: { who: [nora, omar, priya, lena] } }
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -14,7 +14,7 @@ jobs:
         with: { sparse-checkout: newcomers }
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          bash newcomers/get.sh v2-2.0.39 "$HOME/dl"
+          bash newcomers/get.sh v2-2.0.41 "$HOME/dl"
           mkdir -p "$HOME/.local/bin"; cp "$HOME"/dl/bin/* "$HOME/.local/bin/"
           python3 -m venv v; v/bin/pip -q install cryptography certifi
       - env: { OURO_REAL_SMOKE_SECRETS_JSON: "${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}" }

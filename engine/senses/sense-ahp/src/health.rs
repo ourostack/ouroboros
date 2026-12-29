@@ -4,6 +4,7 @@
 
 use crate::conn::loopback_headers;
 use crate::hub::Hub;
+use ouro_sense_sdk::polled;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -20,7 +21,7 @@ pub(crate) fn is_health_request(stream: &TcpStream) -> bool {
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut buf = [0u8; 64];
     loop {
-        let n = match stream.peek(&mut buf) {
+        let n = match polled::wait(stream).and_then(|_| stream.peek(&mut buf)) {
             Ok(0) => return false,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted && Instant::now() < deadline => {

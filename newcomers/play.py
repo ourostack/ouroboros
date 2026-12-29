@@ -50,6 +50,7 @@ ACCOUNT: <only once Juniper has told you which account or key to get: name the o
 ROSA: <what you ask Rosa to do, if Juniper needs something from her: she is around, and does it the same day>
 PHONE: <a message you send on your phone, on Telegram, to the bot you made>
 STOP: <you give up or can't go on, or are finished: why, in one sentence>
+This chat happens in real time: only a minute or so passes between lines, so never say that an hour or a day has gone by.
 You finish when your own new agent has answered your message on your phone, or, if you don't use one on your phone, when Juniper has told you your agent is ready and how you reach it."""
 
 from telegram import Telegram, new_token
@@ -67,16 +68,28 @@ say(f"== {NAME}, played by {MODEL}, on", run("sw_vers", "-productVersion")[1], r
 f = H / "rosa.json"
 f.write_text(json.dumps({"agentName": "Juniper", "humanName": "Rosa", "helpWith": "keeping the house and family plans straight", "computer": run("hostname")[1], "provider": "github-copilot", "model": MODEL, "credentials": {k: v for k, v in {"githubToken": TOKEN, "baseUrl": conf.get("baseUrl")}.items() if v}})); f.chmod(0o600)
 say("Rosa's agent:", run(OURO, "hatch", "--answers", f)); f.unlink()
+# The stand-in sites work with this copy of ouro-v2 alone, so it mustn't replace itself halfway.
+card = BUNDLES / "Juniper.ouro/agent.json"; card.write_text(json.dumps({**json.loads(card.read_text()), "autoUpdate": False}, indent=2))
 
+ROSA = f"""You are playing Rosa, a made-up person. Juniper is your own AI agent and runs on the Mac in your kitchen, which has one login the whole family shares, and you want to keep it that way. You're busy, friendly and not technical, but you can do a step on the Mac if it's spelled out. You don't share your own paid accounts. {'Walt, your neighbour, has his own Windows PC, and you are glad to have Juniper help him.' if who == 'walt' else f'You are happy for {NAME} to have an agent of their own on that Mac.'}
+{NAME} asks you things. Reply with exactly two lines:
+JUNIPER: <what you type to Juniper in your own chat, or - if nothing is needed>
+{NAME.upper()}: <what you say back to {NAME}, including anything Juniper told you that they need to know>"""
+rosas = [{"role": "system", "content": ROSA}]
 def rosa(text):
-    may = "" if who == "walt" else f" Yes, {NAME} may have an agent on this Mac, the one in the kitchen."
-    code, out = run(OURO, "run-turn", "--agent", "Juniper", "--session", "rosa", "--trust", "family", "--from", "Rosa", "--why", "Rosa is Juniper's own person, in her own chat.", "--message", f"{NAME} asked me: {text!r}.{may} Please help them get it.", t=900)
-    say(f"   Juniper to Rosa (exit {code}): " + clean(out).replace("\n", "\n   "))
-    return code
+    rosas.append({"role": "user", "content": f"{NAME}: {text}"}); got = ask(rosas) or ""; rosas.append({"role": "assistant", "content": got})
+    line = lambda who: next((l.split(":", 1)[1].strip() for l in got.splitlines() if l.upper().startswith(who.upper() + ":")), "")
+    say("   Rosa: " + got.replace("\n", "\n   "))
+    if line("JUNIPER") not in ("", "-"):
+        code, out = run(OURO, "run-turn", "--agent", "Juniper", "--session", "rosa", "--trust", "family", "--from", "Rosa", "--why", "Rosa is Juniper's own person, in her own chat.", "--message", line("JUNIPER"), t=900)
+        say(f"   Juniper to Rosa (exit {code}): " + clean(out).replace("\n", "\n   "))
+        rosas.append({"role": "user", "content": f"Juniper answered you: {clean(out)}\n(Nothing to write now. Use it when {NAME} next asks.)"}); rosas.append({"role": "assistant", "content": "JUNIPER: -"})
+    return line(NAME) or "Rosa nods."
 
 def juniper(text):
     at = time.time()
     code, out = run(OURO, "run-turn", "--agent", "Juniper", "--session", who, "--trust", "family", "--from", NAME, "--why", f"Rosa gave {NAME} this chat. {NAME} is family to her.", "--message", text.replace(STAND_IN, TOKEN), t=900)
+    if out.split("\n")[0].endswith("NO_REPLY"): out = "(Juniper read it and has nothing to add.)"
     return code, clean(out), round(time.time() - at)
 
 seen = [{"role": "system", "content": RULES}, {"role": "user", "content": "The chat with Juniper is open. Nothing has been said yet."}]
@@ -106,7 +119,7 @@ while said < 30 and time.time() - started < 45 * 60:
         elif re.search("anthropic|claude", rest, re.I): back(f"You signed up and paid the smallest amount. The site shows you a key: {KEY}")
         else: back("That company's sign-up page isn't working today.")
     elif kind == "ROSA":
-        back("Rosa says she has just written to Juniper herself, in her own chat, and told it you may." if rosa(rest) == 0 else "Rosa tried, but Juniper didn't answer her.")
+        back("Rosa: " + rosa(rest))
     elif kind == "PHONE":
         if not bot_made: back("You have no bot to write to."); continue
         n = len(tg.sent); tg.write(NAME, rest); end = time.time() + 180

@@ -1761,7 +1761,7 @@ fn a_guests_refusal_names_the_item_though_the_guest_was_sent_less_of_it() {
     guest.trust = Trust::Friend;
     let refused = d.run_turn(&guest, poison_refusing_model().as_ref());
     let refused = refused.unwrap_err().to_string();
-    assert!(refused.contains("[stored history item 0]"), "{refused}");
+    assert!(refused.contains("[stored history item 1]"), "{refused}");
 }
 
 #[test]
@@ -1788,6 +1788,8 @@ fn a_refused_stored_item_is_named_removed_by_the_recovery_turn_and_the_next_turn
         Message::user_text("Noted."),
     ]);
     let poison = stored.len() - 2;
+    // Items are numbered from 1.
+    let item = poison + 1;
     seed_history(&root, "ledger", &stored);
     let (d, _) = daemon(&root);
     let model = poison_refusing_model();
@@ -1803,7 +1805,7 @@ fn a_refused_stored_item_is_named_removed_by_the_recovery_turn_and_the_next_turn
     let sent_at = poison - dropped - 1;
     assert!(
         failed.contains(&format!(
-            "[stored history item {poison}] HTTP 400: messages.{sent_at}.content.0"
+            "[stored history item {item}] HTTP 400: messages.{sent_at}.content.0"
         )),
         "{failed}"
     );
@@ -1831,7 +1833,7 @@ fn a_refused_stored_item_is_named_removed_by_the_recovery_turn_and_the_next_turn
         })
         .unwrap();
     assert!(
-        result.starts_with(&format!("Removed item {poison}.")),
+        result.starts_with(&format!("Removed item {item}.")),
         "{result}"
     );
 

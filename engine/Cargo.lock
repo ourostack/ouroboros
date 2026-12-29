@@ -1110,6 +1110,7 @@ dependencies = [
  "ouro-sense-host",
  "ouro-sense-sdk",
  "ouro-vault",
+ "pulldown-cmark",
  "regex",
  "regex-syntax",
  "rusqlite",
@@ -1237,6 +1238,7 @@ name = "ouro-sense-sdk"
 version = "0.1.0"
 dependencies = [
  "ouro-core",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

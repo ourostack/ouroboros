@@ -10,7 +10,6 @@ const SECRETS: [&str; 2] = ["sk-secret-1", "77:bot-secret"];
 struct Here {
     home: tempfile::TempDir,
     mac: bool,
-    keeps: bool,
     did: RefCell<Vec<String>>,
     /// The step that fails, until it is cleared.
     fails: Cell<&'static str>,
@@ -25,7 +24,6 @@ impl Here {
         Self {
             home: tempfile::tempdir().unwrap(),
             mac: true,
-            keeps: true,
             did: RefCell::default(),
             fails: Cell::new(""),
             held: None,
@@ -85,7 +83,6 @@ impl Here {
             bundles: self.home.path().join("AgentBundles"),
             account: "nora".into(),
             mac: self.mac,
-            keeps: self.keeps,
             keep: &|_, provider, secret| {
                 let kept = self.step("keep", format!("kept {provider} {secret}"));
                 kept.then_some(()).ok_or_else(|| "keep broke".into())
@@ -246,7 +243,11 @@ fn a_model_that_doesnt_answer_leaves_nothing_behind() {
     let wrong = with(json!({"humanName": "Nroa", "helpWith": "scool"}));
     for (step, says, did) in [
         ("held", "held broke", &[][..]),
-        ("keep", "keep broke", &["kept anthropic sk-secret-1"]),
+        (
+            "keep",
+            "keep broke",
+            &["kept anthropic sk-secret-1", "put back anthropic nothing"],
+        ),
         (
             "answers",
             "claude-opus-5-5 on `anthropic`",
@@ -292,6 +293,13 @@ fn a_key_kept_from_before_is_put_back() {
         "{}",
         error.problem
     );
+
+    here.stuck.set(false);
+    here.fails.set("");
+    let said = here.hatch(&answers()).summary;
+    assert!(said.contains("replaced it"), "{said}");
+    let said = Here::new().hatch(&answers()).summary;
+    assert!(!said.contains("replaced it"), "{said}");
 }
 
 #[test]
@@ -363,6 +371,35 @@ fn nothing_is_installed_where_nobody_asked() {
 }
 
 #[test]
+fn a_long_windows_name_is_still_that_computer() {
+    let (whole, cut) = ("noras-writing-desktop", "NORAS-WRITING-D");
+    assert!(same_computer(whole, cut, true));
+    assert!(!same_computer(
+        "noras-writing-laptop-2",
+        "NORAS-READING-D",
+        true
+    ));
+    assert!(!same_computer(whole, cut, false));
+}
+
+#[test]
+fn answers_saved_by_powershell_are_read() {
+    let text = "{\"humanName\": \"Zo\u{eb}\"}";
+    let utf16: Vec<u8> = std::iter::once(0xfeff)
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let marked = [b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat();
+    for bytes in [text.as_bytes(), &marked, &utf16] {
+        assert_eq!(as_text(bytes).unwrap().as_str(), text);
+    }
+    for bytes in [&utf16[..utf16.len() - 1], b"{\xff}"] {
+        let said = as_text(bytes).unwrap_err().to_string();
+        assert!(said.contains("save it as UTF-8"), "{said}");
+    }
+}
+
+#[test]
 fn a_wrong_answer_is_named_before_anything_is_made() {
     let here = Here::new();
     for (change, says) in [
@@ -404,12 +441,6 @@ fn a_wrong_answer_is_named_before_anything_is_made() {
     };
     let error = elsewhere.refuses(&answers());
     assert!(error.said.contains("only on a Mac"), "{}", error.said);
-    let forgetful = Here {
-        keeps: false,
-        ..Here::new()
-    };
-    let error = forgetful.refuses(&answers());
-    assert_eq!(error.code, "computer_cant");
 }
 
 #[test]

@@ -26,6 +26,7 @@ ouro-mcp.workspace = true
 ouro-sense-host.workspace = true
 ouro-sense-sdk.workspace = true
 ouro-vault.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
 semver = "1"
 serde.workspace = true
 serde_json.workspace = true

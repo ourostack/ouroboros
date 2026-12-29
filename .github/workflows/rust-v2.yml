@@ -302,7 +302,8 @@ jobs:
           SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
         run: |
           name="cargo-audit-x86_64-unknown-linux-musl-v$VERSION"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/cargo-audit.tgz" \
+          # 15 s a try: an agent 2026-12-28, #4484, usually takes 1 s or less in 11 runs, and 3 tries leave the audit its time; measured.
+          curl -fsSL --max-time 15 --retry 2 --retry-max-time 35 -o "$RUNNER_TEMP/cargo-audit.tgz" \
             "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$VERSION/$name.tgz"
           echo "$SHA256  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP" "$name/cargo-audit"
@@ -316,10 +317,34 @@ jobs:
       #   engine/rust-toolchain.toml pins stable. Fixed in 5.1, which needs new ed25519-dalek and
       #   x25519-dalek majors (sense-a2a).
       - name: Audit engine/Cargo.lock
-        run: >-
-          cargo-audit audit --file engine/Cargo.lock
-          --ignore RUSTSEC-2026-0459
-          --ignore RUSTSEC-2026-0620
+        run: |
+          # cargo-audit has no limit on a whole fetch, and exits 1 both for a failed one and for a
+          # vulnerability, so only its words tell which to try again.
+          # 30 s: an agent 2026-12-28, #4484, six times the slowest of 11 usual runs (2 to 5 s); measured.
+          audit_seconds=30
+          log="$RUNNER_TEMP/audit.log"
+          yanked=()
+          for attempt in 1 2 3; do
+            status=0
+            # Each try gets its own database: one cut off partway can leave a lock behind.
+            timeout --kill-after=5 "$audit_seconds" cargo-audit audit --file engine/Cargo.lock "${yanked[@]}" \
+              --db "$RUNNER_TEMP/advisory-db-$attempt" \
+              --ignore RUSTSEC-2026-0459 \
+              --ignore RUSTSEC-2026-0620 > "$log" 2>&1 || status=$?
+            cat "$log"
+            # 124 and 137 mean timeout stopped it.
+            if [ "$status" -ne 124 ] && [ "$status" -ne 137 ] && ! grep -q "couldn't fetch advisory database" "$log"; then
+              exit "$status"
+            fi
+            echo "::warning::Audit try $attempt couldn't fetch what it needs within $audit_seconds seconds."
+            # Past the database, only crates.io can hold it up, and yanked crates are just warnings.
+            if grep -q "Loaded .* security advisories" "$log"; then
+              yanked=(--no-yanked)
+              echo "::warning::crates.io is slow, so this audit skips the check for yanked crates."
+            fi
+          done
+          echo "::error::The audit couldn't fetch what it needs in 3 tries. Run this job again."
+          exit 1
 
   # Always-reporting summary gate for required branch/merge-queue status checks.
   # Passes immediately when `changes` reports no watched paths changed; otherwise
