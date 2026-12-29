@@ -122,7 +122,7 @@ export function canSendCodingInput(ctx: ToolContext | undefined, turn: string | 
   const relationship = ctx.relationshipAuthorization
   const rung = callerRung(ctx)
   const group = ctx.context && "isGroupChat" in ctx.context && ctx.context.isGroupChat === true
-  const replay = Boolean(id && ctx.agentRoot && isReplayIdentity(ctx.agentRoot, id)) || ticksReplayAwait(ctx)
+  const replay = isRehearsalTurn(ctx)
   if (rung === "family" && !relationship && !group && !replay) {
     return Boolean(id) || !ctx.currentSession || ctx.currentSession.channel === "inner"
   }
