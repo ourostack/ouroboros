@@ -26,7 +26,6 @@ use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecut
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
