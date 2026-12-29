@@ -167,20 +167,25 @@ fn drop_quiet_hours_in(path: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// The zone `name` means: an IANA zone, or a friend (id or name) whose zone is known, so the
+/// The zone `name` means: an IANA zone, or a friend (id or full name) whose zone is known, so the
 /// agent can say "9am in Sam's time". A name that could mean two friends is refused. Returns the
 /// zone and whose time it is.
 pub(crate) fn zone_named(root: Option<&Path>, name: &str) -> Result<(TimeZone, String), String> {
     if let Ok(tz) = TimeZone::get(name) {
         return Ok((tz, name.to_string()));
     }
-    // The lookup's own error lists friends, and a guest's turn can read this one.
+    // A guest's turn can read this error and the name in the reply, so only an exact id or full
+    // name is looked up, and the error names nobody.
     let friend = root
-        .and_then(|root| FriendRoster::load(root).resolve_reference(name).ok())
+        .filter(|root| FriendRoster::load(root).resolve_reference(name).is_ok())
+        .and_then(|root| {
+            let mut friends = BundleFriends::new(root).records().into_iter();
+            friends.find(|f| f.id == name || f.name.eq_ignore_ascii_case(name))
+        })
         .ok_or_else(|| {
             format!(
-                "`{name}` is neither an IANA time zone (like `America/Los_Angeles`) nor an id or \
-                 name that only one friend has"
+                "`{name}` is neither an IANA time zone (like `America/Los_Angeles`) nor the id or \
+                 full name of just one friend"
             )
         })?;
     let zone = root
@@ -192,10 +197,10 @@ pub(crate) fn zone_named(root: Option<&Path>, name: &str) -> Result<(TimeZone, S
         .ok_or_else(|| {
             format!(
                 "{}'s time zone isn't known yet: set it with set_time_zone, or pass an IANA zone",
-                friend.display_name()
+                friend.name
             )
         })?;
-    Ok((tz, format!("{}'s time", friend.display_name())))
+    Ok((tz, format!("{}'s time", friend.name)))
 }
 
 /// A local time in `tz` as UTC milliseconds: `HH:MM` (24-hour) or `9am`/`9:30pm` is its next
