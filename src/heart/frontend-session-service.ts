@@ -78,7 +78,7 @@ export interface FrontendAuthorityRuntime {
     frontendEventSink: NonNullable<RunSenseTurnOptions["frontendEventSink"]>
   }): Promise<RunSenseTurnResult>
   resolvePermission(requestId: string, optionId: string): boolean
-  cancelTurn(turnId: string): void
+  cancelTurn(turnId: string, reason?: "cancelled" | "abandoned"): void
   pendingPermissions(ref: FrontendSessionRef): FrontendPermissionRequest[]
   close(): void
 }
@@ -103,7 +103,7 @@ export function lazyFrontendAuthority(create: () => FrontendAuthorityRuntime): F
     approvalCoordinatorFactory: (input) => get().approvalCoordinatorFactory(input),
     resumeApproval: (input) => get().resumeApproval(input),
     resolvePermission: (requestId, optionId) => runtime?.resolvePermission(requestId, optionId) ?? false,
-    cancelTurn: (turnId) => { runtime?.cancelTurn(turnId) },
+    cancelTurn: (turnId, reason) => { if (reason) runtime?.cancelTurn(turnId, reason); else runtime?.cancelTurn(turnId) },
     pendingPermissions: (ref) => runtime?.pendingPermissions(ref) ?? [],
     close: () => { runtime?.close() },
   }
@@ -198,11 +198,11 @@ export class FrontendSessionService {
     return this.activeTurns.has(turnId)
   }
 
-  cancelTurn(turnId: string): boolean {
+  cancelTurn(turnId: string, reason: "cancelled" | "abandoned" = "cancelled"): boolean {
     const controller = this.activeTurns.get(turnId)
     if (!controller || controller.signal.aborted) return false
-    controller.abort()
-    this.authority?.cancelTurn(turnId)
+    controller.abort(reason === "abandoned" ? "frontend_abandoned" : undefined)
+    this.authority?.cancelTurn(turnId, reason)
     return true
   }
 
@@ -222,9 +222,10 @@ export class FrontendSessionService {
 
   cancelAllTurns(): number {
     let cancelled = 0
-    for (const controller of this.activeTurns.values()) {
+    for (const [turnId, controller] of this.activeTurns) {
       if (controller.signal.aborted) continue
-      controller.abort()
+      controller.abort("frontend_abandoned")
+      this.authority?.cancelTurn(turnId, "abandoned")
       cancelled += 1
     }
     return cancelled

@@ -136,7 +136,7 @@ export interface ApprovalStore {
   decide(input: {
     approvalId: string
     decisionToken: string
-    decision: "approve" | "deny"
+    decision: "approve" | "deny" | "abandon"
     requesterId: string
     transport: string
     transportUserId: string
@@ -329,8 +329,9 @@ function validStateShape(record: ApprovalRecord): boolean {
       && record.suspendedSessionRevision === null && record.transportMessageId === null
     const validPromptBindingRecovery = !hasOwner && record.epoch === 0
       && hasSuspension && record.transportMessageId === null
+    const validUnansweredPrompt = !hasOwner && record.epoch === 0 && hasSuspension && hasPromptBinding
     const validClaimRecovery = hasOwner && record.epoch > 0 && hasSuspension && hasPromptBinding
-    return (validPreparingRecovery || validPromptBindingRecovery || validClaimRecovery)
+    return (validPreparingRecovery || validPromptBindingRecovery || validUnansweredPrompt || validClaimRecovery)
       && !hasAttempt && record.result === null && isNonEmpty(record.reason)
   }
   if (record.state === "drifted") {
@@ -847,6 +848,10 @@ export function openApprovalStore(options: ApprovalStoreOptions): ApprovalStore 
         if (input.decision === "deny") {
           return cas(previous, { ...previous, state: "denied", updatedAt: timestamp() })
         }
+        if (input.decision === "abandon") {
+          return cas(previous, { ...previous, state: "abandoned_before_attempt", reason: "frontend connection ended", updatedAt: timestamp() })
+        }
+        if (input.decision !== "approve") fail("invalid_decision")
         if (!isNonEmpty(input.ownerId)) fail("invalid_owner")
         options.hooks?.beforeClaimCas?.()
         if ((input.decisionAt ?? now().getTime()) >= Date.parse(previous.expiresAt)) {

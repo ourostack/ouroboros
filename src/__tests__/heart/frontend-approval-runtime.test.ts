@@ -1,6 +1,7 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import * as net from "node:net"
 import { createHash } from "node:crypto"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
@@ -242,6 +243,67 @@ describe("frontend approval runtime", () => {
     }
   })
 
+    it.each(["disconnect", "shutdown", "stop", "reject"] as const)(
+      "saves the right approval record when a frontend question ends by %s",
+      async (ending) => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "frontend-interrupted-"))
+        roots.push(root)
+        const request = turn()
+        const sessionPath = path.join(root, "session.json")
+        const fixture = settlementFixture()
+        const { createFrontendApprovalRuntime, settleFrontendApproval } = await import("../../heart/frontend-approval-runtime")
+        const { FrontendSessionService } = await import("../../heart/frontend-session-service")
+        const { startFrontendSocketServer } = await import("../../heart/frontend-socket")
+        const runtime = createFrontendApprovalRuntime({
+          agentRoot: () => root,
+          settleApproval: (input) => settleFrontendApproval(input, {
+            ...fixture.deps, withTurnExecutionLease, withSessionTurnLease, readSessionTransaction,
+            executeApprovalDecision, loadSession, postTurnPersist, resumeApprovalContinuation,
+            postTurnTrim: (messages) => ({
+              currentMessages: [...messages], trimmedMessages: [...messages],
+              currentIngressTimes: messages.map(() => null), currentIngressRelations: messages.map(() => null),
+              maxTokens: 80_000, contextMargin: 20,
+            }),
+            runAgent: async () => ({ outcome: "settled" }),
+          }),
+        })
+        const service = new FrontendSessionService({
+          authority: runtime,
+          runner: async ({ approvalCoordinatorFactory }) => {
+            const suspension = await withSessionTurnLease(sessionPath, async (lease) => approvalCoordinatorFactory!({
+              sessionPath, baseSessionRevision: readSessionTransaction(sessionPath, lease).revision,
+            }).propose(proposal()))
+            return { ...settled(), turnOutcome: "suspended", suspension: { ...suspension, toolCallId: "call-1" } }
+          },
+        })
+        const target = path.join(root, "frontend.sock")
+        const server = await startFrontendSocketServer({ socketPath: target, service })
+        const socket = net.createConnection(target)
+        await new Promise<void>((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject) })
+        try {
+          socket.write(`${JSON.stringify({ protocolVersion: 1, id: "start", method: "turn.start", params: request })}\n`)
+          await vi.waitFor(() => expect(runtime.pendingPermissions(request)).toHaveLength(1))
+          const approvalId = runtime.pendingPermissions(request)[0]!.requestId
+          if (ending === "disconnect") socket.destroy()
+          else if (ending === "shutdown") { service.cancelAllTurns(); await server.stop(); service.close() }
+          else if (ending === "stop") service.cancelTurn(request.turnId)
+          else service.resolvePermission(approvalId, "reject-once")
+          await vi.waitFor(() => expect(service.hasTurn(request.turnId)).toBe(false))
+          const store = openApprovalStore({ databasePath: path.join(root, "state", "approvals", "approvals.sqlite") })
+          try {
+            expect(store.read(approvalId)?.state).toBe(ending === "disconnect" || ending === "shutdown" ? "abandoned_before_attempt" : "denied")
+          } finally { store.close() }
+          const history = loadSession(sessionPath)
+          expect(JSON.stringify(history)).toContain(ending === "disconnect" || ending === "shutdown"
+            ? "approval was abandoned before execution" : "approval-denied:")
+        } finally {
+          socket.destroy()
+          await server.stop()
+          service.close()
+        }
+      },
+    )
+
   it("settles cancellation, abort, and expiry without accepting a late answer", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "frontend-approval-terminal-"))
     roots.push(root)
@@ -333,7 +395,6 @@ describe("frontend approval runtime", () => {
   })
 })
 
-describe("frontend approval settlement", () => {
   function settlementFixture() {
     const leaseOrder: string[] = []
     const revision = { value: "d".repeat(64) }
@@ -516,6 +577,7 @@ describe("frontend approval settlement", () => {
     }
   }
 
+describe("frontend approval settlement", () => {
   it.each([
     ["house_restart", false], ["house_restart", true], ["shell", false], ["shell", true],
   ] as const)("A006 preserves frontend %s settlement with supplied context=%s through the real policy and decision owners", async (name, suppliedContext) => {
@@ -1074,7 +1136,7 @@ describe("frontend approval settlement", () => {
       suspension,
       signal: new AbortController().signal,
       frontendEventSink: { onEvent: vi.fn() },
-    })).resolves.toMatchObject({ response: "cancelled" })
+    })).resolves.toMatchObject({ response: "abandoned" })
     runtime.close()
     fs.rmSync(root, { recursive: true, force: true })
   })

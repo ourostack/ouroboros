@@ -385,7 +385,7 @@ export async function startFrontendSocketServer(options: {
       if (cleanedUp) return
       cleanedUp = true
       client.closed = true
-      for (const turnId of client.ownedTurnIds) options.service.cancelTurn(turnId)
+      for (const turnId of client.ownedTurnIds) options.service.cancelTurn(turnId, "abandoned")
       clients.delete(client)
       lines.close()
     }
