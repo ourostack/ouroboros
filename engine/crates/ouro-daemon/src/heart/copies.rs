@@ -121,6 +121,9 @@ struct Note {
     without: HashMap<String, u64>,
     #[serde(default)]
     turns: Vec<RecentTurn>,
+    /// Currently held habit sessions, independently of the bounded turn journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    running_habits: Option<Vec<String>>,
     #[serde(default)]
     receipts: Vec<HabitReceipt>,
     #[serde(default)]
@@ -216,6 +219,7 @@ pub struct Here {
     pub sessions: HashMap<String, (String, Progress)>,
     /// How far each other turn is, by its session.
     pub others: HashMap<String, Progress>,
+    pub running_habits: Vec<String>,
     /// Chats with an approval open.
     pub asking: Vec<String>,
     /// What this copy says about Teams.
@@ -243,6 +247,7 @@ impl Here {
             answers,
             sessions: host.map(Host::running_sessions).unwrap_or_default(),
             others: daemon.steering.progress(),
+            running_habits: daemon.running_habits(),
             asking: host.map(Host::chats_asking).unwrap_or_default(),
             teams: None,
             addresses: host
@@ -1086,6 +1091,7 @@ impl Copies {
             without,
             asking: here.asking,
             turns,
+            running_habits: Some(here.running_habits),
             receipts,
             task_sources: store.task_sources(&tasks).map_err(err)?,
             tasks,
@@ -1389,9 +1395,16 @@ impl Copies {
             .peers
             .values()
             .filter(|p| p.alive(now))
-            .flat_map(|p| p.note.turns.iter())
-            .filter(|t| t.state == "running" && t.key != t.chat)
-            .filter_map(|t| t.chat.strip_prefix("habit:").map(str::to_string))
+            .flat_map(|p| {
+                p.note.running_habits.clone().unwrap_or_else(|| {
+                    p.note
+                        .turns
+                        .iter()
+                        .filter(|t| t.state == "running" && t.key != t.chat)
+                        .filter_map(|t| t.chat.strip_prefix("habit:").map(str::to_string))
+                        .collect()
+                })
+            })
             .collect()
     }
 
@@ -2311,6 +2324,156 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
 }
 
 #[test]
+fn actual_running_habits_outlive_the_note_journal_and_include_manual_tools() {
+    use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
+    use std::sync::mpsc;
+
+    struct Held {
+        started: mpsc::Sender<()>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl ModelExecutor for Held {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            let user = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == ouro_core::Role::User);
+            let text = user.map(|m| m.text()).unwrap_or_default();
+            let evidence = user
+                .and_then(ouro_mind::prompt::turn_context_of)
+                .unwrap_or_default();
+            let asked = text.strip_prefix(evidence).unwrap_or(&text);
+            if !asked.starts_with("/tool") && asked.contains("Check the synthetic pulse.") {
+                self.started.send(()).unwrap();
+                let _guard = self
+                    .release
+                    .1
+                    .wait_timeout_while(
+                        lock(&self.release.0),
+                        Duration::from_secs(60),
+                        |released| !*released,
+                    )
+                    .unwrap();
+            }
+            crate::SyntheticModel.complete(request, cancel)
+        }
+    }
+
+    for manual in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("companion.ouro");
+        std::fs::create_dir_all(root.join("habits")).unwrap();
+        std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
+        std::fs::write(root.join("agent.json"), r#"{"name":"companion","outward":{"provider":"synthetic","model":"synthetic-1"},"inner":{"provider":"synthetic","model":"synthetic-1"}}"#).unwrap();
+        std::fs::write(
+            root.join("habits/heartbeat.md"),
+            "---\ncadence: 30m\nlastRun: 2026-12-10T08:00:00Z\n---\nCheck the synthetic pulse.\n",
+        )
+        .unwrap();
+        let now = ouro_arc::parse_iso8601_utc_ms("2026-12-10T09:30:00Z").unwrap();
+        let clock = Arc::new(ouro_core::ManualClock::new(now));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let weak = Arc::downgrade(&daemon);
+        let copies = Copies::new(
+            Place {
+                bundle: root.clone(),
+                machine: "other".into(),
+                name: "other".into(),
+                host: "other".into(),
+                remote: String::new(),
+                vault: None,
+            },
+            daemon.arc_store().unwrap(),
+            clock.clone(),
+            Box::new(move || Here::of(&weak.upgrade().unwrap(), None)),
+            Arc::new(ouro_core::telemetry::NullSink),
+        );
+        assert_eq!(
+            copies.note(now, false).unwrap().running_habits,
+            Some(Vec::new())
+        );
+        let (started, arrived) = mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let model = Arc::new(Held {
+            started,
+            release: release.clone(),
+        });
+        daemon.set_model(model.clone());
+        let running = daemon.clone();
+        let turn = std::thread::spawn(move || {
+            if manual {
+                let mut req =
+                    crate::TurnRequest::new("cli", r#"/tool run_habit_now {"id":"heartbeat"}"#);
+                req.trust = ouro_core::Trust::Family;
+                running.run_turn_arc(&req, model).unwrap();
+            } else {
+                crate::BackgroundScheduler::new(running, model, crate::SchedulerConfig::default())
+                    .tick();
+            }
+        });
+        let began = arrived.recv_timeout(Duration::from_secs(20));
+        if began.is_ok() && !manual {
+            for n in 0..=NOTE_TURNS {
+                clock.advance(1);
+                let req = crate::TurnRequest::new(&format!("chat-{n}"), "Hello.");
+                daemon
+                    .run_turn_arc(&req, Arc::new(crate::SyntheticModel))
+                    .unwrap();
+            }
+        }
+        let note = copies.note(clock.now_ms(), false).unwrap();
+        *lock(&release.0) = true;
+        release.1.notify_all();
+        turn.join().unwrap();
+        assert!(began.is_ok(), "{began:?}");
+        assert!(
+            !note
+                .turns
+                .iter()
+                .any(|t| t.chat == "habit:heartbeat" && t.key != t.chat),
+            "fixture must exercise execution absent from the journal"
+        );
+        assert_eq!(note.running_habits, Some(vec!["heartbeat".into()]));
+        assert_eq!(
+            copies.note(clock.now_ms(), false).unwrap().running_habits,
+            Some(Vec::new())
+        );
+        let observer = Copies::new(
+            Place {
+                bundle: root,
+                machine: "here".into(),
+                name: "here".into(),
+                host: "here".into(),
+                remote: String::new(),
+                vault: None,
+            },
+            daemon.arc_store().unwrap(),
+            clock.clone(),
+            Box::new(Here::default),
+            Arc::new(ouro_core::telemetry::NullSink),
+        );
+        {
+            let mut state = lock(&observer.state);
+            state.read_ms = clock.now_ms();
+            state
+                .peers
+                .insert("other".into(), Peer::new(note, clock.now_ms(), None));
+        }
+        assert_eq!(observer.running_habits(), ["heartbeat"]);
+        let note = copies.note(clock.now_ms(), false).unwrap();
+        lock(&observer.state)
+            .peers
+            .insert("other".into(), Peer::new(note, clock.now_ms(), None));
+        assert!(observer.running_habits().is_empty());
+    }
+}
+
+#[test]
 fn doctor_exempts_only_habits_reported_running_in_fresh_live_copy_notes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("companion.ouro");
@@ -2362,6 +2525,22 @@ fn doctor_exempts_only_habits_reported_running_in_fresh_live_copy_notes() {
     assert!(late());
     hear(note(false, "running"));
     assert!(!late(), "another copy is running the heartbeat");
+    let mut explicit = note(false, "running");
+    explicit.running_habits = Some(Vec::new());
+    hear(explicit);
+    assert!(late(), "a new empty list supersedes old journal entries");
+    let mut explicit = note(false, "done");
+    explicit.turns.clear();
+    explicit.running_habits = Some(vec!["heartbeat".into()]);
+    hear(explicit.clone());
+    assert!(!late(), "execution need not appear in the bounded journal");
+    explicit.stopped = true;
+    hear(explicit.clone());
+    assert!(late(), "a stopped copy's explicit list proves no run");
+    explicit.stopped = false;
+    hear(explicit);
+    clock.advance(SILENT);
+    assert!(late(), "a stale explicit list proves no run");
     let mut ownership = note(false, "running");
     ownership.turns[0].key = "habit:heartbeat".into();
     hear(ownership);

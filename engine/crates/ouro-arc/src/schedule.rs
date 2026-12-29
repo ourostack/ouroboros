@@ -1593,9 +1593,9 @@ impl ArcStore {
     /// `after_activity` and `status`, its receipts, and the time people last messaged the agent.
     pub fn habit_due(&self, rec: &Record, now_ms: u64) -> HabitDue {
         let receipt_last = self
-            .latest_habit_receipt(&rec.id)
+            .list_habit_receipts(Some(&rec.id))
             .ok()
-            .flatten()
+            .and_then(|receipts| receipts.into_iter().find(|r| r.kind == "habit"))
             .map(|r| r.ran_at_ms);
         let last_ms = receipt_last.max(extract_habit_last_run_ms(&rec.body));
         let cadence = extract_habit_schedule_str(&rec.body);
@@ -1614,11 +1614,16 @@ impl ArcStore {
             .cadence
             .as_deref()
             .and_then(|c| match ScheduleExpr::parse(c) {
-                Ok(expr @ ScheduleExpr::Interval { .. }) if last_ms.is_none() => {
+                Ok(expr) if last_ms.is_none() => {
                     let first_due = self
                         .get_record("habit_first_due", &rec.id)
                         .ok()
                         .flatten()
+                        .filter(|r| {
+                            r.body["cadence"].as_str() == due.cadence.as_deref()
+                                || (r.body["cadence"].is_null()
+                                    && matches!(expr, ScheduleExpr::Interval { .. }))
+                        })
                         .and_then(|r| r.body["at_ms"].as_u64())
                         .unwrap_or(now_ms);
                     expr.habit_next_run_ms(None, first_due)
@@ -1643,36 +1648,61 @@ impl ArcStore {
         due
     }
 
-    /// Keeps the first due time of never-run interval habits. It must not move on each poll or
-    /// restart: their first occurrence is immediately due, not one interval after discovery.
+    /// Keeps the discovery time used to calculate a never-run habit's first occurrence.
+    /// Polling and restarts keep it; cadence edits invalidate it.
     pub fn anchor_first_habit_due(&self, now_ms: u64) -> Result<usize> {
         let mut first = Vec::new();
+        let mut removed = 0;
         for rec in self.list(KIND_HABITS)? {
-            if self.get_record("habit_first_due", &rec.id)?.is_some() {
+            let cadence = extract_habit_schedule_str(&rec.body);
+            let previous = self.get_record("habit_first_due", &rec.id)?;
+            if previous.as_ref().is_some_and(|r| {
+                r.body["cadence"].as_str() == cadence.as_deref()
+                    || (r.body["cadence"].is_null()
+                        && cadence.as_deref().is_some_and(|c| {
+                            matches!(ScheduleExpr::parse(c), Ok(ScheduleExpr::Interval { .. }))
+                        }))
+            }) {
                 continue;
             }
             let due = self.habit_due(&rec, now_ms);
             if due.last_ms.is_none()
-                && due.next_ms.is_some()
-                && due.cadence.as_deref().is_some_and(|c| {
-                    matches!(ScheduleExpr::parse(c), Ok(ScheduleExpr::Interval { .. }))
+                && cadence.as_deref().is_some_and(|c| {
+                    matches!(
+                        ScheduleExpr::parse(c),
+                        Ok(ScheduleExpr::Interval { .. } | ScheduleExpr::Cron(_))
+                    )
                 })
             {
-                first.push(rec.id);
+                first.push((rec.id, cadence));
+            } else if let Some(previous) = previous {
+                self.delete_record("habit_first_due", &rec.id, previous.generation)?;
+                removed += 1;
             }
         }
         if first.is_empty() {
-            return Ok(0);
+            return Ok(removed);
         }
         self.transaction(|tx| {
             let mut inserted = 0;
-            for id in &first {
-                if tx.get_record("habit_first_due", id)?.is_none() {
-                    tx.put_record("habit_first_due", id, &json!({"at_ms": now_ms}))?;
-                    inserted += 1;
+            for (id, cadence) in &first {
+                if tx
+                    .get_record(KIND_HABITS, id)?
+                    .is_none_or(|r| extract_habit_schedule_str(&r.body) != *cadence)
+                    || tx
+                        .get_record("habit_first_due", id)?
+                        .is_some_and(|r| r.body["cadence"].as_str() == cadence.as_deref())
+                {
+                    continue;
                 }
+                tx.put_record(
+                    "habit_first_due",
+                    id,
+                    &json!({"at_ms": now_ms, "cadence": cadence}),
+                )?;
+                inserted += 1;
             }
-            Ok(inserted)
+            Ok(inserted + removed)
         })
     }
 

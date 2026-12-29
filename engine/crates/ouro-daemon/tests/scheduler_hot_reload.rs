@@ -829,6 +829,59 @@ fn never_run_interval_habits_keep_their_first_due_time_across_pause_and_restart(
 }
 
 #[test]
+fn a_never_run_cron_stays_late_across_midnights_and_restart_but_not_a_cadence_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    pause_heartbeat(&root);
+    write_file(
+        &root,
+        "habits/standup.md",
+        "---\ncadence: 0 9 * * *\n---\nDraft the standup notes.\n",
+    );
+    let (clock, daemon) = open(&root, at("2026-12-10T08:00:00Z"));
+    daemon.arc_store().unwrap();
+    daemon.set_paused(true).unwrap();
+    let lateness = |daemon: &Daemon| {
+        daemon.doctor()["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "habit_late")
+            .map(|d| d["message"].as_str().unwrap().to_string())
+    };
+    assert!(lateness(&daemon).is_none());
+    clock.advance(2 * 60 * MINUTE_MS);
+    assert!(lateness(&daemon).unwrap().contains("60 min late"));
+    clock.advance(22 * 60 * MINUTE_MS);
+    assert!(lateness(&daemon).unwrap().contains("1380 min late"));
+    drop(daemon);
+    let (clock, daemon) = open(&root, clock.now_ms());
+    daemon.arc_store().unwrap();
+    assert!(lateness(&daemon).unwrap().contains("1380 min late"));
+    clock.advance(24 * 60 * MINUTE_MS);
+    assert!(lateness(&daemon).unwrap().contains("2820 min late"));
+    write_file(
+        &root,
+        "habits/standup.md",
+        "---\ncadence: 0 10 * * *\n---\nDraft the standup notes.\n",
+    );
+    scheduler_for(&daemon, &Recorder::new()).tick();
+    assert!(lateness(&daemon).is_none());
+    clock.advance(3 * 60 * MINUTE_MS);
+    assert!(lateness(&daemon).unwrap().contains("60 min late"));
+    daemon.set_paused(false).unwrap();
+    let model = Recorder::new();
+    assert_eq!(
+        scheduler_for(&daemon, &model).tick().habits_ran,
+        ["standup"]
+    );
+    assert!(
+        lateness(&daemon).is_none(),
+        "a receipt supersedes the first due"
+    );
+}
+
+#[test]
 fn an_admitted_heartbeat_waiting_for_model_readiness_is_still_unstarted_and_late() {
     use ouro_daemon::DEFAULT_SCHEDULER_TICK;
     use std::sync::{Condvar, mpsc};

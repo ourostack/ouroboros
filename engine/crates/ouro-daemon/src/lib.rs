@@ -3434,14 +3434,7 @@ impl Daemon {
                 self.bundle().agent.name
             )
         };
-        let running_habits: Vec<String> = self
-            .session_locks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|(_, lock)| lock.try_lock().is_err())
-            .filter_map(|(session, _)| session.strip_prefix("habit:").map(str::to_string))
-            .collect();
+        let running_habits = self.running_habits();
         let mut status = json!({
             "status": status_label,
             "message": message,
@@ -3508,6 +3501,16 @@ impl Daemon {
 
     pub fn doctor(&self) -> Value {
         self.doctor_with_status(None)
+    }
+
+    pub(crate) fn running_habits(&self) -> Vec<String> {
+        self.session_locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, lock)| lock.try_lock().is_err())
+            .filter_map(|(session, _)| session.strip_prefix("habit:").map(str::to_string))
+            .collect()
     }
 
     /// Doctor using the running daemon's status when read from a separate CLI process.
