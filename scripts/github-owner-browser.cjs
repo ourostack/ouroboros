@@ -27,15 +27,23 @@ const CREDENTIAL_ACCESS = path.join(os.homedir(), ".ouro-cli/CurrentVersion/node
 const loadVault = () => require(CREDENTIAL_ACCESS).getCredentialStore(VAULT_AGENT)
 
 // Deleting the temp Edge profile matters: it holds a signed-in GitHub session for a real account. A busy Edge can keep
-// a handle on a file for a moment after close (we have hit ENOTEMPTY here), so retry the delete; if it still won't go,
-// print the path so a human can clear it, rather than leaving the session on disk without a word. Never throws: cleanup
-// must not mask the caller's own error.
-function removeProfile(profile, say = (line) => process.stderr.write(`${line}\n`), rm = fs.rmSync) {
-  try {
-    rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-  } catch (error) {
-    try { say(`could not delete the sign-in profile at ${profile}; it holds a signed-in GitHub session -- delete it by hand: ${error.message}`) } catch { /* reporting must not mask the caller's error */ }
+// a handle on a file after close. Retry without blocking writers, and check absence after a quiet interval: rm can
+// succeed just before a helper recreates the directory. Never throws: cleanup must not mask the caller's own error.
+async function removeProfile(profile, say = (line) => process.stderr.write(`${line}\n`), { rm = fs.promises.rm, stat = fs.promises.lstat, wait = edge.sleep } = {}) {
+  let lastError = new Error("the profile still exists")
+  let absent = false
+  // Chosen for #5036 on 2026-12-29: watch the full 12 seconds for late helpers, rather than ~1.5s. A conservative guess.
+  for (let attempt = 0; attempt < 12; attempt++) {
+    try { await rm(profile, { recursive: true, force: true }) } catch (error) { lastError = error }
+    try { await wait(1000) } catch (error) { lastError = error }
+    absent = false
+    try { await stat(profile) } catch (error) {
+      if (error.code === "ENOENT") absent = true
+      else lastError = error
+    }
   }
+  if (absent) return
+  try { say(`could not verify deletion of the sign-in profile at ${profile}; it may hold a signed-in GitHub session -- delete it by hand: ${lastError.message}`) } catch { /* reporting must not mask the caller's error */ }
 }
 
 /** The owner's GitHub item from the vault: { username, password, passkey, item }. passkey is null before enrolment. */
@@ -212,17 +220,22 @@ const PRESS_CONFIRM = inVisibilityForm(`const button = [...form.elements].find((
   return true`)
 
 /** A fresh Edge profile with the owner's passkey plugged in; run(tab) does the work; the profile is deleted afterwards. */
-async function withOwnerTab(run, { owner = readOwner, launch = edge.launchEdge, credential } = {}) {
+async function withOwnerTab(run, { owner = readOwner, launch = edge.launchEdge, credential, cleanup = removeProfile, say = (line) => process.stderr.write(`${line}\n`) } = {}) {
   const who = await owner()
   const key = credential === undefined ? who.passkey : credential
   if (credential === undefined && !key) throw new Error(`vault:${VAULT_AGENT}:${VAULT_ITEM} has no passkey yet; run enrol first`)
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "github-owner-"))
-  const browser = await launch({ profile })
+  let browser
+  let browserContextId
   try {
-    return await run(await edge.openTab(browser, { credential: key, transport: "internal" }), who)
+    browser = await launch({ profile, beforeClose: (send) => browserContextId ? send("Target.disposeBrowserContext", { browserContextId }) : Promise.resolve() })
+    // Keep login data off disk even if a late writer or a lost DevTools connection prevents cleanup.
+    ;({ browserContextId } = await browser.send("Target.createBrowserContext", { disposeOnDetach: true }))
+    if (!browserContextId) throw new Error("Edge did not create a disposable browser context")
+    return await run(await edge.openTab(browser, { credential: key, transport: "internal", browserContextId }), who)
   } finally {
-    try { await browser.close() } catch { /* best effort */ }
-    removeProfile(profile)
+    try { await browser?.close() } catch { /* deletion still runs if Edge has already gone */ }
+    await cleanup(profile, say)
   }
 }
 
@@ -254,15 +267,19 @@ function loadSharedPasskey() {
  * it carries a username before any browser opens, so a stop leaves nothing on screen. Before closing — even when `run`
  * fails — it raises the vault counter to whatever the key reached, so the vault is never left behind GitHub.
  */
-async function withSharedTab(run, { sharedPasskey = loadSharedPasskey, rpId = "github.com", launch = edge.launchEdge, say = (line) => process.stderr.write(`${line}\n`) } = {}) {
+async function withSharedTab(run, { sharedPasskey = loadSharedPasskey, rpId = "github.com", launch = edge.launchEdge, cleanup = removeProfile, say = (line) => process.stderr.write(`${line}\n`) } = {}) {
   const signin = await sharedPasskey()(rpId)
   if (!signin.username) throw new Error(`the shared login for ${rpId} has no username; add one to the shared item`)
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "github-shared-"))
-  const browser = await launch({ profile })
+  let browser
+  let browserContextId
   let tab
   let outcome
   try {
-    tab = await edge.openTab(browser, { credential: signin.credential, transport: "internal", shared: { next: signin.next } })
+    browser = await launch({ profile, beforeClose: (send) => browserContextId ? send("Target.disposeBrowserContext", { browserContextId }) : Promise.resolve() })
+    ;({ browserContextId } = await browser.send("Target.createBrowserContext", { disposeOnDetach: true }))
+    if (!browserContextId) throw new Error("Edge did not create a disposable browser context")
+    tab = await edge.openTab(browser, { credential: signin.credential, transport: "internal", shared: { next: signin.next }, browserContextId })
     outcome = { ok: true, value: await run(tab, signin) }
   } catch (error) {
     outcome = { ok: false, error }
@@ -284,8 +301,8 @@ async function withSharedTab(run, { sharedPasskey = loadSharedPasskey, rpId = "g
   }
   // Clean up with each step guarded, so a close or remove failure can neither skip the profile delete (leaving a
   // GitHub session on disk) nor replace the run's own error or the settle error we mean to throw.
-  try { await browser.close() } catch { /* best effort */ }
-  removeProfile(profile, say)
+  try { await browser?.close() } catch { /* deletion still runs if Edge has already gone */ }
+  await cleanup(profile, say)
   if (!outcome.ok) throw outcome.error
   if (settleError) throw settleError
   return outcome.value
@@ -484,4 +501,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, removeProfile, saveStop, storePasskey, typeDeviceCode, withSharedTab, FIND_AUTHORIZE, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
+module.exports = { approveDevice, check, drive, enrol, main, packagePublic, readOwner, removeProfile, saveStop, storePasskey, typeDeviceCode, withOwnerTab, withSharedTab, FIND_AUTHORIZE, PASSKEY_NAME, READ_PAGE, VAULT_ITEM }
