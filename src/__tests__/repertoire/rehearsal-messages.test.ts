@@ -41,6 +41,8 @@ describe("a rehearsal's messages (ourostack/butler#202)", () => {
     ["respond_to_session_plan_v2", { session_id: "s" }], ["save_session_automation", { session_id: "s" }], ["run_workflow", { workflow_id: "w" }],
     ["app_sessions_restart", { action: "enqueue", why: "hung" }], ["shepherd_signal", { session: "s", status: "hi" }], ["file_ouroboros_bug", { title: "t" }],
     ["ado_mutate", { method: "POST" }], ["ado_batch_update", {}], ["ado_create_epic", { title: "t" }], ["ado_create_issue", { title: "t" }],
+    ["ado_move_items", {}], ["ado_restructure_backlog", {}], ["ado_query", { method: "POST", path: "/p/_apis/wit/workItems/1/comments" }],
+    ["shell", { command: "ouro approvals --agent me decide a1 yes" }], ["shell", { command: "ouro approvals 2>&1 && ouro msg --to helper hi" }], ["shell", { command: "shepherd wakes --json poll" }],
     ["shell", { command: "ouro mailbox send" }], ["shell", { command: "ouro approvals decide a1 yes" }], ["shell", { command: "shepherd wakes poll" }],
     ["shell", { command: "command ouro msg --to helper hi" }], ["shell", { command: "sed -n '1e ouro msg --to helper hi' f" }], ["shell", { command: "sed -n 1p -e '1e ouro msg --to helper hi' f" }],
     ["coding_spawn", { prompt: "p" }], ["coding_send_input", { input: "i" }],
@@ -56,7 +58,8 @@ describe("a rehearsal's messages (ourostack/butler#202)", () => {
   })
 
   it("lets a rehearsal's shell read, and refuses the private turn ponder starts", () => {
-    for (const command of ["cat psyche/TACIT.md", "ouro sessions --limit 5", "ouro status; echo msg", "grep -rn \"ouro msg\" docs", "ouro msg --help", "ouro friend list --agent me", "ouro --agent me status", "shepherd messages abc", "git -C ~/code/shepherd log", "find ~/code/ouro -name x", "grep -E \"ouro msg|ouro poke\" docs", "ouro mailbox list", "ouro mailbox read L7", "ouro approvals", "ouro peer-board", "shepherd workflows", "shepherd quota status", "shepherd wakes status", "command -v ouro", "pgrep -fl ouro", "sed -n 1,5p ~/bin/ouro", undefined]) expect(rehearsalMessageRefusal("shell", { command }, turnOf("replay-1"))).toBeNull()
+    for (const command of ["cat psyche/TACIT.md", "ouro sessions --limit 5", "ouro status; echo msg", "grep -rn \"ouro msg\" docs", "ouro msg --help", "ouro friend list --agent me", "ouro --agent me status", "shepherd messages abc", "git -C ~/code/shepherd log", "find ~/code/ouro -name x", "grep -E \"ouro msg|ouro poke\" docs", "ouro mailbox list", "ouro mailbox read L7", "ouro approvals", "ouro approvals --json --agent me", "ouro approvals 2>&1", "ouro approvals 2>/dev/null | head", "shepherd quota --json", "shepherd wakes --json", "ouro peer-board", "shepherd workflows", "shepherd quota status", "shepherd wakes status", "command -v ouro", "pgrep -fl ouro", "sed -n 1,5p ~/bin/ouro", undefined]) expect(rehearsalMessageRefusal("shell", { command }, turnOf("replay-1"))).toBeNull()
+    for (const args of [{ path: "/p/_apis/wit/workItems/1" }, { method: "POST", path: "/p/_apis/wit/wiql" }]) expect(rehearsalMessageRefusal("ado_query", args, turnOf("replay-1"))).toBeNull()
     expect(rehearsalMessageRefusal("ponder", {}, turnOf("replay-1"))).toContain("ponder would start a private turn that can reach a real person or agent")
     expect(rehearsalMessageRefusal("ponder", {}, turnOf("household"))).toBeNull()
   })

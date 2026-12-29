@@ -5,6 +5,7 @@ import { readAwaitDefinition } from "../heart/awaiting/await-files"
 import { emitNervesEvent } from "../nerves/runtime"
 import { isRehearsalTurn } from "./mcp-write-guard"
 import type { ToolContext } from "./tools-base"
+import { adoQueryRiskProfile } from "./tools-teams"
 
 type Target = (args: Record<string, unknown>, ctx: ToolContext) => unknown
 
@@ -38,8 +39,10 @@ const AGENT_CLI_READS: ReadonlySet<string> = new Set([
   "desk status", "desk search", "desk recall", "work card", "obligations", "memory search", "mcp list", "models", "list", "show", "read", "search", "messages", "session",
   "mailbox list", "mailbox read", "peer-board", "workflows", "quota status", "quota plan", "wakes status",
 ])
-/** Commands that read only when nothing follows them: `approvals decide` and `wakes poll` act. */
-const AGENT_CLI_WHOLE_READS: ReadonlySet<string> = new Set(["approvals", "approvals --json", "quota", "wakes"])
+/** Commands that read only when no other word follows them: `approvals decide` and `wakes poll` act. */
+const AGENT_CLI_WHOLE_READ = /^(?:approvals(?: --json| --agent [\w.-]+)*|(?:quota|wakes)(?: --json)?)$/
+/** Output sent to another stream or thrown away. Its `&` separates no commands. */
+const REDIRECT = /\d*&?>(?:&\d|\s*\/dev\/null)/g
 /** Programs whose arguments are data, so an agent CLI named there isn't being run. */
 const ONLY_TEXT = /^(?:grep|egrep|fgrep|rg|cat|head|tail|ls|echo|printf|wc|sort|which|type|man|jq|less|stat|file|git|cd|pgrep)$/
 /** The two forms of these programs that only read. Another `sed` script can run commands, and a bare `command` runs what follows it. */
@@ -50,7 +53,7 @@ const SEARCH_PATTERN = /((?:^|[;&|\n(])\s*(?:grep|egrep|rg)\s[^;&|\n"'`]*)(["'])
 
 /** Whether `command` could message someone or wake an agent through one of those CLIs, however it is quoted or wrapped. */
 function shellMessages(command: string): boolean {
-  return command.replace(/\\\n/g, " ").replace(SEARCH_PATTERN, "$1").replace(/["'\\]/g, "").split(/[;&|\n`()]+/).some((part) => {
+  return command.replace(/\\\n/g, " ").replace(SEARCH_PATTERN, "$1").replace(/["'\\]/g, "").replace(REDIRECT, " ").split(/[;&|\n`()]+/).some((part) => {
     const words = part.trim().split(/\s+/)
     const names = words.map((word) => word.slice(word.lastIndexOf("/") + 1).replace(/(?!^)@.*$/, ""))
     if (ONLY_TEXT.test(names[0]!) || ONLY_READS.test(part.trim()) || (names[0] === "find" && !/\s-(?:exec|ok)/.test(part))) return false
@@ -58,7 +61,7 @@ function shellMessages(command: string): boolean {
     if (at < 0) return false
     const rest = words.slice(words[at + 1] === "--agent" ? at + 3 : at + 1)
     const said = rest.slice(0, 2).join(" ")
-    return !(AGENT_CLI_READS.has(rest[0]!) || AGENT_CLI_READS.has(said) || AGENT_CLI_WHOLE_READS.has(rest.join(" ")) || (rest.length === 2 && rest[1] === "--help"))
+    return !(AGENT_CLI_READS.has(rest[0]!) || AGENT_CLI_READS.has(said) || AGENT_CLI_WHOLE_READ.test(rest.join(" ")) || (rest.length === 2 && rest[1] === "--help"))
   })
 }
 
@@ -90,6 +93,9 @@ const MESSAGE_TARGETS: Readonly<Record<string, Target>> = {
   ado_batch_update: () => null,
   ado_create_epic: () => null,
   ado_create_issue: () => null,
+  ado_move_items: () => null,
+  ado_restructure_backlog: () => null,
+  ado_query: (args) => adoQueryRiskProfile(args as Record<string, string>).mutates === "none" ? undefined : null,
   coding_spawn: () => null,
   coding_send_input: () => null,
   // The private turn it starts no longer knows it came from a rehearsal, and could write to anyone.
