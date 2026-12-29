@@ -329,7 +329,7 @@ fn words(text: &str) -> HashSet<String> {
     const STOP: &[&str] = &[
         "the", "and", "for", "with", "that", "this", "from", "into", "again", "please", "need",
         "use", "can", "you", "tool", "tools", "pick", "when", "what", "want", "how", "are", "its",
-        "your", "his", "her", "their", "out", "about",
+        "your", "his", "her", "they", "their", "out", "about",
     ];
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())

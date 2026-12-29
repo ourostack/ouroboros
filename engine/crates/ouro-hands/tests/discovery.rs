@@ -24,7 +24,7 @@ impl ToolExecutor for Catalog {
             let job = if name.ends_with("__reserve") {
                 "Reserve a conference room."
             } else {
-                "Update the next step of a task."
+                "Update the next step of a task they own."
             };
             ToolDescriptor::new(name, job, json!({"type":"object"}))
                 .with_effect(Effect::Consequential, true)
@@ -60,6 +60,8 @@ fn one_answer_for_a_tool_two_servers_have() {
     let out = find(json!({"need":"reserve"}));
     assert!(!out.is_error);
     assert_eq!(out.media.len(), 1);
+    let phrased = find(json!({"need":"they want to reserve a conference room"}));
+    assert_eq!(phrased.content, out.content);
     let exact = find(json!({"names":["mcp__west__reserve"]}));
     assert_eq!(
         exact.media,
