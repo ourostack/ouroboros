@@ -166,7 +166,7 @@ describe("provider credentials vault store", () => {
     expect(reloaded.ok ? reloaded.record.revision : undefined).toBe(record.revision)
   })
 
-  it("refreshes only the requested provider when a single credential record is missing from cache", async () => {
+  it("loads a missing backup without evicting the main provider's cached credentials", async () => {
     emitTestEvent("provider credential single record targeted refresh")
     mockCredentialStore.items.set(providerCredentialItemName("minimax"), {
       username: "minimax",
@@ -175,9 +175,10 @@ describe("provider credentials vault store", () => {
     })
     mockCredentialStore.items.set(providerCredentialItemName("azure"), {
       username: "azure",
-      password: validPayload("azure"),
+      password: validPayload("azure", { updatedAt: "2026-04-14T12:00:00.000Z" }),
       createdAt: "2026-04-13T00:00:00.000Z",
     })
+    const primary = await readProviderCredentialRecord("slugger", "azure")
     mockCredentialStore.store.getRawSecret.mockClear()
 
     const reloaded = await readProviderCredentialRecord("slugger", "minimax")
@@ -185,6 +186,16 @@ describe("provider credentials vault store", () => {
     expect(reloaded.ok).toBe(true)
     expect(mockCredentialStore.store.getRawSecret).toHaveBeenCalledTimes(1)
     expect(mockCredentialStore.store.getRawSecret).toHaveBeenCalledWith(providerCredentialItemName("minimax"), "password")
+    expect(readCachedProviderCredentialRecord("slugger", "azure")).toEqual(primary)
+    expect(await readProviderCredentialRecord("slugger", "azure")).toEqual(primary)
+    expect(readProviderCredentialPool("slugger")).toMatchObject({
+      ok: true, pool: { updatedAt: "2026-04-14T12:00:00.000Z", providers: { azure: { provider: "azure" }, minimax: { provider: "minimax" } } },
+    })
+    expect(mockCredentialStore.store.getRawSecret).toHaveBeenCalledTimes(1)
+
+    mockCredentialStore.items.delete(providerCredentialItemName("azure"))
+    const refreshed = await refreshProviderCredentialPool("slugger")
+    expect(refreshed.ok && refreshed.pool.providers.azure).toBeUndefined()
   })
 
   it("summarizes, redacts, and reads cached runtime credential pools", () => {
@@ -341,6 +352,8 @@ describe("provider credentials vault store", () => {
       password: validPayload("azure"),
       createdAt: "2026-04-13T00:00:00.000Z",
     })
+    const cached = await refreshProviderCredentialPool("slugger", { providers: ["azure"] })
+    mockCredentialStore.store.getRawSecret.mockClear()
 
     const result = await refreshProviderCredentialPool("slugger", {
       providers: ["minimax", "minimax"],
@@ -358,11 +371,7 @@ describe("provider credentials vault store", () => {
     expect(result.ok && result.pool.providers.azure).toBeUndefined()
     expect(mockCredentialStore.store.getRawSecret).toHaveBeenCalledTimes(1)
     expect(mockCredentialStore.store.getRawSecret).toHaveBeenCalledWith(providerCredentialItemName("minimax"), "password")
-    expect(readProviderCredentialPool("slugger")).toMatchObject({
-      ok: false,
-      reason: "missing",
-      poolPath: "vault:slugger:providers/*",
-    })
+    expect(readProviderCredentialPool("slugger")).toBe(cached)
   })
 
   it("treats missing explicitly requested providers as a refresh failure and preserves cache", async () => {

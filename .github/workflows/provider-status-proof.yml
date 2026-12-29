@@ -24,5 +24,5 @@ jobs:
       - run: bash scripts/ci-install.sh --no-audit --no-fund
       - run: npx tsc
       - run: npm run check:cards && npm run release:preflight
-      - run: npx vitest run src/__tests__/heart/core-provider-fallback.test.ts src/__tests__/heart/daemon/provider-cli-commands.test.ts src/__tests__/heart/daemon/agent-config-check.test.ts
+      - run: npx vitest run src/__tests__/heart/core-provider-fallback.test.ts src/__tests__/heart/daemon/provider-cli-commands.test.ts src/__tests__/heart/daemon/agent-config-check.test.ts src/__tests__/heart/provider-credentials.test.ts
       - run: npx vitest run --config vitest.integration.config.ts src/__tests__/integration/provider-status.test.ts

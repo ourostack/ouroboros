@@ -346,10 +346,12 @@ export async function refreshProviderCredentialPool(
       if (options.preserveCachedOnFailure && cached?.ok) return cached
       return options.skipCache ? result : cacheResult(agentName, result)
     }
+    const cached = cachedPools.get(agentName)
+    const existing = !options.skipCache && requiresAllSelectedProviders && cached?.ok ? cached.pool : undefined
     const pool: ProviderCredentialPool = {
       schemaVersion: 1,
-      updatedAt,
-      providers,
+      updatedAt: existing && existing.updatedAt > updatedAt ? existing.updatedAt : updatedAt,
+      providers: { ...existing?.providers, ...providers },
     }
     emitNervesEvent({
       component: "config/identity",
