@@ -354,6 +354,8 @@ pub struct FnRunner {
     pub left_out: Mutex<Vec<LeftOut>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
+    /// The calls its side turns made, when they are known.
+    pub did: Mutex<Option<Vec<String>>>,
 }
 
 impl FnRunner {
@@ -366,6 +368,7 @@ impl FnRunner {
             friction: Mutex::default(),
             left_out: Mutex::default(),
             wrote: false.into(),
+            did: Mutex::default(),
         })
     }
 }
@@ -384,6 +387,9 @@ impl TurnRunner for FnRunner {
     }
     fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
         (self.resume)(d)
+    }
+    fn did_beside(&self, _: &str, _: &str) -> Option<Vec<String>> {
+        self.did.lock().unwrap().clone()
     }
     fn left_out(
         &self,

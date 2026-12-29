@@ -859,11 +859,12 @@ enum Heard {
 }
 
 /// The message a recovery turn starts from: what failed, where in the request the provider
-/// pointed if it said, what the failed turn was asked and what the agent last sent in the chat.
+/// pointed if it said, what the failed turn was asked (with what is known about it, when that
+/// isn't in it already) and what the agent last sent in the chat.
 fn recovery_brief(
     detail: &str,
     streak: u32,
-    asked: &str,
+    (asked, about): (&str, Option<&str>),
     earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
@@ -911,6 +912,13 @@ fn recovery_brief(
             for line in clip(asked, RECOVERY_QUOTE_CHARS).lines() {
                 brief.push_str(&format!("> {line}\n"));
             }
+        }
+    }
+    if let Some(about) = about {
+        // Whole, as every other turn gets it: part of it is what must not be done twice.
+        brief.push_str("What is known about that message:\n");
+        for line in about.lines() {
+            brief.push_str(&format!("> {line}\n"));
         }
     }
     if let Some(earlier) = earlier {
@@ -1142,13 +1150,14 @@ impl Host {
         {
             self.read_files(ctx.job);
             ctx.asked = written(&ctx.job.params);
-            // Such as that a job has the answer they wrote, so it isn't done here too.
-            if let Some(waited) = &ctx.job.waited {
-                ctx.asked = format!("{waited}\n{}", ctx.asked);
-            }
             for note in ctx.job.file_notes() {
                 ctx.asked.push('\n');
                 ctx.asked.push_str(&note);
+            }
+            // Such as that a job has the answer they wrote, so it isn't done here too. A press
+            // on a card has no words, and the brief says so.
+            if !ctx.asked.trim().is_empty() {
+                ctx.about.clone_from(&ctx.job.waited);
             }
         }
         let detail = format!("failed to read this turn's decision: {e}");
@@ -3016,6 +3025,7 @@ impl Host {
             sent: 0,
             notices: 0,
             asked: String::new(),
+            about: None,
             check_imessage: false,
             recovering: false,
             recovery_failed: false,
@@ -3992,10 +4002,12 @@ impl Host {
             (false, true) => Heard::Wrote,
             (false, false) => Heard::Nothing,
         };
+        // A replay of owed messages quotes one of those instead.
+        let about = (ctx.about.as_deref()).filter(|_| !owed::is_owed_replay(&ctx.job.key));
         let brief = recovery_brief(
             detail,
             streak,
-            &asked,
+            (&asked, about),
             earlier.as_deref(),
             &recent,
             self.now(),
@@ -7950,6 +7962,8 @@ struct Ctx<'a> {
     notices: u32,
     /// What the turn asked the model, quoted to a recovery turn if it fails.
     asked: String,
+    /// What is known about that message, when `asked` doesn't hold it.
+    about: Option<String>,
     /// Keep the warning if a fresh read during clean recovery loses the owed row.
     check_imessage: bool,
     /// Whether this is the recovery turn after a failure, which is never itself recovered.

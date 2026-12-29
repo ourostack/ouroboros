@@ -2801,6 +2801,39 @@ fn a_message_whose_decision_cannot_be_read_is_tried_again_and_then_given_up() {
 }
 
 #[test]
+fn a_clean_start_hears_that_a_press_on_a_card_had_no_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, echo_runner());
+    let (client, rec) = connected(&rig);
+    let key = format!("decisions:turn:{}", turn_key("m1"));
+    let unreadable = json!({"kind": "approval"});
+    rig.store
+        .save_side_effect_payload(&key, &unreadable)
+        .unwrap();
+    let mut press = dm("m1", "");
+    // A retry says how long ago this was.
+    press.sent_at = START_MS;
+    press.content_blocks = vec![ContentBlock::ApprovalAnswer {
+        request_id: "card-1".into(),
+        digest: "digest".into(),
+        decision: Decision::Granted,
+    }];
+    client.send_inbound(&press).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    for _ in 1..3 {
+        clock.advance(240_000);
+        assert_eq!(rig.host.poll_outage_replays(), 1);
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    }
+    let texts = rec.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("it resumed an approval"), "{texts:?}");
+    assert!(!texts[0].contains("[Sent "), "{texts:?}");
+    stop(rig, client);
+}
+
+#[test]
 fn an_answer_a_refusal_ended_stays_ended_when_its_decision_cannot_be_read() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
