@@ -39,18 +39,26 @@ pub(crate) struct Kept {
     pub at_ms: u64,
     pub ok: bool,
     pub says: String,
-    /// Passes in a row that reached no release source.
-    pub unreachable: u32,
-    /// Passes in a row where the installed release's `--version` check timed out.
-    #[serde(default)]
-    pub check_timeouts: u32,
-    /// Passes in a row where every attempted install source ran out of time.
-    #[serde(default)]
-    pub install_timeouts: u32,
+    /// Keep the original key so an older `ouro self-update status` sees the same streak.
+    #[serde(rename = "unreachable")]
+    slow_passes: u32,
+    #[serde(default, skip_serializing)]
+    check_timeouts: u32,
+    #[serde(default, skip_serializing)]
+    install_timeouts: u32,
     /// The agent whose `autoUpdate` kept the job from running a pass. Only the job sees every
     /// agent its install starts; doctor and `ouro` read the one in another folder here.
     #[serde(default)]
     pub held: Option<String>,
+}
+
+impl Kept {
+    fn streak(&self) -> u32 {
+        // Older records populated only the counter for the last kind of failure.
+        self.slow_passes
+            .max(self.check_timeouts)
+            .max(self.install_timeouts)
+    }
 }
 
 /// Who keeps this Mac's `ouro` up to date.
@@ -232,36 +240,49 @@ fn run_within(
         // the next line sees to, it still updates from the real releases.
         .env("OURO_SELF_UPDATE_E2E", "1")
         .env_remove("OURO_SELF_UPDATE_E2E_GITHUB_BASE");
-    let (ok, says) = match ouro_cli::output_by(&mut cmd, Some(Instant::now() + time)) {
-        Ok(out) => (out.status.success(), said(&out)),
+    let output = ouro_cli::output_by(&mut cmd, Some(Instant::now() + time));
+    Some(record_pass(home, now_ms, time, output))
+}
+
+fn record_pass(
+    home: &Path,
+    now_ms: u64,
+    time: Duration,
+    output: std::io::Result<std::process::Output>,
+) -> String {
+    let (ok, says, slow) = match output {
+        Ok(out) => {
+            let says = said(&out);
+            let slow = !out.status.success()
+                && matches!(
+                    says.split_once(':'),
+                    Some(("unreachable" | "check-timed-out" | "install-timed-out", _))
+                );
+            (out.status.success(), says, slow)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => (
             false,
             format!(
                 "`ouro self-update` was stopped after {} min",
                 time.as_secs() / 60
             ),
+            true,
         ),
-        Err(e) => (false, format!("`ouro` could not start: {e}")),
+        Err(e) => (false, format!("`ouro` could not start: {e}"), false),
     };
-    let mut pass = Kept {
+    let pass = Kept {
         at_ms: now_ms,
         ok,
         says,
+        slow_passes: if slow {
+            kept(home).map_or(0, |last| last.streak()).saturating_add(1)
+        } else {
+            0
+        },
         ..Kept::default()
     };
-    if !ok {
-        if pass.says.starts_with("unreachable:") {
-            pass.unreachable = kept(home).map_or(0, |k| k.unreachable).saturating_add(1);
-        } else if pass.says.starts_with("check-timed-out:") {
-            pass.check_timeouts = kept(home).map_or(0, |k| k.check_timeouts).saturating_add(1);
-        } else if pass.says.starts_with("install-timed-out:") {
-            pass.install_timeouts = kept(home)
-                .map_or(0, |k| k.install_timeouts)
-                .saturating_add(1);
-        }
-    }
     keep(home, &pass);
-    Some(pass.says)
+    pass.says
 }
 
 fn keep(home: &Path, kept: &Kept) {
@@ -357,11 +378,7 @@ fn says(kept: Option<&Kept>, installed_ms: u64, now_ms: u64) -> Line {
             ..start()
         };
     }
-    let streak = kept
-        .unreachable
-        .max(kept.check_timeouts)
-        .max(kept.install_timeouts);
-    if kept.ok || (1..TRANSIENT_IS_RED).contains(&streak) {
+    if kept.ok || (1..TRANSIENT_IS_RED).contains(&kept.streak()) {
         return Line::green(AREA, format!("last update check {when}: {}", kept.says));
     }
     let fix = if Some(kept.says.as_str()) == ouro_cli::no_node(b"ouro needs Node ") {
@@ -609,7 +626,8 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         let home = Home::new("exec sleep 60", &[v2(json!({}))]);
         let red = [1, 2, 3].map(|hour| {
             let now = hour * 3_600_000;
-            let detail = run_within(home.path(), &[], &no_job, now, Duration::ZERO).unwrap();
+            let detail =
+                run_within(home.path(), &[], &no_job, now, Duration::from_millis(200)).unwrap();
             assert!(detail.contains("was stopped"), "{detail}");
             !says(kept(home.path()).as_ref(), 0, now).ok
         });
@@ -621,18 +639,41 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         let offline = "echo 'self-update: unreachable: no source answered'; exit 1";
         let slow = "echo 'self-update: install-timed-out: every source timed out installing b; staying on a'; exit 1";
         let check = "echo 'self-update: check-timed-out: --version timed out'; exit 1";
-        let home = Home::new(offline, &[v2(json!({}))]);
-        home.run().unwrap();
-        assert!(!home.red());
-        home.install(slow);
-        home.run().unwrap();
-        assert!(!home.red());
-        run_within(home.path(), &[], &no_job, 1_000, Duration::ZERO).unwrap();
-        assert!(home.red());
-        home.install("echo 'self-update: updated: a -> b'");
-        home.run().unwrap();
-        assert!(!home.red());
-        for (script, red) in [
+        let success = "echo 'self-update: updated: previous -> a'";
+        let home = Home::new(success, &[v2(json!({}))]);
+        let pass = |hour, script| {
+            let now = hour * 3_600_000;
+            home.install(script);
+            run(home.path(), &[], &no_job, now).unwrap();
+            says(kept(home.path()).as_ref(), 0, now)
+        };
+        let updated = pass(1_u64, success);
+        let first = pass(3, slow);
+        let second = pass(5, offline);
+        assert!(updated.ok && first.ok && second.ok);
+        let now = 7 * 3_600_000;
+        record_pass(
+            home.path(),
+            now,
+            PASS_ENDS_WITHIN,
+            Err(std::io::ErrorKind::TimedOut.into()),
+        );
+        let third = says(kept(home.path()).as_ref(), 0, now);
+        assert!(!third.ok && third.says.contains("was stopped after 45 min"));
+        assert!(
+            third.says.contains("updates keep timing out"),
+            "{}",
+            third.says
+        );
+        let recovered = pass(8, "echo 'self-update: updated: a -> b'");
+        assert!(recovered.ok);
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            use std::io::Write;
+            let rows = [updated, first, second, third, recovered]
+                .map(|line| crate::doctor_report::row(&line, AREA.len()));
+            writeln!(std::io::stdout(), "{}", rows.join("\n")).unwrap();
+        }
+        for (index, (script, red)) in [
             (check, false),
             (offline, false),
             (slow, true),
@@ -643,10 +684,11 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             (slow, false),
             (check, false),
             (offline, true),
-        ] {
-            home.install(script);
-            home.run().unwrap();
-            assert_eq!(home.red(), red, "{script}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(!pass(9 + index as u64, script).ok, red, "{script}");
         }
     }
 
@@ -705,7 +747,7 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
     }
 
     #[test]
-    fn only_three_consecutive_version_check_timeouts_turn_doctor_red() {
+    fn version_check_timeouts_count_towards_the_same_three_passes() {
         let slow = "echo 'self-update: check-timed-out: --version timed out'; exit 1";
         let home = Home::new(slow, &[v2(json!({}))]);
         let mut now = 0;
