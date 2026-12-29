@@ -480,6 +480,29 @@ fn a_promise_can_wait_on_a_reminder_that_wakes_only_me_and_its_run_never_closes_
         sending["next"],
         "its message closes this once it is delivered"
     );
+    // Delivery ends no ask that has steps left, and a step is never the only way out.
+    h.store
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                idempotency_key: "atlas",
+                transport: "imessage",
+                payload: &json!({"friend_id": "friend-jordan", "params": {
+                    "transport": "imessage", "conversation_id": "+15551234567",
+                    "content_blocks": [{"kind": "text", "text": "pack the atlas"}]
+                }}),
+            },
+            NOW - 1,
+        )
+        .unwrap();
+    let ask = h.ok(
+        "track_promise",
+        json!({"action": "open", "friend": "Jordan", "words": "pack the atlas",
+               "steps": ["find it", "pack it"], "kept_by": "task-sends"}),
+    );
+    assert_eq!(
+        ask["next"],
+        "its message doesn't close this: it stays open until I finish its steps or `close` it"
+    );
 
     let daemon = Daemon::open(&h.root).unwrap().with_clock(h.clock.clone());
     let scheduler = BackgroundScheduler::new(

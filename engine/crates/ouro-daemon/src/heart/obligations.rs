@@ -217,7 +217,7 @@ pub(crate) fn once_linked(arc: &ArcStore, bundle_root: &Path, body: &Value) -> S
         return now;
     }
     let ends = if unfinished_ask(body) {
-        "I finish its last `step`"
+        "I finish its steps or `close` it"
     } else {
         "I `close` it"
     };
@@ -226,9 +226,12 @@ pub(crate) fn once_linked(arc: &ArcStore, bundle_root: &Path, body: &Value) -> S
         return format!("the card being done doesn't close this: it stays open until {ends}");
     }
     if hand_off::of(arc, by).is_some() {
-        return format!(
-            "its result comes back to me, and this stays open until I tell them and {ends}"
-        );
+        let tell = if body["origin"]["friendId"].is_string() {
+            ", for me to give them"
+        } else {
+            ""
+        };
+        return format!("its result comes back to me{tell}: this stays open until {ends}");
     }
     let sends =
         arc.get_scheduled_task(by).ok().flatten().is_some_and(|t| {
