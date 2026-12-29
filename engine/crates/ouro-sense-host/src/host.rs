@@ -4537,9 +4537,37 @@ impl Host {
         );
         let died = ran.as_ref().err().copied();
         ctx.stalled = died.is_some();
+        let cancel = match died {
+            None => cancel,
+            Some(still) => {
+                // What was cancelled is the attempt left behind. This one's reply goes by
+                // whether the person had stopped it.
+                let left = CancelToken::new();
+                if cancel.is_cancelled() {
+                    left.cancel();
+                }
+                let session = &approved.session_id;
+                self.leave_behind(&ctx.job.key, ctx.attempt, session, &cancel, still);
+                left
+            }
+        };
+        // From here an attempt left behind can't stop the answer any more. One that did so
+        // before it stood still has ended it, so nothing takes its place.
+        let stopped = died.is_some()
+            && self
+                .decisions()
+                .refused_answer_stopped(&ctx.job.key)
+                .unwrap_or_else(|e| {
+                    self.decision_store_failed("refusal_stop", &e);
+                    false
+                });
         // Whether the answer was used up is read from the store below.
         let resumed = ran.unwrap_or_else(|still| ResumeReply {
-            reply: stood_still(still),
+            reply: if stopped {
+                TurnReply::RefusalUnconfirmed
+            } else {
+                stood_still(still)
+            },
             disposition: None,
             checkpoint_retired: false,
             checkpoint_unknown: false,
@@ -4576,20 +4604,6 @@ impl Host {
             return stop == ApprovalStop::Recorded && self.complete_stopped_answer(ctx);
         }
         self.close_mailbox(ck, &resumed.reply, &cancel, None);
-        let cancel = match died {
-            None => cancel,
-            Some(still) => {
-                // What was cancelled is the attempt left behind. This one's reply goes by
-                // whether the person had stopped it.
-                let left = CancelToken::new();
-                if cancel.is_cancelled() {
-                    left.cancel();
-                }
-                let session = &approved.session_id;
-                self.leave_behind(&ctx.job.key, ctx.attempt, session, &cancel, still);
-                left
-            }
-        };
         let reconcilable = resumed.is_reconcilable();
         // Atomically inspect `(checkpoint, shared_disposition)` in a single SQLite read
         // transaction so a concurrent retirement cannot be torn across two reads.
