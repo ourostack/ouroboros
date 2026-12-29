@@ -2277,6 +2277,13 @@ mod first_up {
         let up = m.cli("up");
         assert_eq!(up["data"]["already_running"], false, "{up}");
         assert!(up.to_string().contains("gh auth login"), "{up}");
+        // `hatch` passes this on.
+        let startup = if cfg!(target_os = "macos") {
+            "Installed a LaunchAgent for the next login."
+        } else {
+            "systemd starts ouro-v2-daemon-Ada.service when Linux starts."
+        };
+        assert_eq!(up["data"]["startup"], startup, "{up}");
         assert!(!h.join("copy.git").exists());
         if cfg!(target_os = "macos") {
             let file = h.join("Library/LaunchAgents/bot.ouro.v2.Ada.plist");
@@ -2536,9 +2543,10 @@ mod first_up {
         write(h, file, "a job for another agent");
         let up = m.cli("up");
         assert_eq!(up["data"]["already_running"], true);
+        // `hatch` passes this on.
+        let startup = up["data"]["startup"].as_str().unwrap();
         assert!(
-            up.to_string()
-                .contains("Couldn't confirm automatic startup"),
+            startup.starts_with("Couldn't confirm automatic startup"),
             "{up}"
         );
         assert_eq!(
