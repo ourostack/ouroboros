@@ -155,7 +155,7 @@ export function mcpToolsAsDefinitions(view: McpTurnView): ToolDefinition[] {
             const { text, images } = splitMcpContent(result.content)
 
             if (result.isError === true) {
-              throw new McpToolExecutionError("handler_failed", `[mcp error] ${entry.server}/${tool.name}: ${text}`)
+              throw new McpToolExecutionError("handler_failed", `error: [mcp error] ${entry.server}/${tool.name}: ${text}`)
             }
             let output = text
             if (images.length > 0) {
