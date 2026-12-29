@@ -155,6 +155,13 @@ pub(super) fn retire_if_stale(
         .list(KIND_HABITS)?
         .into_iter()
         .find(|rec| Pause::read(&rec.body).is_some_and(|p| p.task_id(&rec.id) == id));
+    // A cancellation or a new owner can get here between the claim and the worker starting.
+    if !arc.get_scheduled_task(task)?.is_some_and(|saved| {
+        saved.body.status == "running"
+            && saved.body.claim_token.as_deref() == Some(claimed.claim_token.as_str())
+    }) {
+        return Ok(true);
+    }
     if let Some(rec) = current
         && (task == id || arc.get_scheduled_task(id)?.is_none())
     {
@@ -323,6 +330,43 @@ pub(super) fn check(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_worker_cannot_ask_after_its_claim_is_replaced_or_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        arc.put_record(KIND_HABITS, "walk", &json!({"status":"paused"}))
+            .unwrap();
+        assert!(check(&arc, 100, None, &mut Vec::new()).unwrap());
+        let claim = |token| {
+            arc.claim_due_scheduled_task(100, token, false, &[])
+                .unwrap()
+                .unwrap()
+        };
+        let mut first = claim("first");
+        assert!(arc.release_scheduled_task_claim(&first).unwrap());
+        let mut next = claim("next");
+        assert!(retire_if_stale(&arc, &mut first).unwrap());
+        assert_eq!(
+            arc.get_scheduled_task(&next.task.id)
+                .unwrap()
+                .unwrap()
+                .body
+                .claim_token
+                .as_deref(),
+            Some("next")
+        );
+        arc.cancel_scheduled_task(&next.task.id).unwrap();
+        assert!(retire_if_stale(&arc, &mut next).unwrap());
+        assert_eq!(
+            arc.get_scheduled_task(&next.task.id)
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "cancelled"
+        );
+    }
 
     #[test]
     fn a_missing_reason_is_named_before_a_future_end_without_giving_a_guest_family_tools() {
