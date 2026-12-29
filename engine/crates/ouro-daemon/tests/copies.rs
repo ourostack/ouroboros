@@ -4,7 +4,7 @@
 //! and peers the copies answer see, in the cases where they get two answers too (engine README,
 //! "One answer per message").
 
-use crate::copy_repos::{git, init_bundle, init_remote};
+use crate::copy_repos::{git, git_bare, init_bundle, init_remote};
 use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -571,6 +571,946 @@ impl Copy {
 
 fn total(copies: &[&Copy], what: &str) -> usize {
     copies.iter().map(|c| c.asked(what)).sum()
+}
+
+mod promises {
+    use super::*;
+    use ouro_arc::{KIND_OBLIGATIONS as OUT, KIND_OBLIGATIONS_INNER as INNER};
+
+    #[derive(Default)]
+    struct Shown(Mutex<String>);
+
+    impl ModelExecutor for Shown {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            *self.0.lock().unwrap() = format!("{:?} {:?}", request.system, request.messages);
+            SyntheticModel.complete(request, cancel)
+        }
+    }
+
+    fn context(c: &Copy, session: &str, friend: &str, trust: Trust, group: bool) -> String {
+        use ouro_sense_host::identity::GroupChat;
+        let mut req = TurnRequest::new(session, "what is still owed?");
+        req.trust = trust;
+        req.transport = Some("imessage".into());
+        req.friend_id = Some(friend.into());
+        if group {
+            req.group = Some(GroupChat {
+                name: None,
+                participants: Vec::new(),
+            });
+        }
+        let shown = Shown::default();
+        c.daemon.run_turn(&req, &shown).unwrap();
+        shown.0.into_inner().unwrap()
+    }
+
+    fn sees(c: &Copy, session: &str, friend: &str, trust: Trust, group: bool) -> bool {
+        context(c, session, friend, trust, group).contains("violet shuttle")
+    }
+
+    fn asked(at: u64) -> Value {
+        json!({"status":"asked", "origin":{"friendId":"asker"}, "updatedAtMs":at,
+               "words":"Arrange the violet shuttle", "steps":[{"step":"book"},{"step":"tell"}]})
+    }
+
+    fn exchange(w: &World, a: &Copy, b: &Copy) {
+        for _ in 0..2 {
+            w.clock.advance(30 * SECOND);
+            a.copies.beat();
+            b.copies.beat();
+        }
+    }
+
+    #[test]
+    fn a_promise_made_on_one_copy_is_on_the_other_within_a_minute() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        exchange(&w, &a, &b);
+        let at = w.clock.now_ms();
+        let body = asked(at);
+        a.store.put_record(OUT, "van", &body).unwrap();
+        a.store
+            .put_record(INNER, "van", &json!({"content":"private"}))
+            .unwrap();
+        a.remind("unrelated", at + 60 * MINUTE);
+        exchange(&w, &a, &b);
+        assert_eq!(w.clock.now_ms() - at, MINUTE);
+        assert_eq!(b.store.get_record(OUT, "van").unwrap().unwrap().body, body);
+        assert_eq!(
+            b.store.get_record(INNER, "van").unwrap().unwrap().body["content"],
+            "private"
+        );
+        assert!(b.store.get_scheduled_task("unrelated").unwrap().is_none());
+        exchange(&w, &b, &a);
+        assert_eq!(
+            a.store.get_record(OUT, "van").unwrap().unwrap().generation,
+            1
+        );
+    }
+
+    #[test]
+    fn a_promise_without_a_second_inbound_reports_work_not_proof_of_delivery() {
+        for (reported, delivered) in [(0, 0), (4, 5), (5, 5)] {
+            lost_after(reported, delivered);
+        }
+    }
+
+    fn lost_after(reported: usize, delivered: usize) {
+        #[derive(Default)]
+        struct Guests(Mutex<Vec<String>>);
+        impl SenseHandler for Guests {
+            fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+                self.0.lock().unwrap().push(p.conversation_id.clone());
+                Ok(DeliveryReceipt {
+                    external_message_id: format!("receipt-{}", p.conversation_id),
+                    delivered_at: T0,
+                    other_message_ids: vec![],
+                })
+            }
+        }
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let guests = Arc::new(Guests::default());
+        let _receivers = [&a, &b].map(|c| w.connect(c, Capabilities::default(), guests.clone()));
+        exchange(&w, &a, &b);
+        let mut body = asked(w.clock.now_ms());
+        body["origin"]["key"] = json!("imessage:requester");
+        body["words"] = json!("Tell the twelve guests the violet shuttle leaves at four");
+        let tell = |n| {
+            a.host
+                .send_proactive(
+                    "teams",
+                    &format!("guest-{n:02}"),
+                    "Shuttle at four",
+                    &format!("time-{n}"),
+                )
+                .unwrap();
+        };
+        let mut steps = Vec::new();
+        for n in 1..=12 {
+            let guest = format!("guest-{n:02}");
+            let mut step = json!({"step":format!("tell {guest}")});
+            if n <= reported {
+                tell(n);
+                step["done"] = json!("told");
+            }
+            steps.push(step);
+        }
+        body["steps"] = json!(steps);
+        a.store.put_record(OUT, "shuttle", &body).unwrap();
+        w.clock.advance(1);
+        a.copies.beat();
+        for n in reported + 1..=delivered {
+            tell(n);
+        }
+        drop(a);
+        w.pass(5 * MINUTE, &[&b]);
+        let imported = b.store.get_record(OUT, "shuttle").unwrap().unwrap();
+        assert_eq!(imported.body, body);
+        assert_eq!(
+            *guests.0.lock().unwrap(),
+            (1..=delivered)
+                .map(|n| format!("guest-{n:02}"))
+                .collect::<Vec<_>>()
+        );
+        for n in 1..=12 {
+            assert!(
+                b.store
+                    .get_side_effect(&format!("time-{n}"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let shown = context(
+            &b,
+            "imessage:requester",
+            "asker",
+            Trust::Acquaintance,
+            false,
+        );
+        assert!(shown.contains(&format!("{reported} done, left:")));
+        for n in reported + 1..=12 {
+            assert!(shown.contains(&format!("tell guest-{n:02}")));
+        }
+        assert!(!sees(
+            &b,
+            "imessage:elsewhere",
+            "other",
+            Trust::Acquaintance,
+            false
+        ));
+        assert!(!sees(&b, "imessage:mixed", "asker", Trust::Family, true));
+    }
+
+    #[test]
+    fn three_copies_agree() {
+        let w = World::new();
+        w.bundle("air");
+        let copies = [w.start("mini"), w.start("studio"), w.start("air")];
+        let round = || {
+            for _ in 0..2 {
+                w.clock.advance(30 * SECOND);
+                copies.iter().for_each(|c| c.copies.beat());
+            }
+        };
+        round();
+        let [a, b, c] = &copies;
+        a.store
+            .put_record(OUT, "made", &asked(w.clock.now_ms()))
+            .unwrap();
+        b.store.put_record(OUT, "closed", &asked(T0)).unwrap();
+        c.store.put_record(OUT, "stepped", &asked(T0)).unwrap();
+        round();
+        // Two copies change what the third still holds as it was.
+        let kept = json!({"status": "kept", "updatedAtMs": w.clock.now_ms()});
+        let at = c
+            .store
+            .get_record(OUT, "closed")
+            .unwrap()
+            .unwrap()
+            .generation;
+        c.store.cas_update(OUT, "closed", at, &kept).unwrap();
+        let mut stepped = asked(T0);
+        stepped["steps"][0]["done"] = json!("booked");
+        stepped["updatedAtMs"] = json!(w.clock.now_ms());
+        let at = a
+            .store
+            .get_record(OUT, "stepped")
+            .unwrap()
+            .unwrap()
+            .generation;
+        a.store.cas_update(OUT, "stepped", at, &stepped).unwrap();
+        round();
+        round();
+        let all = |c: &Copy| {
+            let records = c.store.list(OUT).unwrap().into_iter();
+            records.map(|r| (r.id, r.body)).collect::<Vec<_>>()
+        };
+        assert_eq!(all(a), all(b));
+        assert_eq!(all(b), all(c));
+        assert_eq!(all(b).len(), 3);
+        assert_eq!(
+            b.store.get_record(OUT, "closed").unwrap().unwrap().body,
+            kept
+        );
+        assert_eq!(
+            b.store.get_record(OUT, "stepped").unwrap().unwrap().body,
+            stepped
+        );
+    }
+
+    #[test]
+    fn where_a_thing_was_said_reaches_the_other_copy() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        exchange(&w, &a, &b);
+        let mut body = asked(w.clock.now_ms());
+        body["origin"] =
+            json!({"friendId": "asker", "channel": "imessage", "key": "imessage:requester"});
+        a.store.put_record(OUT, "van", &body).unwrap();
+        exchange(&w, &a, &b);
+        let there = b.store.get_record(OUT, "van").unwrap().unwrap().body;
+        assert_eq!(there["origin"], body["origin"]);
+        // The other copy shows it by the same rules: to the person who asked, not to others or a
+        // group it can't vouch for.
+        assert!(sees(
+            &b,
+            "imessage:requester",
+            "asker",
+            Trust::Acquaintance,
+            false
+        ));
+        assert!(!sees(
+            &b,
+            "imessage:elsewhere",
+            "other",
+            Trust::Acquaintance,
+            false
+        ));
+        assert!(!sees(&b, "imessage:group", "asker", Trust::Family, true));
+    }
+
+    /// Who heard from the agent, in the order they did.
+    #[derive(Default)]
+    struct Heard(Mutex<Vec<String>>);
+
+    impl SenseHandler for Heard {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.0.lock().unwrap().push(p.conversation_id.clone());
+            Ok(DeliveryReceipt {
+                external_message_id: format!("receipt-{}", p.conversation_id),
+                delivered_at: T0,
+                other_message_ids: vec![],
+            })
+        }
+    }
+
+    /// Two copies that hear each other, each with the guests' chats.
+    fn guests() -> (World, Copy, Copy, Arc<Heard>, Vec<SenseClient>) {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let heard = Arc::new(Heard::default());
+        let senses = [&a, &b].map(|c| w.connect(c, Capabilities::default(), heard.clone()));
+        exchange(&w, &a, &b);
+        (w, a, b, heard, senses.into())
+    }
+
+    /// What `send_message` answered when a turn in `session` sent `text` to the guest chat `to`.
+    fn send_from(c: &Copy, session: &str, to: &str, text: &str) -> Result<Value, String> {
+        use std::sync::atomic::AtomicUsize;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let input = json!({"sense": "teams", "conversation_id": to, "text": text});
+        let mut req = TurnRequest::new(session, &format!("/tool send_message {input}"));
+        req.trust = Trust::Family;
+        req.friend_id = Some("asker".into());
+        req.inbound_key = Some(format!("send-{}", CALLS.fetch_add(1, SeqCst)));
+        c.daemon
+            .run_turn_arc(&req, Arc::new(SyntheticModel))
+            .unwrap();
+        let session = c.daemon.canonical_session(session);
+        let history = c.store.session_history_blob(&session).unwrap().unwrap();
+        let history: Vec<Value> = serde_json::from_str(&history).unwrap();
+        let blocks = history.iter().rev().filter_map(|m| m["content"].as_array());
+        let result = blocks
+            .flatten()
+            .find(|b| b["type"] == "tool_result")
+            .unwrap();
+        let text = result["content"].as_str().unwrap();
+        if result["is_error"] == true {
+            return Err(text.into());
+        }
+        Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
+    }
+
+    const PROMISE_FILE: &str = "arc/obligations/shuttle.json";
+
+    fn configure_promise_file(root: &Path, tracked: bool) {
+        if !tracked {
+            std::fs::write(root.join(".gitignore"), "state/\narc/obligations/\n").unwrap();
+        }
+    }
+
+    fn assert_promise_file_state(root: &Path, tracked: bool) {
+        let listed = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "--error-unmatch", "--", PROMISE_FILE])
+            .output()
+            .unwrap();
+        if tracked {
+            assert!(
+                listed.status.success(),
+                "{PROMISE_FILE} should be tracked: {listed:?}"
+            );
+        } else {
+            assert!(!listed.status.success(), "{PROMISE_FILE} should be ignored");
+            let ignored = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["check-ignore", "-q", "--", PROMISE_FILE])
+                .output()
+                .unwrap();
+            assert!(
+                ignored.status.success(),
+                "{PROMISE_FILE} should be ignored: {ignored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn twelve_recipients_hear_once_across_copies_with_ignored_or_tracked_promise_files() {
+        for tracked in [false, true] {
+            let (w, a, b, heard, _senses) = guests();
+            let root = w.root("mini");
+            configure_promise_file(&root, tracked);
+
+            let mut body = asked(w.clock.now_ms());
+            body["origin"]["key"] = json!("imessage:requester");
+            body["steps"] = json!(
+                (1..=12)
+                    .map(|n| json!({"step": format!("tell guest-{n:02}")}))
+                    .collect::<Vec<_>>()
+            );
+            a.store.put_record(OUT, "shuttle", &body).unwrap();
+
+            for n in 1..=5 {
+                let to = format!("guest-{n:02}");
+                send_from(&a, "imessage:requester", &to, "Shuttle at four").unwrap();
+                body["steps"][n - 1]["done"] = json!("told");
+                body["updatedAtMs"] = json!(w.clock.now_ms());
+                let current = a.store.get_record(OUT, "shuttle").unwrap().unwrap();
+                a.store
+                    .cas_update(OUT, "shuttle", current.generation, &body)
+                    .unwrap();
+            }
+            ouro_arc::export_snapshots(&a.store, &root).unwrap();
+            if tracked {
+                git(&root, &["add", "--", PROMISE_FILE]);
+            }
+            assert_promise_file_state(&root, tracked);
+            a.copies.beat();
+            drop(a);
+
+            w.pass(5 * MINUTE, &[&b]);
+            assert_eq!(
+                b.store.get_record(OUT, "shuttle").unwrap().unwrap().body,
+                body
+            );
+            let shown = context(&b, "imessage:requester", "asker", Trust::Family, false);
+            assert!(shown.contains("5 done"), "{shown}");
+            for n in 6..=12 {
+                assert!(shown.contains(&format!("tell guest-{n:02}")), "{shown}");
+            }
+
+            let second_root = w.root("studio");
+            configure_promise_file(&second_root, tracked);
+            ouro_arc::export_snapshots(&b.store, &second_root).unwrap();
+            if tracked {
+                git(&second_root, &["add", "--", PROMISE_FILE]);
+            }
+            assert_promise_file_state(&second_root, tracked);
+
+            for n in 6..=12 {
+                let to = format!("guest-{n:02}");
+                send_from(&b, "imessage:requester", &to, "Shuttle at four").unwrap();
+                body["steps"][n - 1]["done"] = json!("told");
+                body["updatedAtMs"] = json!(w.clock.now_ms());
+                let current = b.store.get_record(OUT, "shuttle").unwrap().unwrap();
+                b.store
+                    .cas_update(OUT, "shuttle", current.generation, &body)
+                    .unwrap();
+            }
+            ouro_arc::export_snapshots(&b.store, &second_root).unwrap();
+            assert_promise_file_state(&second_root, tracked);
+            assert_eq!(
+                *heard.0.lock().unwrap(),
+                (1..=12)
+                    .map(|n| format!("guest-{n:02}"))
+                    .collect::<Vec<_>>(),
+                "tracked promise file: {tracked}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_other_copy_knows_who_was_sent_to_and_sends_nothing_again_by_itself() {
+        let (w, a, b, heard, _senses) = guests();
+        let mut body = asked(w.clock.now_ms());
+        body["origin"]["key"] = json!("imessage:requester");
+        let steps = (1..=12).map(|n| {
+            let mut step = json!({"step": format!("tell guest-{n:02}")});
+            // Four steps say so; five guests are told.
+            if n <= 4 {
+                step["done"] = json!("told");
+            }
+            step
+        });
+        body["steps"] = json!(steps.collect::<Vec<_>>());
+        a.store.put_record(OUT, "shuttle", &body).unwrap();
+        for n in 1..=5 {
+            let to = format!("guest-{n:02}");
+            send_from(&a, "imessage:requester", &to, "Shuttle at four").unwrap();
+        }
+        a.copies.beat();
+        // The sixth is in the note before it goes, and the power goes before the note says how.
+        send_from(&a, "imessage:requester", "guest-06", "Shuttle at four").unwrap();
+        drop(a);
+        w.pass(5 * MINUTE, &[&b]);
+        let guests = |n: usize| (1..=n).map(|n| format!("guest-{n:02}"));
+        assert_eq!(*heard.0.lock().unwrap(), guests(6).collect::<Vec<_>>());
+        let shown = context(&b, "imessage:requester", "asker", Trust::Family, false);
+        for to in guests(5) {
+            assert!(
+                shown.contains(&format!("teams {to}: sent, with a receipt")),
+                "{shown}"
+            );
+        }
+        assert!(
+            shown.contains("teams guest-06: may have arrived"),
+            "{shown}"
+        );
+        assert!(!shown.contains("guest-07:"), "{shown}");
+        // Only in the chat that asked.
+        let elsewhere = context(&b, "imessage:elsewhere", "other", Trust::Family, false);
+        assert!(!elsewhere.contains("Sent from this chat"), "{elsewhere}");
+        // The agent hears of a send that may have arrived before it repeats it, and decides.
+        let again = send_from(&b, "imessage:requester", "guest-06", "Shuttle at four");
+        assert!(again.unwrap_err().contains("may already have sent"));
+        send_from(&b, "imessage:requester", "guest-06", "Shuttle at four").unwrap();
+        send_from(&b, "imessage:requester", "guest-07", "Shuttle at four").unwrap();
+        let mut told: Vec<String> = guests(6).collect();
+        told.extend(["guest-06".into(), "guest-07".into()]);
+        assert_eq!(*heard.0.lock().unwrap(), told);
+        // A day on, what the quiet copy sent is old news, and holds nothing back.
+        w.clock.advance(24 * 60 * MINUTE);
+        b.copies.beat();
+        let later = context(&b, "imessage:requester", "asker", Trust::Family, false);
+        let now = later.rsplit("<turn_context").next().unwrap();
+        assert!(!now.contains("Sent from this chat"), "{now}");
+        send_from(&b, "imessage:requester", "guest-05", "See you at four").unwrap();
+        assert_eq!(heard.0.lock().unwrap().last().unwrap(), "guest-05");
+    }
+
+    /// Leaves a note on the remote from `machine`, written at `at_ms`, that no copy can read.
+    fn unreadable_note(w: &World, machine: &str, at_ms: u64) {
+        let remote = w.dir.path().join("remote.git");
+        let git = |args: &[&str]| {
+            let date = format!("@{} +0000", at_ms / 1000);
+            let mut git = Command::new("git");
+            git.arg("--git-dir").arg(&remote);
+            git.args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@invalid",
+            ]);
+            git.envs([("GIT_AUTHOR_DATE", &date), ("GIT_COMMITTER_DATE", &date)]);
+            let out = git
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let tree = git(&["mktree"]);
+        let note = git(&["commit-tree", "--no-gpg-sign", &tree, "-m", "unreadable"]);
+        git(&["update-ref", &format!("refs/ouro/copies/{machine}"), &note]);
+    }
+
+    #[test]
+    fn limits_and_promises_still_show_when_another_copys_promises_are_unknown() {
+        for unreadable in [true, false] {
+            let w = World::new();
+            let limits = json!([{"id": "calls", "about": {"person": "asker"}, "saidBy": "asker",
+                "kind": "limit", "basis": "stated", "text": "no calls on Sundays"}]);
+            let folder = w.root("studio").join("friends/_impressions");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("asker.json"), limits.to_string()).unwrap();
+            if unreadable {
+                unreadable_note(&w, "older", T0);
+            }
+            let (a, b) = (w.start("mini"), w.start("studio"));
+            b.store.put_record(OUT, "van", &asked(T0)).unwrap();
+            exchange(&w, &a, &b);
+            if !unreadable {
+                assert!(b.copies.promises_current());
+                w.clock.advance(10 * MINUTE);
+            }
+            assert!(!b.copies.promises_current());
+            let shown = context(&b, "imessage:family", "other", Trust::Family, false);
+            assert!(shown.contains("no calls on Sundays"), "{shown}");
+            assert!(shown.contains("violet shuttle"), "{shown}");
+            assert!(
+                shown.contains("these promises may be out of date"),
+                "{shown}"
+            );
+            let guest = context(&b, "imessage:guest", "other", Trust::Acquaintance, false);
+            assert!(!guest.contains("no calls on Sundays"), "{guest}");
+            assert!(!guest.contains("may be out of date"), "{guest}");
+        }
+    }
+
+    #[test]
+    fn steps_finished_on_two_copies_at_once_are_both_finished_everywhere() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        a.store.put_record(OUT, "van", &asked(T0)).unwrap();
+        exchange(&w, &a, &b);
+        for (copy, step, at) in [(&a, 0, T0 + MINUTE), (&b, 1, T0 + 2 * MINUTE)] {
+            let record = copy.store.get_record(OUT, "van").unwrap().unwrap();
+            let mut body = record.body;
+            body["steps"][step]["done"] = json!(format!("done on {}", copy.machine));
+            body["updatedAtMs"] = json!(at);
+            copy.store
+                .cas_update(OUT, "van", record.generation, &body)
+                .unwrap();
+        }
+        exchange(&w, &a, &b);
+        for copy in [&a, &b] {
+            let body = copy.store.get_record(OUT, "van").unwrap().unwrap().body;
+            assert_eq!(body["steps"][0]["done"], "done on mini", "{body}");
+            assert_eq!(body["steps"][1]["done"], "done on studio", "{body}");
+            let shown = context(copy, "imessage:requester", "asker", Trust::Family, false);
+            assert!(
+                shown.contains("every step is done, so tell them"),
+                "{shown}"
+            );
+        }
+        let settled = [&a, &b].map(|c| c.store.get_record(OUT, "van").unwrap().unwrap());
+        exchange(&w, &a, &b);
+        let later = [&a, &b].map(|c| c.store.get_record(OUT, "van").unwrap().unwrap());
+        assert_eq!(settled[0].body, settled[1].body);
+        assert_eq!(
+            settled.map(|r| r.generation),
+            later.map(|r| r.generation),
+            "they keep changing it"
+        );
+    }
+
+    /// The promise file and the note reach the second copy in either order, either the older.
+    #[test]
+    fn a_promise_that_comes_by_file_and_by_note_is_one_promise() {
+        let mut stepped = asked(T0 + SECOND);
+        stepped["steps"][0]["done"] = json!("booked");
+        let kept = json!({"status": "kept", "updatedAtMs": T0 + SECOND});
+        for newer in [stepped, kept] {
+            for (file_first, file_newer) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let w = World::new();
+                w.bundle("air");
+                let (a, b, from) = (w.start("mini"), w.start("studio"), w.start("air"));
+                let older = asked(T0);
+                let (file, note) = if file_newer {
+                    (&newer, &older)
+                } else {
+                    (&older, &newer)
+                };
+                from.store.put_record(OUT, "shuttle", file).unwrap();
+                ouro_arc::export_snapshots(&from.store, &w.root("air")).unwrap();
+                a.store.put_record(OUT, "shuttle", note).unwrap();
+                let bring_file = || {
+                    let to = w.root("studio").join(PROMISE_FILE);
+                    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                    std::fs::copy(w.root("air").join(PROMISE_FILE), to).unwrap();
+                    ouro_arc::rebuild_from_snapshots(&w.root("studio"), &b.store).unwrap();
+                };
+                if file_first {
+                    bring_file();
+                    exchange(&w, &a, &b);
+                } else {
+                    exchange(&w, &a, &b);
+                    bring_file();
+                }
+                b.store
+                    .put_record(OUT, "made-here", &asked(w.clock.now_ms()))
+                    .unwrap();
+                exchange(&w, &b, &a);
+                for copy in [&a, &b] {
+                    let all = copy.store.list(OUT).unwrap();
+                    assert_eq!(all.len(), 2, "{all:?}");
+                    let body = &all.iter().find(|r| r.id == "shuttle").unwrap().body;
+                    assert_eq!(
+                        *body, newer,
+                        "file first: {file_first}, file newer: {file_newer}, on {}",
+                        copy.machine
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_restarted_copy_still_says_whom_it_sent_to() {
+        // It restarts, it is rebuilt with an empty store, or it was alone when it sent.
+        for case in ["restarted", "rebuilt", "alone"] {
+            let w = World::new();
+            let heard = Arc::new(Heard::default());
+            let a = w.start("mini");
+            let _guests = w.connect(&a, Capabilities::default(), heard.clone());
+            let mut second = None;
+            if case == "alone" {
+                a.copies.beat();
+            } else {
+                let b = w.start("studio");
+                exchange(&w, &a, &b);
+                second = Some(b);
+            }
+            for n in 1..=5 {
+                let to = format!("guest-{n:02}");
+                send_from(&a, "imessage:requester", &to, "Shuttle at four").unwrap();
+            }
+            send_from(&a, "teams:guest-06", "guest-06", "Here you go").unwrap();
+            if case != "alone" {
+                a.copies.beat();
+            }
+            drop(a);
+            let a = if case == "rebuilt" {
+                w.bundle("replacement");
+                w.start_as("replacement", "mini", "replacement-host")
+            } else {
+                w.start("mini")
+            };
+            let b = second.unwrap_or_else(|| w.start("studio"));
+            exchange(&w, &a, &b);
+            drop(a);
+            w.pass(5 * MINUTE, &[&b]);
+            let shown = context(&b, "imessage:requester", "asker", Trust::Family, false);
+            for n in 1..=5 {
+                assert!(
+                    shown.contains(&format!("teams guest-{n:02}: sent, with a receipt")),
+                    "{case}: {shown}"
+                );
+            }
+            // A plain answer in its own chat isn't among them.
+            let there = context(&b, "teams:guest-06", "asker", Trust::Family, false);
+            assert!(!there.contains("Sent from this chat"), "{case}: {there}");
+        }
+    }
+
+    #[test]
+    fn only_the_same_words_another_copy_sent_are_pointed_out() {
+        let (_w, a, b, heard, _senses) = guests();
+        send_from(&a, "imessage:requester", "guest-01", "Shuttle at four").unwrap();
+        a.copies.beat();
+        b.copies.beat();
+        send_from(&b, "imessage:requester", "guest-01", "Bring a coat").unwrap();
+        let again = send_from(&b, "imessage:requester", "guest-01", "Shuttle at four");
+        assert!(again.unwrap_err().contains("already sent this"));
+        assert_eq!(heard.0.lock().unwrap().len(), 2);
+        send_from(&b, "imessage:requester", "guest-01", "Shuttle at four").unwrap();
+        assert_eq!(heard.0.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_long_gone_copy_with_another_key_does_not_hold_the_others_back() {
+        let w = World::new();
+        // A note from a machine gone for eight days, sealed with a key no copy has now.
+        unreadable_note(&w, "gone", T0 - 8 * 24 * 60 * MINUTE);
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        exchange(&w, &a, &b);
+        assert!(b.copies.promises_current());
+    }
+
+    #[test]
+    fn a_copy_that_cannot_open_its_own_last_note_still_tells_the_others_it_is_there() {
+        let w = World::new();
+        unreadable_note(&w, "mini", T0);
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        a.store.put_record(OUT, "van", &asked(T0)).unwrap();
+        exchange(&w, &a, &b);
+        assert!(!b.copies.alone());
+        assert!(b.store.get_record(OUT, "van").unwrap().is_some());
+        assert!(a.copies.promises_current() && b.copies.promises_current());
+    }
+
+    #[test]
+    fn a_promise_that_cannot_be_taken_in_holds_no_other_back() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        for id in ["another", "van"] {
+            a.store.put_record(OUT, id, &asked(T0)).unwrap();
+        }
+        let odd = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini")))
+            .unwrap()
+            .execute(
+                "UPDATE obligations SET id = '../odd' WHERE id = 'another'",
+                [],
+            );
+        assert_eq!(odd.unwrap(), 1);
+        a.copies.beat();
+        // Its first look at the notes finds the odd one.
+        exchange(&w, &b, &a);
+        assert!(!a.copies.alone(), "it never published");
+        assert!(b.store.get_record(OUT, "van").unwrap().is_some());
+        assert_eq!(b.store.list(OUT).unwrap().len(), 1);
+        assert!(!b.copies.promises_current());
+    }
+
+    #[test]
+    fn a_send_through_another_machine_is_told_before_it_goes_and_then_how_it_went() {
+        let w = World::new();
+        w.bundle("air");
+        let (a, b, c) = (w.start("mini"), w.start("studio"), w.start("air"));
+        let heard = Arc::new(Heard::default());
+        let _guests = w.connect(&b, Capabilities::default(), heard.clone());
+        let up = [&a, &b, &c];
+        w.pass(MINUTE, &up);
+        let at = c.daemon.canonical_session("imessage:requester");
+        let shown = || c.copies.sends_from(&[&at]).unwrap_or_default();
+        std::thread::scope(|s| {
+            let send = |to: &'static str| {
+                let a = &a;
+                s.spawn(move || send_from(a, "imessage:requester", to, "Shuttle at four"))
+            };
+            let first = send("guest-01");
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while !shown().contains("teams guest-01: going out on mini now") {
+                assert!(std::time::Instant::now() < until, "{}", shown());
+                c.copies.beat();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(heard.0.lock().unwrap().is_empty());
+            while !first.is_finished() {
+                assert!(std::time::Instant::now() < until, "it still waits");
+                w.clock.advance(SECOND);
+                b.copies.make_calls();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            first.join().unwrap().unwrap();
+        });
+        exchange(&w, &a, &c);
+        let said = shown();
+        assert!(
+            said.contains("teams guest-01: sent, with a receipt"),
+            "{said}"
+        );
+        assert_eq!(*heard.0.lock().unwrap(), ["guest-01"]);
+    }
+
+    #[test]
+    fn a_message_a_running_turn_was_given_to_say_is_in_the_notes() {
+        let (w, first, second, teams) = teams_on_the_first();
+        let hangs = w.hang_next();
+        assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while first.asked("question one") == 0 {
+            assert!(std::time::Instant::now() < until, "the turn never began");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let handed = send_from(&first, "imessage:requester", "a:chat", "ready").unwrap();
+        assert_eq!(handed["handed"], true, "{handed}");
+        exchange(&w, &first, &second);
+        let shown = context(&second, "imessage:requester", "asker", Trust::Family, false);
+        assert!(
+            shown.contains("teams a:chat: going out on mini now"),
+            "{shown}"
+        );
+        hangs.store(false, SeqCst);
+    }
+
+    #[test]
+    fn a_plain_answer_in_the_chat_that_asked_waits_for_no_note() {
+        let (w, a, _b, heard, _senses) = guests();
+        let remote = w.dir.path().join("remote.git");
+        let note = || {
+            let mut git = Command::new("git");
+            git.arg("--git-dir").arg(&remote);
+            let out = git
+                .args(["rev-parse", "refs/ouro/copies/mini"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let before = note();
+        send_from(&a, "teams:guest-01", "guest-01", "Here you go").unwrap();
+        assert_eq!(note(), before);
+        send_from(&a, "teams:guest-01", "guest-02", "Shuttle at four").unwrap();
+        assert_ne!(note(), before);
+        assert_eq!(*heard.0.lock().unwrap(), ["guest-01", "guest-02"]);
+    }
+
+    #[test]
+    fn a_send_whose_note_cannot_get_out_goes_anyway_and_says_so() {
+        let (w, a, _b, heard, _senses) = guests();
+        let hook = refusing(&w, "copies");
+        let sent = send_from(&a, "imessage:requester", "guest-01", "Shuttle at four").unwrap();
+        let said = sent["other_copies"].as_str().unwrap_or_default();
+        assert!(said.contains("don't know of this send"), "{sent}");
+        assert_eq!(*heard.0.lock().unwrap(), ["guest-01"]);
+        std::fs::remove_file(hook).unwrap();
+    }
+
+    #[test]
+    fn the_newer_step_wins() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let mut body = asked(T0);
+        b.store.put_record(OUT, "van", &body).unwrap();
+        body["steps"][0]["done"] = json!("reserved");
+        body["updatedAtMs"] = json!(T0 + SECOND);
+        a.store.put_record(OUT, "van", &body).unwrap();
+        exchange(&w, &b, &a);
+        assert_eq!(b.store.get_record(OUT, "van").unwrap().unwrap().body, body);
+        assert_eq!(a.store.get_record(OUT, "van").unwrap().unwrap().body, body);
+    }
+
+    #[test]
+    fn a_mac_off_for_two_days_says_its_promises_may_be_old_until_it_catches_up() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        a.store.put_record(OUT, "private", &asked(T0)).unwrap();
+        exchange(&w, &a, &b);
+        assert!(sees(&b, "imessage:family", "other", Trust::Family, false));
+        assert!(!sees(
+            &b,
+            "imessage:guest",
+            "other",
+            Trust::Acquaintance,
+            false
+        ));
+        assert!(!sees(&b, "imessage:group", "asker", Trust::Family, true));
+        w.clock.advance(48 * 60 * MINUTE);
+        assert!(!b.copies.promises_current());
+        let cold = context(&b, "imessage:cold", "other", Trust::Family, false);
+        assert!(cold.contains("violet shuttle"), "{cold}");
+        assert!(cold.contains("these promises may be out of date"), "{cold}");
+        assert!(sees(
+            &b,
+            "imessage:own",
+            "asker",
+            Trust::Acquaintance,
+            false
+        ));
+        let ended = json!({"status":"kept","updatedAtMs":T0 + MINUTE});
+        a.store.cas_update(OUT, "private", 1, &ended).unwrap();
+        exchange(&w, &a, &b);
+        assert!(b.copies.promises_current());
+        let warm = context(&b, "imessage:warm", "other", Trust::Family, false);
+        assert!(!warm.contains("violet shuttle"), "{warm}");
+        assert!(!warm.contains("may be out of date"), "{warm}");
+    }
+
+    #[test]
+    fn a_closed_promise_stays_closed() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let kept = json!({"status":"kept","updatedAtMs":T0 + SECOND});
+        a.store.put_record(OUT, "van", &kept).unwrap();
+        b.store.put_record(OUT, "van", &asked(T0)).unwrap();
+        exchange(&w, &a, &b);
+        assert_eq!(b.store.get_record(OUT, "van").unwrap().unwrap().body, kept);
+        a.store.delete_record(OUT, "van", 1).unwrap();
+        w.bundle("stale");
+        let stale = w.start("stale");
+        stale.store.put_record(OUT, "van", &asked(T0)).unwrap();
+        exchange(&w, &a, &stale);
+        exchange(&w, &b, &stale);
+        for c in [&a, &b, &stale] {
+            assert!(c.store.get_record(OUT, "van").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn an_ignored_promise_survives_a_missed_first_note_a_gap_and_a_rebuild() {
+        let w = World::new();
+        std::fs::write(
+            w.root("mini").join(".gitignore"),
+            "state/\narc/obligations/\n",
+        )
+        .unwrap();
+        let a = w.start("mini");
+        let old = asked(T0 - 48 * 60 * MINUTE);
+        a.store.put_record(OUT, "old", &old).unwrap();
+        a.copies.beat();
+        w.clock.advance(30 * SECOND);
+        a.copies.beat();
+        let b = w.start("studio");
+        b.copies.beat();
+        assert_eq!(b.store.get_record(OUT, "old").unwrap().unwrap().body, old);
+        let kept = json!({"status":"kept","updatedAtMs":w.clock.now_ms()});
+        a.store.cas_update(OUT, "old", 1, &kept).unwrap();
+        a.copies.beat();
+        w.clock.advance(48 * 60 * MINUTE);
+        a.copies.beat();
+        w.clock.advance(30 * SECOND);
+        a.copies.beat();
+        b.copies.beat();
+        assert_eq!(b.store.get_record(OUT, "old").unwrap().unwrap().body, kept);
+        w.bundle("replacement");
+        let rebuilt = w.start_as("replacement", "mini", "replacement-host");
+        rebuilt.copies.beat();
+        assert_eq!(
+            rebuilt.store.get_record(OUT, "old").unwrap().unwrap().body,
+            kept
+        );
+    }
 }
 
 #[test]
@@ -1589,7 +2529,7 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
 /// How many notes `machine`'s own repository of them holds.
 fn notes_kept(w: &World, machine: &str) -> usize {
     let out = Command::new("git")
-        .arg("-C")
+        .arg("--git-dir")
         .arg(w.root(machine).join("state/copies.git"))
         .args(["cat-file", "--batch-all-objects"])
         .arg("--batch-check=%(objecttype)")
@@ -1603,7 +2543,7 @@ fn notes_kept(w: &World, machine: &str) -> usize {
 #[test]
 fn a_copy_whose_bundle_is_a_partial_clone_drops_old_notes_but_not_right_after_it_starts() {
     let w = World::new();
-    git(
+    git_bare(
         &w.dir.path().join("remote.git"),
         &["config", "uploadpack.allowFilter", "true"],
     );
@@ -1614,7 +2554,7 @@ fn a_copy_whose_bundle_is_a_partial_clone_drops_old_notes_but_not_right_after_it
     w.pass(2 * MINUTE, &[&first, &other]);
     // What an earlier build left: packs marked as a partial clone's.
     let repo = w.root("mini").join("state/copies.git");
-    git(&repo, &["repack", "-adq"]);
+    git_bare(&repo, &["repack", "-adq"]);
     let packs = std::fs::read_dir(repo.join("objects/pack")).unwrap();
     for pack in packs.map(|f| f.unwrap().path()) {
         if pack.extension().is_some_and(|e| e == "pack") {
@@ -4153,10 +5093,12 @@ fn a_message_goes_out_once_through_the_copy_that_has_the_sense() {
     }
     // Nothing is left behind on the remote.
     let left = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
         .args(["for-each-ref", "refs/ouro/calls", "refs/ouro/answers"])
-        .current_dir(w.dir.path().join("remote.git"))
         .output()
         .unwrap();
+    assert!(left.status.success(), "git for-each-ref: {left:?}");
     assert_eq!(String::from_utf8_lossy(&left.stdout), "");
 }
 
@@ -4170,12 +5112,10 @@ fn a_sender_that_restarts_while_it_waits_gets_the_answer_to_the_call_it_left() {
     assert!(!waiting.join().unwrap().unwrap_err().never_sent);
     // It died, so it never took its call back.
     let (commit, at) = left.split_once(' ').unwrap();
-    let put_back = Command::new("git")
-        .args(["update-ref", at, commit])
-        .current_dir(w.dir.path().join("remote.git"))
-        .status()
-        .unwrap();
-    assert!(put_back.success());
+    git_bare(
+        &w.dir.path().join("remote.git"),
+        &["update-ref", at, commit],
+    );
     first.copies.make_calls();
     assert_eq!(sent_by(&teams), 1);
     // Another daemon on the same database sends the same words under another key.
@@ -4518,11 +5458,13 @@ fn move_dir(from: &std::path::Path, to: &std::path::Path) {
 /// What the remote has of calls left for other machines.
 fn calls_left(w: &World) -> String {
     let left = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
         .args(["for-each-ref", "--format=%(objectname) %(refname)"])
         .arg("refs/ouro/calls")
-        .current_dir(w.dir.path().join("remote.git"))
         .output()
         .unwrap();
+    assert!(left.status.success(), "git for-each-ref: {left:?}");
     String::from_utf8(left.stdout).unwrap().trim().to_string()
 }
 
@@ -4570,11 +5512,10 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     std::fs::remove_file(&hook).unwrap();
     // It never got to take its call back.
     let (commit, at) = left.split_once(' ').unwrap();
-    let put_back = Command::new("git")
-        .args(["update-ref", at, commit])
-        .current_dir(w.dir.path().join("remote.git"))
-        .status();
-    assert!(put_back.unwrap().success());
+    git_bare(
+        &w.dir.path().join("remote.git"),
+        &["update-ref", at, commit],
+    );
     teams.sense.shutdown();
     until_teams_is_gone(&first);
     for machine in ["air", "pro"] {
@@ -4792,12 +5733,19 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
 /// The result of `tool` called on `daemon` from a Family turn.
 #[cfg(unix)]
 fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
-    let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
-    req.trust = Trust::Family;
     // Named here, for Windows builds none of this.
     use std::sync::atomic::AtomicUsize;
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, SeqCst)));
+    let key = format!("call-{}", CALLS.fetch_add(1, SeqCst));
+    tool_for(daemon, &key, tool, input)
+}
+
+/// [`tool_by`], in the turn that answers message `key`.
+#[cfg(unix)]
+fn tool_for(daemon: &Arc<Daemon>, key: &str, tool: &str, input: &Value) -> Result<Value, String> {
+    let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some(key.into());
     daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
     let store = daemon.arc_store().unwrap();
     let session = daemon.canonical_session("cli");
@@ -5331,6 +6279,89 @@ fn a_message_whose_receipt_was_lost_goes_out_once_though_its_line_is_reworded() 
     assert_eq!(*teams.sent.lock().unwrap(), ["ready"]);
 }
 
+/// The machine that asked dies before it hears that its message went out. The one that takes over
+/// its turn makes the same call, and must get the receipt: told to make the call again, it would
+/// make a new one, which finds none.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_takes_over_a_turn_gets_the_receipt_of_what_it_had_sent_elsewhere() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let send = |copy: &Copy, key: &'static str| {
+        let daemon = Arc::clone(&copy.daemon);
+        let input = json!({"sense": "teams", "conversation_id": "guest-01", "text": "ready"});
+        std::thread::spawn(move || tool_for(&daemon, key, "send_message", &input))
+    };
+    let hook = refusing(&w, "answers");
+    let lost = send(&second, "message-1");
+    let left = until_left(&w);
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while sent_by(&teams) == 0 {
+        assert!(std::time::Instant::now() < until, "it never went out");
+        first.copies.make_calls();
+    }
+    until_sent(&w, &[&second], lost).unwrap_err();
+    drop(second);
+    std::fs::remove_file(&hook).unwrap();
+    // It never got to take its call back.
+    let (commit, at) = left.split_once(' ').unwrap();
+    git_bare(
+        &w.dir.path().join("remote.git"),
+        &["update-ref", at, commit],
+    );
+    w.bundle("air");
+    let third = w.start("air");
+    let up = [&first, &third];
+    w.pass(MINUTE, &up);
+    // Another message there is another call, and is told of the first.
+    let said = until_sent(&w, &up, send(&third, "message-2")).unwrap_err();
+    assert!(said.contains("not sent yet: your copy on studio"), "{said}");
+    // The remote is out of reach when it first looks.
+    let (remote, away) = (
+        w.dir.path().join("remote.git"),
+        w.dir.path().join("away.git"),
+    );
+    move_dir(&remote, &away);
+    let again = send(&third, "message-1");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!again.is_finished(), "{:?}", again.join());
+    move_dir(&away, &remote);
+    let receipt = until_sent(&w, &up, again).unwrap();
+    assert_eq!(
+        (&receipt["delivered"], &receipt["via"]),
+        (&json!(true), &json!("mini"))
+    );
+    assert_eq!(*teams.sent.lock().unwrap(), ["ready"]);
+}
+
+/// A machine sends to a guest itself and dies. The one that takes over its turn has to go through
+/// a third, where nothing knows of that send.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_takes_over_a_turn_is_told_of_what_it_had_sent_directly() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let teams = w.teams_on(&first);
+    w.pass(MINUTE, &[&first, &second]);
+    let send = |copy: &Copy| {
+        let daemon = Arc::clone(&copy.daemon);
+        let input = json!({"sense": "teams", "conversation_id": "guest-01", "text": "ready"});
+        std::thread::spawn(move || tool_for(&daemon, "message-1", "send_message", &input))
+    };
+    until_sent(&w, &[&first, &second], send(&first)).unwrap();
+    w.pass(MINUTE, &[&first, &second]);
+    assert_eq!(sent_by(&teams), 1);
+    teams.sense.shutdown();
+    drop(first);
+    let there = w.teams_on(&second);
+    w.bundle("air");
+    let third = w.start("air");
+    let up = [&second, &third];
+    w.pass(MINUTE, &up);
+    let said = until_sent(&w, &up, send(&third)).unwrap_err();
+    assert!(said.contains("already sent this"), "{said}");
+    assert_eq!(sent_by(&there), 0);
+}
+
 /// `send_message` with two files from `from`, on a thread of its own.
 #[cfg(unix)]
 fn sending_files(w: &World, from: &Copy) -> JoinHandle<Result<Value, String>> {
@@ -5350,11 +6381,13 @@ fn sending_files(w: &World, from: &Copy) -> JoinHandle<Result<Value, String>> {
 #[cfg(unix)]
 fn left_of_calls(w: &World) -> String {
     let left = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
         .args(["for-each-ref", "refs/ouro/calls", "refs/ouro/answers"])
         .arg("refs/ouro/files")
-        .current_dir(w.dir.path().join("remote.git"))
         .output()
         .unwrap();
+    assert!(left.status.success(), "git for-each-ref: {left:?}");
     String::from_utf8(left.stdout).unwrap()
 }
 
@@ -6670,11 +7703,7 @@ mod only_one_has {
         };
         let files = &call.replace("calls", "files");
         let put = |at: &str| {
-            let put = Command::new("git")
-                .args(["update-ref", at, sha])
-                .current_dir(w.dir.path().join("remote.git"))
-                .status();
-            assert!(put.unwrap().success());
+            git_bare(&w.dir.path().join("remote.git"), &["update-ref", at, sha]);
         };
         // What an answer cut short by a restart left is replaced, never taken for this one's.
         put(files);
