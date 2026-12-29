@@ -71,7 +71,7 @@ impl Part {
         &self,
         delivery: &Delivery<'_>,
         since: u64,
-        until: u64,
+        until: Option<u64>,
         deadline: Instant,
     ) -> Result<Value, RpcError> {
         Sought {
@@ -93,7 +93,7 @@ impl Part {
         until: u64,
         deadline: Instant,
     ) -> Result<String, RpcError> {
-        let row = self.matching_row(delivery, since, until, deadline)?;
+        let row = self.matching_row(delivery, since, Some(until), deadline)?;
         row["guid"]
             .as_str()
             .filter(|_| row["error"] == 0 && row["isSent"] == true)
@@ -477,7 +477,7 @@ impl Delivery<'_> {
         until: u64,
         deadline: Instant,
     ) -> Option<String> {
-        let row = part.matching_row(self, since, until, deadline).ok()?;
+        let row = part.matching_row(self, since, None, deadline).ok()?;
         let why = verdict_of(&row)?.err()?;
         let contested = self.contested(row["guid"].as_str()?, identity, since, until);
         contested.is_ok_and(|contested| !contested).then_some(why)

@@ -1152,9 +1152,15 @@ fn no_delivery_evidence(message: &Value) -> bool {
     ["dateDelivered", "dateRead"]
         .iter()
         .all(|&k| message[k].is_null())
-        && ["isSent", "isDelivered", "isRead"]
-            .iter()
-            .all(|&k| message[k].is_null() || message[k] == false)
+        && [
+            "isSent",
+            "isDelivered",
+            "isRead",
+            "wasDeliveredQuietly",
+            "didNotifyRecipient",
+        ]
+        .iter()
+        .all(|&k| message[k].is_null() || message[k] == false)
 }
 
 fn handle_json_response(
