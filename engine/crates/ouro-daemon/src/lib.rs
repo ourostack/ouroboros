@@ -3093,25 +3093,10 @@ impl Daemon {
         trust: Trust,
         call: &ouro_core::ToolCall,
     ) -> Result<ouro_core::ToolOutcome> {
-        let tools = self.live_tools(self.ensure_state()?);
-        let desc = tools
-            .descriptors()
-            .into_iter()
-            .find(|d| d.name == call.name);
-        let decision = self
-            .policy
-            .evaluate(desc.as_ref(), call, trust, self.clock.now_ms());
-        let refused = match decision {
-            ouro_core::policy::PolicyDecision::Allow => None,
-            ouro_core::policy::PolicyDecision::RequireApproval => Some(format!(
-                "`{}` needs approval, and no one is here to give it",
-                call.name
-            )),
-            ouro_core::policy::PolicyDecision::Deny(why) => Some(why),
-        };
-        if let Some(why) = refused {
+        if let Some(why) = self.refuses_unattended(trust, call)? {
             return Ok(ouro_core::ToolOutcome::error(why));
         }
+        let tools = self.live_tools(self.ensure_state()?);
         let ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
             session_id: session.into(),
@@ -3121,6 +3106,30 @@ impl Daemon {
             action_key: None,
         };
         Ok(tools.execute(call, &ctx))
+    }
+
+    /// Why the policy won't let `call` run with no one here, if it won't.
+    pub(crate) fn refuses_unattended(
+        &self,
+        trust: Trust,
+        call: &ouro_core::ToolCall,
+    ) -> Result<Option<String>> {
+        let desc = self
+            .live_tools(self.ensure_state()?)
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == call.name);
+        let now_ms = self.clock.now_ms();
+        Ok(
+            match self.policy.evaluate(desc.as_ref(), call, trust, now_ms) {
+                ouro_core::policy::PolicyDecision::Allow => None,
+                ouro_core::policy::PolicyDecision::RequireApproval => Some(format!(
+                    "`{}` needs approval, and no one is here to give it",
+                    call.name
+                )),
+                ouro_core::policy::PolicyDecision::Deny(why) => Some(why),
+            },
+        )
     }
 
     /// Makes a call another of the agent's machines left for this one. The policy there let it

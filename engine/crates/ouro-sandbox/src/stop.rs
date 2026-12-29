@@ -67,7 +67,7 @@ fn note(pid: u32, container: Option<&ContainerHandle>) -> Option<PathBuf> {
     let command = json!({
         "owner": owner,
         "pid": pid,
-        "start": procinfo::inspect(pid).map_or(0, |p| p.start_token),
+        "start": procinfo::inspect(pid).ok().flatten().map_or(0, |p| p.start_token),
         "container": container.map(|c| json!({"runtime": c.runtime, "name": c.name})),
     });
     std::fs::write(&path, command.to_string()).ok()?;
@@ -157,7 +157,8 @@ fn start_noted(
 }
 
 /// Kills each foreground command written down in `dir` whose owner `gone` says has ended, and
-/// answers how many still ran. A process is killed only while it is the very one written down;
+/// answers how many still ran. A process is killed only while it is the very one written down; one
+/// that can't be looked at now stays written down for the next call.
 /// Windows ends foreground jobs when their owner dies; it never relies on a saved pid.
 pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
     let mut stopped = 0;
@@ -170,13 +171,14 @@ pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
             continue;
         }
         let pid = command["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
-        let same = |pid: &u32| {
-            procinfo::inspect(*pid)
-                .is_some_and(|p| p.start_token != 0 && command["start"] == p.start_token)
-        };
-        if let Some(pid) = pid.filter(same) {
-            procinfo::kill_group(pid);
-            stopped += 1;
+        if let Some(pid) = pid {
+            let Ok(found) = procinfo::inspect(pid) else {
+                continue;
+            };
+            if found.is_some_and(|p| p.start_token != 0 && command["start"] == p.start_token) {
+                procinfo::kill_group(pid);
+                stopped += 1;
+            }
         }
         if let Ok(runtime) = serde_json::from_value(command["container"]["runtime"].clone())
             && let Some(name) = command["container"]["name"].as_str()
