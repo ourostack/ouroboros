@@ -114,6 +114,7 @@ pub(crate) fn who_can_reach(policy: &PolicyEngine) -> Value {
             session_id: String::new(),
             trust,
             approved: false,
+            granted: false,
             subagent_depth: 0,
             action_key: None,
         };
