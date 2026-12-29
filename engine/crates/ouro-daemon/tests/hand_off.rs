@@ -5,6 +5,7 @@ use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
+use ouro_core::waiting::LOOK_AGAIN;
 use ouro_core::{Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, Role, Trust};
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
@@ -32,6 +33,9 @@ struct World {
 fn model(job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static) -> Arc<ScriptedModel> {
     ScriptedModel::new(move |_, request| {
         let prompt = newest_prompt(request);
+        if prompt.contains(LOOK_AGAIN) {
+            return Ok(say("NO_REPLY"));
+        }
         let Some((_, told)) = prompt.split_once("[Scheduled Task: A job you handed off") else {
             return job(&prompt, request);
         };
@@ -667,7 +671,9 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
         let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
         let req = text_from_nora(sense, trust, "hello");
         w.daemon.run_turn_arc(&req, model).unwrap();
-        let request = w.model.requests().pop().unwrap();
+        let mut requests = w.model.requests().into_iter();
+        let request = requests.rfind(|r| !newest_prompt(r).contains(LOOK_AGAIN));
+        let request = request.unwrap();
         let told = newest_prompt(&request).contains("start it with hand_off");
         let tools: Vec<String> = request.tools.into_iter().map(|t| t.name).collect();
         (tools, told)
@@ -703,6 +709,7 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
                 "fetch_url",
                 "job_status",
                 "job_kill",
+                "set_effort",
             ] {
                 assert!(tools.iter().any(|t| t == name), "{sense}: {name}");
             }
@@ -775,6 +782,9 @@ fn a_text_during_a_long_job_is_answered_by_the_chats_own_turn() {
     let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
     let first = w.daemon.run_turn_arc(&req, model).unwrap();
     assert_eq!(first.text, "On it.");
+    let look = newest_prompt(w.model.requests().last().unwrap());
+    let done = "isn't finished, handed off or saved";
+    assert!(look.contains(LOOK_AGAIN) && look.contains(done), "{look}");
     assert!(!ran.exists(), "the chat did the work itself");
     assert!(answered.get().is_none());
     w.settle();

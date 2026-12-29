@@ -968,9 +968,17 @@ fn check_group_approval(family_only: bool) {
         .unwrap()
         .with_clock(clock)
         .with_extra_tools(Arc::new(SendMoney));
-    daemon
-        .decide_approval(&answer, None, turn.lane, &model)
-        .unwrap();
+    // The answer comes from a chat that shows who waits, and doesn't say that it is a group.
+    let mut decided = TurnRequest::new("chat:orchard-group", "");
+    decided.trust = Trust::Family;
+    decided.reply_to = Some(ReplyTo {
+        sense: "imessage".into(),
+        conversation_id: "orchard-group".into(),
+        message_id: None,
+        in_reply_to: None,
+    });
+    daemon.resume(&decided, &answer, &model).unwrap();
+    assert_eq!(model.requests().len(), 1, "no second look in a group");
     let messages = &model.requests()[0].messages;
     let sent = serde_json::to_string(messages).unwrap();
     assert!(messages.iter().all(|m| m.group_all_family.is_none()));

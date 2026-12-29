@@ -191,10 +191,12 @@ fn own_words(message: &Message) -> String {
 }
 
 /// The first step looks options up and books one; every later step answers with the last
-/// words it was given.
+/// words it was given, and adds nothing on a second look.
 fn trip_model() -> Arc<ScriptedModel> {
     Arc::new(ScriptedModel::new(Box::new(|req, call| {
-        Ok(if call == 0 {
+        Ok(if second_look(req) {
+            says("NO_REPLY")
+        } else if call == 0 {
             vec![
                 ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
                 ModelEvent::Block(ouro_core::ContentBlock::tool_use("t2", "book", json!({}))),
@@ -552,7 +554,7 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
         rest,
         "you have not written to them yet this turn.]\njust compare prices, don't book"
     );
-    assert_eq!(w.model.call_count(), 2);
+    assert_eq!(w.model.call_count(), 3);
     assert_eq!(w.tools.ran(), vec!["lookup".to_string()]);
     assert!(engine_saw(&w.daemon, "turn_steered"));
     assert!(engine_saw(&w.daemon, "tool_calls_preempted"));
@@ -1486,7 +1488,7 @@ fn after_a_handed_train_line(steps: Vec<Vec<ModelEvent>>) -> (Vec<String>, Vec<S
                 ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
                 ModelEvent::Stop(StopReason::ToolUse),
             ],
-            Some(step) => steps[step].clone(),
+            Some(step) => steps.get(step).cloned().unwrap_or(says("NO_REPLY")),
         })
     }));
     let w = SenseWorld::with(Arc::new(model), Arc::new(SystemClock));
@@ -1512,6 +1514,11 @@ fn after_a_handed_train_line(steps: Vec<Vec<ModelEvent>>) -> (Vec<String>, Vec<S
     (got, store.list_scheduled_tasks().unwrap())
 }
 
+/// Whether `request` shows the person's words again before the turn ends.
+fn second_look(request: &ouro_core::ModelRequest) -> bool {
+    asked(request).contains(ouro_core::waiting::LOOK_AGAIN)
+}
+
 fn says(text: &str) -> Vec<ModelEvent> {
     vec![
         ModelEvent::TextDelta(text.into()),
@@ -1535,8 +1542,10 @@ fn a_handed_line_an_ordinary_reply_leaves_out_wakes_the_agent() {
 
 fn omitted_lines(chats: &[&str]) -> SenseWorld {
     let busy = chats.len();
-    let model = ScriptedModel::new(Box::new(move |_, call| {
-        Ok(if call < busy {
+    let model = ScriptedModel::new(Box::new(move |req, call| {
+        Ok(if second_look(req) {
+            says("NO_REPLY")
+        } else if call < busy {
             vec![
                 ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
                 ModelEvent::Stop(StopReason::ToolUse),
@@ -1619,7 +1628,8 @@ fn six_omitted_lines_wake_once_even_after_restart() {
     }
     assert_eq!(store.list_scheduled_tasks().unwrap().len(), 1);
     assert_eq!(w.outbox.sent().len(), 1);
-    assert_eq!(w.model.call_count(), 2);
+    // The step, the reply and the second look before it goes out.
+    assert_eq!(w.model.call_count(), 3);
     plugin.shutdown();
     host.shutdown();
 }
@@ -1785,6 +1795,9 @@ fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
     let send = json!({"sense": "imessage", "conversation_id": SAM_CHAT, "text": table});
     for (tool, input, wakes) in [("send_message", send, 1), ("book", json!({}), 0)] {
         let model = ScriptedModel::new(Box::new(move |request, call| {
+            if second_look(request) {
+                return Ok(says("NO_REPLY"));
+            }
             let retried = asked(request).contains("You were cut off");
             let (id, name, input) = match call {
                 // A turn that wrote with `send_message` ends with `rest`.
@@ -1825,7 +1838,8 @@ fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
             w.host.poll_outage_replays();
             assert!(w.host.wait_idle(WAIT));
         }
-        let retry = w.model.requests().pop().unwrap();
+        let mut requests = w.model.requests().into_iter();
+        let retry = requests.rfind(|r| !second_look(r)).unwrap();
         let read = serde_json::to_string(&retry).unwrap();
         assert!(read.contains(TRAIN), "{tool}: {read}");
         let ask = asked(&retry);

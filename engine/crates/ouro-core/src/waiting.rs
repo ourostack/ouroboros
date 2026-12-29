@@ -7,6 +7,10 @@
 //! A turn has one voice in the chat it answers: its final text, or, once it has written there
 //! with `send_message`, only that. The turn loop then hands a final text back once
 //! ([`NOT_SENT`]), so an answer written there is sent rather than lost.
+//!
+//! Before such a turn ends, it is shown what the person wrote once more ([`Waiting::look_again`]),
+//! so a question or an ask it passed over is still caught. What it already wrote goes out whatever
+//! comes of that ([`held_reply`](crate::turn::held_reply)).
 
 use crate::exec::ToolCall;
 use serde::{Deserialize, Serialize};
@@ -14,6 +18,9 @@ use serde::{Deserialize, Serialize};
 /// What the model is told when it ends with text in a chat it already wrote to with
 /// `send_message`.
 pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_message this turn, so only send_message reaches it. If that text says anything they don't have yet, send that part, then call rest.]";
+
+/// How [`Waiting::look_again`] starts.
+pub const LOOK_AGAIN: &str = "[Before this turn ends, read once more what ";
 
 /// What the session of a turn that answers beside a chat's busy one adds to the chat's own.
 pub const BESIDE: &str = "#side";
@@ -33,6 +40,9 @@ pub struct Waiting {
     pub streams: bool,
     /// Whether an earlier attempt of the turn already wrote there with `send_message`.
     pub wrote: bool,
+    /// Whether they are a guest, whose turn keeps an ask with `schedule_task`: it has no
+    /// `track_promise`.
+    pub guest: bool,
 }
 
 /// How long the person has waited, and when the agent last wrote to them. Kept with the turn's
@@ -115,11 +125,51 @@ impl Waiting {
             "[{who} has waited {waited} for your reply; {last}{voice}.]"
         ))
     }
+
+    /// What the model reads as the turn would end: `theirs`, what they wrote. `replied` is whether
+    /// its own text is their reply, `wrote` whether `send_message` was, and `streamed` whether they
+    /// saw text it wrote on the way.
+    pub fn look_again(
+        &self,
+        theirs: &[String],
+        replied: bool,
+        wrote: bool,
+        streamed: bool,
+    ) -> Option<String> {
+        let who = self.who.as_ref().filter(|_| !theirs.is_empty())?;
+        let (went, how) = if wrote {
+            (
+                "What you sent with send_message has gone.",
+                "send only that answer with send_message",
+            )
+        } else if replied {
+            (
+                "Your reply goes out as you wrote it, with anything you write now under it.",
+                "write only that answer",
+            )
+        } else if streamed {
+            ("They have what you wrote so far.", "write only that answer")
+        } else {
+            ("You have not replied.", "write only that answer")
+        };
+        let keep = if self.guest {
+            "schedule_task a check on it, with their words in it"
+        } else {
+            "save it with track_promise in their words"
+        };
+        Some(format!(
+            "{LOOK_AGAIN}{who} wrote:\n- \"{}\"\n{went} If a question there has no answer yet, {how}. If there is something for you to do or see to that isn't finished, handed off or saved, start it with hand_off if it can be done now, or {keep}. Thinking aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, call rest.]",
+            theirs.join("\"\n- \"")
+        ))
+    }
 }
 
-/// Whether `text` is a line [`Waiting::line`] wrote, not something a person said.
+/// Whether `text` is one [`Waiting`] wrote, not something a person said.
 pub fn is_line(text: &str) -> bool {
-    text.starts_with('[') && text.contains(" has waited ") && text.contains(" for your reply; ")
+    text.starts_with(LOOK_AGAIN)
+        || text.starts_with('[')
+            && text.contains(" has waited ")
+            && text.contains(" for your reply; ")
 }
 
 fn span(ms: u64) -> String {
@@ -144,6 +194,7 @@ mod tests {
             conversation_id: "chat-1".into(),
             streams: true,
             wrote: false,
+            guest: false,
         }
     }
 
