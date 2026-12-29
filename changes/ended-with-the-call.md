@@ -1,0 +1,1 @@
+- When a foreground `shell` command in v2 finishes and leaves something running, the result now says which processes were stopped with it, and that `background: true` keeps a command running. Before, they were stopped without a word, so an agent could wait for work that was already dead. What a command leaves in a container is still stopped without being named.

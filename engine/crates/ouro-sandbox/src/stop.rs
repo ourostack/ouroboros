@@ -196,6 +196,29 @@ impl Foreground {
         self.0.stop();
     }
 
+    /// The pid and name of each process the command left running, which [`Self::end`] will end.
+    /// Ask before the command is reaped. A container isn't asked: all in it ends with its command.
+    pub(crate) fn left_running(&self) -> Vec<(u32, String)> {
+        if self.0.container.is_some() {
+            return Vec::new();
+        }
+        #[cfg(unix)]
+        let members = i32::try_from(self.0.pid)
+            .ok()
+            .and_then(procinfo::group_members);
+        #[cfg(windows)]
+        let members = self
+            .0
+            .job
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|job| crate::winjob::named_members(job).ok());
+        let mut members = members.unwrap_or_default();
+        members.retain(|(pid, _)| *pid != self.0.pid);
+        members
+    }
+
     /// Ends what is left of the command once its call is over. When it was `interrupted`, or its
     /// workers still hold its output open, they first get a moment to clean up after themselves.
     /// Call it before the command is reaped, so the group is still its own.
