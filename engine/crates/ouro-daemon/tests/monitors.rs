@@ -1720,6 +1720,32 @@ fn a_command_that_cannot_be_started_again_now_is_tried_again_later() {
     }
 }
 
+/// The pause took the killed command's code for its answer and gave up on starting it again.
+#[test]
+fn a_pause_keeps_a_killed_command_that_waits_to_be_started_again() {
+    let w = world();
+    let (home, away) = (w.root.join("work"), w.root.join("moved"));
+    std::fs::create_dir(&home).unwrap();
+    let when = json!({"wake_on": "line", "match": "^RED", "max_wakes": 5, "cwd": "work"});
+    let Some(id) = w.monitor("kill -KILL $$", when) else {
+        return;
+    };
+    assert!(wait_for(|| w.job(&id).exit_code == Some(137)));
+    let lost = w.job(&id).job_id;
+    std::fs::rename(&home, &away).unwrap();
+    assert!(w.scheduler.tick().monitors_fired.is_empty());
+    assert_eq!(w.record(&id).failed_starts, 1);
+
+    w.tune(&id, "paused");
+    std::fs::rename(&away, &home).unwrap();
+    w.tune(&id, "watching");
+    w.clock.advance(START_AGAIN_MS);
+    assert!(w.scheduler.tick().monitors_fired.is_empty());
+    let again = w.record(&id);
+    assert_ne!(again.job_id, lost);
+    assert_eq!((again.ended, again.next_start_ms), (None, None));
+}
+
 #[test]
 fn a_command_that_can_never_be_started_again_is_told_in_the_end() {
     let w = world();
@@ -2310,7 +2336,9 @@ fn a_job_that_exits_while_its_turn_runs_is_told_to_that_turn_and_starts_no_other
             return;
         };
         assert_eq!(prompt, None);
-        assert_ne!(w.job(&id).status, JobStatus::Running);
+        // As it is stored: asking about a job corrects its record.
+        let job = w.arc().get_job(&w.record(&id).job_id).unwrap().unwrap();
+        assert_ne!(job.status, JobStatus::Running);
         for part in [
             id.as_str(),
             "it exited with code 0",
