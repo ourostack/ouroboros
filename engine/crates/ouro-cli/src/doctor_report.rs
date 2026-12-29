@@ -3049,6 +3049,7 @@ mod tests {
             from: "old".into(),
             at_ms: 1,
             pid: 42,
+            back: false,
         };
         let status = |engine: &str, plugins: Value| {
             json!({
