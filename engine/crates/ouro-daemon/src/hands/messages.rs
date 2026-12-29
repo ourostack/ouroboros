@@ -758,12 +758,16 @@ impl MessagesTools {
         }
         // The Mac that said it reads this, and when.
         let mut reads: Option<(String, u64)> = None;
+        // Why each Mac that is done had no answer: asked again, it would read all over.
+        let mut told = BTreeMap::new();
         let there = loop {
             let tool = For::ReadChat;
-            let there = match copies.ask_elsewhere(tool, from, ctx.trust, &input, cancel) {
+            let there = match copies.ask_the_rest(tool, from, ctx.trust, &input, &mut told, cancel)
+            {
                 Ok(said) => break Ok(said),
                 Err(there) => there,
             };
+            told.retain(|_, why| who_reads(why).is_none());
             let now_ms = self.clock.now_ms();
             if let Some(on) = who_reads(&there) {
                 reads = Some((on, now_ms));
