@@ -304,7 +304,13 @@ impl Setup {
             return Err(Unready::SetupRefused);
         }
         let text = std::fs::read_to_string(path).map_err(|_| Unready::SetupRefused)?;
-        Self::parse(&text).map_err(|_| Unready::SetupRefused)
+        let setup = Self::parse(&text).map_err(|_| Unready::SetupRefused)?;
+        // `az` runs extensions it finds in its folder, outside the agent's sandbox.
+        let sign_in = setup.bot.azure_config_dir.as_deref();
+        if sign_in.is_some_and(|dir| inside(dir) || !operator_folder(dir, home)) {
+            return Err(Unready::SetupRefused);
+        }
+        Ok(setup)
     }
 }
 
@@ -326,6 +332,21 @@ pub fn operator_owned(path: &Path, home: &Path) -> bool {
     };
     let own = |m: &std::fs::Metadata| m.uid() == home.uid() && m.mode() & 0o022 == 0;
     file.file_type().is_file() && folder.file_type().is_dir() && own(&file) && own(&folder)
+}
+
+/// Whether `path` is a plain folder owned by `home`'s owner and writable by nobody else.
+#[cfg(unix)]
+fn operator_folder(path: &Path, home: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let meta = |p: &Path| std::fs::symlink_metadata(p).ok();
+    meta(path).zip(meta(home)).is_some_and(|(folder, home)| {
+        folder.is_dir() && folder.uid() == home.uid() && folder.mode() & 0o022 == 0
+    })
+}
+
+#[cfg(not(unix))]
+fn operator_folder(_path: &Path, _home: &Path) -> bool {
+    false
 }
 
 /// Who may write a file can't be checked this simply here yet, so no setup is trusted.
@@ -1023,6 +1044,26 @@ mod tests {
         assert_eq!(
             Setup::load(&inside, home.path(), &bundle),
             Err(Unready::SetupRefused)
+        );
+        // The Azure sign-in's folder is held to the same.
+        let named = |dir: &Path| {
+            let given = format!("\"azure_config_dir\": {}, \"app_id\"", json!(dir));
+            std::fs::write(&path, GOOD.replacen("\"app_id\"", &given, 1)).unwrap();
+            load(path.as_path())
+        };
+        let (own, ours) = (home.path().join("azure"), bundle.join("azure"));
+        assert_eq!(named(&own), Err(Unready::SetupRefused), "missing");
+        for dir in [&own, &ours] {
+            std::fs::create_dir(dir).unwrap();
+            mode(dir, 0o700);
+        }
+        assert_eq!(named(&own).unwrap().bot.azure_config_dir, Some(own.clone()));
+        assert_eq!(named(&ours), Err(Unready::SetupRefused), "in the bundle");
+        mode(&own, 0o770);
+        assert_eq!(
+            named(&own),
+            Err(Unready::SetupRefused),
+            "others can write it"
         );
         std::fs::write(&path, "{").unwrap();
         assert_eq!(load(path.as_path()), Err(Unready::SetupRefused));
