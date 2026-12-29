@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod backup_model;
 mod blank_fields;
 mod boot;
 mod capabilities;
