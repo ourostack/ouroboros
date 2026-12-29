@@ -33,7 +33,7 @@ class World:
 
     def snapshot_bubbles(self):
         finished = 200 if self.children else 90
-        return [SimpleNamespace(sender="agent", text=text)
+        return [SimpleNamespace(sender="agent", text=text, edits_applied=0)
                 for at, text in [(0, "Starting\nthree\nattempts"),
                                  (finished, "The three names are here."),
                                  (finished + 60, "A late completion recap.")]
@@ -79,6 +79,41 @@ class ObservationTests(unittest.TestCase):
         self.assertTrue(tail["complete"])
         self.assertGreaterEqual(tail["observed_until_s"], 260 + trial.AFTER_ANSWER)
         self.assertEqual(len(phone.lines), 3)
+
+    def test_a_late_bubble_edit_satisfies_the_followup_and_restarts_the_tail(self):
+        clock = Clock()
+        correction = "Correction: 6:55am, side gate."
+        world = SimpleNamespace(
+            bb=SimpleNamespace(snapshot_bubbles=lambda: [
+                SimpleNamespace(sender="agent", edits_applied=int(clock.now >= 60),
+                                text=correction if clock.now >= 60 else "6:40am")]),
+            db_rows=lambda sql: [(0,)])
+        with patch.object(trial.time, "monotonic", lambda: clock.now), \
+                patch.object(trial.time, "sleep", clock.sleep):
+            phone = trial.Phone(world)
+            phone.look()
+            followup = phone.wait(trial.re.compile("6:55"), after=len(phone.lines), seconds=90)
+            tail = phone.observe_tail()
+        self.assertEqual(followup["text"], correction)
+        self.assertEqual([line["event"] for line in phone.lines], ["message", "edit"])
+        self.assertEqual([line["bubble"] for line in phone.lines], [1, 1])
+        self.assertTrue(tail["complete"])
+        self.assertGreaterEqual(tail["observed_until_s"], 60 + trial.AFTER_ANSWER)
+
+    def test_all_accepted_edits_are_kept_even_between_phone_polls(self):
+        calls = [
+            {"method": "POST", "status": 200, "path": "/api/v1/message/text",
+             "at_s": 0, "body": {"message": "6:40am"}},
+            {"method": "POST", "status": 200, "path": "/api/v1/message/bb-out-1/edit",
+             "at_s": 60, "body": {"editedMessage": "6:55am"}},
+            {"method": "POST", "status": 200, "path": "/api/v1/message/bb-out-1/edit",
+             "at_s": 60.1, "body": {"editedMessage": "6:40am"}},
+            {"method": "POST", "status": 504, "path": "/api/v1/message/bb-out-1/edit",
+             "at_s": 60.2, "body": {"editedMessage": "Not delivered"}}]
+        world = SimpleNamespace(bb=SimpleNamespace(snapshot=lambda: {"calls": calls}))
+        events = trial.delivery_events(world)
+        self.assertEqual([event["text"] for event in events], ["6:40am", "6:55am", "6:40am"])
+        self.assertEqual([event["action"] for event in events], ["send", "edit", "edit"])
 
     def test_full_late_coding_reply_is_not_clipped_to_cli_preview_limits(self):
         with tempfile.TemporaryDirectory() as folder:

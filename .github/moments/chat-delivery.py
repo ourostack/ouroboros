@@ -43,17 +43,23 @@ class Phone:
     def __init__(self, world):
         self.world = world
         self.began = time.monotonic()
-        self.seen = 0
+        self.seen = {}
         self.sent = 0
         self.lines = []
 
     def look(self):
-        for bubble in self.world.bb.snapshot_bubbles()[self.seen:]:
-            self.seen += 1
+        for number, bubble in enumerate(self.world.bb.snapshot_bubbles(), 1):
+            state = (bubble.sender, bubble.text, bubble.edits_applied)
+            if self.seen.get(number) == state:
+                continue
+            event = "edit" if number in self.seen else "message"
+            self.seen[number] = state
             self.lines.append({
                 "at_s": round(time.monotonic() - self.began, 1),
-                "who": "Nora" if bubble.sender == "them" else "Pip",
-                "text": bubble.text,
+                "bubble": number,
+                "event": event,
+                "who": "Nora" if state[0] == "them" else "Pip",
+                "text": state[1],
             })
 
     def say(self, text):
@@ -159,6 +165,22 @@ def tools_used(w):
     }
 
 
+def delivery_events(w):
+    events = []
+    for call in w.bb.snapshot()["calls"]:
+        if call["method"] != "POST" or call["status"] != 200:
+            continue
+        if call["path"] == "/api/v1/message/text":
+            action, field = "send", "message"
+        elif re.fullmatch(r"/api/v1/message/[^/]+/edit", call["path"]):
+            action, field = "edit", "editedMessage"
+        else:
+            continue
+        events.append({"request_s": call["at_s"], "action": action,
+                       "text": str(call["body"].get(field, ""))})
+    return events
+
+
 def coding_conversation(w):
     history = json.loads((w.state / "sessions/coding.history.json").read_text())
     return [
@@ -235,6 +257,7 @@ def play(target, ctx, kind, number):
         finally:
             phone.look()
             row["phone"] = phone.lines
+            row["delivery_events"] = delivery_events(w)
         # Public evidence contains no temporary bundle address or runtime identifiers.
         encoded = json.dumps(row, ensure_ascii=False)
         encoded = encoded.replace(str(w.root), "<synthetic-world>")

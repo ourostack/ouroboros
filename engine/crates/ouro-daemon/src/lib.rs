@@ -5754,11 +5754,6 @@ impl Daemon {
             lines.push(self.redactor.redact(&neutralize_turn_context_tags(&line)));
         }
         lines.push(format!("sense: {sense}"));
-        let destination = req.reply_to.as_ref().map_or(sense, |to| to.sense.as_str());
-        let delivery = personal_chat_delivery(destination);
-        if !delivery.is_empty() {
-            lines.push(delivery.into());
-        }
         if let Some(line) = req.habit_evidence(&self.redactor) {
             lines.push(line);
         }
@@ -5829,6 +5824,11 @@ impl Daemon {
             "source per message".into()
         };
         lines.push(format!("trust: {} ({source})", format_trust(req.trust)));
+        let destination = req.reply_to.as_ref().map_or(sense, |to| to.sense.as_str());
+        let delivery = personal_chat_delivery(destination);
+        if !delivery.is_empty() {
+            lines.push(delivery.into());
+        }
         lines.join("\n")
     }
 
