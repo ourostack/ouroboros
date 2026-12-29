@@ -331,7 +331,8 @@ fn defined(
 }
 
 /// Whether launchd would load `service`, and `up --check` says the program it starts with `args`
-/// would run.
+/// would run. macOS can kill a new program's first start and allow its next one
+/// (ourostack/ouroboros#4090), so a check that was killed is asked once more.
 fn would_start(run: Runner<'_>, service: &Service, args: &[String]) -> Result<(), String> {
     service.loadable(run)?;
     let mut check: Vec<&str> = args[1..].iter().map(String::as_str).collect();
@@ -340,7 +341,11 @@ fn would_start(run: Runner<'_>, service: &Service, args: &[String]) -> Result<()
         // Its credential may be in the plist's environment, which this process does not have.
         check.push("--synthetic");
     }
-    run(&args[0], &check).map(drop)
+    match run(&args[0], &check) {
+        Err(e) if e.contains("failed: signal: 9") => run(&args[0], &check),
+        said => said,
+    }
+    .map(drop)
 }
 
 /// Whether a LaunchAgent runs `agent`'s daemon, loaded or not.
@@ -782,6 +787,35 @@ mod tests {
             assert!(e.contains(why), "{e}");
         }
         assert!(!calls.borrow().iter().any(|c| c.contains("bootstrap")));
+    }
+
+    /// macOS has killed a program at its first start and let its next one run
+    /// (ourostack/ouroboros#4090).
+    #[cfg(unix)]
+    #[test]
+    fn a_check_that_macos_kills_once_does_not_stop_a_restart() {
+        let own = [("bot.ouro.v2.slugger", UP.to_vec())];
+        let restart = |kills: usize| {
+            let calls = RefCell::default();
+            let mac = mac(&own, &[], &calls);
+            let checks = std::cell::Cell::new(0);
+            let done = submit(&|program, args| {
+                if args.last() != Some(&"--check") {
+                    return mac(program, args);
+                }
+                checks.set(checks.get() + 1);
+                if checks.get() <= kills {
+                    return system("/bin/sh", &["-c", "kill -9 $$"]);
+                }
+                Ok(String::new())
+            });
+            (done, checks.get())
+        };
+        assert_eq!(restart(0), (Ok(()), 1));
+        assert_eq!(restart(1), (Ok(()), 2));
+        let (done, checks) = restart(2);
+        assert!(done.unwrap_err().contains("signal: 9"));
+        assert_eq!(checks, 2);
     }
 
     #[test]
