@@ -1385,7 +1385,8 @@ mod tests {
                 disconnected
             );
             assert!(
-                timeout.message.contains("Delivery is unknown") && !timeout.message.contains("crash")
+                timeout.message.contains("Delivery is unknown")
+                    && !timeout.message.contains("crash")
             );
         }
         let crash = message_response(
