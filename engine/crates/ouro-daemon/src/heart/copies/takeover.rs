@@ -133,13 +133,10 @@ impl Copies {
     }
 
     pub(crate) fn taking_over<'a>(&'a self, req: &mut TurnRequest) -> Option<TakingOver<'a>> {
-        let Some(key) = req
+        let key = req
             .inbound_key
             .as_deref()
-            .filter(|k| crate::heart::scheduler::is_occurrence(k))
-        else {
-            return None;
-        };
+            .filter(|k| crate::heart::scheduler::is_occurrence(k))?;
         let now = self.clock.now_ms();
         let (mut active, done_there) = {
             let mut state = lock(&self.state);
