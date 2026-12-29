@@ -3382,6 +3382,13 @@ impl OutageWorld {
         self.model.answered.lock().unwrap().clone()
     }
 
+    /// The lists of failed messages the agent was woken with. Its habits come due as well.
+    fn lists(&self) -> Vec<String> {
+        let mut asked = self.answered();
+        asked.retain(|a| a.contains("These messages failed"));
+        asked
+    }
+
     fn status(&self, key: &str) -> TurnStatus {
         self.store.turn_attempt(key).unwrap().unwrap().status
     }
@@ -3573,7 +3580,7 @@ fn the_wake_keeps_trying_when_it_fails_for_another_reason_than_an_outage() {
     assert_eq!(world.wakes()[0].status, "active");
     world.model.broken.store(false, Ordering::SeqCst);
     world.wait_and_tick();
-    let answered = world.answered();
+    let answered = world.lists();
     assert_eq!(answered.len(), 1, "{answered:?}");
     assert!(answered[0].contains("`permit`: "), "{answered:?}");
 }
@@ -3586,18 +3593,13 @@ fn a_list_the_model_refused_is_not_put_to_it_again_with_what_failed_since() {
     assert!(post(&server, "desk", "TOUCHY-1", "Please renew the permit.").is_err());
     world.model.up.store(true, Ordering::SeqCst);
     world.wait_and_tick();
-    let lists = || {
-        let mut asked = world.answered();
-        asked.retain(|a| a.contains("These messages failed"));
-        asked
-    };
-    let asked = lists().len();
+    let asked = world.lists().len();
     assert!(asked > 0 && world.wakes()[0].status == "completed");
     world.model.up.store(false, Ordering::SeqCst);
     assert!(post(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
     world.model.up.store(true, Ordering::SeqCst);
     world.wait_and_tick();
-    let answered = lists();
+    let answered = world.lists();
     assert_eq!(answered.len(), asked + 1, "{answered:?}");
     assert!(answered[asked].contains("`guests-1`: "), "{answered:?}");
     assert!(!answered[asked].contains("TOUCHY"), "{answered:?}");
