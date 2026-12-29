@@ -1414,10 +1414,18 @@ impl ModelExecutor for CrashableShipModel {
                         .unwrap();
                 } else {
                     let mut claimed = current.checkpoint;
-                    let ApprovalStage::Executed { claim_id, .. } = &mut claimed.stage else {
+                    let ApprovalStage::Executed {
+                        claim_id,
+                        owner_host,
+                        lease_expires_at_ms,
+                        ..
+                    } = &mut claimed.stage
+                    else {
                         panic!("tool was not committed before takeover");
                     };
                     *claim_id = "other-owner".into();
+                    *owner_host = "elsewhere".into();
+                    *lease_expires_at_ms = START_MS + 24 * 60 * 60 * 1000;
                     assert!(
                         winner
                             .compare_and_swap_approval(current.generation, &claimed)
@@ -2247,6 +2255,210 @@ fn an_approval_that_crashes_on_its_last_attempt_is_let_go() {
         assert_eq!(left.unwrap(), (None, Some(came_of_it)));
         stop(rig, client);
     }
+}
+
+/// An approval as the store holds it, for `chat-dm:c1`.
+fn stored_approval(id: &str, stage: ApprovalStage, expires_at_ms: u64) -> ApprovalCheckpoint {
+    let call = ToolCall {
+        id: "call-1".into(),
+        name: "deploy".into(),
+        input: json!({}),
+    };
+    let mut cp = ApprovalCheckpoint::new(
+        &SeqRng::default(),
+        "testagent",
+        "chat-dm:c1",
+        &call,
+        START_MS,
+        expires_at_ms - START_MS,
+        0,
+        Vec::new(),
+    );
+    cp.id = id.into();
+    cp.stage = stage;
+    cp
+}
+
+fn held(owner_host: &str, lease_expires_at_ms: u64) -> (ApprovalStage, ApprovalStage) {
+    let (owner_pid, owner_host) = (1, owner_host.to_string());
+    let claim_id = "their-claim".to_string();
+    (
+        ApprovalStage::Executing {
+            approved: true,
+            owner_pid,
+            owner_host: owner_host.clone(),
+            claim_id: claim_id.clone(),
+            lease_expires_at_ms,
+        },
+        ApprovalStage::Expiring {
+            owner_pid,
+            owner_host,
+            claim_id,
+            lease_expires_at_ms,
+            preserved_disposition: None,
+            preserved_results: Vec::new(),
+            expiring_role: None,
+        },
+    )
+}
+
+/// Records that the turn of message `key` answered approval `id`.
+fn answered(store: &ArcStore, key: &str, id: &str, approved: bool) {
+    let key = turn_key(key);
+    let payload = json!({"sense_id": "chat", "key": key, "params": dm("x", "thanks")});
+    let event = InboundEvent {
+        transport: "chat-dm",
+        idempotency_key: &key,
+        payload: &payload,
+    };
+    store.record_inbound(&event, START_MS).unwrap();
+    let decided = json!({
+        "kind": "approval", "session_id": "chat-dm:c1", "checkpoint_id": id, "digest": "d",
+        "approved": approved, "actor_trust": "family", "summary": "Run `deploy`",
+    });
+    store
+        .save_side_effect_payload(&format!("decisions:turn:{key}"), &decided)
+        .unwrap();
+}
+
+/// What became of each approval once a chat has had a turn.
+fn after_a_turn(rig: &Rig, client: &SenseClient, n: u32) -> impl Fn(&str) -> Left + use<> {
+    client
+        .send_inbound(&dm(&format!("later-{n}"), "hello"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(rig));
+    let store = rig.store.clone();
+    move |id| {
+        let left = store.get_approval_checkpoint_and_disposition(id).unwrap();
+        (left.0.is_some(), left.1)
+    }
+}
+
+/// Whether the approval is still open, and what came of it.
+type Left = (bool, Option<ApprovalDisposition>);
+
+const OPEN: Left = (true, None);
+
+fn talker() -> Arc<FnRunner> {
+    FnRunner::new(|_, _| TurnReply::Text("Hello.".into()))
+}
+
+#[test]
+fn an_approval_nobody_will_take_further_is_closed_and_every_other_one_stays_open() {
+    use ApprovalDisposition::{Cancelled, Denied, Expired, InterruptedUnknown};
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS + 60_000));
+    let later = START_MS + 900_000;
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let put = |id: &str, stage: ApprovalStage, expires_at_ms: u64| {
+        store
+            .put(&stored_approval(id, stage, expires_at_ms))
+            .unwrap();
+    };
+    let lease = START_MS + 300_000;
+    let ((theirs, theirs_expiring), (_, dead_expiring)) = (held("elsewhere", lease), held("", 0));
+    put("unanswered", ApprovalStage::Pending, later);
+    put("expired", ApprovalStage::Pending, START_MS + 1);
+    put("answered-elsewhere", held("", 0).0, START_MS + 1);
+    put("expiring-dead", dead_expiring, START_MS + 1);
+    put("expiring-elsewhere", theirs_expiring, START_MS + 1);
+    for (id, stage, approved) in [
+        ("allowed", ApprovalStage::Pending, true),
+        ("denied", ApprovalStage::Pending, false),
+        ("cut-off", held("", 0).0, true),
+        ("held-elsewhere", theirs, true),
+    ] {
+        put(id, stage, later);
+        answered(&store, id, id, approved);
+        store.fail_turn(&turn_key(id), "gave up", 0).unwrap();
+    }
+    // Abandoned while the host was away: the first turn after it starts finds them.
+    let rig = host_on(dir.path(), &clock, talker());
+    let (client, _rec) = connected(&rig);
+    let left = after_a_turn(&rig, &client, 1);
+    for (id, expected) in [
+        ("unanswered", OPEN),
+        ("expired", (false, Some(Expired))),
+        ("answered-elsewhere", OPEN),
+        ("expiring-dead", (false, Some(Expired))),
+        ("expiring-elsewhere", OPEN),
+        ("allowed", (false, Some(Cancelled))),
+        ("denied", (false, Some(Denied))),
+        ("cut-off", (false, Some(InterruptedUnknown))),
+        ("held-elsewhere", OPEN),
+    ] {
+        assert_eq!(left(id), expected, "{id}");
+    }
+
+    // Their claim runs out, and the last approval reaches its end.
+    clock.advance(later);
+    let left = after_a_turn(&rig, &client, 2);
+    for (id, expected) in [
+        ("unanswered", (false, Some(Expired))),
+        ("expiring-elsewhere", (false, Some(Expired))),
+        ("held-elsewhere", (false, Some(InterruptedUnknown))),
+    ] {
+        assert_eq!(left(id), expected, "{id}");
+    }
+    stop(rig, client);
+}
+
+#[test]
+fn an_approval_asked_for_by_a_step_whose_turn_ended_goes_with_it_unless_its_card_is_out() {
+    for shown in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS + 60_000));
+        let later = START_MS + 900_000;
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let done = ApprovalStage::executed_unowned(
+            true,
+            vec![Block::tool_result("call-1", "done", false)],
+            false,
+            Some(ApprovalDisposition::Executed),
+        );
+        store.put(&stored_approval("first", done, later)).unwrap();
+        let mut next = stored_approval("next", ApprovalStage::Pending, later);
+        next.predecessor_id = Some("first".into());
+        store.put(&next).unwrap();
+        answered(&store, "m2", "first", true);
+        store.fail_turn(&turn_key("m2"), "gave up", 0).unwrap();
+        if shown {
+            seed_card(&store, 1, seeded_approval("chat-dm:c1", "next", later));
+            store.incr_counter("decisions:opened", 1).unwrap();
+        }
+        let rig = host_on(dir.path(), &clock, talker());
+        let (client, _rec) = connected(&rig);
+        let left = after_a_turn(&rig, &client, 1);
+        if shown {
+            assert_eq!((left("first"), left("next")), (OPEN, OPEN));
+        } else {
+            assert_eq!(left("first"), (false, Some(ApprovalDisposition::Executed)));
+            assert_eq!(left("next"), (false, Some(ApprovalDisposition::Cancelled)));
+        }
+        stop(rig, client);
+    }
+}
+
+#[test]
+fn an_approval_whose_answer_waits_for_another_try_stays_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let store = ArcStore::open_bundle(dir.path()).unwrap();
+    let rig = host_on(dir.path(), &clock, talker());
+    let (client, _rec) = connected(&rig);
+    let soon = stored_approval("waiting", ApprovalStage::Pending, START_MS + 900_000);
+    store.put(&soon).unwrap();
+    answered(&store, "m2", "waiting", true);
+    clock.advance(1_000_000);
+    let left = after_a_turn(&rig, &client, 1);
+    assert_eq!(left("waiting"), OPEN);
+    store.fail_turn(&turn_key("m2"), "gave up", 0).unwrap();
+    let left = after_a_turn(&rig, &client, 2);
+    assert_eq!(
+        left("waiting"),
+        (false, Some(ApprovalDisposition::Cancelled))
+    );
+    stop(rig, client);
 }
 
 fn host_on_with_attempts(
