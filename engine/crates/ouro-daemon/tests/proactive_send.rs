@@ -1884,6 +1884,8 @@ fn only_other_sessions_read_a_private_link_without_its_key() {
     assert_eq!(peek["newest_first"][0]["text"], shown, "{peek}");
     let how = peek["hidden"].as_str().unwrap();
     assert!(how.contains("ouro-v2 sessions --message"), "{how}");
+    // A chat's turn has no shell to run that in.
+    assert!(how.contains("`hand_off` has a job run it"), "{how}");
     // The chat that has the link still reads it whole.
     let chat = "imessage:chat-16";
     let own = read(&world, chat, "peek_session", json!({"session": chat})).to_string();

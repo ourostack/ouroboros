@@ -368,6 +368,7 @@ fn only_the_session_that_made_a_promise_reads_its_private_link_whole() {
     assert!(text.contains(hidden) && !text.contains(link), "{theirs}");
     let how = theirs["hidden"].as_str().unwrap();
     assert!(how.contains("sessions --message"), "{how}");
+    assert!(how.contains("`hand_off` has a job run it"), "{how}");
 
     // A note that quotes the link as it was shown holds no key.
     let id = h.ok(

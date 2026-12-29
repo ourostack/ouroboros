@@ -28,12 +28,13 @@ pub const RECENT_TEXT_CHARS: usize = 280;
 
 /// How the agent gets a link another session sees without its key.
 pub(crate) const WHOLE_LINK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone \
-    in; `ouro-v2 sessions --message <id>` prints that message whole.";
+    in; `ouro-v2 sessions --message <id>` prints that message whole. In a turn without `shell`, \
+    `hand_off` has a job run it and tell you.";
 
 /// [`WHOLE_LINK`] for a list that holds more than messages.
 pub(crate) const WHOLE_LINK_IN_RECORD: &str = "Where a link reads [REDACTED:link-key], its key \
-    lets anyone in. To read it whole: for a message, run `ouro-v2 sessions --message <id>`; for a \
-    scheduled task, `list_scheduled_tasks` with its `id`; for anything else, find the message it \
+    lets anyone in. To read it whole: for a message, run `ouro-v2 sessions --message <id>`, or \
+    `hand_off` has a job run it if this turn has no `shell`; for a scheduled task, `list_scheduled_tasks` with its `id`; for anything else, find the message it \
     came from with `peek_session`.";
 
 /// A one-to-one chat is a conversation when each side said at least this much within
