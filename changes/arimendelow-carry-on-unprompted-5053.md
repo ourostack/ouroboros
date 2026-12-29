@@ -1,0 +1,1 @@
+When an agent runs on two machines and one dies in the middle of a job, the other finishes the job by itself: it is shown who was already told, tells the rest and leaves out nobody. Nobody has to write to the agent first, and when the first machine comes back it leaves that job to the other.

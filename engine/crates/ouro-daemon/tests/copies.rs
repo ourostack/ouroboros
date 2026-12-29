@@ -64,8 +64,22 @@ struct Model {
     /// The next call on any copy hangs while this is set, and takes it.
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
+    power: Arc<Power>,
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
+}
+
+/// What a turn asked to do this does: it sends to each of the twelve guests it isn't shown a send
+/// to, one by one.
+const TELL_GUESTS: &str = "Tell the twelve guests the shuttle leaves at four";
+
+/// The machine that loses its power in the turn that tells the guests.
+#[derive(Default)]
+struct Power {
+    /// Which, and how many guests its turn tells first.
+    fails: Mutex<Option<(&'static str, usize)>>,
+    out: AtomicBool,
+    test_over: AtomicBool,
 }
 
 struct ModelCall {
@@ -120,6 +134,36 @@ impl ModelExecutor for Model {
                 ModelEvent::Stop(StopReason::ToolUse),
             ];
             return Ok(Box::new(events.into_iter().map(Ok)));
+        }
+        let shown = serde_json::to_string(&request.messages).unwrap();
+        if shown.contains(TELL_GUESTS) {
+            let told = |guest: &String| {
+                shown.contains(&format!("teams {guest}: "))
+                    || shown.contains(&format!("\"conversation_id\":\"{guest}\""))
+            };
+            let mut guests = (1..=12).map(|n| format!("guest-{n:02}"));
+            let sent = guests.clone().filter(told).count();
+            let fails = *self.power.fails.lock().unwrap();
+            if fails.is_some_and(|(machine, after)| machine == self.machine && sent >= after) {
+                *self.power.fails.lock().unwrap() = None;
+                self.power.out.store(true, SeqCst);
+                while !self.power.test_over.load(SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            } else if let Some(guest) = guests.find(|guest| !told(guest)) {
+                let input = json!({"sense": "teams", "conversation_id": guest,
+                    "text": format!("{} ({})", "The shuttle leaves at four", self.machine)});
+                let call = ouro_core::ContentBlock::tool_use(
+                    &format!("call-{guest}"),
+                    "send_message",
+                    input,
+                );
+                let events = [
+                    ModelEvent::Block(call),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ];
+                return Ok(Box::new(events.into_iter().map(Ok)));
+            }
         }
         let machine = self.machine;
         let answer = SyntheticModel.complete(request, cancel)?;
@@ -191,6 +235,7 @@ struct World {
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// The tool call the next model call on any copy makes; it takes it.
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
+    power: Arc<Power>,
     /// Gives each copy [`mock_mcp_server`]'s tools, and calls to it this limit.
     mcp_limit: Option<Duration>,
     /// What the copies' schedulers still do.
@@ -220,6 +265,7 @@ impl World {
             chat: Arc::default(),
             hang: Arc::default(),
             tool: Arc::default(),
+            power: Arc::default(),
             mcp_limit: None,
             ticks: Mutex::default(),
             vault: None,
@@ -315,6 +361,7 @@ impl World {
             trace_turns: Default::default(),
             hang: Arc::clone(&self.hang),
             tool: Arc::clone(&self.tool),
+            power: Arc::clone(&self.power),
             refused: AtomicBool::new(false),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
@@ -999,6 +1046,52 @@ mod promises {
                 "tracked promise file: {tracked}"
             );
         }
+    }
+
+    /// The person asks `a` to tell the twelve guests, and its machine loses its power once five of
+    /// them have heard. Its turn is still running, as far as its last note says.
+    fn power_lost_after_five(w: &World, a: &Copy, heard: &Heard) -> JoinHandle<()> {
+        // As in the agent's daemon, which keeps each turn it can go on with.
+        a.daemon.interrupted_turns().unwrap();
+        *w.power.fails.lock().unwrap() = Some((a.machine, 5));
+        let mut req = TurnRequest::new("imessage:requester", TELL_GUESTS);
+        req.trust = Trust::Family;
+        req.friend_id = Some("asker".into());
+        req.inbound_key = Some("asked-for-guests".into());
+        let (daemon, model) = (Arc::clone(&a.daemon), Arc::clone(&a.model));
+        let turn = std::thread::spawn(move || {
+            let _ = daemon.run_turn_arc(&req, model);
+        });
+        while !w.power.out.load(SeqCst) {
+            assert!(!turn.is_finished(), "the turn ended before the power went");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(heard.0.lock().unwrap().len(), 5);
+        a.copies.beat();
+        turn
+    }
+
+    fn each_guest_once(heard: &Heard) {
+        let mut told = heard.0.lock().unwrap().clone();
+        told.retain(|to| to.starts_with("guest-"));
+        told.sort();
+        let all: Vec<_> = (1..=12).map(|n| format!("guest-{n:02}")).collect();
+        assert_eq!(told, all);
+    }
+
+    #[test]
+    fn the_other_copy_finishes_a_dead_ones_errand_with_nobody_writing() {
+        let (w, a, b, heard, _senses) = guests();
+        b.daemon.interrupted_turns().unwrap();
+        let turn = power_lost_after_five(&w, &a, &heard);
+        drop(a);
+        w.pass(5 * MINUTE, &[&b]);
+        each_guest_once(&heard);
+        // It is done once, however long the first one stays away.
+        w.pass(20 * MINUTE, &[&b]);
+        each_guest_once(&heard);
+        w.power.test_over.store(true, SeqCst);
+        turn.join().unwrap();
     }
 
     #[test]
