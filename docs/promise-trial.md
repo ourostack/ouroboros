@@ -81,7 +81,9 @@ node scripts\promise-trial.cjs report --out <same-directory>
 
 Preparation creates two detached, task-owned worktrees and copies only the same
 example into them; it does not edit either source branch. Binary and fixture
-digests are recorded. Observation checks binary identity on resume and retains
+digests are recorded. Run, lane, revision and fixture identity bind each service
+ledger, bundle and result; moving an intact checkpoint between jobs is allowed,
+but importing another run's observation time is not. Observation checks binary identity on resume and retains
 all worktrees and evidence. An interrupted segment is incomplete and is not
 silently credited or replayed: inspect its logs, preserve its output, and start
 a fresh output directory for another comparison.
