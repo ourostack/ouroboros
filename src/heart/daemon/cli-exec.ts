@@ -9697,8 +9697,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
     const onV2 = agentsOnV2OnlyMachine(bundlesRoot)
     if (onV2.length > 0) {
+      // A daemon that launchd doesn't run writes none, and leaves an earlier one's file as it was.
       const logs = onV2.map((agent) => path.join(bundlesRoot, `${agent}.ouro`, "state", "daemon.log")).filter((log) => fs.existsSync(log))
-      const where = logs.length > 0 ? `What ouro-v2's daemon printed is in ${logs.join(" and ")}.` : "ouro-v2 has written no daemon log file here either."
+        .map((log) => `${log} at ${fs.statSync(log).mtime.toISOString()}`)
+      const where = logs.length > 0 ? `ouro-v2's daemon last wrote to ${logs.join(" and to ")}; one started since may write no log.` : "ouro-v2 has written no daemon log file here either."
       throw Object.assign(new Error(`No agent on this machine is run by v1's daemon, whose log this shows. ${where} Doctor says what is wrong and how to fix it. Run: ouro doctor`), { code: "runs-on-v2" })
     }
   }
