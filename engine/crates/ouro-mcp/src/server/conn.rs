@@ -61,7 +61,11 @@ fn run_connection(
                     let delivery = Delivery::default();
                     if let Some(reply) = server.handle_tracked(&conn, msg, &delivery) {
                         let mut send = lock(&send);
-                        delivery.finish(conn.begin_write(&reply) && send(&reply));
+                        if conn.begin_write(&reply) {
+                            delivery.write(|| send(&reply));
+                        } else {
+                            delivery.finish(false);
+                        }
                     }
                 }));
             }

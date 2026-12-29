@@ -13,7 +13,7 @@
 
 use super::{
     AppView, CallContext, ChangeKind, PromptInfo, PromptOutput, ResourceContent, ResourceInfo,
-    ResourceTemplateInfo, ServerBackend, ToolCallResult, ToolSpec,
+    ResourceTemplateInfo, ServerBackend, Stage, ToolCallResult, ToolSpec,
 };
 use crate::util::lock;
 use serde_json::{Value, json};
@@ -106,18 +106,20 @@ impl Session {
 
     // The driver's cursor has already advanced. Keep only answers the transport
     // couldn't return, and re-arm a notice if its own response is lost.
-    fn track(&self, ctx: &CallContext, sending: bool, messages: Vec<Arc<String>>) {
+    fn track(&self, ctx: &CallContext, mut sending: bool, mut messages: Vec<Arc<String>>) {
         if sending && let Some(answer) = messages.last() {
             lock(&self.replies).latest = Arc::downgrade(answer);
         }
         let replies = Arc::clone(&self.replies);
-        ctx.delivery.on_finish(move |written| {
+        ctx.delivery.on_stage(move |stage| {
             let mut replies = lock(&replies);
-            if sending {
+            // As it starts to go out, not once it has: a caller that has read it may ask again
+            // before the write returns, and must not be told to keep waiting for it.
+            if std::mem::take(&mut sending) {
                 replies.sending -= 1;
             }
-            if !written {
-                replies.missed.extend(messages);
+            if stage == Stage::Lost {
+                replies.missed.append(&mut messages);
                 replies.announce = !replies.missed.is_empty();
             }
         });
@@ -865,6 +867,42 @@ mod tests {
         assert_eq!(preview(8), "latest answer");
         let status = server.handle(&conn, call(5, "status")).unwrap();
         assert_eq!(status["result"]["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_caller_that_has_read_the_reply_is_not_told_to_wait_for_it() {
+        let refused = Ok(TurnResult {
+            status: "refused".into(),
+            text: "Your message was received, but the model refused the turn.".into(),
+            approval: None,
+        });
+        for turn in [refused, done("ready"), done("NO_REPLY")] {
+            for written in [true, false] {
+                let b = backend(Scripted::answering(turn.clone()));
+                let session = Session::default();
+                let delivery = Delivery::default();
+                let ctx = CallContext {
+                    cancel: CancelToken::default(),
+                    session: &session,
+                    delivery: &delivery,
+                };
+                let sent = b.call_tool("send_message", json!({"message":"Ship it?"}), &ctx);
+                delivery.write(|| {
+                    // The bytes are out, and the server doesn't know it yet.
+                    let check = request(&b, &session, "check_response", json!({}), true);
+                    assert_eq!(text(&check), "no pending messages");
+                    written
+                });
+                let again = request(&b, &session, "check_response", json!({}), true);
+                let silent = sent.to_json()["structuredContent"]["silent"] == true;
+                if written || silent {
+                    assert_eq!(text(&again), "no pending messages");
+                } else {
+                    assert_eq!(text(&again), text(&sent.to_json()), "it comes back once");
+                }
+                assert_eq!(lock(&b.driver.sent).len(), 1);
+            }
+        }
     }
 
     #[test]
