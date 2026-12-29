@@ -412,6 +412,10 @@ pub struct TurnRequest {
     /// read, and never one that needs an approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<bool>,
+    /// The session the messages of such a turn belong to, which isn't its own (see
+    /// `ouro_sense_host::runner::Beside::session`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside_in: Option<String>,
 }
 
 impl TurnRequest {
@@ -440,6 +444,7 @@ impl TurnRequest {
             clean_context: false,
             answers: Vec::new(),
             beside: None,
+            beside_in: None,
         }
     }
 }
@@ -6908,7 +6913,11 @@ impl Daemon {
         } else {
             Answering::new(answers)
         };
-        cfg.message = Some(Arc::new(answering.along_with(also)));
+        let answering = answering.along_with(also);
+        cfg.message = Some(Arc::new(match &req.beside_in {
+            Some(chat) => answering.beside(chat.clone()),
+            None => answering,
+        }));
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
@@ -7250,6 +7259,7 @@ impl Daemon {
                 "awaiting_approval" => message.pause(),
                 _ => {}
             }
+            self.mcp_tools.turn_ended(message);
         }
         report
     }

@@ -487,6 +487,7 @@ impl Host {
         let pictures = pictures.filter_map(|file| file.picture.as_ref());
         let ck = errand.chat_key();
         let last = errand.jobs.last().unwrap_or(first);
+        let session = session_of(&ck, &last.params);
         let to = self.reply_to(last, &session_of(&ck, p));
         let request = TurnRequest {
             session_id: side.to_string(),
@@ -507,6 +508,7 @@ impl Host {
         };
         let beside = Beside {
             chat: errand.chat.clone(),
+            session,
             takes: errand.takes(),
         };
         let text = match self.inner.runner.run_beside(&request, &beside) {

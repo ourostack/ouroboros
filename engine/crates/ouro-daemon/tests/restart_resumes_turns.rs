@@ -1491,6 +1491,7 @@ fn friends_hears_what_a_side_turn_delivered_before_it_stopped_or_failed() {
         };
         let beside = Beside {
             chat: "imessage:sam".into(),
+            session: "imessage:sam".into(),
             takes: true,
         };
         std::thread::scope(|scope| {

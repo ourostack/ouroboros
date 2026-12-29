@@ -352,6 +352,8 @@ pub struct FnRunner {
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
     pub left_out: Mutex<Vec<LeftOut>>,
+    /// The busy turns its side turns answered for.
+    pub beside: Mutex<Vec<ouro_sense_host::runner::Beside>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
 }
@@ -365,6 +367,7 @@ impl FnRunner {
             resume: Box::new(|_| TurnReply::Silent),
             friction: Mutex::default(),
             left_out: Mutex::default(),
+            beside: Mutex::default(),
             wrote: false.into(),
         })
     }
@@ -381,6 +384,10 @@ impl TurnRunner for FnRunner {
     }
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         (self.run)(req, on_delta)
+    }
+    fn run_beside(&self, req: &TurnRequest, beside: &ouro_sense_host::runner::Beside) -> TurnReply {
+        self.beside.lock().unwrap().push(beside.clone());
+        (self.run)(req, &mut |_| {})
     }
     fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
         (self.resume)(d)
