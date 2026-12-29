@@ -577,10 +577,11 @@ describe("MCP servers and the desk of an agent on ouro-v2", () => {
       expect(await run("mcp", "call", "mail", "search", "--args", "not json")).toContain("its relationship's profile doesn't list it")
       vi.stubEnv("OURO_TURN", '{"trust":"family","replay":true}')
       expect(await run("mcp", "call", "media", "media_request", "--args", "{}")).toContain("Nothing ran")
-      // ouro-v2 isn't told it's a rehearsal, so a tool that has a dry run has to be asked for one.
-      expect(await run("mcp", "call", "media", "media_quality_profile", "--args", '{"dry_run":false}')).toContain("Pass dry_run: true")
+      // ouro-v2 isn't told it's a rehearsal, and a tool with no dry run would ignore being asked for one.
+      expect(await run("mcp", "call", "media", "media_quality_profile", "--args", '{"dry_run":true}')).toContain("this is a rehearsal")
       expect(deps.runV2Command).not.toHaveBeenCalled()
-      expect(await run("mcp", "call", "media", "media_quality_profile", "--args", '{"dry_run":true}')).toBe("")
+      vi.stubEnv("OURO_TURN", '{"trust":"family"}')
+      expect(await run("mcp", "call", "mail", "search")).toBe("")
       expect(deps.runV2Command).toHaveBeenCalledTimes(1)
     } finally {
       vi.unstubAllEnvs()
