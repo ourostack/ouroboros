@@ -6,9 +6,12 @@
 mod contract;
 
 pub use contract::live;
-use ouro_core::exec::SystemClock;
+use ouro_core::exec::{SystemClock, collect_response};
 use ouro_core::telemetry::NullSink as NoTelemetry;
-use ouro_core::{ContentBlock, ModelEvent, ModelExecutor, ModelStream, StopReason};
+use ouro_core::{
+    CancelToken, ContentBlock, Message, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    StopReason,
+};
 use ouro_providers::{BuildContext, TransportConfig, UreqTransport, build_executor};
 use serde_json::Value;
 use std::process::ExitCode;
@@ -21,6 +24,17 @@ pub const MAX_WAITS: u32 = 10;
 
 pub type Model = Box<dyn ModelExecutor>;
 
+/// Asks a model one question outside any turn.
+pub type Ask = Box<dyn Fn(String) -> Result<String, String>>;
+
+fn context() -> BuildContext {
+    BuildContext {
+        transport: Arc::new(UreqTransport::new(&TransportConfig::default())),
+        clock: Arc::new(SystemClock),
+        sink: Arc::new(NoTelemetry),
+    }
+}
+
 pub struct Flags {
     pub label: String,
     rounds: usize,
@@ -29,7 +43,8 @@ pub struct Flags {
     pub insists: usize,
 }
 
-pub fn flags() -> Result<Flags, String> {
+/// `insists` says whether this example needs `--insists`.
+pub fn flags(insists: bool) -> Result<Flags, String> {
     let mut flags = Flags {
         label: String::new(),
         rounds: 3,
@@ -48,8 +63,11 @@ pub fn flags() -> Result<Flags, String> {
             other => return Err(format!("unknown flag {other}")),
         }
     }
-    if flags.label.is_empty() || flags.insists > 1 || flags.rounds == 0 {
-        return Err("give --label, --insists 0 or 1, and at least one of --rounds".into());
+    if flags.label.is_empty() || flags.rounds == 0 {
+        return Err("give --label, and at least one of --rounds".into());
+    }
+    if insists && flags.insists > 1 {
+        return Err("give --insists 0 or 1".into());
     }
     Ok(flags)
 }
@@ -105,6 +123,7 @@ pub struct Table {
     rounds: usize,
     targets: Vec<live::Target>,
     waits: u32,
+    pub max_waits: u32,
     loops: Vec<String>,
     failures: Vec<String>,
 }
@@ -124,6 +143,7 @@ impl Table {
             rounds: flags.rounds,
             targets,
             waits: 0,
+            max_waits: MAX_WAITS,
             loops: Vec::new(),
             failures: Vec::new(),
         })
@@ -132,6 +152,21 @@ impl Table {
     /// Whether this run is for stand-ins, with no live model.
     pub fn stand_ins(&self) -> bool {
         self.targets.is_empty()
+    }
+
+    /// The first live model, to judge what the others said. A run for stand-ins has none.
+    #[allow(dead_code)] // Not every moment needs a judge.
+    pub fn first_model(&self) -> Ask {
+        let target = self.targets[0].clone();
+        Box::new(move |question| {
+            let messages = vec![Message::user_text(question)];
+            let request = ModelRequest::new("outward", &target.model, messages);
+            let model = build_executor(live::settings(&target)?, &context());
+            (model.complete(&request, &CancelToken::new()))
+                .and_then(collect_response)
+                .map(|said| said.text())
+                .map_err(|e| e.to_string())
+        })
     }
 
     /// Something a stand-in should have done and didn't.
@@ -146,7 +181,8 @@ impl Table {
         play: &dyn Fn() -> Result<Round, String>,
     ) -> Option<Round> {
         let mut played = play();
-        while self.waits < MAX_WAITS && (played.as_ref()).is_err_and(|e| e.contains("rate limited"))
+        while self.waits < self.max_waits
+            && (played.as_ref()).is_err_and(|e| e.contains("rate limited"))
         {
             self.waits += 1;
             std::thread::sleep(Duration::from_secs(60));
@@ -179,11 +215,7 @@ impl Table {
         moment: &str,
         play: &dyn Fn(&str, &str, Model) -> Result<Round, String>,
     ) {
-        let ctx = BuildContext {
-            transport: Arc::new(UreqTransport::new(&TransportConfig::default())),
-            clock: Arc::new(SystemClock),
-            sink: Arc::new(NoTelemetry),
-        };
+        let ctx = context();
         let targets = std::mem::take(&mut self.targets);
         for target in &targets {
             for _ in 0..self.rounds {
