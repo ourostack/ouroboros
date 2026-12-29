@@ -3121,19 +3121,19 @@ mod tests {
         fn get_json(&self, url: &str) -> Result<Value, String> {
             let real = updater::HttpsReleaseTransport::new(crate::cli_version());
             let api = format!("https://api.github.com/repos/{}", updater::DEFAULT_REPO);
-            if url != format!("{api}/releases?per_page=50") {
-                return real.get_json(url);
+            if url == format!("{api}/git/matching-refs/tags/v2-") {
+                let tags = ["v2-2.0.6", "v2-2.0.7"];
+                return Ok(json!(
+                    tags.map(|tag| json!({"ref": format!("refs/tags/{tag}")}))
+                ));
             }
-            let mut found = Vec::new();
-            for tag in ["v2-2.0.7", "v2-2.0.6"] {
-                found.push(real.get_json(&format!("{api}/releases/tags/{tag}"))?);
-            }
-            if self.0.get() {
-                found[0]["body"] = json!(
+            let mut found = real.get_json(url)?;
+            if self.0.get() && url == format!("{api}/releases/tags/v2-2.0.7") {
+                found["body"] = json!(
                     "> **Bad release.** Works on v2-2.0.6. Case: a message sent during a restart is lost"
                 );
             }
-            Ok(json!(found))
+            Ok(found)
         }
         fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
             updater::HttpsReleaseTransport::new(crate::cli_version()).get_bytes(url, max_bytes)

@@ -3,7 +3,7 @@
 //! The mark is the first line of the release's own notes, which `engine/tools/mark-release` writes:
 //! `> **Bad release.** Works on v2-2.0.6. Case: a message sent during a restart is lost`. It names
 //! an earlier release where the same case works, since going back doesn't help otherwise. Taking
-//! the line out takes the mark off. [`crate::updater::run_update`] reads it with the release list.
+//! the line out takes the mark off. [`crate::updater::run_update`] reads it with the release.
 
 use crate::updater;
 use serde::{Deserialize, Serialize};
