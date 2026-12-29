@@ -6876,6 +6876,13 @@ impl Daemon {
             Found::Nothing => None,
             Found::Steps { start, ask } => Some((start, ask)),
             Found::Reply(text) => {
+                // An earlier attempt ran them on a token of its own.
+                if let (TurnMailbox::Caller(cancel), Some((start, _, end))) =
+                    (&mailbox, resume::span(&history, key))
+                {
+                    let tools = receipts::ran(&history[start..end]);
+                    self.steering.note_ran(&req.session, cancel, tools);
+                }
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
                 done.delivered = resume::delivered(&history, key);
@@ -7255,7 +7262,13 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
-        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
+        let handed_off = InTurn::begin(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            &cancel,
+            req.trust,
+        );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -7904,7 +7917,13 @@ impl Daemon {
             }
         };
         let desk = Desk::seen_by(&view, self.clock.now_ms());
-        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
+        let handed_off = InTurn::begin(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            &cancel,
+            req.trust,
+        );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
