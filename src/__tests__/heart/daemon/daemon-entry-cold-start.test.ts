@@ -9,16 +9,21 @@ import * as path from "path"
  * that an agent whose main provider had run out of credit could not start (ouroboros#2073).
  */
 const SPENT = { ok: false, classification: "usage-limit", message: "400 Your credit balance is too low" } as const
-const { answers, start, exit, tombstone, health } = vi.hoisted(() => ({
+const LIMITED = { ok: false, classification: "usage-limit", message: "400 You have reached your specified workspace API usage limits" } as const
+const { answers, asked, start, exit, tombstone, health } = vi.hoisted(() => ({
   answers: new Map<string, unknown>(),
+  asked: vi.fn(),
   start: vi.fn(async () => undefined),
   exit: vi.fn(),
   tombstone: vi.fn(),
-  health: { read: null as null | (() => { degraded: Array<{ component: string; reason: string }> }) },
+  health: {
+    read: null as null | (() => { degraded: Array<{ component: string; reason: string }> }),
+    written: [] as Array<{ status: string; degraded: Array<{ component: string; reason: string }> }>,
+  },
 }))
 
 vi.mock("../../../heart/provider-ping-child", () => ({
-  pingProviderInChild: vi.fn(async (provider: string) => answers.get(provider)),
+  pingProviderInChild: vi.fn(async (provider: string) => { asked(); return answers.get(provider) }),
 }))
 vi.mock("../../../heart/provider-credentials", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../../heart/provider-credentials")>(),
@@ -62,9 +67,9 @@ vi.mock("../../../heart/daemon/daemon-tombstone", () => ({ writeDaemonTombstone:
 vi.mock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger: vi.fn() }))
 vi.mock("../../../heart/daemon/daemon-health", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../../heart/daemon/daemon-health")>(),
-  DaemonHealthWriter: class { writeHealth(): void {} },
+  DaemonHealthWriter: class { writeHealth(state: (typeof health.written)[number]): void { health.written.push(state) } },
   createHealthNervesSink: (_writer: unknown, read: typeof health.read) => { health.read = read; return () => undefined },
-  startDaemonHealthHeartbeat: () => () => undefined,
+  startDaemonHealthHeartbeat: (writer: { writeHealth: (state: unknown) => void }, read: () => unknown) => { writer.writeHealth(read()); return () => undefined },
 }))
 
 describe("a cold start with the main provider out of credit", () => {
@@ -76,7 +81,8 @@ describe("a cold start with the main provider out of credit", () => {
     home = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-cold-start-"))
     process.env.HOME = home
     answers.clear()
-    for (const spy of [start, exit, tombstone]) spy.mockClear()
+    health.written.length = 0
+    for (const spy of [asked, start, exit, tombstone]) spy.mockReset()
     vi.spyOn(process, "exit").mockImplementation(exit as never)
     vi.spyOn(process, "on").mockImplementation((() => process) as never)
     vi.spyOn(process, "argv", "get").mockReturnValue(["node", "daemon-entry.js"])
@@ -107,6 +113,7 @@ describe("a cold start with the main provider out of credit", () => {
     expect(start).toHaveBeenCalledTimes(1)
     expect(exit).not.toHaveBeenCalled()
     expect(tombstone).not.toHaveBeenCalled()
+    expect(health.written.map((state) => state.status)).not.toContain("down")
     expect(degraded).toEqual([expect.stringMatching(/^backup:butler outward provider anthropic model opus .*credit balance is too low.*minimax \/ MiniMax-M3/)])
   })
 
@@ -119,10 +126,33 @@ describe("a cold start with the main provider out of credit", () => {
     expect(degraded).toEqual([expect.stringMatching(/^provider:butler .*credit balance is too low/)])
   })
 
-  it("still refuses to start when the agent has no fallback", async () => {
-    answers.set("anthropic", SPENT)
+  it.each([["exhausted credit", SPENT], ["a usage limit", LIMITED]])("refuses to start without a fallback, saying why and never that it is healthy: %s", async (_name, answer) => {
+    answers.set("anthropic", answer)
     await coldStart()
     expect(start).not.toHaveBeenCalled()
     expect(exit).toHaveBeenCalledWith(1)
+    const said = (tombstone.mock.calls[0] as unknown as [string, Error])[1].message
+    expect(said).toContain(`butler: outward provider anthropic / opus failed live check: ${answer.message}`)
+    expect(said).toContain("human-choice: ouro repair --agent butler (After adding credit, or once the limit resets, check again)")
+    expect(health.written.map((state) => state.status)).toEqual(["down"])
+    expect(health.written[0]!.degraded).toEqual([expect.objectContaining({
+      component: "provider:butler",
+      reason: expect.stringMatching(new RegExp(`${answer.message}.*Add credit or wait for the limit to reset`)),
+    })])
+  })
+
+  it.each(["healthy", "down"])("a %s file left by a killed run says down, with its reasons, before the provider is asked", async (status) => {
+    const left = {
+      status, mode: "production", pid: 7, startedAt: "2026-12-27T00:00:00.000Z", uptimeSeconds: 9, safeMode: null,
+      degraded: [{ component: "provider:butler", reason: "the last reason", since: "2026-12-27T00:00:00.000Z" }], agents: {}, habits: {},
+    }
+    fs.mkdirSync(path.join(home, ".ouro-cli"), { recursive: true })
+    fs.writeFileSync(path.join(home, ".ouro-cli", "daemon-health.json"), JSON.stringify(left))
+    answers.set("anthropic", SPENT)
+    const beforeAsking: unknown[][] = []
+    asked.mockImplementation(() => { beforeAsking.push([...health.written]) })
+    await coldStart()
+    expect(beforeAsking[0]).toEqual(status === "down" ? [] : [{ ...left, status: "down" }])
+    expect(health.written.map((state) => state.status)).not.toContain("healthy")
   })
 })

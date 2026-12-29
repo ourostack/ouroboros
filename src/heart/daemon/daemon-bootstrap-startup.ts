@@ -28,12 +28,13 @@ export function providerReadinessAgents(
 
 export function createProviderReadinessPreparationFailure(issues: ReadonlyArray<{
   summary: string
-  actions: ReadonlyArray<{ actor: string; command: string }>
+  reason?: string
+  actions: ReadonlyArray<{ actor: string; command: string; label?: string }>
 }>): Error {
   const lines = ["Provider checks need attention"]
   for (const issue of issues) {
-    lines.push(issue.summary)
-    lines.push(...issue.actions.map((action) => `  ${action.actor}: ${action.command}`))
+    lines.push(issue.reason ? `${issue.summary}: ${issue.reason}` : issue.summary)
+    lines.push(...issue.actions.map((action) => `  ${action.actor}: ${action.command}${action.label ? ` (${action.label})` : ""}`))
   }
   return new DaemonPreparationFailure(lines.join("\n"))
 }

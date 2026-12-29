@@ -15,6 +15,7 @@ import {
   DaemonHealthWriter,
   createHealthNervesSink,
   getDefaultHealthPath,
+  markLastRunDown,
   startDaemonHealthHeartbeat,
   type DaemonHealthState,
   type DegradedComponent,
@@ -571,7 +572,7 @@ function scheduleCleanProcessExitAfterStopCommand(): void {
   // Account for the explicit daemon.stop path so the process exit catch-all
   // does not mislabel an operator-requested stop as an unexpected clean exit.
   _tombstoneWritten = true
-  writeStopCommandHealthState()
+  writeDownHealthState()
   setTimeout(() => process.exit(0), 100)
 }
 
@@ -754,12 +755,22 @@ function emitAwaitSetupError(agent: string, error: unknown): void {
 
 /* v8 ignore start — daemon health writer wiring, tested via daemon-health.test.ts @preserve */
 const healthWriter = new DaemonHealthWriter(getDefaultHealthPath())
-const healthSink = createHealthNervesSink(healthWriter, buildDaemonHealthState)
+// Nothing is written as this run's health until its start-up checks are over: a start that then fails must never have said "healthy".
+let startupChecksPassed = false
+let stopHealthHeartbeat = (): void => {}
+const healthSink = createHealthNervesSink({
+  writeHealth: (state) => { if (startupChecksPassed) healthWriter.writeHealth(state) },
+}, buildDaemonHealthState)
 registerGlobalLogSink(healthSink)
-const stopHealthHeartbeat = startDaemonHealthHeartbeat(healthWriter, buildDaemonHealthState)
 /* v8 ignore stop */
+markLastRunDown(healthWriter, getDefaultHealthPath())
 
-function writeStopCommandHealthState(): void {
+function startReportingHealth(): void {
+  startupChecksPassed = true
+  stopHealthHeartbeat = startDaemonHealthHeartbeat(healthWriter, buildDaemonHealthState)
+}
+
+function writeDownHealthState(): void {
   try {
     healthWriter.writeHealth({
       ...buildDaemonHealthState(),
@@ -767,7 +778,7 @@ function writeStopCommandHealthState(): void {
       uptimeSeconds: Math.floor(process.uptime()),
     })
   } catch {
-    // Health writes are best-effort during shutdown.
+    // Health writes are best-effort during shutdown and after a failed start.
   }
 }
 
@@ -841,6 +852,7 @@ async function prepareProviderRuntime(): Promise<void> {
   if (failures.length > 0) {
     throw createProviderReadinessPreparationFailure(failures)
   }
+  startReportingHealth()
 }
 
 function scheduleStartupSentinelAfterProviderPreload(agent: string, preload: Promise<void>): void {
@@ -902,7 +914,10 @@ void startDaemonAfterContainerCredentialBootstrap({
     }
     await daemon.start()
   },
-  markStartupFailure: () => { _tombstoneWritten = true },
+  markStartupFailure: () => {
+    _tombstoneWritten = true
+    writeDownHealthState()
+  },
   exit: (code) => process.exit(code),
 }).then(async (started) => {
   if (!started) return

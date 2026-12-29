@@ -240,7 +240,7 @@ export function providerLiveCheckFix(input: {
     case "auth-failure":
       return `Run '${authCommand}' to refresh credentials, or run '${useCommand}' to choose another provider/model for this lane.`
     case "usage-limit":
-      return `This usually means ${input.provider} hit a usage limit. Restore quota, then run 'ouro up' again. Or run '${useCommand}' to choose another provider/model for this lane.`
+      return `${input.provider} is out of credit or over its usage limit. Add credit or wait for the limit to reset, then run 'ouro up' again. Or run '${useCommand}' to choose another provider/model for this lane.`
     case "rate-limit":
       return `Run 'ouro up' again after a short wait. Or run '${useCommand}' to choose another provider/model for this lane.`
     case "server-error":
@@ -266,7 +266,7 @@ function providerLiveCheckActions(input: {
       return [authAction, useAction]
     case "usage-limit":
       return [
-        providerRetryAction({ agentName: input.agentName, label: "After restoring quota, check again" }),
+        providerRetryAction({ agentName: input.agentName, label: "After adding credit, or once the limit resets, check again" }),
         useAction,
       ]
     case "rate-limit":

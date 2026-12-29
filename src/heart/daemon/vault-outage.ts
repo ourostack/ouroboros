@@ -3,7 +3,9 @@ import type { ConfigCheckResult } from "./agent-config-check"
 
 export interface ReadinessIssueSummary {
   summary: string
-  actions: ReadonlyArray<{ actor: string; command: string }>
+  /** What the provider itself said, when it answered the live check with an error. Only that: other failures' details can hold paths or tool output. */
+  reason?: string
+  actions: ReadonlyArray<{ actor: string; command: string; label?: string }>
 }
 
 export interface VaultOutageDeps {
@@ -11,7 +13,7 @@ export interface VaultOutageDeps {
   check: (agent: string) => Promise<ConfigCheckResult>
   onDegraded: (agent: string, reason: string) => void
   onRecovered: (agent: string) => void
-  /** The vault answered on a retry but the provider failed its live check: not a vault outage, so it needs its own repair line. */
+  /** The vault answered but the provider failed its live check: not a vault outage, so it needs its own repair line. Also called before a start that this failure stops, so the health file can say why. */
   onProviderFailed: (agent: string, reason: string, fix: string | undefined) => void
   /** A main provider failed its live check and one of the agent's own fallbacks answered: turns work, on the backup. */
   onBackup: (agent: string, reason: string, fix: string | undefined, backup: NonNullable<ConfigCheckResult["backup"]>) => void
@@ -72,7 +74,12 @@ export async function prepareProviderRuntimeTolerantOfVaultOutage(
       message: "fresh provider readiness was unavailable before daemon startup",
       meta: { agent },
     })
-    return result.issue ?? {
+    if (result.providerFailure) report(agent, result, deps)
+    if (result.issue) {
+      const { summary, detail, actions } = result.issue
+      return { summary, actions, ...(result.providerFailure && detail ? { reason: detail } : {}) }
+    }
+    return {
       summary: `${agent}: provider runtime unavailable`,
       actions: [{ actor: "agent-runnable", command: "ouro doctor" }],
     }

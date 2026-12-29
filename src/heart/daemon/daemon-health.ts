@@ -147,7 +147,7 @@ export const HEALTH_TRACKED_EVENTS: ReadonlySet<string> = new Set([
  * Components don't know about the health writer — they just emit events.
  */
 export function createHealthNervesSink(
-  writer: DaemonHealthWriter,
+  writer: Pick<DaemonHealthWriter, "writeHealth">,
   getState: () => DaemonHealthState,
 ): (entry: LogEvent) => void {
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -167,6 +167,16 @@ export function createHealthNervesSink(
       writer.writeHealth(state)
     }, 1000)
   }
+}
+
+/**
+ * A run that was killed leaves its last state behind, often "healthy". The next start calls this first, so the file says
+ * "down" while it checks. The rest stays as it was: the reasons are still the last known ones, and `ouro up` tells an old
+ * run's file from a new one by `startedAt`.
+ */
+export function markLastRunDown(writer: Pick<DaemonHealthWriter, "writeHealth">, healthPath: string): void {
+  const last = readHealth(healthPath)
+  if (last && last.status !== "down") writer.writeHealth({ ...last, status: "down" })
 }
 
 export function readHealth(healthPath: string): DaemonHealthState | null {

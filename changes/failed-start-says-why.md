@@ -1,0 +1,1 @@
+When an agent has no backup provider and its main one is out of credit or over its usage limit, the start-up error and `ouro status` now give the provider's own reason and what to do, and the health file says `down` instead of `healthy`.
