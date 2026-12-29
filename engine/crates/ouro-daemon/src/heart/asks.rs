@@ -35,6 +35,10 @@ const JOB: &str = "scheduled:";
 /// failed model nor a daemon that stops leaves the job halfway.
 const OWED: &str = "asks_owed:";
 
+/// Marks a job cancelled from outside its own session, by task id. Without it the question is still
+/// asked, and nothing runs without a yes.
+const DROPPED: &str = "asks_dropped:";
+
 /// A job with something to do about its question.
 pub(super) enum Due {
     /// Its question to send, or a decision to go on with.
@@ -225,10 +229,32 @@ fn attempted(arc: &ArcStore, checkpoint_id: &str) -> bool {
     (sent.ok().flatten()).is_some_and(|r| r.status != SideEffectStatus::Cleared)
 }
 
-/// Whether the job that runs in `session` was cancelled.
+/// Removes the counter `name`, and no longer one that starts the same: a space sorts before
+/// everything a counter's name may hold.
+fn forget(arc: &ArcStore, name: &str) -> ouro_arc::Result<()> {
+    arc.prune_counters(name, &format!("{name} ")).map(|_| ())
+}
+
+/// Notes that `session` cancelled the job `id`. A repeating job may end its own runs and still have
+/// this one to finish, so only a cancel from elsewhere drops its question.
+pub(super) fn note_cancel(arc: &ArcStore, id: &str, session: &str) -> ouro_arc::Result<()> {
+    let name = format!("{DROPPED}{id}");
+    match session.strip_prefix(JOB) == Some(id) {
+        true => forget(arc, &name),
+        false => arc.incr_counter(&name, 1).map(|_| ()),
+    }
+}
+
+/// Whether the job that runs in `session` was cancelled from elsewhere.
 fn cancelled(arc: &ArcStore, session: &str) -> bool {
-    let task = (session.strip_prefix(JOB)).and_then(|id| arc.get_scheduled_task(id).ok()?);
+    let Some(id) = session.strip_prefix(JOB) else {
+        return false;
+    };
+    let name = format!("{DROPPED}{id}");
+    let dropped = arc.counters_with_prefix(&name);
+    let task = arc.get_scheduled_task(id).ok().flatten();
     task.is_some_and(|t| t.body.status == "cancelled")
+        && dropped.is_ok_and(|all| all.iter().any(|(found, _)| *found == name))
 }
 
 /// Whether the call behind an approval that is used up never ran.
@@ -403,10 +429,8 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
 
 /// The job behind `checkpoint_id` is owed nothing more.
 fn settled(arc: &ArcStore, checkpoint_id: &str) -> Result<(), Again> {
-    let name = format!("{OWED}{checkpoint_id}");
-    // The whole name is the prefix, so this takes that one only.
-    let gone = arc.prune_counters(&name, &format!("{name}~"));
-    gone.map(|_| ()).map_err(|e| Again::Soon(e.to_string()))
+    let gone = forget(arc, &format!("{OWED}{checkpoint_id}"));
+    gone.map_err(|e| Again::Soon(e.to_string()))
 }
 
 fn emit(daemon: &Daemon, event: &str, checkpoint_id: &str, error: &str) {
