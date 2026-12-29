@@ -4,7 +4,7 @@
 use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
-use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
+use ouro_arc::{ArcStore, KIND_HAND_OFFS, KIND_OBLIGATIONS, KIND_SCHEDULED_TASKS, TASK_WATCHING};
 use ouro_core::{Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, Role, Trust};
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
@@ -205,6 +205,24 @@ fn a_finished_strand_wakes_the_chat_that_asked() {
         "Done means: Every fare is in the table.",
     ] {
         assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+    }
+}
+
+#[test]
+fn a_job_handed_off_keeps_its_place() {
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let arc = w.arc();
+    let chat = arc.source_for_session("cli", None).unwrap().place;
+    assert_ne!(chat, ouro_arc::Source::default().place);
+    let wake = format!("wake-{id}-1");
+    for (kind, id) in [
+        (KIND_SCHEDULED_TASKS, &id),
+        (KIND_HAND_OFFS, &id),
+        (KIND_SCHEDULED_TASKS, &wake),
+    ] {
+        assert_eq!(arc.record_source(kind, id).unwrap().place, chat, "{kind}");
     }
 }
 

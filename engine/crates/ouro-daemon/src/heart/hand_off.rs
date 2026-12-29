@@ -349,10 +349,11 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
         rows.push((id.clone(), json!(task), json!(record)));
         ids.push(id);
     }
+    let source = store.tool_source(ctx, now_ms);
     let saved = store.transaction(|tx| {
         for (id, task, record) in &rows {
-            tx.put_record(KIND_SCHEDULED_TASKS, id, task)?;
-            tx.put_record(KIND_HAND_OFFS, id, record)?;
+            tx.put_record_from(KIND_SCHEDULED_TASKS, id, task, &source)?;
+            tx.put_record_from(KIND_HAND_OFFS, id, record, &source)?;
         }
         Ok(())
     });
@@ -774,13 +775,18 @@ fn save_step(arc: &ArcStore, row: &mut Row, task: Option<u64>) -> ouro_arc::Resu
 }
 
 fn save(arc: &ArcStore, rows: &[&Row], wake: Option<&ScheduledTask>) -> ouro_arc::Result<()> {
+    // A wake comes from where its job does. Not knowing it is no reason to hold back the news.
+    let job = rows.first().filter(|_| wake.is_some());
+    let source = job.and_then(|row| arc.record_source(KIND_SCHEDULED_TASKS, &row.id).ok());
+    let source = source.unwrap_or_default();
     arc.transaction(|tx| {
         for row in rows {
             let body = serde_json::to_value(&row.job)?;
             tx.cas_update(KIND_HAND_OFFS, &row.id, row.generation, &body)?;
         }
         if let Some(wake) = wake {
-            tx.put_record(KIND_SCHEDULED_TASKS, &wake.id, &serde_json::to_value(wake)?)?;
+            let body = serde_json::to_value(wake)?;
+            tx.put_record_from(KIND_SCHEDULED_TASKS, &wake.id, &body, &source)?;
         }
         Ok(())
     })
