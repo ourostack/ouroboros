@@ -10,7 +10,7 @@ use crate::{ExecResult, Parsed, Reached, SOON, TOOL_NAME, failure, flag, has, ne
 use ouro_core::ouro_cli::agent_word;
 use ouro_daemon::control_api::{ControlClient, read_descriptor};
 use ouro_daemon::credentials::SECOND_COPILOT;
-use ouro_daemon::models::{self, Moved, Newer, Switch, SwitchError, TestFailure};
+use ouro_daemon::models::{self, Moved, Newer, Switch, SwitchError, leave_it};
 use ouro_daemon::providers::{
     LaneProbe, OURO_PROVIDERS, ProviderOffer, Silence, provider_settings, sign_in,
 };
@@ -887,16 +887,17 @@ fn code_and_fix(error: &SwitchError, root: &Path, asked: &Switch) -> (&'static s
                 ),
             )
         }
-        SwitchError::TestFailed { cause, .. } => {
+        SwitchError::TestFailed {
+            cause,
+            retry_after_ms,
+            ..
+        } => {
             let first = match cause {
-                TestFailure::RateLimited { retry_after_ms } => {
-                    TestFailure::leave_it(*retry_after_ms)
-                }
-                TestFailure::Unavailable => "wait a few minutes".into(),
-                TestFailure::Unreachable => {
+                Silence::Busy => leave_it(*retry_after_ms),
+                Silence::Unreachable => {
                     "check this machine's network connection and the provider's address".into()
                 }
-                TestFailure::Refused => "the error is the provider's own; fix what it names".into(),
+                _ => "the error is the provider's own; fix what it names".into(),
             };
             (
                 "model_test_failed",
@@ -1011,7 +1012,7 @@ mod tests {
 
     #[test]
     fn what_to_do_about_a_failed_test_fits_the_failure() {
-        let fix = |cause| {
+        let fix = |cause, retry_after_ms| {
             let asked = Switch {
                 lanes: LANES.to_vec(),
                 provider: "minimax".into(),
@@ -1021,15 +1022,14 @@ mod tests {
                 lane: LaneName::Inner,
                 error: "x".into(),
                 cause,
+                retry_after_ms,
             };
             code_and_fix(&error, Path::new("/x.ouro"), &asked).1
         };
-        let limited = |retry_after_ms| fix(TestFailure::RateLimited { retry_after_ms });
-        assert!(limited(None).starts_with("wait a few minutes"));
-        assert!(limited(Some(3_600_000)).starts_with("wait 60 minutes"));
-        assert!(fix(TestFailure::Unavailable).starts_with("wait a few minutes"));
-        assert!(fix(TestFailure::Unreachable).contains("network"));
-        assert!(fix(TestFailure::Refused).contains("fix what it names"));
+        assert!(fix(Silence::Busy, None).starts_with("wait a few minutes"));
+        assert!(fix(Silence::Busy, Some(1_800_000)).starts_with("wait at least 30 minutes"));
+        assert!(fix(Silence::Unreachable, None).contains("network"));
+        assert!(fix(Silence::OutOfQuota, None).contains("fix what it names"));
     }
 
     #[test]
