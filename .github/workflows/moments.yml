@@ -16,8 +16,14 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, shared-login]
+        options: [moments, passing-asks, shared-login, wording-check, wording, wording-preflight, opening]
         default: moments
+      cases:
+        description: "Wording: case numbers, protections, filing, or all"
+        default: "18"
+      arm:
+        description: "Wording: before, integrated, omit:<number> or filing-old"
+        default: integrated
   pull_request:
     paths:
       - .github/workflows/moments.yml
@@ -33,6 +39,175 @@ permissions:
   contents: read
 
 jobs:
+  wording-preflight:
+    if: github.event_name == 'workflow_dispatch' && inputs.play == 'wording-preflight'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: arimendelow-words-reminder-approval
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: Run the repository preflight on the product branch
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(git rev-parse HEAD)" = 32155f4dc1626d0dec0f53301db841ae3594dcd3
+          npm run worktree:bootstrap
+          npm run release:preflight -- --base-ref origin/main
+          python3 -B engine/tools/test_words.py
+          git show c89817bbccfebc1f5fd0864ed23f3c6966114264:engine/crates/ouro-daemon/src/heart/scheduler.rs > "$RUNNER_TEMP/scheduler.rs"
+          python3 -B - "$RUNNER_TEMP/scheduler.rs" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "engine/tools")
+          from test_words import CASES, WORDS, read_words
+          import re
+          src = re.sub(r"\\\n\s*", "", Path(sys.argv[1]).read_text())
+          for name in ["approval-chat", "approval-cli", "reminder-approval"]:
+              text = read_words((WORDS / "scheduled" / (name + ".inc")).read_text(), {c["id"] for c in CASES})
+              if '"' + text + '"' not in src:
+                  raise SystemExit(f"Changed scheduler wording: {name}")
+              print(f"Unchanged scheduler wording: {name}")
+          PY
+      - name: Check the busy chat's reminder handoff
+        working-directory: engine
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          cargo fmt --all -- --check
+          cargo test --locked -p ouro-daemon --test ouro-daemon -- \
+            live_steer_and_continuity::a_handed_reminder_ \
+            proactive_send::a_job_made_beside_a_busy_chat_asks_in_that_chat \
+            proactive_send::a_job_made_in_a_thread_of_its_own_is_left_to_approvals \
+            | tee "$RUNNER_TEMP/handed"
+          grep -F 'test result: ok. 5 passed;' "$RUNNER_TEMP/handed"
+
+  opening:
+    if: github.event_name == 'workflow_dispatch' && inputs.play == 'opening'
+    runs-on: ubuntu-latest
+    env:
+      WORDS: 32155f4dc1626d0dec0f53301db841ae3594dcd3
+      DISCOVERY: f9b28ee43921b59357860265039ed416448125cb
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Measure the exact candidate with both synthetic tool catalogs
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin refs/pull/5019/head | cut -f1)" = "$DISCOVERY"
+          test "$(git ls-remote origin refs/heads/arimendelow-words-reminder-approval | cut -f1)" = "$WORDS"
+          combined=$(git merge-tree --write-tree "$WORDS" "$DISCOVERY")
+          test "$combined" = f3e82f79cb4c1294e00700283071194244a4a6e5
+          git diff --exit-code "$WORDS" "$combined" -- engine/words
+          wake=$(git rev-parse HEAD:engine/tools/word_integrated.inc)
+          export GIT_INDEX_FILE="$RUNNER_TEMP/measurement.index"
+          git read-tree "$combined"
+          git update-index --cacheinfo "100644,$wake,engine/words/wake.inc"
+          tree=$(git write-tree)
+          echo "Wording $WORDS + discovery $DISCOVERY = $combined; wake $wake from $GITHUB_SHA: $tree" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir "$RUNNER_TEMP/combined"
+          git archive "$tree" engine | tar -x -C "$RUNNER_TEMP/combined"
+          cd "$RUNNER_TEMP/combined/engine"
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --test ouro-daemon -- \
+            --exact daemon_cache_and_context::discovery::a_hundred_jobs_reach_the_same_tools_under_thirty_thousand_initial_tokens \
+            --nocapture | tee "$RUNNER_TEMP/measurement"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/measurement"
+          grep -F 'Synthetic daemon full: 100/100 jobs' "$RUNNER_TEMP/measurement" >> "$GITHUB_STEP_SUMMARY"
+          grep -F 'Synthetic daemon discovery: 100/100 jobs' "$RUNNER_TEMP/measurement" >> "$GITHUB_STEP_SUMMARY"
+
+  wording:
+    if: github.event_name == 'workflow_dispatch' && (inputs.play == 'wording-check' || inputs.play == 'wording')
+    runs-on: ubuntu-latest
+    # #3803, 2026-12-28: ten rounds per scene plus the cold engine build; provisional.
+    timeout-minutes: 240
+    env:
+      WORDS: 32155f4dc1626d0dec0f53301db841ae3594dcd3
+      BASE: c89817bbccfebc1f5fd0864ed23f3c6966114264
+      ADVICE: 54e1d336a694fdc14da59f5f2892df0622002381
+      ARM: ${{ inputs.arm }}
+      CASES: ${{ inputs.cases }}
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the subject and select the fictional cases
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin refs/heads/arimendelow-words-reminder-approval | cut -f1)" = "$WORDS"
+          git diff --exit-code "$WORDS" HEAD -- engine ':!engine/crates/ouro-daemon/examples/wording.rs' \
+            ':!engine/crates/ouro-daemon/examples/moments/mod.rs' ':!engine/tools/word_moments.py' \
+            ':!engine/tools/test_word_moments.py' ':!engine/tools/word_scenes.json' ':!engine/tools/word_candidate.inc' \
+            ':!engine/tools/word_integrated.inc' ':!engine/tools/word_filing.json'
+          git show "$BASE:engine/crates/ouro-daemon/src/lib.rs" > "$RUNNER_TEMP/original.rs"
+          git show "$ADVICE:engine/crates/ouro-daemon/src/lib.rs" > "$RUNNER_TEMP/advice.rs"
+          git show "$WORDS:engine/words/wake.inc" > "$RUNNER_TEMP/before.inc"
+          echo "Subject $WORDS, trial $GITHUB_SHA, $ARM, cases $CASES" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -B engine/tools/word_moments.py "$ARM" "$CASES" "$RUNNER_TEMP/before.inc" \
+            > "$RUNNER_TEMP/trial.json" 2> >(tee -a "$GITHUB_STEP_SUMMARY" >&2)
+          python3 -B -m unittest discover -s engine/tools -p 'test_word*.py'
+          python3 -B - "$RUNNER_TEMP" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "engine/tools")
+          from test_words import CASES, WORDS, read_words
+          from word_moments import integrated
+          root = Path(sys.argv[1])
+          def original(name):
+              src = (root / name).read_text()
+              literal = src.split('const STATIC_INSTRUCTIONS: &str = ', 1)[1].split('";\n', 1)[0] + '"'
+              return json.loads(literal.replace("\\\n    ", ""))
+          wake = original("original.rs")
+          ids = {case["id"] for case in CASES}
+          if wake != read_words((WORDS / "wake.inc").read_text(), ids):
+              raise SystemExit("The extraction changed main's wake.")
+          advice = original("advice.rs")
+          passage = advice[advice.index("Before you explain"):advice.index("Keep a note")]
+          repair = wake[wake.index("When something is late"):wake.index("That change putting")]
+          candidate = integrated()
+          if candidate.count(passage) != 1 or candidate.count(repair) != 1:
+              raise SystemExit("Use the exact advice and repair text in the proposed opening.")
+          print(f"Main wake unchanged: {len(wake)} characters. Exact repair: {len(repair)}. Exact advice: {len(passage)}.")
+          PY
+      - name: Compile the example and check the extracted wake and habit on the hosted runner
+        working-directory: engine
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example wording
+          cargo test --locked -p ouro-daemon --lib -- shared_orientation_tests habit_prompt_tests \
+            hands::desk::tests::every_agent_has_desk_for_each_of_its_desks_unless_it_opts_out \
+            | tee "$RUNNER_TEMP/named-tests"
+          grep -F 'a_persons_credentials_stay_theirs_and_universal_lessons_are_shared ... ok' "$RUNNER_TEMP/named-tests"
+          grep -F 'a_habit_shows_its_own_words_and_only_the_rhythm_it_has ... ok' "$RUNNER_TEMP/named-tests"
+          grep -F 'every_agent_has_desk_for_each_of_its_desks_unless_it_opts_out ... ok' "$RUNNER_TEMP/named-tests"
+      - name: Verify the selected worlds with passing and failing stand-ins
+        run: |
+          set -euo pipefail
+          engine/target/debug/examples/wording --label controls --insists 0 \
+            < "$RUNNER_TEMP/trial.json" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Play only the selected wording trials
+        if: inputs.play == 'wording'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          engine/target/debug/examples/wording --label "$ARM" --insists 0 \
+            --secrets-file "$file" --rounds "$ROUNDS" < "$RUNNER_TEMP/trial.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
   moment:
     name: ${{ matrix.tool }}, ${{ matrix.version }}
     if: github.event_name == 'pull_request' || inputs.play == 'moments'
