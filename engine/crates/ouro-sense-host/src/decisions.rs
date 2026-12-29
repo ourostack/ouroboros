@@ -10,7 +10,7 @@
 
 use super::PendingApproval;
 use crate::runner::ApprovalPrompt;
-use ouro_arc::{ArcStore, Result, StoredSideEffectPayload};
+use ouro_arc::{ArcStore, Result, StoredSideEffectPayload, TurnStatus};
 use ouro_core::exec::Trust;
 use ouro_core::turn::ApprovalDisposition;
 use ouro_sense_sdk::{ComposedUi, OutboundParams};
@@ -180,6 +180,8 @@ pub(super) struct Approved {
     pub actor_trust: Trust,
     /// What the card asked, as it said it.
     pub summary: String,
+    #[serde(default)]
+    pub expires_at_ms: u64,
 }
 
 impl Approved {
@@ -379,21 +381,48 @@ impl Decisions<'_> {
         Ok(Some(serde_json::from_value(raw)?))
     }
 
-    /// The answers to cards in a chat whose turns aren't settled: running, or waiting to go on.
-    /// Each comes with its turn's key.
-    pub fn in_progress(
+    /// Answers that may still be repeated: an unsettled turn, or a settled one before the
+    /// original request expires. The optional deadline belongs only to a settled turn.
+    pub fn unheard_candidates(
         &self,
         transport: &str,
         conversation: &str,
-    ) -> Result<Vec<(String, Approved)>> {
+        now_ms: u64,
+    ) -> Result<Vec<(String, Approved, Option<u64>)>> {
         let turns = &self.0;
-        let answers = turns.unsettled_turns_with(transport, conversation, &fact("turn", ""))?;
+        let answers = turns.turns_with(transport, conversation, &fact("turn", ""))?;
         answers
             .into_iter()
-            .filter(|(_, raw)| raw["kind"] != "choice")
-            .map(|(key, raw)| {
-                let Decided::Approval(approved) = serde_json::from_value(raw)?;
-                Ok((key, approved))
+            .filter(|(_, raw, _)| raw["kind"] != "choice")
+            .map(|(key, raw, status)| {
+                let Decided::Approval(mut approved) = serde_json::from_value(raw)?;
+                // Older answers kept the expiry on their original card only.
+                if approved.expires_at_ms == 0 {
+                    let cards = turns.side_effect_payloads_with(
+                        &fact("card", ""),
+                        "$.checkpoint_id",
+                        &approved.checkpoint_id,
+                    )?;
+                    for card in cards {
+                        let Card::Approval {
+                            digest,
+                            expires_at_ms,
+                            ..
+                        } = serde_json::from_value(card)?;
+                        if ct_eq_str(&digest, &approved.digest) {
+                            approved.expires_at_ms = expires_at_ms;
+                            break;
+                        }
+                    }
+                }
+                let unsettled = matches!(status, TurnStatus::Pending | TurnStatus::Running);
+                let until = (!unsettled).then_some(approved.expires_at_ms);
+                Ok((key, approved, until))
+            })
+            .filter(|answer: &Result<_>| {
+                answer
+                    .as_ref()
+                    .map_or(true, |(_, _, until)| until.is_none_or(|t| t > now_ms))
             })
             .collect()
     }
@@ -570,6 +599,7 @@ mod tests {
             approved: true,
             actor_trust: Trust::Family,
             summary: "Run it".into(),
+            expires_at_ms: 0,
         };
         assert_eq!(card.trust(Trust::Family), Trust::Stranger);
         for trust in Trust::ALL {

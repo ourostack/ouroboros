@@ -1,0 +1,1 @@
+Repeating a bare approval after an earlier answer got no confirmed reply no longer answers another waiting request, even after a restart. The agent asks which request was meant until the earlier request's original expiry or a confirmed reply; numbered answers still work throughout. This applies to approval cards and scheduled questions in the same chat.

@@ -4,7 +4,9 @@
 //! The question and its answer are write-once facts beside the host's other decisions
 //! (`decisions.rs`). The scheduler asks, and resumes the job on the answer or on silence.
 
-use super::{Host, IngressApprovalContext, conv_key, reply_target, unified_threads};
+use super::{
+    Host, IngressApprovalContext, conv_key, reply_target, unheard_expiry_notice, unified_threads,
+};
 use crate::identity;
 use crate::runner::ApprovalPrompt;
 use ouro_arc::{SideEffectStatus, TurnStatus};
@@ -504,6 +506,12 @@ impl Host {
         if !waiting.is_empty() {
             note += " If they meant one of these, ask which.";
         }
+        if bare
+            && another
+            && let Some(answers) = self.unheard_answers(&p.transport, &p.conversation_id)
+        {
+            note += &unheard_expiry_notice(&answers, now);
+        }
         // A stranger may get no reply, so nobody hears it from theirs.
         if self.trust_of(sense, p) == Trust::Stranger {
             ended.clear();
@@ -514,17 +522,30 @@ impl Host {
         }))
     }
 
-    /// The questions answered in a chat by messages whose turns aren't settled, each with its
-    /// turn's key.
-    pub(super) fn asks_in_progress(
+    /// Answered questions that may still be repeated, including settled turns until the
+    /// original question expires. A settled turn carries that deadline.
+    pub(super) fn ask_unheard_candidates(
         &self,
         transport: &str,
         conversation: &str,
-    ) -> Result<Vec<(String, String)>, String> {
+    ) -> Result<Vec<(String, String, Option<u64>)>, String> {
         // Where [`AskReading::answers`] is journaled.
-        (self.inner.store)
-            .unsettled_turns_noting(transport, conversation, "$.ask.answers[0]")
-            .map_err(|e| e.to_string())
+        let answers = (self.inner.store)
+            .turns_noting(transport, conversation, "$.ask.answers[0]")
+            .map_err(|e| e.to_string())?;
+        let mut kept = Vec::new();
+        for (turn, id, status) in answers {
+            let unsettled = matches!(status, TurnStatus::Pending | TurnStatus::Running);
+            let until = if unsettled {
+                None
+            } else {
+                Some(self.asked(&id)?.map_or(0, |ask| ask.expires_at_ms))
+            };
+            if until.is_none_or(|t| t > self.now()) {
+                kept.push((turn, id, until));
+            }
+        }
+        Ok(kept)
     }
 
     /// How far whoever sent `p` is trusted. A sense's word for a stranger lets them talk, never
