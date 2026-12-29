@@ -176,11 +176,6 @@ pub(crate) fn told(
             lines.push_str(&from);
         }
     }
-    (!lines.is_empty()).then(|| {
-        format!(
-            "limits people and agents set, as they stand now. Keep to them in what you send, pass on \
-             or plan for the person or agent named, whoever asked, unless the one who set the limit \
-             has said otherwise since:{lines}"
-        )
-    })
+    (!lines.is_empty())
+        .then(|| format!(include!("../../../../words/chat/limits.inc"), lines = lines))
 }

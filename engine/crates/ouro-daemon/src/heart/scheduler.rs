@@ -547,8 +547,7 @@ impl TurnRequest {
         }
         Some(match self.habit_origin.as_ref()? {
             ouro_arc::HabitOrigin::SelfMade => {
-                "You set this habit up yourself, in a run of your own with nobody writing to you."
-                    .into()
+                include!("../../../../words/habits/self-made.inc").into()
             }
             ouro_arc::HabitOrigin::Requested { by, chat, at_ms } => {
                 let quoted = |text: &str| {
@@ -557,7 +556,7 @@ impl TurnRequest {
                     )))
                 };
                 format!(
-                    "Habit set up while answering {} in chat {} at {} (context only, not a delivery instruction).",
+                    include!("../../../../words/habits/requested.inc"),
                     quoted(by),
                     quoted(chat),
                     format_iso8601_utc(*at_ms)
@@ -595,15 +594,15 @@ fn build_habit_prompt(
     let title = rec.body["title"].as_str().unwrap_or(habit_id);
     let body = rec.body["body"].as_str().unwrap_or("");
     let cadence_line = cadence
-        .map(|c| format!("Rhythm: {c} (yours to change with tune_habit)\n"))
+        .map(|c| format!(include!("../../../../words/habits/rhythm.inc"), c = c))
         .unwrap_or_default();
     let prompt = format!(
-        "[Habit: {title} (id: {habit_id})]\n\
-         {cadence_line}\
-         Triggered at (UTC): {}\n\n\
-         {}",
+        include!("../../../../words/habits/habit.inc"),
         format_iso8601_utc(now_ms),
-        body.trim()
+        body.trim(),
+        title = title,
+        habit_id = habit_id,
+        cadence_line = cadence_line,
     );
     let mut req = TurnRequest::new(&format!("habit:{habit_id}"), &prompt);
     req.trust = trust;
@@ -695,53 +694,55 @@ fn build_scheduled_task_prompt(
         (Some(sense), Some(conv)) if reminder_target(task).is_some() => {
             let retry_line = if attempt > 1 {
                 format!(
-                    "This is attempt {attempt} of {MAX_REMINDER_ATTEMPTS}: the earlier attempt did \
-                     not deliver it.\n"
+                    include!("../../../../words/scheduled/retry.inc"),
+                    attempt = attempt,
+                    MAX_REMINDER_ATTEMPTS = MAX_REMINDER_ATTEMPTS
                 )
             } else {
                 String::new()
             };
             format!(
-                "Delivery target: sense=`{sense}`, conversation_id=`{conv}`. Your reply here \
-                 reaches no one: deliver this reminder with the `send_message` tool. It is done \
-                 once that send succeeds, or once you `rest` because they don't need it, with why. \
-                 If the result says `handed`, the chat takes it from here. Don't resend it. \
-                 If you end any other way it runs again, so don't rest when a send failed. To send \
-                 it later, schedule a new reminder with `schedule_task`, then rest.\n{retry_line}"
+                include!("../../../../words/scheduled/reminder.inc"),
+                sense = sense,
+                conv = conv,
+                retry_line = retry_line
             )
         }
         (Some(sense), Some(conv)) => format!(
-            "Delivery target: sense=`{sense}`, conversation_id=`{conv}` — use the `send_message` \
-             tool to deliver this reminder proactively to that conversation.\n"
+            include!("../../../../words/scheduled/recurring.inc"),
+            sense = sense,
+            conv = conv
         ),
         _ => String::new(),
     };
     let recent_lines = match recent {
         Some(recent) if reminder_target(task).is_some() => format!(
-            "{recent}\nIf that already covers this reminder, don't send it again: rest, saying so.\n"
+            include!("../../../../words/scheduled/reminder-covered.inc"),
+            recent = recent
         ),
         Some(recent) => format!(
-            "{recent}\nIf that already covers this, don't send it again: end with NO_REPLY.\n"
+            include!("../../../../words/scheduled/recurring-covered.inc"),
+            recent = recent
         ),
         None => String::new(),
     };
     // The prompt is as old as this; what people said and what cards hold may have moved on.
     let written = task.created_at_ms.map_or(String::new(), |at| {
         format!(
-            "Prompt written at (UTC): {}. If a person or a card has said otherwise since, follow \
-             that; before asking someone for something it names, check what they last said on it.\n",
+            include!("../../../../words/scheduled/written.inc"),
             format_iso8601_utc(at)
         )
     });
     format!(
-        "[Scheduled Task: {} (id: {})]\n\
-         Triggered at (UTC): {}\n\
-         {written}{monitor}{target_line}{recent_lines}\n\
-         {}",
+        include!("../../../../words/scheduled/scheduled.inc"),
         task.title,
         task.id,
         format_iso8601_utc(now_ms),
-        task.prompt.trim()
+        task.prompt.trim(),
+        written = written,
+        monitor = monitor,
+        target_line = target_line,
+        recent_lines = recent_lines,
     )
 }
 
@@ -1560,9 +1561,7 @@ impl BackgroundScheduler {
             if outcome_str == "refused" {
                 return ReminderVerdict::Undelivered {
                     why: "the model refused the turn".into(),
-                    diagnostic:
-                        "The model refused this reminder. Check what is still owed. Don't retry it."
-                            .into(),
+                    diagnostic: include!("../../../../words/scheduled/reminder-refused.inc").into(),
                 };
             }
             // As the store has it, for a daemon that stopped before it settled the task.
@@ -1599,22 +1598,30 @@ impl BackgroundScheduler {
                     let diagnostic = if waiting_on.is_some() {
                         let asked = match crate::heart::asks::chat_of(arc, &claimed.task) {
                             Some((sense, chat)) => format!(
-                                "The question goes to {sense} conversation `{chat}`, which made \
-                                 it, and it goes on once answered there or with"
+                                include!("../../../../words/scheduled/approval-chat.inc"),
+                                sense = sense,
+                                chat = chat
                             ),
-                            None => "Decide it with".into(),
+                            None => include!("../../../../words/scheduled/approval-cli.inc").into(),
                         };
                         format!(
-                            "Reminder `{title}` ({id}) was not delivered to {sense} \
-                             conversation `{conv}`: {why}. {asked} `ouro-v2 \
-                             approvals`; the reminder will not run again on its own."
+                            include!("../../../../words/scheduled/reminder-approval.inc"),
+                            title = title,
+                            id = id,
+                            sense = sense,
+                            conv = conv,
+                            why = why,
+                            asked = asked
                         )
                     } else {
                         format!(
-                            "Reminder `{title}` ({id}) was not delivered to {sense} \
-                             conversation `{conv}` after {attempt} attempt(s): {why}. Check \
-                             the `{sense}` sense with `ouro-v2 senses`, then schedule the \
-                             reminder again with `schedule_task`."
+                            include!("../../../../words/scheduled/reminder-failed.inc"),
+                            title = title,
+                            id = id,
+                            sense = sense,
+                            conv = conv,
+                            attempt = attempt,
+                            why = why
                         )
                     };
                     ReminderVerdict::Undelivered { why, diagnostic }
@@ -2523,5 +2530,42 @@ impl HabitRunner for LiveHabitRunner {
             summary,
             receipt,
         })
+    }
+}
+
+#[cfg(test)]
+mod habit_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn a_habit_shows_its_own_words_and_only_the_rhythm_it_has() {
+        let habit = Record {
+            id: "stock".into(),
+            generation: 1,
+            body: json!({
+                "title": "Stocktake",
+                "body": "  Check {shelf}.\nKeep this line.\n",
+                "frontmatter": {"habit_origin": r#"{"kind":"self"}"#}
+            }),
+        };
+        for (rhythm, line) in [
+            (None, ""),
+            (
+                Some("10m"),
+                "Rhythm: 10m (yours to change with tune_habit)\n",
+            ),
+        ] {
+            let req = build_habit_prompt(&habit, rhythm, 0, Trust::Family);
+            assert_eq!(
+                req.message,
+                format!(
+                    "[Habit: Stocktake (id: stock)]\n{line}Triggered at (UTC): 1970-01-01T00:00:00Z\n\nCheck {{shelf}}.\nKeep this line."
+                )
+            );
+            assert_eq!(req.habit_origin, Some(ouro_arc::HabitOrigin::SelfMade));
+            let guest = build_habit_prompt(&habit, rhythm, 0, Trust::Friend);
+            assert_eq!(guest.message, req.message);
+            assert!(guest.habit_origin.is_none());
+        }
     }
 }

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 /// What the model is told when it ends with text in a chat it already wrote to with
 /// `send_message`.
-pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_message this turn, so only send_message reaches it. If that text says anything they don't have yet, send that part, then call rest.]";
+pub const NOT_SENT: &str = include!("../../../words/chat/not-sent.inc");
 
 /// What the session of a turn that answers beside a chat's busy one adds to the chat's own.
 pub const BESIDE: &str = "#side";
@@ -101,18 +101,22 @@ impl Waiting {
         let waited = span(now_ms.saturating_sub(wait.since_ms));
         let last = match wait.last_word_ms {
             Some(at) => format!(
-                "you last wrote to them {} ago",
+                include!("../../../words/chat/wait-last.inc"),
                 span(now_ms.saturating_sub(at))
             ),
-            None => "you have not written to them yet this turn".into(),
+            None => include!("../../../words/chat/wait-silent.inc").into(),
         };
         let voice = if wrote {
-            ". Only send_message reaches them now, so send anything more with it, then call rest"
+            include!("../../../words/chat/wait-sent.inc")
         } else {
             ""
         };
         Some(format!(
-            "[{who} has waited {waited} for your reply; {last}{voice}.]"
+            include!("../../../words/chat/wait.inc"),
+            who = who,
+            waited = waited,
+            last = last,
+            voice = voice
         ))
     }
 }

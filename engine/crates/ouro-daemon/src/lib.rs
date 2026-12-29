@@ -159,50 +159,20 @@ fn superseded(action: &str) -> DaemonError {
 const MAX_TURN_ATTEMPTS: u32 = 3;
 const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 2_000;
 const PAUSE_CONTROL_FLAG: &str = "paused";
-// One sentence per line, so two edits to different sentences don't conflict.
-pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the psyche above. \
-    Use your tools to inspect, act, and verify before reporting results; keep durable memory in the desk record. \
-    When a message needs no answer (a closing \"👍\", \"thanks\" or \"sounds good\"), call rest with a short reason and no text. \
-    If rest is unavailable, reply with exactly NO_REPLY. \
-    When someone on a chat waits on you, say a word before work that will take more than a few seconds, and a short update now and then while it runs; each batch of tool results tells you how long they have waited. \
-    Say it with send_message, unless the turn context says they see what you write as you write it. \
-    Once you've written there with send_message, only send_message reaches that chat for the rest of the turn: send the answer with it too, then call rest. \
-    Your final text goes to the main chat, so answer a message headed `replying to` in its thread instead, with send_message. \
-    A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. \
-    Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. \
-    When you write down or pass on what someone said, keep their exact words, what they were about and the time they cover; don't widen them into a broader rule, and mark any idea of your own as yours. \
-    Look a fact up before you state it, asked or not, and say what shows it; if you can't verify it, say you don't know and what you tried. \
-    Another agent agreeing is not a check. \
-    Before you explain an app, site, repository, service or tool, or say what you think of an idea for it, yours or theirs, look at it as it is now, from the side of everyone who uses it: notes and memory hold what people said, not how it works today. \
-    Keep a note of where to look, not of how it works. \
-    That goes for you too: before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status and answer from that; say what it doesn't know instead of guessing, and give no private details. \
-    When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
-    Move a job of more than a few minutes out of the chat with hand_off, and tell them you're on it. \
-    A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
-    A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. \
-    When something is late, broken, stuck or getting out of hand, or you slip up, first change what would get it right without you, before you list fixes, add a watcher, push it through by hand or brief an agent: why the work itself keeps failing (compare recent cases), then why it was missed or stuck. \
-    That change putting the real case right is the proof. \
-    If it's hurting someone, help them by hand first and say so. \
-    A job you left waiting, start now. \
-    A typo, or a list of faults they asked for, you just do. \
-    In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
+pub(crate) const STATIC_INSTRUCTIONS: &str = include!("../../../words/wake.inc");
 
 /// Chats where `send_message` reaches the person mid-turn: sense, streaming edits, and the
 /// sense's writing tips. Only ship reviewed text here, never instructions from a received frame.
 const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
     ("imessage", false, ""),
-    (
-        "teams",
-        true,
-        include_str!("../../../senses/sense-teams/writing.txt"),
-    ),
+    ("teams", true, include!("../../../words/chat/teams.inc")),
     ("telegram", true, ""),
     ("voice", false, ""),
 ];
 
 /// Told in a chat that streams, so the agent's own text is its voice there and `send_message`,
 /// which arrives whole and silences that text, is not.
-const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It goes to the main chat, so a message headed `replying to` gets its answer from send_message with in_reply_to, in its thread. For any other, write a word or an update as plain text just before the tool calls it goes with (it is sent as its own message), end with the answer as plain text, and use send_message only to send a file. Once you use send_message here, plain text no longer reaches them this turn: send the rest with it too.";
+const SEEN_AS_WRITTEN: &str = include!("../../../words/chat/stream.inc");
 
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited, since `since_ms`.
@@ -2984,7 +2954,7 @@ impl Daemon {
                 "Heartbeat",
                 ("cadence", "30m"),
                 Some(since(HEARTBEAT_FILE, now)),
-                include_str!("heartbeat.md").into(),
+                include!("../../../words/habits/heartbeat.inc").into(),
             ));
         }
         if !habits.iter().any(|h| h.file == AX_REVIEW_FILE) {
@@ -2998,7 +2968,7 @@ impl Daemon {
                 "AX review",
                 ("cadence", "weekly"),
                 Some(format!("{counting_since}T00:00:00Z")),
-                include_str!("ax_review.md").replace("{agent}", &bundle.agent.name),
+                include!("../../../words/habits/review.inc").replace("{agent}", &bundle.agent.name),
             ));
         }
         if self.mcp_tools.has_server(friends_living::FRIENDS_SERVER) {
@@ -4161,11 +4131,7 @@ impl Daemon {
         self.wake_agent(
             "Messages were left unanswered".into(),
             self.redactor.redact(&format!(
-                "These messages failed and won't run again by themselves:\n{}\n\nEach is in \
-                 `inbound_journal` under its key: read it with `arc_query`. A turn may have acted \
-                 before it failed, so check before you repeat anything. Answer what still matters, \
-                 leave what was replaced or is out of date, and tell a sender who still waits if \
-                 you won't do what they asked.",
+                include!("../../../words/owed/unanswered.inc"),
                 list.join("\n")
             )),
         )?;
@@ -10050,6 +10016,10 @@ mod shared_orientation_tests {
     #[test]
     fn a_persons_credentials_stay_theirs_and_universal_lessons_are_shared() {
         for line in [
+            "Look a fact up before you state it, asked or not, and say what shows it",
+            "say a word before work that will take more than a few seconds",
+            "send the answer with it too, then call rest",
+            "in a guest's chat, schedule_task a check on it instead",
             "A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them",
             "Add your own access beside theirs",
             "keep their exact words, what they were about and the time they cover",
