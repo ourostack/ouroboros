@@ -86,19 +86,17 @@ pub fn bind_inbound(
         .filter_map(|t| directory.lookup(t, from))
         .collect();
     for f in &numbers {
-        let gives = if f.revoked() {
-            Trust::Stranger
-        } else {
-            f.trust_level
-        };
-        sender.friend_trust = sender.friend_trust.min(gives);
+        sender.friend_trust = sender.friend_trust.min(f.trust_level);
     }
-    sender.effective = effective_trust(sender.friend_trust, sender.ceiling);
     let shut_out = directory
         .lookup_in_tenant(&p.transport, from, tenant)
         .iter()
         .chain(&numbers)
         .any(|f| f.revoked());
+    if shut_out && !numbers.is_empty() {
+        sender.friend_trust = Trust::Stranger;
+    }
+    sender.effective = effective_trust(sender.friend_trust, sender.ceiling);
     let caller_known = !numbers.is_empty() && numbers.into_iter().all(known);
     if sender.friend_trust == Trust::Stranger
         && !shut_out

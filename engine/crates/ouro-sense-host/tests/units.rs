@@ -274,6 +274,8 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
             Some("revoked"),
         ),
         record("+15550100666", "voice_pstn", Trust::Family, None),
+        record("+15550100777", "voice_pstn", Trust::Family, Some("revoked")),
+        record("+15550100777", "imessage-handle", Trust::Family, None),
         record(
             "+15550100666",
             "imessage-handle",
@@ -356,6 +358,7 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
         "+15550100444",
         "+15550100555",
         "+15550100666",
+        "+15550100777",
     ] {
         assert_eq!(
             trust("voice", "voice_pstn", from, none(), false),
