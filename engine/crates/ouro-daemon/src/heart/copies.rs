@@ -2159,8 +2159,21 @@ fn malformed_promise_carry_does_not_discard_the_peers_other_work() {
     here.take_in_tasks().unwrap();
     assert!(here.store.get_scheduled_task("ordinary").unwrap().is_some());
     let learned = here.store.list("promise_carries").unwrap();
-    assert_eq!(learned.len(), 1);
-    assert_eq!(learned[0].body["ask"], "proof");
+    assert_eq!(learned.len(), 2);
+    assert!(learned.iter().all(|record| record.body["ask"] == "proof"));
+    let closed = learned
+        .iter()
+        .find(|record| record.body["step"] == 1)
+        .unwrap();
+    assert_eq!(closed.body["closed"], true);
+    assert!(closed.body["task"].is_null());
+    let report = learned
+        .iter()
+        .find(|record| record.body["step"] == 0)
+        .unwrap();
+    assert_eq!(report.body["closed"], false);
+    assert_eq!(report.body["report"]["told"], false);
+    assert!(report.body["task"].is_string());
 }
 
 #[test]

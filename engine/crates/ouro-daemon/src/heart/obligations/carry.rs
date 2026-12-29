@@ -30,6 +30,7 @@ pub(crate) fn publication_lock() -> ouro_arc::Result<std::sync::MutexGuard<'stat
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct Carry {
     ask: String,
     step: usize,
@@ -139,8 +140,20 @@ impl Carry {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Shared {
     id: String,
+    #[serde(serialize_with = "share_state")]
     state: Carry,
     pub(crate) task: Option<ScheduledTask>,
+}
+
+fn share_state<S: serde::Serializer>(state: &Carry, serializer: S) -> Result<S::Ok, S::Error> {
+    if state.closed {
+        serde_json::json!({
+            "ask": state.ask, "step": state.step, "closed": true
+        })
+        .serialize(serializer)
+    } else {
+        state.serialize(serializer)
+    }
 }
 
 pub(crate) fn share(arc: &ArcStore) -> ouro_arc::Result<Vec<Value>> {
@@ -1814,6 +1827,56 @@ mod tests {
                 ASKED
             );
         }
+    }
+
+    #[test]
+    fn closed_work_shares_compact_facts_without_losing_old_closures() {
+        let w = World::new();
+        let ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        let mut body = ask.body;
+        body["status"] = json!("kept");
+        body["told"] = json!("not needed");
+        body["steps"] = json!(
+            (0..178)
+                .map(|i| json!({
+                    "step":format!("synthetic part {i}"), "done":"Finished synthetic work."
+                }))
+                .collect::<Vec<_>>()
+        );
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+            .unwrap();
+        scan(&w.daemon).unwrap();
+        let facts = share(&w.arc).unwrap();
+        assert_eq!(facts.len(), 179);
+        let full = w
+            .arc
+            .list(KIND)
+            .unwrap()
+            .into_iter()
+            .map(|record| serde_json::json!({"id":record.id, "state":record.body, "task":null}))
+            .collect::<Vec<_>>();
+        let compact_bytes = serde_json::to_vec(&facts).unwrap().len();
+        let full_bytes = serde_json::to_vec(&full).unwrap().len();
+        assert!(compact_bytes < full_bytes);
+        for value in &facts {
+            let shared = read_shared(value).unwrap();
+            assert!(shared.state.closed);
+            assert_eq!(value["state"].as_object().unwrap().len(), 3);
+        }
+        eprintln!(
+            "178 synthetic finished steps plus report closure: {compact_bytes} shared bytes instead of {full_bytes}; all 179 closure facts retained."
+        );
+        let other = World::new();
+        other.take_from(&w);
+        other.began("stale-helper", Trust::Own);
+        scan(&other.daemon).unwrap();
+        assert!(other.wakes().is_empty());
+        assert_eq!(other.arc.list(KIND).unwrap().len(), 179);
     }
 
     #[test]

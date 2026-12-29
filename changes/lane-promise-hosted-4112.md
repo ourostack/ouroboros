@@ -5,3 +5,5 @@ Copies share verified assignments, consumed progress and continuation occurrence
 Carry reconciliation retries on existing scheduler ticks, so a scan held while copies settle resumes when observation recovers instead of waiting for the next hourly sweep. Hourly upkeep and the observation, approval and live-coverage gates are unchanged.
 
 Tell-only recovery waits for a live notifying helper, and existing watch-resolution turns run before replacement work. Verified assignments survive loss of a running helper without sharing its private brief. A copy can publish closure even if it never learned the continuation, preventing a stale copy from reviving that part.
+
+Shared closure records contain only the ask identity, part number and closed outcome, rather than empty execution and approval fields. Durable closure facts are retained so an old copy cannot revive finished work; they are not silently pruned or presented as bounded storage.
