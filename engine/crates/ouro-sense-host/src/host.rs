@@ -3098,19 +3098,18 @@ impl Host {
             return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         }
         // A replay applies what its first attempt decided on a card, and never decides again:
-        // by now the card it answered is let go.
-        if ctx.attempt > 1 {
-            #[cfg(not(windows))]
-            let decided = match self.decisions().decided(&ctx.job.key) {
-                Ok(decided) => decided,
-                Err(e) => {
-                    self.decision_store_failed("replay", &e);
-                    return false;
-                }
-            };
-            if let Some(Decided::Approval(approved)) = decided {
-                return self.replay_approval(ctx, &ck, approved);
+        // by now the card it answered is let go. A turn put off as the daemon stopped starts
+        // its first attempt over, so the count can't tell a replay.
+        #[cfg(not(windows))]
+        let decided = match self.decisions().decided(&ctx.job.key) {
+            Ok(decided) => decided,
+            Err(e) => {
+                self.decision_store_failed("replay", &e);
+                return false;
             }
+        };
+        if let Some(Decided::Approval(approved)) = decided {
+            return self.replay_approval(ctx, &ck, approved);
         }
         let mut text = String::new();
         let mut answer: Option<(String, String, Decision)> = None;
