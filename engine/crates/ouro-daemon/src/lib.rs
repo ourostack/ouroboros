@@ -3480,6 +3480,26 @@ impl Daemon {
                 format!("read friends/{file} and its git history, and write it back as one whole record; where the copies disagree, keep the lower access and leave the key out"),
             ))
         }));
+        let read: Vec<(String, ouro_sense_host::friends::FriendRecord)> = (friends.into_iter())
+            .filter_map(|(path, record)| {
+                let file = path.file_name()?.to_string_lossy().into_owned();
+                Some((file, serde_json::from_value(record.ok()?).ok()?))
+            })
+            .collect();
+        for (i, (file, friend)) in read.iter().enumerate() {
+            for (other_file, other) in &read[i + 1..] {
+                let Some(kind) = ouro_sense_host::friends::shared_sender(friend, other) else {
+                    continue;
+                };
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    "friends_share_a_sender",
+                    format!("friends/{file} and friends/{other_file} both have the same {kind} id, so whoever writes from it gets the lower access of the two, and none if either is revoked"),
+                    RepairActor::AgentRunnable,
+                    "find out whose it is from both files and their git history, then take it out of the other one; if that doesn't settle it, ask your owner and leave both as they are. If both files are one person, keep one file with the lower access",
+                ));
+            }
+        }
         let mut checks = vec![
             json!({"check": "bundle_loads", "ok": true}),
             json!({"check": "outward_lane_complete", "ok": self.bundle().agent.outward.is_complete()}),
