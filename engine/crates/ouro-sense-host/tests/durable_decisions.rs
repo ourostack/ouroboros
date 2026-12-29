@@ -22,9 +22,10 @@ use ouro_core::turn::{
     TurnOutcome, resume_turn_durable, resume_turn_observed, run_turn_observed,
 };
 use ouro_sense_host::friends::StaticFriends;
-use ouro_sense_host::host::{Host, HostParts, ask_send_key};
+use ouro_sense_host::host::{Host, HostParts, Said, ask_send_key};
+use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, ResumeReply, TurnReply, TurnRequest, TurnRunner,
+    ApprovalDecision, ApprovalPrompt, ReplyTo, ResumeReply, TurnReply, TurnRequest, TurnRunner,
 };
 use ouro_sense_host::steer::QUEUE_MODE;
 use ouro_sense_sdk::*;
@@ -160,6 +161,16 @@ impl TurnRunner for ProbedRunner {
         let reply = self.inner.resume_with_disposition(session_id, d, cancel);
         self.probe.mark(3);
         reply
+    }
+
+    fn arrived(
+        &self,
+        to: &ReplyTo,
+        group: Option<&GroupChat>,
+        said: &Said,
+        read: Option<&[String]>,
+    ) {
+        self.inner.arrived(to, group, said, read);
     }
 }
 
@@ -1251,9 +1262,12 @@ fn a_word_that_disagrees_with_its_number_mid_turn_gets_its_own_answer() {
     assert!(host_events(&rig, "turn_steered").is_empty());
     let told = rec.texts().last().unwrap().clone();
     assert!(told.contains("don't match"), "{told}");
-    // The host's own words, so they answer nothing the agent was asked.
+    // Only the agent's own words count as an answer.
     let arrived = runner.arrived.lock().unwrap().clone();
-    assert!(arrived.iter().all(|(_, said)| said.text != told));
+    let [(_, said)] = arrived.as_slice() else {
+        panic!("{arrived:?}");
+    };
+    assert!(said.text.contains("look it up"), "{}", said.text);
     client.send_inbound(&dm("m4", "approve 1")).unwrap();
     assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(rec.texts().last().unwrap(), "cp-deploy approved=true");
@@ -1664,10 +1678,11 @@ fn a_word_for_a_request_that_expired_never_answers_the_one_still_waiting() {
         which.ends_with("Still waiting:\n\n- Run `publish`: reply 3 to approve or 4 to deny"),
         "{which}"
     );
-    // The host's own words, so they answer nothing the agent was asked.
-    let arrived = runner.arrived.lock().unwrap().clone();
-    assert!(arrived.iter().all(|(_, said)| said.text != which));
     assert_eq!(said("m4", "approve"), "cp-publish approved=true");
+    // Only the agent's own words count as an answer.
+    let arrived = runner.arrived.lock().unwrap().clone();
+    let arrived: Vec<_> = arrived.iter().map(|(_, said)| said.text.as_str()).collect();
+    assert_eq!(arrived, ["cp-publish approved=true"]);
     stop(rig, client);
 }
 
