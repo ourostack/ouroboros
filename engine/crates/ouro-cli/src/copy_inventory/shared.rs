@@ -450,14 +450,79 @@ pub(crate) fn told_of(data: &Value, copy: &Value) -> bool {
     here.any(|closed| closed >= Some(seen))
 }
 
-/// Whether a copy on `row`'s machine shares notes now.
+/// What was last said of another copy that shows no life in its notes.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Last {
+    Stopped,
+    /// Somebody said its machine is gone for good.
+    Gone,
+    /// Nothing says it stopped, so it may be running.
+    Unheard,
+}
+
+/// The last word on `copy`, from its note or the start records of its machine, whichever is newer.
+/// A restarted copy can have an old note that says it stopped, and one that crashed before `down`
+/// has a note that doesn't.
+pub(crate) fn last_word(data: &Value, copy: &Value) -> Last {
+    let gone = data["reported_gone"].as_array().into_iter().flatten();
+    if note_id(copy).is_some_and(|id| gone.into_iter().any(|g| *g == id)) {
+        return Last::Gone;
+    }
+    let seen = copy["last_seen_ms"].as_u64();
+    let starts: Vec<_> = data["copy_starts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| copy["machine"].is_string() && s["machine"] == copy["machine"])
+        .collect();
+    // A record is up to 15 minutes old while its copy runs, so an open one need not be newer than
+    // a note that says stopped: another copy on that machine may have written it.
+    let open = starts.iter().any(|s| {
+        s["stopped"] != true
+            && s["reported_gone"].is_null()
+            && (copy["stopped"] != true || s["silent"] != true || s["last_seen_ms"].as_u64() > seen)
+    });
+    if open {
+        return Last::Unheard;
+    }
+    let closed = starts
+        .iter()
+        .filter_map(|s| match s["reported_gone"]["at_ms"].as_u64() {
+            Some(at) => Some((at, Last::Gone)),
+            None => Some((s["last_seen_ms"].as_u64()?, Last::Stopped)),
+        });
+    match closed
+        .filter(|(at, _)| Some(*at) >= seen)
+        .max_by_key(|(at, _)| *at)
+    {
+        Some((_, last)) => last,
+        None if copy["stopped"] == true => Last::Stopped,
+        None => Last::Unheard,
+    }
+}
+
+/// Whether another copy's last note is no older than its start record may be before that counts as
+/// silent. A daemon on a busy machine or behind a slow remote can be this late.
+pub(crate) fn only_late(copy: &Value) -> bool {
+    copy["stopped"] != true
+        && copy["unreadable"] != true
+        && copy["seen_s_ago"]
+            .as_u64()
+            .is_some_and(|ago| ago < SILENT_MS / 1000)
+}
+
+/// Whether a copy on `row`'s machine shares notes, if only late.
 fn shares_notes(data: &Value, row: &Value) -> bool {
     let mut notes = data["copies"].as_array().into_iter().flatten();
-    notes.any(|c| c["alive"] == true && c["unreadable"] != true && c["machine"] == row["machine"])
+    notes.any(|c| {
+        (c["alive"] == true || only_late(c))
+            && c["unreadable"] != true
+            && c["machine"] == row["machine"]
+    })
 }
 
 /// The start records doctor names: every copy not known to have stopped, but for one whose notes
-/// already show it alive. A machine has one note however many copies run there.
+/// already speak for it. A machine has one note however many copies run there.
 fn named(data: &Value) -> Vec<&Value> {
     let open: Vec<_> = data["copy_starts"]
         .as_array()
