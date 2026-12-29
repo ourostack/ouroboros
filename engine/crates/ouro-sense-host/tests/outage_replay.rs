@@ -13,7 +13,7 @@ use ouro_sense_host::config::HostConfig;
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::notice::Notice;
-use ouro_sense_host::runner::{TurnReply, TurnRunner};
+use ouro_sense_host::runner::{TurnReply, TurnRequest, TurnRunner};
 use ouro_sense_host::steer::{QUEUE_MODE, STEER_MODE};
 use ouro_sense_sdk::*;
 use serde_json::json;
@@ -612,8 +612,6 @@ fn a_replay_that_cannot_tell_whether_it_was_answered_looks_again() {
             rig.store.record_receipt(&out, &receipt, START_MS).unwrap();
         }
         let db = db_of(&rig);
-        db.pragma_update(None, "ignore_check_constraints", true)
-            .unwrap();
         let back = format!("back:{KEY}");
         if fact == "answer" {
             hide(&db, "side_effect_payloads");
@@ -625,8 +623,21 @@ fn a_replay_that_cannot_tell_whether_it_was_answered_looks_again() {
             };
             rig.store.record_inbound(&event, START_MS).unwrap();
             db.execute(
-                "UPDATE turn_attempts SET status = '?' WHERE inbound_key = ?1",
+                "UPDATE turn_attempts SET status = 'completed' WHERE inbound_key = ?1",
                 [&back],
+            )
+            .unwrap();
+            // Only the side turn's row can't be read. The others can still be claimed.
+            db.execute_batch(
+                "ALTER TABLE turn_attempts RENAME TO turn_attempts_hidden; \
+                 CREATE VIEW turn_attempts AS SELECT inbound_key, status, last_started_ms, \
+                 last_error, machine_id, generation, CASE WHEN inbound_key GLOB 'back:*' \
+                 THEN abs(-9223372036854775807 - 1) ELSE attempts END AS attempts \
+                 FROM turn_attempts_hidden; \
+                 CREATE TRIGGER claimed INSTEAD OF UPDATE ON turn_attempts BEGIN \
+                 UPDATE turn_attempts_hidden SET status = NEW.status, attempts = NEW.attempts, \
+                 last_started_ms = NEW.last_started_ms, last_error = NEW.last_error, \
+                 generation = NEW.generation WHERE inbound_key = NEW.inbound_key; END;",
             )
             .unwrap();
         }
@@ -638,6 +649,7 @@ fn a_replay_that_cannot_tell_whether_it_was_answered_looks_again() {
         if fact == "answer" {
             mend(&db, "side_effect_payloads");
         } else {
+            mend(&db, "turn_attempts");
             db.execute("DELETE FROM turn_attempts WHERE inbound_key = ?1", [&back])
                 .unwrap();
         }
@@ -702,9 +714,249 @@ fn a_turn_whose_last_failure_cannot_be_saved_still_gets_its_one_clean_start() {
             rig.host.poll_outage_replays();
             assert!(rig.host.wait_idle(T));
         }
-        assert_eq!(turn(&rig, KEY), (TurnStatus::Abandoned, 2));
+        // Looked at again, it turns out to have been answered.
+        let ended = match closing_fails {
+            true => TurnStatus::Completed,
+            false => TurnStatus::Abandoned,
+        };
+        assert_eq!(turn(&rig, KEY), (ended, 2));
         assert_eq!(answers(&rec), ["answer: from a clean start"]);
         assert_eq!(runs.load(Ordering::SeqCst), 3);
+        client.shutdown();
+    }
+}
+
+/// Stops the store from saving that the model refused.
+const NO_REFUSALS: &str = "CREATE TRIGGER unsaved BEFORE INSERT ON control_flags \
+     WHEN NEW.name LIKE 'turn-refused:%' BEGIN SELECT RAISE(ABORT, 'busy'); END;";
+
+/// However long the save fails, through a pause and a reconnect, also when it was the clean start
+/// after the last attempt that was refused.
+#[test]
+fn a_refusal_that_cannot_be_saved_is_told_once_without_asking_the_model_again() {
+    for on_clean_start in [false, true] {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let runner = {
+            let runs = Arc::clone(&runs);
+            FnRunner::new(move |req, _| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                if on_clean_start && !req.clean_context {
+                    return TurnReply::Failed {
+                        retryable: true,
+                        outage: false,
+                        detail: "transient model failure".into(),
+                    };
+                }
+                TurnReply::Refused {
+                    reason: "safety".into(),
+                    already_sent: false,
+                }
+            })
+        };
+        let (rig, clock) = rig(runner, |c| c.max_turn_attempts = 1);
+        let db = db_of(&rig);
+        db.execute_batch(NO_REFUSALS).unwrap();
+        let (client, rec) = connected(&rig, text_caps());
+        client.send_inbound(&dm("m1", "are you there?")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let asked = 1 + usize::from(on_clean_start);
+        assert_eq!(runs.load(Ordering::SeqCst), asked);
+        poll_for_an_hour(&rig, &clock);
+        // At first, after 15 s, after 75 s, and then every 4 minutes.
+        assert_eq!(alerts(&rig, "refusal_not_recorded"), 17);
+        rig.store.set_flag("paused:chat", true, START_MS).unwrap();
+        poll_for_an_hour(&rig, &clock);
+        rig.store.set_flag("paused:chat", false, START_MS).unwrap();
+        client.shutdown();
+        wait_for("the sense to go", || !rig.host.is_connected("chat"));
+        assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+        db.execute_batch("DROP TRIGGER unsaved;").unwrap();
+        let (client, rec) = connected(&rig, text_caps());
+        assert!(rig.host.wait_idle(T));
+        poll_for_an_hour(&rig, &clock);
+        let late = ouro_sense_host::runner::late_refusal_reply(
+            Some(2 * 3_600_000),
+            Some("are you there?"),
+        );
+        assert_eq!(rec.texts(), [late], "clean start: {on_clean_start}");
+        assert_eq!(runs.load(Ordering::SeqCst), asked, "asked again");
+        assert!(rig.store.turn_refused(KEY).unwrap());
+        client.shutdown();
+    }
+}
+
+/// The store can't even say whether the attempt was the last. A turn whose sender was told of a
+/// retry gets it, and any other its clean start.
+#[test]
+fn a_turn_whose_last_failure_the_store_was_away_for_is_tried_again() {
+    for (outage, unreadable) in [(false, true), (true, true), (true, false)] {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let path = Arc::new(Mutex::new(None::<std::path::PathBuf>));
+        let runner = {
+            let (runs, path) = (Arc::clone(&runs), Arc::clone(&path));
+            FnRunner::new(move |req, _| {
+                let run = runs.fetch_add(1, Ordering::SeqCst) + 1;
+                if req.clean_context || (outage && run == 2) {
+                    return TurnReply::Text("answer: at last".into());
+                }
+                if run == 1 {
+                    let path = path.lock().unwrap().clone().unwrap();
+                    let db = rusqlite::Connection::open(path).unwrap();
+                    if unreadable {
+                        hide(&db, "turn_attempts");
+                    } else {
+                        db.execute_batch(
+                            "CREATE TRIGGER unsaved BEFORE UPDATE ON turn_attempts \
+                             WHEN NEW.last_error IS NOT NULL \
+                             BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+                        )
+                        .unwrap();
+                    }
+                }
+                TurnReply::Failed {
+                    retryable: true,
+                    outage,
+                    detail: "model unreachable".into(),
+                }
+            })
+        };
+        let (rig, clock) = rig(runner, |c| c.max_turn_attempts = 1);
+        *path.lock().unwrap() = Some(rig.store.path().to_path_buf());
+        let (client, rec) = connected(&rig, text_caps());
+        client.send_inbound(&dm("m1", "are you there?")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        assert!(answers(&rec).is_empty());
+        let db = db_of(&rig);
+        if unreadable {
+            mend(&db, "turn_attempts");
+        } else {
+            db.execute_batch("DROP TRIGGER unsaved;").unwrap();
+        }
+        for _ in 0..3 {
+            clock.advance(240_000);
+            rig.host.poll_outage_replays();
+            assert!(rig.host.wait_idle(T));
+        }
+        let case = format!("outage: {outage}, unreadable: {unreadable}");
+        assert_eq!(answers(&rec), ["answer: at last"], "{case}");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            if outage { 2 } else { 3 },
+            "{case}"
+        );
+        client.shutdown();
+    }
+}
+
+/// Panics once, as the turn is about to start and with the store away.
+#[derive(Default)]
+struct PanicsOnce {
+    db: std::sync::OnceLock<std::path::PathBuf>,
+    panicked: std::sync::atomic::AtomicBool,
+}
+
+impl TurnRunner for PanicsOnce {
+    fn wait_ready(&self) -> bool {
+        if !self.panicked.swap(true, Ordering::SeqCst) {
+            let db = rusqlite::Connection::open(self.db.get().unwrap()).unwrap();
+            hide(&db, "turn_attempts");
+            panic!("a bug in the host");
+        }
+        true
+    }
+
+    fn run(&self, req: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
+        TurnReply::Text(format!("answer: {}", req.text))
+    }
+
+    fn resume(
+        &self,
+        _: &str,
+        _: &ouro_sense_host::runner::ApprovalDecision,
+        _: &ouro_core::CancelToken,
+    ) -> TurnReply {
+        TurnReply::Silent
+    }
+}
+
+#[test]
+fn a_turn_that_panics_while_the_store_is_away_runs_again_without_a_reconnect() {
+    let runner = Arc::new(PanicsOnce::default());
+    let (rig, clock) = rig(runner.clone(), |_| {});
+    runner.db.set(rig.store.path().to_path_buf()).unwrap();
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("m1", "are you there?")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(alerts(&rig, "turn_panic"), 1);
+    mend(&db_of(&rig), "turn_attempts");
+    clock.advance(15_000);
+    rig.host.poll_outage_replays();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(answers(&rec), ["answer: are you there?"]);
+    client.shutdown();
+}
+
+/// Looking again won't mend it, so it is said once and the turn is left as it is.
+#[test]
+fn a_damaged_record_of_a_sent_answer_is_told_once_and_holds_up_no_other() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    two_waiting(&rig, &client, &provider);
+    let db = db_of(&rig);
+    db.pragma_update(None, "ignore_check_constraints", true)
+        .unwrap();
+    db.execute(
+        "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, '{')",
+        [format!("out:{KEY}:1")],
+    )
+    .unwrap();
+    poll_for_an_hour(&rig, &clock);
+    assert_eq!(alerts(&rig, "turn_unreadable"), 1);
+    assert_eq!(alerts(&rig, "turn_replay_failed"), 0);
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Pending, 1));
+    assert_eq!(answers(&rec), ["answer: and here?"]);
+    client.shutdown();
+}
+
+/// The first copy never got a receipt. By the time it goes again, another message was answered.
+#[test]
+fn a_refusal_sent_again_says_which_message_it_is_about() {
+    for reconnects in [false, true] {
+        let runner = FnRunner::new(|req, _| match &*req.text {
+            "ship v7" => TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent: false,
+            },
+            text => TurnReply::Text(format!("answer: {text}")),
+        });
+        let (rig, clock) = rig(runner, |_| {});
+        let (mut client, mut rec) = connected(&rig, text_caps());
+        for (key, text) in [("m1", "ship v7"), ("m2", "are you there?")] {
+            client.send_inbound(&dm(key, text)).unwrap();
+            assert!(rig.host.wait_idle(T));
+        }
+        let prompt = ouro_sense_host::runner::REFUSAL_REPLY;
+        assert_eq!(rec.texts(), [prompt, "answer: are you there?"]);
+        let out = format!("out:{KEY}:1");
+        let lost = "UPDATE side_effect_journal SET status = 'attempted', receipt = NULL \
+                    WHERE idempotency_key = ?1";
+        assert_eq!(db_of(&rig).execute(lost, [&*out]).unwrap(), 1);
+        clock.advance(300_000);
+        if reconnects {
+            client.shutdown();
+            wait_for("the sense to go", || !rig.host.is_connected("chat"));
+            (client, rec) = connected(&rig, text_caps());
+        } else {
+            assert_eq!(rig.host.sweep_stuck_outbound(), 1);
+        }
+        assert!(rig.host.wait_idle(T));
+        let late = ouro_sense_host::runner::late_refusal_reply(Some(300_000), Some("ship v7"));
+        assert_eq!(rec.texts().last(), Some(&late), "reconnects: {reconnects}");
+        assert_eq!(keys(&rec).last(), Some(&out));
+        let (row, stored) = rig.store.get_side_effect_and_payload(&out).unwrap();
+        assert!(row.unwrap().receipt.is_some());
+        assert_eq!(stored.unwrap().payload["text"], late);
         client.shutdown();
     }
 }

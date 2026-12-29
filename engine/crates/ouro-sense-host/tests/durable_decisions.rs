@@ -1843,18 +1843,27 @@ fn a_late_refusal_waits_until_it_is_known_whether_they_had_an_answer() {
             [&*owner, &*turn_key(wrote)],
         )
         .unwrap();
-        db.execute_batch("ALTER TABLE runtime_blobs RENAME TO hidden")
-            .unwrap();
+        // Only who sent it can't be read: claiming a turn reads the same table.
+        db.execute_batch(
+            "ALTER TABLE runtime_blobs RENAME TO hidden; \
+             CREATE VIEW runtime_blobs AS SELECT key, generation, authoritative, \
+             CASE WHEN key GLOB 'send-turn:*' THEN json_extract('?', '$') ELSE body END AS body \
+             FROM hidden",
+        )
+        .unwrap();
         let (client, rec) = connected(&host);
-        wait_for("the read to fail", || {
+        assert!(host.host.wait_idle(T));
+        assert!(
             host_events(&host, "alert")
                 .iter()
-                .any(|e| attr(e, "kind") == "refusal_delivery_unreadable")
-        });
-        assert!(host.host.wait_idle(T));
+                .any(|e| attr(e, "kind") == "refusal_delivery_unreadable"),
+            "{wrote}: {:?} {:?}",
+            turn(&host, "m2"),
+            host.sink.events()
+        );
         assert!(rec.texts().is_empty(), "{wrote}: {:?}", rec.texts());
         assert!(!host.store.turn_refused(&turn_key("m2")).unwrap());
-        db.execute_batch("ALTER TABLE hidden RENAME TO runtime_blobs")
+        db.execute_batch("DROP VIEW runtime_blobs; ALTER TABLE hidden RENAME TO runtime_blobs")
             .unwrap();
         clock.advance(3_600_000);
         host.host.poll_outage_replays();

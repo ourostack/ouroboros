@@ -1711,3 +1711,77 @@ fn a_short_note_before_a_tool_call_is_shown_and_a_silent_one_is_not() {
         client.shutdown();
     }
 }
+
+/// iMessage won't take other words for the same send, and the old ones would by now read as an
+/// answer to the later message.
+#[test]
+fn an_unconfirmed_imessage_refusal_goes_again_only_while_it_cannot_be_misread() {
+    #[derive(Default)]
+    struct Phone {
+        sent: Mutex<Vec<String>>,
+        again: Mutex<Vec<String>>,
+    }
+    fn landed(said: &Mutex<Vec<String>>, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        said.lock().unwrap().push(p.text);
+        Ok(DeliveryReceipt {
+            external_message_id: "sent".into(),
+            delivered_at: 1,
+            other_message_ids: vec![],
+        })
+    }
+    impl SenseHandler for Phone {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            landed(&self.sent, p)
+        }
+        fn recover_outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            landed(&self.again, p)
+        }
+    }
+    for answered_since in [false, true] {
+        let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+        let runner = FnRunner::new(|req, _| match &*req.text {
+            "ship v7" => TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent: false,
+            },
+            _ => TurnReply::Text(ANSWER.into()),
+        });
+        let rig = rig_on(clock.clone(), runner, imessage);
+        let phone = Arc::new(Phone::default());
+        let client = connect_as(&rig, "imessage", phone.clone());
+        let mut asked = vec![("m1", "ship v7")];
+        if answered_since {
+            asked.push(("m2", "When?"));
+        }
+        for (key, text) in &asked {
+            let message = inbound("imessage", "c1", "dana-ext", key, text);
+            client.send_inbound(&message).unwrap();
+            assert!(rig.host.wait_idle(T));
+        }
+        let prompt = ouro_sense_host::runner::REFUSAL_REPLY;
+        assert_eq!(phone.sent.lock().unwrap().len(), asked.len());
+        assert_eq!(phone.sent.lock().unwrap()[0], prompt);
+        let key = "out:imessage:imessage:m1:1";
+        let changed = rusqlite::Connection::open(rig.store.path())
+            .unwrap()
+            .execute(
+                "UPDATE side_effect_journal SET status = 'attempted', receipt = NULL \
+                 WHERE idempotency_key = ?1",
+                [key],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+        clock.advance(300_000);
+        assert_eq!(rig.host.sweep_stuck_outbound(), 1);
+        assert!(rig.host.wait_idle(T));
+        let (again, status) = match answered_since {
+            true => (vec![], SideEffectStatus::Unknown),
+            false => (vec![prompt.to_string()], SideEffectStatus::Receipt),
+        };
+        assert_eq!(*phone.again.lock().unwrap(), again, "{answered_since}");
+        let row = rig.store.get_side_effect(key).unwrap().unwrap();
+        assert_eq!(row.status, status, "{answered_since}");
+        client.shutdown();
+        rig.host.shutdown();
+    }
+}

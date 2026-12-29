@@ -81,12 +81,24 @@ struct Shared {
 }
 
 /// Something the store failed at, to be tried again.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Retry {
     /// Failures in a row.
     pub failures: u32,
     /// Not before this, on the host's clock.
     pub due_ms: u64,
+    /// Tells this one from a later one for the same sense.
+    seq: u64,
+}
+
+impl Retry {
+    pub(crate) fn new(failures: u32, due_ms: u64) -> Self {
+        Self {
+            failures,
+            due_ms,
+            seq: 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -232,15 +244,21 @@ impl Replays {
         state.recoveries.get(sense_id).copied().unwrap_or_default()
     }
 
-    pub(crate) fn book_recovery(&self, sense_id: &str, retry: Retry) {
-        lock(&self.shared.state)
-            .recoveries
-            .insert(sense_id.into(), retry);
+    pub(crate) fn book_recovery(&self, sense_id: &str, mut retry: Retry) {
+        let mut state = lock(&self.shared.state);
+        state.seq += 1;
+        retry.seq = state.seq;
+        state.recoveries.insert(sense_id.into(), retry);
         self.shared.wake.notify_all();
     }
 
-    pub(crate) fn drop_recovery(&self, sense_id: &str) {
-        lock(&self.shared.state).recoveries.remove(sense_id);
+    /// Drops the sense's booking only if it is still `retry`: a handshake may just have booked
+    /// a new one.
+    pub(crate) fn drop_recovery(&self, sense_id: &str, retry: Retry) {
+        let mut state = lock(&self.shared.state);
+        if state.recoveries.get(sense_id) == Some(&retry) {
+            state.recoveries.remove(sense_id);
+        }
     }
 
     /// Counts a store failure on `key`, and returns how many there have been in a row.
@@ -288,5 +306,23 @@ impl Drop for Replays {
     fn drop(&mut self) {
         // Never joined here: the host's last handle may be the one its own thread holds.
         self.shared.halt();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_recovery_leaves_one_booked_since() {
+        let replays = Replays::new();
+        replays.book_recovery("chat", Retry::new(1, 5));
+        let seen = replays.recovery("chat");
+        // The sense comes back, and its handshake can't list the turns either.
+        replays.book_recovery("chat", Retry::new(1, 5));
+        replays.drop_recovery("chat", seen);
+        assert_eq!(replays.recoveries().len(), 1);
+        replays.drop_recovery("chat", replays.recovery("chat"));
+        assert!(replays.recoveries().is_empty());
     }
 }

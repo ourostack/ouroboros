@@ -189,6 +189,29 @@ enum Next {
     Settled,
 }
 
+/// A refusal the store couldn't save, kept to be saved and told later without asking the model
+/// again. Only a restart loses it, and then the model is asked again.
+#[derive(Clone)]
+struct KeptRefusal {
+    reason: String,
+    already_sent: bool,
+    origin: ApprovalOrigin,
+    session: String,
+    /// The other messages the refused turn took in.
+    joined: Vec<String>,
+    notes: ouro_core::SteerNotes,
+}
+
+/// What a turn is still due although it may be out of attempts, because the store failed on how
+/// its last one ended.
+enum Due {
+    Refusal(KeptRefusal),
+    /// One more attempt.
+    Attempt,
+    /// It has had that attempt.
+    Spent,
+}
+
 struct PlannedRetry {
     key: String,
     expected_digest: String,
@@ -797,6 +820,8 @@ struct Inner {
     alerts: Mutex<Vec<Alert>>,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
+    /// Turns the bound on attempts must not give up yet, by key.
+    due: Mutex<HashMap<String, Due>>,
     /// Unfinished turns whose row can't be read, once an alert has said so.
     unreadable: Mutex<HashSet<String>>,
     /// Answers that never reached their conversation, by `{transport}:{conversation_id}`: the
@@ -1070,6 +1095,7 @@ impl Host {
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
                 replays: Replays::new(),
+                due: Mutex::default(),
                 unreadable: Mutex::default(),
                 undelivered: Mutex::new(HashMap::new()),
             }),
@@ -2625,10 +2651,15 @@ impl Host {
                         self.book_replay(&job, tried.map_or(1, |turn| turn.attempts));
                     }
                     Ok(TurnStatus::Abandoned) => self.gave_up(&key, "too many failed attempts"),
-                    _ => {}
+                    Ok(_) => {}
+                    // Nothing else would run it again while its sense stays connected.
+                    Err(_) => self.book_after_store_failure(&job.sense_id, &key),
                 }
                 false
             });
+            if settled {
+                lock(&self.inner.due).remove(&key);
+            }
             self.close_spent_approvals(None);
             let (absorbed, following) = self.finish_turn(ck);
             if !absorbed.is_empty() {
@@ -2886,7 +2917,10 @@ impl Host {
             };
             (link, decided)
         };
-        let max = self.inner.config.max_turn_attempts;
+        let max = match self.spared(&job.key) {
+            true => u32::MAX,
+            false => self.inner.config.max_turn_attempts,
+        };
         // Whatever took the turn up (a fresh message, a reconnect or a replay), it no longer
         // waits; a failed attempt books the next replay.
         self.inner.replays.remove(&job.key);
@@ -2899,7 +2933,14 @@ impl Host {
             self.inner.replays.recovered(&job.key);
         }
         let attempt = match started {
-            Ok(TurnStart::Started { attempt }) => attempt,
+            Ok(TurnStart::Started { attempt }) => {
+                let mut due = lock(&self.inner.due);
+                if matches!(due.get(&job.key), Some(Due::Attempt)) {
+                    due.insert(job.key.clone(), Due::Spent);
+                }
+                drop(due);
+                attempt
+            }
             Ok(TurnStart::Exhausted { attempts }) => {
                 self.gave_up(&job.key, &format!("gave up after {attempts} attempts"));
                 return false;
@@ -2917,10 +2958,10 @@ impl Host {
         #[cfg(not(windows))]
         let Some(link) = lock(&self.inner.links).get(&job.sense_id).cloned() else {
             // The plugin is gone; the turn stays incomplete and replays when it returns.
-            let _ = self
-                .inner
-                .store
-                .fail_turn(&job.key, "sense disconnected", max + 1);
+            let _ =
+                self.inner
+                    .store
+                    .fail_turn(&job.key, "sense disconnected", max.saturating_add(1));
             return false;
         };
         let Some(binding) = self.inner.config.binding(&job.sense_id) else {
@@ -3074,6 +3115,15 @@ impl Host {
         #[cfg(windows)] decided: ouro_arc::Result<Option<Decided>>,
     ) -> bool {
         let p = &ctx.job.params;
+        if let Some(kept) = self.kept_refusal(&ctx.job.key) {
+            let ck = conv_key(&p.transport, &p.conversation_id);
+            ctx.origin = kept.origin;
+            let refused = TurnReply::Refused {
+                reason: kept.reason,
+                already_sent: kept.already_sent,
+            };
+            return self.finish_reply(ctx, &ck, &kept.session, refused, None);
+        }
         if let Some(handed) = Handed::of(p) {
             return self.send_handed(ctx, &handed);
         }
@@ -3560,6 +3610,38 @@ impl Host {
                 let store = &self.inner.store;
                 let key = ctx.origin.key.clone();
                 let now = self.now();
+                let (mut joined, mut notes): (Vec<String>, _) = lock(&self.inner.convs)
+                    .get(ck)
+                    .map(|c| {
+                        (
+                            c.turn
+                                .absorbed
+                                .iter()
+                                .filter(|j| !j.is_handed())
+                                .map(|j| j.key.clone())
+                                .collect(),
+                            c.turn.notes.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
+                if ctx.job.key != key {
+                    joined.push(ctx.job.key.clone());
+                }
+                if let Some(kept) = self.kept_refusal(&ctx.job.key) {
+                    joined.extend(kept.joined);
+                    notes.read.extend(kept.notes.read);
+                    notes.unread.extend(kept.notes.unread);
+                }
+                joined.sort();
+                joined.dedup();
+                let kept = KeptRefusal {
+                    reason: reason.clone(),
+                    already_sent,
+                    origin: ctx.origin.clone(),
+                    session: session.into(),
+                    joined: joined.clone(),
+                    notes: notes.clone(),
+                };
                 // By a later attempt the chat may have been trimmed, and what it sent with it.
                 let already_sent = already_sent
                     || (ctx.attempt > 1
@@ -3567,7 +3649,7 @@ impl Host {
                             Ok(sent) => sent,
                             Err(e) => {
                                 self.alert("refusal_delivery_unreadable", &key, &e.to_string());
-                                self.book_replay(ctx.job, ctx.attempt);
+                                self.keep_refusal(ctx, kept);
                                 return false;
                             }
                         });
@@ -3590,28 +3672,11 @@ impl Host {
                     })
                     .transpose();
                 let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
-                let (mut joined, notes): (Vec<String>, _) = lock(&self.inner.convs)
-                    .get(ck)
-                    .map(|c| {
-                        (
-                            c.turn
-                                .absorbed
-                                .iter()
-                                .filter(|j| !j.is_handed())
-                                .map(|j| j.key.clone())
-                                .collect(),
-                            c.turn.notes.clone(),
-                        )
-                    })
-                    .unwrap_or_default();
-                if ctx.job.key != key {
-                    joined.push(ctx.job.key.clone());
-                }
                 if let Err(e) = notice.and_then(|task| {
                     store.refuse_turn(&key, reason, task.as_ref(), &joined, &notes, now)
                 }) {
                     self.alert("refusal_not_recorded", &key, &e.to_string());
-                    self.book_replay(ctx.job, ctx.attempt);
+                    self.keep_refusal(ctx, kept);
                     return false;
                 }
                 ctx.refusal_settled = true;
@@ -3764,8 +3829,13 @@ impl Host {
         if handed || !late {
             return crate::runner::REFUSAL_REPLY.into();
         }
-        let asked = store.inbound_received(&ctx.origin.key).unwrap_or_else(|e| {
-            self.alert("refused_message_unread", &ctx.origin.key, &e.to_string());
+        self.late_refusal(&ctx.origin.key, &p.transport, &p.conversation_id)
+    }
+
+    /// Says that message `key` was refused, in words that can't be taken for a later message's.
+    fn late_refusal(&self, key: &str, transport: &str, conversation_id: &str) -> String {
+        let asked = (self.inner.store.inbound_received(key)).unwrap_or_else(|e| {
+            self.alert("refused_message_unread", key, &e.to_string());
             None
         });
         let asked = asked.and_then(|(payload, received)| {
@@ -3774,7 +3844,7 @@ impl Host {
         });
         // Its words stay in the chat they were written in.
         let asked = asked.filter(|(asked, _)| {
-            asked.transport == p.transport && asked.conversation_id == p.conversation_id
+            asked.transport == transport && asked.conversation_id == conversation_id
         });
         let Some((mut asked, received)) = asked else {
             return crate::runner::late_refusal_reply(None, None);
@@ -3841,8 +3911,14 @@ impl Host {
         // The next claim would give up a turn whose last attempt couldn't be saved, so its clean
         // start comes now.
         let unsaved = matches!(status, Some(Err(_)));
-        let spent =
-            unsaved && !outage && matches!(store.attempts_spent(&ctx.job.key, max), Ok(true));
+        let spent = unsaved
+            && match store.attempts_spent(&ctx.job.key, max) {
+                Ok(false) => false,
+                Ok(true) if !outage => true,
+                // The person was told of a retry, or nothing says whether this was the last
+                // attempt: it gets one more, whatever the bound.
+                _ => !self.grant_attempt(&ctx.job.key),
+            };
         if unsaved && !spent {
             self.book_replay(ctx.job, ctx.attempt);
         }
@@ -3881,6 +3957,10 @@ impl Host {
             // Settled without an answer: a recovery turn decides what to do about it, in the
             // agent's own words. If it fails too, `on_failure` runs again with `recovering`.
             self.recover(ctx, &detail, streak);
+            if self.kept_refusal(&ctx.job.key).is_some() {
+                // The clean start was refused, and that is still to be saved and told.
+                return false;
+            }
             if abandoned {
                 // A bound of no attempts abandons it now, unless the clean start was refused.
                 if store.fail_turn(&ctx.job.key, &detail, 0).is_err() {
@@ -3894,8 +3974,44 @@ impl Host {
         finished
     }
 
+    /// Whether the bound on attempts must not give `key` up yet.
+    fn spared(&self, key: &str) -> bool {
+        matches!(
+            lock(&self.inner.due).get(key),
+            Some(Due::Refusal(_) | Due::Attempt)
+        )
+    }
+
+    fn kept_refusal(&self, key: &str) -> Option<KeptRefusal> {
+        match lock(&self.inner.due).get(key) {
+            Some(Due::Refusal(kept)) => Some(kept.clone()),
+            _ => None,
+        }
+    }
+
+    /// Keeps a refusal the store failed on, and books the turn to save and tell it. One that
+    /// followed an approved step is on record already, and is read back from there.
+    fn keep_refusal(&self, ctx: &Ctx<'_>, kept: KeptRefusal) {
+        let key = &ctx.job.key;
+        if !matches!(self.inner.store.only_refusal_left(key), Ok(true)) {
+            lock(&self.inner.due).insert(key.clone(), Due::Refusal(kept));
+        }
+        self.book_replay(ctx.job, ctx.attempt);
+    }
+
+    /// Lets `key` run once more than its attempts allow. False once it has had that.
+    fn grant_attempt(&self, key: &str) -> bool {
+        let mut due = lock(&self.inner.due);
+        if matches!(due.get(key), Some(Due::Spent)) {
+            return false;
+        }
+        due.insert(key.into(), Due::Attempt);
+        true
+    }
+
     /// Turn `key` gets no further attempt: says so, and closes the approval it answered.
     fn gave_up(&self, key: &str, why: &str) {
+        lock(&self.inner.due).remove(key);
         self.alert("turn_abandoned", key, why);
         self.close_spent_approvals(Some(key));
     }
@@ -4487,7 +4603,7 @@ impl Host {
             return;
         };
         let due_ms = self.now().saturating_add(wait_ms);
-        (self.inner.replays).book_recovery(sense_id, Retry { failures, due_ms });
+        (self.inner.replays).book_recovery(sense_id, Retry::new(failures, due_ms));
         self.emit(
             "turn_recovery_retry_booked",
             Level::Info,
@@ -4510,7 +4626,7 @@ impl Host {
             }
             if !self.is_connected(&sense_id) {
                 // Its reconnect lists them.
-                self.inner.replays.drop_recovery(&sense_id);
+                self.inner.replays.drop_recovery(&sense_id, retry);
             } else if !self.holds_replays(&sense_id) {
                 let _guard = self.begin_recovery();
                 self.replay_recovered(self.plan_turns(&sense_id, true));
@@ -7075,6 +7191,8 @@ impl Host {
                 >= self.inner.config.outbound_resend_window_ms
         {
             Some("a send was never confirmed and is too old to resend")
+        } else if self.taken_for_another(&params) {
+            Some("messages after the one it is about have been answered")
         } else {
             self.too_late_to_resend(&current, now)
         };
@@ -7163,6 +7281,10 @@ impl Host {
                     .verified_side_effect_retry_pair(key, &rec.digest)
                     .is_some()
             {
+                let Some(params) = self.reworded(link, rec.attempts, params) else {
+                    waiting = true;
+                    continue;
+                };
                 let Ok(attempt) = store.retry_planned_attempt(key, rec.attempts, now) else {
                     waiting = true;
                     continue;
@@ -7334,21 +7456,26 @@ impl Host {
     /// them, and that this is another try: a turn booked meanwhile keeps its own wait.
     fn plan_turns(&self, sense_id: &str, later: bool) -> Vec<Job> {
         let store = &self.inner.store;
+        let booked = self.inner.replays.recovery(sense_id);
         let mut replays = Vec::new();
         // Only this sense's turns, and never one a worker holds: another sense's live turn, or
         // one of this sense's still queued or running, is left exactly as it is. The live set
         // stays locked across the recovery, so no turn can start between check and reset.
         let turns = {
             let active = lock(&self.inner.active_keys);
-            store.recover_incomplete_where(self.inner.config.max_turn_attempts, |t| {
-                !active.contains(&t.inbound_key)
-                    && t.payload.get("sense_id").and_then(Value::as_str) == Some(sense_id)
-                    && !(later && self.inner.replays.booking(&t.inbound_key).is_some())
-            })
+            store.recover_incomplete_sparing(
+                self.inner.config.max_turn_attempts,
+                |key| self.spared(key),
+                |t| {
+                    !active.contains(&t.inbound_key)
+                        && t.payload.get("sense_id").and_then(Value::as_str) == Some(sense_id)
+                        && !(later && self.inner.replays.booking(&t.inbound_key).is_some())
+                },
+            )
         };
         match turns {
             Ok(turns) => {
-                self.inner.replays.drop_recovery(sense_id);
+                self.inner.replays.drop_recovery(sense_id, booked);
                 for key in turns.abandoned {
                     self.gave_up(&key, "too many failed attempts");
                 }
@@ -7406,10 +7533,72 @@ impl Host {
         }
     }
 
-    /// The store failed on a turn before it could run again: it is looked at again later.
+    /// The store failed on a turn before it could run again: it is looked at again later. One
+    /// whose records are damaged is left as it is, for looking again won't mend them.
     fn replay_failed(&self, sense_id: &str, key: &str, e: &ouro_arc::ArcError) {
+        if e.is_damage() {
+            self.inner.replays.recovered(key);
+            self.tell_unreadable(vec![(key.into(), e.to_string())]);
+            return;
+        }
         self.alert("turn_replay_failed", key, &e.to_string());
         self.book_after_store_failure(sense_id, key);
+    }
+
+    /// Whose refusal the unconfirmed send `params` tells in the words for one told at once.
+    fn told_at_once(params: &OutboundParams) -> Option<&str> {
+        if params.text != crate::runner::REFUSAL_REPLY {
+            return None;
+        }
+        let (turn, _) = params
+            .idempotency_key
+            .strip_prefix("out:")?
+            .rsplit_once(':')?;
+        Some(turn)
+    }
+
+    /// `params` as it is sent again: a refusal says which message it is about by now. The sense
+    /// takes it for the same send, as it goes by the key. A2A also goes by the words, but there
+    /// another agent reads them, by its own message's id. `None` while the store can't say.
+    fn reworded(
+        &self,
+        link: &SenseLink,
+        attempt: u32,
+        mut params: OutboundParams,
+    ) -> Option<OutboundParams> {
+        let Some(turn) = Self::told_at_once(&params).filter(|_| link.sense_id != "a2a") else {
+            return Some(params);
+        };
+        let store = &self.inner.store;
+        let asked = match self.decisions().decided(turn).ok()? {
+            Some(Decided::Approval(Approved {
+                origin: Some(origin),
+                ..
+            })) => origin.key,
+            _ => turn.to_string(),
+        };
+        let heard = store.inbound_received(&asked).ok()?;
+        if heard.is_none_or(|(m, _)| relay::is_relay(&m["params"]["transport_meta"])) {
+            return Some(params);
+        }
+        params.text = self.late_refusal(&asked, &params.transport, &params.conversation_id);
+        let payload = serde_json::to_value(&params).ok()?;
+        let digest = digest_of(&payload);
+        let key = &params.idempotency_key;
+        matches!(
+            store.reword_attempt(key, attempt, &payload, &digest),
+            Ok(true)
+        )
+        .then_some(params)
+    }
+
+    /// Whether the unconfirmed iMessage `params` tells of a refusal in words that would now be
+    /// taken for a later message's. iMessage can't be given other words for the same send.
+    fn taken_for_another(&self, params: &OutboundParams) -> bool {
+        Self::told_at_once(params).is_some_and(|turn| {
+            let (transport, chat) = (&params.transport, &params.conversation_id);
+            (self.inner.store.answered_since(turn, transport, chat, &[])).unwrap_or(true)
+        })
     }
 
     fn resend(&self, link: &Arc<SenseLink>, retries: Vec<PlannedRetry>) {
@@ -7451,6 +7640,12 @@ impl Host {
                     &retry.key,
                     "no stored payload to resend",
                 );
+                continue;
+            };
+            let Some(params) = self.reworded(link, retry.attempt, params) else {
+                // The sweep looks again.
+                self.inner.replays.request_sweep();
+                self.start_replay_thread();
                 continue;
             };
             if let Ok(attempt) = store.retry_with_same_key(&retry.key, now) {
@@ -7692,7 +7887,7 @@ impl Host {
                     .or_else(|| OutageReplayPolicy::default().wait_after(failures))
                     .unwrap_or_default();
                 let due_ms = now.saturating_add(wait_ms);
-                self.inner.replays.set_claim(Retry { failures, due_ms });
+                self.inner.replays.set_claim(Retry::new(failures, due_ms));
                 let turns = claimed.len();
                 let detail = format!("could not claim {turns} waiting turn(s): {e}");
                 self.alert("outage_replay_failed", "replays", &detail);
@@ -7759,12 +7954,11 @@ impl Host {
         if claimed.is_empty() {
             return (claimed, Ok(TurnRecovery::default()));
         }
-        let turns = self
-            .inner
-            .store
-            .recover_incomplete_where(self.inner.config.max_turn_attempts, |t| {
-                claimed.contains_key(&t.inbound_key)
-            });
+        let turns = self.inner.store.recover_incomplete_sparing(
+            self.inner.config.max_turn_attempts,
+            |key| self.spared(key),
+            |t| claimed.contains_key(&t.inbound_key),
+        );
         // Claimed now, or settled since it was booked: either way nothing waits on it.
         if turns.is_ok() {
             for (key, booking) in &claimed {
@@ -7792,6 +7986,7 @@ impl Host {
             && !self
                 .has_unresolved_approval_outbound(&t.inbound_key)
                 .unwrap_or(true)
+            && self.kept_refusal(&t.inbound_key).is_none()
             // However late, they hear that the model refused. While that can't be read, a late
             // answer is better than a refusal nobody hears of.
             && matches!(self.inner.store.only_refusal_left(&t.inbound_key), Ok(false))
