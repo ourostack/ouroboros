@@ -788,21 +788,24 @@ pub(crate) fn unsettled_sends(
 /// The `unsettled` sends whose words a cut takes out of a chat. It keeps each at the cut: nobody
 /// knows yet whether the turn that read it will be refused, and once that is settled the send
 /// could only come back after everything said since. A later step can list a send's id without
-/// its words, and a request's messages have no such ids, so this goes by the words alone.
+/// its words, and a person can quote the words: `kept` holds a send only where it has both. A
+/// request's messages have no such ids (`ids`), so there the words have to do.
 pub(crate) fn sends_cut(
     dropped: &[Message],
     kept: &[Message],
     unsettled: &[Message],
+    ids: bool,
 ) -> Vec<Message> {
-    let tells = |messages: &[Message], line: &str| {
-        messages
-            .iter()
-            .flat_map(|m| &m.content)
-            .any(|b| matches!(b, ContentBlock::Text { text, .. } if text == line))
+    let says = |m: &Message, line: &str| {
+        let mut blocks = m.content.iter();
+        blocks.any(|b| matches!(b, ContentBlock::Text { text, .. } if text == line))
     };
     let cut = unsettled.iter().filter(|send| {
-        let line = send.text();
-        tells(dropped, &line) && !tells(kept, &line)
+        let (line, id) = (send.text(), send.id.as_deref().unwrap_or_default());
+        dropped.iter().any(|m| says(m, &line))
+            && !kept
+                .iter()
+                .any(|m| says(m, &line) && (!ids || holds_note(m, id)))
     });
     cut.cloned().collect()
 }
@@ -1141,7 +1144,7 @@ mod tests {
             let (dropped, kept) = history.split_at_mut(at);
             keep_split_turn(dropped, kept);
             assert_eq!(kept[0].cut_from.as_deref(), Some("one"));
-            let sends = sends_cut(dropped, kept, &unsettled);
+            let sends = sends_cut(dropped, kept, &unsettled, true);
             assert_eq!(sends, [send.clone()]);
             history.splice(..at, sends);
         }
@@ -1149,12 +1152,22 @@ mod tests {
         let (dropped, kept) = history.split_at_mut(1);
         keep_split_turn(dropped, kept);
         assert_eq!(kept[0].cut_from.as_deref(), Some("one"));
-        assert!(sends_cut(dropped, kept, &[]).is_empty());
+        assert!(sends_cut(dropped, kept, &[], true).is_empty());
         // One result can hold more sends than there are messages cut.
         let sent = ["One.", "Two.", "Three."]
             .map(|text| sent_message(&format!("{SENT_PREFIX}x] {text}"), text));
         let told = Message::user(sent.iter().flat_map(|m| m.content.clone()).collect());
-        assert_eq!(sends_cut(&[told], &[], &sent), sent);
+        assert_eq!(sends_cut(&[told], &[], &sent, true), sent);
+        // A person's exact copy of the line is not the send, nor is another send of the words.
+        let twin = Message {
+            read_notes: vec!["send:other:b".into()],
+            ..Message::user_text(send.text())
+        };
+        let copies = [Message::user_text(send.text()).with_id("turn:two"), twin];
+        let (cut, own) = ([send.clone()], [send.clone()]);
+        assert_eq!(sends_cut(&cut, &copies, &own, true), own);
+        // A request's messages have no ids, so there one of them is enough.
+        assert!(sends_cut(&cut, &copies, &own, false).is_empty());
     }
 
     #[test]
