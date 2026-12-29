@@ -3774,6 +3774,8 @@ mod tests {
         (model, clock, daemon, server, client)
     }
 
+    /// Passes `minutes`, looking at the turns after each. The server looks every few seconds too, so
+    /// a test that counts idle minutes first fixes where the count starts.
     fn pass_minutes(clock: &ManualClock, server: &ControlServer, minutes: u64) {
         for _ in 0..minutes {
             clock.advance(60_000);
@@ -3828,10 +3830,13 @@ mod tests {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let (model, clock, daemon, server, client) = stalled(dir.path());
 
-        // With its client waiting it is left alone. The first look finds its two steps, so the
-        // count starts there.
+        // With its client waiting it is left alone. It last made progress at minute one, so the
+        // count starts there even if the server has already looked at it.
         step("sweeping with the client still connected");
-        pass_minutes(&clock, &server, 15);
+        clock.advance(60_000);
+        server.state.turns.token("desk").unwrap().beat();
+        turns::sweep(&server.state);
+        pass_minutes(&clock, &server, 14);
         step("checking the connected turn's status");
         let status = server.client().status().unwrap();
         assert_eq!(status["detached_turns"], json!([]));
@@ -4020,7 +4025,9 @@ mod tests {
         let children = ChildRegistry::for_store(&daemon.arc_store().unwrap());
         let child = CancelToken::new();
         children.start("sub-1", "desk", child.clone(), json!({"id": "sub-1"}));
-        pass_minutes(&clock, &server, 15);
+        // Its count starts at the first look, and the server's own may come before the next minute.
+        turns::sweep(&server.state);
+        pass_minutes(&clock, &server, 14);
         assert!(!child.is_cancelled());
         pass_minutes(&clock, &server, 1);
         assert!(child.is_cancelled());
