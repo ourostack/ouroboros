@@ -56,6 +56,30 @@ done
 [ -z "${RUSTFLAGS-}${RUSTUP_TOOLCHAIN-}${CARGO_BUILD_TARGET-}${OURO_BUILD_COMMIT-}" ] || here "the runner wouldn't see your build variables" "$@"
 root=$(git rev-parse --show-toplevel 2>/dev/null) || here "couldn't find the worktree" "$@"
 git cat-file -e "origin/main:.github/workflows/$workflow" 2>/dev/null || here "can't find $workflow on origin/main" "$@"
+manifest_path=
+for ((i = 1; i < ${#args[@]}; i++)); do
+  case "${args[i]}" in
+    --) break ;;
+    --manifest-path) manifest_path=${args[i+1]-}; break ;;
+    --manifest-path=*) manifest_path=${args[i]#*=}; break ;;
+  esac
+done
+if [ -z "$manifest_path" ]; then
+  invoking_dir=$(pwd -P) || stop "couldn't read the current directory. Nothing sent."
+  manifest_dir=$invoking_dir
+  while [ ! -f "$manifest_dir/Cargo.toml" ] && [ "$manifest_dir" != / ]; do
+    manifest_dir=${manifest_dir%/*}
+    manifest_dir=${manifest_dir:-/}
+  done
+  if [ ! -f "$manifest_dir/Cargo.toml" ]; then
+    say "could not find Cargo.toml in $invoking_dir or any parent directory. Nothing sent."
+    if [ -f "$root/engine/Cargo.toml" ]; then
+      printf -v engine_dir '%q' "$root/engine/"
+      say "Run from engine/: cd $engine_dir"
+    fi
+    exit 1
+  fi
+fi
 if [ -n "$remote_only" ]; then
   command -v gh >/dev/null || stop "--remote-only needs gh. Nothing dispatched."
   timer=$(command -v timeout || command -v gtimeout) || stop "--remote-only needs timeout or gtimeout. Nothing dispatched."
