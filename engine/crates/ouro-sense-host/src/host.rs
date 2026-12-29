@@ -5191,7 +5191,8 @@ impl Host {
         }
         // An edit is journaled again with the first wording's time, so the later row wins.
         // A send is in the thread when it answers a message that is. Its `thread_id` says nothing:
-        // a turn's final answer copies it, but goes to the main chat.
+        // a turn's final answer copies it, but goes to the main chat. Two sends can share a
+        // millisecond, so the later row wins there too.
         let sql = format!(
             "WITH RECURSIVE heard(id, at, seq, payload) AS MATERIALIZED ( \
              SELECT CAST(coalesce(json_extract(payload, '$.params.transport_meta.message_id'), \
@@ -5202,9 +5203,9 @@ impl Host {
              AND trim(json_extract(payload, '$.params.thread_id')) = ?3 \
              AND json_extract(payload, '$.params.transport_meta.reaction') IS NULL \
              AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NULL), \
-             sent(id, main, answers, at, payload) AS MATERIALIZED ( \
+             sent(id, main, answers, at, nth, payload) AS MATERIALIZED ( \
              SELECT CAST(part.value AS TEXT), json_extract(j.receipt, '$.external_message_id'), \
-             json_extract(p.payload, '$.in_reply_to'), j.attempted_at_ms, p.payload \
+             json_extract(p.payload, '$.in_reply_to'), j.attempted_at_ms, j.rowid, p.payload \
              FROM side_effect_journal j \
              JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
              JOIN json_each(json_insert(coalesce(json_extract(j.receipt, '$.other_message_ids'), \
@@ -5216,10 +5217,10 @@ impl Host {
              thread(id) AS (SELECT ?3 UNION SELECT id FROM heard \
              UNION SELECT sent.id FROM sent JOIN thread ON sent.answers = thread.id) \
              SELECT json_object('id', id, 'at', at, 'message', json(payload)) FROM ( \
-             SELECT id, at, seq, payload FROM heard UNION ALL \
-             SELECT main, at, 0, payload FROM sent WHERE answers IN (SELECT id FROM thread)) \
+             SELECT id, at, seq, 0 AS nth, payload FROM heard UNION ALL \
+             SELECT main, at, 0, nth, payload FROM sent WHERE answers IN (SELECT id FROM thread)) \
              WHERE id NOT IN (?3, ?5) AND at > 0 AND at < CAST(?4 AS INTEGER) \
-             ORDER BY at DESC, seq DESC LIMIT 1",
+             ORDER BY at DESC, seq DESC, nth DESC LIMIT 1",
             action = sql_text(method::OUTBOUND),
         );
         let found = self.recall_payload(&sql, &bind)?;
