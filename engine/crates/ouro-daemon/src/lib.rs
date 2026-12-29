@@ -1991,11 +1991,13 @@ struct TurnGuard {
 
 impl TurnGuard {
     fn attempts(history: &[Message], key: &str) -> Vec<usize> {
-        history
+        let marked = history
             .iter()
             .enumerate()
-            .filter_map(|(i, m)| (resume::turn_key(m) == Some(key)).then_some(i))
-            .collect()
+            .filter(|(_, m)| resume::turn_from_here(m) == Some(key));
+        // Only sends the cut left can come before the steps of a turn it split.
+        let at = |(i, m): (usize, &Message)| if resume::turn_key(m).is_some() { i } else { 0 };
+        marked.map(at).collect()
     }
 
     /// `history` with look-alike tags defused in the text the user side added from `start` on,
@@ -2046,7 +2048,7 @@ struct TrimmingExecutor<'a> {
     /// The sends come from the stored history: a request's messages don't hold their ids.
     viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
     /// Sends to the chat that nobody has settled yet, which a cut must leave in it.
-    waiting_sends: Vec<Message>,
+    unsettled_sends: Vec<Message>,
     state: Mutex<TrimState>,
 }
 
@@ -2054,6 +2056,8 @@ struct TrimmingExecutor<'a> {
 struct TrimState {
     /// Messages dropped from the front of the loop's history.
     dropped: usize,
+    /// The unsettled sends among them, which a request starts with instead.
+    sends: Vec<Message>,
     overflow_retries: u32,
     /// What this turn tells of cuts, including any made before the loop started.
     notice: Option<TrimNotice>,
@@ -2164,7 +2168,7 @@ impl<'a> TrimmingExecutor<'a> {
             keep_from: guard.start,
             guard,
             viewer,
-            waiting_sends: Vec::new(),
+            unsettled_sends: Vec::new(),
             state: Mutex::new(TrimState::default()),
         }
     }
@@ -2186,7 +2190,7 @@ impl<'a> TrimmingExecutor<'a> {
         if dropped > 0 {
             let (dropped, saved) = (&history[..dropped], saved.to_mut());
             outbound_record::keep_split_turn(dropped, saved);
-            let sends = outbound_record::sends_cut(dropped, saved, &self.waiting_sends);
+            let sends = outbound_record::sends_cut(dropped, saved, &self.unsettled_sends);
             saved.splice(..0, sends);
         }
         saved
@@ -2232,12 +2236,14 @@ impl<'a> TrimmingExecutor<'a> {
         first: usize,
         result: std::result::Result<ModelStream, ModelError>,
     ) -> std::result::Result<ModelStream, ModelError> {
+        let sends = state.sends.len();
         state.refused = match &result {
             Err(ModelError::InvalidRequest(detail)) => ouro_core::message::pointed_message(detail)
                 .and_then(|n| ouro_core::message::sendable_with_sources(sent).get(n)?.0)
-                .map(|i| {
-                    let whole = stored.and_then(|h| h.get(first + i));
-                    (whole.unwrap_or(&sent[i]).clone(), first + i)
+                .and_then(|i| {
+                    let at = first + i.checked_sub(sends)?;
+                    let whole = stored.and_then(|h| h.get(at));
+                    Some((whole.unwrap_or(&sent[i]).clone(), at))
                 }),
             _ => None,
         };
@@ -2264,7 +2270,7 @@ impl<'a> TrimmingExecutor<'a> {
             (messages, notice) => {
                 let mut messages = messages.unwrap_or(&request.messages).to_vec();
                 if let Some(notice) = notice {
-                    let last = state.dropped + messages.len().saturating_sub(1);
+                    let last = state.dropped + messages.len().saturating_sub(1 + state.sends.len());
                     notice.told_at.get_or_insert(last);
                     let can_peek = self.viewer.0 == Trust::Family
                         && request.tools.iter().any(|tool| tool.name == "peek_session");
@@ -2327,7 +2333,8 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let stored = heard.is_some().then_some(&*guarded);
         let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
         let session = (state.dropped > 0 || differs).then(|| {
-            without_cache_marks(history.get(state.dropped..).unwrap_or_default().to_vec())
+            let rest = history.get(state.dropped..).unwrap_or_default();
+            without_cache_marks([&state.sends[..], rest].concat())
         });
         let overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
             Err(error) if is_context_overflow(&error) => error,
@@ -2349,9 +2356,17 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         if !trim.trimmed() {
             return Err(overflow);
         }
+        working.drain(..state.sends.len());
         state.note_cut(&working[..trim.messages_dropped]);
-        working.drain(..trim.messages_dropped);
         state.dropped += trim.messages_dropped;
+        let (dropped, kept) = guarded.split_at(state.dropped);
+        let sends = outbound_record::sends_cut(dropped, kept, &self.unsettled_sends);
+        let mut sends = Cow::Owned(sends);
+        if trust.is_guest() {
+            outbound_record::hide_sessions(&mut sends, *room);
+        }
+        state.sends = sends.into_owned();
+        working.splice(..trim.messages_dropped, state.sends.iter().cloned());
         state.overflow_retries += 1;
         self.sink.emit(
             TelemetryEvent::new(
@@ -5099,8 +5114,9 @@ impl Daemon {
         self.drain_at_boundary(session, None);
     }
 
-    fn waiting_sends(&self, session: &str) -> Vec<Message> {
-        outbound_record::waiting_sends(self.bundle().root(), session).unwrap_or_else(|error| {
+    fn unsettled_sends(&self, session: &str, history: &[Message]) -> Vec<Message> {
+        let root = self.bundle().root();
+        outbound_record::unsettled_sends(root, session, history).unwrap_or_else(|error| {
             self.sink.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -7193,18 +7209,15 @@ impl Daemon {
         };
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
-        let mut trim = trim_report(&history, &budget, measured, own);
-        let cut = trim.messages_dropped;
-        let waiting_sends = self.waiting_sends(&req.session);
+        let trim = trim_report(&history, &budget, measured, own);
+        let mut left = 0;
+        let unsettled_sends = self.unsettled_sends(&req.session, &history);
         if trim.trimmed() {
-            let (dropped, kept) = history.split_at_mut(cut);
+            let (dropped, kept) = history.split_at_mut(trim.messages_dropped);
             outbound_record::keep_split_turn(dropped, kept);
-            let sends = outbound_record::sends_cut(dropped, kept, &waiting_sends);
-            // They take the place of the last messages cut, so later positions still hold.
-            let sends = &sends[sends.len().saturating_sub(cut)..];
-            trim.messages_dropped = cut - sends.len();
-            dropped[trim.messages_dropped..].clone_from_slice(sends);
-            history.drain(..trim.messages_dropped);
+            let sends = outbound_record::sends_cut(dropped, kept, &unsettled_sends);
+            left = sends.len();
+            history.splice(..trim.messages_dropped, sends);
             log.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -7221,7 +7234,8 @@ impl Daemon {
             );
         }
         // Trimming only drops messages from before the turn's own.
-        let mine = own - trim.messages_dropped;
+        let own = own - trim.messages_dropped + left;
+        let mine = own;
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
         let mut looped = TrimmingExecutor::new(
@@ -7247,7 +7261,7 @@ impl Daemon {
         );
         // A retry adds a new opening but a refusal covers every attempt of this key.
         looped.keep_from = mine;
-        looped.waiting_sends = waiting_sends;
+        looped.unsettled_sends = unsettled_sends;
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -7257,8 +7271,10 @@ impl Daemon {
             &rng,
         );
         looped.state().notice = unseen;
-        if cut > 0 {
-            looped.state().note_cut(&chat_history.shown()[..cut]);
+        if trim.trimmed() {
+            looped
+                .state()
+                .note_cut(&chat_history.shown()[..trim.messages_dropped]);
         }
         let note_ran = |history: &[Message]| {
             let tools = receipts::ran(history.get(mine..).unwrap_or_default());
@@ -7361,7 +7377,7 @@ impl Daemon {
         if outcome.is_err() && waits.left() {
             return Ok(report(key, "in_progress", ""));
         }
-        let before = kept.len() + trim.messages_dropped;
+        let before = (kept.len() + trim.messages_dropped).saturating_sub(left);
         let outcome =
             outcome.map_err(|e| self.name_refused_item(&req.session, e, &looped, before))?;
         let mut saved = stored(looped.saved(&history));
@@ -7369,7 +7385,7 @@ impl Daemon {
         let new_gen = self
             .save_history_cas(&req.session, &saved, history_gen.get())
             .inspect_err(|_| {
-                let turn = history.get(own - trim.messages_dropped..);
+                let turn = history.get(own..);
                 self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
             })?;
         history_gen.set(new_gen);
@@ -7383,7 +7399,6 @@ impl Daemon {
         let finished = matches!(outcome, TurnOutcome::Completed { .. }).then_some(key);
         self.drain_at_boundary(&req.session, finished);
         // The loop's own history keeps every message of the turn, trimmed or not.
-        let own = own - trim.messages_dropped;
         let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome, sent_in);
         let mut report = self.render(key, outcome, trim.messages_dropped);
         looped.annotate(&mut report);
@@ -7888,7 +7903,7 @@ impl Daemon {
             .as_deref()
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
-        looped.waiting_sends = self.waiting_sends(&req.session);
+        looped.unsettled_sends = self.unsettled_sends(&req.session, &history);
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, &brief, mailbox);

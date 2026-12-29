@@ -771,25 +771,38 @@ pub(crate) fn keep_split_turn(dropped: &[Message], kept: &mut [Message]) {
     }
 }
 
-/// The sends that still wait to be settled in `session`, oldest first.
-pub(crate) fn waiting_sends(bundle_root: &Path, session: &str) -> Result<Vec<Message>, String> {
-    let pending = load_pending(bundle_root, session)?;
-    let sends = pending.into_iter().filter(|(_, record)| !record.note);
-    Ok(sends.map(|(_, record)| record.message()).collect())
+/// The sends that turns in `history` read and nobody has settled yet, oldest first.
+pub(crate) fn unsettled_sends(
+    bundle_root: &Path,
+    session: &str,
+    history: &[Message],
+) -> Result<Vec<Message>, String> {
+    let mut pending = load_pending(bundle_root, session)?;
+    pending.retain(|(_, record)| {
+        let id = record.history_id();
+        !record.note && history.iter().any(|m| holds_note(m, &id))
+    });
+    Ok(pending.iter().map(|(_, record)| record.message()).collect())
 }
 
-/// The `waiting` sends that a cut takes out of a chat with the turn that read them. The chat
-/// keeps each at the cut: nobody knows yet whether that turn's answer will be refused, and once
-/// it is settled the send could only come back after everything said since.
+/// The `unsettled` sends whose words a cut takes out of a chat. It keeps each at the cut: nobody
+/// knows yet whether the turn that read it will be refused, and once that is settled the send
+/// could only come back after everything said since. A later step can list a send's id without
+/// its words, and a request's messages have no such ids, so this goes by the words alone.
 pub(crate) fn sends_cut(
     dropped: &[Message],
     kept: &[Message],
-    waiting: &[Message],
+    unsettled: &[Message],
 ) -> Vec<Message> {
-    let holds = |messages: &[Message], id| messages.iter().any(|m| holds_note(m, id));
-    let cut = waiting.iter().filter(|send| {
-        let id = send.id.as_deref();
-        id.is_some_and(|id| holds(dropped, id) && !holds(kept, id))
+    let tells = |messages: &[Message], line: &str| {
+        messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|b| matches!(b, ContentBlock::Text { text, .. } if text == line))
+    };
+    let cut = unsettled.iter().filter(|send| {
+        let line = send.text();
+        tells(dropped, &line) && !tells(kept, &line)
     });
     cut.cloned().collect()
 }
@@ -1110,21 +1123,25 @@ mod tests {
         let send = sent_message("[you sent this to this chat via x] Hi.", "send:a:b");
         let read = Message {
             read_notes: vec!["send:a:b".into()],
-            ..Message::user_text("told")
+            ..Message::user_text(send.text())
         };
         let mut history = vec![
             Message::user_text("ask").with_id("turn:one"),
             read,
             Message::assistant_text("so far"),
-            Message::assistant_text("and more"),
+            Message {
+                read_notes: vec!["send:a:b".into()],
+                ..Message::user_text("and more")
+            },
         ];
-        let waiting = [send.clone(), sent_message("Not read yet.", "send:c:d")];
+        // A later step can list the id again without the words.
+        let unsettled = [send.clone(), sent_message("Not read yet.", "send:c:d")];
         // The second cut takes the send's own message, and it is still unsettled.
         for at in [2, 2] {
             let (dropped, kept) = history.split_at_mut(at);
             keep_split_turn(dropped, kept);
             assert_eq!(kept[0].cut_from.as_deref(), Some("one"));
-            let sends = sends_cut(dropped, kept, &waiting);
+            let sends = sends_cut(dropped, kept, &unsettled);
             assert_eq!(sends, [send.clone()]);
             history.splice(..at, sends);
         }
@@ -1133,6 +1150,11 @@ mod tests {
         keep_split_turn(dropped, kept);
         assert_eq!(kept[0].cut_from.as_deref(), Some("one"));
         assert!(sends_cut(dropped, kept, &[]).is_empty());
+        // One result can hold more sends than there are messages cut.
+        let sent = ["One.", "Two.", "Three."]
+            .map(|text| sent_message(&format!("{SENT_PREFIX}x] {text}"), text));
+        let told = Message::user(sent.iter().flat_map(|m| m.content.clone()).collect());
+        assert_eq!(sends_cut(&[told], &[], &sent), sent);
     }
 
     #[test]
