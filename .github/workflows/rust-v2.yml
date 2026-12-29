@@ -30,7 +30,7 @@ jobs:
           esac
       - name: the test
         continue-on-error: true
-        run: cargo test -p ouro-daemon --locked --test one_being -- waits_twice after_another_message refus && echo "RESULT ${{ matrix.source }} passed" || echo "RESULT ${{ matrix.source }} FAILED"
+        run: cargo test -p ouro-daemon --locked --test ouro-daemon -- one_being:: && echo "RESULT ${{ matrix.source }} passed" || echo "RESULT ${{ matrix.source }} FAILED"
       - name: lint
         if: matrix.source == 'pr5149'
         continue-on-error: true
