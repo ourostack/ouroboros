@@ -2989,6 +2989,10 @@ fn a_job_cut_off_before_it_asked_still_knows_its_task() {
     req.inbound_key = Some("scheduled:dinner:1".into());
     let run = || world.daemon.try_run_scheduled_turn_arc(&req, model.clone());
     assert!(run().is_err(), "it is cut off");
+    // As a daemon that starts again leaves a turn it was cut off in.
+    world.sql(
+        "UPDATE turn_attempts SET status = 'pending' WHERE inbound_key = 'scheduled:dinner:1'",
+    );
     assert_eq!(run().unwrap().unwrap().status, "awaiting_approval");
     scheduler.tick();
     world.outbox.wait_for(1);
