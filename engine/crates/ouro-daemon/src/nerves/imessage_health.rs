@@ -52,9 +52,10 @@ pub mod codes {
 
 pub const DEFAULT_IMESSAGE_HEALTH_URL: &str = "http://127.0.0.1:18790/health";
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-/// A throwaway key that takes longer than this shows a Mac too full for its key helper. 5 s: chosen by
+/// A throwaway key that takes longer than this suggests a Mac too full for its key helper. 5 s: chosen by
 /// an agent for #4684 on 2026-12-29. Of 90 made at loads of 460 to 690 on one Mac, one took 5.2 s and
-/// the middle one about 0.2 s; a text that was stuck there waited 182 s. Fairly sure.
+/// the middle one about 0.2 s; a text that was stuck there waited 182 s. Not very
+/// sure: no key has been timed yet while a text was stuck.
 const KEY_DUE: Duration = Duration::from_secs(5);
 /// The `schema` of [`SelfHealingScorecard::to_json`].
 pub const SELF_HEALING_SCHEMA: &str = "ouro.self_healing.v1";
@@ -1165,7 +1166,7 @@ pub fn runtime_diagnostics(
                     age_text(KEY_DUE.as_millis() as u64)
                 )
             } else {
-                format!("Unless this Mac or its agent was off then, {connection}")
+                format!("Unless this Mac or its agent was off then, or it was too full to unlock them, {connection}")
             },
         ));
     }
@@ -2290,9 +2291,9 @@ mod tests {
     fn work_that_outlasts_its_limit_is_not_waited_for() {
         let (finish, told) = std::sync::mpsc::channel::<()>();
         // Were it waited for, this would never return: only the line after it lets the work end.
-        assert!(outlasts(Duration::from_millis(50), move || drop(
-            told.recv()
-        )));
+        assert!(outlasts(Duration::from_millis(50), move || {
+            let _ = told.recv();
+        }));
         drop(finish);
         assert!(!outlasts(Duration::from_secs(120), || ()));
     }
@@ -2374,9 +2375,7 @@ mod tests {
             found.repair
         };
         assert!(blames(true).starts_with("This Mac is slow to unlock and send texts right now"));
-        assert!(
-            blames(false).starts_with("Unless this Mac or its agent was off then, its connection")
-        );
+        assert!(blames(false).contains("or it was too full to unlock them, its connection"));
 
         // A tapback, as the iMessage sense records it, changes none of it, here or below.
         let reaction = json!({"name": "love", "target": {"message_id": "prompt"}});
