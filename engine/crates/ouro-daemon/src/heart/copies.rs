@@ -1668,7 +1668,7 @@ impl Copies {
         }
         state.asked.remove(key);
         state.acting.insert(key.into(), (chat.into(), now));
-        Self::remember_takeover(&mut state, key, chat);
+        Self::remember_takeover(&mut state, key, chat, now);
         drop(state);
         self.kick();
         Say::Act
@@ -1710,7 +1710,7 @@ impl Copies {
             let key = task_run(&task.id, due);
             let chat = format!("scheduled:{}", task.id);
             if alone || crate::heart::hand_off::stays(&self.store, &task.id) {
-                Self::remember_takeover(&mut lock(&self.state), &key, &chat);
+                Self::remember_takeover(&mut lock(&self.state), &key, &chat, now);
                 pending.push(key);
                 continue;
             }

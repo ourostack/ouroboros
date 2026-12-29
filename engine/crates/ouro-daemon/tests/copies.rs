@@ -926,7 +926,12 @@ fn started_work_takeover(kind: &str, finished: bool) {
 
 #[test]
 fn genuine_loss_takes_over_at_the_same_time_but_unstarted_work_has_no_takeover_notice() {
-    for (started, resuming) in [(false, false), (true, false), (true, true)] {
+    for (started, resuming, spoke_since) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let w = World::new();
         let (a, b) = (w.start("mini"), w.start("studio"));
         w.pass(2 * MINUTE, &[&a, &b]);
@@ -936,7 +941,7 @@ fn genuine_loss_takes_over_at_the_same_time_but_unstarted_work_has_no_takeover_n
         if resuming {
             let mut opening = ouro_core::Message::user_text("remember lost-copy");
             opening.id = Some(format!("turn:{key}"));
-            let history = [
+            let mut history = vec![
                 opening,
                 ouro_core::Message::assistant(vec![ouro_core::ContentBlock::tool_use(
                     "read-before-cut",
@@ -949,6 +954,11 @@ fn genuine_loss_takes_over_at_the_same_time_but_unstarted_work_has_no_takeover_n
                     false,
                 )]),
             ];
+            if spoke_since {
+                let mut other = ouro_core::Message::user_text("a later synthetic question");
+                other.id = Some("turn:synthetic-later".into());
+                history.extend([other, ouro_core::Message::assistant_text("answered")]);
+            }
             b.store
                 .put_session_history_blob_cas_if_no_active_approval(
                     "scheduled:lost-copy",
@@ -1008,6 +1018,19 @@ fn genuine_loss_takes_over_at_the_same_time_but_unstarted_work_has_no_takeover_n
         if resuming {
             assert!(
                 words.contains("You were cut off before you finished"),
+                "{words}"
+            );
+            assert_eq!(
+                words.contains("The message you were answering"),
+                spoke_since
+            );
+            assert_eq!(
+                b.requests_with(|block| matches!(
+                    block,
+                    ouro_core::ContentBlock::Text { text, .. }
+                        if text.matches("[Taking over work already started").count() > 1
+                )),
+                0,
                 "{words}"
             );
         }
