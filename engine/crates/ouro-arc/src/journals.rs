@@ -2760,6 +2760,9 @@ mod tests {
             .unwrap();
         store
             .transaction(|tx| {
+                // The store refuses what isn't JSON; a damaged record reads the same.
+                tx.conn()
+                    .pragma_update(None, "ignore_check_constraints", true)?;
                 let sql =
                     "UPDATE side_effect_payloads SET payload = '?' WHERE idempotency_key = ?1";
                 Ok(tx.conn().execute(sql, ["decisions:turn:unreadable"])?)

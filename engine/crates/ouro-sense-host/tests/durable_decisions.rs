@@ -1792,6 +1792,9 @@ fn a_retry_the_store_fails_once_is_made_later() {
         let after = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
         let host = host_on(dir.path(), &clock, after.clone());
         let db = rusqlite::Connection::open(host.store.path()).unwrap();
+        // The store refuses what isn't JSON; a damaged record reads the same.
+        db.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
         let resumed = format!("decisions:resumed:{}", turn_key("m2"));
         let block = format!(
             "CREATE TRIGGER unsaved BEFORE UPDATE ON turn_attempts \
@@ -1853,6 +1856,9 @@ fn a_replay_that_cannot_read_an_earlier_fact_still_tells_of_the_refusal() {
         let after = disk_runner(dir.path(), &clock, &tool, ResumeCrash::None);
         let host = host_on_with_attempts(dir.path(), &clock, after.clone(), attempts);
         let db = rusqlite::Connection::open(host.store.path()).unwrap();
+        // The store refuses what isn't JSON; a damaged record reads the same.
+        db.pragma_update(None, "ignore_check_constraints", true)
+            .unwrap();
         let key = format!("decisions:{fact}:{}", turn_key("m2"));
         let saved = host.store.side_effect_payload(&key).unwrap();
         // An approval without its fields, or not JSON at all.
