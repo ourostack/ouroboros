@@ -28,6 +28,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 const MAX_MINUTES_SCHEDULE: u64 = 525_600 * 10; // 10 years
 const MS_PER_MINUTE: u64 = 60_000;
 
+/// How the agent gets a link that another session put in a task.
+const WHOLE_TASK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
+    list_scheduled_tasks with the task's `id` shows it whole. Copy a prompt from there.";
+
+const WHOLE_HABIT: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
+    list_scheduled_tasks with the habit's `id` shows it whole in `last_receipt`.";
+
 /// Outcome returned by [`HabitRunner::run_habit_now`] and surfaced by the `run_habit_now` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HabitRunOutcome {
@@ -201,11 +208,18 @@ impl ScheduleTools {
         }
     }
 
+    /// `text` in brief, its links whole: for the session it came from.
     fn brief(&self, text: &str) -> String {
-        alarms::brief(&self.redactor, text)
+        self.brief_for(text, true)
     }
 
-    /// `task` as a list shows it: what it is, when it runs next and how it last went.
+    /// `text` in brief, with working links only when it is the session's `own`.
+    fn brief_for(&self, text: &str, own: bool) -> String {
+        alarms::brief(&self.redactor, text, own)
+    }
+
+    /// `task` as a list shows it: what it is, when it runs next and how it last went. Its links
+    /// are whole, so hide their keys from a session it isn't from.
     fn brief_task(
         &self,
         task: &ScheduledTask,
@@ -476,6 +490,10 @@ impl ScheduleTools {
         let copies = self.copies.get().filter(|_| !ctx.trust.is_guest());
         let mut unknown_here = copies.map_or_else(Vec::new, |c| c.watches_elsewhere());
         unknown_here.retain(|(id, ..)| all_tasks.iter().all(|t| t.id != *id));
+        // An older build there sends them whole.
+        for (_, title, _) in &mut unknown_here {
+            *title = ouro_core::redact::hide_link_keys(title);
+        }
         for mut task in all_tasks {
             if asked.is_some_and(|id| id != task.id) {
                 continue;
@@ -528,12 +546,13 @@ impl ScheduleTools {
                 status,
                 "active" | "running" | TASK_WATCHING | TASK_PAUSED | "unknown"
             );
+            let own = alarms::made_here(&self.store, &task, ctx);
             if !is_active && asked.is_none() {
                 // An agent finishes hundreds, and all of them whole don't fit in a prompt.
                 if include_completed {
                     scheduled_tasks.push(json!({
                         "id": task.id,
-                        "title": self.brief(&task.title),
+                        "title": self.brief_for(&task.title, own),
                         "status": status,
                         "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
                         "machine": machine,
@@ -552,7 +571,10 @@ impl ScheduleTools {
                 if let Some(how) = runs_as {
                     brief["runs_as"] = json!(how);
                 }
-                scheduled_tasks.push(brief);
+                scheduled_tasks.push(match own {
+                    true => brief,
+                    false => ouro_core::redact::hide_link_keys_in(&brief),
+                });
                 continue;
             }
             let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
@@ -567,6 +589,7 @@ impl ScheduleTools {
                 "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
                 "enabled": task.enabled,
                 "one_shot": task.one_shot,
+                "wrote": hand_off::wrote(&self.store, &task.id, task.machine_id.as_deref()),
                 "status": status,
                 "target_sense": task.target_sense,
                 "target_conversation_id": task.target_conversation_id,
@@ -709,6 +732,12 @@ impl ScheduleTools {
             payload["left_out_note"] = json!(
                 "tasks that are over, by status: include_completed true lists them, and id shows one whole"
             );
+        }
+        if payload["scheduled_tasks"]
+            .to_string()
+            .contains(ouro_core::redact::LINK_KEY)
+        {
+            payload["hidden"] = json!(WHOLE_TASK);
         }
         Ok(self.scrub(&payload))
     }
@@ -898,13 +927,19 @@ impl ScheduleTools {
         // Never wait on another machine under the scan lock. Once cancelled locally a
         // concurrent scan must not be able to start the command again.
         let _scanning = monitors::scanning();
-        let task = self
+        let mut task = self
             .store
             .cancel_scheduled_task(id)
             .map_err(|e| e.to_string())?;
         let noted = asks::note_cancel(&self.store, id, ctx.starting_session());
         if let Some(hook) = &self.on_arc_write {
             hook();
+        }
+        if !alarms::made_here(&self.store, &task, ctx) {
+            task.title = ouro_core::redact::hide_link_keys(&task.title);
+            task.prompt = ouro_core::redact::hide_link_keys(&task.prompt);
+            // A watch's holds its pattern.
+            task.schedule = ouro_core::redact::hide_link_keys(&task.schedule);
         }
         let mut payload = json!({
             "cancelled": true,
@@ -923,6 +958,12 @@ impl ScheduleTools {
             if let Some(on) = others.find(|o| task.machine_id.as_ref() == Some(&o.machine)) {
                 payload["machine"] = json!(on.name);
             }
+        }
+        if payload["task"]
+            .to_string()
+            .contains(ouro_core::redact::LINK_KEY)
+        {
+            payload["hidden"] = json!(WHOLE_TASK);
         }
         Ok(self.scrub(&payload))
     }
@@ -1161,7 +1202,7 @@ impl ScheduleTools {
             .get()
             .ok_or_else(|| format!("no live model executor is attached to run habit `{id}`"))?;
         let outcome = runner.run_habit_now(id)?;
-        let payload = json!({
+        let mut payload = json!({
             "ran": true,
             "habit_id": outcome.habit_id,
             "status": outcome.status,
@@ -1169,6 +1210,17 @@ impl ScheduleTools {
             "summary": outcome.summary,
             "receipt": outcome.receipt,
         });
+        // The habit ran in a session of its own.
+        let shown = ouro_core::redact::hide_link_keys_in(&payload);
+        if shown != payload {
+            payload = shown;
+            payload["hidden"] = json!(match ctx.trust.is_guest() {
+                true =>
+                    "A link's key lets anyone in, so it reads [REDACTED:link-key] here. Only a \
+                         Family turn can read it whole.",
+                false => WHOLE_HABIT,
+            });
+        }
         Ok(self.scrub(&payload))
     }
 }
@@ -1213,7 +1265,7 @@ impl ToolExecutor for ScheduleTools {
                         "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
                         "by": {"type": "string", "description": "With job: when they want it, if they said."},
                         "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
-                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on."},
+                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on, and `wrote` is what you were shown of its words with a link's key hidden, whole."},
                         "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},
                         "ask": {"type": "string", "description": "From inside a job: the one question it needs answered, with the choices if there are any. End your turn after it."}
                     }

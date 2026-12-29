@@ -18,6 +18,9 @@ pub enum MomentKind {
     NotSent,
     /// A message that arrived in the session.
     Received,
+    /// A message another of the agent's sessions handed to the turn running here, for it to say.
+    /// Saying it is a send of its own.
+    Handed,
     /// The session's turn ended on a decision to say nothing.
     Rested,
     /// Guidance another of the agent's sessions left for this one.
@@ -33,7 +36,8 @@ pub struct Moment {
     /// The transport's id for the message, where it gave one.
     pub message_id: Option<String>,
     pub session: String,
-    /// The sender's id on the transport, for a received message.
+    /// The sender's id on the transport, for a received message; for a handed one, the session it
+    /// came from.
     pub sender: Option<String>,
     /// What was said, or the reason for a rest. A message that is only files says how many.
     pub text: String,
@@ -128,13 +132,15 @@ WITH moments AS (
     AND (j.status = 'receipt' OR (NOT ?6 AND j.status IN ('unknown', 'cleared') AND check_note.key IS NOT NULL))
     AND at BETWEEN ?2 AND ?4
   UNION ALL
-  SELECT 'received', idempotency_key,
+  SELECT iif(json_type(payload, '$.params.transport_meta.relay') IS NULL, 'received', 'handed'),
+         idempotency_key,
          CAST(json_extract(payload, '$.params.transport_meta.message_id') AS TEXT),
          json_extract(payload, '$.session'),
          coalesce(json_extract(payload, '$.params.transport'), transport),
          json_extract(payload, '$.params.conversation_id'),
          json_extract(payload, '$.params.thread_id'),
-         json_extract(payload, '$.params.sender_external_id'),
+         coalesce(json_extract(payload, '$.params.transport_meta.relay.from'),
+                  json_extract(payload, '$.params.sender_external_id')),
          CASE WHEN EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'turn-refused:' || inbound_journal.idempotency_key AND f.value = 1)
               THEN '[model refused this turn]'
@@ -304,20 +310,29 @@ impl ArcStore {
 
     fn moments(&self, span: &Span<'_>, tail: &str, arg: &dyn ToSql) -> Result<Vec<Moment>> {
         self.spanned(span, tail, arg, |r| {
+            let kind = match r.get::<_, String>(0)?.as_str() {
+                "received" => MomentKind::Received,
+                "handed" => MomentKind::Handed,
+                "rest" => MomentKind::Rested,
+                "steer" => MomentKind::Steered,
+                "unconfirmed" => MomentKind::Unconfirmed,
+                "not_sent" => MomentKind::NotSent,
+                _ => MomentKind::Sent,
+            };
+            let mut text: String = r.get(5)?;
+            // Its first line tells the turn it was handed to what to do with it.
+            if kind == MomentKind::Handed
+                && let Some((_, said)) = text.split_once('\n')
+            {
+                text = said.to_string();
+            }
             Ok(Moment {
-                kind: match r.get::<_, String>(0)?.as_str() {
-                    "received" => MomentKind::Received,
-                    "rest" => MomentKind::Rested,
-                    "steer" => MomentKind::Steered,
-                    "unconfirmed" => MomentKind::Unconfirmed,
-                    "not_sent" => MomentKind::NotSent,
-                    _ => MomentKind::Sent,
-                },
+                kind,
                 key: r.get(1)?,
                 message_id: r.get(2)?,
                 session: r.get(3)?,
                 sender: r.get(4)?,
-                text: r.get(5)?,
+                text,
                 at_ms: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
             })
         })
@@ -540,11 +555,13 @@ const PEER_BOARDS_SQL: &str = "SELECT json_extract(payload, '$.params.sender_ext
          WHERE heard.transport = 'a2a'
            AND json_extract(heard.payload, '$.params.sender_external_id')
              = json_extract(inbound_journal.payload, '$.params.sender_external_id')
-           AND json_extract(heard.payload, '$.params.transport_meta.peer') = 1)
+           AND json_extract(heard.payload, '$.params.transport_meta.peer') = 1
+           AND json_type(heard.payload, '$.params.transport_meta.relay') IS NULL)
     FROM inbound_journal
     WHERE transport = 'a2a'
       AND json_type(payload, '$.params.transport_meta.board') = 'object'
       AND json_extract(payload, '$.params.transport_meta.peer') = 1
+      AND json_type(payload, '$.params.transport_meta.relay') IS NULL
       AND peer IS NOT NULL
     GROUP BY peer";
 const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
@@ -596,5 +613,27 @@ mod tests {
             })
             .unwrap();
         assert!(plan[0].contains("USING INDEX inbound_chat"), "{plan:?}");
+    }
+
+    #[test]
+    fn a_line_handed_to_a_peers_chat_is_not_its_last_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let board = serde_json::json!({"peer": true, "board": {"n": 1}});
+        let relay = serde_json::json!({"from": "cli", "trust": "family"});
+        let handed = serde_json::json!({"peer": true, "board": {"n": 2}, "relay": relay});
+        for (key, at_ms, meta) in [("a2a:p:1", 1_000, board), ("a2a:p:2", 9_000, handed)] {
+            let payload = serde_json::json!({"params": {"transport": "a2a",
+                "conversation_id": "p", "sender_external_id": "p", "transport_meta": meta}});
+            let event = crate::InboundEvent {
+                idempotency_key: key,
+                transport: "a2a",
+                payload: &payload,
+            };
+            store.record_inbound(&event, at_ms).unwrap();
+        }
+        let boards = store.peer_boards().unwrap();
+        assert_eq!(boards.len(), 1);
+        assert_eq!((boards[0].at_ms, boards[0].heard_ms), (1_000, 1_000));
     }
 }

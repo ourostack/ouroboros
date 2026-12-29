@@ -204,7 +204,7 @@ impl Daemon {
     fn conversation_preview(&self, last: Option<&Message>) -> String {
         last.map(|m| {
             self.redactor
-                .redact(&spoken_text(m))
+                .redact_elsewhere(&spoken_text(m))
                 .chars()
                 .take(120)
                 .collect()

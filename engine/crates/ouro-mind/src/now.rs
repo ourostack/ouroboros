@@ -699,12 +699,9 @@ fn preview(s: &str, more: bool) -> String {
     if !more && flat.chars().count() <= GIST_CHARS {
         return flat;
     }
-    let mut cut: String = flat
-        .chars()
-        .take(GIST_CHARS - CUT.chars().count())
-        .collect();
-    cut.push_str(CUT);
-    cut
+    // Part of a link's key can be too short to be hidden as one.
+    let kept = ouro_core::redact::cut_before_key(&flat, GIST_CHARS - CUT.chars().count());
+    format!("{kept}{CUT}")
 }
 
 /// What to do about the promises nothing is keeping.
@@ -1149,6 +1146,14 @@ mod tests {
         let preview = gist(&format!("{whole} only until Friday"));
         assert!(preview.ends_with("… [cut; the rest may include a restriction]"));
         assert_eq!(gist(&preview), preview);
+
+        // Made up: it opens nothing.
+        let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+        for before in 1..90 {
+            let text = format!("{} {link} by noon, please, {whole}", "a".repeat(before));
+            let shown = ouro_core::redact::hide_link_keys(&gist(&text));
+            assert!(!shown.contains("/s/q"), "{shown}");
+        }
         let board = NowBoard {
             all_family: true,
             due: vec![Due {

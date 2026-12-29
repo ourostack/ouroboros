@@ -13,13 +13,17 @@ use std::sync::LazyLock;
 /// guess to be changed if it isn't. `id` shows the whole.
 const BRIEF_CHARS: usize = 120;
 
-/// Hide secrets before cutting: half of one isn't recognized.
-pub fn brief(redactor: &SecretRedactor, text: &str) -> String {
-    let clean = redactor.redact(text);
+/// The start of `text` on one line. Secrets are hidden before it is cut, since half of one isn't
+/// recognized, and so are the keys in links unless this chat wrote it.
+pub fn brief(redactor: &SecretRedactor, text: &str, own: bool) -> String {
+    let clean = match own {
+        true => redactor.redact(text),
+        false => redactor.redact_elsewhere(text),
+    };
     let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(BRIEF_CHARS) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
-        None => line,
+    match ouro_core::redact::cut_before_key(&line, BRIEF_CHARS) {
+        whole if whole.len() == line.len() => line,
+        start => format!("{start}…"),
     }
 }
 
@@ -28,6 +32,13 @@ pub fn visible_chat(store: &ArcStore, ctx: &ToolContext) -> Option<String> {
     ctx.trust
         .is_guest()
         .then(|| crate::chat_of(Some(store), ctx))
+}
+
+/// Whether `ctx`'s chat made `task`, so may read the links in it whole.
+pub fn made_here(store: &ArcStore, task: &ScheduledTask, ctx: &ToolContext) -> bool {
+    task.created_by_session
+        .as_ref()
+        .is_some_and(|by| *by == ctx.session_id || *by == crate::chat_of(Some(store), ctx))
 }
 
 /// Reads which work an alarm is for. Whether a `track/slug` is a card is for the caller to say,
@@ -176,14 +187,15 @@ pub fn add_related(
                 Some(_) => &other.prompt,
                 None => &other.title,
             };
+            let brief = |text: &str| brief(redactor, text, made_here(store, &other, ctx));
             let mut entry = json!({
                 "id": redactor.redact(&other.id),
                 "shared": redactor.redact(shared),
-                "purpose": brief(redactor, purpose),
-                "schedule": brief(redactor, &other.schedule),
+                "purpose": brief(purpose),
+                "schedule": brief(&other.schedule),
             });
             // Without what it does, agents left a duplicate alone: they couldn't tell it was one.
-            let prompt = brief(redactor, &other.prompt);
+            let prompt = brief(&other.prompt);
             if other.prompt != JOB_WOKE && entry["purpose"] != json!(prompt) {
                 entry["prompt"] = json!(prompt);
             }

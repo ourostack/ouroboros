@@ -290,9 +290,10 @@ pub(crate) fn truncate_summary(redacted: &str) -> String {
     if trimmed.chars().count() <= MAX_SUMMARY_CHARS {
         return trimmed.to_string();
     }
-    let mut out: String = trimmed.chars().take(MAX_SUMMARY_CHARS).collect();
-    out.push('…');
-    out
+    format!(
+        "{}…",
+        ouro_core::redact::cut_before_key(trimmed, MAX_SUMMARY_CHARS)
+    )
 }
 
 pub(crate) fn report_is_paid_turn(report: &TurnReport) -> bool {
@@ -1409,6 +1410,7 @@ impl BackgroundScheduler {
                 &chat,
                 resolve_task_trust(&claimed.task),
                 now_ms,
+                true,
             );
             let sense = claimed.task.target_sense.as_deref().unwrap_or_default();
             let host = self.daemon.sense_host();
@@ -2331,7 +2333,7 @@ impl HabitRunner for LiveHabitRunner {
             (lane == LaneName::Inner && !trust.is_guest()).then_some(model.as_ref()),
             now_ms,
         ) {
-            crate::push_line(&mut evidence, &self.redactor.redact(&text));
+            crate::push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
         }
         let instructions = version.instructions(&self.instructions, trust);
         let prompt_input = ouro_mind::PromptInput::new(

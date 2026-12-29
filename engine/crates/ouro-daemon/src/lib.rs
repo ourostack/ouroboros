@@ -7006,7 +7006,7 @@ impl Daemon {
                 board.family_requests_unknown = false;
             }
             if let Some(text) = board.render() {
-                push_line(&mut evidence, &self.redactor.redact(&text));
+                push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
             }
         }
         let rest = Arc::new(rest::Rest::new(
@@ -7132,7 +7132,7 @@ impl Daemon {
                 self.clock.now_ms(),
                 desk.as_ref(),
             ) {
-                push_line(&mut evidence, &self.redactor.redact(&text));
+                push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
             }
         }
         // The evidence rides on the turn's own user message and is saved with it, so `system`

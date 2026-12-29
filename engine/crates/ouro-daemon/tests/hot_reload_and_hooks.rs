@@ -507,6 +507,51 @@ fn a_lane_provider_edit_runs_the_next_turn_on_the_new_provider() {
 }
 
 #[test]
+fn a_habits_result_hides_its_links_key_and_says_where_it_is_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    for (id, trust, body) in [
+        ("plan", "family", link),
+        ("tidy", "family", "Tidy up."),
+        ("open", "acquaintance", link),
+    ] {
+        let habit = format!("---\ncadence: 1h\nstatus: active\ntrust: {trust}\n---\n{body}\n");
+        write(&root, &format!("habits/{id}.md"), &habit);
+    }
+    let d = Daemon::open(&root).unwrap();
+    let read_as = |trust: Trust, tool: &str, id: &str| -> serde_json::Value {
+        let mut req = TurnRequest::new("s", &format!(r#"/tool {tool} {{"id":"{id}"}}"#));
+        req.trust = trust;
+        d.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
+        let (text, is_error) = crate::scheduler::last_tool_result_for_session(&root, "s");
+        assert!(!is_error, "{text}");
+        serde_json::from_str(&text).unwrap()
+    };
+    let read = |tool: &str, id: &str| read_as(Trust::Family, tool, id);
+    let ran = read("run_habit_now", "plan");
+    for said in [&ran["summary"], &ran["receipt"]["summary"]] {
+        let said = said.as_str().unwrap();
+        let hidden = said.contains("plans.example/s/[REDACTED:link-key]");
+        assert!(hidden && !said.contains(link), "{ran}");
+    }
+    let how = ran["hidden"].as_str().unwrap();
+    assert!(how.contains("list_scheduled_tasks"), "{how}");
+    let whole = read("list_scheduled_tasks", "plan");
+    let receipt = &whole["habits"][0]["last_receipt"]["summary"];
+    assert!(receipt.as_str().unwrap().contains(link), "{whole}");
+    assert!(read("run_habit_now", "tidy")["hidden"].is_null());
+    // A guest can't list habits, so it isn't sent to look there.
+    let ran = read_as(Trust::Friend, "run_habit_now", "open");
+    let how = ran["hidden"].as_str().unwrap();
+    assert!(
+        how.contains("Only a Family turn") && !how.contains("list_"),
+        "{how}"
+    );
+}
+
+#[test]
 fn a_new_credential_leaves_a_daemon_that_reads_none_on_its_own_model() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

@@ -1029,6 +1029,10 @@ pub(crate) fn watched(
             paused: t.status == TASK_PAUSED,
         })
     })
+    .map(|w| Watched {
+        what: ouro_core::redact::hide_link_keys(&w.what),
+        ..w
+    })
     .collect()
 }
 

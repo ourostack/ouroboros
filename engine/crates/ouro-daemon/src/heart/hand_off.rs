@@ -67,6 +67,10 @@ pub(crate) struct HandOff {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     said: Vec<Said>,
     said_n: u32,
+    /// What it wrote that the asker is shown with a link's key hidden, whole: `without_keys` says
+    /// it can be looked up, also once the job has written more.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hidden: Vec<String>,
     /// How its last turn ended, until the asker has been told.
     #[serde(skip_serializing_if = "Option::is_none")]
     ended: Option<Ended>,
@@ -113,9 +117,23 @@ enum Kind {
 }
 
 impl HandOff {
-    fn tell(&mut self, kind: Kind, text: String) {
+    fn tell(&mut self, kind: Kind, mut text: String) {
+        // It wrote what this quotes for itself; what it asks or finishes with is for the chat.
+        if kind == Kind::Quiet {
+            self.keep_hidden(&text);
+            text = without_keys(&text);
+        }
         self.news_n += 1;
         self.news = Some(News { kind, text });
+    }
+
+    /// Keeps `text`, which the asker is shown by `without_keys`, if that hides part of it.
+    fn keep_hidden(&mut self, text: &str) {
+        let text = text.trim();
+        if ouro_core::redact::hide_link_keys(text) != text && !self.hidden.iter().any(|t| t == text)
+        {
+            self.hidden.push(text.into());
+        }
     }
 
     /// The news has reached the asker, or is on its way in a reminder of its own.
@@ -686,6 +704,10 @@ pub(crate) fn scan(
         };
         rows[at].job.tell(Kind::Ended, text);
         for i in tries {
+            let ended = rows[i].job.ended.clone();
+            if let Some(ended) = ended.filter(|e| e.stopped.is_some()) {
+                rows[i].job.keep_hidden(&ended.text);
+            }
             rows[i].job.group = None;
             if i != at {
                 rows[i].job.done = true;
@@ -705,6 +727,27 @@ pub(crate) fn scan(
     Ok(())
 }
 
+/// What a job wrote for itself before it was over, its links' keys hidden.
+fn without_keys(text: &str) -> String {
+    let shown = ouro_core::redact::hide_link_keys(text);
+    let how = if shown == text { "" } else { WHOLE_NOTE };
+    shown + how
+}
+
+const WHOLE_NOTE: &str = "\n(Where a link reads [REDACTED:link-key], its key lets anyone in; \
+    list_scheduled_tasks with the job's `id` shows this whole in `wrote`, read from the machine \
+    the job ran on. A guest's chat finds the job only on that machine.)";
+
+/// What job `id` wrote that its asker was shown with a link's key hidden, whole and oldest first.
+pub(crate) fn wrote(arc: &ArcStore, id: &str, machine: Option<&str>) -> Option<Value> {
+    let job = of(arc, id)?;
+    // A copied database has the job as it was then.
+    if arc.elsewhere()(machine) {
+        return Some(json!("only the job's own `machine` can show this"));
+    }
+    (!job.hidden.is_empty()).then(|| json!(job.hidden))
+}
+
 fn how_it_ended(ended: &Ended) -> String {
     let text = ended.text.trim();
     match (&ended.stopped, text.is_empty()) {
@@ -715,7 +758,8 @@ fn how_it_ended(ended: &Ended) -> String {
         }
         (Some(why), false) => format!(
             "It stopped early: {why}. Whatever this doesn't show as done is left. The last thing it \
-             wrote:\n{text}"
+             wrote:\n{}",
+            without_keys(text)
         ),
     }
 }
