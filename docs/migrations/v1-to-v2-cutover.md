@@ -4,6 +4,15 @@ This runbook covers migrating an existing Ouroboros v1 (TypeScript) `.ouro` agen
 
 Authoritative architecture reference: [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](../rfc/0001-ouroboros-v2-rust-engine.md). How the shipped engine works today: [`docs/architecture/rust-v2-architecture.md`](../architecture/rust-v2-architecture.md).
 
+## One-command migration: unresolved work
+
+The complete command and repository-caller inventory for [#3238](https://github.com/ourostack/ouroboros/issues/3238) is still needed. The command declarations are in `src/heart/daemon/cli-commands/` and `engine/crates/ouro-cli/src/lib.rs`; declarations alone do not identify every caller.
+
+- Provide habit cancellation for v2 and verify it on two running copies. `ouro habit cancel` refuses a v2 agent, and `ouro-v2` has no `habit cancel` command. Pausing or deleting a local habit file is not proof that the other copy stopped; bundle sync runs periodically.
+- Preserve script behavior when a reader closes stdout early. The native CLI currently panics on a broken output pipe; its existing panic-policy test uses that behavior, so the test needs an independent panic trigger before it can change.
+- Verify manual `ouro sync` with a running v2 daemon. The command uses v1's sync implementation and lock, while the v2 daemon uses its own bundle sync.
+- Prove Claude Code setup reaches a running v2 agent. Unlike Codex setup, the Claude Code branch does not run an MCP canary after registration.
+
 ## Actor Labels
 
 Every step below names who runs it, consistent with Ouroboros's repair-actor contract:
