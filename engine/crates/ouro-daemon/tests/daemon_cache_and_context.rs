@@ -2005,8 +2005,9 @@ fn a_trimmed_chat_removes_and_names_the_right_result_when_every_call_has_one_id(
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(
         dir.path(),
-        json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
+        json!({"context": {"maxTokens": 24_000, "contextMargin": 20}}),
     );
+    // Too long even without its output, so the first rows leave and the last ones stay.
     let stored: Vec<_> = (0..20)
         .flat_map(|row| {
             let call = ContentBlock::tool_use("call_0", "fetch_report", json!({"row": row}));
@@ -2021,7 +2022,7 @@ fn a_trimmed_chat_removes_and_names_the_right_result_when_every_call_has_one_id(
         .collect();
     seed_history(&root, "ledger", &stored);
     let (d, _) = daemon(&root);
-    let remove = result_for(&stored, 10);
+    let remove = result_for(&stored, 17);
     let model = Scripted::new(move |n, request| {
         if n == 0 {
             return stream(vec![
@@ -2033,7 +2034,7 @@ fn a_trimmed_chat_removes_and_names_the_right_result_when_every_call_has_one_id(
                 Ok(ModelEvent::Stop(StopReason::ToolUse)),
             ]);
         }
-        let refused = result_for(&request.sendable().messages, 12);
+        let refused = result_for(&request.sendable().messages, 18);
         Err(ModelError::InvalidRequest(format!(
             "HTTP 400: messages.{refused}.content.0: this block is refused"
         )))
@@ -2050,8 +2051,8 @@ fn a_trimmed_chat_removes_and_names_the_right_result_when_every_call_has_one_id(
     let marked: Vec<_> = (0..saved.len())
         .filter(|&i| saved[i].removed.is_some())
         .collect();
-    assert_eq!(marked, [result_for(&saved, 10)]);
-    let named = format!("[stored history item {}]", result_for(&saved, 12));
+    assert_eq!(marked, [result_for(&saved, 17)]);
+    let named = format!("[stored history item {}]", result_for(&saved, 18));
     assert!(failed.contains(&named), "{failed}");
 }
 
