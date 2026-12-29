@@ -99,6 +99,11 @@ fn overflow_after_a_retry_masks_the_first_attempt_too() {
 }
 
 #[test]
+fn a_turn_too_long_for_the_model_leaves_out_its_own_steps_and_stays_masked() {
+    check_refused_approval(Refusal::OwnSteps);
+}
+
+#[test]
 fn a_send_between_approval_retirement_and_host_settlement_cannot_erase_another() {
     check_refused_approval(Refusal::HostWindow);
 }
@@ -113,17 +118,23 @@ enum Refusal {
     Direct,
     Overflow,
     Retry,
+    OwnSteps,
     HostWindow,
     LiveWindow,
 }
 
 fn check_refused_approval(case: Refusal) {
     let (world, clock) = World::at_send_time();
-    let overflow = matches!(case, Refusal::Overflow | Refusal::Retry);
+    let overflow = matches!(case, Refusal::Overflow | Refusal::Retry | Refusal::OwnSteps);
     if overflow {
         // In the retry case the overflow cut lands just after the first opening.
         let earlier = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
-        for _ in 0..if case == Refusal::Retry { 5 } else { 1 } {
+        let turns = match case {
+            Refusal::Retry => 5,
+            Refusal::OwnSteps => 0,
+            _ => 1,
+        };
+        for _ in 0..turns {
             turn(&world, "Earlier", Trust::Family, &earlier);
         }
     }
@@ -314,6 +325,15 @@ fn check_refused_approval(case: Refusal) {
             calls[1].messages.len()
         );
         assert!(calls[1].messages.len() < calls[0].messages.len());
+        // Whatever was cut, the model still has the question and the call it goes on from.
+        let retried = &calls[1].messages;
+        let partial = |m: &ouro_core::Message| m.text().contains("PRIVATE partial reply");
+        assert_eq!(retried.iter().any(partial), case != Refusal::OwnSteps);
+        assert!(retried.iter().any(|m| m.text().contains("PRIVATE booking")));
+        assert!(retried.iter().any(|m| {
+            let mut blocks = m.content.iter();
+            blocks.any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if id == "reserve"))
+        }));
         let snapshot = store
             .session_history_blob_with_generation(CHAT)
             .unwrap()
@@ -324,6 +344,12 @@ fn check_refused_approval(case: Refusal) {
             .iter()
             .filter(|m| m.id.as_ref() == Some(&key))
             .count();
+        // A request can leave the turn's own steps out, but they stay on record.
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.text().contains("PRIVATE partial reply"))
+        );
         let checkpoint = messages
             .iter()
             .any(|m| m.text().contains("PRIVATE checkpoint"));

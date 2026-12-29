@@ -2030,7 +2030,9 @@ impl TurnGuard {
 /// window, and sends the step once more (docs/design/context.md). The loop's own history keeps
 /// every message; the trimmed session, with the sender's look-alike tags defused
 /// ([`TurnGuard`]), is what the provider gets and what the daemon checkpoints and saves
-/// ([`TrimmingExecutor::saved`]).
+/// ([`TrimmingExecutor::saved`]). When that isn't enough, a request also leaves out the turn's own
+/// earlier steps, but for its question. Those stay saved: they say what the turn already did, who
+/// may see it and what a refusal hides.
 struct TrimmingExecutor<'a> {
     inner: &'a dyn ModelExecutor,
     budget: ContextBudget,
@@ -2041,6 +2043,8 @@ struct TrimmingExecutor<'a> {
     /// An approval resumes inside a saved turn. Its opening still owns the steps
     /// that a later refusal must hide, even though only new input needs guarding.
     keep_from: usize,
+    /// The turn that runs, whose opening every request keeps.
+    turn: Option<&'a str>,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
@@ -2052,10 +2056,13 @@ struct TrimmingExecutor<'a> {
 
 #[derive(Default)]
 struct TrimState {
-    /// Messages dropped from the front of the loop's history.
+    /// Messages a request leaves out from the front of the loop's history. What is saved keeps
+    /// the turn's own.
     dropped: usize,
-    /// The unsettled sends among them, which a request starts with instead.
-    sends: Vec<Message>,
+    /// What it starts with instead ([`outbound_record::left_by_cut`]).
+    left: Vec<Message>,
+    /// Where the turn's question is in the loop's history, once a cut has gone past it.
+    opened: Option<usize>,
     overflow_retries: u32,
     /// What this turn tells of cuts, including any made before the loop started.
     notice: Option<TrimNotice>,
@@ -2164,6 +2171,7 @@ impl<'a> TrimmingExecutor<'a> {
             sink,
             clock,
             keep_from: guard.start,
+            turn: None,
             guard,
             viewer,
             unsettled_sends: Vec::new(),
@@ -2177,7 +2185,7 @@ impl<'a> TrimmingExecutor<'a> {
 
     /// `history` as it should be checkpointed and saved: defused, without what a step trimmed.
     fn saved<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
-        let dropped = self.state().dropped.min(history.len());
+        let dropped = self.state().dropped.min(self.keep_from).min(history.len());
         let mut saved = match self.guard.apply(history) {
             Cow::Borrowed(h) => Cow::Borrowed(&h[dropped..]),
             Cow::Owned(mut h) => {
@@ -2192,6 +2200,28 @@ impl<'a> TrimmingExecutor<'a> {
             saved.splice(..0, sends);
         }
         saved
+    }
+
+    /// Where the running turn's question is in `history`.
+    fn opening(&self, history: &[Message]) -> Option<usize> {
+        let turn = self.turn?;
+        history
+            .iter()
+            .position(|m| resume::turn_key(m) == Some(turn))
+    }
+
+    /// How much of `history` a request may leave out: all that came before what the turn adds,
+    /// but for the call that answers.
+    fn cut_limit(&self, history: &[Message]) -> usize {
+        let start = self.guard.start.min(history.len());
+        let answers = history.get(start).is_some_and(|m| {
+            let mut blocks = m.content.iter();
+            blocks.any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        });
+        let call = history[..start]
+            .iter()
+            .rposition(|m| m.role == Role::Assistant);
+        call.filter(|_| answers).unwrap_or(start)
     }
 
     /// Marks the opening of turn `key` in `saved` with a cut that no model has answered since,
@@ -2228,18 +2258,25 @@ impl<'a> TrimmingExecutor<'a> {
     /// Notes which of `sent` (the loop's history from `first` on) a refusal points at, as `stored`,
     /// the whole history, holds it when what was sent leaves some of it out.
     fn note_refusal(
+        &self,
         state: &mut TrimState,
         sent: &[Message],
         stored: Option<&[Message]>,
         first: usize,
         result: std::result::Result<ModelStream, ModelError>,
     ) -> std::result::Result<ModelStream, ModelError> {
-        let sends = state.sends.len();
+        let left = state.left.len();
+        // The question can stand apart from its place in the history.
+        let opened = self.opening(&state.left).zip(state.opened);
         state.refused = match &result {
             Err(ModelError::InvalidRequest(detail)) => ouro_core::message::pointed_message(detail)
                 .and_then(|n| ouro_core::message::sendable_with_sources(sent).get(n)?.0)
                 .and_then(|i| {
-                    let at = first + i.checked_sub(sends)?;
+                    let at = match (i.checked_sub(left), opened) {
+                        (Some(i), _) => first + i,
+                        (None, Some((place, at))) if place == i => at,
+                        _ => return None,
+                    };
                     let whole = stored.and_then(|h| h.get(at));
                     Some((whole.unwrap_or(&sent[i]).clone(), at))
                 }),
@@ -2268,7 +2305,7 @@ impl<'a> TrimmingExecutor<'a> {
             (messages, notice) => {
                 let mut messages = messages.unwrap_or(&request.messages).to_vec();
                 if let Some(notice) = notice {
-                    let last = state.dropped + messages.len().saturating_sub(1 + state.sends.len());
+                    let last = state.dropped + messages.len().saturating_sub(1 + state.left.len());
                     notice.told_at.get_or_insert(last);
                     let can_peek = self.viewer.0 == Trust::Family
                         && request.tools.iter().any(|tool| tool.name == "peek_session");
@@ -2318,7 +2355,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             &self.guard.attempts,
         );
         // A hidden name leaves nothing out, so such a request still measures the history.
-        state.partial = matches!(heard, Cow::Owned(_));
+        state.partial = matches!(heard, Cow::Owned(_)) || state.dropped > self.keep_from;
         if trust.is_guest() {
             outbound_record::hide_sessions(&mut heard, *room);
         }
@@ -2332,39 +2369,59 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
         let session = (state.dropped > 0 || differs).then(|| {
             let rest = history.get(state.dropped..).unwrap_or_default();
-            without_cache_marks([&state.sends[..], rest].concat())
+            without_cache_marks([&state.left[..], rest].concat())
         });
         let overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
             Err(error) if is_context_overflow(&error) => error,
             other => {
                 let sent = session.as_deref().unwrap_or(&request.messages);
                 let first = state.dropped;
-                return Self::note_refusal(&mut state, sent, stored, first, other);
+                return self.note_refusal(&mut state, sent, stored, first, other);
             }
         };
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
-        let keep_from = self.keep_from.saturating_sub(state.dropped);
+        // The turn's own steps go only when nothing older is left to leave out.
+        let own_limit = self.cut_limit(&guarded);
+        let limit = if state.dropped < self.keep_from {
+            self.keep_from
+        } else {
+            own_limit
+        };
+        let limit = limit.saturating_sub(state.dropped);
         // The cut is made in the saved history too, so it is chosen where every call is in sight.
         let trim = trim_report(
             guarded.get(state.dropped..).unwrap_or_default(),
             &self.budget,
             self.budget.context_window.saturating_mul(2),
-            keep_from,
+            limit,
         );
-        if !trim.trimmed() {
+        working.drain(..state.left.len());
+        // The question is only moved, so a cut of nothing else would send the same request again.
+        let question = self.opening(&working[..trim.messages_dropped]);
+        if trim.messages_dropped <= usize::from(question.is_some()) {
             return Err(overflow);
         }
-        working.drain(..state.sends.len());
-        state.note_cut(&working[..trim.messages_dropped]);
-        state.dropped += trim.messages_dropped;
-        let (dropped, kept) = guarded.split_at(state.dropped);
-        let sends = outbound_record::sends_cut(dropped, kept, &self.unsettled_sends, false);
-        let mut sends = Cow::Owned(sends);
-        if trust.is_guest() {
-            outbound_record::hide_sessions(&mut sends, *room);
+        let (before, after) = working.split_at(question.unwrap_or(trim.messages_dropped));
+        state.note_cut(before);
+        if question.is_some() {
+            state.note_cut(&after[1..trim.messages_dropped - before.len()]);
         }
-        state.sends = sends.into_owned();
-        working.splice(..trim.messages_dropped, state.sends.iter().cloned());
+        state.dropped += trim.messages_dropped;
+        state.partial |= state.dropped > self.keep_from;
+        let (dropped, kept) = guarded.split_at(state.dropped);
+        state.opened = self.opening(dropped);
+        let mut left =
+            outbound_record::left_by_cut(dropped, kept, state.opened, &self.unsettled_sends);
+        // The question goes on as the viewer may hear it.
+        if let Some((place, at)) = self.opening(&left).zip(state.opened) {
+            left[place] = history[at].clone();
+        }
+        let mut left = Cow::Owned(left);
+        if trust.is_guest() {
+            outbound_record::hide_sessions(&mut left, *room);
+        }
+        state.left = without_cache_marks(left.into_owned());
+        working.splice(..trim.messages_dropped, state.left.iter().cloned());
         state.overflow_retries += 1;
         self.sink.emit(
             TelemetryEvent::new(
@@ -2379,8 +2436,15 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             .attr("messages_dropped", trim.messages_dropped),
         );
         let sent = self.send(request, Some(&working), cancel, &mut state);
+        if sent.as_ref().is_err_and(is_context_overflow)
+            && state.dropped == self.keep_from
+            && own_limit > state.dropped
+        {
+            drop(state);
+            return self.complete(request, cancel);
+        }
         let first = state.dropped;
-        Self::note_refusal(&mut state, &working, stored, first, sent)
+        self.note_refusal(&mut state, &working, stored, first, sent)
     }
 }
 
@@ -7259,6 +7323,7 @@ impl Daemon {
         );
         // A retry adds a new opening but a refusal covers every attempt of this key.
         looped.keep_from = mine;
+        looped.turn = Some(key);
         looped.unsettled_sends = unsettled_sends;
         let deps = self.deps(
             &looped,
@@ -7901,6 +7966,7 @@ impl Daemon {
             .as_deref()
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
+        looped.turn = original_key.as_deref();
         looped.unsettled_sends = self.unsettled_sends(&req.session, &history);
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
