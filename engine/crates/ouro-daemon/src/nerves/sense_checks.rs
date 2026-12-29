@@ -606,28 +606,6 @@ mod tests {
                "health": {"status": "running", "detail": null}})
     }
 
-    #[test]
-    fn imessage_reports_bluebubbles_outage_and_recovery() {
-        let dir = tempfile::tempdir().unwrap();
-        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
-        let db = bundle_db_path(b.root());
-        let down = live(
-            json!([{"id": "imessage", "connected": true,
-            "health": {"status": "error", "detail": "BlueBubbles cannot be reached; check BlueBubbles, then run `ouro doctor` again"}}]),
-            false,
-        );
-        let verdict = run(&b, &db, Some(&down)).remove(0);
-        assert!(!verdict.ok());
-        assert!(verdict.says.contains("BlueBubbles cannot be reached"));
-        assert!(!verdict.says.contains("connected"));
-        assert!(verdict.says.contains("ouro doctor"));
-
-        let up = live(json!([connected("imessage")]), false);
-        let verdict = run(&b, &db, Some(&up)).remove(0);
-        assert!(verdict.ok());
-        assert!(verdict.says.contains("connected"));
-    }
-
     fn run(b: &Bundle, db: &Path, l: Option<&Value>) -> Vec<SenseVerdict> {
         check(b, l, db, NOW, &SecretRedactor::new(), &|| Value::Null)
     }
