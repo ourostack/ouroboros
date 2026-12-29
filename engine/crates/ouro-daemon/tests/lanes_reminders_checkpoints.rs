@@ -297,7 +297,14 @@ impl TeamsSense {
         let (_path, token) = ensure_sense_token(root, "teams").unwrap();
         let handler = Arc::new(CaptureHandler::default());
         let client = SenseClient::start(
-            ClientConfig::new("teams", token.trim(), Capabilities::default()),
+            ClientConfig::new(
+                "teams",
+                token.trim(),
+                Capabilities {
+                    threading: true,
+                    ..Default::default()
+                },
+            ),
             Arc::new(DuplexConnector(host.clone())),
             Arc::clone(&handler) as Arc<dyn SenseHandler>,
             Arc::new(NullSink),

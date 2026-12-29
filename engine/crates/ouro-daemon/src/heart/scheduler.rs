@@ -24,6 +24,7 @@ use crate::Delivered;
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
+use crate::hands::tools::session_chat;
 use crate::heart::copies::turn_of;
 use crate::heart::hand_off::{self, InTurn, Went};
 use crate::heart::monitors::OwnJobs;
@@ -621,14 +622,18 @@ pub(crate) fn reminder_target(task: &ScheduledTask) -> Option<(&str, &str)> {
         return None;
     }
     let sense = task.target_sense.as_deref().map(str::trim)?;
-    let conversation = task.target_conversation_id.as_deref().map(str::trim)?;
+    let id = task.target_conversation_id.as_deref()?;
+    let conversation = session_chat(sense, id).unwrap_or_else(|| id.trim());
     (!sense.is_empty() && !conversation.is_empty()).then_some((sense, conversation))
 }
 
 /// The session a task's target chat runs its turns in, `{sense}:{conversation_id}`.
 fn task_target_session(task: &ScheduledTask) -> Option<String> {
     match (&task.target_sense, &task.target_conversation_id) {
-        (Some(sense), Some(conv)) => Some(format!("{sense}:{conv}")),
+        (Some(sense), Some(conv)) => {
+            let chat = session_chat(sense, conv).unwrap_or(conv);
+            Some(format!("{sense}:{chat}"))
+        }
         _ => None,
     }
 }
@@ -1408,11 +1413,23 @@ impl BackgroundScheduler {
     ) -> bool {
         // A peer that changed its key since the task was made is reached at its DID now.
         let root = self.daemon.bundle().root();
-        let address = |conv: &str| BundleFriends::new(root).current_did(conv);
+        let address = |conv: &str| {
+            let (peer, thread) = ouro_arc::split_thread("a2a", conv);
+            BundleFriends::new(root)
+                .current_did(peer)
+                .map(|did| ouro_arc::with_thread("a2a", did, thread))
+        };
         if let Some(conv) = &mut claimed.task.target_conversation_id
-            && let Some(now) = address(conv.trim())
+            && claimed.task.target_sense.as_deref().map(str::trim) == Some("a2a")
         {
-            *conv = now;
+            let chat = session_chat("a2a", conv);
+            if let Some(now) = address(chat.unwrap_or_else(|| conv.trim())) {
+                *conv = if chat.is_some() {
+                    format!("a2a:{now}")
+                } else {
+                    now
+                };
+            }
         }
         let run_session = format!("scheduled:{}", claimed.task.id);
         let occurrence_ms = claimed.task.next_run_ms.unwrap_or(now_ms);

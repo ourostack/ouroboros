@@ -551,9 +551,25 @@ impl Delivered {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let sense = field("sense")?;
+        // The requested DID stays on the receipt for retries, but a reply to a retired
+        // address counts as the turn's answer in the session that actually received it.
+        let conversation_id = if sense == "a2a"
+            && let Some(chat) = receipt["session"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("a2a:"))
+        {
+            chat.to_string()
+        } else {
+            ouro_arc::with_thread(
+                &sense,
+                field("conversation_id")?,
+                receipt["thread_id"].as_str(),
+            )
+        };
         Some(Self {
-            sense: field("sense")?,
-            conversation_id: field("conversation_id")?,
+            sense,
+            conversation_id,
             message_id: (receipt["message_id"].as_str())
                 .filter(|id| !id.trim().is_empty())
                 .map(str::to_string),
@@ -576,7 +592,15 @@ impl Delivered {
 
     /// Whether this delivery went to `sense`'s conversation `conversation_id`.
     pub fn is_to(&self, sense: &str, conversation_id: &str) -> bool {
-        self.sense == sense.trim() && self.conversation_id == conversation_id.trim()
+        let conversation_id = if ouro_arc::split_thread(&self.sense, conversation_id)
+            .1
+            .is_some()
+        {
+            conversation_id
+        } else {
+            conversation_id.trim()
+        };
+        self.sense == sense.trim() && self.conversation_id == conversation_id
     }
 
     fn to_json(&self) -> Value {
@@ -6265,14 +6289,25 @@ impl Daemon {
             cfg.waiting = waiting(req, self.asked_at(req));
         }
         cfg.rest_enabled = true;
-        cfg.chat = req.reply_to.as_ref().map(|to| json!({
-            "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
-        })).or_else(|| {
-            let (sense, chat) = req.session.split_once(':')?;
-            let (id, thread) = chat.split_once('#').map_or((chat, None), |(id, t)| (id, Some(t)));
-            (req.transport.as_deref() == Some(sense) || matches!(sense, "imessage" | "telegram" | "teams"))
+        cfg.chat = req
+            .reply_to
+            .as_ref()
+            .map(|to| {
+                let (id, thread) = ouro_arc::split_thread(&to.sense, &to.conversation_id);
+                let mut chat =
+                    json!({"sense": to.sense, "conversation_id": id, "message_id": to.message_id});
+                if let Some(thread) = thread {
+                    chat["thread_id"] = json!(thread);
+                }
+                chat
+            })
+            .or_else(|| {
+                let (sense, chat) = req.session.split_once(':')?;
+                let (id, thread) = ouro_arc::split_thread(sense, chat);
+                (req.transport.as_deref() == Some(sense)
+                    || matches!(sense, "imessage" | "telegram" | "teams"))
                 .then(|| json!({"sense":sense,"conversation_id":id,"thread_id":thread}))
-        });
+            });
         let now = self.clock.now_ms();
         for (section, bytes) in self.prompt_sections(req.trust) {
             self.sink.emit(
@@ -7086,7 +7121,7 @@ impl Daemon {
             )
         };
         if cut_off.is_some() {
-            resume::restore_imessage_calls(&history, key, &cfg);
+            resume::restore_send_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
             if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
                 w.wait = wait;
@@ -9919,7 +9954,8 @@ mod waiting_tests {
     fn a_recovered_caption_only_receipt_keeps_the_warning_and_counts_no_files_in_chat() {
         let input = json!({"sense":"a2a","conversation_id":"chat-1","text":"Hi","attachments":["private.png"]});
         let receipt = json!({"external_message_id":"a2a-text-only:relay:key","delivered_at":42});
-        let answer = crate::hands::tools::said_receipt(&input, &receipt);
+        let to = crate::hands::tools::destination(&input).unwrap();
+        let answer = crate::hands::tools::said_receipt(to, &receipt, None);
         let replay: Value = serde_json::from_str(&answer).unwrap();
         assert_eq!(replay["attachments"], json!([]));
         assert!(
@@ -9933,6 +9969,20 @@ mod waiting_tests {
             Message::user(vec![ContentBlock::tool_result("id", answer, false)]),
         ];
         assert_eq!(sent_to(&turn, &dm("a2a").reply_to.unwrap()), ["Hi"]);
+    }
+
+    #[test]
+    fn a_recovered_caption_keeps_its_thread_and_the_missing_file_warning() {
+        let input = json!({"sense":"a2a","conversation_id":"a2a:did:key:p#boat","text":"Hi","attachments":["private.png"]});
+        let receipt = json!({"external_message_id":"a2a-text-only:relay:key","delivered_at":42});
+        let payload = json!({"transport":"a2a","conversation_id":"did:key:p","thread_id":"boat"});
+        let to = crate::hands::tools::destination(&input).unwrap();
+        let answer = crate::hands::tools::said_receipt(to, &receipt, Some(&payload));
+        let replay: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(replay["session"], "a2a:did:key:p#boat");
+        assert_eq!(replay["thread_id"], "boat");
+        assert_eq!(replay["attachments"], json!([]));
+        assert!(replay["attachment_error"].is_string());
     }
 
     #[test]
