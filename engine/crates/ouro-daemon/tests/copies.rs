@@ -2827,10 +2827,10 @@ enum Notes {
 
 /// The same Teams or A2A message reaches a second copy if a delivery is retried after the bot
 /// was pointed at another machine, or a peer tries it again at the agent's new address. The
-/// copies never look for Teams or A2A messages in each other's notes, so the second copy
-/// answers it too, whatever the notes say: the person and the peer each get two answers.
+/// second copy leaves it once a note says the first answered it. With no word of that, the person
+/// and the peer each get two answers.
 #[test]
-fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both_whatever_the_notes_say() {
+fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_once_if_the_notes_say_so() {
     for notes in [Notes::SayAnswered, Notes::RemoteAway, Notes::FirstStopped] {
         let w = World::new();
         let (a, b) = (w.start("mini"), w.start("studio"));
@@ -2870,8 +2870,12 @@ fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both_whatever_
         assert_eq!(reach.a2a_to(&b, &sealed), a2a);
         assert!(b.host.wait_idle(Duration::from_secs(30)), "{notes:?}");
         let (chat, (took, refused)) = (reach.teams(), reach.peer());
-        assert_eq!(by(&chat), ["mini", "studio"], "{notes:?}");
-        assert_eq!(by(&took), ["mini", "studio"], "{notes:?}");
+        let answered: &[&str] = match notes {
+            Notes::SayAnswered => &["mini"],
+            Notes::RemoteAway | Notes::FirstStopped => &["mini", "studio"],
+        };
+        assert_eq!(by(&chat), answered, "{notes:?}");
+        assert_eq!(by(&took), answered, "{notes:?}");
         assert!(chat.iter().all(|r| r.from == BOT), "{chat:?}");
         assert!(took.iter().all(|r| r.from == reach.agent.did), "{took:?}");
         assert!(refused.is_empty(), "{notes:?}: {refused:?}");
