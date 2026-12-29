@@ -174,6 +174,21 @@ fn still_runs(job: &JobRecord, look: Look) -> Option<bool> {
     }
 }
 
+fn finish_waited(store: &ArcStore, dir: &Path, id: &str, mut detached: Detached) {
+    let status = detached.child.wait().ok();
+    let recorded = read_exit(dir, id);
+    // Losing the host client does not establish that the command in its container ended.
+    let completed = detached.container.is_none() || recorded.is_some();
+    let code = recorded.or_else(|| status.and_then(ouro_sandbox::exit_code));
+    if completed
+        && let Ok(Some(job)) = store.get_job(id)
+        && job.status == JobStatus::Running
+    {
+        let _ = store.set_job_status(id, job.generation, JobStatus::Exited, code);
+    }
+    no_longer_waits(id);
+}
+
 /// The container a job runs in, recovered from its recorded backend, so a restarted daemon can
 /// still remove it.
 fn container_of(job: &JobRecord) -> Option<ContainerHandle> {
@@ -214,7 +229,15 @@ impl JobManager {
         if !matches!(job.sandbox_profile.split(':').next(), Some("none" | "seatbelt")) {
             return None;
         }
-        job_argument_matches(job.pid, info, &exit_file(&self.dir, &job.job_id))
+        // The bundle can be reopened through a path alias. Only the persisted launch spelling,
+        // not today's manager directory, establishes what the original argv must have contained.
+        let log = Path::new(&job.log_path);
+        if log.file_name()?.to_str()? != "out.log"
+            || log.parent()?.file_name()?.to_str()? != job.job_id.as_str()
+        {
+            return None;
+        }
+        job_argument_matches(job.pid, info, &log.with_file_name("exit"))
             .ok()
             .flatten()
     }
@@ -427,19 +450,8 @@ impl JobManager {
         let job_id = id.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                let Ok((mut detached, finish)) = starts.recv() else {
-                    return;
-                };
-                let status = detached.child.wait().ok();
-                let code =
-                    read_exit(&dir, &job_id).or_else(|| status.and_then(ouro_sandbox::exit_code));
-                let _finishing = finish.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Ok(Some(job)) = store.get_job(&job_id)
-                    && job.status == JobStatus::Running
-                {
-                    let _ = store.set_job_status(&job_id, job.generation, JobStatus::Exited, code);
-                }
-                no_longer_waits(&job_id);
+                let Ok((detached, _finish)) = starts.recv() else { return; };
+                finish_waited(&store, &dir, &job_id, detached);
             })
             .map_err(|e| {
                 undo();
@@ -754,6 +766,44 @@ impl JobManager {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[cfg(unix)]
+    #[test]
+    fn process_identity_container_client_exit_is_not_the_commands_exit() {
+        use ouro_sandbox::BackendKind;
+        for (container, recorded) in [(true, None), (true, Some(7)), (false, None)] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+            let child = std::process::Command::new("/bin/sh").args(["-c", "exit 137"]).spawn().unwrap();
+            let pid = child.id();
+            store.register_job(&NewJob {
+                job_id: "job-client".into(), pid, pgid: None, start_time_ns: 0,
+                start_unix_us: None, command: "synthetic".into(),
+                sandbox_profile: if container { "container-docker:test" } else { "none:test" }.into(),
+                log_path: "out.log".into(),
+            }).unwrap();
+            if let Some(code) = recorded {
+                std::fs::create_dir(dir.path().join("job-client")).unwrap();
+                std::fs::write(exit_file(dir.path(), "job-client"), code.to_string()).unwrap();
+            }
+            waited().get_or_insert_default().insert("job-client".into());
+            finish_waited(&store, dir.path(), "job-client", Detached {
+                pid, pgid: pid, backend: BackendKind::Unsandboxed, fell_back: false, child,
+                container: container.then(|| ContainerHandle { runtime: ContainerRuntime::Docker, name: "synthetic-not-created".into() }),
+            });
+            let job = store.get_job("job-client").unwrap().unwrap();
+            if container && recorded.is_none() {
+                assert_eq!(job.status, JobStatus::Running);
+                let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+                assert!(jobs.reconcile_with(|_| Ok(None)).unwrap().is_empty());
+                assert!(matches!(jobs.kill_with("job-client", |_| Ok(None)), Err(JobError::Unchecked(..))));
+                assert_eq!(store.running_job_count().unwrap(), 1);
+            } else {
+                assert_eq!((job.status, job.exit_code), (JobStatus::Exited, recorded.or(Some(137))));
+            }
+            assert!(!waits_here("job-client"));
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

@@ -144,6 +144,10 @@ fn time_zone_restart_keeps_one_job() {
         let _owned = JobProcess::new(job.pid);
         helper(dir.path(), "running", "Asia/Tokyo", "fr_FR.UTF-8");
         helper(dir.path(), "running", "America/Los_Angeles", "en_US.UTF-8");
+        let alias_dir = tempfile::tempdir().unwrap();
+        let alias = alias_dir.path().join("bundle-alias");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        helper(&alias, "running", "Pacific/Honolulu", "C");
         assert!(inspect_process(job.pid).unwrap().is_some_and(|p| !p.zombie));
         std::fs::write(dir.path().join("release"), "").unwrap();
         wait_until(|| {
