@@ -2,7 +2,7 @@ import * as crypto from "crypto"
 
 import type { A2AMessage, A2ATask } from "../a2a/types"
 import { emitNervesEvent } from "../nerves/runtime"
-import { shellWithoutComments } from "../repertoire/guardrails"
+import { shellSubstitutions, shellWithoutComments } from "../repertoire/guardrails"
 
 export type ToolLoopDetectorKind =
   | "generic_repeat"
@@ -97,42 +97,67 @@ function normalizeOutcome(result: string, success: boolean): Record<string, unkn
   }
 }
 
+/** The list, without its gaps. Other agents' answers leave fields out, or send null or something else in them. */
+function listed<T>(value: T[] | null | undefined): T[] {
+  return Array.isArray(value) ? value.filter(Boolean) : []
+}
+
 /** What another agent said in its answer. The rest (ids, times, our own words handed back) is new each time and says nothing, and a history that grows by the same words says nothing new. */
 function agentSaid(answer: string): unknown {
   type Reply = Partial<A2ATask & A2AMessage>
-  let reply: Reply & { task?: Reply; message?: Reply }
+  let reply: (Reply & { task?: Reply; message?: Reply }) | null
   try {
     reply = JSON.parse(answer) as typeof reply
   } catch {
     // A sealed message's receipt, or a refusal, is plain text.
     return answer
   }
-  // Other agents' answers come in the shape they were sent: a task or a message, bare or wrapped, with or without a history.
-  const { status, history = [], artifacts = [], parts } = reply.task ?? reply.message ?? reply
-  if (!status && !parts) return answer
-  const said = [...history, ...(status?.message ? [status.message] : [])].flatMap((message) => /user$/i.test(message.role) ? [] : message.parts)
-  return { state: status?.state, said: [...new Set([...said, ...(parts ?? [])].map(stableStringify))], made: artifacts.map((artifact) => artifact.parts) }
+  // An answer comes in the shape it was sent: a task or a message, bare or wrapped, with or without a history.
+  const { status, history, artifacts, parts } = reply?.task ?? reply?.message ?? reply ?? {}
+  if (!status?.state && !Array.isArray(parts)) return answer
+  const said = [...listed(history), ...listed([status?.message])].flatMap((message) => /user$/i.test(message!.role) ? [] : listed(message!.parts))
+  return { state: status?.state, said: [...new Set([...said, ...listed(parts)].map(stableStringify))], made: listed(artifacts).map((artifact) => artifact.parts) }
 }
 
-/** A shell answer without what its own command put there: the headings it prints, and the time when it asks for one. Ages ("5 minutes ago") only say that time passed. */
+/** A command that prints the time it is now, with its format. `date -r` and `date -d` print another time, which can be news. */
+const TIME_PRINTED = /(?:^|[;&|(\n]|\b(?:do|then)\s)\s*(?:\w+=\S*\s+)*date(?:\s+-(?:u|R|I\w*|-utc))*(?:\s+["']?\+["']?([^"';&|)\n]+)["']?)?\s*(?=$|[;&|)\n])/g
+const TIME_DIGITS: Record<string, string> = { Y: "\\d{4}", s: "\\d{10}", N: "\\d+", T: "\\d\\d:\\d\\d:\\d\\d", R: "\\d\\d:\\d\\d", F: "\\d{4}-\\d\\d-\\d\\d", m: "\\d\\d", d: "\\d\\d", H: "\\d\\d", I: "\\d\\d", M: "\\d\\d", S: "\\d\\d", y: "\\d\\d", j: "\\d{3}" }
+
+/** What a time printed in this format looks like, so a count beside it isn't taken for one. */
+function timePrinted(format: string | undefined): RegExp {
+  if (!format) return /\b\d{1,2}:\d{2}:\d{2}\b/g
+  const shape = format.trim().replace(/%(.)|[^%\w\s]/g, (char, field: string | undefined) => field ? TIME_DIGITS[field] ?? "\\S+" : `\\${char}`)
+  return new RegExp(`(?<!\\d)${shape}(?!\\d)`, "g")
+}
+
+/** A shell answer without what is new in it each time: the headings its own command prints, the time when it asks for one, and ages ("5 minutes ago"), which only say that time passed. */
 function shellSaid(command: string, answer: string): string {
   let said = answer
-  for (const [, printed] of command.matchAll(/\b(?:echo|printf)\s+((?:"[^"]*"|'[^']*'|[^\s;&|"']+|[ \t]+)*)/g)) {
-    // Each fixed piece goes once, so the same word from the check itself still counts.
-    for (const piece of printed!.replace(/^(?:-\w+\s+)+/, "").split(/["']|\\n|%\w|\$\([^()]*\)|\$\{?\w+\}?/)) said = said.replace(piece.trim(), "")
+  let place = 0xe000
+  for (const [, printed] of shellSubstitutions(command).outer.matchAll(/\b(?:echo|printf)\s+((?:"[^"]*"|'[^']*'|[^\s;&|"']+|[ \t]+)*)/g)) {
+    for (const piece of printed!.replace(/^(?:-\w+\s+)+/, "").split(/["']|\\n|%\w|\$\{?\w+\}?/).map((text) => text.trim()).filter(Boolean)) {
+      // Its place in the command stands in for its words: a new heading says nothing, but `echo done` where `echo waiting` was does.
+      const mark = String.fromCharCode(place++)
+      said = said.replace(piece, () => mark)
+    }
   }
   said = said.replace(/\b(?:an?|\d+) (?:second|minute|hour|day)s? ago\b/g, "")
-  if (!/\bdate\b/.test(command)) return said
-  // `date +%H%M%S` prints a line of nothing but digits.
-  return said.replace(/^[ \t]*\d[\d:._TZ+-]*[ \t]*$/m, "").replace(/\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?|\b1\d{9}\b/g, "")
+  for (const [, format] of command.matchAll(TIME_PRINTED)) said = said.replace(timePrinted(format), "")
+  return said
 }
 
 /** The arguments that hold the words a search looks for. */
 const SEARCHED_FOR = ["query", "q", "search", "term", "terms", "text", "pattern", "keyword", "keywords"]
 
-/** A search's answer without the words it searched for, which an empty answer often repeats (`no guests found for "sam"`). */
+const NOTHING_FOUND = /\b(?:no|0|zero) (?:[\w-]+ ){0,3}(?:found|match(?:es|ed|ing)?|results?|hits)\b|\b(?:not|nothing|none) found\b|"(?:results|items|matches|hits|data)":\s*\[\s*\]/i
+
+/**
+ * A search's answer without the words it searched for, which an empty answer often repeats (`no guests found for "sam"`).
+ * When it found nothing, any of its arguments may be those words. Otherwise an argument such as an id can be part of what was found.
+ */
 function searchSaid(args: Record<string, unknown>, answer: string): string {
-  const words = SEARCHED_FOR.map((name) => args[name]).filter((value): value is string => typeof value === "string" && value.length > 1)
+  const names = NOTHING_FOUND.test(answer) ? Object.keys(args) : SEARCHED_FOR
+  const words = names.map((name) => args[name]).filter((value): value is string => typeof value === "string" && value.length > 1)
   return words.reduce((said, word) => said.replaceAll(JSON.stringify(word).slice(1, -1), "").replaceAll(word, ""), answer)
 }
 

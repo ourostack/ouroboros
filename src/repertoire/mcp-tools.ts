@@ -75,7 +75,7 @@ function mcpToolCard(server: string, tool: McpToolInfo, surfacedName: string, re
 const LOOKUP_WORDS = new Set(["search", "find", "get", "list", "lookup", "query", "read", "fetch", "show", "view", "describe", "count", "recall", "status"])
 const LOOKUP_ENDINGS = new Set(["search", "lookup"])
 /** Any of these in a name means it may change something, `or` and `and` because they join a second job on. */
-const CHANGE_WORDS = new Set(["create", "update", "delete", "remove", "set", "add", "save", "replace", "insert", "write", "edit", "send", "mark", "execute", "or", "and"])
+const CHANGE_WORDS = new Set(["create", "update", "delete", "remove", "set", "add", "save", "replace", "insert", "write", "edit", "send", "mark", "execute", "start", "stop", "clear", "or", "and"])
 
 /**
  * Whether an MCP tool only looks things up: by its own hint, or without one by its name (`search_guests`, `guest_lookup`,
