@@ -149,7 +149,7 @@ pub(crate) struct State {
     /// When the wait began, even if a newer release has since replaced the first.
     pub seen_ms: u64,
     pub failed: Option<Failure>,
-    /// The releases that failed here before that one.
+    /// The other releases that failed here.
     #[serde(default)]
     pub failed_before: Vec<String>,
     /// What held the candidate at the last check.
@@ -196,6 +196,10 @@ pub(crate) trait Host {
     /// and newer ones.
     fn marked(&self) -> Vec<BadRelease> {
         Vec::new()
+    }
+    /// Whether release `tag` isn't marked bad any more. False when that couldn't be read.
+    fn unmarked(&self, _tag: &str) -> bool {
+        false
     }
     /// The installed build: its release tag (or its commit) and its commit.
     fn installed(&self) -> Option<(String, String)>;
@@ -524,10 +528,11 @@ fn update(host: &dyn Host) -> Done {
     if found.is_ok() {
         let old = state.clone();
         state.no_answer = None;
-        let marked = host.marked();
         state.marked = mark(here.as_ref());
-        let still = |back: &WentBack| marked.iter().any(|bad| bad.tag == back.bad.tag);
-        state.went_back = state.went_back.filter(still);
+        // With a newer good release out, the look doesn't come to the mark it went back for.
+        state.went_back = state
+            .went_back
+            .filter(|back| here.as_ref() == Some(&back.to) && !host.unmarked(&back.bad.tag));
         if state != old {
             host.save(&state);
         }
@@ -668,15 +673,17 @@ fn update(host: &dyn Host) -> Done {
                 bad,
                 to: tag.clone(),
             });
-            // A newer one that failed here is still not tried again.
-            state
-                .failed_before
-                .retain(|one| updater::is_newer(&tag, one));
+            // One that failed here is still not tried again, nor an older one if a mark sends this
+            // Mac back. The build it leaves has worked here since.
+            let mut failed_before = state.all_failed();
+            let failed = state.failed.filter(|f| updater::is_newer(&tag, &f.tag));
+            let last = failed.as_ref().map(|f| &f.tag);
+            failed_before.retain(|one| *one != tag && *one != from && Some(one) != last);
             state = State {
                 marked: state.marked,
                 went_back: went_back.clone(),
-                failed: state.failed.filter(|f| updater::is_newer(&tag, &f.tag)),
-                failed_before: state.failed_before,
+                failed,
+                failed_before,
                 ..State::default()
             };
             host.save(&state);
@@ -1135,6 +1142,10 @@ impl Host for Mac {
         self.marked.borrow().clone()
     }
 
+    fn unmarked(&self, tag: &str) -> bool {
+        updater::unmarked(&*self.github, updater::DEFAULT_REPO, tag)
+    }
+
     fn installed(&self) -> Option<(String, String)> {
         let record = Record::read(&self.main_binary()).filter(|r| !r.commit.is_empty())?;
         let name = record.tag.clone().unwrap_or_else(|| record.commit.clone());
@@ -1434,6 +1445,8 @@ mod tests {
         /// The marked ones once the job has paused, when someone marks more meanwhile.
         marked_later: Option<Vec<BadRelease>>,
         paused: Cell<bool>,
+        /// The marks the last look or install met.
+        met: RefCell<Vec<BadRelease>>,
         installed: RefCell<&'static str>,
         /// A build someone installs by hand at the job's first pause.
         by_hand: Cell<Option<&'static str>>,
@@ -1496,6 +1509,7 @@ mod tests {
                 marked: Vec::new(),
                 marked_later: None,
                 paused: Cell::new(false),
+                met: RefCell::default(),
                 installed: RefCell::new(OLD),
                 by_hand: Cell::new(None),
                 good,
@@ -1556,9 +1570,23 @@ mod tests {
             } else {
                 (self.release, self.before)
             };
-            let marked = |tag: &str| self.marks().iter().any(|bad| bad.tag == tag);
-            let good = |tag: &&str| !failed.iter().any(|one| one == tag) && !marked(tag);
+            let good = |tag: &&str| !failed.iter().any(|one| one == tag) && self.unmarked(tag);
             first.filter(good).or(second.filter(good))
+        }
+
+        /// Keeps the marks a look meets on its way down to the newest good release.
+        fn meet(&self, hold: bool, failed: &[String]) {
+            let newest = if self.on_a_marked_build() {
+                self.pick(hold, failed)
+            } else {
+                self.release.filter(|tag| self.unmarked(tag))
+            };
+            let here = *self.installed.borrow();
+            let mut met = self.marks().to_vec();
+            met.retain(|bad| {
+                bad.tag == here || newest.is_none_or(|good| updater::is_newer(good, &bad.tag))
+            });
+            *self.met.borrow_mut() = met;
         }
 
         fn agent(&self) -> Agent {
@@ -1630,11 +1658,17 @@ mod tests {
         fn newer(&self, hold: bool, failed: &[String]) -> Result<Option<String>, String> {
             match self.offline {
                 Some(why) => Err(why.into()),
-                None => Ok(self.pick(hold, failed).map(str::to_string)),
+                None => {
+                    self.meet(hold, failed);
+                    Ok(self.pick(hold, failed).map(str::to_string))
+                }
             }
         }
         fn marked(&self) -> Vec<BadRelease> {
-            self.marks().to_vec()
+            self.met.borrow().clone()
+        }
+        fn unmarked(&self, tag: &str) -> bool {
+            !self.marks().iter().any(|bad| bad.tag == tag)
         }
         fn installed(&self) -> Option<(String, String)> {
             let tag = *self.installed.borrow();
@@ -1646,6 +1680,7 @@ mod tests {
         fn install(&self, hold: bool, failed: &[String]) -> Result<Option<String>, String> {
             let idle = self.turns.borrow()[0] == 0;
             assert!(idle || self.may_cut, "installed during a running turn");
+            self.meet(hold, failed);
             let release = self.pick(hold, failed).unwrap();
             let here = *self.installed.borrow();
             if !self.on_a_marked_build() && !updater::is_newer(here, release) {
@@ -1879,6 +1914,7 @@ mod tests {
         assert_eq!(mac.install(false, &[]), Ok(Some("v2-2.0.6".into())));
         let marked: Vec<String> = mac.marked().into_iter().map(|bad| bad.tag).collect();
         assert_eq!(marked, ["v2-2.0.7"]);
+        assert!(!mac.unmarked("v2-2.0.7") && mac.unmarked("v2-2.0.6"));
     }
 
     #[test]
@@ -2029,8 +2065,9 @@ mod tests {
             ..Failure::default()
         });
         assert!(matches!(run(&world), Done::WentBack { back, .. } if back.to == OLD));
-        // It still isn't tried again.
+        // It still isn't tried again, and the agent is still told.
         assert_eq!(run(&world), Done::KnownBad(NEWER.into()));
+        assert!(world.state().went_back.is_some());
         assert_eq!(*world.installed.borrow(), OLD);
     }
 
@@ -2117,7 +2154,11 @@ mod tests {
             // The next release is.
             world.release = Some("v2-alpha.50");
             assert_eq!(run(&world), onto("v2-alpha.50"));
-            assert_eq!(world.state().all_failed(), Vec::<String>::new());
+            // Nor are they once that one is marked too.
+            world.marked.push(bad("v2-alpha.50", OLD));
+            world.steps.borrow_mut().clear();
+            run(&world);
+            assert!(world.steps.borrow().is_empty(), "{:?}", world.steps);
         }
     }
 
@@ -3174,6 +3215,9 @@ mod tests {
         }
         fn marked(&self) -> Vec<BadRelease> {
             self.mac.marked()
+        }
+        fn unmarked(&self, tag: &str) -> bool {
+            self.mac.unmarked(tag)
         }
         fn installed(&self) -> Option<(String, String)> {
             self.mac.installed()
