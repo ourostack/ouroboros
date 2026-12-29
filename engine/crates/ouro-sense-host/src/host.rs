@@ -4606,6 +4606,9 @@ impl Host {
             && !still_in_store
             && let Some(settled) = self.finish_retired_refusal(ctx, ck, approved)
         {
+            if !settled {
+                self.book_replay(ctx.job, attempt);
+            }
             return settled;
         }
         // Concurrent retirement / live-owner reconciliation for BOTH `Unknown` and
