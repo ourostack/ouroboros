@@ -388,12 +388,12 @@ impl CancelToken {
 
     /// Atomically admits work, or refuses it when a newer message took precedence in preparation.
     pub fn begin_work(&self) -> bool {
-        match self.0.root().work_state.compare_exchange(
-            0,
-            1,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
+        match self
+            .0
+            .root()
+            .work_state
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+        {
             Ok(_) | Err(1) => !self.is_cancelled(),
             Err(_) => false,
         }

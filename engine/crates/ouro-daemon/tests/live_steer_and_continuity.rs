@@ -1345,8 +1345,16 @@ fn preparing_side_turn(phase: &str) {
             .messages
             .iter()
             .any(|m| own_words(m).contains(ouro_sense_host::host::BRIEF));
-        let newer = req.messages.iter().any(|m| own_words(m).contains("new question"));
-        let words = req.messages.iter().map(own_words).collect::<Vec<_>>().join("\n");
+        let newer = req
+            .messages
+            .iter()
+            .any(|m| own_words(m).contains("new question"));
+        let words = req
+            .messages
+            .iter()
+            .map(own_words)
+            .collect::<Vec<_>>()
+            .join("\n");
         if side && newer {
             assert!(words.find("new question").unwrap() < words.find("keep this order").unwrap());
         }
@@ -1397,7 +1405,9 @@ fn preparing_side_turn(phase: &str) {
             thread_id: None,
             sender_external_id: SAM_PHONE.into(),
             sent_at: 0,
-            content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: "keep this order".into() }],
+            content_blocks: vec![ouro_sense_sdk::ContentBlock::Text {
+                text: "keep this order".into(),
+            }],
             attachments: Vec::new(),
             transport_meta: Value::Null,
         })
@@ -1407,14 +1417,20 @@ fn preparing_side_turn(phase: &str) {
     // The hook is held by a file, not by timing; only a broken implementation waits this long.
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline
-        && !w.outbox.sent().iter().any(|(_, text)| text == "Latest answer.")
+        && !w
+            .outbox
+            .sent()
+            .iter()
+            .any(|(_, text)| text == "Latest answer.")
     {
         std::thread::sleep(Duration::from_millis(5));
     }
     let before_release = w.outbox.sent();
     println!(
         "preparation proof: phase={phase}, newer answered before hook release={}, elapsed_ms={}",
-        before_release.iter().any(|(_, text)| text == "Latest answer."),
+        before_release
+            .iter()
+            .any(|(_, text)| text == "Latest answer."),
         began.elapsed().as_millis()
     );
     std::fs::write(held.join("release"), "").unwrap();
@@ -1431,7 +1447,10 @@ fn preparing_side_turn(phase: &str) {
         "neither the old side nor replay may deliver a duplicate"
     );
     for measured in events(&w.daemon, "daemon", "turn_preparation") {
-        println!("startup measurement: {}", serde_json::to_string(&measured).unwrap());
+        println!(
+            "startup measurement: {}",
+            serde_json::to_string(&measured).unwrap()
+        );
     }
 }
 

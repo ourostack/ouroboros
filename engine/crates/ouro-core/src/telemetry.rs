@@ -58,10 +58,22 @@ pub enum PreparationPhase {
 
 impl PreparationPhase {
     pub const ALL: [Self; 16] = [
-        Self::Refresh, Self::Ready, Self::State, Self::Journal, Self::ModelWait,
-        Self::SessionLock, Self::History, Self::Evidence, Self::Desk, Self::Board,
-        Self::HooksLoad, Self::Tools, Self::SessionStartHooks, Self::DeskContext,
-        Self::TurnStartHooks, Self::Context,
+        Self::Refresh,
+        Self::Ready,
+        Self::State,
+        Self::Journal,
+        Self::ModelWait,
+        Self::SessionLock,
+        Self::History,
+        Self::Evidence,
+        Self::Desk,
+        Self::Board,
+        Self::HooksLoad,
+        Self::Tools,
+        Self::SessionStartHooks,
+        Self::DeskContext,
+        Self::TurnStartHooks,
+        Self::Context,
     ];
 
     pub fn name(self) -> &'static str {

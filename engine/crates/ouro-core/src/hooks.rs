@@ -49,9 +49,9 @@
 //! A command hook runs in its own process group, and the whole group is killed when it runs out
 //! of time, so a hung hook costs at most its timeout.
 
-use crate::{CancelToken, Trust};
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent};
+use crate::{CancelToken, Trust};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -654,7 +654,13 @@ impl Hooks {
         input: &Value,
         cancel: &CancelToken,
     ) -> HookOutcome {
-        self.dispatch(event, Some((session_id, trust)), subject, input, Some(cancel))
+        self.dispatch(
+            event,
+            Some((session_id, trust)),
+            subject,
+            input,
+            Some(cancel),
+        )
     }
 
     fn dispatch(

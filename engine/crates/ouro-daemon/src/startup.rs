@@ -1,8 +1,8 @@
 //! Content-free measurements of the work before an engine turn starts.
 
 use crate::Daemon;
-use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 pub(crate) use ouro_core::telemetry::PreparationPhase as Phase;
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -68,4 +68,3 @@ impl Drop for Preparation<'_> {
         );
     }
 }
-

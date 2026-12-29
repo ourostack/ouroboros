@@ -79,14 +79,22 @@ fn preparation_names_the_delayed_startup_hook_without_recording_contents() {
                 &json!({"hooks": [{
                     "event": phase,
                     "action": {"command": "sh", "args": ["-c", "sleep 0.15"]}
-                }]}).to_string(),
+                }]})
+                .to_string(),
             );
         }
         let d = Daemon::open(&root).unwrap();
         // Use the durable sink, not the test probe that keeps original attributes.
-        d.run_turn(&TurnRequest::new("private-session", "private-message"), &SyntheticModel)
+        d.run_turn(
+            &TurnRequest::new("private-session", "private-message"),
+            &SyntheticModel,
+        )
+        .unwrap();
+        let measured = d
+            .telemetry()
+            .into_iter()
+            .find(|e| e.name == "turn_preparation")
             .unwrap();
-        let measured = d.telemetry().into_iter().find(|e| e.name == "turn_preparation").unwrap();
         let phases = &measured.attrs["phases_ms"];
         for name in ["desk", "board", "session_start_hooks", "turn_start_hooks"] {
             assert!(phases[name].is_u64(), "{measured:?}");

@@ -748,7 +748,12 @@ fn run_hooks(
     }
     let out = if matches!(event, HookEvent::SessionStart | HookEvent::TurnStart) {
         deps.hooks.run_in_session_cancellable(
-            &cfg.session_id, cfg.trust, event, subject, input, deps.cancel,
+            &cfg.session_id,
+            cfg.trust,
+            event,
+            subject,
+            input,
+            deps.cancel,
         )
     } else {
         deps.hooks
