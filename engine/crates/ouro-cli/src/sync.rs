@@ -1690,7 +1690,8 @@ exec git "$@"
             assert!(!w.bundle().join("state/tidying").exists());
             both_reached(&w);
             assert_eq!(last(&w.bundle())["maintenance"], json!(false));
-            assert!(!says(&report(&w.bundle(), later).unwrap()).0);
+            let stopped_at = SystemClock.now_ms() + SYNC_STALE_MS + 1;
+            assert!(!says(&report(&w.bundle(), stopped_at).unwrap()).0);
         }
 
         #[test]
