@@ -30,6 +30,8 @@ struct Carry {
     task: Option<String>,
     #[serde(default)]
     proof: Begun,
+    #[serde(default)]
+    approvals: BTreeMap<String, u64>,
     /// No issue or live wait is confirmed. This is a failure, never a successful escalation.
     stop_reason: Option<String>,
 }
@@ -69,7 +71,7 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
     let mut stopped = Vec::new();
     let mut carry_part =
         |ask: &ouro_arc::Record, step, trust, sessions: &BTreeSet<String>| match carry(
-            &arc, ask, step, trust, sessions, now,
+            daemon, &arc, ask, step, trust, sessions, now,
         ) {
             Err(ouro_arc::ArcError::Invalid {
                 what: "promise continuation",
@@ -82,7 +84,12 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
         };
     for ask in asks {
         if ask.body["status"] == "kept" && ask.body["told"] == false {
-            changed += carry_part(&ask, 0, Trust::Own, &BTreeSet::new())?;
+            let sessions = ask.body["origin"]["key"]
+                .as_str()
+                .map(String::from)
+                .into_iter()
+                .collect();
+            changed += carry_part(&ask, 0, Trust::Own, &sessions)?;
             continue;
         }
         if ask.body["status"] != ASKED {
@@ -105,7 +112,9 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
             if remember(&arc, &ask, i + 1, work)? {
                 daemon.mark_snapshots_dirty();
             }
-            if covered(daemon, &arc, &tasks, &key, now)? {
+            if awaiting_approval(daemon, &arc, &ask, i + 1, &work.sessions, now)?
+                || covered(daemon, &arc, &tasks, &key, now)?
+            {
                 continue;
             }
             changed += carry_part(&ask, i + 1, trust, &work.sessions)?;
@@ -339,6 +348,7 @@ fn evidence(
 }
 
 fn carry(
+    daemon: &Daemon,
     arc: &ArcStore,
     ask: &ouro_arc::Record,
     step: usize,
@@ -347,6 +357,9 @@ fn carry(
     now: u64,
 ) -> ouro_arc::Result<usize> {
     let stem = stem(&ask.id, step);
+    if step == 0 && awaiting_approval(daemon, arc, ask, step, sessions, now)? {
+        return Ok(0);
+    }
     let evidence = evidence(arc, &ask.body, sessions, &stem)?;
     if let Some(record) = arc.get_record(KIND, &stem)? {
         let state: Carry = serde_json::from_value(record.body)?;
@@ -457,6 +470,48 @@ fn carry(
         });
     }
     Ok(changed)
+}
+
+fn awaiting_approval(
+    daemon: &Daemon,
+    arc: &ArcStore,
+    ask: &ouro_arc::Record,
+    step: usize,
+    sessions: &BTreeSet<String>,
+    now: u64,
+) -> ouro_arc::Result<bool> {
+    let id = stem(&ask.id, step);
+    let previous = arc.get_record(KIND, &id)?;
+    let generation = previous.as_ref().map(|r| r.generation);
+    let mut state: Carry = previous
+        .map(|r| serde_json::from_value(r.body))
+        .transpose()?
+        .unwrap_or_default();
+    let mut approvals = BTreeMap::new();
+    // Checkpoints and their approval authority stay local. Other copies only need to know
+    // this work is waiting, and when that real wait expires.
+    for (id, until) in &state.approvals {
+        if now < *until && arc.approval_disposition(id)?.is_none() {
+            approvals.insert(id.clone(), *until);
+        }
+    }
+    let continuation = state.task.as_ref().map(|id| format!("scheduled:{id}"));
+    for checkpoint in arc.list_approvals(Some(now))? {
+        if sessions.contains(&checkpoint.session_id)
+            || continuation.as_deref() == Some(checkpoint.session_id.as_str())
+        {
+            approvals.insert(checkpoint.id, checkpoint.expires_at_ms);
+        }
+    }
+    let waiting = !approvals.is_empty();
+    if approvals != state.approvals {
+        state.ask.clone_from(&ask.id);
+        state.step = step;
+        state.approvals = approvals;
+        arc.transaction(|tx| save(tx, &id, generation, &state))?;
+        daemon.mark_snapshots_dirty();
+    }
+    Ok(waiting)
 }
 
 pub(crate) fn is_carry(id: &str) -> bool {
@@ -631,6 +686,26 @@ mod tests {
             self.arc.begin_turn(session, 3, NOW).unwrap();
             self.arc.note_turn_step(session).unwrap();
             self.arc.complete_turn(session).unwrap();
+        }
+
+        fn approval(&self, session: &str) {
+            let mut checkpoint = ouro_core::policy::ApprovalCheckpoint::new(
+                &ouro_core::SeqRng::default(),
+                "carry-proof",
+                session,
+                &ouro_core::ToolCall {
+                    id: "synthetic-call".into(),
+                    name: "synthetic_action".into(),
+                    input: json!({}),
+                },
+                NOW,
+                1_000,
+                0,
+                vec![],
+            );
+            checkpoint.asker_trust = Trust::Own;
+            checkpoint.min_approver_trust = Trust::Own;
+            ouro_core::policy::ApprovalStore::put(&self.arc, &checkpoint).unwrap();
         }
 
         fn task(&self, id: &str, status: &str, at: Option<u64>) -> ScheduledTask {
@@ -835,6 +910,60 @@ mod tests {
     }
 
     #[test]
+    fn a_resumable_approval_keeps_the_original_helper_across_restart() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        w.approval("helper");
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        assert!(w.wakes().is_empty());
+        let restarted = Daemon::open(w.dir.path())
+            .unwrap()
+            .with_clock(w.clock.clone() as Arc<dyn Clock>);
+        assert_eq!(scan(&restarted).unwrap(), 0);
+        w.clock.advance(1_001);
+        assert_eq!(scan(&restarted).unwrap(), 1);
+        assert_eq!(w.arc.list_approvals(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_continuations_approval_does_not_spend_its_budget_or_start_on_another_copy() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        scan(&w.daemon).unwrap();
+        let task = w.wakes().pop().unwrap();
+        w.end_wake();
+        let record = w
+            .arc
+            .get_record(KIND_SCHEDULED_TASKS, &task.id)
+            .unwrap()
+            .unwrap();
+        let mut body = record.body;
+        body["status"] = json!("failed");
+        w.arc
+            .cas_update(KIND_SCHEDULED_TASKS, &task.id, record.generation, &body)
+            .unwrap();
+        w.approval(&format!("scheduled:{}", task.id));
+        for _ in 0..STOP_AFTER {
+            assert_eq!(scan(&w.daemon).unwrap(), 0);
+        }
+        assert_eq!(w.wakes().len(), 1);
+        ouro_arc::export_snapshots(&w.arc, w.dir.path()).unwrap();
+        let other = World::new();
+        ouro_arc::rebuild_from_snapshots(w.dir.path(), &other.arc).unwrap();
+        assert!(other.arc.list_approvals(None).unwrap().is_empty());
+        assert_eq!(scan(&other.daemon).unwrap(), 0);
+        let state = other
+            .arc
+            .get_record(KIND, &stem("proof", 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.body["unchanged"], 0);
+        other.clock.advance(1_001);
+        assert_eq!(scan(&other.daemon).unwrap(), 1);
+        assert_eq!(other.wakes().len(), 2);
+    }
+
+    #[test]
     fn closing_work_that_never_needed_a_continuation_removes_its_shared_proof() {
         let w = World::new();
         w.began("helper", Trust::Own);
@@ -1029,6 +1158,9 @@ mod tests {
         w.arc
             .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
             .unwrap();
+        w.approval("imessage:synthetic-chat");
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        w.clock.advance(1_001);
         for _ in 0..STOP_AFTER {
             assert_eq!(scan(&w.daemon).unwrap(), 1);
             let prompt = w.wakes().into_iter().find(|t| t.enabled).unwrap().prompt;
