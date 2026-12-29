@@ -5931,14 +5931,19 @@ fn retry_invalid_request(
 ) -> Result<crate::ModelStream, TurnError> {
     // A saved picture and an inline copy reach the provider as the same bytes.
     // Identify them once, then omit all copies in the same attempt.
-    let mut ids = HashMap::new();
+    let ids: HashMap<_, _> = request
+        .messages
+        .iter()
+        .flat_map(Message::media_handles)
+        .map(|handle| (handle, picture_id(handle)))
+        .collect();
     let mut seen = HashSet::new();
     let pictures: Vec<_> = handles
         .into_iter()
         .map(|handle| {
-            let id = picture_id(&handle);
-            ids.insert(handle, id.clone());
-            id
+            ids.get(handle.as_str())
+                .cloned()
+                .unwrap_or_else(|| picture_id(&handle))
         })
         .filter(|id| seen.insert(id.clone()))
         .collect();

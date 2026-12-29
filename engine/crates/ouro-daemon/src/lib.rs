@@ -1820,6 +1820,39 @@ impl<'a> SessionMediaExecutor<'a> {
         }
     }
 
+    fn materialized_request<'r>(
+        &self,
+        request: &'r ModelRequest,
+    ) -> (Cow<'r, ModelRequest>, bool) {
+        let mut request = Cow::Borrowed(request);
+        // Completed effects remain in the audit history, not in the provider's refused span.
+        if request
+            .messages
+            .iter()
+            .any(|m| m.removed.as_deref() == Some(resume::REFUSED))
+        {
+            request
+                .to_mut()
+                .messages
+                .retain(|m| m.removed.as_deref() != Some(resume::REFUSED));
+        }
+        let has_pictures = request
+            .messages
+            .iter()
+            .flat_map(Message::media_handles)
+            .next()
+            .is_some();
+        if has_pictures {
+            (request, has_pictures)
+                .to_mut()
+                .messages
+                .iter_mut()
+                .flat_map(Message::media_blocks_mut)
+                .for_each(|block| self.materialize(block));
+        }
+        request
+    }
+
     /// Leaves the oldest inline images out of `messages` once they add up to more than `limit`
     /// bytes, and returns what the rest add up to. Half of `limit` goes at a time, so a new image
     /// seldom changes the cached prompt before it. The newest stays, whatever its size, unless
@@ -1860,33 +1893,22 @@ impl<'a> SessionMediaExecutor<'a> {
 }
 
 impl ModelExecutor for SessionMediaExecutor<'_> {
+    fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
+        let mut request = self.materialized_request(request).0.into_owned();
+        self.fit(&mut request.messages, self.image_bytes.load(Ordering::SeqCst));
+        self.inner.picture_handles(&request)
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
-        // Keep completed effects in the audit history without exposing a refused span to
-        // media materialization, a different executor, or a new turn in the same session.
-        let filtered = request
-            .messages
-            .iter()
-            .any(|m| m.removed.as_deref() == Some(resume::REFUSED))
-            .then(|| {
-                let mut sent = request.clone();
-                sent.messages
-                    .retain(|m| m.removed.as_deref() != Some(resume::REFUSED));
-                sent
-            });
-        let request = filtered.as_ref().unwrap_or(request);
-        let mut handles = request.messages.iter().flat_map(Message::media_handles);
-        if handles.next().is_none() {
-            return self.inner.complete(request, cancel);
+        let (request, has_pictures) = self.materialized_request(request);
+        if !has_pictures {
+            return self.inner.complete(&request, cancel);
         }
-        let mut request = request.clone();
-        let blocks = request.messages.iter_mut();
-        blocks
-            .flat_map(Message::media_blocks_mut)
-            .for_each(|block| self.materialize(block));
+        let mut request = request.into_owned();
         let mut limit = self.image_bytes.load(Ordering::SeqCst);
         let mut sent = self.fit(&mut request.messages, limit);
         loop {
