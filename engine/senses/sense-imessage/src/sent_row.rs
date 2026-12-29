@@ -19,9 +19,49 @@ pub enum Content {
         bytes: u64,
         digest: String,
     },
+    /// Files, each with its name, size and digest, and the text under them in one message.
+    Together {
+        files: Vec<(String, u64, String)>,
+        digest: String,
+    },
+}
+
+/// A message's text without the mark Messages puts where each attachment sits.
+fn words(text: &str) -> String {
+    text.replace('\u{fffc}', "")
 }
 
 impl Content {
+    pub(crate) fn together(files: Vec<(String, u64, String)>, text: &str) -> Self {
+        Self::Together {
+            files,
+            digest: hash(words(text).as_bytes()),
+        }
+    }
+
+    /// Each file's name, size and digest.
+    fn files(&self) -> Vec<(&str, u64, &str)> {
+        match self {
+            Self::Text { .. } => vec![],
+            Self::File {
+                name,
+                bytes,
+                digest,
+            } => vec![(name, *bytes, digest)],
+            Self::Together { files, .. } => {
+                files.iter().map(|(n, b, d)| (&**n, *b, &**d)).collect()
+            }
+        }
+    }
+
+    fn says(&self, text: &str) -> bool {
+        match self {
+            Self::Text { digest } => hash(text.as_bytes()) == *digest,
+            Self::File { .. } => words(text).is_empty(),
+            Self::Together { digest, .. } => hash(words(text).as_bytes()) == *digest,
+        }
+    }
+
     pub(crate) fn text(text: &str) -> Self {
         Self::Text {
             digest: hash(text.as_bytes()),
@@ -99,49 +139,42 @@ impl Sought<'_> {
             {
                 return Err(unknown());
             }
-            let blob = match self.content {
-                Content::Text { digest }
-                    if attachments.is_empty()
-                        && row["text"]
-                            .as_str()
-                            .is_some_and(|text| hash(text.as_bytes()) == *digest) =>
-                {
-                    None
-                }
-                Content::File {
-                    name,
-                    bytes,
-                    digest,
-                } if attachments.len() == 1
-                    && (row["text"].is_null()
-                        || matches!(row["text"].as_str(), Some("" | "\u{fffc}")))
-                    && attachments[0]["transferName"] == name.as_str()
-                    && attachments[0]["totalBytes"] == *bytes =>
-                {
-                    let guid = attachments[0]["guid"]
-                        .as_str()
-                        .filter(|g| !g.is_empty())
-                        .ok_or_else(unknown)?;
-                    Some((guid.to_string(), *bytes, digest))
-                }
-                _ => continue,
-            };
+            let mut wanted = self.content.files();
+            wanted.sort_unstable();
+            let mut held: Vec<_> = attachments
+                .iter()
+                .filter_map(|a| Some((a["transferName"].as_str()?, a["totalBytes"].as_u64()?)))
+                .collect();
+            held.sort_unstable();
+            if attachments.len() != wanted.len()
+                || !held.into_iter().eq(wanted.iter().map(|f| (f.0, f.1)))
+                || !self.content.says(row["text"].as_str().unwrap_or_default())
+            {
+                continue;
+            }
             if !row["guid"].as_str().is_some_and(permanent)
                 || found.is_some()
                 || !row["tempGuid"].is_null() && row["tempGuid"] != self.temp
             {
                 return Err(unknown());
             }
-            found = Some((row, blob));
+            found = Some(row);
         }
-        let (row, blob) = found.ok_or_else(unknown)?;
-        if let Some((blob, bytes, digest)) = blob {
+        let row = found.ok_or_else(unknown)?;
+        let mut digests = Vec::new();
+        for file in row["attachments"].as_array().into_iter().flatten() {
+            let blob = file["guid"].as_str().ok_or_else(unknown)?;
+            let bytes = file["totalBytes"].as_u64().ok_or_else(unknown)?;
             let data = api
-                .download(&blob, bytes, Some(left()?))
+                .download(blob, bytes, Some(left()?))
                 .map_err(|_| unknown())?;
-            if hash(&data) != *digest {
-                return Err(unknown());
-            }
+            digests.push(hash(&data));
+        }
+        digests.sort_unstable();
+        let mut wanted: Vec<_> = self.content.files().into_iter().map(|f| f.2).collect();
+        wanted.sort_unstable();
+        if digests != wanted {
+            return Err(unknown());
         }
         left()?;
         Ok(row)
