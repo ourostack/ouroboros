@@ -4554,6 +4554,14 @@ impl Daemon {
                     ));
                 };
                 self.set_sense_paused(sense_id, paused)?;
+                if !paused && let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
+                    // Owed messages held by the pause get their turn now.
+                    if matches!(sense_id.trim(), "" | "*") {
+                        h.notify_pause(false);
+                    } else {
+                        h.replay_owed(sense_id);
+                    }
+                }
                 let view = self.composed_ui_view("senses", sense_host).ok();
                 Ok(json!({
                     "ok": true,
