@@ -16,7 +16,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks]
+        options: [moments, passing-asks, chat-delivery]
         default: moments
   pull_request:
     paths:
@@ -34,7 +34,7 @@ permissions:
 jobs:
   moment:
     name: ${{ matrix.tool }}, ${{ matrix.version }}
-    if: inputs.play != 'passing-asks'
+    if: inputs.play != 'passing-asks' && inputs.play != 'chat-delivery'
     runs-on: ubuntu-latest
     # Chosen 2026-12-26 by ax-and-harness-show: a cold engine build plus 18 to 27 short live turns, with room.
     timeout-minutes: 40
@@ -123,7 +123,7 @@ jobs:
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:
     name: passing asks
-    if: inputs.play != 'moments'
+    if: inputs.play != 'moments' && inputs.play != 'chat-delivery'
     runs-on: ubuntu-latest
     # Chosen 2026-12-27 by the #4111 trial: a cold engine build plus 100 live turns a round, two at
     # a time for each model. A guess, not measured.
@@ -167,3 +167,80 @@ jobs:
         with:
           name: passing-asks
           path: ${{ runner.temp }}/passing-asks.jsonl
+
+  chat-delivery-syntax:
+    if: github.event_name == 'pull_request' || inputs.play == 'chat-delivery'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - run: python3 -m unittest discover -s .github/moments -p test_chat_delivery.py
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run release:preflight
+
+  chat-delivery:
+    name: chat delivery, ${{ matrix.version }}, ${{ matrix.kind }}
+    if: inputs.play == 'chat-delivery'
+    runs-on: ubuntu-latest
+    # #4850, 2026-12-29: a cold build and repeated 100s jobs plus 120s post-answer
+    # windows. Forty minutes is a conservative unmeasured allowance.
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      # Match the existing moments lane's model-account rate-limit allowance.
+      max-parallel: 2
+      matrix:
+        kind: [ask, three, ordinary, coding]
+        version: [before, after]
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check out the subject
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.version == 'before' && '6e973824368290d9b62e0f79d04e2c7d1ac27576' || github.sha }}
+          path: subject
+
+      - name: Build the real daemon and messaging sense
+        working-directory: subject/engine
+        env:
+          CARGO_INCREMENTAL: "0"
+          RUSTFLAGS: "-C debuginfo=0"
+        run: cargo build --locked --bin ouro-v2 --bin sense-imessage
+
+      - name: Check scoped guidance, prompt caches and approvals
+        if: matrix.version == 'after' && matrix.kind == 'ask'
+        working-directory: subject/engine
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked -p ouro-daemon --test ouro-daemon daemon_cache_and_context::
+          cargo test --locked -p ouro-daemon --test ouro-daemon scheduler::
+          cargo test --locked -p ouro-daemon --test ouro-daemon boot::
+
+      - name: Play with the real model and fictional people
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/chat-delivery-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          python3 .github/moments/chat-delivery.py --bin-dir subject/engine/target/debug \
+            --secrets-file "$file" --rounds "$ROUNDS" --kind "${{ matrix.kind }}" \
+            --label "${{ matrix.version }}" --out "$RUNNER_TEMP/chat-delivery.jsonl" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the synthetic replies
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chat-delivery-${{ matrix.version }}-${{ matrix.kind }}
+          path: ${{ runner.temp }}/chat-delivery.jsonl

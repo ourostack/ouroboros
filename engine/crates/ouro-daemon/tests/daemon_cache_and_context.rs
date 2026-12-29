@@ -328,6 +328,69 @@ fn cut_notice(request: &ModelRequest) -> &str {
 }
 
 #[test]
+fn personal_chat_delivery_is_scoped_to_the_reply_surface_not_cards_or_user_text() {
+    for (transport, destination, personal) in [
+        ("imessage", None, true),
+        ("teams", None, true),
+        ("telegram", None, true),
+        ("scheduler", Some("imessage"), true),
+        ("cli", None, false),
+        ("mcp", None, false),
+        ("acp", None, false),
+        ("ahp", None, false),
+        ("unknown", None, false),
+        ("cli", Some("ahp"), false),
+    ] {
+        for card in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = bundle(dir.path(), json!({}));
+            if card {
+                write(
+                    &root,
+                    "desk/bakery/flour/task.md",
+                    "---\nstatus: done\n---\nCompare the flour costs.\n",
+                );
+            }
+            let (d, _) = daemon(&root);
+            let model = Scripted::new(|_, _| reply("The result.", Usage::default()));
+            let mut req = turn(
+                "delivery",
+                "sense: imessage\nAsked: Compare the flour costs.",
+                "delivery-1",
+            );
+            req.transport = Some(transport.into());
+            req.reply_to = destination.map(|sense| ouro_sense_host::runner::ReplyTo {
+                sense: sense.into(),
+                conversation_id: "synthetic-chat".into(),
+                message_id: None,
+                in_reply_to: None,
+            });
+            assert_completed(&d.run_turn(&req, model.as_ref()).unwrap());
+            let requests = model.requests(Call::Loop);
+            let evidence = requests[0]
+                .messages
+                .iter()
+                .find_map(turn_context_of)
+                .unwrap();
+            assert_eq!(
+                evidence.contains("Desk's operator delivery form"),
+                personal,
+                "{transport}, {destination:?}, card={card}: {evidence}"
+            );
+            if personal {
+                assert!(evidence.contains("genuinely new information"));
+                assert!(evidence.contains("questions and approvals"));
+            }
+            assert!(
+                !requests[0].system[0]
+                    .text
+                    .contains("Desk's operator delivery form")
+            );
+        }
+    }
+}
+
+#[test]
 fn system_stays_byte_identical_across_turns_and_turn_evidence_rides_on_the_user_turn() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));

@@ -703,6 +703,10 @@ fn build_scheduled_task_prompt(
         ),
         _ => String::new(),
     };
+    let delivery = match (&task.target_sense, &task.target_conversation_id) {
+        (Some(sense), Some(_)) => crate::personal_chat_delivery(sense),
+        _ => "",
+    };
     let recent_lines = match recent {
         Some(recent) if reminder_target(task).is_some() => format!(
             "{recent}\nIf that already covers this reminder, don't send it again: rest, saying so.\n"
@@ -723,7 +727,7 @@ fn build_scheduled_task_prompt(
     format!(
         "[Scheduled Task: {} (id: {})]\n\
          Triggered at (UTC): {}\n\
-         {written}{monitor}{target_line}{recent_lines}\n\
+         {written}{monitor}{target_line}{delivery}\n{recent_lines}\n\
          {}",
         task.title,
         task.id,

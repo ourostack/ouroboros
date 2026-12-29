@@ -204,6 +204,20 @@ const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
 /// which arrives whole and silences that text, is not.
 const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It goes to the main chat, so a message headed `replying to` gets its answer from send_message with in_reply_to, in its thread. For any other, write a word or an update as plain text just before the tool calls it goes with (it is sent as its own message), end with the answer as plain text, and use send_message only to send a file. Once you use send_message here, plain text no longer reaches them this turn: send the rest with it too.";
 
+pub(crate) fn personal_chat_delivery(sense: &str) -> &'static str {
+    match sense {
+        "imessage" | "teams" | "telegram" => {
+            "Writing to this personal chat: answer in ordinary words, whether or not you keep a \
+             Desk card. Completing a card is not another delivery to them. Desk's operator \
+             delivery form belongs in the operator's coding session, not this chat. Once they \
+             have the result, don't repeat it or ask them to accept it just because work is \
+             marked done. Still pass on genuinely new information and ask necessary questions \
+             and approvals. If nothing new needs saying, rest."
+        }
+        _ => "",
+    }
+}
+
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited, since `since_ms`.
 /// A side turn's own words are seen only once it ends, so it is told of nobody waiting.
@@ -5740,6 +5754,11 @@ impl Daemon {
             lines.push(self.redactor.redact(&neutralize_turn_context_tags(&line)));
         }
         lines.push(format!("sense: {sense}"));
+        let destination = req.reply_to.as_ref().map_or(sense, |to| to.sense.as_str());
+        let delivery = personal_chat_delivery(destination);
+        if !delivery.is_empty() {
+            lines.push(delivery.into());
+        }
         if let Some(line) = req.habit_evidence(&self.redactor) {
             lines.push(line);
         }

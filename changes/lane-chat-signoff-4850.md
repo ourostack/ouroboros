@@ -1,0 +1,1 @@
+Personal iMessage, Teams and Telegram chats, including scheduled results sent there, are told to answer in ordinary words rather than send Desk's coding-session delivery form after an answer. Keeping a task card does not require another message; new information, necessary questions and approvals still belong in the conversation. Coding-session delivery is unchanged.

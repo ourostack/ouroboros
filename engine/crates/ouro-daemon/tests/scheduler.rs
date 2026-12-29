@@ -560,6 +560,34 @@ fn due_task(id: &str, at: u64, one_shot: bool) -> ScheduledTask {
     }
 }
 
+#[test]
+fn personal_chat_delivery_follows_a_scheduled_results_typed_target() {
+    for sense in ["imessage", "teams", "telegram", "ahp"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "delivery", json!({}));
+        let clock = Arc::new(ManualClock::new(1_000));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+        let mut task = due_task("result", 1_000, true);
+        task.target_sense = Some(sense.into());
+        task.target_conversation_id = Some("synthetic-chat".into());
+        daemon
+            .arc_store()
+            .unwrap()
+            .create_scheduled_task(&task)
+            .unwrap();
+        let model = Arc::new(RecordingModel::new());
+        let scheduler = BackgroundScheduler::new(daemon, model.clone(), SchedulerConfig::default());
+        let report = scheduler.tick();
+        assert_eq!(report.tasks_ran, ["result"]);
+        let prompt = model.prompts().join("\n");
+        assert_eq!(
+            prompt.contains("Desk's operator delivery form"),
+            sense != "ahp",
+            "{sense}: {prompt}"
+        );
+    }
+}
+
 /// Can't be reached until `back`.
 struct ModelOut {
     inner: RecordingModel,

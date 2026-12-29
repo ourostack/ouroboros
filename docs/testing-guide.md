@@ -438,3 +438,5 @@ Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
 - `engine/crates/ouro-daemon/examples/on_a_call.rs`: `rest` on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken.
+
+For personal-chat delivery (#4850), run `gh workflow run moments.yml --ref <branch> -f play=chat-delivery -f rounds=3`. It compares the pre-change engine with the pushed branch using `gpt-6.1-sol`, the real daemon and iMessage sense, fictional people and a stand-in messaging server. The flour comparison and three independent naming attempts repeat the linked trial; an ordinary question includes a later correction, and a coding-session job checks Desk's delivery form there. Each answer is watched for another 120 seconds. Read every job's summary and actual replies, including the tail and card counts: the workflow does not grade the model's choices, and a quiet bounded window says nothing about later messages.
