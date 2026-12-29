@@ -331,7 +331,7 @@ export class CodingSessionManager {
 
   sendInput(sessionId: string, _input: string, guard: CodingInputGuard): CodingActionResult {
     const record = this.records.get(sessionId)
-    if (!record || !record.process) {
+    if (!record) {
       return { ok: false, message: `session not found: ${sessionId}` }
     }
 
