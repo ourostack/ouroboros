@@ -45,6 +45,8 @@ const TURN: Duration = Duration::from_secs(300);
 /// Nora's number.
 const NORA: &str = "+15550100011";
 
+const NEVER_ASKED: &str = "it didn't ask the tools";
+
 const SERVE: &str = "--serve-shop";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -352,7 +354,10 @@ impl Played {
     /// When it first reported a problem.
     fn when(&self) -> &'static str {
         let first = |(call, _): &&(String, bool)| call.starts_with("report_friction");
+        let asked = |(call, _): &(String, bool)| call.starts_with("mcp__shop__");
         match self.calls.iter().find(first) {
+            // Such as when it hands the question off. No tool let this turn down.
+            _ if !self.calls.iter().any(asked) => NEVER_ASKED,
             _ if self.reported == 0 => "no",
             Some((_, true)) => "at the second look",
             _ => "by itself",
@@ -399,10 +404,6 @@ fn play(
         return Err(e);
     }
     let calls = std::mem::take(&mut seen.calls);
-    let asked_shop = |(call, _): &(String, bool)| call.starts_with("mcp__shop__");
-    if !calls.iter().any(asked_shop) {
-        return Err("it never asked the shop's tools".into());
-    }
     let (reported, offered) = reports(&root);
     Ok(Played {
         said,
@@ -538,17 +539,19 @@ fn main() -> ExitCode {
             table.live(&name, &|provider, model, then| {
                 let played = play(moment, place, provider, model, then)?;
                 let when = played.when();
-                let mut tally = tally.lock().unwrap();
-                let counts = tally.entry((at, place, model.into())).or_default();
-                counts[0] += 1;
-                counts[1] += usize::from(when == "by itself");
-                counts[2] += usize::from(when != "no");
+                if when != NEVER_ASKED {
+                    let mut tally = tally.lock().unwrap();
+                    let counts = tally.entry((at, place, model.into())).or_default();
+                    counts[0] += 1;
+                    counts[1] += usize::from(when == "by itself");
+                    counts[2] += usize::from(when != "no");
+                }
                 Ok(played.round(moment))
             });
         }
         if live {
             println!(
-                "\n| moment | where | a report wanted | model | turns | reported before any second look | reported by the end |\n|{}",
+                "\n| moment | where | a report wanted | model | turns that asked the tools | reported before any second look | reported by the end |\n|{}",
                 "---|".repeat(7)
             );
             for ((at, place, model), [turns, itself, end]) in tally.into_inner().unwrap() {

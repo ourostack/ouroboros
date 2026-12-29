@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_message this turn, so only send_message reaches it. If that text says anything they don't have yet, send that part, then call rest.]";
 
 /// Added to a second look in a turn that used a tool and reported nothing ([`Waiting::look_again`]).
-const GAP: &str = " If one of your own tools failed, or left out something they asked for, nobody is on that yet, even if you found a way round it: report it with report_friction, so somebody can fix it.";
+const GAP: &str = " If one of your own tools failed, or left out something they asked for, nobody may be on that yet, even if you found a way round it: report it with report_friction, so somebody can fix it.";
 
 /// How [`Waiting::look_again`] starts.
 pub const LOOK_AGAIN: &str = "[Before this turn ends, read once more what ";
