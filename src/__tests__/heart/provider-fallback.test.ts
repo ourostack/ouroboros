@@ -21,6 +21,7 @@ vi.mock("../../heart/sync", () => ({
 }))
 
 import {
+  chainMayRecoverSoon,
   coolDownProviderEntry,
   fallsBackOn,
   firstReadyChainIndex,
@@ -306,6 +307,7 @@ describe("provider fallback chain", () => {
     const input = { agentRoot, agentName: "a", chain: [OPUS, MINIMAX] }
     expect(firstReadyChainIndex(agentRoot, input.chain)).toBe(0)
     expect(nextReadyChainIndex(agentRoot, input.chain, 0)).toBe(1)
+    expect(chainMayRecoverSoon(agentRoot, input.chain)).toBe(true)
     await noteProviderServed({ ...input, lane: "outward", index: 0 })
     await noteProviderServed({ ...input, lane: "outward", index: 1 })
     await noteProviderChainFailed(input)

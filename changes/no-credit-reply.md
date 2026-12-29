@@ -1,0 +1,1 @@
+On Telegram, voice, MCP and A2A, when the agent's provider is out of credit or refuses its key and nothing else can answer, the agent says that asking again won't help until that's fixed. Before, it asked people to try again.

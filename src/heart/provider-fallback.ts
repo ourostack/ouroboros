@@ -203,6 +203,19 @@ function activeCooldown(db: SqliteDatabase, entry: ProviderChainEntry, now: numb
   return failure && failure.until > now ? failure : undefined
 }
 
+/** Credit and keys wait on a person; a throttle, an outage or the network passes by itself. */
+export function waitsOnAPerson(classification: ProviderErrorClassification): boolean {
+  return classification === "usage-limit" || classification === "auth-failure"
+}
+
+/** Whether an entry is benched for something that passes by itself, so asking again soon may work. */
+export function chainMayRecoverSoon(agentRoot: string, chain: readonly ProviderChainEntry[], now: number = Date.now()): boolean {
+  return withFallbackState(agentRoot, (db) => chain.some((entry) => {
+    const cooldown = activeCooldown(db, entry, now)
+    return cooldown !== undefined && !waitsOnAPerson(cooldown.classification)
+  })) ?? true
+}
+
 /** The entry a turn starts on: the first one not cooling down, else the primary (a probe beats giving up). */
 export function firstReadyChainIndex(agentRoot: string, chain: readonly ProviderChainEntry[], now: number = Date.now()): number {
   return nextReadyChainIndex(agentRoot, chain, -1, now) ?? 0
