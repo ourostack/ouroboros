@@ -112,9 +112,11 @@ import type { ProviderLane } from "./provider-lanes";
 import {
   coolDownProviderEntry,
   fallsBackOn,
+  chainMayRecoverSoon,
   firstReadyChainIndex,
   nextReadyChainIndex,
   noteProviderChainFailed,
+  waitsOnAPerson,
   noteProviderServed,
   providerFallbackChain,
   type ProviderChainEntry,
@@ -1758,7 +1760,7 @@ function buildAuthFailureGuidance(provider: ProviderId, model: string, agentName
   return lines.join("\n")
 }
 
-type RunAgentResult = { usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification; endedAtStepLimitWithProgress?: boolean }
+type RunAgentResult = { usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification; askingAgainWontHelp?: boolean; endedAtStepLimitWithProgress?: boolean }
 
 /** The window in estimated tokens: the budget counts characters ÷ 4, so shrink it by what the provider measured those to be worth. */
 function budgetWindow(model: string): number {
@@ -1887,9 +1889,12 @@ async function runCountedTurn(
   const rebuildCurrentRuntime = (): Promise<ProviderRuntime> => chainIndex === 0
     ? getProviderRuntime(facing, owner)
     : getChainEntryRuntime(fallbackChain[chainIndex], owner);
+  // Read before the turn: a bench that ends while it runs still means the next ask may work.
+  let providerMayRecoverSoon = fallbackChain.length > 0 && chainMayRecoverSoon(fallbackRoot(), fallbackChain);
   const fallBackAfterTerminalError = async (error: Error, classification: ProviderErrorClassification): Promise<boolean> => {
     if (fallbackChain.length === 0 || !fallsBackOn(classification)) return false;
     coolDownProviderEntry(fallbackRoot(), fallbackChain[chainIndex], classification, error);
+    if (!waitsOnAPerson(classification)) providerMayRecoverSoon = true;
     const from = chainIndex;
     if (!await switchToChainEntry(from, nextReadyChainIndex(fallbackRoot(), fallbackChain, from), { classification, error })) return false;
     providerRuntime.resetTurnState(messages);
@@ -3996,6 +4001,7 @@ async function runCountedTurn(
     message: "runAgent turn completed",
     meta: { done, sawPonder, sawQuerySession, sawBridgeManage },
   });
+  const askingAgainWontHelp = terminalErrorClassification !== undefined && waitsOnAPerson(terminalErrorClassification) && !providerMayRecoverSoon
   const endedAtStepLimitWithProgress = stepBudgetExhaustedWithProgress && (outcome === "settled" || outcome === "rested");
   return {
     usage: lastUsage,
@@ -4003,6 +4009,7 @@ async function runCountedTurn(
     completion,
     ...(suspension ? { suspension } : {}),
     ...(terminalError ? { error: terminalError, errorClassification: terminalErrorClassification } : {}),
+    ...(askingAgainWontHelp ? { askingAgainWontHelp } : {}),
     ...(endedAtStepLimitWithProgress ? { endedAtStepLimitWithProgress: true } : {}),
   };
 }
