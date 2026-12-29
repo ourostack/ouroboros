@@ -1249,6 +1249,7 @@ impl<'a> Labels<'a> {
 mod tests {
     use super::*;
     use crate::hands::tools::DaemonTools;
+    use crate::proprioception::related::Shelf;
     use ouro_core::{ManualClock, ToolCall, ToolContext, ToolExecutor, Trust};
     use serde_json::json;
     use std::sync::Arc;
@@ -1425,7 +1426,7 @@ mod tests {
             )
             .unwrap();
         }
-        let desk = Desk::seen_by(&view, now).unwrap();
+        let desk = Desk::seen_by(&view, now, &Shelf::default()).unwrap();
         // A second scan would lose every card. Reading every old lane would hit bad history.
         std::fs::rename(root.path().join("desk"), root.path().join("gone")).unwrap();
         let payload = json!({"session": "unrelated", "message": "hi"});

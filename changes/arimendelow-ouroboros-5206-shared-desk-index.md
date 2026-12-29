@@ -1,0 +1,1 @@
+Replies should start sooner when an agent with a big desk is busy, because its running turns now share one index of the desk's cards instead of each building and keeping its own. A card is parsed again only when its words changed, and what a turn is shown is the same as before.

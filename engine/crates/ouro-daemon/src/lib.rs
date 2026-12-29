@@ -47,7 +47,7 @@ use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
-use crate::proprioception::related::{Desk, Topic};
+use crate::proprioception::related::{Desk, Shelf, Topic};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
@@ -1095,6 +1095,8 @@ pub struct Daemon {
     observe_commands: AtomicBool,
     /// The later releases of the lanes' models their providers last listed ([Self::check_for_newer_models]).
     newer_models: Mutex<Vec<models::Newer>>,
+    /// The desk's cards, parsed once for all the turns that look through them.
+    shelf: Shelf,
 }
 
 pub(crate) use ouro_arc::session_file_stem as sanitize;
@@ -2478,6 +2480,7 @@ impl Daemon {
             #[cfg(windows)]
             observe_commands: AtomicBool::new(false),
             newer_models: Mutex::default(),
+            shelf: Shelf::default(),
         })
     }
 
@@ -7034,7 +7037,7 @@ impl Daemon {
         let now_ms = self.clock.now_ms();
         // The board and the topic lookup share one reading of the desk for the whole turn.
         let desk = (!private_notice && req.transport.as_deref() != Some("subagent"))
-            .then(|| Desk::seen_by(&view, now_ms))
+            .then(|| Desk::seen_by(&view, now_ms, &self.shelf))
             .flatten();
         let view = view.for_board(req);
         // List the turn before it reads the board, so a named lane sees the
@@ -7974,7 +7977,7 @@ impl Daemon {
                 }
             }
         };
-        let desk = Desk::seen_by(&view, self.clock.now_ms());
+        let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
         let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
@@ -8276,6 +8279,52 @@ mod approval_durability_tests {
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "Truthful and reversible.").unwrap();
         root
+    }
+
+    #[test]
+    fn a_later_turn_parses_only_the_cards_that_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let log = |slug: &str, text: &str| {
+            let card = root.join("desk/site").join(slug);
+            std::fs::create_dir_all(&card).unwrap();
+            let task = format!("---\ntitle: {slug}\nstatus: processing\n---\nbody\n");
+            std::fs::write(card.join("task.md"), task).unwrap();
+            std::fs::write(card.join("log.md"), text).unwrap();
+        };
+        log(
+            "harbour",
+            "- The harbour ferry leaves from the north quay.\n",
+        );
+        log("orchard", "- The plums are ripe by late August.\n");
+        let daemon = Daemon::open(&root).unwrap();
+        let ask = |session: &str| {
+            let model = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+                Ok(vec![
+                    ModelEvent::TextDelta("ok".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }));
+            let mut req =
+                TurnRequest::new(session, "Which quay does the harbour ferry leave from?");
+            req.trust = Trust::Family;
+            daemon.run_turn(&req, &model).unwrap();
+            let parsed = daemon.shelf.parsed.load(Ordering::SeqCst);
+            (parsed, serde_json::to_string(&model.requests()[0]).unwrap())
+        };
+        let (parsed, prompt) = ask("one");
+        assert_eq!(parsed, 2);
+        assert!(prompt.contains("leaves from the north quay"), "{prompt}");
+        let (parsed, prompt) = ask("two");
+        assert_eq!(parsed, 2);
+        assert!(prompt.contains("leaves from the north quay"), "{prompt}");
+        log(
+            "harbour",
+            "- The harbour ferry leaves from the south quay.\n",
+        );
+        let (parsed, prompt) = ask("three");
+        assert_eq!(parsed, 3);
+        assert!(prompt.contains("leaves from the south quay"), "{prompt}");
     }
 
     #[test]
