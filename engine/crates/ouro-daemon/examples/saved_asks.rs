@@ -11,15 +11,16 @@ use ouro_core::exec::SystemClock;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    Trust,
 };
 use ouro_daemon::{Daemon, MemoryTools, TurnRequest, build_sense_host, ensure_sense_token};
 use ouro_mind::{LaneName, prompt::turn_context_of};
 use ouro_sense_host::host::Host;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, ContentBlock as SenseBlock, DeliveryReceipt, InboundParams, NullSink,
-    OutboundParams, RpcError, SenseClient, SenseHandler,
+    Capabilities, ClientConfig, ContentBlock as SenseBlock, DeliveryReceipt, InboundParams,
+    NullSink, OutboundParams, RpcError, SenseClient, SenseHandler,
 };
 use serde_json::{Value, json};
 use std::process::ExitCode;
@@ -151,15 +152,17 @@ impl ModelExecutor for Handoff {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         if !self.checked.load(Ordering::SeqCst) {
-            let board = req
+            let quote = format!("Nora asked: \"{}\"", self.words);
+            let saw_ask = req
                 .messages
                 .iter()
-                .rev()
-                .find_map(turn_context_of)
-                .unwrap_or_default();
-            let quote = format!("Nora asked: \"{}\"", self.words);
-            if !board.contains(&quote) || !req.tools.iter().any(|t| t.name == "build_features") {
-                return Err(ModelError::Invalid("missing ask or shop at handoff".into()));
+                .filter_map(turn_context_of)
+                .any(|board| board.contains(&quote));
+            let shop = req.tools.iter().any(|t| t.name == "build_features");
+            if !saw_ask || !shop {
+                return Err(ModelError::Invalid(format!(
+                    "handoff prerequisites failed: saved ask visible={saw_ask}, shop offered={shop}"
+                )));
             }
             self.checked.store(true, Ordering::SeqCst);
         }
@@ -227,11 +230,9 @@ impl ModelExecutor for Probe {
                 )),
                 "",
             ),
-            Ending::Refusal => {
-                Box::new(std::iter::once(Ok(ModelEvent::Stop(StopReason::Other(
-                    "refusal".into(),
-                ))))) as ModelStream
-            }
+            Ending::Refusal => Box::new(std::iter::once(Ok(ModelEvent::Stop(StopReason::Other(
+                "refusal".into(),
+            ))))) as ModelStream,
             Ending::Answer => stream(None, ANSWER),
             Ending::BlankThenAnswer if step == 1 => stream(None, ""),
             Ending::BlankThenAnswer => stream(None, ANSWER),
@@ -635,7 +636,8 @@ fn main() -> ExitCode {
                     )
                 }) && (row.cells[0] != "none"
                     || row.cells[3] != expected
-                    || serde_json::from_str::<Value>(&row.cells[5]).map_err(|e| e.to_string())?["model_steps"] != 2)
+                    || serde_json::from_str::<Value>(&row.cells[5]).map_err(|e| e.to_string())?["model_steps"]
+                        != 2)
                 {
                     table.wrong(format!("the {expected} path was not distinguished"));
                 }
@@ -666,7 +668,8 @@ fn main() -> ExitCode {
                     || (expected && row.cells[6] != ANSWER))
                 {
                     table.wrong(
-                        "the synthetic recipient did not receive exactly the expected answer".into(),
+                        "the synthetic recipient did not receive exactly the expected answer"
+                            .into(),
                     );
                 }
             }

@@ -242,7 +242,10 @@ impl Ask {
             });
         }
         if self.request().is_some()
-            && self.decisions.last().is_some_and(|d| d.state == State::Talking)
+            && self
+                .decisions
+                .last()
+                .is_some_and(|d| d.state == State::Talking)
         {
             line.push_str(
                 "; Answer the question or talk it through; don't start the proposed work.",

@@ -102,7 +102,8 @@ fn an_idea_being_talked_through_says_so_to_the_next_strand() {
     let board = c.next_turn();
     assert!(
         board.contains("still talking: proposal only; no go to start work")
-            && board.contains("Answer the question or talk it through; don't start the proposed work.")
+            && board
+                .contains("Answer the question or talk it through; don't start the proposed work.")
             && board.contains("shorter queues"),
         "{board}"
     );
