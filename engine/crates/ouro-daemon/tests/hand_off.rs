@@ -12,6 +12,7 @@ use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
@@ -296,10 +297,13 @@ fn one_that_goes_quiet_wakes_it() {
     assert!(sent.iter().any(|t| t.contains("Here at last.")));
 }
 
+const VAULT_VALUE: &str = "two\nlines \"quoted\"";
+
 /// What the asker is told of a job that goes quiet with `history` as its saved history, by its own
-/// turn or by `an_earlier` one.
-fn told_of_quiet(history: &[Message], an_earlier: bool) -> String {
+/// turn or by an earlier one that was noticed `before_ms` before its own began.
+fn told_of_quiet(history: &[Message], before_ms: Option<u64>) -> String {
     let w = world(model(|_, _| Ok(say("Not run here."))));
+    w.daemon.redactor().add_vault_value(VAULT_VALUE);
     let id = w.hand_off(&comparison()).remove(0);
     let scan = || {
         w.clock.advance(1_000);
@@ -313,7 +317,7 @@ fn told_of_quiet(history: &[Message], an_earlier: bool) -> String {
         let claimed = arc.claim_due_scheduled_task(w.clock.now_ms(), "test", true, &[]);
         assert_eq!(claimed.unwrap().unwrap().task.id, id);
     };
-    if !an_earlier {
+    if before_ms.is_none() {
         claim();
     }
     let saved = serde_json::to_string(history).unwrap();
@@ -321,8 +325,8 @@ fn told_of_quiet(history: &[Message], an_earlier: bool) -> String {
     let put = arc.put_session_history_blob_cas(&session, &saved, 0);
     assert!(put.unwrap().is_some());
     scan();
-    if an_earlier {
-        w.clock.advance(1_000);
+    if let Some(ms) = before_ms {
+        w.clock.advance(ms);
         claim();
     }
     w.clock.advance(16 * MINUTE);
@@ -346,7 +350,7 @@ fn a_quiet_one_names_the_call_it_is_in() {
                 shell("b", "sleep 591; grep -c done batch.log"),
             ]),
         ],
-        false,
+        None,
     );
     assert!(
         told.contains("`shell`: sleep 591; grep -c done batch.log"),
@@ -375,7 +379,7 @@ fn a_quiet_one_lists_its_open_calls_short_and_without_secrets() {
             ]),
             Message::user(vec![ContentBlock::tool_result("a", "", false)]),
         ],
-        false,
+        None,
     );
     assert!(told.contains("`shell`: curl"), "{told}");
     assert!(told.contains("`read_file`: fares/b.csv"), "{told}");
@@ -393,7 +397,7 @@ fn a_quiet_one_with_no_open_call_waits_for_the_model() {
             Message::assistant(vec![shell("a", "ls fares")]),
             Message::user(vec![ContentBlock::tool_result("a", "a.csv", false)]),
         ],
-        false,
+        None,
     );
     assert!(told.contains("waiting for the model"), "{told}");
     assert!(!told.contains("ls fares"), "{told}");
@@ -405,9 +409,58 @@ fn a_call_of_a_turn_that_died_is_not_what_the_next_one_is_in() {
         Message::user_text("Compare the trams."),
         Message::assistant(vec![shell("a", "sleep 591")]),
     ];
-    let told = told_of_quiet(&died, true);
-    assert!(told.contains("waiting for the model"), "{told}");
-    assert!(!told.contains("sleep 591"), "{told}");
+    for before_ms in [1_000, 0] {
+        let told = told_of_quiet(&died, Some(before_ms));
+        assert!(told.contains("waiting for the model"), "{told}");
+        assert!(!told.contains("sleep 591"), "{told}");
+    }
+}
+
+#[test]
+fn a_quiet_ones_calls_hide_secrets_known_by_their_key_or_the_vault() {
+    let key = "aB3/".repeat(10);
+    let told = told_of_quiet(
+        &[
+            Message::user_text("Compare the trams."),
+            Message::assistant(vec![
+                ContentBlock::tool_use("a", "sign_in", json!({"aws_secret_access_key": key})),
+                ContentBlock::tool_use("b", "fill_in", json!({"fields": [VAULT_VALUE]})),
+            ]),
+        ],
+        None,
+    );
+    assert!(told.contains("`sign_in`"), "{told}");
+    assert!(told.contains("`fill_in`"), "{told}");
+    assert!(!told.contains(&key[..12]), "{told}");
+    assert!(!told.contains("quoted"), "{told}");
+}
+
+#[test]
+fn a_retry_that_goes_quiet_is_not_said_to_be_still_to_come() {
+    let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>)>::new());
+    let seen = Arc::clone(&running);
+    let tries = AtomicUsize::new(0);
+    let w = world(model(move |_, _| {
+        if tries.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(ModelError::Invalid("the tram site is down".into()));
+        }
+        let (daemon, clock) = seen.get().unwrap();
+        clock.advance(16 * MINUTE);
+        assert_eq!(scan(daemon, clock.now_ms()).fired.len(), 1);
+        Ok(say("Here at last."))
+    }));
+    let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock)));
+    w.hand_off(&comparison());
+    for _ in 0..3 {
+        w.settle();
+        w.clock.advance(6 * MINUTE);
+    }
+    let sent = w.sent();
+    let quiet = sent.iter().find(|t| t.contains("gone quiet"));
+    let quiet = quiet.unwrap_or_else(|| panic!("{sent:#?}"));
+    assert!(quiet.contains("the tram site is down"), "{quiet}");
+    assert!(quiet.contains("waiting for the model"), "{quiet}");
+    assert!(!quiet.contains("will be tried again"), "{quiet}");
 }
 
 #[test]
