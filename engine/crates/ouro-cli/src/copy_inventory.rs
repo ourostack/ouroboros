@@ -528,7 +528,7 @@ pub(crate) fn stopped(root: &Path, pid: Option<u32>, now: u64) -> io::Result<Sto
 }
 
 /// Whether a daemon may still run as `pid`, which another program can have by now.
-fn may_run(pid: u32) -> bool {
+pub(crate) fn may_run(pid: u32) -> bool {
     let program = || launchd::system("ps", &["-p", &pid.to_string(), "-o", "comm="]);
     ouro_core::turn::is_os_pid_alive(pid)
         && (cfg!(windows)
