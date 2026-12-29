@@ -362,6 +362,11 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
             Trust::Stranger
         );
     }
+    // Shut out on any of a caller's files stays out, also when the agent placed the call.
+    assert_eq!(
+        trust("voice", "voice_pstn", "+15550100666", admitted(), true),
+        Trust::Stranger
+    );
     // What the agent is told of the rule changes with it: a vouch lets colleagues in on Teams.
     let told = |vouches| let_in("teams", vouches).contains("colleagues");
     for vouches in [true, false] {

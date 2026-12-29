@@ -207,7 +207,7 @@ pub fn shared_senders(a: &FriendRecord, b: &FriendRecord) -> BTreeSet<String> {
             }
             let own = id.provider.as_str();
             for channel in CHANNELS.into_iter().chain([own]) {
-                let calls = channel.starts_with("voice");
+                let calls = matches!(channel, "voice" | "voice_pstn");
                 let also: &[&str] = if calls { &CALLER } else { &[] };
                 if matches(id, channel, id)
                     && (to.external_ids.iter())

@@ -94,11 +94,14 @@ pub fn bind_inbound(
         sender.friend_trust = sender.friend_trust.min(gives);
     }
     sender.effective = effective_trust(sender.friend_trust, sender.ceiling);
+    let shut_out = directory
+        .lookup_in_tenant(&p.transport, from, tenant)
+        .iter()
+        .chain(&numbers)
+        .any(|f| f.revoked());
     let caller_known = !numbers.is_empty() && numbers.into_iter().all(known);
     if sender.friend_trust == Trust::Stranger
-        && !directory
-            .lookup_in_tenant(&p.transport, from, tenant)
-            .is_some_and(|f| f.revoked())
+        && !shut_out
         && (says("admitted") || says("peer") || caller_known || vouched())
     {
         sender.friend_trust = Trust::Acquaintance;
