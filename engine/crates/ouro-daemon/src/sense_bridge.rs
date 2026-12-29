@@ -35,7 +35,7 @@ pub use ouro_sense_host::media::{MediaPolicy, brings_files};
 pub use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{HELD_BACK, Handed, IN_DOUBT, IN_DOUBT_AGAIN, LEFT_OUT_AGAIN};
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, FrictionNote, Hears, Omission, OmissionBatcher, ReplyTo,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, Hears, NewerMessage, Omission, OmissionBatcher, ReplyTo,
     ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Unplaced, Wrote,
 };
 pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
@@ -1114,7 +1114,7 @@ impl TurnRunner for DaemonTurnRunner {
         conversation_id: &str,
         handed: &Handed<'_>,
         trust: Trust,
-        since: &[Wrote],
+        since: &[NewerMessage],
     ) -> Result<(), String> {
         let quoted = |text: &str| format!("> {}", text.trim().replace('\n', "\n> "));
         let abroad = at_home(handed.from).is_some();
@@ -1206,7 +1206,7 @@ impl TurnRunner for DaemonTurnRunner {
 const SINCE_LIMIT: usize = 8_000;
 
 /// What people wrote since, the newest whole as far as it fits, and what was left out.
-fn newest(since: &[Wrote]) -> String {
+fn newest(since: &[NewerMessage]) -> String {
     let (mut left, mut shown, mut cut) = (SINCE_LIMIT, Vec::new(), false);
     for w in since.iter().rev() {
         let text: String = w.text.trim().chars().take(left).collect();

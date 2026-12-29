@@ -2053,6 +2053,35 @@ fn a_job_told_more_before_its_result_was_heard_hands_the_result_over_then() {
     assert_eq!(heard.matches("Tram A it is.").count(), 1, "{heard}");
 }
 
+/// A message the job sent comes back unsent, to a turn in the job's session that isn't the job's.
+#[test]
+fn what_a_job_is_told_waits_for_its_own_turn() {
+    let w = world(model(|_, _| Ok(say("Tram A it is."))));
+    let [id] = &w.hand_off(&comparison())[..] else {
+        panic!("one job expected");
+    };
+    w.settle();
+    let more = "And tram C?";
+    w.say(id, more);
+    let heard = || {
+        let last = w.model.requests().pop().unwrap();
+        serde_json::to_string(&last.messages).unwrap()
+    };
+    let mut back = TurnRequest::new(&format!("scheduled:{id}"), "A message was not sent.");
+    back.trust = Trust::Family;
+    back.transport = Some("scheduler".into());
+    back.inbound_key = Some("scheduled:moved-on-1:1".into());
+    let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+    w.daemon.run_turn_arc(&back, model).unwrap();
+    assert!(heard().contains("A message was not sent."), "{}", heard());
+    assert!(!heard().contains(more), "{}", heard());
+    let before = w.model.requests().len();
+    w.settle();
+    let after = w.model.requests().split_off(before);
+    let told = |r: &ModelRequest| serde_json::to_string(&r.messages).unwrap().contains(more);
+    assert!(after.iter().any(told), "the job never read it");
+}
+
 /// Older versions told the agent to put `Promise-Step` lines in a job. They are ordinary text now.
 #[test]
 fn a_job_with_an_older_versions_promise_step_line_runs_and_reports_as_any_other() {

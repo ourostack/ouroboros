@@ -30,7 +30,7 @@ use crate::outage_replay::{Booking, Look, Replays};
 use crate::outside;
 use crate::relay::{self, HELD_BACK, HELD_END, HELD_TOLD, Handed, Relayed};
 use crate::runner::{
-    ApprovalDecision, ApprovalPrompt, FrictionNote, Hears, Omission, ReplyTo, ResumeReply,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, Hears, NewerMessage, Omission, ReplyTo, ResumeReply,
     TurnReply, TurnRequest, TurnRunner, Unplaced, Wrote, is_already_claimed_approval_reply,
 };
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
@@ -3836,7 +3836,8 @@ impl Host {
         // steps that still ask it to say them. So may the next try at a message whose reply was
         // refused. Judge once that is over, however long it takes.
         if elsewhere == Say::Wait
-            || says(&sent("j.status = 'attempted'"))
+            || own_is(SideEffectStatus::Attempted)
+            || says(&trying)
             || turn.as_ref().is_some_and(tries_again)
         {
             let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
@@ -4160,7 +4161,7 @@ impl Host {
     /// What people have written in the chat since the handed message `p` was journaled as `row`, oldest
     /// first. A reaction, a control phrase and what the host itself journals again say nothing new.
     /// One that can't be read counts: the chat has moved on all the same.
-    fn written_since(&self, row: &str, p: &InboundParams) -> Result<Vec<Wrote>, String> {
+    fn written_since(&self, row: &str, p: &InboundParams) -> Result<Vec<NewerMessage>, String> {
         let store = &self.inner.store;
         let unread = |e| format!("could not read what was written there since: {e}");
         let since = format!(
@@ -4186,8 +4187,8 @@ impl Host {
                        WHERE idempotency_key = ?1";
             let params = store.find_payload(one, &[key]).map_err(unread)?;
             match params.map(serde_json::from_value::<InboundParams>) {
-                Some(Ok(p)) => wrote.extend(self.wrote(&p)),
-                _ => wrote.push(Wrote {
+                Some(Ok(p)) => wrote.extend(self.newer_message(&p)),
+                _ => wrote.push(NewerMessage {
                     who: "someone".into(),
                     text: "[a message that can't be read]".into(),
                 }),
@@ -4197,7 +4198,7 @@ impl Host {
     }
 
     /// What the message `p` says and who wrote it, unless it says nothing to the agent.
-    fn wrote(&self, p: &InboundParams) -> Option<Wrote> {
+    fn newer_message(&self, p: &InboundParams) -> Option<NewerMessage> {
         if p.transport_meta.get(LATE_FILE_META).is_some() {
             return None;
         }
@@ -4218,7 +4219,7 @@ impl Host {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "someone else".into());
         let text = [words, files].join("\n").trim().to_string();
-        Some(Wrote { who, text })
+        Some(NewerMessage { who, text })
     }
 
     /// Ends the handed message `id` for the turn running in `session`, which has read it: it never

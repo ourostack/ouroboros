@@ -625,7 +625,7 @@ impl TurnRunner for FnRunner {
         _: &str,
         handed: &ouro_sense_host::relay::Handed<'_>,
         trust: Trust,
-        since: &[ouro_sense_host::runner::Wrote],
+        since: &[ouro_sense_host::runner::NewerMessage],
     ) -> Result<(), String> {
         if self.cant_wake.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("not now".into());

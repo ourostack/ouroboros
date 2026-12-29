@@ -413,7 +413,7 @@ pub struct Hears {
 
 /// A message someone wrote in a chat, and what the agent calls them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Wrote {
+pub struct NewerMessage {
     pub who: String,
     pub text: String,
 }
@@ -653,7 +653,7 @@ pub trait TurnRunner: Send + Sync {
         _conversation_id: &str,
         _handed: &Handed<'_>,
         _trust: Trust,
-        _since: &[Wrote],
+        _since: &[NewerMessage],
     ) -> Result<(), String> {
         Err("this runner has no agent to wake".into())
     }

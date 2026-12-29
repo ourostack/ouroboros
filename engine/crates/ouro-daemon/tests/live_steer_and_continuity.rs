@@ -170,6 +170,9 @@ impl ToolExecutor for TripTools {
             ToolDescriptor::new("book", "book an option", json!({"type": "object"}))
                 .with_effect(Effect::Consequential, false)
                 .in_chat(),
+            // Work, which a chat's turn hands off.
+            ToolDescriptor::new("build", "build a trip site", json!({"type": "object"}))
+                .with_effect(Effect::Consequential, false),
             ToolDescriptor::new("pay", "pay for an option", json!({"type": "object"}))
                 .with_effect(Effect::Consequential, true)
                 .in_chat(),

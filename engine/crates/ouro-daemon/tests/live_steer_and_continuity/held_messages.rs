@@ -343,6 +343,35 @@ fn a_message_from_another_machine_is_judged_here() {
     assert!(own.unwrap().unwrap().contains(ANSWER));
 }
 
+/// Its turn runs in its writer's session. In a chat that turn does no work either, or whoever
+/// writes there next would wait for it.
+#[test]
+fn a_message_back_in_a_chat_leaves_the_work_to_jobs() {
+    for (from, works) in [("imessage:chat-iris", false), ("cli", true)] {
+        let held = Held::busy(vec![Ok(says("It no longer matters."))]);
+        let writer = held.w.daemon.canonical_session(from);
+        let handed = Handed {
+            from: &writer,
+            text: ASK,
+            in_reply_to: None,
+            key: "train",
+        };
+        let relayed = (held.w.host).relay("imessage", SAM_CHAT, &handed, Trust::Family);
+        assert_eq!(relayed, Ok(Relayed::Handed));
+        held.sam_writes("answer", ANSWER);
+        held.sam_is_free();
+        held.tick();
+        assert_eq!(held.tasks()[0].session(), writer);
+        let requests = held.w.model.requests();
+        let has_it = |m: &Message| own_words(m).contains(BACK);
+        let back = requests.iter().find(|r| r.messages.iter().any(has_it));
+        let tools = &back.expect("a turn has it back").tools;
+        let holds = |name: &str| tools.iter().any(|tool| tool.name == name);
+        assert!(holds("send_message") && holds("hand_off"), "{from}");
+        assert_eq!(holds("build"), works, "{from}");
+    }
+}
+
 /// People can write more than a turn should be given: it is shown the newest, and told so.
 #[test]
 fn a_returned_message_shows_only_the_newest_of_very_much() {

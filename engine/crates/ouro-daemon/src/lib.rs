@@ -371,7 +371,17 @@ const HANDS_OFF_ITS_OWN: &str = "What you want changed in yourself goes the same
 /// Whether the turn for `req` hands work off. `hand_off` needs a friend, so a turn with less trust
 /// keeps the few tools it has.
 fn hands_off(req: &TurnRequest) -> bool {
-    HANDS_OFF_IN.contains(&turn_sense(req)) && req.trust >= Trust::Friend
+    // A message that comes back to a chat runs its turn in that chat's session.
+    let sense = match turn_sense(req) {
+        "scheduler" => session_sense(req),
+        sense => sense,
+    };
+    HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend
+}
+
+/// The sense of the chat whose session the turn for `req` runs in.
+fn session_sense(req: &TurnRequest) -> &str {
+    req.session.split(':').next().unwrap_or_default()
 }
 
 /// The Family member `req` is from when nobody else reads that chat. What the desk's cards have of
