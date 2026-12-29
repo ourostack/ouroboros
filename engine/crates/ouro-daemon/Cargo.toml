@@ -47,6 +47,7 @@ control-ureq = { version = "3.6.1", package = "ureq", default-features = false }
 uds_windows.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 ouro-daemon = { path = ".", features = ["test-telemetry"] }
 ouro-vault = { workspace = true, features = ["stand-in"] }
 rusqlite.workspace = true
@@ -64,3 +65,7 @@ workspace = true
 [[test]]
 name = "ouro-daemon"
 path = "tests/main.rs"
+
+[[example]]
+name = "view_image"
+test = true

@@ -791,6 +791,20 @@ fn subagent_spawner_wires_around_the_base_tools_without_a_cycle() {
 }
 
 #[test]
+fn view_image_rejects_a_damaged_body_without_attaching_it() {
+    let workspace = tempfile::tempdir().unwrap();
+    let vision = ouro_hands::VisionTools::new(workspace.path());
+    let path = workspace.path().join("first.jpg");
+    image::RgbImage::new(32, 32).save(&path).unwrap();
+    let mut damaged = std::fs::read(&path).unwrap();
+    damaged[200..].fill(0x55);
+    std::fs::write(&path, damaged).unwrap();
+    let bad = run(&vision, "view_image", json!({"path": "first.jpg"}));
+    assert!(bad.is_error && bad.media.is_empty(), "{}", bad.content);
+    assert!(bad.content.contains("decode") && bad.content.contains("first.jpg"));
+}
+
+#[test]
 fn view_image_validates_formats_magic_bytes_confinement_and_size_cap() {
     use ouro_hands::VisionTools;
     use ouro_hands::vision::MAX_IMAGE_BYTES;
@@ -799,26 +813,28 @@ fn view_image_validates_formats_magic_bytes_confinement_and_size_cap() {
     let outside = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(workspace.path().join("shots")).unwrap();
 
-    let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
-    let jpg_bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F'];
-    let gif_bytes = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
-    let webp_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00".to_vec();
-
-    std::fs::write(workspace.path().join("shots/ui.png"), &png_bytes).unwrap();
-    std::fs::write(workspace.path().join("shots/photo.jpg"), &jpg_bytes).unwrap();
-    std::fs::write(workspace.path().join("shots/anim.gif"), &gif_bytes).unwrap();
-    std::fs::write(workspace.path().join("shots/diagram.webp"), &webp_bytes).unwrap();
-    std::fs::write(workspace.path().join("shots/no_ext"), &png_bytes).unwrap();
+    let pixel = image::RgbImage::new(1, 1);
+    for file in ["ui.png", "photo.jpg", "anim.gif", "diagram.webp"] {
+        pixel
+            .save(workspace.path().join("shots").join(file))
+            .unwrap();
+    }
+    let png = workspace.path().join("shots/ui.png");
+    std::fs::copy(&png, workspace.path().join("shots/no_ext")).unwrap();
     std::fs::write(workspace.path().join("shots/empty.png"), b"").unwrap();
     std::fs::write(workspace.path().join("shots/fake.png"), b"not an image").unwrap();
-    std::fs::write(workspace.path().join("shots/mismatch.png"), &jpg_bytes).unwrap();
+    std::fs::copy(
+        workspace.path().join("shots/photo.jpg"),
+        workspace.path().join("shots/mismatch.png"),
+    )
+    .unwrap();
 
     let mut huge = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     huge.resize((MAX_IMAGE_BYTES + 1) as usize, 0);
     std::fs::write(workspace.path().join("shots/huge.png"), &huge).unwrap();
 
     let outside_png = outside.path().join("secret.png");
-    std::fs::write(&outside_png, &png_bytes).unwrap();
+    std::fs::copy(&png, &outside_png).unwrap();
 
     let vision = VisionTools::new(workspace.path());
 

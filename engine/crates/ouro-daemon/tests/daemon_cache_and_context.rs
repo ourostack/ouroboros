@@ -1158,9 +1158,12 @@ impl ToolExecutor for ScreenshotTool {
     }
 
     fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         let n = call.input["n"].as_u64().unwrap() as usize;
         let first = n < SCREENSHOTS;
+        let mut png = Vec::new();
+        image::RgbImage::new(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
         png.resize(if first { SCREENSHOT_BYTES } else { self.last }, n as u8);
         let url = format!("data:image/png;base64,{}", STANDARD.encode(png));
         ToolOutcome::ok_with_media(
@@ -1259,7 +1262,11 @@ fn screenshots_that_outgrow_a_request_leave_it_oldest_first_and_can_be_seen_agai
         let path = note.split('`').nth(1).unwrap_or_else(|| panic!("{note}"));
         assert!(note.contains("view_image"), "{note}");
         let png = std::fs::read(path).unwrap();
-        assert_eq!(usize::from(png[8]), i, "the oldest screenshots leave first");
+        assert_eq!(
+            usize::from(*png.last().unwrap()),
+            i,
+            "the oldest screenshots leave first"
+        );
         let look = ToolCall {
             id: "look".into(),
             name: "view_image".into(),
