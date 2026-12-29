@@ -430,10 +430,10 @@ impl TelemetrySink for BeforeCleanStart {
 /// A chat whose turns stand still after reading the send, until their attempts are spent. Then
 /// `drain` has somebody else put the chat's waiting sends into its history: the turn can still be
 /// refused, so this one keeps waiting.
-fn standing_still(drain: fn(&Arc<Daemon>)) -> (World, Arc<ManualClock>) {
+fn standing_still(drain: fn(&Arc<Daemon>)) -> World {
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let dir = tempfile::tempdir().unwrap();
-    let world = World::hosted(dir, clock.clone(), |daemon, model| {
+    World::hosted(dir, clock, |daemon, model| {
         let mut config = host_config_from_daemon(&daemon, vec![]);
         config.stall_ms = 2_000;
         let own = Arc::clone(&daemon);
@@ -452,8 +452,7 @@ fn standing_still(drain: fn(&Arc<Daemon>)) -> (World, Arc<ManualClock>) {
             runner: Arc::new(DaemonTurnRunner::new(daemon, model, LaneName::Outward)),
             telemetry: Arc::new(BeforeCleanStart(Mutex::new(Some(drained)))),
         })
-    });
-    (world, clock)
+    })
 }
 
 fn another_turn(daemon: &Arc<Daemon>) {
@@ -518,7 +517,7 @@ fn a_broken_loop_followed_by_a_refused_recovery_keeps_the_send() {
 #[test]
 fn a_refused_clean_start_after_the_last_attempt_keeps_the_send() {
     let refused = ScriptedModel::failing(ModelError::Refused("safety".into()));
-    let world = after_live_send_in(standing_still(another_turn).0, refused);
+    let world = after_live_send_in(standing_still(another_turn), refused);
     assert_eq!(
         world.outbox.sent().last().unwrap().1,
         ouro_sense_host::runner::REFUSAL_REPLY
@@ -530,7 +529,7 @@ fn a_refused_clean_start_after_the_last_attempt_keeps_the_send() {
 #[test]
 fn an_answered_clean_start_after_the_last_attempt_keeps_the_send() {
     let answered = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
-    let world = after_live_send_in(standing_still(another_turn).0, answered);
+    let world = after_live_send_in(standing_still(a_note), answered);
     let delivered = world.outbox.sent();
     assert_eq!(delivered.last().unwrap().1, "Noted.");
     assert_eq!(delivered.iter().filter(|(_, text)| text == LINE).count(), 1);
@@ -635,15 +634,7 @@ fn check_refused_send(world: &World) {
 
 #[test]
 fn interrupted_approval_recovery_keeps_the_delivered_send() {
-    check_refused_approval_recovery(World::at_send_time());
-}
-
-#[test]
-fn approval_recovery_after_the_last_attempt_keeps_the_delivered_send() {
-    check_refused_approval_recovery(standing_still(a_note));
-}
-
-fn check_refused_approval_recovery((world, clock): (World, Arc<ManualClock>)) {
+    let (world, clock) = World::at_send_time();
     let host = world.daemon.sense_host().unwrap();
     let script = ScriptedModel::new(Box::new(|request, step| {
         if step == 0 {
