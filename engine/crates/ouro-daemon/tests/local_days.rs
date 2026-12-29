@@ -62,9 +62,13 @@ impl Home {
     }
 
     fn tool(&self, name: &str, input: &Value) -> Value {
+        self.tool_with_trust(name, input, Trust::Own)
+    }
+
+    fn tool_with_trust(&self, name: &str, input: &Value, trust: Trust) -> Value {
         self.clock.advance(1_000);
         let mut turn = TurnRequest::new("cli:owner", &format!("/tool {name} {input}"));
-        turn.trust = Trust::Own;
+        turn.trust = trust;
         self.daemon.run_turn(&turn, &SyntheticModel).unwrap();
         let saved = self
             .daemon
@@ -316,11 +320,12 @@ fn zone_provenance_on_utc() {
             );
         }
 
-        let out = home.tool(
+        let out = home.tool_with_trust(
             "set_time_zone",
             &json!({
                 "friend_id": "friend-robin", "time_zone": "America/Los_Angeles", "source": "person"
             }),
+            Trust::Family,
         );
         assert!(
             out["their_time_now"]
@@ -427,11 +432,12 @@ fn zone_provenance_on_laptop() {
         "Sat 19 Dec 7:30pm, evening (America/Los_Angeles, Robin's time; assumed from this machine"
     ), "{before}");
     file_evening(&home, "2026-12-19", "Laptop evening control.");
-    home.tool(
+    home.tool_with_trust(
         "set_time_zone",
         &json!({
             "friend_id": "friend-robin", "time_zone": "America/Los_Angeles", "source": "person"
         }),
+        Trust::Family,
     );
     let after = home.context(None);
     assert!(
