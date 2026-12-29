@@ -1,0 +1,1 @@
+When a reply got stuck and your agent started again in the same chat, a message it then sent to another agent could list work done for the newer reply. It now lists only its own. News from a job your agent handed off also reaches the newer reply, even if the stuck one ends in the meantime.

@@ -2356,6 +2356,57 @@ fn a_message_to_another_agent_says_what_its_turn_ran() {
     assert!(!world.inbound("dm", "hi").contains("[harness: before"));
 }
 
+/// The host tries a turn again on a new token. One whose answer was already saved sends that, and
+/// says what the turn ran all the same.
+#[test]
+fn a_retry_that_finds_its_answer_saved_still_says_what_ran() {
+    use ouro_sense_host::runner::{
+        ReplyTo, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Arc::new(Daemon::open(bundle(dir.path())).unwrap());
+    let runner =
+        ouro_daemon::DaemonTurnRunner::new(daemon, Arc::new(SyntheticModel), LaneName::Outward);
+    let attempt = |attempt| {
+        let said = runner.run(
+            &SenseTurnRequest {
+                session_id: format!("a2a:{PEER}"),
+                text: r#"/tool read_file {"path": "psyche/SOUL.md"}"#.into(),
+                sender: ouro_sense_host::identity::BoundSender {
+                    transport: "a2a".into(),
+                    external_id: PEER.into(),
+                    friend_id: None,
+                    display_name: None,
+                    friend_trust: Trust::Friend,
+                    ceiling: Trust::Friend,
+                    effective: Trust::Friend,
+                },
+                attempt,
+                cancel: CancelToken::new(),
+                media: Vec::new(),
+                group: None,
+                reply_to: Some(ReplyTo {
+                    sense: "a2a".into(),
+                    conversation_id: PEER.into(),
+                    message_id: None,
+                    in_reply_to: None,
+                }),
+                clean_context: false,
+                inbound_key: Some("a2a:twice".into()),
+            },
+            &mut |_| {},
+        );
+        let TurnReply::Text(said) = said else {
+            panic!("no answer: {said:?}");
+        };
+        said
+    };
+    let first = attempt(1);
+    let ran = "[harness: before this, its turn ran read_file]";
+    assert!(first.ends_with(ran), "{first}");
+    assert_eq!(attempt(2), first);
+}
+
 /// Sends one message, about the mast to its first address and about the boat to its second, then
 /// ends its turn.
 struct Reports(&'static str, &'static str);

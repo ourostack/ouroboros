@@ -1346,7 +1346,7 @@ impl DaemonTools {
         // Another agent also gets what this turn ran before it wrote; a retry, what went first.
         let ran = (self.steering.as_ref())
             .filter(|_| sense == receipts::PEERS)
-            .and_then(|steering| steering.ran(&ctx.session_id));
+            .and_then(|steering| steering.ran(&ctx.session_id, cancel));
         let earlier = host.store().get_side_effect_and_payload(&idempotency_key);
         let earlier = earlier.ok().and_then(|(_, sent)| sent);
         let tried = earlier.is_some();
