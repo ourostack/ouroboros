@@ -1707,6 +1707,48 @@ fn a_reminder_can_cover_one_step_but_delivery_does_not_finish_the_ask() {
     );
 }
 
+/// A step's words were met with less than the person had since been told to expect (#4693).
+#[test]
+fn finishing_a_middle_step_shows_what_they_were_told_about_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let words = "find a way to share photos and tidy the garage";
+    inbound(&d, "ask", OWNER_CHAT, OWNER, None, words);
+    inbound(&d, "sam", "chat-sam", SAM, None, "hi");
+    let send = |key: &str, chat: &str, text: &str| {
+        clock.advance(MIN);
+        delivered(&d, key, chat, text);
+    };
+    send("before", OWNER_CHAT, "photos are fun");
+    clock.advance(MIN);
+    let track = |input| call(&d, "planner", "track_promise", input);
+    let opened = track(json!({"action":"open", "friend":"Pat", "words":words,
+        "steps":["a way to share photos","tidy the garage","tell Pat"]}));
+    let id = opened["id"].as_str().unwrap();
+    let promised = "you'll get your own Photos album on the new screen";
+    send("album", OWNER_CHAT, promised);
+    send("other", OWNER_CHAT, "bins go out on tuesday");
+    send("sams", "chat-sam", "photos of the fair are in");
+    let step = |n: u8| {
+        track(json!({"action":"step", "id":id, "step_number":n, "note":"I can email them"}))
+    };
+
+    let ticked = step(1);
+    assert_eq!(ticked["left"], 2);
+    let told = ticked["told"]["you_told_them"].as_array().unwrap();
+    assert_eq!(told.len(), 1, "{ticked}");
+    assert_eq!(told[0]["text"], promised);
+    assert!(
+        ticked["told"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("If Pat was told")
+    );
+    assert_eq!(step(2)["told"], json!(null));
+}
+
 #[test]
 fn a_busy_board_keeps_every_gap_on_its_asks_line() {
     let dir = tempfile::tempdir().unwrap();

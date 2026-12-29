@@ -32,6 +32,9 @@ const MAX_MEMORY_TEXT_CHARS: usize = 2_000;
 const PROMISE_ACTIONS: &[&str] = &["open", "step", "link", "close"];
 /// What `told` says when the person needs no message.
 const NOT_NEEDED: &str = "not needed";
+/// Messages a finished step shows. 5: Copilot session on #4693, 2026-12-28, enough to compare
+/// with one note at a glance; guess, not measured.
+const MAX_TOLD: usize = 5;
 const MS_PER_DAY: u64 = 86_400_000;
 
 pub struct MemoryTools {
@@ -583,7 +586,7 @@ impl MemoryTools {
         let told = if open == 0 {
             self.told(&mut body, input)?
         } else {
-            Value::Null
+            self.told_about(&body, &wanted)?
         };
         self.store
             .cas_update(kind, &id, record.generation, &body)
@@ -802,11 +805,10 @@ impl MemoryTools {
     /// one they were sent since, to read together: a newer message may be about something else.
     /// Nothing for a promise to an agent or to myself.
     fn told(&self, body: &mut Value, input: &Value) -> Result<Value, String> {
-        let friends = BundleFriends::new(&self.bundle_root).records();
-        let person = friends.iter().find(|f| body["origin"]["friendId"] == f.id);
-        let Some(person) = person.filter(|f| f.kind.as_deref() != Some("agent")) else {
+        let Some(person) = self.asker(body) else {
             return Ok(Value::Null);
         };
+        let person = &person;
         let given = optional_str(input, "told")?;
         if !body["told"].is_string() {
             body["told"] = json!(false);
@@ -819,24 +821,7 @@ impl MemoryTools {
         }
         let made = body["createdAt"].as_str();
         let made = made.and_then(|at| parse_iso8601_utc_ms(at).ok());
-        // A message went to them if it went to a chat they have written in. Agents speak for
-        // people over MCP.
-        let theirs = |m: &Moment| {
-            let Some((transport, conv)) = m.session.split_once(':') else {
-                return false;
-            };
-            let chat = conv.split_once('#').map_or(conv, |(chat, _)| chat);
-            let wrote = self.store.find_message(
-                &person.id,
-                None,
-                |transport, sender, tenant| {
-                    let mut ids = person.external_ids.iter();
-                    ids.any(|e| e.matches(transport, sender, tenant))
-                },
-                |_, payload| (payload["params"]["conversation_id"] == chat).then_some(()),
-            );
-            transport != "mcp" && matches!(wrote, Ok(Some(())))
-        };
+        let theirs = |m: &Moment| self.in_their_chat(person, m);
         let since = |m: &Moment| m.kind == MomentKind::Sent && made.is_none_or(|at| m.at_ms > at);
         let named = match given {
             Some(id) => self.store.moments_named(id, None),
@@ -886,6 +871,87 @@ impl MemoryTools {
         }
         Ok(said)
     }
+
+    /// The person a promise is to. `None` for an agent or myself.
+    fn asker(&self, body: &Value) -> Option<FriendRecord> {
+        let friends = BundleFriends::new(&self.bundle_root).records();
+        let mut friends = friends.into_iter();
+        friends
+            .find(|f| body["origin"]["friendId"] == f.id)
+            .filter(|f| f.kind.as_deref() != Some("agent"))
+    }
+
+    /// Whether a message went to a chat `person` has written in. Agents speak for people over MCP.
+    fn in_their_chat(&self, person: &FriendRecord, m: &Moment) -> bool {
+        let Some((transport, conv)) = m.session.split_once(':') else {
+            return false;
+        };
+        let chat = conv.split_once('#').map_or(conv, |(chat, _)| chat);
+        let wrote = self.store.find_message(
+            &person.id,
+            None,
+            |transport, sender, tenant| {
+                let mut ids = person.external_ids.iter();
+                ids.any(|e| e.matches(transport, sender, tenant))
+            },
+            |_, payload| (payload["params"]["conversation_id"] == chat).then_some(()),
+        );
+        transport != "mcp" && matches!(wrote, Ok(Some(())))
+    }
+
+    /// What the person has been told about `step` since they asked: a step's own words can be met
+    /// with less than a later message said they'd get.
+    fn told_about(&self, body: &Value, step: &Value) -> Result<Value, String> {
+        let Some(person) = self.asker(body) else {
+            return Ok(Value::Null);
+        };
+        let made = body["createdAt"].as_str();
+        let made = made.and_then(|at| parse_iso8601_utc_ms(at).ok());
+        let about = telling_words(step.as_str().unwrap_or_default());
+        let span = Span {
+            since: made.map(Mark::at),
+            own: true,
+            ..Span::default()
+        };
+        let sent = self.store.timeline(&span).map_err(|e| e.to_string())?;
+        let mut chats = std::collections::BTreeMap::new();
+        let mut hits: Vec<(usize, Moment)> = (sent.into_iter())
+            .filter(|m| m.kind == MomentKind::Sent && made.is_none_or(|at| m.at_ms > at))
+            .map(|m| (telling_words(&m.text).intersection(&about).count(), m))
+            .filter(|(shared, m)| {
+                *shared > 0
+                    && *(chats.entry(m.session.clone()))
+                        .or_insert_with(|| self.in_their_chat(&person, m))
+            })
+            .collect();
+        hits.sort_by_key(|(shared, m)| std::cmp::Reverse((*shared, m.at_ms)));
+        hits.truncate(MAX_TOLD);
+        if hits.is_empty() {
+            return Ok(Value::Null);
+        }
+        hits.sort_by_key(|(_, m)| m.at_ms);
+        let said: Vec<Value> = (hits.iter())
+            .map(|(_, m)| json!({"at": format_iso8601_utc(m.at_ms), "text": bounded_text(&m.text)}))
+            .collect();
+        Ok(json!({
+            "you_told_them": said,
+            "next": format!(
+                "compare these with your `note`. If {} was told to expect anything it doesn't \
+                 deliver, tell them what they have now and what is still coming or isn't, and \
+                 `open` a promise for what is still coming",
+                person.name
+            ),
+        }))
+    }
+}
+
+/// The words of `text` long enough to say what it is about.
+fn telling_words(text: &str) -> std::collections::BTreeSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        // 4: Copilot session on #4693, 2026-12-28, leaves out "the", "and", "to"; guess, not measured
+        .filter(|w| w.chars().count() >= 4)
+        .map(str::to_lowercase)
+        .collect()
 }
 
 /// Resolve a completion against the original list. Retrying a label after one of two
