@@ -23,6 +23,10 @@ const HOLDS: Duration = Duration::from_secs(3);
 /// How long after the first person in the list one who isn't there is said to be missing: it draws
 /// everyone within seconds. 5 s: Slugger 2026-12-24; judgment.
 const DRAWN: Duration = Duration::from_secs(5);
+/// How long after Find My was opened one that isn't running, or has no window, is opened once more.
+/// 10 s: Claude 2026-12-29; judgment, so that a slow start isn't opened twice and the 40 s left
+/// outlast the slowest read measured (22 s, at `LOOK`).
+const REOPEN: Duration = Duration::from_secs(10);
 
 /// One thing Find My shows. Those inside it follow it, at a greater `depth`.
 #[derive(Clone, Default)]
@@ -35,12 +39,26 @@ pub struct Shown {
     pub actions: Vec<String>,
 }
 
+/// Why Find My shows nothing.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum Blank {
+    #[error("Find My isn't running, even after it was opened")]
+    NotRunning,
+    #[error("Find My has no window open")]
+    NoWindow,
+    #[error("Find My is running but isn't answering; trying again in a few minutes may work")]
+    NotAnswering,
+    /// Which of those it is couldn't be told.
+    #[error("{0}")]
+    Unknown(String),
+}
+
 /// The Find My app of the account this runs in.
 pub trait App {
     /// Opens `link` in it, or just the app, behind the other windows.
     fn open(&self, link: Option<&str>) -> Result<(), String>;
-    /// All it shows now, or why that can't be read.
-    fn shown(&self) -> Result<Vec<Shown>, String>;
+    /// All it shows now, or why that is nothing.
+    fn shown(&self) -> Result<Vec<Shown>, Blank>;
     /// Has the thing at this place in the last [`App::shown`] do `action`.
     fn act(&self, at: usize, action: &str);
     fn quit(&self);
@@ -138,19 +156,31 @@ fn look(app: &dyn App, handles: &[String], name: &str, until: Duration) -> Resul
     let is_name = |shown: &str| !name.is_empty() && same(name, shown);
     let mut tries = handles.iter().cycle();
     let (mut place_since, mut listed) = ((String::new(), app.now()), None);
-    let mut why = "Find My has no window open";
+    let mut why =
+        "Find My took too long to open; trying again in a few minutes may work".to_string();
     app.open(None)?;
+    let (opened, mut reopened) = (app.now(), false);
     while app.now() < until {
         app.wait(Duration::from_millis(500));
-        let shown = app.shown()?;
+        let shown = app.shown();
         let now = app.now();
-        if shown.is_empty() {
-            continue;
-        }
+        let shown = match shown {
+            Ok(shown) => shown,
+            Err(blank) => {
+                why = blank.to_string();
+                let closed = matches!(blank, Blank::NotRunning | Blank::NoWindow);
+                if closed && !reopened && now - opened > REOPEN {
+                    // Should this fail, the first opening may still bring it up. Its list loads anew.
+                    let _ = app.open(None);
+                    (reopened, listed) = (true, None);
+                }
+                continue;
+            }
+        };
         let find = |id: &str| shown.iter().position(|s| s.id == id);
         // Someone's details are open.
         if let Some(close) = find("Close") {
-            why = "it lists them but showed no place";
+            why = "it lists them but showed no place".into();
             let words = |id: &str| find(id).map_or("", |at| &shown[at].words).to_string();
             // The heading is a group; its text is the first thing in it with words.
             let head = find("PrimaryLabel").map(|at| {
@@ -185,11 +215,11 @@ fn look(app: &dyn App, handles: &[String], name: &str, until: Duration) -> Resul
         // After an update its own welcome sheets hide the list until they are answered.
         let button = |name| shown.iter().position(|s| s.button && s.words == name);
         if let Some(past) = button("Not Now").or_else(|| button("Continue")) {
-            why = "a What's New sheet covers its list of people";
+            why = "a What's New sheet covers its list of people".into();
             app.act(past, "AXPress");
             continue;
         }
-        why = "its list of people did not load";
+        why = "its list of people did not load".into();
         // "Name · 16 mi · ...", with a plain or a no-break space before each dot.
         let title = |row: &Shown| {
             let name = row.words.split('·').next().unwrap_or_default();
@@ -207,14 +237,14 @@ fn look(app: &dyn App, handles: &[String], name: &str, until: Duration) -> Resul
             (None, [_, _, ..]) => return Err("it lists more than one person by that name".into()),
             (None, []) if rows.is_empty() => continue,
             (None, []) => {
-                why = "they are not in its list of people who share with you";
+                why = "they are not in its list of people who share with you".into();
                 if now - *listed.get_or_insert(now) > DRAWN {
                     break;
                 }
                 continue;
             }
         };
-        why = "it lists them but their details did not open";
+        why = "it lists them but their details did not open".into();
         let details = |a: &&String| a.starts_with("Name:Open Details\n");
         if let Some(open) = shown[row].actions.iter().find(details) {
             app.act(row, open);
@@ -225,7 +255,7 @@ fn look(app: &dyn App, handles: &[String], name: &str, until: Duration) -> Resul
         }
         app.wait(Duration::from_secs(1));
     }
-    Err(why.into())
+    Err(why)
 }
 
 /// A friend as BlueBubbles lists them, when it is this person and has a place.
