@@ -1064,7 +1064,7 @@ fn concurrent_imessage_checks_do_not_queue_a_one_shot_refusal_behind_a_slow_chec
             wait: Mutex::new(wait),
         }),
     );
-    let check = || rig.host.check_sends("imessage:c1").unwrap();
+    let check = || rig.host.check_imessage_sends("imessage:c1").unwrap();
     let (answered, deferred) = mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(check);

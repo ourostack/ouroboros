@@ -6592,6 +6592,11 @@ impl Host {
         self.imessage_repeat(conversation_id, in_reply_to, text, &json!([]), None)
     }
 
+    /// Keep existing iMessage receipt callers compatible with the generalized checker.
+    pub fn check_imessage_sends(&self, session: &str) -> ouro_arc::Result<Vec<Moment>> {
+        self.check_sends(session)
+    }
+
     /// Recheck just this chat's uncertain sends. Never use crash recovery here:
     /// that can finish a partially posted message after the caller was told to stop.
     pub fn check_sends(&self, session: &str) -> ouro_arc::Result<Vec<Moment>> {
