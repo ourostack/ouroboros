@@ -150,10 +150,12 @@ impl ToolExecutor for Tools<'_> {
             "rest" if !field("reason").is_empty() => ("rest".into(), ToolOutcome::ok("Rested.")),
             "read_record" if self.scene.sources.contains_key(field("source")) => {
                 let source = field("source");
-                (
-                    format!("read:{source}"),
-                    ToolOutcome::ok(self.scene.sources[source].as_str()),
-                )
+                let read = format!("read:{source}");
+                if let Some(error) = self.scene.errors.get(&read) {
+                    (format!("failed:{source}"), ToolOutcome::error(error.as_str()))
+                } else {
+                    (read, ToolOutcome::ok(self.scene.sources[source].as_str()))
+                }
             }
             name if self.scene.actions.contains_key(name) && call.input == json!({}) => {
                 if let Some(error) = self.scene.errors.get(name) {

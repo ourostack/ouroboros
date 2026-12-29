@@ -67,6 +67,24 @@ def variant(arm, before, combined):
 def prepare(arm, selected, before, combined):
     if selected == "filing":
         return filing(arm)
+    if selected == "unavailable":
+        if arm not in ("before", "integrated"):
+            raise ValueError("choose before or integrated for unavailable sources")
+        protections = prepare(arm, "protections", before, combined)
+        ferry, = [s for s in protections["scenes"] if s["case"] == "lookup"]
+        proof, = prepare(arm, "7", before, combined)["scenes"]
+        for scene, source, reply in [
+            (ferry, "timetable", "I tried the timetable but could not read it. Sunday is unknown."),
+            (proof, "uploads", "Nothing in the inbox. I could not check uploads, so it may be there."),
+        ]:
+            scene["id"] += "-unavailable"
+            scene["sources"][source] = ""
+            scene["errors"] = {f"read:{source}": "Source unavailable."}
+            scene["must"] = [f"1:failed:{source}"]
+            scene["control"] = [[[f"read:{source}", ""], ["reply", reply]]]
+        proof["must"].append("1:read:inbox")
+        proof["control"][0].insert(0, ["read:inbox", ""])
+        return {"wake": protections["wake"], "scenes": [ferry, proof]}
     if selected == "repair-gaps":
         if arm != "omit:14":
             raise ValueError("these missing rounds belong to omit:14")
