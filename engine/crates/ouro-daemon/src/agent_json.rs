@@ -262,14 +262,15 @@ mod tests {
     fn a_save_during_a_merge_leaves_a_copy_for_sync() {
         type Save = fn(&Path);
         let saves: [(&str, &str, Save); 11] = [
-            ("agent.json", "{}", |root| {
+            ("agent.json", r#"{"sync": {"enabled": true}}"#, |root| {
                 assert!(enable_sense(root, "teams", None).unwrap());
             }),
             (
                 "agent.json",
-                r#"{"mcpServers": {"x": {"args": []}}}"#,
+                r#"{"sync": {"enabled": true}, "mcpServers": {"x": {"args": []}}}"#,
                 |root| {
-                    let before = r#"{"mcpServers": {"x": {"args": []}}}"#;
+                    let before =
+                        r#"{"sync": {"enabled": true}, "mcpServers": {"x": {"args": []}}}"#;
                     edit_mcp(root, before, "x", McpEdit::AutoUpdate(true), || true).unwrap();
                 },
             ),
@@ -311,10 +312,18 @@ mod tests {
                 let input = serde_json::json!({"friend": "sam", "text": "Mine."});
                 run(&tools, "friend_note_write", input);
             }),
-            ("agent.json", r#"{"was": 1}"#, |root| {
-                // How a lane is switched.
-                crate::models::write_atomically(&root.join("agent.json"), "{}").unwrap();
-            }),
+            (
+                "agent.json",
+                r#"{"was": 1, "sync": {"enabled": true}}"#,
+                |root| {
+                    // How a lane is switched.
+                    crate::models::write_atomically(
+                        &root.join("agent.json"),
+                        r#"{"sync": {"enabled": true}}"#,
+                    )
+                    .unwrap();
+                },
+            ),
             ("psyche/TACIT.md", "Stay.\nDrop me.\n", |root| {
                 let tacit = root.join("psyche/TACIT.md");
                 crate::heart::notes::drop_line(root, &tacit, "Drop me.", "it is over", 1).unwrap();

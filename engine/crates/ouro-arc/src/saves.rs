@@ -1,8 +1,7 @@
 //! Keeps a save that lands while bundle sync has git replace the bundle's files. Git compares each
 //! file with what it expects and then replaces it, so a save between the two would be in no file
 //! and no commit. Nobody waits for anybody: the save is made as always and also leaves a copy, and
-//! sync keeps those that git replaced
-//! where a person finds them.
+//! sync keeps those that git replaced where a person finds them.
 
 use crate::not_live_db;
 use std::path::{Component, Path, PathBuf};
@@ -16,9 +15,9 @@ pub const MERGING: &str = "state/bundle-sync-interrupted";
 pub const MERGING_FILES: &str = "files ";
 /// Where that marker goes then, so that a save can tell that a merge came and went meanwhile.
 pub const MERGED: &str = "state/bundle-sync-merged";
-/// A folder for each save made during a merge, named so that they sort by time: `was/<path>` has
-/// the file as the save found it, if there was one, `now/<path>` as the save left it, and `merge`
-/// the marker.
+/// A folder for each save made during a merge, named so that they sort by time. `now/<path>` is the
+/// file as the save left it, and `merge` the marker. `was/<path>` is the file as the save found it.
+/// `was` is empty if there was none, and missing if the save can't tell.
 pub const SAVED: &str = "state/bundle-sync-saved";
 
 /// The marker of the merge that may be replacing files.
@@ -34,7 +33,8 @@ fn merging(bundle: &Path) -> Option<Vec<u8>> {
 pub struct Saving {
     /// The bundle, and the file's path in it. `None` for a file that sync doesn't replace.
     at: Option<(PathBuf, PathBuf)>,
-    was: Option<Vec<u8>>,
+    /// The file as it was, `Some(None)` if there was none, and `None` if that isn't known.
+    was: Option<Option<Vec<u8>>>,
     merging: Option<Vec<u8>>,
     merged: Option<Vec<u8>>,
 }
@@ -42,13 +42,18 @@ pub struct Saving {
 impl Saving {
     pub fn of(bundle: &Path, path: &Path) -> Self {
         let at = synced(bundle, path).map(|rel| (bundle.to_path_buf(), rel));
-        let ours = at.is_some();
+        let merging = at.as_ref().and_then(|_| merging(bundle));
+        // Read only during a merge, so that a save costs what it did the rest of the time.
+        let was = merging
+            .as_ref()
+            .and_then(|_| match not_live_db(path).and_then(fs::read) {
+                Ok(text) => Some(Some(text)),
+                Err(e) => (e.kind() == io::ErrorKind::NotFound).then_some(None),
+            });
         Self {
-            merging: ours.then(|| merging(bundle)).flatten(),
-            merged: ours.then(|| fs::read(bundle.join(MERGED)).ok()).flatten(),
-            was: ours
-                .then(|| not_live_db(path).and_then(fs::read).ok())
-                .flatten(),
+            merged: at.as_ref().and_then(|_| fs::read(bundle.join(MERGED)).ok()),
+            merging,
+            was,
             at,
         }
     }
@@ -65,7 +70,14 @@ impl Saving {
             last.filter(|last| self.merged.as_ref() != Some(last))
         });
         if let Some(merge) = merge
-            && let Err(e) = keep(&bundle, &rel, self.was.as_deref(), now, &merge)
+            && syncs(&bundle)
+            && let Err(e) = keep(
+                &bundle,
+                &rel,
+                self.was.as_ref().map(Option::as_deref),
+                now,
+                &merge,
+            )
         {
             eprintln!(
                 "bundle sync: could not keep a copy of `{}`: {e}",
@@ -76,10 +88,17 @@ impl Saving {
 
     /// `text` was written at the end of the file.
     pub fn added(self, text: &[u8]) {
-        let mut now = self.was.clone().unwrap_or_default();
+        let mut now = self.was.clone().flatten().unwrap_or_default();
         now.extend_from_slice(text);
         self.made(&now);
     }
+}
+
+/// Whether sync is on, or nobody can tell. Paused, it would never go over the copies.
+fn syncs(bundle: &Path) -> bool {
+    let config = fs::read(bundle.join("agent.json")).ok();
+    let config = config.and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok());
+    config.is_none_or(|config| config["sync"]["enabled"] == true)
 }
 
 /// `path` from the bundle's folder, if it's one of the files that sync commits and git replaces.
@@ -100,7 +119,13 @@ fn synced(bundle: &Path, path: &Path) -> Option<PathBuf> {
     (plain && top != "state" && top != ".git").then_some(rel)
 }
 
-fn keep(bundle: &Path, rel: &Path, was: Option<&[u8]>, now: &[u8], merge: &[u8]) -> io::Result<()> {
+fn keep(
+    bundle: &Path,
+    rel: &Path,
+    was: Option<Option<&[u8]>>,
+    now: &[u8],
+    merge: &[u8],
+) -> io::Result<()> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -111,7 +136,10 @@ fn keep(bundle: &Path, rel: &Path, was: Option<&[u8]>, now: &[u8], merge: &[u8])
     let saved = bundle.join(SAVED);
     // Sync passes over it until it's whole.
     let pending = saved.join(format!(".{name}"));
-    for (side, bytes) in [("was", was), ("now", Some(now))] {
+    if was.is_some() {
+        fs::create_dir_all(pending.join("was"))?;
+    }
+    for (side, bytes) in [("was", was.flatten()), ("now", Some(now))] {
         let file = pending.join(side).join(rel);
         if let (Some(bytes), Some(folder)) = (bytes, file.parent()) {
             fs::create_dir_all(folder)?;

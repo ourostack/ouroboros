@@ -38,6 +38,7 @@ const DEAD_LOCK: Duration = Duration::from_secs(30 * 60);
 // 10 s: slugger-mini-ouroboros-4104 2026-12-28, #4426 proposed it and three commits in a row there took 6; guess, not measured
 const INDEX_WAIT: Duration = Duration::from_secs(10);
 
+const STOPPED: &str = "the daemon stopped before this was done";
 /// Where the files a merge is replacing have their second names meanwhile.
 const HOLD: &str = "state/bundle-sync-hold";
 
@@ -200,7 +201,7 @@ impl Repo<'_> {
         stop: &AtomicBool,
     ) -> Result<Vec<u8>, String> {
         if self.stopped.load(Ordering::SeqCst) {
-            return Err("the daemon stopped before this was done".into());
+            return Err(STOPPED.into());
         }
         let mut c: Command = git_in(self.root);
         // The owner's own settings must not sign, stash or watch here.
@@ -1596,9 +1597,8 @@ impl Repo<'_> {
 
     /// Gives each file a merge is about to replace a second name. Git checks them all for edits
     /// first and then replaces them one by one, so an edit in between would be in no file and no
-    /// commit. This catches one made in place, and
-    /// [`ouro_arc::Saving`] what the engine itself saves. What another program then renames in, or writes to
-    /// a path the merge adds, is still lost.
+    /// commit. This catches one made in place, and [`ouro_arc::Saving`] what the engine itself
+    /// saves. What another program then renames in, or writes to a path the merge adds, is lost.
     fn hold(&self, paths: &[String]) {
         for path in paths {
             let (file, held) = (self.root.join(path), self.root.join(HOLD).join(path));
@@ -1700,88 +1700,149 @@ impl Repo<'_> {
 
     fn settle_file(&self, path: &Path, saves: &[PathBuf]) -> Result<(), String> {
         let text = |p: &Path| not_live_db(p).and_then(fs::read).ok();
-        // Back from the file as it is. What a save didn't find as the one before it left it was
-        // replaced in between: by git, or by somebody who saw it.
-        let (mut next, mut lost, mut keep) = (text(&self.root.join(path)), false, Vec::new());
-        for save in saves.iter().rev() {
+        let mut texts = Vec::new();
+        for save in saves {
             let now = fs::read(save.join("now").join(path)).map_err(|e| e.to_string())?;
-            let was = fs::read(save.join("was").join(path)).ok();
-            if next.as_ref() != Some(&now) {
-                lost = lost || self.git_put(path, next.as_deref(), was.as_deref(), save)?;
-                if lost {
-                    keep.push(save);
-                }
-            }
-            next = was;
+            texts.push((save, fs::read(save.join("was").join(path)).ok(), now));
         }
-        for save in keep {
-            let to = kept_path(self.root)
-                .join(save.file_name().unwrap_or_default())
-                .join(path);
-            to.parent()
-                .map_or(Ok(()), fs::create_dir_all)
-                .and_then(|()| fs::rename(save.join("now").join(path), &to))
-                .map_err(|e| e.to_string())?;
+        let merge = self.merge_of(path, &saves[0])?;
+        if let Some(merge) = merge {
+            // Git writes a file once in a merge, so not over a save that had found the merged one.
+            let safe = texts.iter().position(|(_, was, _)| {
+                was.is_some() && merge.wrote.is_some() && *was == merge.wrote
+            });
+            texts.truncate(safe.unwrap_or(texts.len()));
+            // Back from the file as it is. A save is kept unless what came after has it, or it was
+            // taken back: nobody can tell whether an edit was made to the save or to git's file.
+            let disk = text(&self.root.join(path));
+            let mut next = match safe {
+                Some(_) => merge.wrote,
+                None => disk.clone(),
+            };
+            let mut lost = false;
+            for (save, was, now) in texts.iter().rev() {
+                let there =
+                    |text: &Option<Vec<u8>>| has_change(text.as_deref(), was.as_deref(), now);
+                if !there(&next) && !there(&disk) {
+                    let known = save.join("was").is_dir();
+                    lost = lost || !known || next != *was || merge.can_look_undone;
+                    if lost {
+                        self.keep(path, save, now)?;
+                    }
+                }
+                next.clone_from(was);
+            }
         }
         let gone = saves.iter().try_for_each(fs::remove_dir_all);
         gone.map_err(|e| e.to_string())
     }
 
-    /// Whether `next`, which took the place of a save that had found `was`, is what the merge put
-    /// there. Anything else is a later edit, as when somebody takes the save back.
-    fn git_put(
-        &self,
-        path: &Path,
-        next: Option<&[u8]>,
-        was: Option<&[u8]>,
-        save: &Path,
-    ) -> Result<bool, String> {
+    /// Moves a save to where `doctor` finds it, unless [`Self::settle_held`] had it there already.
+    fn keep(&self, path: &Path, save: &Path, now: &[u8]) -> Result<(), String> {
+        let kept = kept_path(self.root);
+        let there = |dir: &fs::DirEntry| fs::read(dir.path().join(path)).is_ok_and(|t| t == now);
+        let dirs = fs::read_dir(&kept);
+        if dirs.into_iter().flatten().flatten().any(|dir| there(&dir)) {
+            return Ok(());
+        }
+        let to = kept.join(save.file_name().unwrap_or_default()).join(path);
+        to.parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::rename(save.join("now").join(path), &to))
+            .map_err(|e| e.to_string())
+    }
+
+    /// What the merge that `save` was made in did to `path`. `None` when it left it alone.
+    fn merge_of(&self, path: &Path, save: &Path) -> Result<Option<Put>, String> {
         let names: Vec<_> = path.iter().map(|name| name.to_string_lossy()).collect();
         let name = names.join("/");
-        let id = match next {
-            None => None,
-            Some(next) => {
-                let copy = save.join("next");
-                fs::write(&copy, next).map_err(|e| e.to_string())?;
-                let copy = copy.to_str().ok_or("its path is not UTF-8")?;
-                Some(self.git(&["hash-object", &format!("--path={name}"), copy])?)
-            }
+        // Only a stop comes back as an error. What else git can't say leaves the save unsure.
+        let ask = |said: Result<Vec<u8>, String>| match said {
+            Err(_) if self.stopped.load(Ordering::SeqCst) => Err(STOPPED.to_string()),
+            said => Ok(said.ok()),
         };
-        let has = |tree: &str| {
-            let entry = self.entries(&["ls-tree", "-z", tree, "--", &name])?;
-            Ok::<_, String>(entry.get(&name).map(|e| e[7..].to_string()))
+        let run = |args: &[&str]| ask(self.run_with(&[], args, None, SHORT, self.stopped));
+        let half = fs::read_to_string(save.join("merge")).unwrap_or_default();
+        let unsure = Put {
+            wrote: None,
+            can_look_undone: true,
         };
-        for marker in [
-            save.join("merge"),
-            self.root.join(MERGED),
-            self.root.join(INTERRUPTED),
-        ] {
-            let half = fs::read_to_string(marker).ok();
-            let Some(half) = half.as_deref().and_then(Half::read) else {
-                continue;
-            };
-            let (Ok(old), Ok(target)) = (has(&half.old), has(&half.target)) else {
-                if self.stopped.load(Ordering::SeqCst) {
-                    return Err("the daemon stopped".into());
-                }
-                return Ok(true); // Nobody can tell any more, so it's kept.
-            };
-            if old == target {
-                continue; // The merge left this file alone.
-            }
-            // Git writes a file once in a merge, so not over a save that had found the merged one.
-            // Recovery can write more often, and then nobody can tell.
-            if id == target && next != was
-                || half
-                    .seen
-                    .iter()
-                    .any(|tree| has(tree).is_ok_and(|seen| seen == id))
-            {
-                return Ok(true);
+        let Some(half) = Half::read(&half) else {
+            return Ok(Some(unsure));
+        };
+        let changed = run(&[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            &half.old,
+            &half.target,
+            "--",
+        ])?;
+        // As a disk that ignores case has it, and with a file that became a folder or was one.
+        let folded = name.to_lowercase();
+        let touches = |other: &str| {
+            let other = other.to_lowercase();
+            let within = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
+            other == folded || within(&other, &folded) || within(&folded, &other)
+        };
+        if let Some(changed) = changed {
+            let changed = String::from_utf8_lossy(&changed);
+            if !changed.split('\0').any(touches) {
+                return Ok(None);
             }
         }
-        Ok(false)
+        // As git writes it to the disk, with the line endings it has there.
+        let text = |commit: &str| run(&["cat-file", "--filters", &format!("{commit}:{name}")]);
+        let (old, target) = (text(&half.old)?, text(&half.target)?);
+        // Recovery can put back what was there, and a merge can change only the file's mode.
+        if !half.seen.is_empty() || old == target {
+            return Ok(Some(unsure));
+        }
+        Ok(Some(Put {
+            wrote: target,
+            can_look_undone: false,
+        }))
     }
+}
+
+/// What a merge put in the place of a file.
+struct Put {
+    /// Its text, if that is known and git wrote it once.
+    wrote: Option<Vec<u8>>,
+    /// Whether that can be what a save had found, so that it looks as if somebody took it back.
+    can_look_undone: bool,
+}
+
+/// Whether `text` has the lines that a save put in, and not those it took out.
+fn has_change(text: Option<&[u8]>, was: Option<&[u8]>, now: &[u8]) -> bool {
+    fn lines(text: &[u8]) -> BTreeMap<&[u8], usize> {
+        let mut count = BTreeMap::new();
+        for line in text.split(|b| *b == b'\n') {
+            *count.entry(line.trim_ascii_end()).or_default() += 1;
+        }
+        count
+    }
+    let Some(text) = text else {
+        return false;
+    };
+    if text == now {
+        return true;
+    }
+    let (has, before, after) = (lines(text), lines(was.unwrap_or_default()), lines(now));
+    let count = |of: &BTreeMap<&[u8], usize>, line| of.get(line).copied().unwrap_or_default();
+    let (mut same, mut all) = (true, true);
+    for line in before.keys().chain(after.keys()) {
+        if line.is_empty() {
+            continue;
+        }
+        let (old, new, here) = (count(&before, line), count(&after, line), count(&has, line));
+        same &= old == new;
+        all &= old == new || new > old && here >= new || new < old && here <= new;
+    }
+    // One that only moved lines, or changed empty ones, shows only in the whole text.
+    all && !same
 }
 
 fn half_done(files: &str) -> String {
@@ -2374,15 +2435,60 @@ git rev-parse HEAD > state/writer"#;
         repo.clear().unwrap();
         assert_eq!(kept(&w, "n.md"), none);
 
-        // Changed by somebody else, and removed.
+        // Changed by somebody else, saved again after git replaced it, and two that were made on
+        // git's file and then taken back.
         begin();
         save(first, second);
         fs::write(&file, "mine\ntheirs\n").unwrap();
         repo.settle_saved().unwrap();
         save(first, second);
-        fs::remove_file(&file).unwrap();
+        save(merged, second);
+        repo.settle_saved().unwrap();
+        save(merged, second);
+        save(second, "more\n");
+        fs::write(&file, merged).unwrap();
         repo.clear().unwrap();
         assert_eq!(kept(&w, "n.md"), none);
+
+        // Somebody changed git's file before sync looked.
+        begin();
+        save(first, second);
+        fs::write(&file, "2\ntheirs\n").unwrap();
+        repo.clear().unwrap();
+        assert_eq!(kept(&w, "n.md"), [second]);
+
+        // The path as somebody typed it, on a disk that ignores case.
+        if bundle.join("N.MD").exists() {
+            begin();
+            save(first, second);
+            let copy = bundle.join(SAVED).read_dir().unwrap().next().unwrap();
+            let now = copy.unwrap().path().join("now");
+            fs::rename(now.join("n.md"), now.join("N.MD")).unwrap();
+            fs::write(&file, merged).unwrap();
+            repo.clear().unwrap();
+            assert_eq!(kept(&w, "n.md"), [second]);
+        }
+
+        // A merge that changed only the file's mode puts the old text back. One that left the file
+        // alone does nothing to it.
+        fs::write(&file, first).unwrap();
+        let mode = w.sh("cd twin.ouro && git add -A && git update-index --chmod=+x n.md && tree=$(git write-tree) && git reset -q && git -c user.name=o -c user.email=o@x commit-tree -m n $tree");
+        for (to, times) in [(&mode, 1), (&old, 0)] {
+            begin();
+            fs::write(bundle.join(INTERRUPTED), format!("{HALF}{old} {to} {to} ")).unwrap();
+            save(first, second);
+            fs::write(&file, first).unwrap();
+            repo.clear().unwrap();
+            assert_eq!(kept(&w, "n.md").len(), times);
+        }
+
+        // While sync is paused nobody goes over them.
+        begin();
+        let config = fs::read(bundle.join("agent.json")).unwrap();
+        fs::write(bundle.join("agent.json"), "{}").unwrap();
+        save(first, second);
+        assert_eq!(left(&bundle), 0);
+        fs::write(bundle.join("agent.json"), config).unwrap();
 
         // Two at once are both in the file, or git put its own over both.
         begin();
@@ -2404,6 +2510,16 @@ git rev-parse HEAD > state/writer"#;
             format!("{HALF}{old} {target} {old} "),
         )
         .unwrap();
+        repo.clear().unwrap();
+        saving.made(second.as_bytes());
+        repo.settle_saved().unwrap();
+        assert_eq!(kept(&w, "n.md"), [second]);
+
+        // The same, and the merge deleted the file.
+        fs::write(&file, first).unwrap();
+        let saving = ouro_arc::Saving::of(&bundle, &file);
+        begin();
+        fs::remove_file(&file).unwrap();
         repo.clear().unwrap();
         saving.made(second.as_bytes());
         repo.settle_saved().unwrap();
