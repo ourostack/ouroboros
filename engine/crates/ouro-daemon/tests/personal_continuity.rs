@@ -778,13 +778,20 @@ fn a_turn_that_leaves_a_part_with_nobody_is_followed_by_one_that_carries_on() {
         .with_clock(clock as Arc<dyn Clock>);
     let store = ArcStore::open_bundle(&root).unwrap();
     carry_ask(&store, "asked");
-    let mut turn = TurnRequest::new("proof-helper", "Bring the proofs.\nPromise-Step: carry-proof#1");
+    let mut turn = TurnRequest::new(
+        "proof-helper",
+        "Bring the proofs.\nPromise-Step: carry-proof#1",
+    );
     turn.trust = Trust::Own;
     daemon.run_turn(&turn, &SyntheticModel).unwrap();
     let tasks = store.list_scheduled_tasks().unwrap();
     assert_eq!(tasks.len(), 1, "the helper ended; nobody will carry on");
     assert!(tasks[0].prompt.contains("Promise-Step: carry-proof#1"));
-    assert!(tasks[0].prompt.contains("Please bring the proofs and tell me."));
+    assert!(
+        tasks[0]
+            .prompt
+            .contains("Please bring the proofs and tell me.")
+    );
 }
 
 #[test]
