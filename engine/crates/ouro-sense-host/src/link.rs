@@ -52,9 +52,9 @@ struct Writer {
 type OnOkHook = Box<dyn FnOnce(&Value) + Send>;
 type Reply = Result<Value, RpcError>;
 
-/// The first text (or file) is primary. There can be more text bubbles,
-/// but never fewer permanent message IDs than files plus a caption.
-fn checked_receipt(params: &OutboundParams, value: Value) -> Result<Value, LinkError> {
+/// The first text (or file) is primary, and every message ID is permanent and listed once.
+/// Files can share a message with their text, so only the sense can tell whether one is missing.
+fn checked_receipt(value: Value) -> Result<Value, LinkError> {
     let invalid = || {
         LinkError::Rejected(RpcError::new(
             code::UNCONFIRMED,
@@ -67,9 +67,6 @@ fn checked_receipt(params: &OutboundParams, value: Value) -> Result<Value, LinkE
         if id.trim().is_empty() || id.trim() != id || id.starts_with("ouro:") || !ids.insert(id) {
             return Err(invalid());
         }
-    }
-    if ids.len() < params.attachments.len() + usize::from(!params.text.trim().is_empty()) {
-        return Err(invalid());
     }
     Ok(value)
 }
@@ -201,7 +198,7 @@ impl SenseLink {
         timeout: Duration,
     ) -> Result<Value, LinkError> {
         self.request(method::OUTBOUND_RECEIPT, params, timeout)
-            .and_then(|v| checked_receipt(params, v))
+            .and_then(checked_receipt)
     }
 
     /// Keep the original response address live while checking the receipt. The
@@ -212,11 +209,7 @@ impl SenseLink {
         timeout: Duration,
     ) -> Result<Value, LinkError> {
         let (id, rx) = self.begin_request(method::OUTBOUND, params, None, None)?;
-        let receipt = |reply: Reply| {
-            reply
-                .map_err(LinkError::Rejected)
-                .and_then(|v| checked_receipt(params, v))
-        };
+        let receipt = |reply: Reply| reply.map_err(LinkError::Rejected).and_then(checked_receipt);
         let mut original = match rx.recv_timeout(timeout) {
             Ok(reply) => receipt(reply),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(LinkError::Disconnected),
@@ -228,7 +221,7 @@ impl SenseLink {
         let checking = Instant::now();
         let checked = self
             .request_inner(method::OUTBOUND_RECEIPT, params, timeout, None, Some(id))
-            .and_then(|v| checked_receipt(params, v));
+            .and_then(checked_receipt);
         // Even if another request prevented the lookup, give the original send
         // the rest of that same wait to return its one-shot refusal.
         if matches!(original, Err(LinkError::Timeout))
@@ -462,31 +455,18 @@ mod tests {
     }
 
     #[test]
-    fn an_imessage_caption_and_file_need_two_distinct_permanent_ids() -> serde_json::Result<()> {
-        let send = serde_json::from_value(json!({
-            "nonce":"test", "seq":1, "idempotency_key":"send", "transport":"imessage",
-            "conversation_id":"test", "kind":"message", "text":"Map attached.",
-            "attachments":[{"handle":"map","mime":"text/plain","bytes":1}]
-        }))?;
+    fn an_imessage_receipt_needs_distinct_permanent_ids() {
         let check = |others: Value| {
-            checked_receipt(
-                &send,
-                json!({
-                    "external_message_id":"caption", "delivered_at":1, "other_message_ids":others
-                }),
-            )
+            checked_receipt(json!({
+                "external_message_id":"caption", "delivered_at":1, "other_message_ids":others
+            }))
         };
-        for ids in [
-            json!([]),
-            json!(["caption"]),
-            json!(["ouro:temp"]),
-            json!([" "]),
-        ] {
+        for ids in [json!(["caption"]), json!(["ouro:temp"]), json!([" "])] {
             assert!(
                 matches!(check(ids), Err(LinkError::Rejected(e)) if e.code == code::UNCONFIRMED)
             );
         }
         assert!(check(json!(["file"])).is_ok());
-        Ok(())
+        assert!(check(json!([])).is_ok());
     }
 }

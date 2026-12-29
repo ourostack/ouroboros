@@ -805,8 +805,9 @@ impl Chat {
                 )
             }
             p if p.ends_with("/typing") => (200, Value::Null),
-            "/api/v1/icloud/account" | "/api/v1/server/info" if req.method() == &Method::Get => {
-                (200, json!({}))
+            "/api/v1/icloud/account" if req.method() == &Method::Get => (200, json!({})),
+            "/api/v1/server/info" if req.method() == &Method::Get => {
+                (200, json!({"server_version": "1.9.9"}))
             }
             _ => panic!("unexpected BlueBubbles request: {path}"),
         };
@@ -1005,6 +1006,49 @@ fn live_send(
         chat.posts.len() - chat.uploads.len(),
         chat.reads_after
     );
+}
+
+#[test]
+fn an_agent_hears_that_a_picture_and_its_text_arrived_as_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("testagent.ouro");
+    setup(&root);
+    let (name, bytes) = FILES[0];
+    std::fs::write(root.join(name), bytes).unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let host = new_host(
+        &root,
+        Arc::new(Agent::default()),
+        Arc::new(MemorySink::default()),
+    );
+    let daemon = daemon(&root, &host);
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let receiver = std::thread::spawn(move || {
+        let mut chat = Chat::default();
+        while stopped.try_recv().is_err() {
+            if let Some(req) = server.recv_timeout(POLL).unwrap() {
+                let held = chat.answer(req, Send::Together, &History::Actual, usize::MAX);
+                assert!(held.is_none());
+            }
+        }
+        chat
+    });
+    let sense = connect_with_timeout(&root, port, &host, Some(WAIT));
+    let input = json!({
+        "sense":"imessage", "conversation_id":CHAT, "in_reply_to":"original",
+        "text":"Map attached.", "attachments":[root.join(name)]
+    });
+    let (error, result) = tool(&daemon, "share", "send_message", input);
+    assert!(!error, "it arrived but the caller heard: {result}");
+    let receipt: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(receipt["delivered"], true);
+    assert_eq!(receipt["message_id"], "message-1");
+    assert_eq!(peek(&daemon, "peek")["id"], "message-1");
+    sense.stop();
+    host.shutdown();
+    stop.send(()).unwrap();
+    assert_eq!(receiver.join().unwrap().posts.len(), 1);
 }
 
 fn peek(daemon: &Daemon, id: &str) -> Value {

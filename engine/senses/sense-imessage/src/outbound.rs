@@ -461,13 +461,17 @@ impl IMessageHandler {
                     (mode != SendMode::Check).then_some(post),
                 )
                 .map_err(|mut error| {
-                    if goes_separately(&error) {
-                        return error;
-                    }
                     let refused = error.data.as_ref().is_some_and(|d| d["not_sent"] == true);
                     let (went, unsure) = delivery
                         .progress()
                         .unwrap_or_else(|_| ((0..slot).collect(), true));
+                    if goes_separately(&error) {
+                        if went.is_empty() && !unsure {
+                            return error;
+                        }
+                        // Later text already went, so starting over would send it twice.
+                        error.data = Some(json!({"not_sent": true}));
+                    }
                     if !went.is_empty() {
                         let accepted = went
                             .iter()
@@ -555,9 +559,11 @@ impl IMessageHandler {
             // A send that already set out keeps the form it set out in.
             let use_it = match delivery.planned_as(&one)? {
                 Some(planned) => planned,
-                None => self
-                    .api
-                    .is_imessage(&p.conversation_id, Some(self.api.lookup_budget())),
+                None => {
+                    let limit = Some(self.api.lookup_budget());
+                    self.api.is_imessage(&p.conversation_id, limit)
+                        && self.api.sends_together(limit)
+                }
             };
             if use_it {
                 match self.post_parts(p, &mut delivery, &one, started, mode) {

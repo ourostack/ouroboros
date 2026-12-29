@@ -476,6 +476,16 @@ impl BlueBubblesApi {
         }
     }
 
+    /// Whether this BlueBubbles can send files and text as one message. Before 1.9.8 it takes
+    /// the request and fails on the text, without saying that nothing went out.
+    pub(crate) fn sends_together(&self, limit: Option<Duration>) -> bool {
+        self.read("api/v1/server/info", limit).is_ok_and(|info| {
+            let version = info["data"]["server_version"].as_str().unwrap_or_default();
+            let numbers: Vec<u64> = version.split('.').map_while(|n| n.parse().ok()).collect();
+            numbers >= vec![1, 9, 8]
+        })
+    }
+
     fn post_text(
         &self,
         to: SendTo<'_>,
