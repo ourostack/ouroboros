@@ -1355,7 +1355,7 @@ mod tests {
         // race the send's short timeout or its smaller lookup budget.
         let reply = |status, body: Value| {
             let response = ureq::Response::new(status, "test reply", &body.to_string()).unwrap();
-            Err(ureq::Error::Status(status, response))
+            ureq::Error::Status(status, response)
         };
         for info in [
             Ok(json!({"status":200,"data":{"helper_connected":false}})),
@@ -1368,7 +1368,7 @@ mod tests {
             let mut looked_up = false;
             let timeout = message_response(
                 "api/v1/message/text",
-                reply(408, json!({"status":408})),
+                Err(reply(408, json!({"status":408}))),
                 "test",
                 to,
                 Some("first"),
@@ -1391,10 +1391,10 @@ mod tests {
         }
         let crash = message_response(
             "api/v1/message/text",
-            reply(
+            Err(reply(
                 500,
                 json!({"status":500,"error":{"message":"Messages crashed"}}),
-            ),
+            )),
             "test",
             to,
             Some("second"),
