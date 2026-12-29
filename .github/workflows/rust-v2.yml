@@ -172,7 +172,10 @@ jobs:
     name: rust (${{ matrix.os }}${{ matrix.part && format(', {0}', matrix.part) }})
     needs: changes
     if: needs.changes.outputs.engine == 'true'
-    runs-on: ${{ github.event_name == 'merge_group' && matrix.os == 'ubuntu-latest' && 'ubuntu-26.04' || matrix.os }}
+    # The merge queue asks for its images by their own names, so its jobs don't stand in line with everyone who asks for
+    # `-latest` (coverage.yml says why). Its Mac jobs waited 38 minutes there, as long as runs started by hand
+    # (ourostack/.github#740). When `macos-latest` moves to a newer macOS, move `macos-26` with it.
+    runs-on: ${{ github.event_name == 'merge_group' && fromJSON('{"ubuntu-latest":"ubuntu-26.04","macos-latest":"macos-26"}')[matrix.os] || matrix.os }}
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 30 }}
     env:
       RUSTFLAGS: "-C debuginfo=0"
