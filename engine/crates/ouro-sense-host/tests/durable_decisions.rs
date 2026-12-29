@@ -1810,9 +1810,13 @@ fn check_retired_refusal(unreadable: bool) {
     let after = runner(ResumeCrash::None);
     let second = host_on(dir.path(), &clock, after.clone());
     let refusal = format!("approval_refusal:{id}");
-    let save = |payload| second.store.save_side_effect_payload(&refusal, &payload);
+    let save = |payload: &str| {
+        let db = rusqlite::Connection::open(second.store.path()).unwrap();
+        let sql = "UPDATE side_effect_payloads SET payload = ?2 WHERE idempotency_key = ?1";
+        assert_eq!(db.execute(sql, [&*refusal, payload]).unwrap(), 1);
+    };
     if unreadable {
-        save(json!(7)).unwrap();
+        save("7");
     }
     let (client, rec) = connected(&second);
     if unreadable {
@@ -1825,7 +1829,7 @@ fn check_retired_refusal(unreadable: bool) {
         assert_eq!(turn(&second, "m2"), (TurnStatus::Running, 2));
         assert!(rec.texts().is_empty());
         // The sense stays connected, so only the booked replay looks again.
-        save(json!("safety")).unwrap();
+        save("\"safety\"");
         clock.advance(3_600_000);
         second.host.poll_outage_replays();
     }
