@@ -410,6 +410,34 @@ fn a_ready_chat_defers_new_work_after_shutdown_instead_of_asking_the_model() {
     let request = TurnRequest::new("new-chat-during-shutdown", "Are you there?");
     let reply = w.daemon.run_turn(&request, w.model.as_ref()).unwrap();
     assert_eq!(reply.status, "in_progress", "{reply:?}");
+    let sense = ouro_sense_host::runner::TurnRequest {
+        session_id: "side-during-shutdown".into(),
+        text: "One more question".into(),
+        sender: ouro_sense_host::identity::BoundSender {
+            transport: "cli".into(),
+            external_id: "synthetic-friend".into(),
+            friend_id: None,
+            display_name: None,
+            friend_trust: Trust::Family,
+            ceiling: Trust::Family,
+            effective: Trust::Family,
+        },
+        attempt: 1,
+        cancel: CancelToken::new(),
+        media: Vec::new(),
+        group: None,
+        reply_to: None,
+        clean_context: false,
+        inbound_key: None,
+    };
+    let beside = ouro_sense_host::runner::Beside {
+        chat: "busy-before-shutdown".into(),
+        takes: true,
+    };
+    assert_eq!(
+        runner.run_beside(&sense, &beside),
+        ouro_sense_host::runner::TurnReply::Deferred
+    );
     assert_eq!(w.asked.lock().unwrap().len(), before);
 }
 
