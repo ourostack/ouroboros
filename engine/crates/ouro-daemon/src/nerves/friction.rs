@@ -293,7 +293,7 @@ pub(crate) fn record(
         entry["offer"] =
             json!({"id": random_hex(&OsRng, 8), "title": board.title, "machine":board.machine});
     }
-    write_entry(root, &file_name, &entry)?;
+    write_entry(bundle_root, &file_name, &entry)?;
     let mut out = receipt(&entry, report.board.as_ref().map(|b| b.machine.as_str()));
     out["recorded"] = json!(true);
     out["deduplicated"] = json!(deduplicated);
@@ -395,7 +395,7 @@ pub(crate) fn close(
         entry["status"] = json!(status);
         entry["resolution"] = json!(resolution);
         entry["resolved_ms"] = json!(now_ms);
-        write_entry(root, &file_name, &entry)?;
+        write_entry(bundle_root, &file_name, &entry)?;
         closed.push(fp.clone());
     }
     let backlog = Backlog::scan(bundle_root);
