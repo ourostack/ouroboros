@@ -131,6 +131,7 @@ impl Ask {
     /// A private handoff includes the evidence. A requester's own limited view must
     /// never bring along another person's words, message ids or private questions.
     pub fn view(&self, body: &Value, whole: bool) -> Value {
+        let open = ouro_arc::lifecycle_open(ouro_arc::KIND_OBLIGATIONS, body) == Some(true);
         let mut covers = Vec::new();
         let mut finished = Vec::new();
         for step in body["steps"].as_array().into_iter().flatten() {
@@ -209,7 +210,8 @@ impl Ask {
             }
         }
         if !covers.is_empty() {
-            line.push_str(&format!("; covers: {}", covers.join("; ")));
+            let scope = if open { "covers" } else { "historical covers" };
+            line.push_str(&format!("; {scope}: {}", covers.join("; ")));
             if !finished.is_empty() {
                 line.push_str(&format!("; agreed work done: {}", finished.join("; ")));
             }
@@ -224,6 +226,16 @@ impl Ask {
                     ));
                 }
             }
+        }
+        if !open {
+            let outcome = body["status"].as_str().unwrap_or("closed");
+            let at = body["closedAt"]
+                .as_str()
+                .map_or(String::new(), |at| format!(" at {at}"));
+            return json!({
+                "state":"closed", "covers":[],
+                "decision":format!("closed as {outcome}{at}; historical decision: {line}; no current scope")
+            });
         }
         json!({"state":state,"covers":covers,"decision":line})
     }

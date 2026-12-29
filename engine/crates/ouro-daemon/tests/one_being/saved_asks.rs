@@ -81,6 +81,7 @@ impl Chat {
     }
 
     fn next_turn(&self) -> String {
+        self.clock.advance(MIN);
         let model = Recording(Mutex::new(Vec::new()));
         habit_turn(&self.daemon, &model)
     }
@@ -655,4 +656,156 @@ fn a_task_result_while_talking_cannot_keep_the_ask_after_a_later_go() {
             .body["status"],
         "asked"
     );
+}
+
+#[test]
+fn promise_details_and_both_boards_require_the_same_fresh_original_chat_receipt() {
+    for receipt in ["missing", "stale", "wrong-chat", "fresh"] {
+        let c = Chat::new();
+        c.nora("request", "Build the basket.");
+        let opened = c
+            .track(json!({
+                "action":"open", "friend":"Nora", "words":"Build the basket.",
+                "state":"go", "owners":["Nora"], "steps":["basket"], "covers":["basket"]
+            }))
+            .unwrap();
+        let id = &opened["id"];
+        let agreed_at = c.clock.now_ms();
+        c.clock.advance(MIN);
+        let arc = c.daemon.arc_store().unwrap();
+        arc.put_record(
+            ouro_arc::KIND_SCHEDULED_TASKS,
+            "result",
+            &json!({
+                "id":"result", "title":"result", "prompt":"report", "schedule":"once",
+                "enabled":true, "one_shot":true, "status":"completed",
+                "target_sense":"imessage", "target_conversation_id":"shop",
+                "last_run_ms":c.clock.now_ms()
+            }),
+        )
+        .unwrap();
+        let send = "tool:send_message:scheduled:result:final:digest";
+        match receipt {
+            "missing" => {}
+            "stale" => delivered_at(&c.daemon, send, "shop", "built it", agreed_at),
+            "wrong-chat" => delivered(&c.daemon, send, "elsewhere", "built it"),
+            "fresh" => delivered(&c.daemon, send, "shop", "built it"),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            c.track(json!({"action":"link","id":id,"kept_by":"result"}))
+                .unwrap()["linked"],
+            *id
+        );
+        assert!(
+            ouro_daemon::heart::obligations::sweep(
+                &arc,
+                c.daemon.bundle().root(),
+                c.clock.now_ms()
+            )
+            .kept
+            .is_empty()
+        );
+        let detail = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(
+            detail["kept_by"]["state"],
+            if receipt == "fresh" { "told" } else { "done" }
+        );
+        assert_eq!(detail["record"]["status"], "asked");
+        assert!(detail["record"]["steps"][0]["done"].is_null());
+        assert_eq!(detail["covers"], json!(["basket"]));
+        let family = c.next_turn();
+        let mut req = TurnRequest::new("imessage:shop", "Check the saved ask.");
+        req.friend_id = Some("friend-nora".into());
+        req.trust = Trust::Acquaintance;
+        let model = Recording(Mutex::new(Vec::new()));
+        c.daemon.run_turn(&req, &model).unwrap();
+        let direct = turn_context(&model.0.lock().unwrap()[0]);
+        if receipt == "fresh" {
+            assert!(
+                family.contains("scheduled task result delivered; check the steps left"),
+                "{family}"
+            );
+            assert!(direct.contains("on result ["), "{direct}");
+        }
+        for board in [&family, &direct] {
+            if receipt == "fresh" {
+                assert!(
+                    !board.contains("the task didn't cover this agreement"),
+                    "{board}"
+                );
+            } else {
+                assert!(
+                    board.contains(detail["kept_by"]["how"].as_str().unwrap()),
+                    "{board}"
+                );
+                assert!(
+                    !board.contains("scheduled task result delivered"),
+                    "{board}"
+                );
+            }
+        }
+        assert!(direct.contains("left: basket"), "{direct}");
+        assert!(family.contains("#1 basket"), "{family}");
+        println!(
+            "receipt={receipt}; details={}; direct and Family agree; step remains open",
+            detail["kept_by"]
+        );
+    }
+}
+
+#[test]
+fn a_closed_asks_go_is_history_not_current_scope_in_lookup_and_details() {
+    for outcome in ["moot", "not_kept", "unknown", "kept"] {
+        let c = Chat::new();
+        c.nora("request", "Build the basket.");
+        let opened = c
+            .track(json!({
+                "action":"open", "friend":"Nora", "words":"Build the basket.",
+                "state":"go", "owners":["Nora"], "steps":["basket"], "covers":["basket"]
+            }))
+            .unwrap();
+        let id = &opened["id"];
+        let active = c.track(json!({"action":"ask","id":id})).unwrap();
+        assert_eq!(active["state"], "go");
+        assert_eq!(active["covers"], json!(["basket"]));
+        if outcome == "kept" {
+            c.track(json!({"action":"step","id":id,"step":"basket","note":"built"}))
+                .unwrap();
+        }
+        c.clock.advance(MIN);
+        c.track(json!({"action":"close","id":id,"outcome":outcome,"note":"finished reviewing"}))
+            .unwrap();
+        let lookup = c.track(json!({"action":"ask","id":id})).unwrap();
+        let detail = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
+        for view in [&lookup, &detail] {
+            assert_eq!(view["state"], "closed");
+            assert_eq!(view["covers"], json!([]));
+            let line = view["decision"].as_str().unwrap();
+            assert!(
+                line.starts_with(&format!("closed as {outcome} at ")),
+                "{line}"
+            );
+            assert!(
+                line.contains("historical decision:") && line.ends_with("no current scope"),
+                "{line}"
+            );
+            assert!(line.contains("Build the basket."), "{line}");
+            if outcome != "kept" {
+                assert!(line.contains("historical covers: basket"), "{line}");
+            }
+        }
+        assert_eq!(lookup["decision"], detail["decision"]);
+        assert_eq!(detail["open"], false);
+        assert_eq!(detail["record"]["status"], outcome);
+        assert_eq!(
+            detail["record"]["steps"][0]["done"].is_null(),
+            outcome != "kept"
+        );
+        assert!(
+            c.track(json!({"action":"step","id":id,"step":"basket","note":"resume"}))
+                .is_err()
+        );
+        println!("outcome={outcome}; {}", detail["decision"]);
+    }
 }

@@ -50,7 +50,7 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - { version: v2-2.0.17, ref: c5d136ccf1b2b4a4b53f6d9b99c9a2c40d76d51d }
+          - { version: v2-2.0.37, ref: 37f0d99a46a4661bbd59d64bba660e0b13c4008b }
           - { version: candidate }
     env:
       CARGO_INCREMENTAL: "0"

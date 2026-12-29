@@ -13,9 +13,7 @@
 use crate::hands::outbound_record::note_read;
 use crate::heart::copies::{Copies, same_chat};
 use crate::heart::monitors;
-use crate::heart::obligations::{
-    ASKED, DUE_SOON_MS, PROMISE_KINDS, ask, due_ms, title, unkept,
-};
+use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, ask, due_ms, title, unkept};
 use crate::local_time;
 use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
 use crate::proprioception::related::{Desk, OpenCards, about};
