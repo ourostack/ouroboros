@@ -2,6 +2,7 @@
 //! text a phone renders cleanly, with numbered replies for the actions.
 
 use ouro_sense_sdk::{Capabilities, ComposedUi, UiAction};
+use std::str::FromStr;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rendered {
@@ -46,18 +47,71 @@ fn reply_word(text: &str) -> String {
         .to_lowercase()
 }
 
-/// The number a typed reply picks an action by, when it is one.
-pub fn reply_number(text: &str) -> Option<usize> {
-    reply_word(text).parse().ok()
+/// Whether `text` speaks of an amount ("$3", "3 %"), whose number is no answer's.
+pub fn is_amount(text: &str) -> bool {
+    text.contains(['$', '€', '£', '¥', '%'])
 }
 
-/// Maps a typed reply ("1", "approve") onto one of the card's actions, numbered from `first`.
-pub fn match_reply<'a>(ui: &'a ComposedUi, first: usize, text: &str) -> Option<&'a UiAction> {
-    if let Some(n) = reply_number(text) {
-        return n.checked_sub(first).and_then(|i| ui.actions.get(i));
+/// The number typed after an answer's word: "3", "#3" or "3.", but not "-3", "3.5" or "3?".
+pub fn number_after_word<T: FromStr>(part: &str) -> Option<T> {
+    let around = |c: char| "\"'“”‘’`*()[]".contains(c);
+    let part = part.trim_start_matches(around);
+    let part = part.trim_end_matches(|c: char| around(c) || ".,:!".contains(c));
+    let digits = part.strip_prefix('#').unwrap_or(part);
+    let plain = digits.bytes().all(|b| b.is_ascii_digit());
+    plain.then(|| digits.parse().ok()).flatten()
+}
+
+/// A typed reply's word and number: "approve", "3", or the two together, "approve 3".
+fn reply_parts(text: &str) -> (Option<String>, Option<usize>) {
+    let said = reply_word(text);
+    if is_amount(text) {
+        return (Some(said), None);
     }
-    let t = reply_word(text);
-    ui.actions
-        .iter()
-        .find(|a| a.label.to_lowercase() == t || a.id.to_lowercase() == t)
+    if let Ok(n) = said.parse() {
+        return (None, Some(n));
+    }
+    if let Some((word, number)) = text.trim().rsplit_once(char::is_whitespace)
+        && let Some(n) = number_after_word(number)
+    {
+        return (Some(reply_word(word)), Some(n));
+    }
+    (Some(said), None)
+}
+
+/// The number a typed reply picks an action by, when it has one.
+pub fn reply_number(text: &str) -> Option<usize> {
+    reply_parts(text).1
+}
+
+/// The actions a typed reply's word and number each name, when they name one.
+fn named<'a>(
+    ui: &'a ComposedUi,
+    first: usize,
+    (word, number): &(Option<String>, Option<usize>),
+) -> (Option<&'a UiAction>, Option<&'a UiAction>) {
+    let called = |t: &String| {
+        ui.actions
+            .iter()
+            .find(|a| a.label.to_lowercase() == *t || a.id.to_lowercase() == *t)
+    };
+    let at = |n: usize| n.checked_sub(first).and_then(|i| ui.actions.get(i));
+    (word.as_ref().and_then(called), number.and_then(at))
+}
+
+/// Maps a typed reply ("1", "approve", "approve 1") onto one of the card's actions, numbered from
+/// `first`. A word and a number together must name the same one.
+pub fn match_reply<'a>(ui: &'a ComposedUi, first: usize, text: &str) -> Option<&'a UiAction> {
+    let parts = reply_parts(text);
+    let (by_word, by_number) = named(ui, first, &parts);
+    match parts {
+        (Some(_), Some(_)) => by_word.filter(|a| by_number.is_some_and(|b| a.id == b.id)),
+        _ => by_word.or(by_number),
+    }
+}
+
+/// Whether a typed reply has this card's number with the word for another of its actions, such as
+/// "deny 1" where 1 approves.
+pub fn disagrees(ui: &ComposedUi, first: usize, text: &str) -> bool {
+    matches!(named(ui, first, &reply_parts(text)), (Some(a), Some(b)) if a.id != b.id)
 }

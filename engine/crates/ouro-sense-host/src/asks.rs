@@ -4,9 +4,11 @@
 //! The question and its answer are write-once facts beside the host's other decisions
 //! (`decisions.rs`). The scheduler asks, and resumes the job on the answer or on silence.
 
-use super::{Host, IngressApprovalContext, conv_key, reply_target, unified_threads};
-use crate::identity;
+use super::{
+    Host, IngressApprovalContext, PendingApproval, conv_key, reply_target, unified_threads,
+};
 use crate::runner::ApprovalPrompt;
+use crate::{compose, identity};
 use ouro_arc::{SideEffectStatus, TurnStatus};
 use ouro_core::exec::Trust;
 use ouro_core::policy::ApprovalCheckpoint;
@@ -15,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Questions are numbered from 101, so low numbers stay the chat cards' own Approve and Deny.
 /// Chosen with this feature on 2026-12-29, to keep the two apart; nothing depends on the size.
-const NUMBERED_AFTER: u64 = 100;
+pub(super) const NUMBERED_AFTER: u64 = 100;
 
 fn ask_key(checkpoint_id: &str) -> String {
     format!("decisions:ask:{checkpoint_id}")
@@ -102,24 +104,29 @@ struct Words {
 }
 
 fn words_of(text: &str) -> Option<Words> {
+    if compose::is_amount(text) {
+        return None;
+    }
     let text = text.to_lowercase();
+    let plain = |part: &str| {
+        part.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_string()
+    };
     let mut parts = text
         .split_whitespace()
-        .map(|part| part.trim_matches(|c: char| !c.is_alphanumeric()))
-        .filter(|part| !part.is_empty());
-    let (first, second) = (parts.next()?, parts.next());
+        .filter(|part| !plain(part).is_empty());
+    let (first, second) = (plain(parts.next()?), parts.next());
     if parts.next().is_some() {
         return None;
     }
-    let number = |part: &str| part.parse::<u64>().ok();
-    let (says, outright) = match first {
+    let (says, outright) = match first.as_str() {
         "approve" => (true, true),
         "deny" => (false, true),
         "yes" => (true, false),
         "no" => (false, false),
         _ => {
             return (second.is_none())
-                .then(|| number(first))
+                .then(|| first.parse::<u64>().ok())
                 .flatten()
                 .map(|n| Words {
                     says: None,
@@ -129,7 +136,8 @@ fn words_of(text: &str) -> Option<Words> {
         }
     };
     let number = match second {
-        Some(part) => Some(number(part)?),
+        Some(_) if text.contains('?') => return None,
+        Some(part) => Some(compose::number_after_word(part)?),
         None => None,
     };
     Some(Words {
@@ -356,8 +364,17 @@ impl Host {
         self.read_words(sense, p, cards, text, &words)
             .unwrap_or_else(|e| {
                 self.alert("asks_unread", &p.idempotency_key, &e);
-                // It may be for a question, so it can't be left to answer a card either.
-                let answers = words.outright || (words.says.is_some() && words.number.is_some());
+                // It may be for a question, so it can't be left to answer a card either. A low
+                // number is never a question's.
+                let answers = match words.number {
+                    Some(n) if n <= NUMBERED_AFTER => {
+                        matches!(cards, IngressApprovalContext::NoneOpen) && words.says.is_some()
+                    }
+                    Some(_) => {
+                        words.says.is_some() || !matches!(cards, IngressApprovalContext::NoneOpen)
+                    }
+                    None => words.outright,
+                };
                 answers.then(|| {
                     AskReading::nothing(
                         "[This approved and denied nothing: which requests wait here couldn't be \
@@ -420,10 +437,15 @@ impl Host {
                     }
                 };
         }
-        // Cards number upwards while any waits, so one can reach a question's number.
-        let picks_card = words.says.is_none() && cards.cards().iter().any(|c| c.may_mean(text));
+        // With about fifty cards waiting, one reaches a question's number. Then it answers neither.
+        let names_card = words.number.is_some_and(|n| {
+            let numbers = |card: &PendingApproval| card.first as u64..card.next() as u64;
+            live.iter()
+                .chain(&ran_out)
+                .any(|card| numbers(card).contains(&n))
+        });
         let chosen = match (words.number, words.says) {
-            (Some(_), _) if picks_card => None,
+            (Some(_), _) if names_card => None,
             (Some(n), _) => open.iter().find(|o| o.ask.number == n),
             (None, Some(_)) if replied.is_some() => replied,
             // One they may never have seen needs its number.
@@ -439,7 +461,7 @@ impl Host {
         let elsewhere = match words.number {
             // Low numbers are the cards' own.
             Some(n) if n <= NUMBERED_AFTER => has_card || open.is_empty(),
-            Some(n) if picks_card => open.iter().all(|o| o.ask.number != n),
+            Some(n) if names_card => open.iter().all(|o| o.ask.number != n),
             // A number on its own may answer anything the two were talking about.
             Some(_) => words.says.is_none() && open.is_empty(),
             None => (open.is_empty() && !another) || (has_card && !words.outright),
@@ -613,10 +635,18 @@ mod tests {
         };
         assert_eq!(words_of("Approve 101."), words(Some(true), true, Some(101)));
         assert_eq!(words_of("deny #102"), words(Some(false), true, Some(102)));
+        for quoted in ["\"approve 101\".", "approve [101]", "approve 101:"] {
+            assert_eq!(words_of(quoted), words(Some(true), true, Some(101)));
+        }
         assert_eq!(words_of("Yes!"), words(Some(true), false, None));
         assert_eq!(words_of(" 101 "), words(None, false, Some(101)));
         for talk in [
             "yes please",
+            "approve $101",
+            "deny 101 %",
+            "approve -101",
+            "approve 101?",
+            "approve 101 ?",
             "approve it",
             "101 people",
             "no 101 is fine",

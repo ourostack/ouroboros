@@ -1,0 +1,1 @@
+"approve 3" or "deny 4" now answers the waiting approval with that number, as "3" and "4" already did. When the word and the number don't match, such as "deny 3" where 3 approves, nothing is approved or denied and the reply says what that number is for. An amount, such as "approve $3", is read as ordinary talk.
