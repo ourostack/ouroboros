@@ -1042,7 +1042,7 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
     for (let i = 0; i < rest.length; i += 1) {
       if (rest[i] === "--provider") {
         const value = rest[i + 1]
-        if (!isAgentProvider(value)) throw new Error(`Unknown provider ${value ?? "(missing)"}. Use --provider azure|anthropic|minimax|openai-codex|github-copilot.`)
+        if (!isAgentProvider(value)) throw new Error(`Unknown provider ${value ?? "(missing)"}. Use --provider azure|anthropic|minimax|openai-codex|github-copilot|openai-compatible|openai-compatible-gemini.`)
         provider = value
         i += 1
         continue
@@ -1063,7 +1063,7 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
   for (let i = 0; i < rest.length; i += 1) {
     if (rest[i] === "--provider") {
       const value = rest[i + 1]
-      if (!isAgentProvider(value)) throw new Error(`Unknown provider ${value ?? "(missing)"}. Use --provider azure|anthropic|minimax|openai-codex|github-copilot.`)
+      if (!isAgentProvider(value)) throw new Error(`Unknown provider ${value ?? "(missing)"}. Use --provider azure|anthropic|minimax|openai-codex|github-copilot|openai-compatible|openai-compatible-gemini.`)
       provider = value
       i += 1
       continue
