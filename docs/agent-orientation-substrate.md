@@ -263,7 +263,9 @@ Workbench history is a projection over these receipts. It is allowed to be
 beautiful and useful, but it is not the source of truth and does not refresh
 Sentinel by reading.
 
-`history/YYYY-MM-DD.jsonl` is the append-only durable Sentinel ledger. Individual
+`history/YYYY-MM-DD.jsonl` is the recent Sentinel ledger. Lines are only ever added to
+a day, and whole old days are cleared once newer ones hold at least 512 receipts.
+Individual
 `receipts/<receiptId>.json` detail files are a bounded recent-detail cache:
 Sentinel keeps the newest detail files plus the current/latest-ready receipts
 and prunes older duplicates during mutating refreshes so agent bundles do not
