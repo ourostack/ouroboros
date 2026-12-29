@@ -373,13 +373,13 @@ fn a_guest_sees_and_cancels_only_the_tasks_its_own_chat_scheduled() {
     let task = |title: &str| json!({"title": title, "prompt": "Say hello.", "in_minutes": 60});
     let (made, _) = w.call("chat:robin", Trust::Friend, "schedule_task", task(PRIVATE));
     let made: Value = serde_json::from_str(&made).unwrap();
+    let id = json!({"id": made["task"]["id"].as_str().unwrap()});
     for trust in GUESTS {
-        for input in [json!({}), json!({"id": made["id"]})] {
+        for input in [json!({}), id.clone()] {
             let (said, _) = w.call(SAM, trust, "list_scheduled_tasks", input);
             assert!(!said.contains(PRIVATE), "{said}");
         }
-        let id = json!({"id": made["id"]});
-        let (said, failed) = w.call(SAM, trust, "cancel_scheduled_task", id);
+        let (said, failed) = w.call(SAM, trust, "cancel_scheduled_task", id.clone());
         assert!(failed && !said.contains(PRIVATE), "{said}");
     }
     w.call(SAM, Trust::Friend, "schedule_task", task("Sam's own"));
@@ -588,6 +588,54 @@ fn a_family_request_needs_a_private_review_and_the_first_decision_stands() {
     assert_eq!(
         serde_json::from_str::<Value>(&text).unwrap()["pending"],
         json!([])
+    );
+}
+
+#[test]
+fn another_session_lists_a_task_without_its_link_key_and_reads_it_whole_by_id() {
+    let w = world();
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let hidden = "https://plans.example/s/[REDACTED:link-key]";
+    let task = json!({"title": "Plan", "prompt": format!("Update {link}"), "in_minutes": 60});
+    let (made, _) = w.call("cli", Trust::Own, "schedule_task", task);
+    let made: Value = serde_json::from_str(&made).unwrap();
+    let id = json!({"id": made["task"]["id"].as_str().unwrap()});
+
+    let (mine, _) = w.call("cli", Trust::Own, "list_scheduled_tasks", json!({}));
+    assert!(mine.contains(link), "{mine}");
+    let other = |tool: &str, input: Value| w.call("cli:other", Trust::Own, tool, input).0;
+    let listed = other("list_scheduled_tasks", json!({}));
+    assert!(
+        listed.contains(hidden) && !listed.contains(link) && listed.contains("shows it whole"),
+        "{listed}"
+    );
+    let whole = other("list_scheduled_tasks", id.clone());
+    assert!(whole.contains(link), "{whole}");
+    // Wherever a brief ends inside a link, no start of its key is left.
+    for before in [60, 85, 92] {
+        let prompt = format!("{:.<before$} {link}", "Update");
+        let task = json!({"title": "Cut", "prompt": prompt, "in_minutes": 60});
+        w.call("cli", Trust::Own, "schedule_task", task);
+    }
+    let listed = other("list_scheduled_tasks", json!({}));
+    assert!(listed.contains("Update....."), "{listed}");
+    assert!(!listed.contains("q7Zt"), "{listed}");
+    let cancelled = other("cancel_scheduled_task", id);
+    assert!(
+        cancelled.contains(hidden) && !cancelled.contains(link),
+        "{cancelled}"
+    );
+
+    let watch = json!({"title": "Plan", "prompt": "Tell me.", "on_event": link});
+    let (made, _) = w.call("cli", Trust::Own, "schedule_task", watch);
+    let made: Value = serde_json::from_str(&made).unwrap();
+    assert!(made.to_string().contains(link), "{made}");
+    let id = json!({"id": made["watch_id"].as_str().unwrap()});
+    let cancelled = other("cancel_scheduled_task", id);
+    assert!(
+        cancelled.contains(hidden) && !cancelled.contains(link),
+        "{cancelled}"
     );
 }
 

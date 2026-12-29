@@ -479,9 +479,8 @@ fn sql_cell_to_json(val: ValueRef<'_>, parse_json_col: bool) -> Value {
                 return parsed;
             }
             if s.chars().count() > MAX_SINGLE_CELL_CHARS {
-                let mut clipped: String = s.chars().take(MAX_SINGLE_CELL_CHARS).collect();
-                clipped.push_str("...[truncated]");
-                Value::String(clipped)
+                let clipped = ouro_core::redact::cut_before_key(&s, MAX_SINGLE_CELL_CHARS);
+                Value::String(format!("{clipped}...[truncated]"))
             } else {
                 Value::String(s.into_owned())
             }
