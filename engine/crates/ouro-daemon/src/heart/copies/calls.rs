@@ -89,6 +89,8 @@ pub enum For {
     ListScheduledTasks,
     /// No tool: [`texts`] answers it.
     TakeText,
+    /// No tool: the host asks who is in a chat ([`crate::hands::contacts`]).
+    ContactCards,
 }
 
 impl For {
@@ -103,6 +105,7 @@ impl For {
             Self::ReadChat => "read_chat",
             Self::ListScheduledTasks => "list_scheduled_tasks",
             Self::TakeText => "take_text",
+            Self::ContactCards => "contact_cards",
         }
     }
 
@@ -114,7 +117,10 @@ impl For {
     /// Whether it can take a minute (a phone rings, Find My opens, a chat is long), which no other
     /// call waits for.
     fn is_slow(self) -> bool {
-        matches!(self, Self::VoiceCall | Self::Whereabouts | Self::ReadChat)
+        matches!(
+            self,
+            Self::VoiceCall | Self::Whereabouts | Self::ReadChat | Self::ContactCards
+        )
     }
 
     /// That it certainly didn't happen, and why.

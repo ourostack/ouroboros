@@ -59,6 +59,28 @@ fn handles_match_phone_or_ci(stored: &str, incoming: &str) -> bool {
     stored_t.eq_ignore_ascii_case(incoming_t)
 }
 
+/// Whether two iMessage addresses are the same number or email, however each is written.
+pub fn same_address(a: &str, b: &str) -> bool {
+    handles_match_phone_or_ci(a, b)
+}
+
+/// `raw` from a contact card the way iMessage writes an address, or `None` when it isn't a whole
+/// number or an email. A number without its country code is taken for one only at the 10 digits
+/// [`same_address`] reads as North American.
+pub fn reachable_address(raw: &str) -> Option<String> {
+    // Contacts puts invisible marks and no-break spaces in numbers.
+    let plain: String = raw.chars().filter(char::is_ascii).collect();
+    let plain = plain.trim();
+    if raw.contains('@') {
+        return (!raw.trim().contains(char::is_whitespace)).then(|| raw.trim().to_lowercase());
+    }
+    let digits = normalize_phone_handle(plain)?;
+    // No North American area code starts with 0 or 1.
+    let whole = plain.starts_with('+')
+        || (digits.len() == 11 && digits.starts_with('1') && digits.as_bytes()[1] >= b'2');
+    whole.then(|| format!("+{digits}"))
+}
+
 impl ExternalId {
     /// Whether this stored identity matches the inbound sender.
     ///
@@ -159,6 +181,25 @@ pub fn owner_of(records: impl IntoIterator<Item = FriendRecord>) -> Option<Frien
     owners.all(|o| o.id == first.id).then_some(first)
 }
 
+/// What a family member's contacts say of an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedAs {
+    /// `saved as Kit in Pat's contacts`.
+    pub name: String,
+    /// Which friend records the card fits, when that is more than one.
+    pub unsure: Option<String>,
+}
+
+impl std::fmt::Display for SavedAs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.name)?;
+        match &self.unsure {
+            Some(unsure) => write!(f, "; {unsure}"),
+            None => Ok(()),
+        }
+    }
+}
+
 pub trait FriendDirectory: Send + Sync {
     fn lookup_in_tenant(
         &self,
@@ -192,6 +233,11 @@ pub trait FriendDirectory: Send + Sync {
     ) -> Option<FriendRecord> {
         self.lookup_in_tenant(transport, external_id, tenant)
             .or_else(|| self.lookup(transport, &self.current_did(external_id)?))
+    }
+
+    /// What the family member saved whoever has this address as. It says nothing of trust.
+    fn saved_as(&self, _transport: &str, _external_id: &str) -> Option<SavedAs> {
+        None
     }
 
     /// Every record the directory holds.

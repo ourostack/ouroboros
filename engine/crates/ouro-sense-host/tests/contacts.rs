@@ -1,0 +1,406 @@
+//! People in iMessage chats known by their contact card ([`ouro_sense_host::contacts`]).
+
+use crate::common::*;
+use ouro_core::exec::Trust;
+use ouro_sense_host::config::TransportBinding;
+use ouro_sense_host::contacts::{Card, Contacts, SavedContacts};
+use ouro_sense_host::friends::{
+    FriendDirectory, FriendRecord, StaticFriends, reachable_address, same_address,
+};
+use ouro_sense_host::runner::TurnReply;
+use ouro_sense_sdk::client::SenseClient;
+use ouro_sense_sdk::{Capabilities, InboundParams};
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const PHONE: &str = "+15550100001";
+const EMAIL: &str = "kit@example.test";
+const OTHER: &str = "+15550100002";
+
+type Read = dyn Fn(&[String]) -> Result<Vec<Card>, String> + Send + Sync;
+
+/// A family member's contacts, and what was saved to friend records.
+struct Book {
+    read: Box<Read>,
+    asked: Mutex<Vec<Vec<String>>>,
+    linked: Mutex<Vec<(String, String)>>,
+    fail_link: Mutex<bool>,
+}
+
+impl Contacts for Book {
+    fn cards(&self, addresses: &[String]) -> Result<Vec<Card>, String> {
+        self.asked.lock().unwrap().push(addresses.to_vec());
+        (self.read)(addresses)
+    }
+
+    fn link(&self, friend_id: &str, address: &str) -> Result<(), String> {
+        let fail = *self.fail_link.lock().unwrap();
+        let pair = (friend_id.to_string(), address.to_string());
+        self.linked.lock().unwrap().push(pair);
+        match fail {
+            true => Err("synthetic link failure".into()),
+            false => Ok(()),
+        }
+    }
+}
+
+fn card(name: &str, addresses: &[&str]) -> Card {
+    Card {
+        name: name.into(),
+        whose: Some("Pat".into()),
+        addresses: addresses.iter().map(|a| a.to_string()).collect(),
+        shared: Vec::new(),
+    }
+}
+
+/// A host whose turns answer with who sent the message and who is in the group.
+fn rig_reading(
+    friends: Vec<FriendRecord>,
+    read: impl Fn(&[String]) -> Result<Vec<Card>, String> + Send + Sync + 'static,
+    patience: Duration,
+) -> (Rig, Arc<Book>) {
+    let runner = FnRunner::new(|req, _| {
+        let group = req.group.clone().unwrap_or_default().participants;
+        let group: Vec<_> = group.iter().map(|p| p.label()).collect();
+        let id = req.sender.friend_id.clone().unwrap_or_default();
+        TurnReply::Text(format!(
+            "{id} {:?}: {}",
+            req.sender.effective,
+            group.join(", ")
+        ))
+    });
+    let rig = rig_with_friends(
+        runner,
+        |cfg| {
+            cfg.senses[0].transports.push(TransportBinding {
+                transport: "imessage".into(),
+                trust_ceiling: Trust::Family,
+            });
+        },
+        friends,
+    );
+    let book = Arc::new(Book {
+        read: Box::new(read),
+        asked: Mutex::default(),
+        linked: Mutex::default(),
+        fail_link: Mutex::default(),
+    });
+    rig.host.set_contacts(book.clone(), patience);
+    (rig, book)
+}
+
+fn connected(rig: &Rig, caps: Capabilities) -> (SenseClient, Arc<Recorder>) {
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    (client, rec)
+}
+
+fn rig_with_cards(friends: Vec<FriendRecord>, cards: Vec<Card>) -> (Rig, Arc<Book>) {
+    rig_reading(friends, move |_| Ok(cards.clone()), T)
+}
+
+fn in_group(sender: &str, key: &str) -> InboundParams {
+    let mut message = inbound("imessage", "group-1", sender, key, "hi");
+    message.transport_meta = json!({"is_group": true, "participants": [PHONE, OTHER]});
+    message
+}
+
+/// What was noted about the held message `key`, once it is held.
+fn held(rig: &Rig, key: &str) -> String {
+    let key = format!("stranger:chat:imessage:{key}");
+    let note = || rig.store.get_side_effect(&key).unwrap();
+    wait_for("the message to be held", || note().is_some());
+    note().unwrap().receipt.unwrap()["reason"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn kit() -> FriendRecord {
+    friend("kit", Trust::Friend, "imessage-handle", EMAIL)
+}
+
+#[test]
+fn a_known_friend_writing_from_a_new_number_is_answered() {
+    let (rig, book) = rig_with_cards(vec![kit()], vec![card("Kit", &[PHONE, EMAIL])]);
+    let (client, rec) = connected(&rig, text_caps());
+
+    client.send_inbound(&in_group(PHONE, "one")).unwrap();
+    wait_for("the answer", || rec.texts().len() == 1);
+    assert!(
+        rec.texts()[0].starts_with("kit Friend: kit (friend_id: kit), "),
+        "{:?}",
+        rec.texts()
+    );
+    wait_for("the number to be saved", || {
+        *book.linked.lock().unwrap() == [("kit".to_string(), PHONE.to_string())]
+    });
+    // Only the people in the chat are looked up.
+    assert_eq!(book.asked.lock().unwrap()[0], [PHONE, OTHER]);
+
+    let direct = inbound("imessage", "kit-direct", PHONE, "two", "hi again");
+    client.send_inbound(&direct).unwrap();
+    wait_for("the direct answer", || rec.texts().len() == 2);
+    assert!(rec.texts()[1].starts_with("kit Friend"));
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(book.asked.lock().unwrap().len(), 1, "one read serves both");
+    assert_eq!(book.linked.lock().unwrap().len(), 1);
+    client.shutdown();
+}
+
+#[test]
+fn a_group_shows_the_names_its_family_member_saved() {
+    let (rig, _) = rig_with_cards(vec![kit()], vec![card("Lee", &[OTHER])]);
+    let (client, rec) = connected(&rig, text_caps());
+
+    client.send_inbound(&in_group(EMAIL, "one")).unwrap();
+    wait_for("the answer", || rec.texts().len() == 1);
+    assert_eq!(
+        rec.texts()[0],
+        format!("kit Friend: {PHONE}, {OTHER} (saved as Lee in Pat's contacts)")
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_saved_name_gives_nobody_trust() {
+    // The record has the saved name, and none of the card's addresses.
+    let (rig, book) = rig_with_cards(vec![kit()], vec![card("kit", &[PHONE])]);
+    let (client, rec) = connected(&rig, text_caps());
+
+    client.send_inbound(&in_group(PHONE, "one")).unwrap();
+    let why = held(&rig, "one");
+    assert!(
+        why.contains("They are saved as kit in Pat's contacts"),
+        "{why}"
+    );
+    assert!(rig.host.wait_idle(T));
+    assert!(rec.texts().is_empty());
+    assert!(book.linked.lock().unwrap().is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn two_possible_matches_merge_nothing() {
+    let sam = friend("sam", Trust::Family, "imessage-handle", "+15550100003");
+    let cards = vec![card("Kit", &[PHONE, EMAIL, "+15550100003"])];
+    let (rig, book) = rig_with_cards(vec![kit(), sam], cards);
+    let (client, rec) = connected(&rig, text_caps());
+
+    client.send_inbound(&in_group(PHONE, "one")).unwrap();
+    let why = held(&rig, "one");
+    assert!(
+        why.contains("kit (friend_id: kit) and sam (friend_id: sam), so nothing was merged"),
+        "{why}"
+    );
+    // Two people's cards hold the address they share: it says nothing of which one wrote.
+    let shared = vec![card("Kit", &[PHONE, EMAIL]), card("Lee", &[PHONE])];
+    let (shared, shared_book) = rig_with_cards(vec![kit()], shared);
+    let (other_client, other_rec) = connected(&shared, text_caps());
+    other_client.send_inbound(&in_group(PHONE, "one")).unwrap();
+    let why = held(&shared, "one");
+    assert!(why.contains("saved as Kit and as Lee"), "{why}");
+
+    assert!(rig.host.wait_idle(T) && shared.host.wait_idle(T));
+    assert!(rec.texts().is_empty() && other_rec.texts().is_empty());
+    assert!(book.linked.lock().unwrap().is_empty());
+    assert!(shared_book.linked.lock().unwrap().is_empty());
+    client.shutdown();
+    other_client.shutdown();
+}
+
+#[test]
+fn a_shared_address_gives_nobody_anothers_trust() {
+    let dad = friend("dad", Trust::Family, "imessage-handle", EMAIL);
+    let shared = |phone: &str| Card {
+        shared: vec![EMAIL.into()],
+        ..card("Dad", &[phone])
+    };
+    let cards = vec![shared("+15550100003"), shared(PHONE)];
+    let (rig, book) = rig_with_cards(vec![dad], cards);
+    let (client, rec) = connected(&rig, text_caps());
+
+    let mut message = in_group(PHONE, "one");
+    message.transport_meta["participants"] = json!([PHONE, EMAIL]);
+    client.send_inbound(&message).unwrap();
+    held(&rig, "one");
+    // The record that has it is still its own.
+    message = in_group(EMAIL, "two");
+    client.send_inbound(&message).unwrap();
+    wait_for("the answer", || rec.texts().len() == 1);
+    assert!(rec.texts()[0].starts_with("dad Family"));
+    assert!(rig.host.wait_idle(T));
+    assert!(book.linked.lock().unwrap().is_empty());
+    client.shutdown();
+}
+
+/// The friends and their cards on their own, for a test that sets the time.
+fn directory(
+    patience: Duration,
+    read: impl Fn(&[String]) -> Result<Vec<Card>, String> + Send + Sync + 'static,
+) -> SavedContacts {
+    let contacts = SavedContacts::new(Arc::new(StaticFriends(vec![kit()])));
+    let book = Book {
+        read: Box::new(read),
+        asked: Mutex::default(),
+        linked: Mutex::default(),
+        fail_link: Mutex::default(),
+    };
+    contacts.read_from(Arc::new(book), patience);
+    contacts
+}
+
+#[test]
+fn contacts_that_failed_are_read_again_a_minute_later() {
+    let up = Arc::new(Mutex::new(false));
+    let is_up = Arc::clone(&up);
+    let contacts = directory(T, move |_| match *is_up.lock().unwrap() {
+        true => Ok(vec![card("Kit", &[PHONE, EMAIL])]),
+        false => Err("asleep".to_string()),
+    });
+    let found = |now_ms| {
+        contacts.look_up(PHONE, &[], now_ms);
+        contacts.lookup("imessage", PHONE).map(|f| f.id)
+    };
+    assert_eq!(found(0), None);
+    *up.lock().unwrap() = true;
+    assert_eq!(found(59_999), None);
+    assert_eq!(found(60_000).as_deref(), Some("kit"));
+}
+
+#[test]
+fn a_failed_address_link_is_tried_again() {
+    let contacts = SavedContacts::new(Arc::new(StaticFriends(vec![kit()])));
+    let book = Arc::new(Book {
+        read: Box::new(|_| Ok(vec![card("Kit", &[PHONE, EMAIL])])),
+        asked: Mutex::default(),
+        linked: Mutex::default(),
+        fail_link: Mutex::new(true),
+    });
+    contacts.read_from(book.clone(), T);
+    contacts.look_up(PHONE, &[], 0);
+    wait_for("the failed link attempt", || !book.linked.lock().unwrap().is_empty());
+    *book.fail_link.lock().unwrap() = false;
+    wait_for("the link to be retried", || {
+        contacts.look_up(PHONE, &[], 1);
+        book.linked.lock().unwrap().len() == 2
+    });
+    contacts.look_up(PHONE, &[], 2);
+    assert_eq!(book.linked.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_chat_waits_at_length_once_for_contacts_that_dont_answer() {
+    let patience = Duration::from_secs(5);
+    let contacts = directory(patience, |_| {
+        std::thread::sleep(Duration::from_secs(60));
+        Ok(Vec::new())
+    });
+    let waited = |now_ms| {
+        let from = Instant::now();
+        contacts.look_up(PHONE, &[], now_ms);
+        from.elapsed()
+    };
+    assert!(waited(0) >= patience);
+    assert!(waited(1) < patience);
+}
+
+#[test]
+fn a_strangers_message_waits_only_briefly_for_the_cards_of_others() {
+    let patience = Duration::from_secs(5);
+    let contacts = directory(patience, |asked| {
+        if asked.contains(&OTHER.to_string()) {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        Ok(Vec::new())
+    });
+    contacts.look_up(PHONE, &[], 0);
+    let from = Instant::now();
+    contacts.look_up(PHONE, &[OTHER.into()], 1);
+    assert!(from.elapsed() < patience);
+}
+
+#[test]
+fn the_same_person_by_email_or_phone_is_one_record() {
+    let by_phone = friend("kit", Trust::Friend, "imessage-handle", PHONE);
+    let (rig, book) = rig_with_cards(vec![by_phone], vec![card("Kit", &[PHONE, EMAIL])]);
+    let (client, rec) = connected(&rig, text_caps());
+
+    for (n, address) in [PHONE, EMAIL].into_iter().enumerate() {
+        let message = inbound("imessage", address, address, address, "hi");
+        client.send_inbound(&message).unwrap();
+        wait_for("the answer", || rec.texts().len() == n + 1);
+        assert!(rec.texts()[n].starts_with("kit Friend"));
+    }
+    wait_for("the email to be saved", || {
+        *book.linked.lock().unwrap() == [("kit".to_string(), EMAIL.to_string())]
+    });
+    client.shutdown();
+}
+
+#[test]
+fn someone_shut_out_stays_out_from_a_new_number() {
+    let mut out = friend("kit", Trust::Stranger, "imessage-handle", EMAIL);
+    out.admission_state = Some("revoked".into());
+    let (rig, book) = rig_with_cards(vec![out], vec![card("Kit", &[PHONE, EMAIL])]);
+    let (client, rec) = connected(&rig, text_caps());
+
+    let mut message = in_group(PHONE, "one");
+    message.transport_meta["admitted"] = json!(true);
+    client.send_inbound(&message).unwrap();
+    held(&rig, "one");
+    assert!(rig.host.wait_idle(T));
+    assert!(rec.texts().is_empty());
+    assert!(book.linked.lock().unwrap().is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn contacts_that_cannot_be_read_change_nothing() {
+    let refused = |_: &[String]| Err("no access".to_string());
+    // Answers long after the turn stopped waiting.
+    let slow = |_: &[String]| {
+        std::thread::sleep(Duration::from_secs(5));
+        Ok(vec![card("Kit", &[PHONE, EMAIL])])
+    };
+    let rigs = [
+        rig_reading(vec![kit()], refused, T).0,
+        rig_reading(vec![kit()], slow, Duration::from_millis(50)).0,
+    ];
+    for rig in rigs {
+        let (client, rec) = connected(&rig, text_caps());
+        client.send_inbound(&in_group(PHONE, "one")).unwrap();
+        let why = held(&rig, "one");
+        assert!(
+            why.starts_with(&format!(
+                "a stranger, {PHONE}, wrote, and strangers don't start a turn. peek_session"
+            )),
+            "{why}"
+        );
+        client.send_inbound(&in_group(EMAIL, "two")).unwrap();
+        wait_for("a known friend's answer", || rec.texts().len() == 1);
+        assert_eq!(rec.texts()[0], format!("kit Friend: {PHONE}, {OTHER}"));
+        client.shutdown();
+    }
+}
+
+#[test]
+fn a_cards_addresses_read_as_imessage_writes_them() {
+    for (raw, address) in [
+        ("(555) 010-0001", Some(PHONE)),
+        ("+1\u{a0}555\u{a0}010\u{2011}0001", Some(PHONE)),
+        ("\u{202a}+44 20 7946 0000\u{202c}", Some("+442079460000")),
+        (" Kit@Example.test ", Some(EMAIL)),
+        // Not a whole number: no country code, a short code, an extension.
+        ("020 7946 0000", None),
+        ("0163 296 000", None),
+        ("40404", None),
+        ("555 010 0001 x12", None),
+        ("", None),
+    ] {
+        assert_eq!(reachable_address(raw).as_deref(), address, "{raw:?}");
+    }
+    assert!(same_address("(555) 010-0001", PHONE));
+    assert!(!same_address(PHONE, OTHER));
+}
