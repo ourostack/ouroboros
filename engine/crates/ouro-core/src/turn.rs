@@ -6687,7 +6687,8 @@ struct CallStep {
 /// approval decision for the call at `start` when resuming: that call runs (or is refused)
 /// exactly as decided, without hooks or policy. While a person's words or an urgent note wait, a
 /// consequential call runs only when it says it is safe to run twice; otherwise it and the
-/// calls after it are skipped so the model can re-plan.
+/// calls after it are skipped so the model can re-plan. While a warning waits, so is any other
+/// call that changes something.
 fn process_calls(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -6780,12 +6781,12 @@ fn process_calls(
                 }
             }
         } else {
-            let yielding = descriptors
-                .iter()
-                .find(|d| d.name == calls[i].name && d.yields_to_guidance(&calls[i].input));
-            if let Some(tool) = yielding
-                && deps.cancel.has_steering()
-            {
+            let tool = descriptors.iter().find(|d| d.name == calls[i].name);
+            let yielding = tool.filter(|d| {
+                d.yields_to_guidance(&calls[i].input) && deps.cancel.has_steering()
+                    || d.yields_to_warning(&calls[i].input) && deps.cancel.holds_changes()
+            });
+            if let Some(tool) = yielding {
                 deps.telemetry.emit(
                     event(deps, cfg, "tool_calls_preempted", Level::Info)
                         .attr("tool", calls[i].name.as_str())

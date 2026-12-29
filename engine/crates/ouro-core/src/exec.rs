@@ -189,6 +189,8 @@ struct Guidance {
     sent_ms: Option<u64>,
     /// Whether it should change what the turn is about to do.
     urgent: bool,
+    /// Whether no call that changes anything may run before the turn reads it.
+    holds_changes: bool,
 }
 
 #[derive(Debug, Default)]
@@ -531,6 +533,19 @@ impl CancelToken {
         self.queue(text.into(), Vec::new(), urgent, id.map(str::to_owned), None)
     }
 
+    /// An urgent [`Self::steer_note`] that also skips messages and other writes, for news that
+    /// what the turn is about to do may already have been done.
+    pub fn steer_warning(&self, text: &str, id: &str) -> bool {
+        self.push(Guidance {
+            text: text.into(),
+            note_id: Some(id.into()),
+            pictures: Vec::new(),
+            sent_ms: None,
+            urgent: true,
+            holds_changes: true,
+        })
+    }
+
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
     pub fn note(&self, text: impl Into<String>) {
         self.queue(text.into(), Vec::new(), false, None, None);
@@ -544,20 +559,29 @@ impl CancelToken {
         note_id: Option<String>,
         sent_ms: Option<u64>,
     ) -> bool {
-        if text.trim().is_empty() {
-            return false;
-        }
-        let mut steering = self.steering();
-        if note_id.as_deref().is_some_and(|id| steering.knows(id)) {
-            return false;
-        }
-        steering.queued.push(Guidance {
+        self.push(Guidance {
             text,
             note_id,
             pictures,
             sent_ms,
             urgent,
-        });
+            holds_changes: false,
+        })
+    }
+
+    fn push(&self, piece: Guidance) -> bool {
+        if piece.text.trim().is_empty() {
+            return false;
+        }
+        let mut steering = self.steering();
+        if piece
+            .note_id
+            .as_deref()
+            .is_some_and(|id| steering.knows(id))
+        {
+            return false;
+        }
+        steering.queued.push(piece);
         true
     }
 
@@ -577,6 +601,12 @@ impl CancelToken {
     /// a person's words, or an urgent note.
     pub fn has_steering(&self) -> bool {
         self.steering().queued.iter().any(|piece| piece.urgent)
+    }
+
+    /// True while a [`Self::steer_warning`] is not yet delivered.
+    pub(crate) fn holds_changes(&self) -> bool {
+        let steering = self.steering();
+        steering.queued.iter().any(|piece| piece.holds_changes)
     }
 
     /// [`Self::has_steering`], or a note from another session the turn should read before it rests or waits on.
