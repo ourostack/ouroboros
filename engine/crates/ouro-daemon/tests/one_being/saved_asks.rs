@@ -102,6 +102,7 @@ fn an_idea_being_talked_through_says_so_to_the_next_strand() {
     let board = c.next_turn();
     assert!(
         board.contains("still talking: proposal only; no go to start work")
+            && board.contains("Answer the question or talk it through; don't start the proposed work.")
             && board.contains("shorter queues"),
         "{board}"
     );
@@ -138,6 +139,55 @@ fn an_idea_being_talked_through_says_so_to_the_next_strand() {
         shared.contains("shop/catalogue (last update unknown)"),
         "{shared}"
     );
+}
+
+#[test]
+fn answering_a_discussion_is_not_permission_to_build_or_an_instruction_on_closed_history() {
+    let guidance = "Answer the question or talk it through; don't start the proposed work.";
+    for (state, words, sourced) in [
+        ("talking", IDEA, true),
+        ("talking", "my inference about the shop", false),
+        ("go", "Build the catalogue.", true),
+        ("later", "Later.", true),
+        ("stopped", "Stop.", true),
+    ] {
+        let c = Chat::new();
+        if sourced {
+            c.nora("request", words);
+        }
+        let mut input = json!({"action":"open","friend":"Nora","words":words,
+            "state":state,"owners":["Nora"],"steps":["catalogue"]});
+        if state == "go" {
+            input["covers"] = json!(["catalogue"]);
+        }
+        let opened = c.track(input).unwrap();
+        let id = &opened["id"];
+        let expected = state == "talking" && sourced;
+        let detail = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
+        let lookup = c.track(json!({"action":"ask","id":id})).unwrap();
+        assert_eq!(opened["state"], state);
+        assert_eq!(
+            opened["covers"],
+            if state == "go" {
+                json!(["catalogue"])
+            } else {
+                json!([])
+            }
+        );
+        assert_eq!(lookup["decision"], detail["decision"]);
+        assert_eq!(lookup["decision"], opened["decision"]);
+        assert_eq!(c.next_turn().contains(guidance), expected);
+        assert_eq!(
+            detail["decision"].as_str().unwrap().contains(guidance),
+            expected
+        );
+        c.track(json!({"action":"close","id":id,"outcome":"moot"}))
+            .unwrap();
+        let closed = c.track(json!({"action":"ask","id":id})).unwrap();
+        assert_eq!(closed["state"], "closed");
+        assert_eq!(closed["covers"], json!([]));
+        assert!(!closed["decision"].as_str().unwrap().contains(guidance));
+    }
 }
 
 #[test]

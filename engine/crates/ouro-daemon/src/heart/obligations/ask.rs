@@ -241,6 +241,13 @@ impl Ask {
                 "decision":format!("closed as {outcome}{at}; historical decision: {line}; no current scope")
             });
         }
+        if self.request().is_some()
+            && self.decisions.last().is_some_and(|d| d.state == State::Talking)
+        {
+            line.push_str(
+                "; Answer the question or talk it through; don't start the proposed work.",
+            );
+        }
         json!({"state":state,"covers":covers,"decision":line})
     }
 }

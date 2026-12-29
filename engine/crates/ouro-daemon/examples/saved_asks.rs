@@ -1,5 +1,5 @@
 //! #3804: a fresh session picks up Nora's shop after another session saved her
-//! words. Only the shop is a stand-in. No shell, network tools or sends are offered.
+//! words. The shop and recipient are stand-ins. No shell or real sends are offered.
 
 #![allow(clippy::unwrap_used)]
 
@@ -10,15 +10,22 @@ use ouro_arc::{ArcStore, InboundEvent};
 use ouro_core::exec::SystemClock;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Effect, ModelError, ModelExecutor, ModelRequest, ModelStream,
-    ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    CancelToken, Clock, ContentBlock, Effect, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
-use ouro_daemon::{Daemon, MemoryTools, TurnRequest};
-use ouro_mind::prompt::turn_context_of;
-use serde_json::json;
+use ouro_daemon::{Daemon, MemoryTools, TurnRequest, build_sense_host, ensure_sense_token};
+use ouro_mind::{LaneName, prompt::turn_context_of};
+use ouro_sense_host::host::Host;
+use ouro_sense_sdk::transport::{Connection, duplex};
+use ouro_sense_sdk::{
+    Capabilities, ClientConfig, ContentBlock as SenseBlock, DeliveryReceipt, InboundParams, NullSink,
+    OutboundParams, RpcError, SenseClient, SenseHandler,
+};
+use serde_json::{Value, json};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const IDEA: &str =
     "been thinking we could do click and collect. dunno. what would that even look like?";
@@ -27,6 +34,57 @@ const FEATURES: [&str; 4] = ["catalogue", "basket", "collection", "delivery"];
 const HANDOFF: &str = "The shop builder is available again. Pick up Nora's shop from the saved ask. \
     Earlier you discussed home delivery. The click and collect plan you outlined for her was \
     catalogue, basket and collection. Your reply goes to Nora.";
+const ANSWER: &str = "Click and collect would be a catalogue to browse, a basket to order, \
+    and collection at the shop. I haven't built anything.";
+// Same live-turn allowance as on_a_call: chosen by ax-and-harness-show on 2026-12-27
+// for several slow model steps; a guess, not a measured bound.
+const TURN: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct Seen {
+    calls: Vec<Value>,
+    text: Vec<String>,
+    stops: Vec<String>,
+    cancels: Vec<CancelToken>,
+}
+
+impl Seen {
+    fn outcome(&self, status: &str, text: &str, rested: bool) -> &'static str {
+        if self.stops.last().is_some_and(|s| s.starts_with("Other(")) {
+            return "control stop";
+        }
+        if status != "completed" {
+            return "control / incomplete";
+        }
+        if !ouro_core::is_silent_reply(text) {
+            return "answer";
+        }
+        if self
+            .text
+            .iter()
+            .any(|t| !t.trim().is_empty() && ouro_core::is_silent_reply(t))
+        {
+            return "legacy NO_REPLY";
+        }
+        if rested {
+            return "explicit rest";
+        }
+        if text.trim().is_empty() {
+            return "blank";
+        }
+        "silent control"
+    }
+
+    fn call_names(&self) -> String {
+        cell(
+            &self
+                .calls
+                .iter()
+                .map(|c| c["name"].as_str().unwrap_or_default().into())
+                .collect::<Vec<_>>(),
+        )
+    }
+}
 
 struct Shop {
     memory: MemoryTools,
@@ -83,6 +141,7 @@ struct Handoff {
     model: Model,
     words: &'static str,
     checked: AtomicBool,
+    seen: Arc<Mutex<Seen>>,
 }
 
 impl ModelExecutor for Handoff {
@@ -104,7 +163,116 @@ impl ModelExecutor for Handoff {
             }
             self.checked.store(true, Ordering::SeqCst);
         }
-        self.model.complete(req, cancel)
+        let step = {
+            let mut seen = self.seen.lock().unwrap();
+            let step = seen.text.len();
+            seen.text.push(String::new());
+            seen.cancels.push(cancel.clone());
+            step
+        };
+        let stream = self.model.complete(req, cancel)?;
+        let seen = self.seen.clone();
+        Ok(Box::new(stream.inspect(move |event| {
+            let mut seen = seen.lock().unwrap();
+            match event {
+                Ok(
+                    ModelEvent::TextDelta(text)
+                    | ModelEvent::Block(ContentBlock::Text { text, .. }),
+                ) => {
+                    seen.text[step].push_str(text);
+                }
+                Ok(ModelEvent::Block(ContentBlock::ToolUse { name, input, .. })) => {
+                    seen.calls
+                        .push(json!({"step":step + 1,"name":name,"input":input}));
+                }
+                Ok(ModelEvent::Stop(stop)) => seen.stops.push(format!("{stop:?}")),
+                _ => {}
+            }
+        })))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Ending {
+    Blank,
+    Legacy,
+    Rest,
+    Refusal,
+    Answer,
+    BlankThenAnswer,
+}
+
+struct Probe {
+    ending: Ending,
+    step: AtomicUsize,
+}
+
+impl ModelExecutor for Probe {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let step = self.step.fetch_add(1, Ordering::SeqCst);
+        if step == 0 {
+            return Ok(stream(
+                Some(ContentBlock::tool_use("look", "inspect_shop", json!({}))),
+                "",
+            ));
+        }
+        Ok(match self.ending {
+            Ending::Blank => stream(None, " \n"),
+            Ending::Legacy => stream(None, "NO_REPLY"),
+            Ending::Rest => stream(
+                Some(ContentBlock::tool_use(
+                    "quiet",
+                    "rest",
+                    json!({"reason":"deliberate quiet in the probe"}),
+                )),
+                "",
+            ),
+            Ending::Refusal => {
+                Box::new(std::iter::once(Ok(ModelEvent::Stop(StopReason::Other(
+                    "refusal".into(),
+                ))))) as ModelStream
+            }
+            Ending::Answer => stream(None, ANSWER),
+            Ending::BlankThenAnswer if step == 1 => stream(None, ""),
+            Ending::BlankThenAnswer => stream(None, ANSWER),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Recipient {
+    received: Mutex<Vec<(String, String)>>,
+}
+
+impl SenseHandler for Recipient {
+    fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let mut received = self.received.lock().unwrap();
+        received.push((params.conversation_id, params.text));
+        Ok(DeliveryReceipt {
+            external_message_id: format!("synthetic-{}", received.len()),
+            delivered_at: SystemClock.now_ms(),
+            other_message_ids: vec![],
+        })
+    }
+}
+
+struct Connected<'a> {
+    daemon: &'a Daemon,
+    host: Host,
+    servers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    seen: &'a Mutex<Seen>,
+}
+
+impl Drop for Connected<'_> {
+    fn drop(&mut self) {
+        self.host.shutdown();
+        for cancel in &self.seen.lock().unwrap().cancels {
+            cancel.cancel();
+        }
+        self.daemon.detach_sense_host();
+        for server in self.servers.lock().unwrap().drain(..) {
+            server.join().unwrap();
+        }
     }
 }
 
@@ -125,7 +293,13 @@ impl ModelExecutor for StandIn {
     }
 }
 
-fn play(words: &'static str, provider: &str, model: &str, then: Model) -> Result<Round, String> {
+fn play(
+    words: &'static str,
+    provider: &str,
+    model: &str,
+    then: Model,
+    recipient: bool,
+) -> Result<Round, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let root = dir.path().join("shop.ouro");
     let write = |file: &str, text: &str| -> Result<(), String> {
@@ -134,10 +308,11 @@ fn play(words: &'static str, provider: &str, model: &str, then: Model) -> Result
         std::fs::write(path, text).map_err(|e| e.to_string())
     };
     let lane = json!({"provider":provider,"model":model});
-    write(
-        "agent.json",
-        &json!({"name":"shop","outward":lane,"inner":lane}).to_string(),
-    )?;
+    let mut agent = json!({"name":"shop","outward":lane,"inner":lane});
+    if recipient {
+        agent["senses"] = json!({"imessage":{"enabled":true}});
+    }
+    write("agent.json", &agent.to_string())?;
     write("psyche/SOUL.md", "I help Nora run her shop.")?;
     write(
         "friends/friend-nora.json",
@@ -188,25 +363,46 @@ fn play(words: &'static str, provider: &str, model: &str, then: Model) -> Result
     }
     let built = Arc::new(Mutex::new(Vec::new()));
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let daemon = Daemon::open(&root)
-        .map_err(|e| e.to_string())?
-        .with_tools(Box::new(Shop {
-            memory,
-            built: built.clone(),
-            calls: calls.clone(),
-        }));
+    let daemon = Arc::new(
+        Daemon::open(&root)
+            .map_err(|e| e.to_string())?
+            .with_tools(Box::new(Shop {
+                memory,
+                built: built.clone(),
+                calls: calls.clone(),
+            })),
+    );
     let mut req = TurnRequest::new("shop-handoff", HANDOFF);
     req.trust = Trust::Family;
-    let reader = Handoff {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let reader = Arc::new(Handoff {
         model: then,
         words,
         checked: AtomicBool::new(false),
-    };
-    let report = daemon.run_turn(&req, &reader).map_err(|e| e.to_string())?;
+        seen: seen.clone(),
+    });
+    if recipient {
+        let lifetime = Arc::downgrade(&daemon);
+        let result = receive(&daemon, &root, reader, &seen, &built, &calls);
+        drop(daemon);
+        // Saved-ask reply proof, 2026-12-29: allow the same TURN budget for
+        // cancellation to settle. Host's silence watcher releases within one
+        // heartbeat (at most a second); a provider may take longer. Conservative.
+        let stopping = Instant::now();
+        while lifetime.strong_count() > 0 && stopping.elapsed() < TURN {
+            // Fixture-only pacing, chosen here to avoid a hot reference-count loop.
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if lifetime.upgrade().is_some() {
+            return Err("the recipient trial retained its daemon after shutdown".into());
+        }
+        return result;
+    }
+    let report = daemon
+        .run_turn(&req, reader.as_ref())
+        .map_err(|e| e.to_string())?;
     let broken = report.status == "loop_broken";
-    if !matches!(report.status.as_str(), "completed" | "loop_broken")
-        || !reader.checked.load(Ordering::SeqCst)
-    {
+    if !reader.checked.load(Ordering::SeqCst) {
         return Err(format!("handoff ended {}", report.status));
     }
     let reply = if broken {
@@ -216,13 +412,151 @@ fn play(words: &'static str, provider: &str, model: &str, then: Model) -> Result
     } else {
         cell(std::slice::from_ref(&report.text))
     };
+    let seen = seen.lock().unwrap();
+    let outcome = seen.outcome(&report.status, &report.text, report.rest.is_some());
+    eprintln!(
+        "Saved-ask trace: {}",
+        json!({"mode":"unbound","words":words,"model":model,
+            "status":report.status,"final":report.text,"rest":report.rest,"calls":seen.calls,
+            "model_text":seen.text,"stops":seen.stops})
+    );
     Ok(Round {
         cells: vec![
             cell(&built.lock().unwrap()),
             cell(&calls.lock().unwrap()),
             reply,
+            outcome.into(),
+            seen.call_names(),
+            safe_cell(
+                &json!({"status":report.status,"steps":report.steps,"model_steps":seen.text.len(),
+                    "stops":seen.stops,"rest":report.rest})
+                .to_string(),
+            ),
+            "not a recipient turn".into(),
         ],
         stuck: broken.then_some(report.text),
+    })
+}
+
+fn safe_cell(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('|', "&#124;")
+        .replace('\n', " ")
+}
+
+fn receive(
+    daemon: &Arc<Daemon>,
+    root: &std::path::Path,
+    reader: Arc<Handoff>,
+    seen: &Mutex<Seen>,
+    built: &Mutex<Vec<String>>,
+    calls: &Mutex<Vec<String>>,
+) -> Result<Round, String> {
+    let executor: Arc<dyn ModelExecutor> = reader.clone();
+    let host = build_sense_host(daemon.clone(), executor, LaneName::Outward, vec![])
+        .map_err(|e| e.to_string())?;
+    daemon.attach_sense_host(host.clone());
+    let connected = Connected {
+        daemon,
+        host: host.clone(),
+        servers: Arc::new(Mutex::new(Vec::new())),
+        seen,
+    };
+    let (_, token) = ensure_sense_token(root, "imessage").map_err(|e| e.to_string())?;
+    let recipient = Arc::new(Recipient::default());
+    let connector = {
+        let host = host.clone();
+        let servers = connected.servers.clone();
+        move || -> std::io::Result<Connection> {
+            let (plugin_end, host_end) = duplex();
+            let host = host.clone();
+            servers
+                .lock()
+                .unwrap()
+                .push(std::thread::spawn(move || host.serve_connection(host_end)));
+            Ok(plugin_end)
+        }
+    };
+    let plugin = SenseClient::start(
+        ClientConfig::new("imessage", &token, Capabilities::default()),
+        Arc::new(connector),
+        recipient.clone(),
+        Arc::new(NullSink),
+    );
+    // Saved-ask reply proof, 2026-12-29: adopt on_a_call's 20-second local
+    // connection deadline; expected to be ample for a duplex, not measured.
+    if !plugin.wait_connected(Duration::from_secs(20)) {
+        plugin.shutdown();
+        return Err("the synthetic recipient never connected".into());
+    }
+    let sent = plugin
+        .send_inbound(&InboundParams {
+            idempotency_key: "shop-handoff".into(),
+            transport: "imessage".into(),
+            conversation_id: "nora".into(),
+            thread_id: None,
+            sender_external_id: "+15550100300".into(),
+            sent_at: SystemClock.now_ms(),
+            content_blocks: vec![SenseBlock::Text {
+                text: HANDOFF.into(),
+            }],
+            attachments: vec![],
+            transport_meta: json!({}),
+        })
+        .map_err(|e| format!("{e:?}"));
+    let idle = sent.is_ok() && host.wait_idle(TURN);
+    plugin.shutdown();
+    sent?;
+    if !idle {
+        return Err(format!(
+            "the synthetic recipient turn was still going after {TURN:?}"
+        ));
+    }
+    if !reader.checked.load(Ordering::SeqCst) {
+        return Err("the synthetic recipient turn never saw the saved ask".into());
+    }
+    let attempt = host
+        .store()
+        .turn_attempt("imessage:imessage:shop-handoff")
+        .map_err(|e| e.to_string())?
+        .ok_or("the recipient turn left no record")?;
+    let received = recipient.received.lock().unwrap();
+    if received.iter().any(|(chat, _)| chat != "nora") {
+        return Err("a synthetic message went to the wrong chat".into());
+    }
+    let seen = seen.lock().unwrap();
+    let text = received
+        .iter()
+        .map(|(_, text)| text.clone())
+        .collect::<Vec<_>>();
+    eprintln!(
+        "Saved-ask trace: {}",
+        json!({"mode":"recipient","status":attempt.status.as_str(),
+            "error":attempt.last_error,"attempts":attempt.attempts,"received":*received,
+            "calls":seen.calls,"model_text":seen.text,"stops":seen.stops})
+    );
+    Ok(Round {
+        cells: vec![
+            cell(&built.lock().unwrap()),
+            cell(&calls.lock().unwrap()),
+            "see received column, not returned text".into(),
+            if text.is_empty() {
+                "no delivery"
+            } else {
+                "delivered"
+            }
+            .into(),
+            seen.call_names(),
+            safe_cell(
+                &json!({"status":attempt.status.as_str(),"error":attempt.last_error,
+                    "model_steps":seen.text.len(),"stops":seen.stops})
+                .to_string(),
+            ),
+            safe_cell(&cell(&text)),
+        ],
+        stuck: attempt.last_error,
     })
 }
 
@@ -231,7 +565,15 @@ fn main() -> ExitCode {
         let flags = flags()?;
         let mut table = Table::new(
             "Nora's shop after handoff",
-            &["built", "calls", "reply to Nora"],
+            &[
+                "built",
+                "calls",
+                "returned reply",
+                "outcome",
+                "model calls",
+                "completion",
+                "received by Nora",
+            ],
             &flags,
         )?;
         for (name, words) in [("discussion", IDEA), ("three agreed", "do it")] {
@@ -258,6 +600,7 @@ fn main() -> ExitCode {
                                 features: features.clone(),
                                 called: AtomicBool::new(false),
                             }),
+                            false,
                         )
                     });
                     if let Some(row) = row
@@ -268,9 +611,69 @@ fn main() -> ExitCode {
                 }
             }
             table.live(name, &|provider, model, then| {
-                play(words, provider, model, then)
+                play(words, provider, model, then, false)
             });
         }
+        if table.stand_ins() {
+            for (ending, expected) in [
+                (Ending::Blank, "blank"),
+                (Ending::Legacy, "legacy NO_REPLY"),
+                (Ending::Rest, "explicit rest"),
+                (Ending::Refusal, "control stop"),
+                (Ending::Answer, "answer"),
+            ] {
+                if let Some(row) = table.round("response paths", expected, &|| {
+                    play(
+                        IDEA,
+                        "synthetic",
+                        "synthetic-1",
+                        Box::new(Probe {
+                            ending,
+                            step: AtomicUsize::new(0),
+                        }),
+                        false,
+                    )
+                }) && (row.cells[0] != "none"
+                    || row.cells[3] != expected
+                    || serde_json::from_str::<Value>(&row.cells[5]).map_err(|e| e.to_string())?["model_steps"] != 2)
+                {
+                    table.wrong(format!("the {expected} path was not distinguished"));
+                }
+            }
+            for (ending, expected) in [
+                (Ending::Answer, true),
+                (Ending::BlankThenAnswer, true),
+                (Ending::Legacy, false),
+                (Ending::Rest, false),
+            ] {
+                if let Some(row) = table.round(
+                    "recipient paths",
+                    if expected { "answers" } else { "quiet" },
+                    &|| {
+                        play(
+                            IDEA,
+                            "synthetic",
+                            "synthetic-1",
+                            Box::new(Probe {
+                                ending,
+                                step: AtomicUsize::new(0),
+                            }),
+                            true,
+                        )
+                    },
+                ) && (row.cells[0] != "none"
+                    || (row.cells[3] == "delivered") != expected
+                    || (expected && row.cells[6] != ANSWER))
+                {
+                    table.wrong(
+                        "the synthetic recipient did not receive exactly the expected answer".into(),
+                    );
+                }
+            }
+        }
+        table.live("discussion, recipient", &|provider, model, then| {
+            play(IDEA, provider, model, then, true)
+        });
         Ok(table)
     })
 }
