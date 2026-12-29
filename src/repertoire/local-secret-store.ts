@@ -151,8 +151,9 @@ function security(deps: LocalSecretDeps, args: string[], haveCopy: boolean, inpu
  * Whether this account has no default keychain, or names one whose file is gone. Saving then opens macOS's
  * "Keychain Not Found" dialog, whose default button resets the person's keychains. Asking opens nothing.
  */
-function lacksDefaultKeychain(deps: LocalSecretDeps, haveCopy: boolean): boolean {
-  const ran = security(deps, ["default-keychain"], haveCopy)
+function lacksDefaultKeychain(deps: LocalSecretDeps): boolean {
+  // Not through `security()`: a locked keychain answers this too, so it says nothing about whether the next command will be.
+  const ran = run(deps, "security", ["default-keychain"], undefined, KEYCHAIN_SHORT_WAIT_MS)
   if (/default keychain could not be found/i.test(ran.detail)) return true
   const file = ran.stdout.replace(/^"|"$/g, "")
   if (ran.status !== 0 || !path.isAbsolute(file)) return false
@@ -174,7 +175,7 @@ function macosKeychain(deps: LocalSecretDeps): LocalSecretStore {
       read: (slot, haveCopy) => security(deps, ["find-generic-password", ...item(slot), "-w"], haveCopy),
       // The secret goes in on standard input: any process can see another's command line.
       write: (slot, secret, replace, haveCopy) => {
-        if (lacksDefaultKeychain(deps, haveCopy)) {
+        if (lacksDefaultKeychain(deps)) {
           throw new Error(`failed to store ${slot.noun} in macOS Keychain: this account has no default keychain. Fix: choose one in Keychain Access, then try again.`)
         }
         return security(deps, ["-i"], haveCopy, `${["add-generic-password", ...(replace ? ["-U"] : []), ...[...item(slot), "-w", secret].map(quoteSecurityArg)].join(" ")}\n`)

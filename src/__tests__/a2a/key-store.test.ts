@@ -103,16 +103,20 @@ describe("a2aKeySlot", () => {
     }) as unknown as LocalSecretDeps["spawnSync"]
     const slot = a2aKeySlot("default", { platform: "darwin", spawnSync })
     slot.read()
+    waits.length = 0
     answers = false
     expect(() => slot.add(SEED)).toThrow("failed to store A2A signing key in macOS Keychain: the keychain did not respond; it may be locked")
     expect(() => slot.read()).toThrow("the keychain did not respond")
+    expect(() => slot.add(SEED)).toThrow("the keychain did not respond")
     answers = true
     slot.read()
     slot.read()
     slot.add(SEED, { haveCopy: true })
     expect(waits).toEqual([
-      ["find-generic-password", 30_000], ["default-keychain", 30_000], ["-i", 30_000],
-      ["find-generic-password", 5_000], ["find-generic-password", 5_000], ["find-generic-password", 30_000],
+      ["default-keychain", 5_000], ["-i", 30_000],
+      ["find-generic-password", 5_000],
+      ["default-keychain", 5_000], ["-i", 5_000],
+      ["find-generic-password", 5_000], ["find-generic-password", 30_000],
       ["default-keychain", 5_000], ["-i", 5_000],
     ])
   })
