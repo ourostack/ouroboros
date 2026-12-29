@@ -2014,6 +2014,9 @@ mod tests {
             run_update_for_candidate(&opts, &transport, Some((tag, Some(&unchanged)))).unwrap();
         assert!(matches!(installed, UpdateResult::Installed(_)));
         assert_eq!(std::fs::read(&main).unwrap(), release_bytes(tag));
+        eprintln!(
+            "::notice title=Priority candidate proof::same-tag different-commit valid-checksum archive refused without changing the install; unchanged priority build installed"
+        );
     }
 
     #[test]

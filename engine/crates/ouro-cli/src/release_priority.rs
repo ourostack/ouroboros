@@ -223,6 +223,9 @@ mod tests {
             );
             assert_eq!(result, Ok(urgent.then(|| NEW.to_owned())));
         }
+        eprintln!(
+            "::notice title=Priority metadata proof::direct merged priority and qualifying same-repository issue closure accepted; ordinary control not urgent"
+        );
     }
 
     #[test]

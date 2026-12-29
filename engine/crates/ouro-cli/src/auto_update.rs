@@ -2740,7 +2740,7 @@ mod tests {
         assert_eq!(end.attempts, 2, "{end:?}");
         assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran\n");
         eprintln!(
-            "continuation: one completed turn, two attempts, one side effect; repeated check did not restart"
+            "::notice title=Priority busy-agent proof::ordinary waited with one active turn; priority installed at the next check; one completed turn, two attempts, one side effect; repeated check did not restart"
         );
     }
 
