@@ -5173,12 +5173,19 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
 /// The result of `tool` called on `daemon` from a Family turn.
 #[cfg(unix)]
 fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
-    let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
-    req.trust = Trust::Family;
     // Named here, for Windows builds none of this.
     use std::sync::atomic::AtomicUsize;
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, SeqCst)));
+    let key = format!("call-{}", CALLS.fetch_add(1, SeqCst));
+    tool_for(daemon, &key, tool, input)
+}
+
+/// [`tool_by`], in the turn that answers message `key`.
+#[cfg(unix)]
+fn tool_for(daemon: &Arc<Daemon>, key: &str, tool: &str, input: &Value) -> Result<Value, String> {
+    let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some(key.into());
     daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
     let store = daemon.arc_store().unwrap();
     let session = daemon.canonical_session("cli");
@@ -5570,6 +5577,50 @@ fn a_message_whose_receipt_was_lost_goes_out_once_though_its_line_is_reworded() 
     let again = send("It's ready, which is what they wanted to know.");
     let receipt = until_sent(&w, &[&first, &second], again).unwrap();
     assert_eq!(receipt["delivered"], true, "{receipt}");
+    assert_eq!(*teams.sent.lock().unwrap(), ["ready"]);
+}
+
+/// The machine that asked dies before it hears that its message went out. The one that takes over
+/// its turn makes the same call, and must get the receipt: told to make the call again, it would
+/// make a new one, which finds none.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_takes_over_a_turn_gets_the_receipt_of_what_it_had_sent_elsewhere() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let send = |copy: &Copy, key: &'static str| {
+        let daemon = Arc::clone(&copy.daemon);
+        let input = json!({"sense": "teams", "conversation_id": "guest-01", "text": "ready"});
+        std::thread::spawn(move || tool_for(&daemon, key, "send_message", &input))
+    };
+    let hook = refusing(&w, "answers");
+    let lost = send(&second, "message-1");
+    let left = until_left(&w);
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while sent_by(&teams) == 0 {
+        assert!(std::time::Instant::now() < until, "it never went out");
+        first.copies.make_calls();
+    }
+    until_sent(&w, &[&second], lost).unwrap_err();
+    drop(second);
+    std::fs::remove_file(&hook).unwrap();
+    // It never got to take its call back.
+    let (commit, at) = left.split_once(' ').unwrap();
+    git_bare(
+        &w.dir.path().join("remote.git"),
+        &["update-ref", at, commit],
+    );
+    w.bundle("air");
+    let third = w.start("air");
+    let up = [&first, &third];
+    w.pass(MINUTE, &up);
+    // Another message there is another call, and is told of the first.
+    let said = until_sent(&w, &up, send(&third, "message-2")).unwrap_err();
+    assert!(said.contains("may already have sent"), "{said}");
+    let receipt = until_sent(&w, &up, send(&third, "message-1")).unwrap();
+    assert_eq!(
+        (&receipt["delivered"], &receipt["via"]),
+        (&json!(true), &json!("mini"))
+    );
     assert_eq!(*teams.sent.lock().unwrap(), ["ready"]);
 }
 

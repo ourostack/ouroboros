@@ -1181,7 +1181,7 @@ impl DaemonTools {
     }
 
     /// Refuses, once, a message to a chat where another copy already sent these words, or may
-    /// have sent something.
+    /// have sent something. Not when `answerable`: then this very call can still be asked about.
     fn not_sent_by_a_copy(
         &self,
         copies: &Copies,
@@ -1189,10 +1189,14 @@ impl DaemonTools {
         to: &Destination<'_>,
         text: &str,
         said: &str,
+        answerable: impl FnOnce() -> bool,
     ) -> Result<(), String> {
         let Some((key, note)) = copies.sent_elsewhere(to.sense, to.conversation_id, said) else {
             return Ok(());
         };
+        if answerable() {
+            return Ok(());
+        }
         let call = (
             session.to_string(),
             format!("copy\0{}", sent_content(to, text)),
@@ -1274,7 +1278,10 @@ impl DaemonTools {
             if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
                 if let Some(copies) = told {
                     if !copies.announced(&idempotency_key) {
-                        self.not_sent_by_a_copy(copies, &ctx.session_id, &to, text, &said)?;
+                        // A copy whose turn this one took over may have left this same call.
+                        let left = || copies.was_left(&ctx.session_id, &idempotency_key, cancel);
+                        let session = &ctx.session_id;
+                        self.not_sent_by_a_copy(copies, session, &to, text, &said, left)?;
                     }
                     let from = &ctx.session_id;
                     // It logs why it couldn't, and the send goes anyway.
@@ -1348,7 +1355,7 @@ impl DaemonTools {
         }
         let copies = told;
         if let Some(copies) = copies.filter(|_| !tried) {
-            self.not_sent_by_a_copy(copies, &ctx.session_id, &to, text, &said)?;
+            self.not_sent_by_a_copy(copies, &ctx.session_id, &to, text, &said, || false)?;
         }
         {
             let content = sent_content(&to, text);

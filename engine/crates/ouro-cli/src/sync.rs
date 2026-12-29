@@ -534,9 +534,8 @@ impl Repo<'_> {
             return Ok((tree, clashes));
         }
         let scratch = tempfile::tempdir_in(self.root.join("state")).map_err(|e| e.to_string())?;
-        let index = scratch
-            .path()
-            .canonicalize()
+        // Git on Windows can't lock an index under the `\\?\` path `canonicalize` gives.
+        let index = std::path::absolute(scratch.path())
             .map_err(|e| e.to_string())?
             .join("index");
         let run = |args: &[&str], input: Option<&str>| {

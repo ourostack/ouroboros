@@ -1119,6 +1119,16 @@ impl Copies {
         }))
     }
 
+    /// Whether the call `key` of `session` was left for another machine and is still there to ask
+    /// about. When the remote can't be asked it may be, and [`Self::send_through_another`], which
+    /// looks again, sends nothing until it can tell.
+    pub(crate) fn was_left(&self, session: &str, key: &str, cancel: &CancelToken) -> bool {
+        !matches!(
+            self.left_before(&call_id(session, key), false, cancel),
+            Ok(None)
+        )
+    }
+
     /// Whether a call waited as long as one does. The clock may be set back meanwhile.
     fn waited(&self, from: u64, began: std::time::Instant) -> bool {
         self.clock.now_ms().saturating_sub(from) >= WAIT
