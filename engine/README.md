@@ -312,6 +312,8 @@ An agent whose bundle has `sync.enabled` in `agent.json` can run on several mach
 
 #### Work that belongs to one machine
 
+When another copy is known on a different machine, `local_machine:` tells the agent which machine's files and apps are local, using the name in its matching `~/.ouro-cli/machine.json` record. It appears only in the current model request, never in saved history, for the agent's own work or a chat with the full now board. A single machine, an unknown name, a restricted chat, a sub-agent or a scheduled delivery to a chat gets no line, nor does own work that goes on after an approval.
+
 A scheduled task belongs to the machine it was made on, because its files are probably there. A habit's file is the same on every machine, so it says where it belongs: `machine: <name or id>` in its frontmatter, or `tune_habit` with `machine`. A habit that names no machine runs on any copy, in the order above. `list_scheduled_tasks` shows the machine of each task and habit.
 
 When the agent creates `habits/<id>.md` with its file tools, `habit_origin` in the frontmatter records the requester, chat and request time, or that the agent made the habit itself, during a habit or scheduled run. Editing or tuning the habit keeps that line. It travels with the file, so another copy can see the context without the original chat history. Only the agent's own and Family runs see it, and it doesn't choose or restrict who can receive a message. Older habits, files written outside the tools, and habits made in a turn from nobody the agent knows by name get no attribution.

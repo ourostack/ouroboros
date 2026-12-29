@@ -2164,8 +2164,8 @@ impl<'a> TrimmingExecutor<'a> {
     /// Adds `lines` to the evidence of the message at `at` in the loop's history, in what this
     /// turn sends and never in what is saved: they may not be for the chat's next turn. Everyone
     /// who reads the chat may see them, so they stay when the rest is cut for its viewer.
-    fn only_in_requests(&mut self, at: usize, lines: String) {
-        self.request_lines = Some((at, lines));
+    fn only_in_requests(&mut self, at: usize, lines: &[String]) {
+        self.request_lines = (!lines.is_empty()).then(|| (at, lines.join("\n")));
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, TrimState> {
@@ -7098,9 +7098,12 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
-        if let Some(quotes) = quotes {
-            looped.only_in_requests(turn_start, quotes);
-        }
+        let private_work = req.trust == Trust::Own && req.group.is_none();
+        let machine = view.local_machine(private_work, &self.redactor);
+        looped.only_in_requests(
+            turn_start,
+            &Vec::from_iter(machine.into_iter().chain(quotes)),
+        );
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -7713,9 +7716,9 @@ impl Daemon {
                 .or_else(|| Some(req.session.split_once(':')?.0.into())),
             ..req.clone()
         };
-        if let Some(quotes) = self.quotes(&asked, &history) {
-            looped.only_in_requests(opened, quotes);
-        }
+        let machine = view.local_machine(false, &self.redactor);
+        let quotes = self.quotes(&asked, &history);
+        looped.only_in_requests(opened, &Vec::from_iter(machine.into_iter().chain(quotes)));
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, &brief, mailbox);

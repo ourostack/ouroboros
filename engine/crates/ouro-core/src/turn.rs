@@ -298,6 +298,19 @@ pub fn read_local_machine_id() -> Option<String> {
 /// The hostname this machine had when it got that id: a network can rename a Mac for a while.
 pub fn read_local_machine_name() -> Option<String> {
     let file = read_machine_file(&machine_file()?).ok()?;
+    machine_name_in(&file)
+}
+
+/// The recorded name only if this is still the machine that started the copy.
+pub fn read_local_machine_name_for(machine: &str) -> Option<String> {
+    let file = read_machine_file(&machine_file()?).ok()?;
+    if machine_id_in(&file)? != machine {
+        return None;
+    }
+    machine_name_in(&file)
+}
+
+fn machine_name_in(file: &serde_json::Value) -> Option<String> {
     Some(file["hostnameAliases"][0].as_str()?.into())
 }
 

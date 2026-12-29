@@ -1,0 +1,1 @@
+An agent with copies on several machines now sees which machine it is using for its own work and in trusted chats. Single-machine agents and restricted chats see no change, and a missing name is never guessed.

@@ -2119,7 +2119,7 @@ impl HabitRunner for LiveHabitRunner {
             self.clock.as_ref(),
         );
         // A habit's history is read at the trust it runs with now.
-        let model = crate::TrimmingExecutor::new(
+        let mut model = crate::TrimmingExecutor::new(
             &model,
             budget,
             &session,
@@ -2136,6 +2136,8 @@ impl HabitRunner for LiveHabitRunner {
                 crate::outbound_record::TakenSends::of(&history),
             ),
         );
+        let machine = view.local_machine(trust == Trust::Own, &self.redactor);
+        model.only_in_requests(own, &Vec::from_iter(machine));
         let deps = TurnDeps {
             model: &model,
             tools: tools.as_ref(),
