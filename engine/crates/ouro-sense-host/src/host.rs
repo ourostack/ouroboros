@@ -4555,8 +4555,9 @@ impl Host {
         // before it stood still has ended it, so nothing takes its place.
         let stopped = died.is_some()
             && self
-                .decisions()
-                .refused_answer_stopped(&ctx.job.key)
+                .inner
+                .store
+                .refusal_ended_answer(&ctx.job.key, attempt)
                 .unwrap_or_else(|e| {
                     self.decision_store_failed("refusal_stop", &e);
                     false
@@ -4601,6 +4602,10 @@ impl Host {
                 TurnReply::RefusalUnconfirmed,
                 None,
             );
+            if stop == ApprovalStop::Deferred {
+                // Recovery settles it. The sense may stay connected, so ask for one.
+                self.book_replay(ctx.job, attempt);
+            }
             return stop == ApprovalStop::Recorded && self.complete_stopped_answer(ctx);
         }
         self.close_mailbox(ck, &resumed.reply, &cancel, None);
@@ -4666,6 +4671,13 @@ impl Host {
             if let Err(e) = self.decisions().resumed(&ctx.job.key, &record) {
                 self.decision_store_failed("resumed", &e);
             }
+        }
+        // The attempt left behind can have retired the approval on a refusal in its last moment.
+        if died.is_some()
+            && !still_in_store
+            && let Some(settled) = self.finish_retired_refusal(ctx, ck, approved)
+        {
+            return settled;
         }
         // Concurrent retirement / live-owner reconciliation for BOTH `Unknown` and
         // `AlreadyClaimed`:

@@ -916,6 +916,15 @@ impl ArcStore {
         })
     }
 
+    /// Whether a refusal has ended this attempt at an approval answer, settled or still to be.
+    pub fn refusal_ended_answer(&self, answer: &str, attempt: u32) -> Result<bool> {
+        self.read_transaction(|tx| {
+            let stop = format!("decisions:refusal_stop:{answer}");
+            Ok(flag_in(tx, &deferred_stop_flag(answer, attempt))?
+                || load_side_effect_payload_with_approval(tx, &stop)?.is_some())
+        })
+    }
+
     /// If settlement rolled back, fence only the attempts this owner can settle.
     /// This write does not touch the failed turn rows. Recovery finishes them
     /// without ever handing their contents to another turn.
@@ -2616,9 +2625,12 @@ mod tests {
             store.begin_turn(key, 3, 2).unwrap();
         }
         let confirmed = ["covered".into(), "claimed".into()];
+        assert!(!store.refusal_ended_answer("decision", 1).unwrap());
         store
             .defer_refused_answer("decision", 1, &confirmed, 3)
             .unwrap();
+        assert!(store.refusal_ended_answer("decision", 1).unwrap());
+        assert!(!store.refusal_ended_answer("decision", 2).unwrap());
         store
             .defer_refused_answer("decision", 1, &["later".into()], 4)
             .unwrap();
