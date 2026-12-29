@@ -8,7 +8,7 @@ use ouro_core::exec::Alive;
 use ouro_core::policy::ApprovalStore;
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent,
+    CancelToken, Clock, ContentBlock, Effect, Effort, ManualClock, Message, ModelError, ModelEvent,
     ModelExecutor, ModelRequest, ModelStream, Role, StopReason, ToolCall, ToolContext,
     ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
@@ -2727,11 +2727,16 @@ enum Act {
 }
 
 /// Answers its requests in turn, and any more with the last.
-struct Scene(Vec<Act>, Mutex<Vec<String>>);
+struct Scene(Vec<Act>, Mutex<Vec<String>>, Mutex<Vec<Option<Effort>>>);
 
 impl Scene {
     fn new(acts: Vec<Act>) -> Arc<Self> {
-        Arc::new(Self(acts, Mutex::default()))
+        Arc::new(Self(acts, Mutex::default(), Mutex::default()))
+    }
+
+    /// How hard each request asked to think.
+    fn efforts(&self) -> Vec<Option<Effort>> {
+        self.2.lock().unwrap().clone()
     }
 
     fn asked(&self) -> Vec<String> {
@@ -2744,6 +2749,7 @@ impl ModelExecutor for Scene {
         let nth = {
             let mut asked = self.1.lock().unwrap();
             asked.push(serde_json::to_string(&req.messages).unwrap());
+            self.2.lock().unwrap().push(req.effort);
             asked.len() - 1
         };
         let act = self.0.get(nth).or(self.0.last()).unwrap().clone();
@@ -2986,6 +2992,60 @@ fn a_turn_that_dies_after_an_approval_goes_on_without_asking_again() {
         1,
         "what they approved ran once: {notes}"
     );
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// The step it thinks harder for is still to do when the turn is picked up.
+#[test]
+fn a_dead_turn_goes_on_at_the_effort_it_chose_and_the_next_one_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
+        Act::Call("set_effort", json!({"effort": "medium", "for": "turn"})),
+        Act::Call("set_effort", json!({"effort": "high"})),
+        Act::Halfway("It is"),
+        Act::Call("note", json!({})),
+        Act::Say(REPLY),
+    ]);
+    let hands = QuietTools::new(&root) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    let sent = || outbox.0.lock().unwrap().len();
+    say(&sense, "m1", "note it", NOON);
+    until("a reply", &root, || sent() == 1);
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m2", "thanks", NOON);
+    until("another reply", &root, || sent() == 2);
+    assert!(host.wait_idle(PATIENCE));
+    let (medium, high) = (Some(Effort::Medium), Some(Effort::High));
+    assert_eq!(model.efforts(), [None, medium, high, high, medium, None]);
+    sense.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn an_approved_turn_that_dies_keeps_the_effort_it_chose() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
+        Act::Call("set_effort", json!({"effort": "high", "for": "turn"})),
+        Act::Call("sign", json!({})),
+        Act::Halfway("It is"),
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    let sent = || outbox.0.lock().unwrap().len();
+    say(&sense, "m1", "note it", NOON);
+    until("a card", &root, || sent() == 1);
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m2", "approve", NOON);
+    until("a reply", &root, || sent() == 2);
+    assert!(host.wait_idle(PATIENCE));
+    let high = Some(Effort::High);
+    assert_eq!(model.efforts(), [None, high, high, high]);
     sense.shutdown();
     host.shutdown();
 }
