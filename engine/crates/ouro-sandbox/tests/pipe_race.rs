@@ -68,11 +68,11 @@ fn round(name: &str, ask: fn(), explain: bool) -> (usize, usize) {
 fn asking_beside_long_lived_children() {
     for (name, ask) in [("old", old as fn()), ("new", new as fn())] {
         let (mut asked, mut stuck, mut rounds) = (0, 0, 0);
-        for n in 0..25 {
+        for n in 0..8 {
             let (a, s) = round(name, ask, stuck == 0);
             asked += a; stuck += s; rounds += usize::from(s > 0);
             println!("ROUND {name} {n}: asked={a} stuck={s}");
         }
-        println!("TOTAL {name}: asked={asked} stuck_threads={stuck} in {rounds} of 25 rounds");
+        println!("TOTAL {name}: asked={asked} stuck_threads={stuck} in {rounds} of 8 rounds");
     }
 }

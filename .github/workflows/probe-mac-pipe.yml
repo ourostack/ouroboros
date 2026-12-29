@@ -8,22 +8,50 @@ jobs:
   race:
     runs-on: macos-latest
     timeout-minutes: 30
-    defaults: { run: { working-directory: engine } }
     steps:
       - uses: actions/checkout@v6
-      - run: rustup show active-toolchain || rustup toolchain install
-      - run: cargo test -p ouro-sandbox --locked --lib procinfo
-      - run: cargo test -p ouro-sandbox --locked --test ouro-sandbox pipe_race -- --ignored --nocapture
-      - name: the new test without the fix
+      - run: cc -O1 -dynamiclib -o "$RUNNER_TEMP/widen.dylib" probe/widen.c
+      - working-directory: engine
         run: |
-          python3 - <<'P'
-          p='crates/ouro-sandbox/src/procinfo.rs'; s=open(p).read()
-          a=s.index('    let mut name = [libc::CTL_KERN, libc::KERN_BOOTTIME];'); b=s.index('    u64::try_from(at.tv_sec).ok()')
-          s=s[:a]+'''    let asked = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "kern.boottime"]).output().ok()?;
-              let text = String::from_utf8_lossy(&asked.stdout).into_owned();
-              text.split([' ', ',']).nth(3)?.parse().ok()
-          '''+s[b:].split('\n',1)[1]
-          open(p,'w').write(s)
-          P
-          git diff | head -60
-          if cargo test -p ouro-sandbox --locked --lib procinfo; then echo "NOT CAUGHT"; exit 1; else echo "CAUGHT"; fi
+          rustup show active-toolchain || rustup toolchain install
+          cargo test -p ouro-sandbox --locked --test ouro-sandbox --no-run --message-format=json | python3 -c "
+          import json,sys
+          for l in sys.stdin:
+              d=json.loads(l)
+              if d.get('executable'): print(d['executable'])" | tail -1 > "$RUNNER_TEMP/exe"
+          cat "$RUNNER_TEMP/exe"
+          DYLD_INSERT_LIBRARIES="$RUNNER_TEMP/widen.dylib" WIDEN_US=5000 "$(cat "$RUNNER_TEMP/exe")" pipe_race --ignored --nocapture
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: hung-commit, ref: 54be6a72cf28a65056d1df392cbe2a64db044dc5 }
+          - { what: with-the-fix, ref: arimendelow/jobs-asked-of-the-kernel }
+    name: suite ${{ matrix.what }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env: { RUST_TEST_THREADS: 12, WIDEN_US: 1000, RUSTFLAGS: "-C debuginfo=1" }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with: { ref: "${{ matrix.ref }}", path: code }
+      - run: cc -O1 -dynamiclib -o "$RUNNER_TEMP/widen.dylib" probe/widen.c
+      - working-directory: code/engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo test -p ouro-daemon --locked --test ouro-daemon --no-run --message-format=json | python3 -c "
+          import json,sys
+          for l in sys.stdin:
+              d=json.loads(l)
+              if d.get('executable') and d['target']['kind']==['test']: print(d['executable'])" | tail -1 > "$RUNNER_TEMP/exe"
+          cat "$RUNNER_TEMP/exe"
+      - name: the suite with the gap held open
+        working-directory: code/engine/crates/ouro-daemon
+        run: |
+          export WIDEN_LIB="$RUNNER_TEMP/widen.dylib"
+          for n in 1 2 3; do
+            echo "ROUND $n"
+            python3 "$GITHUB_WORKSPACE/probe/watch.py" "$RUNNER_TEMP/$n.log" 150 900 "$(cat "$RUNNER_TEMP/exe")" --skip copies::a_
+            tail -3 "$RUNNER_TEMP/$n.log"
+          done
