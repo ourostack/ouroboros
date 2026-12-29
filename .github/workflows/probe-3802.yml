@@ -1,0 +1,26 @@
+name: probe-3802
+on:
+  push:
+    branches: [probe/3802-freeze]
+permissions:
+  contents: read
+jobs:
+  freeze:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          for tag in v2-2.0.30 v2-2.0.37; do
+            mkdir -p "$RUNNER_TEMP/$tag" && cd "$RUNNER_TEMP/$tag"
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "*aarch64-apple-darwin.tar.gz" -p SHA256SUMS.txt
+            grep aarch64-apple-darwin SHA256SUMS.txt | shasum -a 256 -c
+            tar xzf ./*.tar.gz
+          done
+          old=$(find "$RUNNER_TEMP/v2-2.0.30" -name ouro-v2 -type f)
+          new=$(find "$RUNNER_TEMP/v2-2.0.37" -name ouro-v2 -type f)
+          python3 trial/freeze.py "$old" "$new"
+      - if: always()
+        run: tail -n 40 /tmp/before.log /tmp/after.log || true
