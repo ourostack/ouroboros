@@ -160,7 +160,9 @@ fn saves(command: &str) -> Vec<String> {
     };
     (words.iter().enumerate())
         .filter(|(i, word)| {
-            *word != ">" && !word.starts_with("/dev/") && (after(*i) || named(word))
+            ![">", "&"].contains(&word.as_str())
+                && !word.starts_with("/dev/")
+                && (after(*i) || named(word))
         })
         .map(|(_, word)| word.trim_start_matches('@').to_string())
         .collect()
@@ -242,7 +244,15 @@ fn asks_more(command: &str) -> bool {
     };
     let compact: String = command.split_whitespace().collect();
     let words = words(command);
-    let by_url = words.iter().any(|word| {
+    // What `bash -c "…"` or `"$(…)"` runs is judged as if it stood alone.
+    let quoted = |word: &&String| {
+        word.contains(char::is_whitespace)
+            && (word.contains("api.github.com") || word.contains("gh api "))
+    };
+    if words.iter().filter(quoted).any(|word| asks_more(word)) {
+        return true;
+    }
+    let by_url = words.iter().filter(|word| !quoted(word)).any(|word| {
         word.split_once("api.github.com")
             .is_some_and(|(_, path)| more(path.split(['\'', '"', ')', ',']).next().unwrap()))
     });
@@ -557,6 +567,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_file_the_token_went_to_is_kept() {
+        for command in [
+            "gh api user 2>&1",
+            "gh api user >&2",
+            "gh api user &>/dev/null",
+        ] {
+            assert!(saves(command).is_empty(), "{command}");
+        }
+        assert_eq!(saves("echo gho_x > t"), ["t"]);
+        assert_eq!(saves("echo gho_x >> t 2>&1"), ["t"]);
+        assert_eq!(saves("echo gho_x | tee t"), ["t"]);
+    }
+
+    #[test]
     fn anything_past_whose_it_is_counts_as_using_it() {
         for command in [
             "curl -H 'Authorization: Bearer x' https://api.github.com/copilot_internal/v2/token",
@@ -564,6 +588,7 @@ mod tests {
             "GH_TOKEN=x gh api -H 'Accept: application/vnd.github+json' /user/repos",
             "GH_TOKEN=x gh repo view a/b",
             "GH_TOKEN=x gh api notifications",
+            "echo \"$(GH_TOKEN=x gh api user/emails)\"",
             "GH_TOKEN=x gh api graphql -f query='{viewer{repositories(first:5){nodes{name}}}}'",
             "git clone https://x@github.com/a/b",
         ] {
@@ -575,6 +600,8 @@ mod tests {
             "GH_TOKEN=x gh api -H 'Accept: application/vnd.github+json' /user --jq .login",
             "GH_TOKEN=x gh api user",
             "GH_TOKEN=x gh api user 2>/dev/null",
+            "echo \"Login: $(curl -s -H 'Authorization: Bearer x' https://api.github.com/user | jq -r .login)\"",
+            "bash -c \"curl -s https://api.github.com/user; echo\"",
             "GH_TOKEN=x gh api graphql -f query='{ viewer { login } }'",
             "GH_TOKEN=x gh auth status",
         ] {
