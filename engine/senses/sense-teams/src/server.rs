@@ -402,7 +402,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn an_early_disconnect_leaves_the_listener_answering() -> std::io::Result<()> {
         let child = std::process::Command::new(std::env::current_exe()?)
@@ -419,7 +418,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "runs in its own process with the sense's fatal panic hook"]
     fn disconnect_fixture() -> Result<(), Box<dyn std::error::Error>> {
