@@ -938,6 +938,10 @@ pub struct ModelRequest {
     pub thinking: Option<ThinkingConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Host-selected chat session whose silent request may be asked again beside itself.
+    /// This is execution metadata, not provider wire or model-controlled input.
+    #[serde(skip)]
+    pub silent_chat: Option<String>,
 }
 
 impl ModelRequest {
@@ -951,6 +955,7 @@ impl ModelRequest {
             max_tokens: DEFAULT_MAX_TOKENS,
             thinking: None,
             effort: None,
+            silent_chat: None,
         }
     }
 
@@ -972,6 +977,7 @@ impl ModelRequest {
             max_tokens: self.max_tokens,
             thinking: self.thinking.clone(),
             effort: self.effort,
+            silent_chat: self.silent_chat.clone(),
         }
     }
 

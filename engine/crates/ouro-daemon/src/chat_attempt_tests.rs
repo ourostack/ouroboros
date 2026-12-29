@@ -1,0 +1,203 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use super::*;
+use ouro_core::message::{Effect, ToolDescriptor};
+use ouro_core::telemetry::NullSink;
+use ouro_core::{ManualClock, SeqRng, StopReason, ToolCall, ToolOutcome};
+use ouro_providers::{RecordingSleeper, RetryPolicy, RetryingExecutor};
+use std::sync::mpsc;
+
+const WATCHDOG: Duration = Duration::from_secs(5);
+
+fn daemon() -> (tempfile::TempDir, Daemon) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("psyche")).unwrap();
+    std::fs::write(
+        dir.path().join("agent.json"),
+        r#"{
+        "name":"synthetic",
+        "outward":{"provider":"synthetic","model":"synthetic-1"},
+        "inner":{"provider":"synthetic","model":"synthetic-1"}
+    }"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("psyche").join("SOUL.md"), "Answer once.").unwrap();
+    let daemon = Daemon::open(dir.path()).unwrap();
+    (dir, daemon)
+}
+
+#[test]
+fn only_message_sense_conversations_opt_in_not_calls_local_turns_or_jobs() {
+    let (_dir, daemon) = daemon();
+    for sense in [
+        "imessage", "teams", "telegram", "mail", "a2a", "voice", "cli", "mcp", "local",
+    ] {
+        let mut req = TurnRequest::new("thread-without-reply-to", "hello");
+        req.transport = Some(sense.into());
+        let expected = matches!(sense, "imessage" | "teams" | "telegram" | "mail" | "a2a");
+        assert_eq!(
+            daemon
+                .conversation_turn_config(&req, "synthetic")
+                .hedge_silent_model,
+            expected,
+            "{sense}"
+        );
+        assert!(
+            !daemon
+                .lane_turn_config(&req, "synthetic")
+                .hedge_silent_model
+        );
+        assert!(
+            !daemon
+                .subagent_turn_config(&req, "synthetic", "")
+                .hedge_silent_model
+        );
+    }
+    let req = TurnRequest::new("teams:job", "hello");
+    assert!(
+        !daemon
+            .conversation_turn_config(&req, "synthetic")
+            .hedge_silent_model
+    );
+}
+
+struct Model {
+    streams: Mutex<Vec<mpsc::Receiver<Option<ModelEvent>>>>,
+    started: mpsc::Sender<ModelRequest>,
+}
+
+impl ModelExecutor for Model {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        _: &CancelToken,
+    ) -> std::result::Result<ModelStream, ModelError> {
+        let mut streams = self.streams.lock().unwrap();
+        if streams.is_empty() {
+            return Ok(Box::new(
+                vec![
+                    Ok(ModelEvent::TextDelta("one answer".into())),
+                    Ok(ModelEvent::Stop(StopReason::EndTurn)),
+                ]
+                .into_iter(),
+            ));
+        }
+        let stream = streams.remove(0);
+        self.started.send(request.clone()).unwrap();
+        Ok(Box::new(std::iter::from_fn(move || {
+            stream.recv_timeout(WATCHDOG).unwrap().map(Ok)
+        })))
+    }
+}
+
+struct Record(mpsc::Sender<Value>);
+
+impl ToolExecutor for Record {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new(
+                "record",
+                "Record the requested note",
+                json!({"type":"object"}),
+            )
+            .with_effect(Effect::Write, false),
+        ]
+    }
+
+    fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        self.0.send(call.input.clone()).unwrap();
+        ToolOutcome::ok("recorded")
+    }
+}
+
+#[test]
+fn either_attempt_runs_one_set_of_tools_without_waiting_for_the_loser() {
+    for winner in [0, 1] {
+        let (_dir, daemon) = daemon();
+        let clock = Arc::new(ManualClock::new(0));
+        let (events, streams): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel()).unzip();
+        let (started, requests) = mpsc::channel();
+        let (ran, tools) = mpsc::channel();
+        let model = RetryingExecutor::new(
+            Arc::new(Model {
+                streams: Mutex::new(streams),
+                started,
+            }),
+            RetryPolicy::default(),
+            clock.clone(),
+            Arc::new(SeqRng::default()),
+            Arc::new(RecordingSleeper::new()),
+            Arc::new(NullSink),
+        );
+        let daemon = daemon
+            .with_clock(clock.clone())
+            .with_tools(Box::new(Record(ran)));
+        let (finished, outcome) = mpsc::channel();
+        let (delta, words) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut request = TurnRequest::new("teams:synthetic", "record one note");
+            request.transport = Some("teams".into());
+            request.trust = Trust::Family;
+            let result = daemon.run_turn_streaming(&request, &model, &mut |text| {
+                delta.send(text.to_string()).unwrap();
+            });
+            finished.send(result).unwrap();
+        });
+        let first = requests.recv_timeout(WATCHDOG).unwrap();
+        clock.advance(29_999);
+        assert!(requests.try_recv().is_err());
+        clock.advance(1);
+        let second = requests.recv_timeout(WATCHDOG).unwrap();
+        assert_eq!(first, second);
+        let send = |id: usize, event| events[id].send(Some(event)).unwrap();
+        send(
+            winner,
+            ModelEvent::Block(ContentBlock::tool_use(
+                "winning",
+                "record",
+                json!({"attempt": winner}),
+            )),
+        );
+        send(
+            winner,
+            ModelEvent::Usage(ouro_core::Usage {
+                output_tokens: 5,
+                ..Default::default()
+            }),
+        );
+        send(winner, ModelEvent::Stop(StopReason::ToolUse));
+        events[winner].send(None).unwrap();
+        assert_eq!(
+            tools.recv_timeout(WATCHDOG).unwrap(),
+            json!({"attempt": winner})
+        );
+        // The real trimming and media wrappers, history store and turn loop have all run.
+        let report = outcome.recv_timeout(WATCHDOG).unwrap().unwrap();
+        assert_eq!(report.status, "completed");
+        assert_eq!(report.text, "one answer");
+        assert_eq!(report.output_tokens, 5);
+        let loser = 1 - winner;
+        send(loser, ModelEvent::TextDelta("not another answer".into()));
+        send(
+            loser,
+            ModelEvent::Block(ContentBlock::tool_use(
+                "losing",
+                "record",
+                json!({"attempt": loser}),
+            )),
+        );
+        send(
+            loser,
+            ModelEvent::Usage(ouro_core::Usage {
+                output_tokens: 9,
+                ..Default::default()
+            }),
+        );
+        send(loser, ModelEvent::Stop(StopReason::ToolUse));
+        events[loser].send(None).unwrap();
+        worker.join().unwrap();
+        assert!(tools.try_recv().is_err(), "losing tool must never run");
+        let said: String = words.try_iter().collect();
+        assert_eq!(said, "one answer");
+    }
+}

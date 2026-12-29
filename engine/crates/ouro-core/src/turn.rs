@@ -101,6 +101,8 @@ pub struct TurnConfig {
     pub waiting: Option<Waiting>,
     /// The address bound by the host, never taken from the model's tool input.
     pub chat: Option<serde_json::Value>,
+    /// Message-sense chats only; jobs, calls and local entry points leave this off.
+    pub hedge_silent_model: bool,
     /// Only a host providing the built-in terminal action opts in to silent completion.
     pub rest_enabled: bool,
     /// What the turn answers, which its calls' [`ToolContext::action_key`]s come from.
@@ -162,6 +164,7 @@ impl TurnConfig {
             max_parallel_reads: DEFAULT_MAX_PARALLEL_READS,
             waiting: None,
             chat: None,
+            hedge_silent_model: false,
             rest_enabled: false,
             cause: None,
         }
@@ -5958,6 +5961,7 @@ fn drive(
         request.max_tokens = cfg.max_tokens;
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
+        request.silent_chat = cfg.hedge_silent_model.then(|| cfg.session_id.clone());
 
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
