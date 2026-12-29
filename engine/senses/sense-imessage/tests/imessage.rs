@@ -2033,11 +2033,13 @@ fn a_failed_text_is_not_sent_only_when_its_chat_shows_that() {
             false,
         ),
         (
-            "the text twice",
+            "a second one from a slow clock",
             messages_error(),
             Box::new(|row| {
                 let mut other = row.clone();
-                other["guid"] = json!("failed-2");
+                other["guid"] = json!("sent-2");
+                other["error"] = json!(0);
+                other["dateCreated"] = json!(ouro_sense_sdk::now_ms() - 60_000);
                 json!([row, other])
             }),
             false,

@@ -5,7 +5,7 @@ use crate::delivery::{hash, permanent, uncertain};
 use ouro_sense_sdk::{RpcError, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// What was sent. The words themselves aren't kept, since this is written to disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,24 +36,54 @@ pub(crate) struct Sought<'a> {
     pub content: &'a Content,
     pub temp: &'a str,
     pub since: u64,
-    /// `None` counts messages dated later too, as when the Mac with Messages has a faster clock.
+    /// `None` counts messages dated later too.
     pub until: Option<u64>,
 }
 
+type Candidate<'a> = (Value, Option<(String, u64, &'a String)>);
+
 impl Sought<'_> {
+    fn unknown(&self) -> RpcError {
+        uncertain(&format!("could not identify {} in the chat", self.label))
+    }
+
+    fn left(&self, deadline: Instant) -> Result<Duration, RpcError> {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|t| !t.is_zero())
+            .ok_or_else(|| self.unknown())
+    }
+
     /// The message, when exactly one can be it. Whether it went out is the caller's to judge.
     pub fn find(&self, api: &BlueBubblesApi, deadline: Instant) -> Result<Value, RpcError> {
-        let unknown = || uncertain(&format!("could not identify {} in the chat", self.label));
-        let left = || {
-            deadline
-                .checked_duration_since(Instant::now())
-                .filter(|t| !t.is_zero())
-                .ok_or_else(unknown)
+        let unknown = || self.unknown();
+        let mut found = self.copies(api, deadline)?.into_iter();
+        let (Some((row, blob)), None) = (found.next(), found.next()) else {
+            return Err(unknown());
         };
+        if let Some((blob, bytes, digest)) = blob {
+            let data = api
+                .download(&blob, bytes, Some(self.left(deadline)?))
+                .map_err(|_| unknown())?;
+            if hash(&data) != *digest {
+                return Err(unknown());
+            }
+        }
+        self.left(deadline)?;
+        Ok(row)
+    }
+
+    /// Every message that can be it, each with its file's guid, size and digest.
+    pub fn copies(
+        &self,
+        api: &BlueBubblesApi,
+        deadline: Instant,
+    ) -> Result<Vec<Candidate<'_>>, RpcError> {
+        let unknown = || self.unknown();
         let rows = api
-            .recovery_rows(self.chat, self.since, left()?)
+            .recovery_rows(self.chat, self.since, self.left(deadline)?)
             .map_err(|_| unknown())?;
-        let mut found = None;
+        let mut found = Vec::new();
         let until = self.until.map_or(u64::MAX, |until| until.min(now_ms()));
         for row in rows {
             // Missing or malformed evidence cannot rule out a second matching message.
@@ -128,23 +158,12 @@ impl Sought<'_> {
                 _ => continue,
             };
             if !row["guid"].as_str().is_some_and(permanent)
-                || found.is_some()
                 || !row["tempGuid"].is_null() && row["tempGuid"] != self.temp
             {
                 return Err(unknown());
             }
-            found = Some((row, blob));
+            found.push((row, blob));
         }
-        let (row, blob) = found.ok_or_else(unknown)?;
-        if let Some((blob, bytes, digest)) = blob {
-            let data = api
-                .download(&blob, bytes, Some(left()?))
-                .map_err(|_| unknown())?;
-            if hash(&data) != *digest {
-                return Err(unknown());
-            }
-        }
-        left()?;
-        Ok(row)
+        Ok(found)
     }
 }
