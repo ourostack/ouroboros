@@ -981,6 +981,7 @@ fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
                 conversation_id: "chat-1".into(),
                 streams: false,
                 wrote: false,
+                guest: false,
             });
         }
         let mut news = |_: &[Message]| match added {

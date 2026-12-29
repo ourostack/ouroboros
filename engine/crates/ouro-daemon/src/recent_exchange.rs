@@ -8,9 +8,10 @@
 //! result goes through the secret redactor. It is orientation, not a gate: nothing is held back.
 
 use crate::outbound_record::{TakenSends, hide_sessions};
-use crate::{Daemon, read_session_history, session_history_path};
+use crate::{Daemon, TurnRequest, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
 use ouro_core::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
+use ouro_core::waiting::{LOOK_AGAIN, NOT_SENT};
 use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
 use ouro_sense_host::host::{HANDED_BACK, split_headings};
@@ -257,7 +258,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
             })
             .collect();
         let mut words = text.join(" ");
-        if let Some(steer) = words.strip_prefix(ouro_core::waiting::NOT_SENT) {
+        if let Some(steer) = words.strip_prefix(NOT_SENT) {
             // The text before it reached no one.
             out.pop();
             words = steer.trim().into();
@@ -311,6 +312,63 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
         }
     }
     out
+}
+
+/// What the person wrote in turn `key` since it was last shown their words again ([`ouro_core::waiting::LOOK_AGAIN`]): each message on one line, whole, in order.
+/// Other turns may have run in `history` between two attempts of it; without a `key`, all of
+/// `history` is the turn's. Nothing on a phone call, where a second look would be silence on the line and they can ask again.
+pub(crate) fn their_words(
+    history: &[Message],
+    key: Option<&str>,
+    req: &TurnRequest,
+) -> Vec<String> {
+    if req.reply_to.as_ref().is_some_and(|to| to.sense == "voice") {
+        return Vec::new();
+    }
+    let mut own = key.is_none();
+    let turn: Vec<Message> = history
+        .iter()
+        .filter(|m| {
+            if let (Some(key), Some(turn)) = (key, crate::resume::turn_key(m)) {
+                own = turn == key;
+            }
+            own
+        })
+        .cloned()
+        .collect();
+    let looks = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(LOOK_AGAIN));
+    let seen = turn
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, m)| Some((at, m.content.iter().rposition(looks)? + 1)));
+    let (start, seen) = seen.unwrap_or_default();
+    let sends = TakenSends::of(&turn);
+    let mut words = Vec::new();
+    for (at, m) in turn.iter().enumerate().skip(start) {
+        if m.role != Role::User || m.removed.is_some() {
+            continue;
+        }
+        let skip = if at == start { seen } else { 0 };
+        let skip = skip.max(usize::from(turn_context_of(m).is_some()));
+        for block in m.content.iter().skip(skip) {
+            let ContentBlock::Text { text, .. } = block else {
+                continue;
+            };
+            if harness_wrote(text) || text.starts_with(NOT_SENT) || sends.holds(text) {
+                continue;
+            }
+            let said = without_notes(spoken(text));
+            let said = split_headings(&said).1;
+            let said = said.lines().filter(|l| !l.starts_with("[reaction :"));
+            let said = said.flat_map(str::split_whitespace);
+            let said = said.collect::<Vec<_>>().join(" ");
+            if !said.is_empty() {
+                words.push(neutralize_turn_context_tags(&said).into_owned());
+            }
+        }
+    }
+    words
 }
 
 /// Whether the harness, not a person, put `text` on the user side.
@@ -449,7 +507,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, r
     let handed_back = |m: &Message| {
         m.content.iter().any(|b| {
             matches!(b, ContentBlock::Text { text, .. }
-                if text.starts_with(ouro_core::waiting::NOT_SENT))
+                if text.starts_with(NOT_SENT))
         })
     };
     let back: Vec<bool> = (1..=turn.len())
@@ -486,7 +544,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, r
                 ContentBlock::Text { text, .. } if sends.holds(text) => true,
                 ContentBlock::Text { text, .. } if !harness_wrote(text) => {
                     *text = without_notes(spoken(text));
-                    !text.trim().is_empty() && !text.starts_with(ouro_core::waiting::NOT_SENT)
+                    !text.trim().is_empty() && !text.starts_with(NOT_SENT)
                 }
                 ContentBlock::Media { .. } => true,
                 ContentBlock::ToolResult { .. } => retry,
@@ -890,7 +948,7 @@ mod tests {
             Message::assistant_text("At "),
             Message::user_text(CONTINUE_PROMPT),
             Message::assistant_text("4."),
-            Message::user_text(ouro_core::waiting::NOT_SENT),
+            Message::user_text(NOT_SENT),
             Message::user_text(THOUGHT_ONLY_PROMPT),
             Message::user_text(CUT_CALL_PROMPT),
             Message::assistant_text("NO_REPLY"),
@@ -1301,9 +1359,74 @@ mod tests {
     }
 
     #[test]
+    fn their_words_are_every_message_since_the_last_look_and_only_theirs() {
+        let mut req = TurnRequest::new("imessage:nora", "");
+        let look = format!("{LOOK_AGAIN}Nora wrote: old]");
+        let result = |more: &[&str]| {
+            let mut blocks = vec![ContentBlock::tool_result("a", "a file says hi", false)];
+            blocks.extend(more.iter().copied().map(ContentBlock::text));
+            Message::user(blocks)
+        };
+        let mut turn = turn(
+            "Family (saved)",
+            "[message m1]\nIs the van\nback?\n[message m2]\nand milk?",
+            None,
+        );
+        turn.push(result(&["Kit is here too"]));
+        turn.push(Message::user_text(CONTINUE_PROMPT));
+        assert_eq!(
+            their_words(&turn, None, &req),
+            [
+                "Is the van back? and milk?",
+                "and pears?",
+                "Kit is here too"
+            ]
+        );
+        // Beside the look itself, only what came after it is new.
+        turn.push(result(&["before", &look, "and Marek?"]));
+        assert_eq!(their_words(&turn, None, &req), ["and Marek?"]);
+        turn.push(Message::user(vec![
+            ContentBlock::text(NOT_SENT),
+            ContentBlock::text(&look),
+        ]));
+        assert!(their_words(&turn, None, &req).is_empty());
+        // A heart asks nothing.
+        turn.push(Message::user_text("[reaction :heart: to message m1]"));
+        assert!(their_words(&turn, None, &req).is_empty());
+        turn.push(Message::user_text("You there?"));
+        assert_eq!(their_words(&turn, None, &req), ["You there?"]);
+        req.reply_to = Some(ReplyTo {
+            sense: "voice".into(),
+            conversation_id: "call".into(),
+            message_id: None,
+            in_reply_to: None,
+        });
+        assert!(their_words(&turn, None, &req).is_empty(), "on a call");
+    }
+
+    #[test]
+    fn their_words_leave_out_another_turns_and_a_side_turns_note() {
+        let req = TurnRequest::new("imessage:nora", "");
+        let opening =
+            |text: &str, key: &str| Message::user_text(text).with_id(format!("turn:{key}"));
+        let asked = format!(
+            "Is the van back?{}answered beside{}",
+            HANDED_BACK[0], HANDED_BACK[1]
+        );
+        let history = [
+            opening(&asked, "k"),
+            opening("Can I call?", "next"),
+            Message::user_text(format!("{LOOK_AGAIN}Nora wrote: Can I call?]")),
+            opening(GO_ON, "k"),
+        ];
+        assert_eq!(their_words(&history, Some("k"), &req), ["Is the van back?"]);
+        assert!(their_words(&history, Some("next"), &req).is_empty());
+    }
+
+    #[test]
     fn harness_notes_stay_with_their_turn() {
         let mut history = turn("Family (saved)", "Apples?", None);
-        history.push(Message::user_text(ouro_core::waiting::NOT_SENT));
+        history.push(Message::user_text(NOT_SENT));
         history.push(Message::assistant_text(ouro_core::SILENT_REPLY));
         for start in ouro_sense_host::host::CARRY_ON {
             history.push(Message::user_text(format!("{start}Run `PRUNE`.]")));

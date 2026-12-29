@@ -883,6 +883,13 @@ class ModelRequest:
             tail.pop()
         return tail[-1] if tail else {}
 
+    def is_second_look(self) -> bool:
+        """Whether the harness is showing the person's words once more before the turn ends
+        (`ouro_core::waiting::Waiting::look_again`): it quotes them, but they said nothing new."""
+        tail = self.messages[-1:]
+        return bool(tail) and tail[0].get("role") == "user" \
+            and message_text(tail[0]).startswith(SECOND_LOOK)
+
     def final_role(self) -> str:
         return str(self.final_message().get("role", ""))
 
@@ -922,6 +929,9 @@ class Rule:
 
 # The harness's line under a batch of tool results (`ouro_core::waiting::Waiting::line`).
 WAITING_LINE = re.compile(r"\[.+ has waited \d+ (?:s|min) for your reply; .+\.\]")
+
+# How the harness's second look at what a person wrote starts (`ouro_core::waiting::LOOK_AGAIN`).
+SECOND_LOOK = "[Before this turn ends, read once more what "
 
 
 def when_user_says(fragment: str) -> Callable[[ModelRequest], bool]:
@@ -1019,12 +1029,14 @@ def cut_stream(reply: Reply, request_id: str) -> bytes:
 class ModelMock:
     """Loopback OpenAI-compatible model (`/models`, `/chat/completions`) the Copilot provider
     reaches through a loopback `base_url`. Records every request; replies by the first matching
-    rule, else `default`."""
+    rule, else `default`. A second look before a turn ends is kept apart, in `second_looks`, and
+    finds nothing missing, as most do: it is answered with a `rest`."""
 
     def __init__(self, default: Optional[Reply] = None) -> None:
         self.default = default or Reply(text="Noted.")
         self.rules: List[Rule] = []
         self.requests: List[ModelRequest] = []
+        self.second_looks: List[ModelRequest] = []
         self.lock = threading.Lock()
         self.server = LoopbackServer(self)
 
@@ -1094,9 +1106,15 @@ class ModelMock:
             return h.send_json(400, {"error": {"message": "body is not JSON"}})
         headers = {k.lower(): v for k, v in h.headers.items() if k.lower() != "authorization"}
         with self.lock:
-            request = ModelRequest(len(self.requests) + 1, path, body, headers, raw=raw)
-            self.requests.append(request)
-        reply = self._pick(request)
+            seen = len(self.requests) + len(self.second_looks)
+            request = ModelRequest(seen + 1, path, body, headers, raw=raw)
+            look = request.is_second_look()
+            (self.second_looks if look else self.requests).append(request)
+        if look:
+            request.rule = "second-look"
+            reply = Reply(tool_name="rest", tool_args={"reason": "nothing is missing"})
+        else:
+            reply = self._pick(request)
         if reply.hold is not None:
             reply.hold.wait(HOLD_LIMIT_SECONDS if reply.hold_s is None else reply.hold_s)
         request.answered = True
@@ -1858,7 +1876,7 @@ class World:
                 "teams": self.teams.calls,
                 "model_requests": [{"seq": r.seq, "rule": r.rule, "headers": r.headers,
                                     "body": r.body, "status": r.status, "cut": r.cut}
-                                   for r in self.model.requests],
+                                   for r in self.model.requests + self.model.second_looks],
             }, indent=2))
         if self.ctx.artifacts_dir:
             dest = self.ctx.artifacts_dir / self.label
@@ -4332,17 +4350,20 @@ def scenario_s(ctx: Context) -> ScenarioResult:
         listed_ok = listed["exit"] == 0 and session.get("id") == IMESSAGE_SESSION \
             and is_count(session.get("message_count"), 2) \
             and session.get("last_role") == "assistant" and session.get("last_message") == PROMISE
-        shown_ok = shown["exit"] == 0 and shown["data"].get("session") == IMESSAGE_SESSION \
+        looks = len(w.model.second_looks)
+        shown_ok = looks == 1 and shown["exit"] == 0 and shown["data"].get("session") == IMESSAGE_SESSION \
             and len(messages) == 2 and messages[0][0] == "user" \
             and str(messages[0][1]).endswith(PROMISE_ASK.format(key=REDACTED_KEY)) \
             and messages[1] == ("assistant", PROMISE)
         r.check("sessions_lists_the_conversation", listed_ok and shown_ok,
                 f"sessions --json listed one session, `{IMESSAGE_SESSION}` (its canonical id, "
                 "not its file's stand-in), with 2 messages ending in the promise; sessions --show "
-                f"showed the friend's message with the key as {REDACTED_KEY}"
+                f"showed the friend's message with the key as {REDACTED_KEY}, and nothing of the "
+                "second look the turn took"
                 if listed_ok and shown_ok
                 else f"sessions --json exited {listed['exit']} listing "
-                     f"{json.dumps(sessions)[:400]}; sessions --show exited {shown['exit']} "
+                     f"{json.dumps(sessions)[:400]}; the turn took {looks} second look(s); "
+                     f"sessions --show exited {shown['exit']} "
                      f"showing {json.dumps(messages)[:400]}")
         # Only track_promise opens an obligation (docs/design/obligations.md).
         listed_none = promised["exit"] == 0 and is_count(promised["data"].get("count"), 0) \

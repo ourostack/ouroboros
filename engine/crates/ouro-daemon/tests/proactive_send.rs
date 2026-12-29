@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 const WAIT: Duration = Duration::from_secs(20);
 /// A prompt containing this makes the model wait inside its turn until the test lets it go.
 const HOLD: &str = "[hold]";
+/// Holds the model only when it is shown those words again, in the turn's last step.
+const HOLD_LAST: &str = "[hold the last step]";
 /// A prompt containing this makes the model first say where things stand with `send_message`,
 /// to the `reply_to` its `<turn_context>` names, then answer.
 const UPDATE: &str = "[update]";
@@ -218,7 +220,12 @@ impl ModelExecutor for SeeingModel {
         let held = request
             .messages
             .last()
-            .is_some_and(|m| m.role == Role::User && said(&m.text()).contains(HOLD));
+            .filter(|m| m.role == Role::User)
+            .map(ouro_core::Message::text)
+            .is_some_and(|text| {
+                let last = text.contains(ouro_core::waiting::LOOK_AGAIN);
+                said(&text).contains(HOLD) || last && text.contains(HOLD_LAST)
+            });
         if held {
             let mut hold = self.hold.lock().unwrap();
             hold.waiting = true;
@@ -1173,7 +1180,7 @@ fn a_mid_turn_update_to_the_turns_own_reply_to_is_sent_once_and_kept_once_in_his
     let history = world.history("imessage:chat-9");
     let note = history
         .iter()
-        .filter(|(_, text)| text == ouro_core::waiting::NOT_SENT);
+        .filter(|(_, text)| text.starts_with(ouro_core::waiting::NOT_SENT));
     assert_eq!(note.count(), 1, "{history:?}");
 
     // The call itself is the turn's record of the update, so the next turn there sees it once,
@@ -1384,6 +1391,7 @@ fn check_stopped_approval(case: StopCase) {
                         ModelEvent::Stop(StopReason::EndTurn),
                     ]);
                 }
+                7 => Block::tool_use("done", "rest", json!({"reason": "answered"})),
                 _ => panic!("unexpected model call {step}"),
             };
             Ok(vec![
@@ -1577,7 +1585,7 @@ fn check_stopped_approval(case: StopCase) {
         assert_eq!(state(decision), (TurnStatus::Completed, 1));
         assert_eq!(state(first), (TurnStatus::Completed, 0));
         assert!(after.sent().is_empty());
-        assert_eq!(model.call_count(), 7);
+        assert_eq!(model.call_count(), 8);
         client.shutdown();
         next.shutdown();
         restarted.detach_sense_host();
@@ -1802,7 +1810,7 @@ fn another_sessions_message_joins_the_turn_running_in_the_chat() {
 #[test]
 fn a_message_the_running_turn_never_said_follows_it_once_as_written() {
     let (world, _) = World::at_send_time();
-    world.deliver_from(FAMILY_PHONE, "chat-13", &format!("{HOLD} yes"));
+    world.deliver_from(FAMILY_PHONE, "chat-13", &format!("{HOLD_LAST} yes"));
     world.model.wait_until_held();
 
     let other = "retry-session";
