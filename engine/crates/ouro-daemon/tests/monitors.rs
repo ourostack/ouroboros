@@ -1543,6 +1543,40 @@ fn a_vanished_job_is_started_again_then_reported_crashed() {
     );
 }
 
+/// A Mac out of process slots couldn't start `ps`, so every running watch was called dead and some
+/// were started twice. Here `ps` can't be found.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_running_watch_is_kept_when_no_process_can_be_started_to_look_at_it() {
+    const NO_PS: &str = "OURO_TEST_NO_PS";
+    if std::env::var_os(NO_PS).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(NO_PS, "1")
+            .env("PATH", "/nonexistent")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let w = world();
+    let when = json!({"wake_on": "line", "match": "^READY", "max_wakes": 2});
+    let command = "until [ -e go ]; do /bin/sleep 0.1; done; echo READY; exec /bin/sleep 60";
+    let id = w.monitor(command, when).unwrap();
+    let job_id = w.record(&id).job_id;
+    assert!(w.scheduler.tick().monitors_fired.is_empty());
+    let jobs = w.daemon.job_manager().unwrap();
+    assert!(jobs.reconcile().unwrap().is_empty());
+    let watch = w.record(&id);
+    assert_eq!((&watch.job_id, watch.relaunches), (&job_id, 0));
+    assert_eq!(w.job(&id).status, JobStatus::Running);
+
+    w.touch("go");
+    w.wait_output(&id, "READY");
+    assert_eq!(w.scheduler.tick().monitors_fired, [id]);
+    jobs.kill(&job_id).unwrap();
+}
+
 /// A shutdown signals every process, and the job's shell may still write its command's end down.
 #[test]
 fn a_job_the_machines_restart_ended_is_started_again_and_any_other_end_is_told() {
