@@ -1158,6 +1158,21 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
     sense.stop();
 }
 
+/// How BlueBubbles 1.9.9 answers for a text that Messages put an error on: without the message.
+fn messages_error() -> Value {
+    json!({"status": 500, "message": "Message Send Error", "error": {"type": "iMessage Error",
+        "message": "[500] Message sent with an error. See attached message"}})
+}
+
+/// The text just posted as BlueBubbles 1.9.9 lists it in its chat, with Messages' error 22.
+fn failed_row(post: &Value) -> Value {
+    json!({"originalROWID": 1, "guid": "failed-1", "text": post["message"], "isFromMe": true,
+        "error": 22, "dateCreated": ouro_sense_sdk::now_ms(), "dateDelivered": null,
+        "dateRead": null, "isDelivered": false, "attachments": [], "associatedMessageGuid": null,
+        "threadOriginatorGuid": null, "dateEdited": null, "dateRetracted": null,
+        "chats": [{"guid": post["chatGuid"]}]})
+}
+
 enum ScriptedReply {
     Status(u16, String),
     Delay(Duration, u16, String),
@@ -1172,6 +1187,7 @@ fn start_scripted_bb(
         .to_ip()
         .ok_or_else(|| std::io::Error::other("no ip"))?;
     let mut replies = replies.into_iter();
+    let mut failed = Vec::new();
     let posts = Posts::default();
     let probe = posts.clone();
     std::thread::spawn(move || {
@@ -1204,6 +1220,11 @@ fn start_scripted_bb(
                 );
                 continue;
             }
+            if path.starts_with("/api/v1/chat/") && path.ends_with("/message") {
+                let rows = json!({"status": 200, "data": failed}).to_string();
+                let _ = req.respond(tiny_http::Response::from_string(rows));
+                continue;
+            }
             if *req.method() != tiny_http::Method::Post || path != "/api/v1/message/text" {
                 let _ = req.respond(tiny_http::Response::empty(404));
                 continue;
@@ -1211,6 +1232,12 @@ fn start_scripted_bb(
             let next = replies.next().unwrap_or_else(|| {
                 ScriptedReply::Status(500, json!({"message": "unexpected text send"}).to_string())
             });
+            if matches!(&next, ScriptedReply::Status(500, said) if *said == messages_error().to_string())
+            {
+                let mut row = failed_row(&serde_json::from_str(&body).unwrap());
+                row["guid"] = json!(format!("failed-{}", failed.len() + 1));
+                failed.push(row);
+            }
             let responded = probe.received(&req, Some(&body));
             let reply = move |code, payload: String| {
                 let response = tiny_http::Response::from_string(payload)
@@ -1870,18 +1897,13 @@ fn a_part_refused_again_does_not_hide_the_one_that_went() {
         let body = json!({"status": 200, "data": {"guid": guid}});
         ScriptedReply::Status(200, body.to_string())
     };
-    let refused = |key: &str| {
-        let body = json!({"status": 500, "error": {"message": "Message failed to send!"},
-            "data": {"guid": "g", "error": 22, "chatGuid": chat, "isFromMe": true, "isSent": false,
-                "tempGuid": format!("ouro:{key}:0")}});
-        ScriptedReply::Status(500, body.to_string())
-    };
+    let refused = || ScriptedReply::Status(500, messages_error().to_string());
     let (bb, _) = start_scripted_bb(vec![
         accepted("part-error-22"),
         accepted("part-2"),
-        refused("k"),
+        refused(),
         accepted("part-1-again"),
-        refused("alone"),
+        refused(),
     ])
     .unwrap();
     let handler = sense_imessage::IMessageHandler::new(
@@ -1921,6 +1943,143 @@ fn a_part_refused_again_does_not_hide_the_one_that_went() {
     one.conversation_id = chat.into();
     let nothing = handler.outbound(one).unwrap_err();
     assert_eq!(nothing.data, Some(json!({"nothing_sent": true})));
+}
+
+/// A text Messages put an error on is not sent only when its chat shows that one message, with the
+/// error and nothing that says it was delivered. Anything else may have reached the person.
+#[test]
+fn a_failed_text_is_not_sent_only_when_its_chat_shows_that() {
+    use ouro_sense_sdk::SenseHandler;
+    let helper = json!({"status": 500, "message": "Message Send Error",
+        "error": {"type": "iMessage Error", "message": "Failed to send message!"}});
+    let with = |field: &'static str, value: Value| {
+        move |mut row: Value| {
+            row[field] = value.clone();
+            json!([row])
+        }
+    };
+    type Shows = Box<dyn Fn(Value) -> Value + Send>;
+    let cases: Vec<(&str, Value, Shows, bool)> = vec![
+        (
+            "the failed text",
+            messages_error(),
+            Box::new(|row| json!([row])),
+            true,
+        ),
+        (
+            "no answer about a message",
+            helper,
+            Box::new(|row| json!([row])),
+            false,
+        ),
+        ("nothing", messages_error(), Box::new(|_| json!([])), false),
+        (
+            "no list",
+            messages_error(),
+            Box::new(|_| Value::Null),
+            false,
+        ),
+        (
+            "the text twice",
+            messages_error(),
+            Box::new(|row| {
+                let mut other = row.clone();
+                other["guid"] = json!("failed-2");
+                json!([row, other])
+            }),
+            false,
+        ),
+        (
+            "no error",
+            messages_error(),
+            Box::new(with("error", json!(0))),
+            false,
+        ),
+        (
+            "a delivery time",
+            messages_error(),
+            Box::new(with("dateDelivered", json!(1))),
+            false,
+        ),
+        (
+            "a read time",
+            messages_error(),
+            Box::new(with("dateRead", json!(1))),
+            false,
+        ),
+        (
+            "delivered",
+            messages_error(),
+            Box::new(with("isDelivered", json!(true))),
+            false,
+        ),
+        (
+            "other words",
+            messages_error(),
+            Box::new(with("text", json!("Hello"))),
+            false,
+        ),
+        (
+            "their text",
+            messages_error(),
+            Box::new(with("isFromMe", json!(false))),
+            false,
+        ),
+        (
+            "an older text",
+            messages_error(),
+            Box::new(with("dateCreated", json!(1))),
+            false,
+        ),
+        (
+            "another chat",
+            messages_error(),
+            Box::new(with("chats", json!([{"guid": "elsewhere"}]))),
+            false,
+        ),
+        (
+            "a reply",
+            messages_error(),
+            Box::new(with("threadOriginatorGuid", json!("m-1"))),
+            false,
+        ),
+    ];
+    for (shows, answer, rows, not_sent) in cases {
+        let mut posted = Value::Null;
+        let (addr, calls, _) = mock_with(move |path, ask| {
+            if path == "/api/v1/message/text" {
+                if !posted.is_null() {
+                    return None;
+                }
+                posted = failed_row(ask);
+                return Some(answer.clone());
+            }
+            let chat = path.starts_with("/api/v1/chat/") && path.ends_with("/message");
+            chat.then(|| json!({"status": 200, "data": rows(posted.clone())}))
+        })
+        .unwrap();
+        let handler = stream_handler(addr).unwrap();
+        let mut text = stream_frame(OutboundKind::Message, "k", "On my way");
+        text.stream_id = None;
+        let failed = handler.outbound(text.clone()).unwrap_err();
+        let nothing_sent = json!({"nothing_sent": true});
+        assert_eq!(
+            failed.data == Some(nothing_sent),
+            not_sent,
+            "{shows}: {failed:?}"
+        );
+        if not_sent {
+            assert!(failed.message.contains("Messages error 22"), "{failed:?}");
+        }
+        // Only a text that is known not to have gone may go again.
+        let again = handler.recover_outbound(text);
+        assert_eq!(again.is_ok(), not_sent, "{shows}: {again:?}");
+        let calls = calls.lock().unwrap();
+        let texts = calls
+            .iter()
+            .filter(|(url, _)| url.starts_with("/api/v1/message/text"));
+        assert_eq!(texts.count(), if not_sent { 2 } else { 1 }, "{shows}");
+    }
 }
 
 #[test]

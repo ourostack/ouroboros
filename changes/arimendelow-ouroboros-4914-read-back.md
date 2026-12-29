@@ -1,0 +1,1 @@
+When Messages fails to send a text from your agent over iMessage, the agent now looks at the chat. If the text is there with Messages' error and no sign that it was delivered, the agent is told it was not sent and can send it again. Before, it heard only that the text might have gone. If the chat leaves any doubt, the agent still hears that.

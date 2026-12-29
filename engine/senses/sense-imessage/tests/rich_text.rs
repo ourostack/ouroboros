@@ -240,10 +240,16 @@ fn bluebubbles(services: Value, formatted_status: u16) -> (IMessageHandler, Call
             };
             let path = req.url().split('?').next().unwrap_or_default().to_string();
             log.lock().unwrap().push((path, body.clone()));
-            let reply = json!({"status": status, "data": {"guid": format!("m-{}", log.lock().unwrap().len()), "participants": people,
-                "chatGuid":body["chatGuid"], "tempGuid":body["tempGuid"],
-                "isFromMe":true, "isSent":status != 400,
-                "error": if status == 500 { 33 } else { 0 }}});
+            let error = if status == 400 {
+                "Text formatting is only supported on macOS Sequoia (15) and newer"
+            } else {
+                "scripted"
+            };
+            let reply = json!({"status": status, "error": {"message": error}, "data": if status == 200 { json!({
+                "guid": format!("m-{}", log.lock().unwrap().len()), "participants": people,
+                "chats": [{"guid": body["chatGuid"]}], "text": body["message"],
+                "isFromMe": true, "isDelivered": false, "error": 0
+            }) } else { Value::Null }});
             let _ = req.respond(
                 tiny_http::Response::from_string(reply.to_string()).with_status_code(status),
             );

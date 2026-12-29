@@ -760,14 +760,14 @@ impl BlueBubbles {
         );
         std::thread::spawn(move || {
             let mut texts = 0;
+            let mut failed = Vec::new();
             for mut req in server.incoming_requests() {
                 let method = req.method().to_string();
                 let path = req.url().split('?').next().unwrap_or("").to_string();
                 let mut body = String::new();
                 let _ = req.as_reader().read_to_string(&mut body);
                 let body = serde_json::from_str(&body).unwrap_or(Value::Null);
-                let temp = body["tempGuid"].clone();
-                let chat = body["chatGuid"].clone();
+                let sent = body.clone();
                 let arrived = {
                     let mut calls = calls.lock().unwrap();
                     calls.push((method.clone(), path.clone(), body));
@@ -783,12 +783,23 @@ impl BlueBubbles {
                 if path.ends_with("/message/text") {
                     texts += 1;
                 }
-                let payload = json!({
-                    "status": reply.status,
-                    "message": "scripted",
-                    "data": {"guid": format!("bb-text-{texts}"), "error": if reply.status == 500 { 33 } else { 0 },
-                        "tempGuid": temp, "chatGuid": chat, "isFromMe": true, "isSent": reply.status == 200},
-                })
+                // As BlueBubbles 1.9.9 does: a text that Messages put an error on is only in its chat.
+                let payload = if path.ends_with("/message/text") && reply.status == 500 {
+                    failed.push(
+                        json!({"guid": format!("bb-text-{texts}"), "text": sent["message"],
+                        "isFromMe": true, "error": 33, "dateCreated": now_ms(), "attachments": [],
+                        "dateDelivered": null, "dateRead": null, "isDelivered": false,
+                        "chats": [{"guid": sent["chatGuid"]}]}),
+                    );
+                    json!({"status": 500, "message": "Message Send Error", "error": {
+                        "type": "iMessage Error",
+                        "message": "[500] Message sent with an error. See attached message"}})
+                } else if path.starts_with("/api/v1/chat/") && path.ends_with("/message") {
+                    json!({"status": 200, "data": failed})
+                } else {
+                    json!({"status": reply.status, "message": "scripted",
+                        "data": {"guid": format!("bb-text-{texts}"), "error": 0}})
+                }
                 .to_string();
                 let (shown, log) = (Arc::clone(&shown), Arc::clone(&calls));
                 let answer = move || {

@@ -182,8 +182,8 @@ impl BlueBubbles {
                 let mut body = Vec::new();
                 let _ = req.as_reader().read_to_end(&mut body);
                 let body = String::from_utf8_lossy(&body).into_owned();
-                let temp = body
-                    .split_once("name=\"tempGuid\"\r\n\r\n")
+                let name = body
+                    .split_once("name=\"name\"\r\n\r\n")
                     .and_then(|(_, rest)| rest.lines().next())
                     .map(str::to_owned);
                 seen.lock().unwrap().push((path.clone(), body));
@@ -199,12 +199,14 @@ impl BlueBubbles {
                     }
                     _ => (200, String::new()),
                 };
-                let reply = json!({"status": status, "message": "scripted", "data": {
+                let data = json!({
                     "guid": guid, "error": if status >= 500 { 33 } else { 0 },
-                    "chatGuid": CHAT, "tempGuid": if status == 502 { None } else { temp },
-                    "isFromMe": true, "isSent": status == 200,
+                    "chats": [{"guid": CHAT}], "attachments": [{"transferName": name}],
+                    "isFromMe": true, "isDelivered": false, "dateRead": null,
                     "dateDelivered": if status == 503 { Some(1) } else { None }
-                }});
+                });
+                let reply = json!({"status": status, "message": "scripted",
+                    "data": if status == 502 { Value::Null } else { data }});
                 let _ = req.respond(
                     tiny_http::Response::from_string(reply.to_string())
                         .with_status_code(tiny_http::StatusCode(status)),
@@ -390,12 +392,13 @@ fn a_file_refused_at_the_end_of_a_stream_does_not_hide_the_words_that_went() {
     };
     stream(OutboundKind::StreamStart, "k-open", &[]).unwrap();
     bb.uploads.lock().unwrap().push_back(500);
-    for (key, file) in [("k-gone", &gone), ("k-refused", &photo)] {
-        let err = stream(OutboundKind::StreamFinal, key, &[("a.png", file)]).unwrap_err();
-        assert_eq!(err.data, Some(json!({"partial": true})), "{err:?}");
-        assert!(!err.message.contains("nothing was sent"), "{err:?}");
-        assert!(err.message.contains("already sent"), "{err:?}");
-    }
+    let err = stream(OutboundKind::StreamFinal, "k-gone", &[("a.png", &gone)]).unwrap_err();
+    assert_eq!(err.data, Some(json!({"partial": true})), "{err:?}");
+    assert!(!err.message.contains("nothing was sent"), "{err:?}");
+    assert!(err.message.contains("already sent"), "{err:?}");
+    let err = stream(OutboundKind::StreamFinal, "k-refused", &[("a.png", &photo)]).unwrap_err();
+    assert!(err.message.contains("not confirmed"), "{err:?}");
+    assert!(!err.message.contains("nothing was sent"), "{err:?}");
 }
 
 #[test]
@@ -419,7 +422,7 @@ fn an_upload_error_without_a_matching_rejection_does_not_release_another_post() 
 }
 
 #[test]
-fn a_retry_after_a_failed_upload_sends_only_what_did_not_go_out() {
+fn an_unmatched_failed_upload_does_not_send_the_file_or_caption_again() {
     let bb = BlueBubbles::start();
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = (dir.path().join("a.png"), dir.path().join("b.png"));
@@ -430,32 +433,23 @@ fn a_retry_after_a_failed_upload_sends_only_what_did_not_go_out() {
 
     bb.uploads.lock().unwrap().extend([200, 500]);
     let mixed = handler.outbound(message.clone()).unwrap_err();
-    assert!(mixed.message.contains("Accepted: file 1. Not sent: file 2"));
-    assert_eq!(mixed.data.unwrap()["partial"], true);
+    assert!(mixed.message.contains("Unconfirmed: file 2"), "{mixed:?}");
     assert_eq!((bb.uploads_of("a.png"), bb.uploads_of("b.png")), (1, 1));
-    // A receipt check, unlike crash recovery, cannot retry the refused file or start the caption.
-    let before = bb.calls().len();
     let partial = handler.outbound_receipt(message.clone()).unwrap_err();
     assert_eq!(partial.code, code::UNCONFIRMED);
     assert!(partial.message.contains("Accepted: file 1"));
-    assert_eq!(bb.calls().len(), before);
+    assert_eq!((bb.uploads_of("a.png"), bb.uploads_of("b.png")), (1, 1));
     assert!(
         !bb.calls()
             .iter()
             .any(|(path, _)| path == "/api/v1/message/text")
     );
 
-    let receipt = handler.outbound(message.clone()).unwrap();
-    assert_eq!(receipt.external_message_id, "bb-text-1");
-    assert_eq!((bb.uploads_of("a.png"), bb.uploads_of("b.png")), (1, 2));
-
-    // Delivered: the same key answers from the receipt and sends nothing.
-    let before = bb.calls().len();
     assert_eq!(
-        handler.outbound(message).unwrap().external_message_id,
-        "bb-text-1"
+        handler.outbound(message).unwrap_err().code,
+        code::UNCONFIRMED
     );
-    assert_eq!(bb.calls().len(), before);
+    assert_eq!((bb.uploads_of("a.png"), bb.uploads_of("b.png")), (1, 1));
 }
 
 /// A BlueBubbles stand-in that answers each request with `Connection: keep-alive`, then drops the
