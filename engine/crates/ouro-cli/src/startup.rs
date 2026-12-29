@@ -270,6 +270,12 @@ fn is_for(command: &str, bundle: &Path) -> Result<bool, String> {
     Ok(command.to_lowercase().ends_with(&ours))
 }
 
+/// The program a command from `sign_in_command` starts: what its second pair of quotes holds.
+#[cfg(any(windows, test))]
+fn program(command: &str) -> Option<&str> {
+    command.split('"').nth(3)
+}
+
 #[cfg(windows)]
 fn windows_job(key: &str, agent: &str, bundle: &Path, exe: &Path) -> Result<String, String> {
     let name = format!("ouro-v2.{agent}");
@@ -277,19 +283,23 @@ fn windows_job(key: &str, agent: &str, bundle: &Path, exe: &Path) -> Result<Stri
     let list = windows_registry::CURRENT_USER
         .create(key)
         .map_err(|e| format!("can't open the startup list: {e}"))?;
+    let mut there = String::new();
     if list.get_type(&name).is_ok() {
-        let there = list
+        there = list
             .get_string(&name)
             .unwrap_or_else(|_| "something that isn't a command".into());
         if there.eq_ignore_ascii_case(&command) {
             return Ok(String::new());
         }
-        // This agent, started by a program that has moved, is ours to correct.
         if !is_for(&there, bundle)? {
             return Err(format!(
                 "`{name}` in the startup list holds something else: {there}. If nothing needs that, remove it with `reg delete \"HKCU\\{key}\" /v \"{name}\" /f`"
             ));
         }
+    }
+    // A test build run once must not take over from the installed program.
+    if program(&there).is_some_and(|p| Path::new(p).exists()) {
+        return Ok(String::new());
     }
     list.set_string(&name, &command)
         .map_err(|e| format!("can't add `{name}` to the startup list: {e}"))?;
@@ -413,6 +423,8 @@ mod tests {
             command.ends_with(r#"up --bundle "C:\Agents\Ada.ouro""#),
             "{command}"
         );
+        assert_eq!(program(&command), exe.to_str());
+        assert_eq!(program(""), None);
         for same in [r"C:\Agents\Ada.ouro", r"c:\agents\ada.ouro\"] {
             assert!(is_for(&command, Path::new(same)).unwrap(), "{same}");
         }
@@ -438,6 +450,13 @@ mod tests {
         assert!(said.contains("when you sign in"), "{said}");
         assert_eq!(windows_job(&key, "Ada", &typed, &old).unwrap(), "");
         assert!(listed(&key, "Ada", &typed) && !listed(&key, "Ada", &other));
+
+        std::fs::write(&old, "").unwrap();
+        assert_eq!(windows_job(&key, "Ada", &ours, &exe).unwrap(), "");
+        let there = windows_registry::CURRENT_USER.open(&key).unwrap();
+        let there = there.get_string("ouro-v2.Ada").unwrap();
+        assert_eq!(there, sign_in_command(&ours, &old).unwrap());
+        std::fs::remove_file(&old).unwrap();
 
         let said = windows_job(&key, "Ada", &ours, &exe).unwrap();
         assert!(said.contains("when you sign in"), "{said}");
