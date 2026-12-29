@@ -1085,9 +1085,14 @@ pub fn record_due_ms(body: &Value) -> Option<u64> {
     extract_due(body).1
 }
 
-/// A record's first due field as written, and its parsed instant. A bare date retains its precision.
-pub fn record_due(body: &Value) -> (Option<String>, Option<u64>) {
-    extract_due(body)
+/// A record's first due value, retaining whether it was a date, timestamp or number.
+pub fn record_due(body: &Value) -> Option<&Value> {
+    let obj = body.as_object()?;
+    DUE_KEYS.iter().find_map(|key| match obj.get(*key) {
+        Some(value @ Value::String(s)) if !s.trim().is_empty() => Some(value),
+        Some(value @ Value::Number(_)) if extract_timestamp_value(value).is_some() => Some(value),
+        _ => None,
+    })
 }
 
 /// A record's own time (`updatedAt`, `timestamp`, `createdAt`, ...), as epoch milliseconds.
@@ -1129,26 +1134,13 @@ fn extract_status(body: &Value) -> Option<String> {
 /// When a record next needs attention: the first non-empty due field, as written (numbers as
 /// ISO-8601 UTC), with its epoch milliseconds when it parses.
 fn extract_due(body: &Value) -> (Option<String>, Option<u64>) {
-    let Some(obj) = body.as_object() else {
-        return (None, None);
+    let value = record_due(body);
+    let at = value.and_then(extract_timestamp_value);
+    let raw = match value {
+        Some(Value::String(s)) => Some(truncate_chars(&collapse_ws(s), MAX_DUE_CHARS)),
+        _ => at.map(format_iso8601_utc),
     };
-    for key in DUE_KEYS {
-        match obj.get(*key) {
-            Some(value @ Value::String(s)) if !s.trim().is_empty() => {
-                return (
-                    Some(truncate_chars(&collapse_ws(s), MAX_DUE_CHARS)),
-                    extract_timestamp_value(value),
-                );
-            }
-            Some(value @ Value::Number(_)) => {
-                if let Some(ms) = extract_timestamp_value(value) {
-                    return (Some(format_iso8601_utc(ms)), Some(ms));
-                }
-            }
-            _ => {}
-        }
-    }
-    (None, None)
+    (raw, at)
 }
 
 fn push_link(out: &mut Vec<String>, raw: &str) {
