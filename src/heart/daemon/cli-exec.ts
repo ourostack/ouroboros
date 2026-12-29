@@ -4194,14 +4194,14 @@ async function vaultItemRefusal(agent: string, deps: OuroCliDeps): Promise<strin
     return "this machine has no folder of friend records for that agent. Check the name, or run this where the agent lives."
   }
   const login = machineOwnerUsername()
-  const people = (await new FileFriendStore(friends).listAll()).filter(record => record.kind !== "agent")
-  const family = people.filter(record => record.trustLevel === "family" && record.admissionState !== "revoked")
-  const namesLogin = (record: (typeof people)[number]) => record.externalIds.some(id => isLocalMachineOwnerIdentity(id.provider, id.externalId, login))
+  const records = await new FileFriendStore(friends).listAll()
+  const family = records.filter(record => record.kind !== "agent" && record.trustLevel === "family" && record.admissionState !== "revoked")
+  const namesLogin = (record: (typeof records)[number]) => record.externalIds.some(id => isLocalMachineOwnerIdentity(id.provider, id.externalId, login))
   const linked = family.filter(namesLogin).length
   if (linked === 1) return undefined
   const look = `See them with ouro friend list --agent ${shellArg(agent)}`
   if (linked > 1) return `${linked} active family records are linked to this local login, so which of them is the owner isn't clear. ${look}, then leave the link on one.`
-  if (people.some(namesLogin)) return `the records linked to this local login aren't active family. ${look}, then have the owner correct the trust, or run this as the owner.`
+  if (records.some(namesLogin)) return `the records linked to this local login aren't an active family person's. ${look}, then have the owner correct the trust, or run this as the owner.`
   // An agent with a login of its own has no record there. Its bundle's folders belong to that login, which no other login can arrange.
   const uid = process.getuid?.()
   if (family.length > 0 && uid !== undefined && folders.every(folder => folder!.uid === uid)) return undefined

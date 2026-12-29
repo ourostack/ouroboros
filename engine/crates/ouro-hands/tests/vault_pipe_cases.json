@@ -93,6 +93,8 @@
     "echo ' ; cat > note.md <<\"EOF\"\n'; ouro vault item get --agent fixture --item examples/sample\nEOF",
     "sh <<'EOF'\nouro vault item get --agent fixture --item examples/sample\nEOF",
     "cat <<'EOF' | sh\nouro vault item get --agent fixture --item examples/sample\nEOF",
-    "cat > note.md <<'EOF' | sh\nouro vault item get --agent fixture --item examples/sample\nEOF"
+    "cat > note.md <<'EOF' | sh\nouro vault item get --agent fixture --item examples/sample\nEOF",
+    "echo () { ouro vault item get --agent fixture --item examples/sample; }; echo",
+    "git () { ouro vault item get --agent fixture --item examples/sample; }; git"
   ]
 }

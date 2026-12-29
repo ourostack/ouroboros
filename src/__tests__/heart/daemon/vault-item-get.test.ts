@@ -78,7 +78,7 @@ afterEach(() => {
 })
 
 describe("ouro vault item get", () => {
-  it("pipes the saved value when untrusted records also match the owner, but not for another login", async () => {
+  it("pipes the saved value when untrusted records also match the owner", async () => {
     await runOuroCli(["vault", "item", "set", ...args, "--secret-field", "sample"], deps)
     const friends = path.join(root, "fixture.ouro", "friends")
     for (const [id, externalId] of [["stray-one", "fixture-owner@host-one"], ["stray-two", "fixture-owner@host-two"]]) {
@@ -90,15 +90,18 @@ describe("ouro vault item get", () => {
     let hash = ""
     await runOuroCli(get, { ...deps, writePipe: async text => { hash = createHash("sha256").update(text).digest("hex") } })
     expect(hash).toBe(createHash("sha256").update(value).digest("hex"))
+    fs.unlinkSync(path.join(friends, "owner.json"))
+    await expect(runOuroCli(get, deps)).rejects.toMatchObject({ code: "vault-item-denied" })
+  })
+
+  it("refuses a login that is neither the agent's nor the owner's", async () => {
+    await runOuroCli(["vault", "item", "set", ...args, "--secret-field", "sample"], deps)
     login = "unrelated-login"
     await expect(runOuroCli(get, deps)).rejects.toMatchObject({
       code: "vault-item-denied", message: expect.stringMatching(/local.*family|family.*local/i),
     })
     expect(pipe).not.toHaveBeenCalled()
     expect(JSON.stringify(output.mock.calls)).not.toContain(value)
-    fs.unlinkSync(path.join(friends, "owner.json"))
-    login = "fixture-owner"
-    await expect(runOuroCli(get, deps)).rejects.toMatchObject({ code: "vault-item-denied" })
   })
 
   it("pipes to the agent's own login, whatever it is called, and to no other that isn't linked", async () => {
@@ -113,11 +116,13 @@ describe("ouro vault item get", () => {
     await runOuroCli(get, deps)
     expect(pipe).toHaveBeenCalledExactlyOnceWith(value)
     const friends = path.join(root, "fixture.ouro", "friends")
-    fs.writeFileSync(path.join(friends, "revoked.json"), JSON.stringify({
-      id: "revoked", name: "revoked", trustLevel: "family", admissionState: "revoked",
-      externalIds: [{ provider: "local", externalId: "fixture-agent-login@host", linkedAt: "2026-12-27" }],
-    }))
-    await denied(/aren't active family/)
+    for (const kind of ["human", "agent"]) {
+      fs.writeFileSync(path.join(friends, "revoked.json"), JSON.stringify({
+        id: "revoked", name: "revoked", kind, trustLevel: "family", admissionState: "revoked",
+        externalIds: [{ provider: "local", externalId: "fixture-agent-login@host", linkedAt: "2026-12-27" }],
+      }))
+      await denied(/aren't an active family person's/)
+    }
     fs.unlinkSync(path.join(friends, "revoked.json"))
     linkOwner("family", "revoked")
     await denied(/no active family record/)
