@@ -5898,7 +5898,7 @@ fn picture_id(handle: &str) -> String {
 
 /// Fewest omissions first. An unrelated 400 mustn't cost a retry for every
 /// combination of pictures in a long chat.
-fn picture_omissions<'a>(pictures: &[&'a str]) -> Vec<Vec<&'a str>> {
+fn picture_omissions(pictures: &[String]) -> Vec<Vec<&str>> {
     // 8: tooling drain 2026-12-27, covers every subset of three pictures without an unbounded search; guess.
     const MAX_PICTURE_RETRIES: usize = 8;
     let mut sets = vec![Vec::new()];
@@ -5917,7 +5917,7 @@ fn picture_omissions<'a>(pictures: &[&'a str]) -> Vec<Vec<&'a str>> {
     }
     sets.into_iter()
         .skip(1)
-        .map(|set| set.into_iter().map(|i| pictures[i]).collect())
+        .map(|set| set.into_iter().map(|i| pictures[i].as_str()).collect())
         .collect()
 }
 
@@ -5928,6 +5928,9 @@ fn retry_invalid_request(
     refused: &mut Vec<String>,
     mut send: impl FnMut(&ModelRequest) -> Result<crate::ModelStream, TurnError>,
 ) -> Result<crate::ModelStream, TurnError> {
+    // A saved picture and an inline copy reach the provider as the same bytes.
+    // Identify them once, then omit all copies in the same attempt.
+    let mut ids = HashMap::new();
     let mut seen = HashSet::new();
     let pictures: Vec<_> = request
         .messages
@@ -5935,11 +5938,16 @@ fn retry_invalid_request(
         .rev()
         .filter(|message| message.removed.is_none())
         .flat_map(Message::media_handles)
-        .filter(|handle| seen.insert(*handle))
+        .map(|handle| {
+            ids.entry(handle)
+                .or_insert_with(|| picture_id(handle))
+                .clone()
+        })
+        .filter(|id| seen.insert(id.clone()))
         .collect();
     if pictures.is_empty() || why.contains("does not support image input") {
         let stream = send(&request.repaired())?;
-        refused.extend(pictures.into_iter().map(picture_id));
+        refused.extend(pictures);
         return Ok(stream);
     }
     let mut repaired = request.without_thinking();
@@ -5951,10 +5959,10 @@ fn retry_invalid_request(
     }
     for omitted in picture_omissions(&pictures) {
         let mut candidate = repaired.clone();
-        candidate.omit_pictures(|h| omitted.contains(&h));
+        candidate.omit_pictures(|h| ids.get(h).is_some_and(|id| omitted.contains(&id.as_str())));
         match send(&candidate) {
             Ok(stream) => {
-                refused.extend(omitted.into_iter().map(picture_id));
+                refused.extend(omitted.into_iter().map(str::to_owned));
                 return Ok(stream);
             }
             Err(TurnError::Model(ModelError::InvalidRequest(_)))
