@@ -11,16 +11,17 @@ and can set one up for the next person.
 ## First, can you make it from here?
 
 Making one takes a command that reaches outside your workspace. That works in
-a chat with somebody you trust as family, such as your own person. With
-anybody else, talk it through and settle everything but the keys, then ask
-your own person whether they want to help.
+a chat with somebody you trust as family, such as your own person. For anybody
+else, your own person has to want to help.
 
-If it would live on your person's computer, that is theirs to agree to, and
-they have to tell you themselves, in their own chat with you. Unless you can
-message them from here, don't say you will ask them. Have the person you're
-talking to ask them to write to you. Get that yes before anybody makes an
-account, pays or sends you a key. You can still settle the first three
-questions below while you wait.
+Ask early which computer it would live on. On a computer of their own, nobody
+else has to agree to that. On your own person's computer, your person does.
+
+If you need a yes from your person, get it before anybody makes an account,
+pays or sends you a key. It counts once they tell you themselves, in their own
+chat with you. Say you will ask them only if you can message them from here.
+Otherwise ask the one you're talking to to have them write to you. While you
+wait, you can settle what the agent is for, how it talks and its name.
 
 ## Ask, one thing at a time
 
@@ -43,8 +44,8 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
      doesn't come with one.
    - OpenAI: an API key from platform.openai.com. A ChatGPT subscription
      doesn't come with one.
-   - GitHub Copilot: a GitHub account that has Copilot. You get the token for
-     them, as below.
+   - GitHub Copilot: a GitHub account that has Copilot. `gh auth token` gives
+     the token on a computer where they are signed in with `gh auth login`.
    - MiniMax: an API key from platform.minimax.io.
 6. If the computer is a Mac, whether they want to talk to it on Telegram. They
    message @BotFather, send `/newbot` and give you the token it answers with,
@@ -53,16 +54,6 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
    at `https://api.telegram.org/bot<token>/getUpdates`.
 
 Take keys only in a private chat with them, never in a group.
-
-For Copilot, they only type a code. On the computer the agent will live on,
-make a new folder that only you can read and leave this running:
-
-`GH_CONFIG_DIR=<folder> gh auth login --hostname github.com --git-protocol https --skip-ssh-key --web --insecure-storage`
-
-Give them the code it shows, to type at github.com/login/device on their own
-phone. When the command ends, `GH_CONFIG_DIR=<folder> gh auth token --hostname
-github.com` prints the token. Delete the folder once their agent runs. The
-folder keeps their sign-in apart from anyone else's on that computer.
 
 ## Make it
 
