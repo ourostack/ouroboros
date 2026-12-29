@@ -132,11 +132,19 @@ fn read(home: &Path, addresses: &[String], whose: Option<&str>) -> Result<Vec<Ca
     }
     let books = books(home)?;
     let read = || -> rusqlite::Result<Vec<Card>> {
-        let books: Vec<_> = books.iter().map(|book| open(book)).collect::<Result<_, _>>()?;
+        let books: Vec<_> = books
+            .iter()
+            .map(|book| open(book))
+            .collect::<Result<_, _>>()?;
         let mut selected = Vec::new();
         for (book, db) in books.iter().enumerate() {
             for (id, name, addresses) in cards_in(db, addresses)? {
-                selected.push(Saved { book, id, name, addresses });
+                selected.push(Saved {
+                    book,
+                    id,
+                    name,
+                    addresses,
+                });
             }
         }
         let mut cards = Vec::new();
@@ -146,7 +154,8 @@ fn read(home: &Path, addresses: &[String], whose: Option<&str>) -> Result<Vec<Ca
             for address in &card.addresses {
                 let mut elsewhere = false;
                 for (book, db) in books.iter().enumerate() {
-                    elsewhere |= shared_in(db, &card, address, (card.book == book).then_some(card.id))?;
+                    elsewhere |=
+                        shared_in(db, &card, address, (card.book == book).then_some(card.id))?;
                 }
                 if !elsewhere {
                     own.push(address.clone());
@@ -190,22 +199,37 @@ fn open(book: &Path) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(book, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     db.create_scalar_function("contact_address", 1, flags, |ctx| {
-        Ok(ctx.get::<Option<String>>(0)?.and_then(|a| reachable_address(&a)))
+        Ok(ctx
+            .get::<Option<String>>(0)?
+            .and_then(|a| reachable_address(&a)))
     })?;
     db.create_scalar_function("contact_name", 4, flags, |ctx| {
         let text = |i| -> rusqlite::Result<String> {
-            Ok(ctx.get::<Option<String>>(i)?.unwrap_or_default()
-                .split_whitespace().collect::<Vec<_>>().join(" "))
+            Ok(ctx
+                .get::<Option<String>>(i)?
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "))
         };
         let full = format!("{} {}", text(0)?, text(1)?).trim().to_string();
-        Ok([full, text(2)?, text(3)?].into_iter().find(|n| !n.is_empty()).unwrap_or_default())
+        Ok([full, text(2)?, text(3)?]
+            .into_iter()
+            .find(|n| !n.is_empty())
+            .unwrap_or_default())
     })?;
     Ok(db)
 }
 
 /// Only matching cards' names and details leave SQLite, not the rest of the address book.
-fn cards_in(db: &Connection, addresses: &[String]) -> rusqlite::Result<Vec<(i64, String, Vec<String>)>> {
-    let addresses: Vec<_> = addresses.iter().filter_map(|a| reachable_address(a)).collect();
+fn cards_in(
+    db: &Connection,
+    addresses: &[String],
+) -> rusqlite::Result<Vec<(i64, String, Vec<String>)>> {
+    let addresses: Vec<_> = addresses
+        .iter()
+        .filter_map(|a| reachable_address(a))
+        .collect();
     let mut rows = db.prepare(
         "WITH addresses AS (
              SELECT ZOWNER AS owner, ZFULLNUMBER AS address FROM ZABCDPHONENUMBER
@@ -234,7 +258,12 @@ fn cards_in(db: &Connection, addresses: &[String]) -> rusqlite::Result<Vec<(i64,
 }
 
 /// Check competing ownership without returning another person's name or card details.
-fn shared_in(db: &Connection, card: &Saved, address: &str, own_id: Option<i64>) -> rusqlite::Result<bool> {
+fn shared_in(
+    db: &Connection,
+    card: &Saved,
+    address: &str,
+    own_id: Option<i64>,
+) -> rusqlite::Result<bool> {
     let mut addresses = card.addresses.clone();
     addresses.sort();
     addresses.dedup();
@@ -402,17 +431,24 @@ mod tests {
             "Sources/one",
             &[("Kit", &[phone]), ("Unrelated", &["+15550100002"])],
         );
-        let path = home.path().join(
-            "Library/Application Support/AddressBook/Sources/one/AddressBook-v22.abcddb",
-        );
+        let path = home
+            .path()
+            .join("Library/Application Support/AddressBook/Sources/one/AddressBook-v22.abcddb");
         // Loading this unrelated name as text would fail.
-        Connection::open(&path).unwrap().execute(
-            "UPDATE ZABCDRECORD SET ZFIRSTNAME = X'80' WHERE Z_PK = 2", [],
-        ).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE ZABCDRECORD SET ZFIRSTNAME = X'80' WHERE Z_PK = 2",
+                [],
+            )
+            .unwrap();
         let db = open(&path).unwrap();
         let cards = cards_in(&db, &[phone.into()]).unwrap();
         assert_eq!(cards, [(1, "Kit".into(), vec![phone.into()])]);
-        assert_eq!(found(home.path(), phone), [("Kit".into(), vec![phone.into()])]);
+        assert_eq!(
+            found(home.path(), phone),
+            [("Kit".into(), vec![phone.into()])]
+        );
     }
 
     #[test]

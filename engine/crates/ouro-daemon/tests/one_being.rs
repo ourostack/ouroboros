@@ -3347,10 +3347,12 @@ fn a_retried_group_turn_sees_its_own_step_but_not_an_intervening_family_limit() 
         name: None,
         participants: vec![
             Participant {
+                saved: None,
                 handle: OWNER.into(),
                 friend: Some(("Pat".into(), "friend-owner".into())),
             },
             Participant {
+                saved: None,
                 handle: PEER.into(),
                 friend: Some(("Biscuit".into(), "friend-peer".into())),
             },

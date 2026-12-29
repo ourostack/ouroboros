@@ -280,7 +280,9 @@ fn a_failed_address_link_is_tried_again() {
     });
     contacts.read_from(book.clone(), T);
     contacts.look_up(PHONE, &[], 0);
-    wait_for("the failed link attempt", || !book.linked.lock().unwrap().is_empty());
+    wait_for("the failed link attempt", || {
+        !book.linked.lock().unwrap().is_empty()
+    });
     *book.fail_link.lock().unwrap() = false;
     wait_for("the link to be retried", || {
         contacts.look_up(PHONE, &[], 1);
