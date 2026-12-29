@@ -5,7 +5,8 @@
 
 A new advisory for a crate main already uses is main's to fix: ourostack/.github's hourly cargo advisories job opens
 that pull request. Failing every open pull request and queue build for it stopped all merges (#4937). Without a base
-every advisory fails. engine/.cargo/audit.toml lists the ones to ignore.
+every advisory fails. engine/.cargo/audit.toml lists the ones to ignore, and the base is judged by its own copy: a
+change that stops ignoring an advisory has to fix it.
 """
 
 import argparse
@@ -36,18 +37,20 @@ def vulnerable(report):
     return found
 
 
-def added(head, base):
-    """The advisories in `head` that `base` doesn't have, or that cover a further version there.
+def split(head, base):
+    """The advisories in `head` that the change brought, and those the base has, each with its versions.
 
-    A vulnerable version that takes another's place adds nothing, so an update that fixes only some can land.
+    A vulnerable version that takes another's place brings nothing, so an update that fixes only some can land.
     """
-    new = {}
+    new, known = {}, {}
     for name, entry in head.items():
         before = base[name]["versions"] if name in base else set()
         more, gone = entry["versions"] - before, before - entry["versions"]
-        if not before or len(more) > len(gone):
-            new[name] = entry
-    return new
+        brought = more if len(more) > len(gone) else set()
+        for found, versions in ((new, brought), (known, entry["versions"] - brought)):
+            if versions:
+                found[name] = {**entry, "versions": versions}
+    return new, known
 
 
 def describe(advisories):
@@ -58,8 +61,10 @@ def describe(advisories):
     )
 
 
-def audit(lock, scratch, fetched=None):
-    """cargo-audit's report on a lockfile, and the advisory database it used. Given a database, it fetches nothing.
+def audit(engine, scratch, fetched=None):
+    """cargo-audit's report on a folder's Cargo.lock by its .cargo/audit.toml, and the advisory database it used.
+
+    Given a database, it fetches nothing.
 
     cargo-audit has no limit on a whole fetch, so one that hangs is tried again.
     """
@@ -67,16 +72,22 @@ def audit(lock, scratch, fetched=None):
     for attempt in range(1, TRIES + 1):
         # Each try gets its own database: one cut off partway can leave a lock behind.
         database = fetched or Path(tempfile.mkdtemp(dir=scratch)) / "db"
-        command = ["cargo-audit", "audit", "--json", "--file", str(lock), "--db", str(database), *options]
+        command = ["cargo-audit", "audit", "--json", "--db", str(database), *options]
         try:
-            ran = subprocess.run(command, cwd=ENGINE, capture_output=True, text=True, timeout=AUDIT_SECONDS)
+            ran = subprocess.run(command, cwd=engine, capture_output=True, text=True, timeout=AUDIT_SECONDS)
             said, output = ran.stderr, ran.stdout
         except subprocess.TimeoutExpired:
             said, output = f"It was stopped after {AUDIT_SECONDS} seconds.", ""
         try:
-            return json.loads(output), database
+            report = json.loads(output)
         except json.JSONDecodeError:
             print(f"::warning::Audit try {attempt} gave no report.\n{said.strip()}", flush=True)
+        else:
+            # It reads crates.io for yanked crates, and only says here when it can't.
+            for line in said.splitlines():
+                if "warning" in line or "error" in line:
+                    print(f"::warning::{line.strip()}")
+            return report, database
         # Past the database, only crates.io can hold it up, and yanked crates are just warnings.
         if (database / "crates").is_dir() and not options:
             options = ["--no-yanked"]
@@ -85,10 +96,10 @@ def audit(lock, scratch, fetched=None):
     sys.exit(1)
 
 
-def lock_at(commit, scratch):
-    """engine/Cargo.lock at a commit, or None when GitHub doesn't give it."""
-    path = f"repos/{REPOSITORY}/contents/engine/Cargo.lock?ref={commit}"
-    command = ["gh", "api", path, "-H", "Accept: application/vnd.github.raw"]
+def file_at(commit, path):
+    """What GitHub answers for a file at a commit: its text, or None when the commit has no such file."""
+    address = f"repos/{REPOSITORY}/contents/{path}?ref={commit}"
+    command = ["gh", "api", address, "-H", "Accept: application/vnd.github.raw"]
     said = ""
     for _ in range(TRIES):
         try:
@@ -97,12 +108,29 @@ def lock_at(commit, scratch):
             said = f"It was stopped after {AUDIT_SECONDS} seconds."
             continue
         if ran.returncode == 0:
-            lock = Path(scratch) / "base.lock"
-            lock.write_text(ran.stdout)
-            return lock
+            return ran.stdout
         said = ran.stderr
-    print(f"::warning::Couldn't read engine/Cargo.lock at {commit}, so every advisory counts.\n{said.strip()}")
-    return None
+        if "HTTP 404" in said:
+            return None
+    raise OSError(said.strip())
+
+
+def engine_at(commit, scratch):
+    """A folder with the lockfile and ignore list of a commit, or None when GitHub doesn't give them."""
+    try:
+        lock, ignored = (file_at(commit, f"engine/{name}") for name in ("Cargo.lock", ".cargo/audit.toml"))
+    except OSError as error:
+        lock, said = None, str(error)
+    else:
+        said = f"{commit} has no engine/Cargo.lock."
+    if lock is None:
+        print(f"::warning::Couldn't read the base's lockfile, so every advisory counts.\n{said}")
+        return None
+    engine = Path(scratch) / "base"
+    (engine / ".cargo").mkdir(parents=True)
+    (engine / "Cargo.lock").write_text(lock)
+    (engine / ".cargo" / "audit.toml").write_text(ignored or "")
+    return engine
 
 
 def main(argv=None):
@@ -110,19 +138,23 @@ def main(argv=None):
     parser.add_argument("--base", default="", help="the commit this change is on top of")
     commit = parser.parse_args(argv).base
     with tempfile.TemporaryDirectory() as scratch:
-        report, database = audit(ENGINE / "Cargo.lock", scratch)
+        report, database = audit(ENGINE, scratch)
         head = vulnerable(report)
-        base_lock = lock_at(commit, scratch) if head and commit else None
-        base = vulnerable(audit(base_lock, scratch, database)[0]) if base_lock else {}
-    for item in report["warnings"].get("yanked", []):
-        print(f"::warning::{item['package']['name']} {item['package']['version']} is yanked from crates.io.")
-    new = added(head, base)
-    known = {name: entry for name, entry in head.items() if name not in new}
+        base_engine = engine_at(commit, scratch) if head and commit else None
+        base = vulnerable(audit(base_engine, scratch, database)[0]) if base_engine else {}
+    for kind, items in report["warnings"].items():
+        for item in items:
+            advisory = item.get("advisory")
+            about = f": {advisory['title']} (https://rustsec.org/advisories/{advisory['id']})" if advisory else ""
+            print(f"::warning::{item['package']['name']} {item['package']['version']} is {kind}{about}")
+    new, known = split(head, base)
     if known:
         print(f"Already on the base branch, and fixed there by its own pull request:\n{describe(known)}")
     if new:
-        print(f"::error::{'This change adds' if base_lock else 'engine/Cargo.lock has'} crates with RustSec advisories.")
-        print(describe(new))
+        what = "This change adds these RustSec advisories, or stops ignoring them."
+        if not base_engine:
+            what = "engine/Cargo.lock has RustSec advisories."
+        print(f"::error::{what}\n{describe(new)}")
         return 1
     print(f"RustSec audit passed: {'this change adds no advisory' if known else 'no advisories'}.")
     return 0
