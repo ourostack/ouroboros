@@ -14,12 +14,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, thread};
 
 use ouro_arc::not_live_db;
 use ouro_core::{Clock, SystemClock};
-use ouro_daemon::heart::git::{SYNC_STALE_MS, address, git_in, run_until};
+use ouro_daemon::heart::git::{SYNC_STALE_MS, address, bytes_until, git_in};
 use serde_json::{Value, json};
 
 mod unfinished;
@@ -60,6 +60,10 @@ const HELD: &str = "index.lock': File exists";
 
 /// Starts the marker of an index that lacks what commits after the one it names changed.
 const BEHIND: &str = "behind ";
+
+/// Starts the marker of a merge that was replacing files, as `Half` writes it.
+const HALF: &str = "files ";
+const RESTAGED: &str = "the staged files changed during sync; check `git status`";
 
 /// What `git merge --ff-only` says when it stops before it changes any file or the index.
 const UNTOUCHED: [&str; 5] = [
@@ -103,7 +107,7 @@ impl Syncing {
 
 /// A path that both sides touched, and what each did to it.
 type Clash = (String, &'static str);
-/// A merge's tree, and its clashes.
+/// A merge's tree or commit, and its clashes.
 type Merged = (String, Vec<Clash>);
 
 /// A commit, and what it made one path, as `<mode> <id>`, if it changed that.
@@ -111,6 +115,72 @@ struct Step {
     id: String,
     parents: Vec<String>,
     made: Option<String>,
+}
+
+/// Each path's `<mode> <id>`, in a commit, in the index or on disk.
+type Entries = BTreeMap<String, String>;
+
+/// The paths that two listings don't have alike.
+fn differ<'a>(a: &'a Entries, b: &'a Entries) -> BTreeSet<&'a str> {
+    a.iter()
+        .filter(|(path, entry)| b.get(*path) != Some(*entry))
+        .chain(b.iter().filter(|(path, _)| !a.contains_key(*path)))
+        .map(|(path, _)| path.as_str())
+        .collect()
+}
+
+/// How a text stands to a change that somebody made to the same file.
+#[derive(PartialEq)]
+enum Fit {
+    /// It has the change already.
+    Has,
+    /// It hasn't, and the change goes in without a conflict.
+    Lacks,
+    Clashes,
+    /// Git can't merge such a file, as with a binary one.
+    Unknown,
+}
+
+/// A merge that was replacing files when something stopped it.
+struct Half {
+    /// The commit it started from.
+    old: String,
+    /// The commit it was moving the bundle to.
+    target: String,
+    /// The remote's commit it was taking in.
+    theirs: String,
+    /// The tree of every commit recovery has worked from or toward. The index and files can be as
+    /// any of them has it. Trees, since each try makes the same merge as a new commit.
+    seen: Vec<String>,
+    /// The scripts that waited when it started, without any it replaces. Never looked up again: a
+    /// later pass can't tell a script that waits from one the merge left half written.
+    held: Vec<String>,
+}
+
+impl Half {
+    fn read(pending: &str, held: &[&str]) -> Option<Self> {
+        let mut ids = pending
+            .strip_prefix(HALF)?
+            .split_whitespace()
+            .map(str::to_string);
+        Some(Self {
+            old: ids.next()?,
+            target: ids.next()?,
+            theirs: ids.next()?,
+            seen: ids.collect(),
+            held: held.iter().map(ToString::to_string).collect(),
+        })
+    }
+
+    fn text(&self) -> String {
+        let seen = self.seen.join(" ");
+        format!("{HALF}{} {} {} {seen}", self.old, self.target, self.theirs)
+    }
+
+    /// The marker for a merge that somebody finishes by hand.
+    fn by_hand(&self) -> String {
+        format!("merge {} {} {}", self.theirs, self.old, self.target)
+    }
 }
 
 const CHANGED_HERE: &str = "changed here, deleted there";
@@ -137,6 +207,7 @@ impl Repo<'_> {
         stop: &AtomicBool,
     ) -> Result<String, String> {
         self.run_with(&[], args, stdin, limit, stop)
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
     }
 
     fn run_with(
@@ -146,7 +217,7 @@ impl Repo<'_> {
         stdin: Option<&str>,
         limit: Duration,
         stop: &AtomicBool,
-    ) -> Result<String, String> {
+    ) -> Result<Vec<u8>, String> {
         if self.stopped.load(Ordering::SeqCst) {
             return Err("the daemon stopped before this was done".into());
         }
@@ -171,7 +242,7 @@ impl Repo<'_> {
             c.env("GIT_INDEX_FILE", index);
         }
         c.envs(env.iter().copied());
-        run_until(c, stdin, limit, stop)
+        bytes_until(c, stdin, limit, stop)
     }
 
     /// Runs `step`, which changes the index, again until no other git command holds it. That
@@ -379,8 +450,18 @@ impl Repo<'_> {
         Ok(())
     }
 
+    /// Marks a merge: what `about` says of it, and the scripts that waited when it started.
+    fn mark_half(&self, half: &Half, about: String) -> Result<(), String> {
+        let mut parts = vec![about];
+        parts.extend(half.held.iter().cloned());
+        self.mark(&parts.join("\0"))
+    }
+
     fn mark(&self, pending: &str) -> Result<(), String> {
-        fs::write(self.root.join(INTERRUPTED), self.marked(pending))
+        // Renamed into place, so if sync dies here, the marker is the one before or all of this one.
+        let whole = self.root.join(format!("{INTERRUPTED}.new"));
+        fs::write(&whole, pending)
+            .and_then(|()| fs::rename(&whole, self.root.join(INTERRUPTED)))
             .map_err(|e| format!("could not record the pending bundle update: {e}"))
     }
 
@@ -389,12 +470,89 @@ impl Repo<'_> {
             .map_err(|e| format!("could not clear the pending bundle update: {e}"))
     }
 
-    /// A failed checkout needs a clean working tree before any staging. A failed commit doesn't:
-    /// it changed no file, so the next one starts from the files as they are.
-    fn settled(&self) -> Result<(), String> {
+    /// The remote's commit that a marker without one was about: the last one fetched, unless that
+    /// was after the marker was written.
+    fn fetched_before_marker(&self) -> Result<Option<String>, String> {
+        let theirs = format!("refs/remotes/{}/{}", self.to.remote, self.to.branch);
+        // Without a reflog nobody can tell.
+        let last = self
+            .git(&["log", "-g", "-1", "--date=unix", "--format=%H %gd", &theirs])
+            .unwrap_or_default();
+        let marked = fs::metadata(self.root.join(INTERRUPTED))
+            .and_then(|about| about.modified())
+            .map_err(|e| format!("could not read the pending bundle update: {e}"))?;
+        let marked = marked.duration_since(UNIX_EPOCH).unwrap_or_default();
+        Ok(last.split_once(' ').and_then(|(id, when)| {
+            let when = when.rsplit_once("@{")?.1.trim_end_matches('}');
+            (when.parse::<u64>().ok()? <= marked.as_secs()).then(|| id.to_string())
+        }))
+    }
+
+    /// The merge a marker is about. Versions before 2026-12-28 wrote only the commit it started
+    /// from, and the same merge made again has the same files.
+    fn half(&self, pending: &str, held: &[&str]) -> Result<Option<Half>, String> {
+        if let Some(half) = Half::read(pending, held) {
+            return Ok(self.remade(half));
+        }
+        let old = pending.trim();
+        if old.len() < 40 || !old.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let Some(theirs) = self.fetched_before_marker()? else {
+            return Ok(None);
+        };
+        if self.count(&format!("{old}..{theirs}"))? == 0 {
+            return Ok(None); // No merge started from here with that commit.
+        }
+        let (target, clashes) = self.joined(old, &theirs)?;
+        Ok(clashes.is_empty().then(|| Half {
+            old: old.to_string(),
+            target,
+            theirs,
+            seen: Vec::new(),
+            held: held.iter().map(ToString::to_string).collect(),
+        }))
+    }
+
+    /// The same merge, made again if git has dropped it: no branch has it, so that takes two weeks.
+    fn remade(&self, mut half: Half) -> Option<Half> {
+        let kept = format!("{}^{{commit}}", half.target);
+        if self.git(&["cat-file", "-e", &kept]).is_err() {
+            let (target, clashes) = self.joined(&half.old, &half.theirs).ok()?;
+            if !clashes.is_empty() {
+                return None;
+            }
+            half.target = target;
+        }
+        Some(half)
+    }
+
+    /// Stops when the next commit would take the remote's change back out of a file, after somebody
+    /// finished the merge.
+    fn took_in(&self, half: &Half) -> Result<(), String> {
+        let of = |commit: &str| self.entries(&["ls-tree", "-r", "-z", commit]);
+        let (old, target, now) = (of(&half.old)?, of(&half.target)?, of("HEAD")?);
+        let merged = differ(&old, &target);
+        let disk = self.on_disk(&merged)?;
+        let mut undone = Vec::new();
+        for path in merged {
+            if self.undoes(path, disk.get(path), &now, &old, &target)? {
+                undone.push(format!("`{path}`"));
+            }
+        }
+        if undone.is_empty() {
+            return Ok(());
+        }
+        Err(half_done(&undone.join(", ")))
+    }
+
+    /// Finishes what a stopped pass left, before any staging. A failed commit left nothing: it
+    /// changed no file, so the next one starts from the files as they are. Returns the commit the
+    /// index is level with, when this moved the bundle.
+    fn settled(&self, again: &mut u8) -> Result<Option<String>, String> {
         let pending = match fs::read_to_string(self.root.join(INTERRUPTED)) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("could not read the pending bundle update: {e}")),
         };
         let mut pending = pending.split('\0');
@@ -411,7 +569,8 @@ impl Repo<'_> {
                 };
                 self.take_in(&base, &now)?;
             }
-            return self.clear();
+            self.clear()?;
+            return Ok(None);
         }
         // Versions before 2026-12-24 marked commits too.
         if !what.starts_with("commit ")
@@ -426,32 +585,70 @@ impl Repo<'_> {
                 .iter()
                 .any(|line| line.get(3..).is_none_or(|path| !held.contains(&path)))
         {
-            if what == "merge" {
-                return Err(self.manual_merge());
+            // When somebody finished it, what `git status` lists is newer edits.
+            if let Some(theirs) = what.strip_prefix("merge") {
+                let mut ids = theirs.split_whitespace().map(str::to_string);
+                let theirs = match ids.next() {
+                    None => self.fetched_before_marker()?,
+                    id => id,
+                };
+                let Some(theirs) = theirs.filter(|id| self.count(&format!("HEAD..{id}")) == Ok(0))
+                else {
+                    return Err(self.manual_merge());
+                };
+                // Versions before 2026-12-29 didn't write what the merge changed.
+                if let (Some(old), Some(target)) = (ids.next(), ids.next()) {
+                    let half = Half {
+                        old,
+                        target,
+                        theirs,
+                        seen: Vec::new(),
+                        held: Vec::new(),
+                    };
+                    let half = self.remade(half).ok_or_else(|| half_done("some"))?;
+                    self.took_in(&half)?;
+                }
+            } else {
+                let Some(mut half) = self.half(what, &held)? else {
+                    return Err(half_done("some"));
+                };
+                return self.finish(&mut half, again, false).map(Some);
             }
-            return Err(format!(
-                "a merge stopped while it was replacing files, so some may be half done. Look at `git diff HEAD` and put back what nobody meant to change. When all that is left is edits to keep, delete `{INTERRUPTED}` and sync goes on"
-            ));
         }
-        self.clear()
+        self.clear()?;
+        Ok(None)
     }
 
-    /// Stages what changed. Returns the commit it was staged on, what it left out, each with why,
-    /// whether agent.json is among those, and every path that may have changed.
-    fn stage(&self) -> Result<(String, Vec<String>, bool, Vec<String>), String> {
-        let mut left_out = Vec::from_iter(self.new_limits());
-        let unowned = !left_out.is_empty();
-        let mut add = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
+    /// Notes the scripts that wait. Returns what differs from the index, every path that may have
+    /// changed, and those scripts.
+    fn note_unfinished(&self) -> Result<(Vec<String>, Vec<String>, Unfinished), String> {
         let changed = self.list(&["ls-files", "-z", "-m", "-o", "--exclude-standard"])?;
         let mut maybe = self.list(&["diff", "--cached", "--name-only", "-z", "--no-renames"])?;
         maybe.extend(changed.iter().cloned());
         let waiting = self.find_unfinished(&maybe);
+        // Only added to until the commit is made: one tried again, now or in a later pass, still
+        // has to know when a deletion was first seen.
+        self.unfinished.borrow_mut().extend(waiting.clone());
+        Ok((changed, maybe, waiting))
+    }
+
+    /// Stages what changed. Returns the commit it was staged on, what it left out, each with why,
+    /// whether agent.json is among those, and every path that may have changed.
+    fn stage(&self, again: &mut u8) -> Result<(String, Vec<String>, bool, Vec<String>), String> {
+        self.ready()?;
+        let branch = format!("refs/heads/{}", self.to.branch);
+        // An unborn branch has no revision yet, but can still take its first commit.
+        let before = self.git(&["rev-parse", "--revs-only", &branch])?;
+        // Noted first, since recovery can stop here: a deletion waits from when it was first seen.
+        self.note_unfinished()?;
+        let before = self.settled(again)?.unwrap_or(before);
+        let mut left_out = Vec::from_iter(self.new_limits());
+        let unowned = !left_out.is_empty();
+        let mut add = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
+        let (changed, maybe, waiting) = self.note_unfinished()?;
         for path in waiting.keys() {
             add.push(format!(":(exclude,literal){path}"));
         }
-        // Only added to until the commit is made: one tried again, now or in a later pass, still
-        // has to know when a deletion was first seen.
-        self.unfinished.borrow_mut().extend(waiting);
         for path in changed {
             // Listed as a folder: a git repository of its own, of which git would keep a link.
             let nested = path.ends_with('/');
@@ -465,20 +662,15 @@ impl Repo<'_> {
             }
         }
         self.ready()?;
-        let branch = format!("refs/heads/{}", self.to.branch);
-        // An unborn branch has no revision yet, but can still take its first commit.
-        let before = self.git(&["rev-parse", "--revs-only", &branch])?;
-        self.settled()?;
         self.whole(&add.iter().map(String::as_str).collect::<Vec<_>>())?;
         Ok((before, left_out, unowned, maybe))
     }
 
     /// Commits what changed. Returns what it left out, each with why.
     fn commit(&self, again: &mut u8) -> Result<Vec<String>, String> {
-        const RESTAGED: &str = "the staged files changed during sync; check `git status`";
         let big = |bytes: u64| bytes > FILE_LIMIT;
         let branch = format!("refs/heads/{}", self.to.branch);
-        let (before, mut left_out, unowned, mut maybe) = self.unheld(|| self.stage())?;
+        let (before, mut left_out, unowned, mut maybe) = self.unheld(|| self.stage(again))?;
         let mut tree = self.staged_tree()?;
 
         // What is staged now is what counts: a file can grow, or have been staged before.
@@ -816,7 +1008,7 @@ impl Repo<'_> {
         ];
         let git = |args: &[&str], stdin: Option<&str>| {
             self.run_with(&env, args, stdin, LONG, self.stopped)
-                .map(|s| s.trim().to_string())
+                .map(|out| String::from_utf8_lossy(&out).trim().to_string())
         };
         let lines: String = entries
             .iter()
@@ -905,6 +1097,32 @@ impl Repo<'_> {
         Ok(merged)
     }
 
+    /// The commit that has both sides, made if there is none yet, or `ours` and what they clash on.
+    fn joined(&self, ours: &str, theirs: &str) -> Result<Merged, String> {
+        if self.count(&format!("{ours}..{theirs}"))? == 0 {
+            return Ok((ours.to_string(), Vec::new()));
+        }
+        if self.count(&format!("{theirs}..{ours}"))? == 0 {
+            return Ok((theirs.to_string(), Vec::new()));
+        }
+        let (tree, clashes) = self.settled_tree(ours, theirs)?;
+        if !clashes.is_empty() {
+            return Ok((ours.to_string(), clashes));
+        }
+        let message = format!("{} sync: merge", self.to.agent);
+        let both = [
+            "commit-tree",
+            &tree,
+            "-p",
+            ours,
+            "-p",
+            theirs,
+            "-m",
+            &message,
+        ];
+        Ok((self.git(&both)?, Vec::new()))
+    }
+
     /// Takes in what the remote has and this bundle hasn't. The merge is made beside the files
     /// and only then moved to, so a conflict changes none of them.
     fn merge(
@@ -921,34 +1139,29 @@ impl Repo<'_> {
             ));
         }
         self.ready()?;
-        let to = if self.count(&format!("{theirs}..{ours}"))? == 0 {
-            theirs.to_string()
-        } else {
-            let (tree, clashes) = self.settled_tree(ours, theirs)?;
-            if !clashes.is_empty() {
-                let (remote, branch) = (&self.to.remote, &self.to.branch);
-                let each = clashes
-                    .iter()
-                    .map(|(path, what)| format!("`{path}` ({what})"));
-                return Err(format!(
-                    "the bundle and its remote don't agree on {}. In the bundle, run `git merge {remote}/{branch}`, settle the conflicts and commit",
-                    Vec::from_iter(each).join(", ")
-                ));
-            }
-            let message = format!("{} sync: merge", self.to.agent);
-            self.git(&[
-                "commit-tree",
-                &tree,
-                "-p",
-                ours,
-                "-p",
-                theirs,
-                "-m",
-                &message,
-            ])?
+        let (to, clashes) = self.joined(ours, theirs)?;
+        if !clashes.is_empty() {
+            let (remote, branch) = (&self.to.remote, &self.to.branch);
+            let each = clashes
+                .iter()
+                .map(|(path, what)| format!("`{path}` ({what})"));
+            return Err(format!(
+                "the bundle and its remote don't agree on {}. In the bundle, run `git merge {remote}/{branch}`, settle the conflicts and commit",
+                Vec::from_iter(each).join(", ")
+            ));
+        }
+        if to == ours {
+            return Ok(());
+        }
+        let mut half = Half {
+            old: ours.to_string(),
+            target: to.clone(),
+            theirs: theirs.to_string(),
+            seen: Vec::new(),
+            held: self.unfinished.borrow().keys().cloned().collect(),
         };
         self.unfinished_in(ours, &to)?;
-        self.mark(ours)?;
+        self.mark_half(&half, half.text())?;
         let started = Cell::new(false);
         let merged = self.unheld(|| {
             started.set(false);
@@ -972,8 +1185,8 @@ impl Repo<'_> {
         let refused = !started.get() || UNTOUCHED.iter().any(|said| why.contains(said));
         if refused {
             self.catch_up(ours)?;
-        } else if let Some(now) = self.moved_head(ours)? {
-            self.recover(ours, &to, &now, theirs)?;
+        } else if self.moved_head(ours)?.is_some() {
+            self.finish(&mut half, again, true)?;
         } else {
             return Err(why);
         }
@@ -988,45 +1201,358 @@ impl Repo<'_> {
         self.merge(&now, theirs, again, left_out)
     }
 
-    /// Restore a known checkout even on the last try. Anything we cannot account
-    /// for must stay out of the next pass's `git add`, including partial checkouts.
-    fn recover(&self, old: &str, target: &str, local: &str, theirs: &str) -> Result<(), String> {
-        let tree = |rev: &str| self.git(&["rev-parse", &format!("{rev}^{{tree}}")]);
-        let index = self.staged_tree()?;
-        if index == tree(target)? {
-            // The writer's separate index may make its files look like edits.
-            let edits = self.list(&["ls-files", "-z", "-m", "-o", "--exclude-standard"])?;
-            if !edits.is_empty() {
-                if self.others_in(&edits) && self.needs_handoff(target, local, theirs)? {
-                    return self.handoff(target, local, theirs);
-                }
-                self.read_index(local, old, local)?;
+    /// Finishes a merge that stopped while it was replacing files, on top of what was committed
+    /// since, or takes its files back out where the two clash. Commits can land during this too, so
+    /// the marker keeps every commit it works with, for the next try or the next pass. Returns the
+    /// commit the bundle is at then. `first` says it's the pass whose merge stopped.
+    fn finish(&self, half: &mut Half, again: &mut u8, first: bool) -> Result<String, String> {
+        loop {
+            let local = self
+                .moved_head(&half.old)
+                .map_err(|why| format!("{why}. {}", half_done("some")))?
+                .unwrap_or_else(|| half.old.clone());
+            if self.finished(half, &local)? {
+                self.clear()?;
+                return Ok(local);
             }
-            self.unheld(|| {
-                self.still_at(local)?;
-                self.checkout(target, local, || {
-                    // The hard links changed ctime. Refresh before checking for edits.
-                    self.still_at(local)?;
-                    if self.unfinished.borrow().is_empty() {
-                        self.whole(&["update-index", "--refresh"])?;
-                    } else {
-                        // Quietly, since a script that waits always has edits. No other file may.
-                        self.whole(&["update-index", "-q", "--refresh"])?;
-                        if self.others_in(&self.list(&["diff-files", "--name-only", "-z"])?) {
-                            return Err("files changed during sync; check `git status`".into());
-                        }
-                    }
-                    self.still_at(local)?;
-                    self.whole(&["read-tree", "-m", "-u", target, local])
-                })
-            })?;
-        } else if index == tree(old)? {
-            self.read_index(local, old, local)?;
-        } else if index != tree(local)? {
-            return Err("the staged files changed during sync; check `git status`".into());
+            let goal = self.joined(&local, &half.theirs)?.0;
+            for commit in [&local, &goal] {
+                let tree = self.git(&["rev-parse", &format!("{commit}^{{tree}}")])?;
+                if !half.seen.contains(&tree) {
+                    half.seen.push(tree);
+                }
+            }
+            // A script that was committed meanwhile can be among what this replaces.
+            let goes = self.list(&["diff", "--name-only", "-z", "--no-renames", &local, &goal])?;
+            half.held.retain(|path| !goes.contains(path));
+            self.mark_half(half, half.text())?;
+            match self.move_to(half, &local, &goal, first) {
+                Ok(at) => {
+                    self.catch_up(&at)?;
+                    return Ok(at);
+                }
+                Err(why) if *again == 0 || !matches!(self.moved_head(&local), Ok(Some(_))) => {
+                    return Err(why);
+                }
+                Err(_) => *again -= 1,
+            }
         }
+    }
+
+    /// Whether the merge is done, by the pass that stopped or by somebody else, so that what
+    /// differs now is newer edits. A file that is missing, cut short or still as it was before the
+    /// merge, or that lacks only the remote's change, was changed since, or the branch was only
+    /// pointed at the remote's commit. Nobody can tell which, so that stops.
+    fn finished(&self, half: &Half, local: &str) -> Result<bool, String> {
+        if self.count(&format!("{local}..{}", half.theirs))? > 0 {
+            return Ok(false);
+        }
+        let of = |commit: &str| self.entries(&["ls-tree", "-r", "-z", commit]);
+        let (old, target, now) = (of(&half.old)?, of(&half.target)?, of(local)?);
+        let index = self.entries(&["ls-files", "-s", "-z"])?;
+        let mut merged = differ(&old, &target);
+        merged.retain(|path| now.get(*path) != old.get(*path));
+        let disk = self.on_disk(&merged)?;
+        let earlier: Vec<Entries> = half.seen.iter().filter_map(|tree| of(tree).ok()).collect();
+        let mut written = vec![&now, &target];
+        written.extend(&earlier);
+        let mut unsure = Vec::new();
+        for path in merged {
+            let (has, before) = (disk.get(path), old.get(path));
+            if index.get(path) == before
+                || !same(has, now.get(path))
+                    && (has.is_none()
+                        || same(has, before)
+                        || self.cut_short(path, &written)?
+                        || self.undoes(path, has, &now, &old, &target)?)
+            {
+                unsure.push(format!("`{path}`"));
+            }
+        }
+        if unsure.is_empty() {
+            return Ok(true);
+        }
+        Err(half_done(&unsure.join(", ")))
+    }
+
+    /// How the text `has` fits the change to `path` from `old` to `new`. None when either has no
+    /// such file. `has` is an entry whose text git may not have stored yet, when it's from disk.
+    fn fit(
+        &self,
+        path: &str,
+        has: &str,
+        old: &Entries,
+        new: &Entries,
+    ) -> Result<Option<Fit>, String> {
+        let (Some(old), Some(new)) = (old.get(path), new.get(path)) else {
+            return Ok(None);
+        };
+        // All three as git stores them. On disk the line endings can differ, as on Windows, and
+        // then every line would look changed.
+        let scratch = tempfile::tempdir_in(self.root.join("state")).map_err(|e| e.to_string())?;
+        let (mut files, mut texts) = (Vec::new(), Vec::new());
+        for (name, entry) in [("has", has), ("old", old), ("new", new)] {
+            let id = entry.get(7..).unwrap_or_default();
+            let file = scratch.path().join(name);
+            let text = self.run_with(&[], &["cat-file", "blob", id], None, SHORT, self.stopped)?;
+            fs::write(&file, &text).map_err(|e| e.to_string())?;
+            files.push(file);
+            texts.push(text);
+        }
+        let mut merge = vec!["merge-file", "-q"];
+        let names: Vec<_> = files.iter().map(|f| f.to_string_lossy()).collect();
+        merge.extend(names.iter().map(AsRef::as_ref));
+        let clean = self.run(&merge, None, SHORT, self.stopped).is_ok();
+        // A conflict fails too, but only after git wrote it into the first file.
+        let changed = fs::read(&files[0]).map_err(|e| e.to_string())? != texts[0];
+        Ok(Some(match (clean, changed) {
+            (true, false) => Fit::Has,
+            (true, true) => Fit::Lacks,
+            (false, true) => Fit::Clashes,
+            (false, false) => Fit::Unknown,
+        }))
+    }
+
+    /// `fit` for the text on disk.
+    fn fit_disk(&self, path: &str, old: &Entries, new: &Entries) -> Result<Option<Fit>, String> {
+        let id = self.git(&["hash-object", "-w", "--", path])?;
+        self.fit(path, &format!("100644 {id}"), old, new)
+    }
+
+    /// Whether committing the file on disk would take out the change from `old` to `target` that
+    /// `now` has, as when it was written over a file the merge hadn't reached. Not asked of `arc/`:
+    /// the daemon writes whole records there from its database, after any merge, and would leave
+    /// sync waiting for somebody.
+    fn undoes(
+        &self,
+        path: &str,
+        disk: Option<&String>,
+        now: &Entries,
+        old: &Entries,
+        target: &Entries,
+    ) -> Result<bool, String> {
+        let Some(at) = now.get(path) else {
+            return Ok(false);
+        };
+        // A symlink has no text.
+        Ok(!path.starts_with("arc/")
+            && disk.is_some_and(|entry| entry.starts_with("100"))
+            && !same(disk, Some(at))
+            && self.fit_disk(path, old, target)? == Some(Fit::Lacks)
+            && self.fit(path, at, old, target)? == Some(Fit::Has))
+    }
+
+    /// Whether the text on disk may have been written without a change that was committed to the
+    /// file since the merge started. It was if it has the remote's change and not that one: git
+    /// put the remote's file over the committed one, and then somebody edited it.
+    fn drops_a_save(
+        &self,
+        path: &str,
+        old: &Entries,
+        target: &Entries,
+        now: &Entries,
+    ) -> Result<bool, String> {
+        Ok(old.get(path) != target.get(path)
+            && now.get(path) != old.get(path)
+            && self.fit_disk(path, old, now)? != Some(Fit::Has)
+            // Text that would take the remote's change was most likely not written on the remote's.
+            && self.fit_disk(path, old, target)? != Some(Fit::Lacks))
+    }
+
+    /// Moves the bundle from a half-replaced state to `goal`, while the branch is at `local`, or
+    /// back to `local` when the daemon has written a file the merge hadn't reached. Returns which.
+    /// Stops before it changes anything when it can't account for a file the merge was replacing.
+    fn move_to(&self, half: &Half, local: &str, goal: &str, first: bool) -> Result<String, String> {
         self.still_at(local)?;
-        self.settled()
+        let index = self.entries(&["ls-files", "-s", "-z"])?;
+        let of = |commit: &str| self.entries(&["ls-tree", "-r", "-z", commit]);
+        let (old, target, now, want) = (of(&half.old)?, of(&half.target)?, of(local)?, of(goal)?);
+        // Git drops a tree nothing uses after two weeks. A file as it had it is then unaccounted for.
+        let earlier: Vec<Entries> = half.seen.iter().filter_map(|tree| of(tree).ok()).collect();
+        let mut known = vec![&target, &old, &now, &want];
+        known.extend(&earlier);
+        let mut restaged = differ(&index, &want);
+        restaged.retain(|path| !known.iter().any(|k| k.get(*path) == index.get(*path)));
+        if !restaged.is_empty() {
+            let each = Vec::from_iter(restaged.iter().map(|path| format!("`{path}`")));
+            return Err(format!("{RESTAGED}. {}", half_done(&each.join(", "))));
+        }
+
+        let mut replacing = differ(&old, &target);
+        replacing.extend(differ(&now, &want));
+        let disk = self.on_disk(&replacing)?;
+        let mut from = want.clone();
+        let mut odd = Vec::new();
+        let mut unreached = false;
+        for path in replacing {
+            let has = disk.get(path);
+            if same(has, want.get(path)) {
+                continue;
+            }
+            if same(has, old.get(path)) && now.get(path) != old.get(path) {
+                // The merge wrote no file back to this, so it reads as an undo of what was committed.
+                odd.push(format!("`{path}`"));
+            } else if let Some(as_in) = known.iter().find(|k| same(has, k.get(path))) {
+                // A commit has this text, and the merge or recovery can have put it here.
+                match as_in.get(path) {
+                    Some(entry) => from.insert(path.to_string(), entry.clone()),
+                    None => from.remove(path),
+                };
+            } else if !path.starts_with("arc/")
+                || has.is_none()
+                || self.cut_short(path, &known)?
+                || self.drops_a_save(path, &old, &target, &now)?
+            {
+                odd.push(format!("`{path}`"));
+            } else if old.get(path) != target.get(path)
+                && (index.get(path) == old.get(path)
+                    || now.get(path) != want.get(path)
+                        && ![&target, &want]
+                            .iter()
+                            .any(|k| k.get(path) == index.get(path))
+                    || !matches!(
+                        self.fit_disk(path, &old, &target)?,
+                        None | Some(Fit::Clashes)
+                    ))
+            {
+                // Git can stage a file it never put in place, so an index that has the remote's
+                // doesn't show that this text does. Merging the two is right either way.
+                unreached = true;
+            }
+            // Else it's an edit on `goal`, for the next commit.
+        }
+        if !odd.is_empty() {
+            if first && index == target && self.needs_handoff(half, local)? {
+                self.handoff(half, local)?;
+            }
+            return Err(half_done(&odd.join(", ")));
+        }
+        if unreached && goal != local {
+            // That text knows nothing of the remote's, so it is merged with it, not put over it.
+            return self.move_to(half, local, local, first);
+        }
+
+        let none = "0".repeat(local.len());
+        let staged: String = differ(&index, &from)
+            .into_iter()
+            .map(|path| match from.get(path) {
+                Some(entry) => format!("{entry}\t{path}\0"),
+                None => format!("0 {none}\t{path}\0"),
+            })
+            .collect();
+        self.unheld(|| {
+            self.still_at(local)?;
+            if self.entries(&["ls-files", "-s", "-z"])? != index {
+                return Err(RESTAGED.into());
+            }
+            self.run(
+                &["update-index", "-z", "--index-info"],
+                Some(&staged),
+                LONG,
+                &AtomicBool::new(false),
+            )
+        })?;
+        let tree = self.staged_tree()?;
+        // Moving the files takes out whatever else was staged meanwhile, on disk too.
+        if of(&tree)? != from {
+            return Err(RESTAGED.into());
+        }
+        self.unheld(|| {
+            self.still_at(local)?;
+            self.checkout(&tree, goal, || {
+                // The index has no file times yet, and the hard links changed them. This also
+                // fails when a file has an edit, which `read-tree` keeps or stops at.
+                if let Err(why) = self.whole(&["update-index", "--refresh"])
+                    && why.contains(HELD)
+                {
+                    return Err(why);
+                }
+                self.still_at(local)?;
+                self.whole(&["read-tree", "-m", "-u", &tree, goal])
+            })
+        })?;
+        self.still_at(local)?;
+        if goal != local {
+            let branch = format!("refs/heads/{}", self.to.branch);
+            self.git(&["update-ref", &branch, goal, local])?;
+        }
+        Ok(goal.to_string())
+    }
+
+    /// What `ls-tree` or `ls-files -s` lists.
+    fn entries(&self, args: &[&str]) -> Result<Entries, String> {
+        let entry = |line: String| {
+            let (about, path) = line.split_once('\t')?;
+            let id = about.split(' ').find(|part| part.len() >= 40)?;
+            Some((path.to_string(), format!("{} {id}", about.get(..6)?)))
+        };
+        Ok(self.list(args)?.into_iter().filter_map(entry).collect())
+    }
+
+    /// The files among `paths`, as git would record them. A folder is no file.
+    fn on_disk(&self, paths: &BTreeSet<&str>) -> Result<Entries, String> {
+        let mut found = Entries::new();
+        let mut files = Vec::new();
+        let mut alike: BTreeMap<String, u8> = BTreeMap::new();
+        for path in paths {
+            let count = alike.entry(path.to_lowercase()).or_default();
+            *count = count.saturating_add(1);
+        }
+        for path in paths {
+            // Where case doesn't count, both names of a renamed file would find it.
+            if alike[&path.to_lowercase()] > 1 && !named_so(self.root, path) {
+                continue;
+            }
+            let file = self.root.join(path);
+            let Ok(about) = fs::symlink_metadata(&file) else {
+                continue;
+            };
+            if about.is_symlink() {
+                let to = fs::read_link(&file).map_err(|e| format!("could not read {path}: {e}"))?;
+                let id = self.run(
+                    &["hash-object", "--stdin"],
+                    Some(&to.to_string_lossy()),
+                    SHORT,
+                    self.stopped,
+                )?;
+                found.insert((*path).to_string(), format!("120000 {}", id.trim()));
+            } else if about.is_file() {
+                files.push((*path, if runs(&about) { "100755" } else { "100644" }));
+            }
+        }
+        if !files.is_empty() {
+            let names: String = files.iter().map(|(path, _)| format!("{path}\n")).collect();
+            let ids = self.run(
+                &["hash-object", "--stdin-paths"],
+                Some(&names),
+                LONG,
+                self.stopped,
+            )?;
+            for ((path, mode), id) in files.iter().zip(ids.lines()) {
+                found.insert((*path).to_string(), format!("{mode} {id}"));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether the file has only the start of what a checkout was writing.
+    fn cut_short(&self, path: &str, known: &[&Entries]) -> Result<bool, String> {
+        let file = self.root.join(path);
+        if file.is_symlink() {
+            return Ok(false);
+        }
+        let has = not_live_db(&file)
+            .and_then(fs::read)
+            .map_err(|e| format!("could not read {path}: {e}"))?;
+        let ids: BTreeSet<&str> = known.iter().filter_map(|k| k.get(path)?.get(7..)).collect();
+        for id in ids {
+            let as_file = ["cat-file", "--filters", &format!("--path={path}"), id];
+            let whole = self.run_with(&[], &as_file, None, SHORT, self.stopped)?;
+            if whole.starts_with(&has) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Moves only the index from one commit to another, while the branch is at `local`.
@@ -1039,7 +1565,8 @@ impl Repo<'_> {
 
     /// A scratch merge can leave a cleanly merged file in the index only.
     /// Staging the actual checkout during resolution would undo that merge.
-    fn needs_handoff(&self, target: &str, local: &str, theirs: &str) -> Result<bool, String> {
+    fn needs_handoff(&self, half: &Half, local: &str) -> Result<bool, String> {
+        let (target, theirs) = (half.target.as_str(), half.theirs.as_str());
         if self.settled_tree(local, theirs)?.1.is_empty() {
             return Ok(false);
         }
@@ -1058,7 +1585,7 @@ impl Repo<'_> {
             .iter()
             .any(|path| !clashes.iter().any(|(p, _)| p == path))
         {
-            self.mark("merge")?;
+            self.mark_half(half, half.by_hand())?;
             return Err(self.manual_merge());
         }
         Ok(true)
@@ -1073,7 +1600,8 @@ impl Repo<'_> {
 
     /// Let Git record the real merge parents and conflict stages, but send its
     /// checkout to scratch space: the bundle has edits that must stay in place.
-    fn handoff(&self, target: &str, local: &str, theirs: &str) -> Result<(), String> {
+    fn handoff(&self, half: &Half, local: &str) -> Result<(), String> {
+        let (target, theirs) = (half.target.as_str(), half.theirs.as_str());
         let scratch = tempfile::tempdir_in(self.root.join("state")).map_err(|e| e.to_string())?;
         let work = scratch.path().canonicalize().map_err(|e| e.to_string())?;
         let work = work
@@ -1093,6 +1621,11 @@ impl Repo<'_> {
                 theirs,
             ])
         });
+        if self.root.join(".git/MERGE_HEAD").exists() {
+            // Somebody finishes it now. Once the remote's commit is in, what differs is newer edits,
+            // unless they lack its changes.
+            self.mark_half(half, half.by_hand())?;
+        }
         // No MERGE_HEAD and no unmerged entries: Git refused the handoff (for
         // example a required filter could not run outside the bundle). Reverse
         // only our index transition. The working files never moved.
@@ -1170,6 +1703,42 @@ impl Repo<'_> {
         let _ = fs::remove_dir_all(&hold);
         Ok(())
     }
+}
+
+fn half_done(files: &str) -> String {
+    format!(
+        "a merge stopped while it was replacing files, so {files} may be half done. Look at `git diff HEAD` and put back what nobody meant to change. When all that is left is edits to keep, delete `{INTERRUPTED}` and sync goes on"
+    )
+}
+
+/// Whether a file on disk is what a commit has. Windows has no mode to compare.
+fn same(disk: Option<&String>, commit: Option<&String>) -> bool {
+    let known = |entry: &String| entry[if cfg!(unix) { 0 } else { 7 }..].to_string();
+    disk.map(known) == commit.map(known)
+}
+
+/// Whether the disk spells `path` this way.
+fn named_so(root: &Path, path: &str) -> bool {
+    let mut folder = root.to_path_buf();
+    path.split('/').all(|name| {
+        let here = fs::read_dir(&folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| entry.file_name() == name);
+        folder.push(name);
+        here
+    })
+}
+
+#[cfg(unix)]
+fn runs(about: &fs::Metadata) -> bool {
+    std::os::unix::fs::PermissionsExt::mode(&about.permissions()) & 0o100 != 0
+}
+
+#[cfg(not(unix))]
+fn runs(_: &fs::Metadata) -> bool {
+    false
 }
 
 fn kept_path(root: &Path) -> PathBuf {
@@ -1577,6 +2146,12 @@ git rev-parse HEAD > state/writer"#;
     pub(super) fn while_checking_out(file: &str) -> World {
         let w = World::new();
         w.diverge();
+        race_on_a(&w, file);
+        w
+    }
+
+    /// Commits `file` through another index while git writes `a.md`.
+    fn race_on_a(w: &World, file: &str) {
         fs::write(
             w.bundle().join("state/write.sh"),
             format!(
@@ -1589,7 +2164,6 @@ git rev-parse HEAD > state/writer"#;
               git config filter.race.smudge 'sh state/write.sh'
               git config filter.race.clean cat && git config filter.race.required true",
         );
-        w
     }
 
     #[test]
@@ -1621,8 +2195,8 @@ git rev-parse HEAD > state/writer"#;
         }
     }
 
-    #[test]
-    fn a_later_edit_blocks_restoring_the_checkout_without_hiding_the_conflict() {
+    /// The next sync leaves its merge for somebody to settle: `b.md` clashes, `a.md` has an edit.
+    fn handed_over() -> World {
         let w = while_checking_out("b.md");
         // This writer is also available when Git checks out the merge away
         // from the working files. The next test covers a worktree-only filter.
@@ -1631,6 +2205,31 @@ git rev-parse HEAD > state/writer"#;
             "cd twin.ouro && echo 'b.md filter=edit' >> .git/info/attributes
               git config filter.edit.smudge 'echo unsaved >> a.md; cat'",
         );
+        w
+    }
+
+    #[test]
+    fn a_record_removed_after_somebody_finished_a_handed_over_merge_does_not_stop_sync() {
+        let w = handed_over();
+        assert!(!w.sync());
+        assert!(w.bundle().join(".git/MERGE_HEAD").exists());
+        // It says what the merge changed, for the check on what was written meanwhile.
+        assert_eq!(
+            w.sh("wc -w < twin.ouro/state/bundle-sync-interrupted | tr -d ' '"),
+            "4"
+        );
+        w.sh("cd twin.ouro && echo resolved > b.md && git add a.md b.md
+              git -c user.name=w -c user.email=w@x commit -qm resolved && rm a.md");
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(
+            w.sh("git -C remote.git ls-tree --name-only main a.md b.md"),
+            "b.md"
+        );
+    }
+
+    #[test]
+    fn a_later_edit_blocks_restoring_the_checkout_without_hiding_the_conflict() {
+        let w = handed_over();
         let remote = w.sh("git -C remote.git rev-parse main");
         for _ in 0..2 {
             assert!(!w.sync(), "{:?}", w.line());
@@ -1780,6 +2379,402 @@ exec cat
               echo resolved > b.md && git add b.md && git -c user.name=w -c user.email=w@x commit -qm resolved");
         assert!(w.sync(), "{:?}", w.line());
         assert_eq!(w.sh("git -C remote.git show main:b.md"), "resolved");
+    }
+
+    #[test]
+    fn a_record_written_over_one_the_merge_had_not_reached_is_merged_with_the_remotes() {
+        // The last is what Windows does: git's line endings aren't the daemon's.
+        for staged in [
+            "",
+            "git read-tree $to",
+            "git config core.autocrlf true && git read-tree $to",
+        ] {
+            unreached_record(staged);
+        }
+    }
+
+    fn unreached_record(staged: &str) {
+        let w = World::new();
+        w.sh(&format!(
+            r"cd other && mkdir arc && echo base > a.md && printf '0\n1\n2\n3\n4\n' > arc/x.json
+               git add -A && git commit -qm base && git push -q
+               cd ../twin.ouro && git pull -q origin main
+               cd ../other && echo remote > a.md && printf '0\n1\n2\n3\nremote\n' > arc/x.json
+               git commit -qam remote && git push -q
+               cd ../twin.ouro && git fetch -q
+               at=$(git rev-parse HEAD) to=$(git rev-parse origin/main)
+               echo files $at $to $to > state/bundle-sync-interrupted
+               echo remote > a.md && printf 'daemon\n1\n2\n3\n4\n' > arc/x.json
+               {staged}",
+        ));
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(
+            w.sh("git -C remote.git show main:arc/x.json"),
+            "daemon\n1\n2\n3\nremote"
+        );
+        assert_eq!(w.sh("git -C remote.git show main:a.md"), "remote");
+        assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+    }
+
+    #[test]
+    fn a_record_committed_before_the_merge_reached_it_is_not_put_over_the_remotes() {
+        // A second commit can go around the index, which then has neither what is committed nor
+        // the remote's.
+        for second in [
+            "",
+            "export GIT_INDEX_FILE=.git/writer-index && git read-tree HEAD
+             printf 'local\n1\nsecond\n3\n4\n' > arc/x.json && git add arc/x.json
+             git -c user.name=w -c user.email=w@x commit -qm second",
+        ] {
+            committed_record(second);
+        }
+    }
+
+    fn committed_record(second: &str) {
+        let w = World::new();
+        w.sh(&format!(
+            r"cd other && mkdir arc && echo base > a.md && printf '0\n1\n2\n3\n4\n' > arc/x.json
+               git add -A && git commit -qm base && git push -q
+               cd ../twin.ouro && git pull -q origin main
+               cd ../other && echo remote > a.md && printf '0\n1\n2\n3\nremote\n' > arc/x.json
+               git commit -qam remote && git push -q
+               cd ../twin.ouro && git fetch -q
+               at=$(git rev-parse HEAD) to=$(git rev-parse origin/main)
+               echo remote > a.md && printf 'local\n1\n2\n3\n4\n' > arc/x.json
+               git add arc/x.json && git -c user.name=w -c user.email=w@x commit -qm local
+               echo files $at $to $to $(git rev-parse 'HEAD^{{tree}}') > state/bundle-sync-interrupted
+               {second}
+               printf 'local\n1\n2\n3\ndaemon\n' > arc/x.json",
+        ));
+        let remote = w.sh("git -C remote.git rev-parse main");
+        assert!(!w.sync(), "{:?}", w.line());
+        // Without a second commit the text has all that was committed, so the two can be compared.
+        let said = if second.is_empty() {
+            "`arc/x.json` (changed on both sides)"
+        } else {
+            "so `arc/x.json` may be half done"
+        };
+        assert!(w.line().1.contains(said), "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
+        assert_eq!(w.sh("cat twin.ouro/arc/x.json"), "local\n1\n2\n3\ndaemon");
+    }
+
+    /// The remote changed the last line of `file` and `a.md`, and the merge got as far as `a.md`.
+    /// `then` has the commit it started from in `$at` and the remote's in `$to`.
+    pub(super) fn stopped_before(file: &str, then: &str) -> World {
+        let w = World::new();
+        w.sh(&format!(
+            r"cd other && mkdir -p arc && echo base > a.md && printf '0\n1\n2\n3\n4\n' > {file}
+               git add -A && git commit -qm base && git push -q
+               cd ../twin.ouro && git pull -q origin main
+               cd ../other && echo remote > a.md && printf '0\n1\n2\n3\nremote\n' > {file}
+               git commit -qam remote && git push -q
+               cd ../twin.ouro && git fetch -q
+               at=$(git rev-parse HEAD) to=$(git rev-parse origin/main)
+               echo files $at $to $to > state/bundle-sync-interrupted
+               echo remote > a.md
+               {then}",
+        ));
+        w
+    }
+
+    /// Sync stops, names `file` and leaves it and the remote as they are.
+    pub(super) fn assert_waits_for(w: &World, file: &str) {
+        let read = format!("cat twin.ouro/{file}; git -C remote.git rev-parse main");
+        let before = w.sh(&read);
+        for _ in 0..2 {
+            assert!(!w.sync(), "{:?}", w.line());
+            let said = w.line().1;
+            assert!(said.contains(&format!("`{file}`")), "{said}");
+            assert!(said.contains(INTERRUPTED), "{said}");
+            assert_eq!(w.sh(&read), before);
+        }
+    }
+
+    #[test]
+    fn an_undone_save_is_not_taken_for_a_file_the_merge_had_not_reached() {
+        for file in ["c.md", "arc/x.json"] {
+            let w = stopped_before(
+                file,
+                &format!(
+                    r"printf 'saved\n1\n2\n3\n4\n' > {file} && git add {file}
+                       git -c user.name=w -c user.email=w@x commit -qm save
+                       printf '0\n1\n2\n3\n4\n' > {file}"
+                ),
+            );
+            assert_waits_for(&w, file);
+        }
+    }
+
+    #[test]
+    fn an_edit_of_the_remotes_text_does_not_undo_the_save_it_replaced() {
+        for staged in ["git read-tree $to", "git read-tree $at"] {
+            let w = stopped_before(
+                "arc/x.json",
+                &format!(
+                    r"printf 'saved\n1\n2\n3\n4\n' > arc/x.json && git add arc/x.json
+                       git -c user.name=w -c user.email=w@x commit -qm save
+                       {staged}
+                       printf '0\n1\nedit\n3\nremote\n' > arc/x.json"
+                ),
+            );
+            assert_waits_for(&w, "arc/x.json");
+        }
+    }
+
+    const BY_HAND: [&str; 2] = [
+        "git checkout -q -- a.md && git merge -q origin/main
+         echo merge $to $at $to > state/bundle-sync-interrupted",
+        "git reset -q --mixed origin/main",
+    ];
+
+    #[test]
+    fn a_merge_finished_by_hand_does_not_let_a_file_undo_the_remotes_change() {
+        for finished in BY_HAND {
+            let w = stopped_before(
+                "c.md",
+                &format!("{finished}\nprintf 'edit\\n1\\n2\\n3\\n4\\n' > c.md"),
+            );
+            assert_waits_for(&w, "c.md");
+            // An edit of what the merge left goes on.
+            w.sh(r"printf 'edit\n1\n2\n3\nremote\n' > twin.ouro/c.md");
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(
+                w.sh("git -C remote.git show main:c.md"),
+                "edit\n1\n2\n3\nremote"
+            );
+        }
+    }
+
+    #[test]
+    fn a_record_the_daemon_wrote_again_after_a_merge_finished_by_hand_does_not_stop_sync() {
+        for finished in BY_HAND {
+            let w = stopped_before(
+                "arc/x.json",
+                &format!("{finished}\nprintf 'daemon\\n1\\n2\\n3\\n4\\n' > arc/x.json"),
+            );
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(
+                w.sh("git -C remote.git show main:arc/x.json main:a.md"),
+                "daemon\n1\n2\n3\n4\nremote"
+            );
+            assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+        }
+    }
+
+    /// A record both sides changed in the same place, with the remote's already staged. `old`,
+    /// `remote` and `daemon` are `printf` formats.
+    fn clashing_record(old: &str, remote: &str, daemon: &str) -> World {
+        let w = World::new();
+        w.sh(&format!(
+            r"cd other && mkdir arc && printf '{old}' > arc/x
+               git add -A && git commit -qm base && git push -q
+               cd ../twin.ouro && git pull -q origin main
+               cd ../other && printf '{remote}' > arc/x
+               git commit -qam remote && git push -q
+               cd ../twin.ouro && git fetch -q
+               at=$(git rev-parse HEAD) to=$(git rev-parse origin/main)
+               echo files $at $to $to > state/bundle-sync-interrupted
+               git read-tree $to && printf '{daemon}' > arc/x",
+        ));
+        w
+    }
+
+    #[test]
+    fn a_later_edit_that_is_not_utf_8_is_told_from_the_remotes() {
+        let w = clashing_record(r"caf\351\n", r"caf\350\n", r"caf\352\n");
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(
+            w.sh("git -C remote.git show main:arc/x | od -An -to1 | tr -d ' '"),
+            "143141146352012"
+        );
+    }
+
+    #[test]
+    fn a_binary_record_is_not_put_over_the_remotes() {
+        let w = clashing_record(r"old\0", r"remote\0", r"daemon\0");
+        let remote = w.sh("git -C remote.git rev-parse main");
+        assert!(!w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
+        let kept = w.sh("cd twin.ouro && { cat arc/x; git show HEAD:arc/x; } | tr -d '\\0'");
+        assert!(kept.contains("daemon"), "{kept}");
+    }
+
+    /// A merge that stopped after `a.md`, a card save that committed, and what the daemon wrote.
+    pub(super) fn stopped_partway(marker: &str) -> World {
+        let w = World::new();
+        w.sh(&format!(
+            r#"cd other && mkdir arc && echo base > a.md && echo base > b.md && echo base > arc/x
+               git add -A && git commit -qm base && git push -q
+               cd ../twin.ouro && git pull -q origin main
+               cd ../other && echo remote > a.md && echo remote > b.md && echo remote > c.md
+               git add -A && git commit -qm remote && git push -q
+               cd ../twin.ouro && git fetch -q
+               at=$(git rev-parse HEAD) to=$(git rev-parse origin/main)
+               echo {marker} > state/bundle-sync-interrupted
+               echo remote > a.md && echo card > card.md && git add card.md
+               git -c user.name=w -c user.email=w@x commit -qm card card.md
+               echo daemon > arc/x"#
+        ));
+        w
+    }
+
+    #[test]
+    fn a_merge_stopped_partway_is_finished_whichever_version_marked_it() {
+        // In the last, git has dropped the merge.
+        let dropped = format!("files $at {} $to", "1".repeat(40));
+        for marker in ["files $at $to $to", "$at", &dropped] {
+            let w = stopped_partway(marker);
+            assert!(w.sync(), "{marker}: {:?}", w.line());
+            assert_eq!(
+                w.sh("cd remote.git && for f in a.md b.md c.md card.md arc/x; do git show main:$f; done"),
+                "remote\nremote\nremote\ncard\ndaemon",
+                "{marker}"
+            );
+            assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "", "{marker}");
+        }
+    }
+
+    #[test]
+    fn an_old_marker_from_before_the_last_fetch_still_stops_sync() {
+        let w = stopped_partway("$at");
+        w.sh("touch -t 202001010000 twin.ouro/state/bundle-sync-interrupted");
+        assert!(!w.sync());
+        assert!(w.line().1.contains(INTERRUPTED), "{:?}", w.line());
+        assert_eq!(w.sh("cat twin.ouro/b.md"), "base");
+    }
+
+    const FINISHED: &str = "git checkout -q -- a.md
+        git -c user.name=w -c user.email=w@x merge -q --no-edit origin/main";
+
+    #[test]
+    fn an_edit_made_after_the_merge_finished_is_kept_though_its_marker_stayed() {
+        let w = stopped_partway("files $at $to $to");
+        w.sh(&format!(
+            "cd twin.ouro && {FINISHED}
+             echo newer > b.md"
+        ));
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(
+            w.sh("git -C remote.git show main:a.md main:b.md"),
+            "remote\nnewer"
+        );
+    }
+
+    #[test]
+    fn a_file_put_back_after_the_merge_finished_waits_for_somebody_to_say_so() {
+        for staged in ["", "git add b.md"] {
+            let w = stopped_partway("files $at $to $to");
+            w.sh(&format!(
+                "cd twin.ouro && {FINISHED}
+                 echo base > b.md
+                 {staged}"
+            ));
+            assert!(!w.sync());
+            assert!(w.line().1.contains("`b.md`"), "{staged}: {:?}", w.line());
+            assert_eq!(w.sh("cat twin.ouro/b.md"), "base", "{staged}");
+            w.sh("rm twin.ouro/state/bundle-sync-interrupted");
+            assert!(w.sync(), "{staged}: {:?}", w.line());
+            assert_eq!(
+                w.sh("git -C remote.git show main:a.md main:b.md"),
+                "remote\nbase",
+                "{staged}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_branch_only_pointed_at_the_remote_publishes_nothing_half_done() {
+        let written = "echo remote > b.md; echo remote > c.md";
+        for (file, reset) in [
+            ("c.md", "git reset -q --soft origin/main".to_string()),
+            (
+                "c.md",
+                "git reset -q --soft origin/main; git add a.md".into(),
+            ),
+            ("c.md", "git reset -q --mixed origin/main".into()),
+            (
+                "b.md",
+                format!("{written}; rm b.md; git reset -q --mixed origin/main"),
+            ),
+            (
+                "b.md",
+                format!("{written}; printf rem > b.md; git reset -q --mixed origin/main"),
+            ),
+            // The remote moved on after the checkout that was cut short.
+            (
+                "b.md",
+                format!(
+                    "{written}; printf rem > b.md
+                     (cd ../other; echo newer > b.md; git commit -qam newer; git push -q)
+                     git fetch -q; git reset -q --mixed origin/main"
+                ),
+            ),
+        ] {
+            let w = stopped_partway("files $at $to $to");
+            w.sh(&format!("cd twin.ouro; {reset}"));
+            let remote = w.sh("git -C remote.git rev-parse main");
+            assert!(!w.sync(), "{reset}");
+            assert!(
+                w.line().1.contains(&format!("`{file}`")),
+                "{reset}: {:?}",
+                w.line()
+            );
+            assert_eq!(w.sh("git -C remote.git rev-parse main"), remote, "{reset}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_recovery_was_writing_when_it_was_cut_short_is_not_published() {
+        let w = stopped_partway("files $at $to $to");
+        // A tree an earlier try worked with, whose b.md is neither the remote's nor the branch's.
+        w.sh("cd twin.ouro && echo remote > c.md && echo 'card and remote' > b.md && git add b.md
+              echo \"$(cat state/bundle-sync-interrupted) $(git write-tree)\" > state/bundle-sync-interrupted
+              printf 'card a' > b.md && git reset -q --mixed origin/main");
+        let remote = w.sh("git -C remote.git rev-parse main");
+        assert_eq!(w.sh("git -C twin.ouro rev-parse HEAD"), remote);
+        assert!(!w.sync());
+        assert!(w.line().1.contains("`b.md`"), "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
+    }
+
+    #[test]
+    fn a_binary_file_cut_short_is_not_published() {
+        let w = World::new();
+        w.sh(r"cd other && printf 'old\377' > a.bin && git add -A && git commit -qm base && git push -q
+               cd ../twin.ouro && git pull -q origin main
+               cd ../other && printf 'new\377\376\303\251end' > a.bin && git commit -qam remote && git push -q
+               cd ../twin.ouro && git fetch -q
+               at=$(git rev-parse HEAD) to=$(git rev-parse origin/main)
+               echo files $at $to $to > state/bundle-sync-interrupted
+               printf 'new\377\376\303' > a.bin && git reset -q --mixed origin/main");
+        let remote = w.sh("git -C remote.git rev-parse main");
+        assert_eq!(w.sh("git -C twin.ouro rev-parse HEAD"), remote);
+        assert!(!w.sync());
+        assert!(w.line().1.contains("`a.bin`"), "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
+    }
+
+    #[test]
+    fn a_remote_that_went_back_does_not_finish_a_hand_merge() {
+        let w = stopped_partway("merge $to");
+        w.sh("cd other && git reset -q --hard HEAD~1 && git push -qf && cd ../twin.ouro && git fetch -q");
+        assert!(!w.sync());
+        assert!(w.line().1.contains("git merge"), "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git show main:a.md"), "base");
+    }
+
+    #[test]
+    fn a_merge_somebody_finished_does_not_stop_sync() {
+        let w = World::new();
+        w.sh("echo daemon > twin.ouro/new.md
+              cd other && echo remote > a.md && git add -A && git commit -qm remote && git push -q
+              cd ../twin.ouro && git fetch -q && printf merge > state/bundle-sync-interrupted");
+        assert!(!w.sync());
+        assert!(w.line().1.contains("git merge"), "{:?}", w.line());
+        w.sh("git -C twin.ouro merge -q origin/main");
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git show main:new.md"), "daemon");
     }
 
     #[test]
@@ -2211,7 +3206,7 @@ exec git "$@"
         #[test]
         fn a_switch_to_the_attempted_target_stops_recovery() {
             if !with_git(
-                "write-tree",
+                "ls-files -s",
                 "test -f state/writer || exit 0\ngit update-ref refs/heads/side \"$(cat state/target)\"; git symbolic-ref HEAD refs/heads/side",
             ) {
                 return;
@@ -2439,7 +3434,7 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
 
         #[test]
         fn a_held_index_does_not_stop_recovery_of_the_index() {
-            waits_in("read-tree -m -i", NOTHING, false, || {
+            waits_in("update-index -z --index-info", NOTHING, false, || {
                 while_checking_out("desk.md")
             });
         }
@@ -2449,6 +3444,110 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             waits_in("read-tree -m -u", NOTHING, false, || {
                 while_checking_out("desk.md")
             });
+        }
+
+        /// The remote changed `arc/both.json`, made `arc/new.json`, and changed two names only in
+        /// case, which many disks can't tell apart. A card save lands while the
+        /// merge replaces files, and another at each of the first `times` tries to recover.
+        fn saved_during_recovery(times: u8) -> Option<World> {
+            let action = format!(
+                "test -e state/writer && test $(($(wc -l < state/tries))) -le {times} || exit 0\n{WRITER}"
+            );
+            if !with_git("update-index --refresh", &action) {
+                return None;
+            }
+            let w = World::new();
+            w.sh(
+                r#"cd other && mkdir arc Notes && echo base > a.md && echo base > b.md
+                    echo one > Notes/one.md && echo foo > Foo.md
+                    echo '{"by":"base"}' > arc/both.json && echo '{"by":"base"}' > arc/here.json
+                    git add -A && git commit -qm base && git push -q
+                    cd ../twin.ouro && git pull -q origin main && echo local > diary.md
+                    cd ../other && echo remote > a.md && echo remote > b.md
+                    git mv Foo.md foo.md && git mv Notes tmp && git mv tmp notes
+                    echo '{"by":"remote"}' > arc/both.json && echo '{"by":"remote"}' > arc/new.json
+                    git add -A && git commit -qm remote && git push -q"#,
+            );
+            race_on_a(&w, "desk.md");
+            Some(w)
+        }
+
+        #[test]
+        fn a_second_save_during_recovery_syncs_in_the_same_pass() {
+            let Some(w) = saved_during_recovery(1) else {
+                return;
+            };
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(
+                w.sh("git -C remote.git show main:desk.md"),
+                "writer\nwriter"
+            );
+            assert_eq!(w.sh("git -C remote.git show main:b.md"), "remote");
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "local");
+            assert_eq!(
+                w.sh("cat twin.ouro/foo.md twin.ouro/notes/one.md"),
+                "foo\none"
+            );
+            assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+            assert!(!w.bundle().join(INTERRUPTED).exists());
+        }
+
+        #[test]
+        fn saves_at_every_try_to_recover_sync_in_a_later_pass_beside_the_daemons_writes() {
+            let Some(w) = saved_during_recovery(4) else {
+                return;
+            };
+            assert!(!w.sync());
+            assert!(w.bundle().join(INTERRUPTED).exists());
+            for file in ["both", "here", "new"] {
+                w.sh(&format!(
+                    r#"echo '{{"by":"daemon"}}' > twin.ouro/arc/{file}.json"#
+                ));
+            }
+            w.sh("echo edit > twin.ouro/note.md");
+            assert!(w.sync(), "{:?}", w.line());
+            for file in ["both", "here", "new"] {
+                let pushed = w.sh(&format!("git -C remote.git show main:arc/{file}.json"));
+                assert_eq!(pushed, r#"{"by":"daemon"}"#, "{file}");
+            }
+            assert_eq!(
+                w.sh("git -C remote.git show main:desk.md"),
+                "writer\nwriter\nwriter\nwriter\nwriter"
+            );
+            assert_eq!(w.sh("git -C remote.git show main:a.md"), "remote");
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "local");
+            assert_eq!(w.sh("git -C remote.git show main:note.md"), "edit");
+            w.sh("git -C remote.git merge-base --is-ancestor \"$(git -C other rev-parse HEAD)\" main");
+            assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+            assert!(!w.bundle().join(INTERRUPTED).exists());
+        }
+
+        #[test]
+        fn a_file_recovery_cannot_account_for_stops_sync_until_someone_looks() {
+            let Some(w) = saved_during_recovery(4) else {
+                return;
+            };
+            assert!(!w.sync());
+            let marker = || fs::read_to_string(w.bundle().join(INTERRUPTED)).unwrap();
+            let remembered = marker();
+            let remote = w.sh("git -C remote.git rev-parse main");
+            for (file, text) in [("b.md", "remo"), ("arc/both.json", r#"{"by":"rem"#)] {
+                let path = w.bundle().join(file);
+                let whole = fs::read(&path).unwrap();
+                fs::write(&path, text).unwrap();
+                assert!(!w.sync());
+                let said = w.line().1;
+                assert!(said.contains(&format!("`{file}`")), "{said}");
+                assert!(said.contains(INTERRUPTED), "{said}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), text);
+                fs::write(&path, whole).unwrap();
+            }
+            // The first try after the last save adds that save and its merge, and later ones nothing.
+            let ids = |text: &str| text.split_whitespace().count();
+            assert_eq!(ids(&marker()), ids(&remembered) + 2);
+            assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
+            assert!(w.sync(), "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:b.md"), "remote");
         }
 
         /// A commit moves the branch as sync reaches `step`, and the index stays held.
@@ -3290,7 +4389,7 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             });
             let mut c = Command::new("sleep");
             c.arg("600");
-            let said = run_until(c, None, LONG, &stop);
+            let said = ouro_daemon::heart::git::run_until(c, None, LONG, &stop);
             assert_eq!(said, Err("sleep: stopped".into()));
         });
         assert!(started.elapsed() < Duration::from_secs(60));
