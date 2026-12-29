@@ -328,7 +328,7 @@ fn run_with_limit(program: &str, args: &[String], limit: Duration) -> Result<Str
 /// One member's lines, with every command in them naming the member: the lines of several agents
 /// are read together, and one for another machine says which.
 fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
-    let mut lines = read_member(m, home, mode).unwrap_or_else(|unread| vec![unread]);
+    let mut lines = read_member(m, home, mode).unwrap_or_else(|unread| vec![*unread]);
     name_member(m, home, &mut lines);
     lines
 }
@@ -372,10 +372,10 @@ fn runs_on_host(text: &str, host: &str) -> bool {
 }
 
 /// [`lines_of_outcome`], or its one line when the doctor couldn't check the agent.
-fn reported(m: &Member, outcome: &Value) -> Result<Vec<Line>, Line> {
+fn reported(m: &Member, outcome: &Value) -> Result<Vec<Line>, Box<Line>> {
     let mut lines = lines_of_outcome(m, outcome);
     match lines.pop() {
-        Some(why) if !outcome["data"].is_object() => Err(why),
+        Some(why) if !outcome["data"].is_object() => Err(why.into()),
         last => {
             lines.extend(last);
             Ok(lines)
@@ -387,7 +387,7 @@ fn reported(m: &Member, outcome: &Value) -> Result<Vec<Line>, Line> {
 /// `ouro-v2 doctor --json` over ssh. `--fix` here runs this binary's own doctor on the bundle,
 /// as it would run there, so a local and a remote agent get the same repairs. When its doctor gave
 /// no report, the line that says why.
-fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Result<Vec<Line>, Line> {
+fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Result<Vec<Line>, Box<Line>> {
     if m.v1 {
         let host = m.ssh.as_deref().unwrap_or("this machine");
         return Ok(vec![red(
@@ -419,7 +419,8 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Result<Vec<Line>,
                         "run `ouro-v2 doctor --bundle {} --fix` and read what it prints",
                         root.display()
                     ),
-                )),
+                )
+                .into()),
             };
         }
         return match ouro_daemon::Daemon::open(&root) {
@@ -432,7 +433,8 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Result<Vec<Line>,
                 "bundle",
                 format!("can't open {}: {e}", root.display()),
                 "fix the bundle path in ~/.ouro-cli/fleet.json, or the bundle".into(),
-            )),
+            )
+            .into()),
         };
     };
     let args = vec![
@@ -453,7 +455,8 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Result<Vec<Line>,
                     "run `ssh {host} {}` and read what it prints",
                     remote_command(m, mode)
                 ),
-            )),
+            )
+            .into()),
         },
         Err(why) => Err(red(
             "doctor",
@@ -462,7 +465,8 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Result<Vec<Line>,
                 "check that `ssh {host}` works without a prompt and that {} is there",
                 m.binary.as_deref().unwrap_or(DEFAULT_REMOTE_BINARY)
             ),
-        )),
+        )
+        .into()),
     }
 }
 
