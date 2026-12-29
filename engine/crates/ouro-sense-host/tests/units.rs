@@ -1005,6 +1005,8 @@ fn two_friends_share_a_sender_when_the_id_is_one_persons() {
         ("teams", "29:1abc-DEF_g", Some("teams")),
         ("teams", "19:abc@thread.v2", None),
         ("imessage-handle", "Pat@Example.com", Some("imessage")),
+        // Banks and shops write from short numbers.
+        ("imessage-handle", "72345", Some("imessage")),
         ("imessage-handle", "book club, 555", None),
         ("email-address", "pat@example.com", Some("mail")),
         ("a2a-agent", "did:key:z6MkExample", Some("a2a")),

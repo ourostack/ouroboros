@@ -77,6 +77,7 @@ impl ExternalId {
     /// chat's own id, which can be any text, on everyone in it, and nothing marks it as a group's.
     fn is_one_persons(&self) -> bool {
         let id = self.external_id.trim();
+        let digits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit());
         match self.provider.as_str() {
             "teams" | "aad" => id.starts_with("29:") || is_guid(id),
             "mail" | "email" | "email-address" => is_email(id),
@@ -84,11 +85,9 @@ impl ExternalId {
                 .iter()
                 .any(|start| id.starts_with(start)),
             // Telegram gives groups negative ids.
-            "telegram" | "telegram-user" => {
-                !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
-            }
+            "telegram" | "telegram-user" => digits,
             "imessage" | "imessage-handle" | "bluebubbles" | "voice" | "voice_pstn" | "pstn"
-            | "phone" => normalize_phone_handle(id).is_some() || is_email(id),
+            | "phone" => digits || normalize_phone_handle(id).is_some() || is_email(id),
             _ => false,
         }
     }

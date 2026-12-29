@@ -3500,7 +3500,7 @@ impl Daemon {
                     "friends_share_a_sender",
                     format!("friends/{file} and friends/{other_file} both have the same {kinds} id, so whoever writes or calls from it gets the lower access of the two, and none if either is revoked"),
                     RepairActor::AgentRunnable,
-                    "if it is a group chat's id, leave it in both. Otherwise find out whose it is from both files and their git history, then take it out of the other one; if that doesn't settle it, leave both as they are, since the lower access already applies. If both files are one person, keep one file with the lower access",
+                    "a group's id (a chat, a team, a mailing list) belongs in both files, so leave it. Take an id out of a file only when the two files and their git history show it is the other person's; otherwise leave both, since the lower access already applies. If both files are one person, put every id of both, group ids too, in the file you keep, with the lower access",
                 ));
             }
         }
