@@ -1340,7 +1340,7 @@ mod tests {
             start_unix_us: Some(1_798_500_000_000_000),
             zombie: false,
         };
-        for time in [0, 1_798_499_999_999, 1_798_500_000_000, 1_798_600_000_000] {
+        for time in [0u64, 1_798_499_999_999, 1_798_500_000_000, 1_798_600_000_000] {
             let mut body = running("sub-legacy", "another-boot", Some((2_000_000_000, 43)));
             body.as_object_mut().unwrap().remove("owner_start_us");
             body["started_at_ms"] = json!(time);
