@@ -2627,8 +2627,28 @@ fn a_message_whose_decision_cannot_be_read_is_tried_again_and_then_given_up() {
         "{status:?}"
     );
     assert_eq!(attempts, 3);
-    // Given up, a clean start tells the person.
-    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    // Given up, a clean start answers what they wrote.
+    let texts = rec.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("> hello"), "{texts:?}");
+    stop(rig, client);
+}
+
+#[test]
+fn an_answer_a_refusal_ended_stays_ended_when_its_decision_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, echo_runner());
+    let (client, rec) = connected(&rig);
+    let unreadable = json!({"kind": "approval"});
+    for (fact, saved) in [("turn", &unreadable), ("refusal_stop", &json!({}))] {
+        let key = format!("decisions:{fact}:{}", turn_key("m1"));
+        rig.store.save_side_effect_payload(&key, saved).unwrap();
+    }
+    client.send_inbound(&dm("m1", "1")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(turn(&rig, "m1"), (TurnStatus::Completed, 1));
+    assert!(rec.texts().is_empty(), "{:?}", rec.texts());
     stop(rig, client);
 }
 

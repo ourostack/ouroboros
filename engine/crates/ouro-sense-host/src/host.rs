@@ -1129,8 +1129,23 @@ impl Host {
     /// so it is tried again like any failed attempt, and given up with the last one.
     fn decision_unread(&self, ctx: &mut Ctx<'_>, e: &ouro_arc::ArcError) -> bool {
         self.decision_store_failed("replay", e);
+        match self.decisions().refused_answer_stopped(&ctx.job.key) {
+            Ok(true) => return self.complete_stopped_answer(ctx),
+            Ok(false) => {}
+            Err(e) => return self.stop_unread(ctx, &e),
+        }
+        // A clean start is told what they wrote, which no attempt got as far as reading.
+        ctx.asked = written(&ctx.job.params);
         let detail = format!("failed to read this turn's decision: {e}");
         self.on_failure(ctx, true, false, &detail)
+    }
+
+    /// Ends an attempt that couldn't read whether a refusal ended its answer. Nothing may answer
+    /// in its place, so it only waits to look again.
+    fn stop_unread(&self, ctx: &Ctx<'_>, e: &ouro_arc::ArcError) -> bool {
+        self.decision_store_failed("refusal_stop", e);
+        self.book_replay(ctx.job, ctx.attempt);
+        false
     }
 
     fn decision_store_failed(&self, step: &str, e: &ouro_arc::ArcError) {
@@ -3115,31 +3130,15 @@ impl Host {
         if let Some(Decided::Approval(approved)) = decided {
             return self.replay_approval(ctx, &ck, approved);
         }
-        let mut text = String::new();
-        let mut answer: Option<(String, String, Decision)> = None;
-        for block in &p.content_blocks {
-            match block {
-                ContentBlock::Text { text: t } => {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(t);
-                }
-                ContentBlock::Reaction {
-                    target_external_id,
-                    name,
-                } => {
-                    text.push_str(&format!(
-                        "[reaction :{name}: to message {target_external_id}]"
-                    ));
-                }
-                ContentBlock::ApprovalAnswer {
-                    request_id,
-                    digest,
-                    decision,
-                } => answer = Some((request_id.clone(), digest.clone(), *decision)),
-            }
-        }
+        let mut text = written(p);
+        let answer = p.content_blocks.iter().rev().find_map(|block| match block {
+            ContentBlock::ApprovalAnswer {
+                request_id,
+                digest,
+                decision,
+            } => Some((request_id.clone(), digest.clone(), *decision)),
+            _ => None,
+        });
         let has_words = p
             .content_blocks
             .iter()
@@ -4928,12 +4927,7 @@ impl Host {
         match self.decisions().refused_answer_stopped(&ctx.job.key) {
             Ok(true) => return self.complete_stopped_answer(ctx),
             Ok(false) => {}
-            Err(e) => {
-                self.decision_store_failed("refusal_stop", &e);
-                // Nothing may answer in its place, so it only waits to look again.
-                self.book_replay(ctx.job, ctx.attempt);
-                return false;
-            }
+            Err(e) => return self.stop_unread(ctx, &e),
         }
         if let Some(origin) = &approved.origin {
             ctx.origin.clone_from(origin);
@@ -7878,6 +7872,31 @@ fn stood_still(still: Duration) -> TurnReply {
             still.as_secs()
         ),
     }
+}
+
+/// What the person wrote or reacted with, as text.
+fn written(p: &InboundParams) -> String {
+    let mut text = String::new();
+    for block in &p.content_blocks {
+        match block {
+            ContentBlock::Text { text: t } => {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(t);
+            }
+            ContentBlock::Reaction {
+                target_external_id,
+                name,
+            } => {
+                text.push_str(&format!(
+                    "[reaction :{name}: to message {target_external_id}]"
+                ));
+            }
+            ContentBlock::ApprovalAnswer { .. } => {}
+        }
+    }
+    text
 }
 
 /// A cancelled turn's reply is dropped: the person talked over it.
