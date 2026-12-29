@@ -463,7 +463,7 @@ describe("context-loss Sentinel core", () => {
     expect(mtimes.map(([filePath, mtime]) => [filePath, fs.statSync(filePath).mtimeMs])).toEqual(mtimes)
   })
 
-  it("prunes old receipt detail files while preserving append-only Sentinel history", async () => {
+  it("prunes old receipt detail files while keeping the day's Sentinel history", async () => {
     const agentRoot = makeAgentRoot()
     const seed = await refreshContextLossSentinel("slugger", agentRoot, {
       trigger: "post_turn",
@@ -521,6 +521,94 @@ describe("context-loss Sentinel core", () => {
     expect(view.latestReady?.id).toBe("sentinel-retention-new")
     expect(view.history.map((entry) => entry.id)).toContain("sentinel-retention-old-000")
     expect(view.history.at(-1)?.id).toBe("sentinel-retention-new")
+  })
+
+  describe("history retention", () => {
+    const refreshAt = (agentRoot: string, at: string, id: string) => refreshContextLossSentinel("slugger", agentRoot, {
+      trigger: "post_turn",
+      now: () => new Date(at),
+      createReceiptId: () => id,
+      providerVisibility: providerVisibility(),
+      daemonHealthResults: okHealth(),
+      gitStatus: () => ({ ok: true, porcelain: "" }),
+    })
+
+    /** An agent whose history holds `days`, a count of made-up receipts for each day. */
+    async function agentWithHistory(days: Record<string, number>) {
+      const seed = await refreshAt(makeAgentRoot(), "2026-06-01T00:00:00.000Z", "sentinel-history-seed")
+      const agentRoot = makeAgentRoot()
+      const { historyDir } = contextLossSentinelPaths(agentRoot)
+      fs.mkdirSync(historyDir, { recursive: true })
+      for (const [day, count] of Object.entries(days)) {
+        const start = Date.parse(`${day}T00:00:00.000Z`)
+        const lines = Array.from({ length: count }, (_, index) => JSON.stringify(copySentinelReceipt(
+          seed,
+          `sentinel-${day}-${index}`,
+          new Date(start + index * 60_000).toISOString(),
+        )))
+        fs.writeFileSync(path.join(historyDir, `${day}.jsonl`), `${lines.join("\n")}\n`, "utf-8")
+      }
+      return { agentRoot, historyDir }
+    }
+
+    const latestIds = (agentRoot: string, limit: number) => (
+      readContextLossSentinelView(agentRoot, { limit }).history.map((entry) => entry.id)
+    )
+
+    it("clears whole old days once newer ones hold as many receipts as are kept in detail", async () => {
+      const { agentRoot, historyDir } = await agentWithHistory({
+        "2026-04-10": 600,
+        "2026-06-05": 3,
+        "2026-06-06": 300,
+        "2026-06-07": 400,
+      })
+      fs.writeFileSync(path.join(historyDir, "2026-notes.jsonl"), "", "utf-8")
+      const before = latestIds(agentRoot, 600)
+
+      await refreshAt(agentRoot, "2026-06-08T00:01:00.000Z", "sentinel-after-midnight")
+
+      expect(fs.readdirSync(historyDir).sort()).toEqual([
+        "2026-06-06.jsonl",
+        "2026-06-07.jsonl",
+        "2026-06-08.jsonl",
+        "2026-notes.jsonl",
+      ])
+      expect(latestIds(agentRoot, 601)).toEqual([...before, "sentinel-after-midnight"])
+    })
+
+    it("keeps every day while they hold fewer receipts than that", async () => {
+      const { agentRoot, historyDir } = await agentWithHistory({ "2026-04-10": 5, "2026-06-07": 510 })
+
+      await refreshAt(agentRoot, "2026-06-08T00:01:00.000Z", "sentinel-few")
+
+      expect(fs.readdirSync(historyDir).sort()).toEqual(["2026-04-10.jsonl", "2026-06-07.jsonl", "2026-06-08.jsonl"])
+    })
+
+    it("never clears the day it just wrote to, even when a wrong clock left later days full", async () => {
+      const { agentRoot, historyDir } = await agentWithHistory({ "2026-06-07": 2, "2027-01-01": 600 })
+
+      await refreshAt(agentRoot, "2026-06-08T00:01:00.000Z", "sentinel-clock-put-right")
+
+      expect(fs.readdirSync(historyDir).sort()).toEqual(["2026-06-08.jsonl", "2027-01-01.jsonl"])
+    })
+
+    it("reads on when another process clears a day between the listing and the read", async () => {
+      const { agentRoot, historyDir } = await agentWithHistory({ "2026-06-06": 2 })
+      fs.symlinkSync(path.join(historyDir, "nowhere"), path.join(historyDir, "2026-06-07.jsonl"))
+
+      await refreshAt(agentRoot, "2026-06-08T00:01:00.000Z", "sentinel-day-vanished")
+
+      const view = readContextLossSentinelView(agentRoot)
+      expect(view.history.map((entry) => entry.id)).toEqual(["sentinel-2026-06-06-0", "sentinel-2026-06-06-1", "sentinel-day-vanished"])
+      expect(view.degraded.issues).toEqual([])
+    })
+
+    it("still says so when a day is there but can't be read", async () => {
+      const { agentRoot, historyDir } = await agentWithHistory({})
+      fs.mkdirSync(path.join(historyDir, "2026-06-07.jsonl"))
+
+      expect(() => readContextLossSentinelView(agentRoot)).toThrow("EISDIR")
+    })
   })
 
   it("coalesces unchanged periodic daemon-health refreshes without rewriting Sentinel files", async () => {
