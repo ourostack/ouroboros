@@ -563,20 +563,22 @@ impl ArcStore {
 
     /// An approval closes the original attempt before the answer runs. While the
     /// answer or its recovery is in flight, it can still refuse the original key.
-    pub fn turn_awaits_outcome(&self, key: &str) -> Result<bool> {
+    /// `running` is a turn the caller is about to run: its last start, a clean one,
+    /// can still refuse it once its attempts are spent.
+    pub fn turn_awaits_outcome(&self, key: &str, running: Option<&str>) -> Result<bool> {
         self.read_transaction(|tx| {
             Ok(tx.conn().query_row(
                 "SELECT EXISTS (
-                    SELECT 1 FROM turn_attempts WHERE inbound_key = ?1 AND status IN ('running', 'pending')
+                    SELECT 1 FROM turn_attempts WHERE inbound_key = ?1 AND (status IN ('running', 'pending') OR inbound_key = ?2)
                     UNION ALL
                     SELECT 1 FROM side_effect_payloads p
                     JOIN turn_attempts t ON t.inbound_key = substr(p.idempotency_key, length('decisions:turn:') + 1)
                     WHERE p.idempotency_key GLOB 'decisions:turn:*'
-                      AND t.status IN ('running', 'pending')
+                      AND (t.status IN ('running', 'pending') OR t.inbound_key = ?2)
                       AND json_extract(p.payload, '$.kind') = 'approval'
                       AND json_extract(p.payload, '$.origin.key') = ?1
                 )",
-                [key],
+                params![key, running],
                 |r| r.get(0),
             )?)
         })

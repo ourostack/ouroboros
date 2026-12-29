@@ -580,7 +580,7 @@ impl PendingRecord {
         &self,
         arc: &ArcStore,
         history: &[Message],
-        finished: Option<&str>,
+        by: DrainedBy<'_>,
     ) -> ouro_arc::Result<Settlement> {
         let id = self.history_id();
         if self.note && arc.refused_steer_read(&id)?.is_some() {
@@ -603,8 +603,12 @@ impl PendingRecord {
                 // A pending retry can still refuse. For an approval the original
                 // attempt is already completed: retirement records the IDs read
                 // before the host commits the refusal. Unread IDs aren't receipts.
-                let awaiting = finished != Some(key)
-                    && (arc.turn_awaits_outcome(key)?
+                let running = match by {
+                    DrainedBy::Starting(turn) => Some(turn),
+                    DrainedBy::Finished(_) | DrainedBy::Another => None,
+                };
+                let awaiting = by != DrainedBy::Finished(key)
+                    && (arc.turn_awaits_outcome(key, running)?
                         || arc.refused_steer_read(&id)? == Some(true));
                 if arc.turn_refused(key)? {
                     refused = Some(index);
@@ -646,6 +650,17 @@ impl PendingRecord {
             .with_proactive_outbound()
             .with_id(self.history_id())
     }
+}
+
+/// Who puts a chat's waiting sends into its history, which says what it knows of its own turn
+/// that the journal doesn't.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DrainedBy<'a> {
+    Another,
+    /// About to run this turn, which can still be refused even when its attempts are spent.
+    Starting(&'a str),
+    /// The runner of this turn, which answered. The host hasn't journaled that yet.
+    Finished(&'a str),
 }
 
 /// What the chat's history says became of a send that is still waiting.
@@ -854,7 +869,7 @@ pub(crate) fn waiting_guidance(
         let mut ready = Vec::new();
         for (_, record) in pending {
             match record
-                .settlement(arc, history, None)
+                .settlement(arc, history, DrainedBy::Another)
                 .map_err(|e| e.to_string())?
             {
                 // Either way the history already holds it.
@@ -896,16 +911,14 @@ pub(crate) fn drain_pending_with_store(
     arc: &ArcStore,
     session: &str,
 ) -> Result<Vec<String>, String> {
-    drain_at_boundary(bundle_root, arc, session, None)
+    drain_at_boundary(bundle_root, arc, session, DrainedBy::Another)
 }
 
-/// Only the runner committing its own successful turn can vouch for that key
-/// before the host has journaled the result.
 pub(crate) fn drain_at_boundary(
     bundle_root: &Path,
     arc: &ArcStore,
     session: &str,
-    finished: Option<&str>,
+    by: DrainedBy<'_>,
 ) -> Result<Vec<String>, String> {
     let pending = load_pending(bundle_root, session)?;
     if pending.is_empty() {
@@ -943,7 +956,7 @@ pub(crate) fn drain_at_boundary(
         let mut restored = Vec::new();
         for (path, record) in &pending {
             match record
-                .settlement(arc, &history[..before], finished)
+                .settlement(arc, &history[..before], by)
                 .map_err(|e| e.to_string())?
             {
                 Settlement::Recorded => continue,
