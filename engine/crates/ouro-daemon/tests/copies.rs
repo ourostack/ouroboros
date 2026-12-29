@@ -1028,7 +1028,9 @@ fn genuine_loss_takes_over_at_the_same_time_but_unstarted_work_has_no_takeover_n
                 b.requests_with(|block| matches!(
                     block,
                     ouro_core::ContentBlock::Text { text, .. }
-                        if text.matches("[Taking over work already started").count() > 1
+                        if text.contains("[Taking over work already started")
+                            && (!text.starts_with("[Taking over")
+                                || text.matches("[Taking over work already started").count() > 1)
                 )),
                 0,
                 "{words}"
