@@ -3,16 +3,14 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import time
 
 root = pathlib.Path.cwd()
 temp = pathlib.Path(os.environ["RUNNER_TEMP"]) / "issue-5023"
 temp.mkdir()
-home = temp / "home"
-home.mkdir()
-env = {**os.environ, "HOME": str(home)}
+home = pathlib.Path.home()
+env = dict(os.environ)
 keychain = temp / "proof.keychain-db"
 password = "Disposable-proof-only1!"
 
@@ -39,6 +37,11 @@ def identity():
     elapsed = time.monotonic() - started
     match = re.search(r"did:key:\w+", result.stdout)
     print(f"identity exit={result.returncode} elapsed={elapsed:.2f}s", flush=True)
+    if result.returncode:
+        detail = (result.stdout + result.stderr)[-1500:]
+        for directory in (root, temp, home):
+            detail = detail.replace(str(directory), "<disposable-runner>")
+        print("CLI reason: " + detail, flush=True)
     return result, match[0] if match else None, elapsed
 
 
@@ -93,6 +96,8 @@ def remove_copy():
 check(security("create-keychain", "-p", password, keychain).returncode == 0,
       "created throwaway keychain")
 try:
+    check(not (home / ".ouro-cli/a2a/client-identity.json").exists(),
+          "fresh runner has no existing identity to touch")
     check(security("set-keychain-settings", keychain).returncode == 0, "configured throwaway keychain")
     check(security("default-keychain", "-s", keychain).returncode == 0, "selected throwaway default")
     check(security("list-keychains", "-s", keychain).returncode == 0, "isolated search list")
