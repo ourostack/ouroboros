@@ -162,6 +162,14 @@ pub(crate) fn left_out(history: &[Message]) -> usize {
         .map_or(0, |i| i + 1)
 }
 
+/// Moves each send that a later save put among the messages requests leave out to right after them,
+/// where a trim leaves what it keeps. No trim left it out, and the person has it.
+pub(crate) fn keep_sends_in_sight(history: &mut [Message]) {
+    let marked = left_out(history);
+    // Sorting is stable, so each side keeps its order.
+    history[..marked].sort_by_key(|m| m.proactive_outbound && !m.left_out);
+}
+
 /// How much of `history` before `own` a trim may take out of the saved chat: what came before the
 /// first turn that may still go on. It needs its message, who wrote it and every step it took, or
 /// it would do them again.
@@ -475,6 +483,21 @@ mod tests {
         assert_eq!(before(6, DAY), 4);
         store.complete_turn("waits").unwrap();
         assert_eq!(before(6, DAY), 6);
+    }
+
+    /// The turn that was told of it was refused after a trim had marked that turn.
+    #[test]
+    fn a_send_saved_among_what_requests_leave_out_is_seen_again() {
+        let left = |text: &str| Message {
+            left_out: true,
+            ..Message::user_text(text)
+        };
+        let sent = Message::assistant_text("sent").with_proactive_outbound();
+        let mut history = vec![left("one"), sent, left("two"), Message::user_text("now")];
+        keep_sends_in_sight(&mut history);
+        let texts: Vec<_> = history.iter().map(Message::text).collect();
+        assert_eq!(texts, ["one", "two", "sent", "now"]);
+        assert_eq!(left_out(&history), 2);
     }
 
     #[test]
