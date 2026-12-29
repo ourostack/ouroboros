@@ -1,0 +1,1 @@
+The concurrent fresh-database regression uses disposable connections without disk syncs so it checks SQLite locking without queuing behind disk flushes. Ordinary database opens retain FULL durability and the same five-second waits. This test-only correction does not identify the holder of the previously reported database locks or rule out a product problem.
