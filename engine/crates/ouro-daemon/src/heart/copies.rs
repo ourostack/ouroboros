@@ -2408,10 +2408,20 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     assert!(board(now).contains("nobody linked: #1 front; #2 back"));
     // One resumed after its expiry has no wake to work on, even before a scan has dealt with it.
     // That is so whatever became of its job, and lines printed before are no news.
+    peer.store
+        .register_job(&ouro_arc::NewJob {
+            job_id: "vanished".into(),
+            ..job
+        })
+        .unwrap();
+    peer.store
+        .set_job_status("vanished", 1, ouro_arc::JobStatus::Dead, None)
+        .unwrap();
     for (job, repeats) in [
         ("j", json!([])),
         ("j", json!(["old"])),
         ("no record", json!([])),
+        ("vanished", json!([])),
     ] {
         let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
         row.body["wake"] = Value::Null;
