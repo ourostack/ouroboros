@@ -659,7 +659,8 @@ fn rest_in(w: &World, req: TurnRequest, sends: Vec<Value>) -> String {
     use ouro_mind::prompt::turn_context_of;
     use ouro_mind::testing::ScriptedModel;
 
-    let steps = sends.len() + 1;
+    // One person's words are read once more before the turn rests; a group's aren't.
+    let steps = sends.len() + 1 + usize::from(req.group.is_none());
     let model = ScriptedModel::new(Box::new(move |_, step| {
         let call = match sends.get(step) {
             Some(input) => {
