@@ -148,9 +148,10 @@ pub(crate) trait Host {
     fn live(&self, agent: &Agent) -> Live;
     /// The newest release, when it is newer than what is installed.
     fn newer(&self) -> Result<Option<String>, String>;
-    /// Unknown metadata keeps the ordinary lull and daily fallback, and says why.
-    fn priority(&self, _tag: &str) -> Result<bool, String> {
-        Ok(false)
+    /// The commit whose change qualifies for priority. Unknown metadata keeps the ordinary
+    /// lull and daily fallback, and says why.
+    fn priority(&self, _tag: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
     /// The installed build: its release tag (or its commit) and its commit.
     fn installed(&self) -> Option<(String, String)>;
@@ -158,7 +159,7 @@ pub(crate) trait Host {
     fn on_hold(&self) -> Option<Hold>;
     /// Installs the candidate through the verified automatic path only while it is still newest
     /// and newer than the installed build. The replaced build is kept for [`Host::put_back`].
-    fn install(&self, tag: &str) -> Result<Option<String>, String>;
+    fn install(&self, tag: &str, priority_commit: Option<&str>) -> Result<Option<String>, String>;
     fn put_back(&self) -> Result<(), String>;
     /// Restarts `agent`'s daemon and senses, and returns once a new daemon answers.
     fn restart(&self, agent: &Agent) -> Result<(), String>;
@@ -471,7 +472,8 @@ fn update(host: &dyn Host) -> Done {
         host.save(&state);
     }
     let priority = host.priority(&tag);
-    let urgent = priority == Ok(true);
+    let priority_commit = priority.as_ref().ok().and_then(|commit| commit.as_deref());
+    let urgent = priority_commit.is_some();
     let mut look = 0;
     let mut back = BTreeMap::new();
     let (names, (running, late)) = loop {
@@ -536,7 +538,7 @@ fn update(host: &dyn Host) -> Done {
     if let Some(hold) = host.on_hold() {
         return Done::OnHold(hold);
     }
-    let tag = match host.install(&tag) {
+    let tag = match host.install(&tag, priority_commit) {
         Ok(Some(tag)) => tag,
         Ok(None) => return up_to_date(state),
         Err(e) => {
@@ -789,7 +791,7 @@ impl Mac {
     fn update(
         &self,
         check_only: bool,
-        candidate: Option<&str>,
+        candidate: Option<(&str, Option<&str>)>,
     ) -> Result<updater::UpdateResult, String> {
         let options = updater::UpdateOptions {
             current_version: crate::cli_version().to_string(),
@@ -879,7 +881,7 @@ impl Host for Mac {
         }
     }
 
-    fn priority(&self, tag: &str) -> Result<bool, String> {
+    fn priority(&self, tag: &str) -> Result<Option<String>, String> {
         let (_, commit) = self
             .installed()
             .ok_or("the installed build could not be read")?;
@@ -896,8 +898,8 @@ impl Host for Mac {
         previous::hold(&self.dir, self.now_ms())
     }
 
-    fn install(&self, tag: &str) -> Result<Option<String>, String> {
-        match self.update(false, Some(tag))? {
+    fn install(&self, tag: &str, priority_commit: Option<&str>) -> Result<Option<String>, String> {
+        match self.update(false, Some((tag, priority_commit)))? {
             updater::UpdateResult::Installed(rep) => {
                 // Where builds before this one kept the replaced build.
                 let _ = std::fs::remove_dir_all(self.state.join("auto-update-previous"));
@@ -1309,8 +1311,10 @@ mod tests {
         fn newer(&self) -> Result<Option<String>, String> {
             Ok(self.release.map(str::to_string))
         }
-        fn priority(&self, _: &str) -> Result<bool, String> {
-            self.priority.clone()
+        fn priority(&self, _: &str) -> Result<Option<String>, String> {
+            self.priority
+                .clone()
+                .map(|urgent| urgent.then(|| format!("commit-of-{}", self.release.unwrap())))
         }
         fn installed(&self) -> Option<(String, String)> {
             let tag = *self.installed.borrow();
@@ -1319,11 +1323,18 @@ mod tests {
         fn on_hold(&self) -> Option<Hold> {
             self.hold.borrow().clone()
         }
-        fn install(&self, tag: &str) -> Result<Option<String>, String> {
+        fn install(
+            &self,
+            tag: &str,
+            priority_commit: Option<&str>,
+        ) -> Result<Option<String>, String> {
             let idle = self.turns.borrow()[0] == 0;
             assert!(idle || self.may_cut, "installed during a running turn");
             let release = self.release.unwrap();
             assert_eq!(tag, release);
+            if let Some(commit) = priority_commit {
+                assert_eq!(commit, format!("commit-of-{release}"));
+            }
             if !updater::is_newer(*self.installed.borrow(), release) {
                 return Ok(None);
             }
@@ -2015,8 +2026,8 @@ mod tests {
             fn on_hold(&self) -> Option<Hold> {
                 self.0.on_hold()
             }
-            fn install(&self, tag: &str) -> Result<Option<String>, String> {
-                let done = self.0.install(tag);
+            fn install(&self, tag: &str, commit: Option<&str>) -> Result<Option<String>, String> {
+                let done = self.0.install(tag, commit);
                 *self.0.turns.borrow_mut() = vec![1, 1, 0];
                 done
             }
@@ -2076,8 +2087,8 @@ mod tests {
             fn on_hold(&self) -> Option<Hold> {
                 self.0.on_hold()
             }
-            fn install(&self, tag: &str) -> Result<Option<String>, String> {
-                let done = self.0.install(tag);
+            fn install(&self, tag: &str, commit: Option<&str>) -> Result<Option<String>, String> {
+                let done = self.0.install(tag, commit);
                 *self.0.turns.borrow_mut() = vec![1];
                 done
             }
@@ -2146,8 +2157,8 @@ mod tests {
             fn on_hold(&self) -> Option<Hold> {
                 self.0.on_hold()
             }
-            fn install(&self, tag: &str) -> Result<Option<String>, String> {
-                self.0.install(tag)
+            fn install(&self, tag: &str, commit: Option<&str>) -> Result<Option<String>, String> {
+                self.0.install(tag, commit)
             }
             fn put_back(&self) -> Result<(), String> {
                 self.0.put_back()
@@ -2264,8 +2275,8 @@ mod tests {
             fn on_hold(&self) -> Option<Hold> {
                 self.0.on_hold()
             }
-            fn install(&self, tag: &str) -> Result<Option<String>, String> {
-                self.0.install(tag)
+            fn install(&self, tag: &str, commit: Option<&str>) -> Result<Option<String>, String> {
+                self.0.install(tag, commit)
             }
             fn put_back(&self) -> Result<(), String> {
                 Err("disk full".into())
@@ -2473,8 +2484,11 @@ mod tests {
         fn newer(&self) -> Result<Option<String>, String> {
             Ok((!self.applied.get()).then(|| "v2-alpha.999".into()))
         }
-        fn priority(&self, _: &str) -> Result<bool, String> {
-            Ok(self.priority.get())
+        fn priority(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(self
+                .priority
+                .get()
+                .then(|| Record::read(&self.new).unwrap().commit))
         }
         fn installed(&self) -> Option<(String, String)> {
             self.mac.installed()
@@ -2482,7 +2496,10 @@ mod tests {
         fn on_hold(&self) -> Option<Hold> {
             None
         }
-        fn install(&self, _: &str) -> Result<Option<String>, String> {
+        fn install(&self, _: &str, commit: Option<&str>) -> Result<Option<String>, String> {
+            if let Some(commit) = commit {
+                assert_eq!(Record::read(&self.new).unwrap().commit, commit);
+            }
             if let Live::Up(status) = self.live(&self.agent) {
                 self.cut.set(turns(&status).unwrap_or(0));
             }
@@ -2804,7 +2821,7 @@ mod tests {
             }
         };
         // This build opens it again: the rows v2-alpha.74 added are this machine's.
-        trial.install("v2-alpha.999").unwrap();
+        trial.install("v2-alpha.999", None).unwrap();
         trial.restart(&trial.agent).unwrap();
         assert!(up(&trial.new), "this build runs again");
         trial.use_it("forward");
