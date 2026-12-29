@@ -1,6 +1,6 @@
 use super::super::carry::*;
 use super::super::mail::{MAIL, Mail};
-use super::super::voice::{Line, TWILIO_ACCOUNT, VOICE};
+use super::super::voice::{Line, OPENAI_ACCOUNT, TWILIO_ACCOUNT, VOICE};
 use super::mail::Service;
 use super::voice::{ANSWER, Phones, both, line, number};
 use super::*;
@@ -228,6 +228,46 @@ fn a_phone_line_comes_with_the_speech_model_it_had() {
         let has = at.map_or("none", |at| job[at + 1].as_str());
         assert_eq!(has, model, "{job:?}");
     }
+}
+
+#[test]
+fn a_phone_line_already_here_keeps_its_own_speech_model() {
+    let old = Phones::new(vec![number(1, json!({}))]);
+    let listen = free();
+    let without = Line {
+        speech_model: Some("none"),
+        ..line(&listen)
+    };
+    assert_eq!(old.connect(&both(), &without).0, "done");
+    let mut here = Phones::new(vec![number(1, json!({}))]);
+    assert_eq!(here.connect(&both(), &line(&listen)).0, "done");
+    here.mac = here.mac.alone();
+    here.mac.needs_a_restart(2);
+    let (said, states) = here.mac.bring(&[&VOICE], &[old.mac.record(&VOICE)]);
+    assert_eq!(states, ["voice here"], "{said}");
+    let job = here.mac.job_of("voice");
+    assert!(job.contains(&"gpt-4o-mini-tts".into()), "{job:?}");
+}
+
+#[test]
+fn a_brought_line_whose_key_lost_its_speech_model_says_what_works() {
+    let old = Phones::new(vec![number(1, json!({}))]);
+    let listen = free();
+    assert_eq!(old.connect(&both(), &line(&listen)).0, "done");
+    let mut record = old.mac.record(&VOICE);
+    record["secrets"][OPENAI_ACCOUNT] = json!("sk-no-speech");
+    let mut new = Phones::new(vec![number(1, json!({"voice_url": ANSWER}))]);
+    new.mac = new.mac.alone();
+    new.mac.needs_a_restart(2);
+    let (said, states) = new.mac.bring(&[&VOICE], &[record]);
+    assert_eq!(states, ["voice needs_you"], "{said}");
+    assert!(said.contains("--bring"), "{said}");
+    assert!(
+        said.contains("--speech-model none --api-key-file"),
+        "{said}"
+    );
+    assert!(!said.contains("--speech-model gpt"), "{said}");
+    new.mac.untouched();
 }
 
 #[test]
