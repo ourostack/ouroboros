@@ -1173,6 +1173,15 @@ fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
 
 #[test]
 fn an_approval_answer_stopped_by_a_refusal_ends_there_though_its_attempt_then_stands_still() {
+    check_stopped_then_still(false);
+}
+
+#[test]
+fn an_approval_answer_whose_stop_could_not_be_settled_ends_there_too() {
+    check_stopped_then_still(true);
+}
+
+fn check_stopped_then_still(deferred: bool) {
     let kept: Arc<std::sync::OnceLock<ouro_arc::ArcStore>> = Arc::default();
     let store = kept.clone();
     let answer = "chat:chat-dm:decision";
@@ -1191,7 +1200,11 @@ fn an_approval_answer_stopped_by_a_refusal_ends_there_though_its_attempt_then_st
         },
         move |_, _| {
             let store = store.get().unwrap();
-            store.stop_refused_answer(answer, 1, &[]).unwrap();
+            if deferred {
+                store.defer_refused_answer(answer, 1, &[], 1).unwrap();
+            } else {
+                store.stop_refused_answer(answer, 1, &[]).unwrap();
+            }
             std::thread::sleep(T);
             TurnReply::RefusalUnconfirmed
         },
@@ -1199,6 +1212,7 @@ fn an_approval_answer_stopped_by_a_refusal_ends_there_though_its_attempt_then_st
     let rig = rig_with(runner, |config| {
         config.stall_ms = 200;
         config.max_turn_attempts = 1;
+        config.outage_replay.backoff_ms = vec![0];
     });
     kept.set(rig.store.clone()).ok().unwrap();
     let (client, rec) = connected(&rig, text_caps());
@@ -1206,6 +1220,11 @@ fn an_approval_answer_stopped_by_a_refusal_ends_there_though_its_attempt_then_st
     assert!(rig.host.wait_idle(T));
     client.send_inbound(&dm("decision", "1")).unwrap();
     assert!(rig.host.wait_idle(T));
+    wait_for("the answer to end", || {
+        rig.host.poll_outage_replays();
+        let turn = rig.store.turn_attempt(answer).unwrap().unwrap();
+        turn.status == TurnStatus::Completed
+    });
     let decision = rig.store.turn_attempt(answer).unwrap().unwrap();
     assert_eq!(
         (decision.status, decision.attempts),
