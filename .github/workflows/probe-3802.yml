@@ -20,7 +20,6 @@ jobs:
             tar xzf ./*.tar.gz
           done
           old=$(find "$RUNNER_TEMP/v2-2.0.30" -name ouro-v2 -type f)
-          new=$(find "$RUNNER_TEMP/v2-2.0.37" -name ouro-v2 -type f)
-          python3 "$GITHUB_WORKSPACE/trial/freeze.py" "$old" "$new"
+          python3 "$GITHUB_WORKSPACE/trial/rollback.py" "$old" v2-2.0.30 v2-2.0.37
       - if: always()
-        run: tail -n 40 /tmp/before.log /tmp/after.log || true
+        run: tail -n 40 /tmp/twice.log || true
