@@ -106,10 +106,11 @@ impl Carry {
             .sessions
             .extend(other.proof.sessions.iter().cloned());
         if let Some(report) = &other.report
-            && self
-                .report
-                .as_ref()
-                .is_none_or(|known| report.to_string() > known.to_string())
+            && self.report.as_ref().is_none_or(|known| {
+                let incoming = report.to_string();
+                let current = known.to_string();
+                incoming > current
+            })
         {
             self.report = Some(report.clone());
         }
@@ -1242,7 +1243,21 @@ pub(crate) fn ready(daemon: &Daemon, task: &ScheduledTask, now: u64) -> crate::R
                 .get(state.step - 1)
                 .is_some_and(|step| step["done"].is_null())
     };
-    Ok(open && !awaiting_approval(daemon, &arc, &ask, state.step, &state.proof.sessions, now)?)
+    if !open || awaiting_approval(daemon, &arc, &ask, state.step, &state.proof.sessions, now)? {
+        return Ok(false);
+    }
+    if state.step > 0
+        && covered(
+            daemon,
+            &arc,
+            &arc.list_scheduled_tasks()?,
+            &format!("{}#{}", state.ask, state.step),
+            now,
+        )?
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Cancel only work explicitly assigned to finished parts. A shared task still serving an open
@@ -1796,6 +1811,32 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    #[test]
+    fn a_new_resolver_holds_an_already_queued_turn_without_consuming_its_budget() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        scan(&w.daemon).unwrap();
+        let task = w.wakes().into_iter().find(|task| task.enabled).unwrap();
+        w.task("new-resolver", "active", Some(NOW + 1_000));
+        let scheduler = crate::heart::scheduler::BackgroundScheduler::new(
+            Arc::new(w.daemon),
+            Arc::new(crate::SyntheticModel),
+            Default::default(),
+        );
+        let held = scheduler.tick();
+        assert!(held.tasks_ran.is_empty(), "{:?}", held.tasks_ran);
+        assert!(held.errors.is_empty(), "{:?}", held.errors);
+        let record = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
+        assert_eq!(record.body["round"], 1);
+        assert_eq!(record.body["unchanged"], 0);
+        assert!(record.body["ended"].as_array().unwrap().is_empty());
+        assert_eq!(record.body["task"], task.id);
+        w.arc.cancel_scheduled_task("new-resolver").unwrap();
+        let continued = scheduler.tick();
+        assert_eq!(continued.tasks_ran, vec![task.id]);
+        assert!(continued.errors.is_empty(), "{:?}", continued.errors);
     }
 
     #[test]
