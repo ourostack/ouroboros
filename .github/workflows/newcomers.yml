@@ -1,0 +1,37 @@
+name: five made-up newcomers
+# For #4134. Nobody real takes part: a live model plays each newcomer, and Telegram is a stand-in on the machine.
+on: { push: { branches: ["probe/4134-newcomers"] } }
+permissions: { contents: read }
+jobs:
+  relay:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with: { sparse-checkout: newcomers, persist-credentials: false }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          bash newcomers/get.sh v2-2.0.43 "$PWD/dl"
+          python3 -m venv v; v/bin/pip -q install cryptography certifi; v/bin/python -u newcomers/relay_check.py dl/bin
+  newcomer:
+    needs: relay   # no agent starts with the live model until a cancelled token is shown to stay on the machine
+    name: "${{ matrix.who }}"
+    # max-parallel 2: moments.yml's limit, since six at once hit the model account's rate limit.
+    strategy: { fail-fast: false, max-parallel: 2, matrix: { who: [nora, priya, lena, walt] } }
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with: { sparse-checkout: newcomers, persist-credentials: false }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          bash newcomers/get.sh v2-2.0.43 "$HOME/dl"
+          mkdir -p "$HOME/.local/bin"; cp "$HOME"/dl/bin/* "$HOME/.local/bin/"
+          python3 -m venv v; v/bin/pip -q install cryptography certifi
+      - env: { OURO_REAL_SMOKE_SECRETS_JSON: "${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}" }
+        run: |
+          umask 077
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$RUNNER_TEMP/s.json"; unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$RUNNER_TEMP/s.json"
+      # A step of its own, so the secret isn't in the environment of anything an agent can see.
+      - run: v/bin/python -u newcomers/play.py "${{ matrix.who }}" "$RUNNER_TEMP/s.json"

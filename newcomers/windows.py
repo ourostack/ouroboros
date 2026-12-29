@@ -20,7 +20,10 @@ host = subprocess.run(["hostname"], capture_output=True, text=True).stdout.strip
 f = Path.home() / "walt.json"; f.write_text(json.dumps({"agentName": "Clover", "humanName": "Walt", "helpWith": "letters and appointments", "computer": host, "provider": "github-copilot", "model": MODEL, "credentials": {"githubToken": walts}}))
 run("--version"); made, _ = run("hatch", "--answers", str(f)); again, _ = run("hatch", "--answers", str(f)); f.unlink(); run("status", "--agent", "Clover")
 talk, words = run("run-turn", "--agent", "Clover", "--session", "walt", "--trust", "family", "--from", "Walt", "--message", "Hello, it's Walt. What did I say I want help with?")
-left = [str(p) for p in (Path.home() / "AgentBundles").rglob("*") if p.is_file() and p.stat().st_size < 1_000_000 and walts in p.read_text(errors="ignore")]
+def holds(p):
+    try: return p.is_file() and p.stat().st_size < 1_000_000 and walts.encode() in p.read_bytes()
+    except OSError: return False   # a socket, or a file the running agent has locked
+left = [str(p) for p in (Path.home() / "AgentBundles").rglob("*") if holds(p)]
 say("\nfiles in his agent's folder that hold the key in the clear:", left or "none"); run("down", "--agent", "Clover"); tg.stop()
 ok = not made and not again and not talk and ("letter" in words.lower() or "appointment" in words.lower())
 say("\nasked GitHub to cancel:", tg.cancelled or "nothing", "\nPASS" if ok else "\nFAIL"); sys.exit(not ok)

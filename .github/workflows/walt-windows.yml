@@ -9,7 +9,7 @@ jobs:
     defaults: { run: { shell: bash } }
     steps:
       - uses: actions/checkout@v6
-        with: { sparse-checkout: newcomers }
+        with: { sparse-checkout: newcomers, persist-credentials: false }
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
           bash newcomers/get.sh v2-2.0.43 "$PWD/dl"
