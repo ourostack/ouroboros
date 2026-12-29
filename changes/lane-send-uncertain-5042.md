@@ -1,0 +1,1 @@
+When a message times out on any sense, its result now says delivery is unconfirmed, that it may already have arrived, and to check before resending. A refusal still reports failure. Name an A2A chat in `peek_session` to check a late acknowledgment without sending again; if the sense has no saved acknowledgment, it stays unconfirmed.
