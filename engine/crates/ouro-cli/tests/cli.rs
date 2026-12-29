@@ -2207,6 +2207,7 @@ fn an_unreadable_database_is_replaced_by_the_newest_good_copy() {
     damaged[100..600].fill(0x5A);
     std::fs::write(&db, damaged).unwrap();
     assert!(!follow(&fix, "ouro-v2 backup --bundle"), "it is damaged");
+    assert!(fix.contains("move that copy's files out again"), "{fix}");
     move_database(&db, &dir.path().join("fourth"));
     std::fs::write(&db, main).unwrap();
     std::fs::write(db.with_file_name("ouro.db-wal"), wal).unwrap();
@@ -2216,7 +2217,7 @@ fn an_unreadable_database_is_replaced_by_the_newest_good_copy() {
 }
 
 #[test]
-fn up_tells_apart_a_newer_database_and_one_it_cannot_use() {
+fn up_keeps_a_newer_database_and_one_that_may_be_fine() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), "anthropic");
     let db = ouro_arc::bundle_db_path(&root);
@@ -2229,7 +2230,7 @@ fn up_tells_apart_a_newer_database_and_one_it_cannot_use() {
     };
     change("DROP TABLE turn_attempts;");
     let (_, fix) = failed_up(&root, &[]);
-    assert!(fix.contains("can't be used as it is"), "{fix}");
+    assert!(fix.contains("it may be fine"), "{fix}");
     change("PRAGMA user_version=999;");
     let (_, fix) = failed_up(&root, &[]);
     assert!(fix.contains("ouro-v2 update"), "{fix}");
