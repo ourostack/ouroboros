@@ -362,11 +362,13 @@ fn knowing(bundle: &Bundle, did: &str, url: &str) -> A2AConfig {
 
 /// An address that refuses connections now and is still free to listen on later. Systems hand out
 /// ports from 32768 (Linux) or 49152 (macOS, Windows) up, so no other test or outgoing connection
-/// is given this one meanwhile, as it could be one freed after asking for port 0.
+/// is given this one meanwhile, as it could be one freed after asking for port 0. Each process
+/// starts looking at its own place, as two checkouts can run this at once.
 fn quiet_addr() -> String {
-    let addr = |port: &u16| format!("127.0.0.1:{port}");
-    let free = |port: &u16| std::net::TcpListener::bind(addr(port)).is_ok();
-    addr(&(20_000..30_000).find(free).unwrap())
+    let start = std::process::id() % 10_000;
+    let mut addrs = (0..10_000).map(|i| format!("127.0.0.1:{}", 20_000 + (start + i) % 10_000));
+    let free = |addr: &String| std::net::TcpListener::bind(addr).is_ok();
+    addrs.find(free).unwrap()
 }
 
 fn url_of(sense: &A2ASense) -> String {
