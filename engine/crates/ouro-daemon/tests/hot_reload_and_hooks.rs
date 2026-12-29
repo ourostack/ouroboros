@@ -751,6 +751,8 @@ fn doctor_names_friend_files_that_claim_one_sender() {
     assert_eq!(named.len(), 2, "{found:?}");
     let severity = [&named[0]["severity"], &named[1]["severity"]];
     assert_eq!(severity, ["error", "warning"], "{found:?}");
+    let calls = named[1]["message"].as_str().unwrap();
+    assert!(calls.contains("the same voice id"), "{calls}");
     let says = named[0]["message"].as_str().unwrap();
     assert!(
         says.contains("friends/max.json") && says.contains("friends/noa.json"),

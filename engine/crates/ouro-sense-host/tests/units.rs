@@ -273,6 +273,13 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
             Trust::Stranger,
             Some("revoked"),
         ),
+        record("+15550100666", "voice_pstn", Trust::Family, None),
+        record(
+            "+15550100666",
+            "imessage-handle",
+            Trust::Family,
+            Some("revoked"),
+        ),
     ]);
     let binding = |sense: &str, transport: &str| {
         let family = TransportBinding {
@@ -348,6 +355,7 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
         "+15550100333",
         "+15550100444",
         "+15550100555",
+        "+15550100666",
     ] {
         assert_eq!(
             trust("voice", "voice_pstn", from, none(), false),

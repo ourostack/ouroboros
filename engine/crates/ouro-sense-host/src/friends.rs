@@ -191,6 +191,9 @@ pub fn sender_among(
 /// The channels whose names for an id [`ExternalId::matches`] knows, as well as a provider's own.
 const CHANNELS: [&str; 6] = ["teams", "imessage", "mail", "a2a", "telegram", "voice"];
 
+/// Where a caller's number is looked up.
+const CALLER: [&str; 3] = ["voice", "voice_pstn", "imessage"];
+
 /// The kinds of id with which `a` and `b` both claim one sender.
 pub fn shared_senders(a: &FriendRecord, b: &FriendRecord) -> BTreeSet<String> {
     let matches = |id: &ExternalId, channel: &str, other: &ExternalId| {
@@ -204,17 +207,13 @@ pub fn shared_senders(a: &FriendRecord, b: &FriendRecord) -> BTreeSet<String> {
             }
             let own = id.provider.as_str();
             for channel in CHANNELS.into_iter().chain([own]) {
-                // A caller is also looked up by the number they text from.
-                let as_well = match channel {
-                    "voice" => "imessage",
-                    "imessage" => "voice",
-                    same => same,
-                };
+                let calls = channel.starts_with("voice");
+                let also: &[&str] = if calls { &CALLER } else { &[] };
                 if matches(id, channel, id)
                     && (to.external_ids.iter())
-                        .any(|e| matches(e, channel, id) || matches(e, as_well, id))
+                        .any(|e| matches(e, channel, id) || also.iter().any(|c| matches(e, c, id)))
                 {
-                    kinds.insert(channel.to_string());
+                    kinds.insert(if calls { "voice" } else { channel }.to_string());
                 }
             }
         }
