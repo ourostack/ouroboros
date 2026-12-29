@@ -31,7 +31,7 @@ mod contract;
 use contract::live;
 use ouro_core::exec::{SystemBlock, SystemClock, collect_response};
 use ouro_core::telemetry::NullSink as NoTelemetry;
-use ouro_core::waiting::{LOOK_AGAIN, Wait, Waiting};
+use ouro_core::waiting::{LOOK_AGAIN, NOT_SENT, Wait, Waiting};
 use ouro_core::{
     CancelToken, ContentBlock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelResponse, ModelStream, StopReason, Trust,
@@ -207,6 +207,8 @@ struct State {
     /// The final reply that was held, and where in the history it belongs.
     held: Option<(usize, Vec<Message>, String)>,
     now: Option<Now>,
+    /// What it wrote beside its calls since, which the engine sends under the held reply.
+    added: Vec<String>,
     /// It asked to rest beside other calls. The engine runs those first, so the rest waits here.
     resting: bool,
     /// Every call it made, in order.
@@ -335,14 +337,23 @@ impl Watched {
     ) -> Result<ModelStream, ModelError> {
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
+        // The model sees the example's look and never the engine's.
+        let begins = |b: &ContentBlock, with: &str| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(with));
+        let last = request.messages.last();
+        let has = |with: &str| last.is_some_and(|m| m.content.iter().any(|b| begins(b, with)));
+        let (engine_looks, handed_back) = (has(LOOK_AGAIN), has(NOT_SENT));
+        let mut request = request.clone();
+        for message in &mut request.messages {
+            message.content.retain(|b| !begins(b, LOOK_AGAIN));
+        }
+        let request = &request;
         if let Some((at, extra, reply)) = state.held.clone() {
-            let engine_looks = |m: &Message| m.text().contains(LOOK_AGAIN);
-            if request.messages.last().is_some_and(engine_looks) {
+            if engine_looks && !handed_back {
                 let nothing = vec![ContentBlock::text(ouro_core::SILENT_REPLY)];
                 return Ok(stream(nothing, StopReason::EndTurn));
             }
             if state.resting {
-                return Ok(last_word("", &reply));
+                return Ok(state.last_word("", &reply));
             }
             let mut request = request.clone();
             let at = at.min(request.messages.len());
@@ -351,8 +362,6 @@ impl Watched {
             return Ok(state.after_held(r, &reply));
         }
         let wrote = !self.chat.sent.lock().unwrap().here.is_empty();
-        let last = request.messages.last().map(Message::text);
-        let handed_back = last.is_some_and(|t| t == ouro_core::waiting::NOT_SENT);
         let r = if state.resting {
             // The calls beside the rest have run: this is where the turn would have ended.
             None
@@ -423,12 +432,22 @@ impl State {
         let others = before_rest(&r);
         self.resting = others.is_some();
         if others.is_none() && (calls(&r).is_empty() || rests(&r)) {
-            return last_word(&r.text(), reply);
+            return self.last_word(&r.text(), reply);
+        }
+        if !reply.is_empty() && !quiet(&r.text()) {
+            self.added.push(r.text());
         }
         let stop = r.stop.clone();
         let blocks = others.unwrap_or(r.blocks).into_iter();
         let used = blocks.filter(|b| !matches!(b, ContentBlock::Text { .. }));
         stream(used.collect(), stop)
+    }
+
+    /// Ends the turn with the held `reply`, what was written beside calls since, and `added`.
+    fn last_word(&self, added: &str, reply: &str) -> ModelStream {
+        let beside = self.added.iter().map(String::as_str);
+        let said: Vec<_> = beside.chain([added]).filter(|t| !quiet(t)).collect();
+        last_word(&said.join("\n\n"), reply)
     }
 }
 
@@ -629,8 +648,11 @@ fn play(
     let mut sent = chat.sent.lock().unwrap().clone();
     // The held reply always goes out, also when the second look wrote with send_message.
     let held = state.held.take().map(|(_, _, reply)| reply);
-    let held = held.filter(|r| !r.is_empty() && !sent.here.iter().any(|s| s.contains(r.as_str())));
-    sent.here.splice(0..0, held);
+    let theirs = held.into_iter().chain(std::mem::take(&mut state.added));
+    let unsent: Vec<_> = theirs
+        .filter(|r| !r.is_empty() && !sent.here.iter().any(|s| s.contains(r.as_str())))
+        .collect();
+    sent.here.splice(0..0, unsent);
     Ok(Played {
         now,
         sent,
