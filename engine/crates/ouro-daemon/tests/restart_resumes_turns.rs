@@ -3260,7 +3260,7 @@ impl OutageWorld {
     }
 }
 
-fn say(server: &ControlServer, session: &str, key: &str, text: &str) -> Result<Value, String> {
+fn post(server: &ControlServer, session: &str, key: &str, text: &str) -> Result<Value, String> {
     let body = json!({"message": text, "inbound_key": key, "transport": "mcp"});
     server.client().post_message(session, &body)
 }
@@ -3275,13 +3275,13 @@ fn a_senders_next_message_brings_along_those_that_failed_and_nobody_is_woken_for
         ("permit", "Please renew the parking permit."),
         ("disk-2", "The disk is 91% full."),
     ] {
-        assert!(say(&server, "disk-watch", key, text).is_err());
+        assert!(post(&server, "disk-watch", key, text).is_err());
     }
-    assert!(say(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
+    assert!(post(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
     assert_eq!(world.wakes().len(), 1, "one wake for all of them");
 
     world.model.up.store(true, Ordering::SeqCst);
-    say(&server, "disk-watch", "disk-3", "The disk is 95% full.").unwrap();
+    post(&server, "disk-watch", "disk-3", "The disk is 95% full.").unwrap();
     let answered = world.answered();
     assert_eq!(answered.len(), 1);
     // The permit is another matter, so the agent has to see it as well.
@@ -3292,9 +3292,9 @@ fn a_senders_next_message_brings_along_those_that_failed_and_nobody_is_woken_for
     for key in ["disk-1", "permit", "disk-2"] {
         assert_eq!(world.status(key), TurnStatus::Abandoned, "{key}");
     }
-    say(&server, "disk-watch", "disk-4", "The disk is fine again.").unwrap();
+    post(&server, "disk-watch", "disk-4", "The disk is fine again.").unwrap();
     assert!(!world.answered()[1].contains("parking permit"), "told once");
-    say(&server, "guests", "guests-2", "Five people come on Friday.").unwrap();
+    post(&server, "guests", "guests-2", "Five people come on Friday.").unwrap();
 
     world.wait_and_tick();
     assert_eq!(world.answered().len(), 3, "{:?}", world.answered());
@@ -3308,7 +3308,7 @@ fn a_failed_message_nobody_sent_again_wakes_the_agent_once_the_model_is_back() {
         let root = bundle(dir.path());
         let mut world = OutageWorld::new(&root);
         let server = world.server();
-        assert!(say(&server, "desk", "permit", "Please renew the permit.").is_err());
+        assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
         drop(server);
         // An earlier process left this one, so a restart would tell of it.
         cut_off(&world.store, "desk", "older", 1, false);
@@ -3345,10 +3345,10 @@ fn what_doctor_could_not_tell_wakes_nobody() {
     let world = OutageWorld::new(&bundle(dir.path()));
     let server = world.server();
     let doctor = "mcp:local:doctor";
-    assert!(say(&server, doctor, "doctor-1", "The vault is locked.").is_err());
+    assert!(post(&server, doctor, "doctor-1", "The vault is locked.").is_err());
     assert!(world.wakes().is_empty());
     world.model.up.store(true, Ordering::SeqCst);
-    say(&server, doctor, "doctor-2", "The mail sense is down.").unwrap();
+    post(&server, doctor, "doctor-2", "The mail sense is down.").unwrap();
     assert!(world.answered()[0].contains("The vault is locked."));
 }
 
@@ -3358,10 +3358,10 @@ fn a_message_that_fails_by_itself_or_is_too_long_stays_out_of_the_next_and_is_to
     let world = OutageWorld::new(&bundle(dir.path()));
     let server = world.server();
     let long = "Tide table. ".repeat(1_000);
-    assert!(say(&server, "desk", "long", &long).is_err());
+    assert!(post(&server, "desk", "long", &long).is_err());
     world.model.up.store(true, Ordering::SeqCst);
-    assert!(say(&server, "desk", "bad", "POISON").is_err());
-    say(&server, "desk", "next", "What time is high tide?").unwrap();
+    assert!(post(&server, "desk", "bad", "POISON").is_err());
+    post(&server, "desk", "next", "What time is high tide?").unwrap();
     assert!(!world.answered()[0].contains("Tide table"));
     world.wait_and_tick();
     let answered = world.answered();
@@ -3374,7 +3374,7 @@ fn a_message_the_wake_is_telling_of_is_not_shown_again_to_its_senders_next_turn(
     let dir = tempfile::tempdir().unwrap();
     let world = OutageWorld::new(&bundle(dir.path()));
     let server = world.server();
-    assert!(say(&server, "desk", "permit", "Please renew the permit.").is_err());
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
     world.model.up.store(true, Ordering::SeqCst);
     world.model.held.store(true, Ordering::SeqCst);
     std::thread::scope(|s| {
@@ -3384,7 +3384,7 @@ fn a_message_the_wake_is_telling_of_is_not_shown_again_to_its_senders_next_turn(
             assert!(Instant::now() < give_up);
             std::thread::sleep(Duration::from_millis(5));
         }
-        say(&server, "desk", "lunch", "What is for lunch?").unwrap();
+        post(&server, "desk", "lunch", "What is for lunch?").unwrap();
         world.model.go.store(true, Ordering::SeqCst);
     });
     let answered = world.answered();
@@ -3399,7 +3399,7 @@ fn a_message_sent_under_one_key_until_it_is_given_up_is_told_once() {
     let world = OutageWorld::new(&bundle(dir.path()));
     let server = world.server();
     for _ in 0..3 {
-        assert!(say(&server, "desk", "permit", "Please renew the permit.").is_err());
+        assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
     }
     assert_eq!(world.status("permit"), TurnStatus::Abandoned);
     let told = told(&world.store);
@@ -3421,12 +3421,12 @@ fn the_same_message_sent_again_settles_the_one_that_failed_however_long_or_why()
     let world = OutageWorld::new(&bundle(dir.path()));
     let server = world.server();
     let long = "Tide table. ".repeat(1_000);
-    assert!(say(&server, "desk", "long-1", &long).is_err());
+    assert!(post(&server, "desk", "long-1", &long).is_err());
     world.model.up.store(true, Ordering::SeqCst);
     world.model.broken.store(true, Ordering::SeqCst);
-    assert!(say(&server, "desk", "long-2", &long).is_err());
+    assert!(post(&server, "desk", "long-2", &long).is_err());
     world.model.broken.store(false, Ordering::SeqCst);
-    say(&server, "desk", "long-3", &long).unwrap();
+    post(&server, "desk", "long-3", &long).unwrap();
     assert!(world.answered()[0].contains("It said the same as the new message."));
     world.wait_and_tick();
     assert_eq!(world.answered().len(), 1, "nothing is left to wake for");
@@ -3437,7 +3437,7 @@ fn the_wake_keeps_trying_when_it_fails_for_another_reason_than_an_outage() {
     let dir = tempfile::tempdir().unwrap();
     let world = OutageWorld::new(&bundle(dir.path()));
     let server = world.server();
-    assert!(say(&server, "desk", "permit", "Please renew the permit.").is_err());
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
     world.model.up.store(true, Ordering::SeqCst);
     world.model.broken.store(true, Ordering::SeqCst);
     for _ in 0..5 {
@@ -3456,7 +3456,7 @@ fn a_list_the_model_refused_is_not_put_to_it_again_with_what_failed_since() {
     let dir = tempfile::tempdir().unwrap();
     let world = OutageWorld::new(&bundle(dir.path()));
     let server = world.server();
-    assert!(say(&server, "desk", "TOUCHY-1", "Please renew the permit.").is_err());
+    assert!(post(&server, "desk", "TOUCHY-1", "Please renew the permit.").is_err());
     world.model.up.store(true, Ordering::SeqCst);
     world.wait_and_tick();
     let lists = || {
@@ -3467,7 +3467,7 @@ fn a_list_the_model_refused_is_not_put_to_it_again_with_what_failed_since() {
     let asked = lists().len();
     assert!(asked > 0 && world.wakes()[0].status == "completed");
     world.model.up.store(false, Ordering::SeqCst);
-    assert!(say(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
+    assert!(post(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
     world.model.up.store(true, Ordering::SeqCst);
     world.wait_and_tick();
     let answered = lists();
@@ -3493,7 +3493,7 @@ fn more_failed_messages_than_one_list_takes_are_told_over_several_wakes() {
         world.store.begin_turn(&key, 9, 1).unwrap();
         world.store.fail_turn(&key, "no route", 3).unwrap();
     }
-    assert!(say(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
+    assert!(post(&server, "guests", "guests-1", "Four people come on Friday.").is_err());
     world.model.up.store(true, Ordering::SeqCst);
     world.wait_and_tick();
     world.wait_and_tick();
