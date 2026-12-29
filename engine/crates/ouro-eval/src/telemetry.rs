@@ -171,7 +171,7 @@ impl HealingAction {
 
 /// The doctor codes the runtime self-healing checks raise at `Warning`, and the signature each
 /// counts under.
-const RUNTIME_SIGNATURES: [(&str, FailureDomain, Option<&str>); 12] = [
+const RUNTIME_SIGNATURES: [(&str, FailureDomain, Option<&str>); 13] = [
     (codes::TURN_STUCK, FailureDomain::Turn, None),
     (codes::OUTBOUND_SEND_UNRESOLVED, FailureDomain::Sense, None),
     (codes::HABIT_FAILING_REPEATEDLY, FailureDomain::Habit, None),
@@ -516,6 +516,7 @@ mod tests {
                 "heal:sense:imessage_webhook_rejected:imessage",
                 "heal:sense:imessage_send_failing:imessage",
                 "heal:sense:daemon_not_running",
+                "heal:sense:daemon_not_answering",
                 "heal:sense:sense_paused",
                 "heal:sense:sense_disconnected",
                 "heal:sense:sense_reports_error",

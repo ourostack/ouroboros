@@ -133,7 +133,7 @@ While the daemon opens the store, `ouro-v2 status --json` reports `data.status: 
 
 After `up` reports a sense socket, `status --json` keeps that path in `data.sense_socket` while the daemon runs. `data.daemon_addr` means the daemon answered. If it stops answering, the CLI reports local counts with `data.status: "not_answering"`, `data.ready: false` and `data.daemon_silent`. The socket path alone does not mean the daemon is ready.
 
-`doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. When the daemon runs but is too slow to give its status, the line is `unproven` and names no fix. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
+`doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. When the daemon runs but is too slow to give its status, the line is `unproven` and names no fix, unless the daemon did name a build that is off main. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
 
 `data.on_main` in `--version --json` reports ancestry at build time. It is `null` when Git history cannot answer. Use `ouro-v2 doctor --probe` to compare with main today.
 

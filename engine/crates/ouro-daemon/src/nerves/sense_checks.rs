@@ -147,6 +147,8 @@ impl SenseVerdict {
             "call_ended_replies": a.call_ended_replies,
             "latest_turn": a.latest_turn,
             "runs_on": self.runs_on,
+            // An earlier fault has not cleared when nothing could be asked about it.
+            "unread": self.problem.as_ref().is_some_and(|p| p.code == codes::DAEMON_NOT_ANSWERING),
         })
     }
 
@@ -278,7 +280,9 @@ fn verdict(
             "the daemon is running but didn't answer in time, so whether this sense works isn't known"
                 .into(),
             codes::DAEMON_NOT_ANSWERING,
-            "run `ouro-v2 doctor` again in a few minutes: a busy machine's daemon answers late, and the minder (`ouro-v2 mind`) starts one that stays silent again".into(),
+            format!(
+                "run `ouro-v2 doctor` again in a few minutes: a busy machine's daemon answers late. Only if it still doesn't answer and the machine isn't busy, run {restart}, which cuts off any reply it is writing"
+            ),
             RepairActor::AgentRunnable,
         );
     }
@@ -1215,9 +1219,17 @@ mod tests {
         );
 
         for v in check(Some(&json!({"daemon_silent": true}))) {
+            assert_eq!(
+                v.to_json()["unread"],
+                true,
+                "an earlier fault has not cleared"
+            );
             let slow = v.problem.unwrap();
             assert_eq!(slow.code, codes::DAEMON_NOT_ANSWERING);
-            assert!(!slow.fix.contains("restart"), "{}", slow.fix);
+            // One that hangs has a way out, after a second look.
+            let (look, restart) = slow.fix.split_once("Only if").unwrap();
+            assert!(look.contains("again in a few minutes"), "{}", slow.fix);
+            assert!(restart.contains("ouro-v2 restart"), "{}", slow.fix);
         }
 
         let paused = check(Some(&live(json!([]), true)));
