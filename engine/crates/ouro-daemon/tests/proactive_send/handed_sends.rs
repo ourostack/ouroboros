@@ -548,6 +548,15 @@ fn an_answered_clean_start_after_the_last_attempt_keeps_the_send() {
 /// Another attempt has the turn, so the one left behind settles nothing when it comes back.
 #[test]
 fn an_approval_left_behind_leaves_a_waiting_send_to_the_attempt_in_its_place() {
+    check_approval_left_behind(false);
+}
+
+#[test]
+fn an_approval_left_behind_and_then_refused_refuses_nothing() {
+    check_approval_left_behind(true);
+}
+
+fn check_approval_left_behind(refused: bool) {
     let (world, clock) = World::at_send_time();
     let mut request = TurnRequest::new(CHAT, "Book a table");
     request.inbound_key = Some(world.next_key("booking"));
@@ -571,12 +580,21 @@ fn an_approval_left_behind_leaves_a_waiting_send_to_the_attempt_in_its_place() {
     let late = ScriptedModel::new(Box::new(move |_, _| {
         assert!(!send(&daemon));
         left.abandon();
+        if refused {
+            return Err(ModelError::Refused("safety".into()));
+        }
         Ok(reply(0))
     }));
     let ended = world
         .daemon
         .resume_with_cancel(&request, &answer, &late, cancel);
-    assert_eq!(ended.unwrap().status, "cancelled");
+    if refused {
+        ended.unwrap_err();
+        let store = world.daemon.arc_store().unwrap();
+        assert_eq!(store.retired_refusal(&answer.checkpoint_id).unwrap(), None);
+    } else {
+        assert_eq!(ended.unwrap().status, "cancelled");
+    }
     assert_eq!(waiting(&world), 1);
     clock.advance(60_000);
     let next = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
