@@ -479,14 +479,16 @@ impl View<'_> {
         let mut assigned = HashSet::new();
         for (task, words) in &live {
             let watch = watches.get(&task.id);
-            let kind = if watch.is_some() { "watch" } else { "task" };
-            let now = match task.status.as_str() {
-                "running" => "running ",
-                _ => "",
+            let who = match (watch, task.status.as_str()) {
+                _ if crate::heart::hand_off::is_job(&task.id) => "job",
+                (Some(_), "running") => "running watch",
+                (Some(_), _) => "watch",
+                (None, "running") => "running task",
+                (None, _) => "task",
             };
             let mut named_card = false;
             for key in monitors::assigned_steps(task) {
-                if let Some(id) = mark(key, format!("{now}{kind} {}", task.id)) {
+                if let Some(id) = mark(key, format!("{who} {}", task.id)) {
                     assigned.insert((&task.id, id));
                     named_card |= open.updated.contains_key(id);
                 }

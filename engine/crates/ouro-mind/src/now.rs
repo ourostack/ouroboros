@@ -190,7 +190,7 @@ impl Step {
             for by in &self.by {
                 if let Some(now) = by.strip_prefix("running ") {
                     running.push(now);
-                } else if by.starts_with("session ") {
+                } else if by.starts_with("session ") || by.starts_with("job ") {
                     running.push(by);
                 } else {
                     set.push(by.as_str());
@@ -208,7 +208,7 @@ impl Step {
                 line.push_str("Do what comes next and update the row");
             } else {
                 line.push_str(&format!(
-                    "Running on it: {}. Check that it does what comes next",
+                    "On it: {}. Check that it does what comes next",
                     clean(&running.join(", "))
                 ));
             }
@@ -928,7 +928,7 @@ mod tests {
         assert_eq!(
             step.detail(false).unwrap().trim(),
             "#1 trips/boat#ship: in progress; what this waited for has happened: a/tool#3 closed \
-             1h ago. Running on it: session Boat. Check that it does what comes next; still set: \
+             1h ago. On it: session Boat. Check that it does what comes next; still set: \
              task look"
         );
         step.by.clear();

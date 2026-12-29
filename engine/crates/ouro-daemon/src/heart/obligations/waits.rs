@@ -23,16 +23,36 @@ const FILE: &str = "state/waits.json";
 
 /// One wait: a reference, a commit's release or a day. Its repository has to be named in full.
 const WAIT: &str = r"(?:(?:https://github\.com/[\w-]+/[\w.-]+/(?:pull|issues)/\d+|[\w-]+/[\w.-]+(?:#\d+|@[0-9a-f]{7,40}))(?: to (?:close|merge|land|be (?:closed|merged)|be released(?: in [\w./-]*[\w*])?))?|\d{4}-\d\d-\d\d)";
-static SAYS: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bwait(?:s|ing) for\b"));
-/// What comes before `waits for` when it isn't waiting.
+const FOR: &str = r"(?:wait(?:s|ing)? (?:for|on|until|till)|await(?:s|ing)?)";
+static SAYS: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r"(?i)\b{FOR}\b")));
+/// What comes right before it when nothing is waiting.
 static NOT: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(r"(?i)(?:\b(?:no longer|not|never|stopped|was|were|had been|done|finished)|n['’]t)\s+$")
+    pattern(
+        r"(?i)(?:\b(?:no longer|was|were|had been|had to|no need to)|(?:\b(?:no longer|not|never)|n['’]t) (?:has|have|needs?) to|(?:\b(?:not|never)|n['’]t)(?: yet)?(?: been)?) $",
+    )
 });
-/// The whole clause, so that `waits for a/b#12's tests` stays in words.
+/// All that may come before it in its sentence for it to be waiting now. After anything else, as in
+/// `nobody has to wait for` or `merged without waiting for`, only the agent can tell.
+static NOW: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"(?i)(?:^|[.;] |\()(?:(?:and|then|it|this|still|now|also|is|has been|must|has to|needs to) )*$",
+    )
+});
+/// The waits, and whatever is said after them.
 static WAITS: LazyLock<Regex> = LazyLock::new(|| {
     pattern(&format!(
-        r"(?i)^wait(?:s|ing) for (?P<all>{WAIT}(?:(?:, and |, | and ){WAIT})*)(?:$|\.$|\. |[;)]|,? (?:and )?then )"
+        r"(?i)^{FOR} (?P<all>{WAIT}(?:(?:, and |, | and ){WAIT})*)(?P<after>.*)$"
     ))
+});
+/// All that may come after them: nothing, or a few words on whom to tell. Anything else may be more
+/// of the wait, as in `to merge, then release` or `to merge. Needs Sam's ok`.
+static LAST: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"(?i)^(?:\.?\)?\.?|[;,]? (?:and )?(?:then )?(?:tell|ask)(?P<whom>(?: [\p{L}'’-]+){1,3})\.?)$",
+    )
+});
+static MORE: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(r"(?i)\b(?:once|when|after|until|till|if|unless|and|or|but|needs?|waits?)\b")
 });
 static EACH: LazyLock<Regex> = LazyLock::new(|| pattern(&format!("(?i){WAIT}")));
 static PARTS: LazyLock<Regex> = LazyLock::new(|| {
@@ -105,14 +125,20 @@ enum Says {
 
 fn waits(evidence: &str) -> Says {
     let evidence = evidence.replace('`', "");
+    let evidence = evidence.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut these = BTreeSet::new();
     for at in SAYS.find_iter(&evidence).map(|m| m.start()) {
-        if NOT.is_match(&evidence[..at]) {
+        let (before, from) = evidence.split_at(at);
+        if NOT.is_match(before) {
             continue;
         }
-        let Some(clause) = WAITS.captures(&evidence[at..]) else {
+        let Some(clause) = WAITS.captures(from).filter(|_| NOW.is_match(before)) else {
             return Says::Words;
         };
+        let last = LAST.captures(&clause["after"]);
+        if !last.is_some_and(|c| c.name("whom").is_none_or(|w| !MORE.is_match(w.as_str()))) {
+            return Says::Words;
+        }
         // `a/b#1 and a/b#2 to merge` waits for both to merge.
         let mut ending = "";
         let each: Vec<&str> = EACH.find_iter(&clause["all"]).map(|m| m.as_str()).collect();
@@ -683,10 +709,108 @@ mod tests {
             ),
             ("waits for a/tool@abcdef1", Some(RowWait::Words)),
             ("has been waiting for a/tool#1", left("a/tool#1 to close")),
+            // Only the first part of each has happened.
+            (
+                "waits for a/tool#6 to merge, then to be released in v*",
+                Some(RowWait::Words),
+            ),
+            (
+                "waits for a/tool#3, then for a/tool#6 to be released",
+                Some(RowWait::Words),
+            ),
+            ("waits for a/tool#3; and a/tool#1", Some(RowWait::Words)),
+            ("waits for a/tool#3; and Sam's answer", Some(RowWait::Words)),
+            (
+                "waits for a/tool#6 to merge and then be released in v*",
+                Some(RowWait::Words),
+            ),
+            (
+                "waits for a/tool#6 to merge, then the release",
+                Some(RowWait::Words),
+            ),
+            (
+                "waits for a/tool#6 to merge. Then to be released",
+                Some(RowWait::Words),
+            ),
+            (
+                "waits for a/tool#3; also needs Sam's ok",
+                Some(RowWait::Words),
+            ),
+            (
+                "waits for a/tool#3, then Sam's answer",
+                Some(RowWait::Words),
+            ),
+            // What comes next isn't part of the wait.
+            (
+                "waits for a/tool#3; and tell Sam",
+                over("a/tool#3 closed 10h ago"),
+            ),
+            ("(waits for a/tool#3)", over("a/tool#3 closed 10h ago")),
+            (
+                "waits for a/tool#3, then tell Sam",
+                over("a/tool#3 closed 10h ago"),
+            ),
+            (
+                "waits for a/tool#3; and then tell Sam",
+                over("a/tool#3 closed 10h ago"),
+            ),
+            // The same wait in other words.
+            ("waits on a/tool#3", over("a/tool#3 closed 10h ago")),
+            ("wait  for a/tool#3", over("a/tool#3 closed 10h ago")),
+            ("awaiting a/tool#1", left("a/tool#1 to close")),
+            ("Fixed; await a/tool#1", left("a/tool#1 to close")),
+            ("must wait for a/tool#1", left("a/tool#1 to close")),
+            ("it has to wait for a/tool#1", left("a/tool#1 to close")),
+            ("isn't just waiting for a/tool#3", Some(RowWait::Words)),
+            ("waits until 2026-12-28", left("2026-12-28")),
+            ("waits until a/tool#3 closes", Some(RowWait::Words)),
+            ("Code done waiting for a/tool#3", Some(RowWait::Words)),
+            ("not done waiting for a/tool#3", Some(RowWait::Words)),
+            ("hasn't stopped waiting for a/tool#3", Some(RowWait::Words)),
+            // More of the wait may be left.
+            (
+                "waits for a/tool#6 to merge, then release in v*",
+                Some(RowWait::Words),
+            ),
+            (
+                "waits for a/tool#3; release not out yet",
+                Some(RowWait::Words),
+            ),
+            ("waits for a/tool#3; review from Sam", Some(RowWait::Words)),
+            (
+                "waits for a/tool#3. Needs Sam's ok as well",
+                Some(RowWait::Words),
+            ),
+            ("(waits for a/tool#3), then a/tool#1", Some(RowWait::Words)),
+            (
+                "waits for a/tool#3, then tell Sam once released",
+                Some(RowWait::Words),
+            ),
+            // It may be waiting, or not.
+            ("I'll wait for a/tool#3", Some(RowWait::Words)),
+            ("the plan is to wait for a/tool#3", Some(RowWait::Words)),
+            ("tests wait for a/tool#3", Some(RowWait::Words)),
+            ("nothing needs to wait for a/tool#3", Some(RowWait::Words)),
+            ("nobody has to wait for a/tool#3", Some(RowWait::Words)),
+            (
+                "doesn't really need to wait for a/tool#3",
+                Some(RowWait::Words),
+            ),
+            ("had to stop and wait for a/tool#3", Some(RowWait::Words)),
+            ("isn't currently waiting for a/tool#3", Some(RowWait::Words)),
+            ("merged without waiting for a/tool#3", Some(RowWait::Words)),
+            ("was still waiting for a/tool#3", Some(RowWait::Words)),
             // Nothing here is waiting.
             ("had been waiting for a/tool#3", None),
             ("no longer waits for a/tool#3", None),
             ("isn't waiting for a/tool#3", None),
+            ("hasn't been waiting for a/tool#3", None),
+            ("hasn't yet been waiting for a/tool#3", None),
+            ("no need to wait for a/tool#1", None),
+            ("doesn't have to wait for a/tool#1", None),
+            ("no longer has to wait for a/tool#1", None),
+            ("had to wait for a/tool#1, then shipped", None),
+            ("has not been waiting for a/tool#3", None),
             ("a/tool#3 merged on 2026-12-20", None),
         ] {
             assert_eq!(stands(evidence), is, "{evidence}");
