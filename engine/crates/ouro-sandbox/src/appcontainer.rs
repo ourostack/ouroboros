@@ -90,9 +90,7 @@ impl RegistryRead {
                 for i in 0..n_caps {
                     drop(Local(*caps.add(i as usize)));
                 }
-                return Err(io::Error::other(
-                    "expected one Windows named capability",
-                ));
+                return Err(io::Error::other("expected one Windows named capability"));
             }
             Ok(Self(Local(*caps)))
         }
@@ -179,9 +177,7 @@ impl Bundle {
     pub(super) fn open(root: &Path, change: bool) -> io::Result<Self> {
         let path = real_directory(root)?;
         if path.extension().is_none_or(|s| s != "ouro") || !path.join("agent.json").is_file() {
-            return Err(io::Error::other(
-                "expected a real .ouro bundle with agent.json",
-            ));
+            return Err(io::Error::other("expected a real .ouro bundle with agent.json"));
         }
         let file = File::options()
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | if change { WRITE_DAC } else { 0 })
@@ -454,8 +450,7 @@ impl Bundle {
             };
             let revision = u32::from((*acl).AclRevision);
             let extra = if add {
-                std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart)
-                    + GetLengthSid(identity) as usize
+                std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart) + GetLengthSid(identity) as usize
             } else {
                 0
             };
@@ -487,11 +482,7 @@ impl Bundle {
                 SECURITY_DESCRIPTOR_REVISION,
             ))?;
             let (mut control, mut revision) = (0, 0);
-            check(GetSecurityDescriptorControl(
-                sd,
-                &mut control,
-                &mut revision,
-            ))?;
+            check(GetSecurityDescriptorControl(sd, &mut control, &mut revision))?;
             check(SetSecurityDescriptorDacl(ptr, 1, new_acl, defaulted))?;
             // Preserve how NTFS treats every other entry, including inherited and
             // protected entries. A fresh descriptor otherwise resets that policy.

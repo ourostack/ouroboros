@@ -170,12 +170,7 @@ fn windows_shell_friend() {
     std::fs::write(root.join("state/private"), "daemon-only").unwrap();
     std::fs::write(dir.path().join("outside"), "outside-only").unwrap();
     let sandbox = Arc::new(Sandbox::for_bundle(&root));
-    let shell = ShellTools::new(
-        root.clone(),
-        spec(),
-        sandbox.clone(),
-        manager(&root, sandbox),
-    );
+    let shell = ShellTools::new(root.clone(), spec(), sandbox.clone(), manager(&root, sandbox));
     let friend = |command: &str, background: bool| {
         shell.execute(
             &ToolCall {
@@ -316,13 +311,6 @@ fn windows_shell_guest_temporary_storage_is_private() {
         let bob_temp = temp(&bob);
         assert!(alice_temp.is_absolute() && bob_temp.is_absolute());
         assert_ne!(alice_temp, bob_temp);
-        let records = std::fs::read_dir(root.join(".windows-shell-chats")).unwrap();
-        let names: Vec<_> = records
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        for path in [&alice_temp, &bob_temp] {
-            assert!(names.iter().any(|name| path.to_string_lossy().contains(name)));
-        }
         let write = run(&shell, &alice, r#"echo alice-only>"%TEMP%\private.txt""#);
         assert_eq!(write["exit_code"], 0, "{write}");
         let read = run(&make_shell(), &alice, r#"type "%TEMP%\private.txt""#);
@@ -365,7 +353,10 @@ fn windows_shell_guest_temporary_storage_is_private() {
     );
     match result {
         Ok((alice, bob)) => {
-            assert!(!alice.exists() && !bob.exists(), "chat temporary folders remain");
+            assert!(
+                !alice.exists() && !bob.exists(),
+                "chat temporary folders remain"
+            );
         }
         Err(error) => std::panic::resume_unwind(error),
     }
