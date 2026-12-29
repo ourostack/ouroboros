@@ -19,7 +19,7 @@ import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type Too
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
 import { APPROVAL_TERMINAL_TEXT, DIRECT_REPLY_DELIVERED, materializeApprovalTerminal } from "./session-events";
-import { digestApprovalToolDefinition } from "./tool-approval";
+import { digestApprovalToolDefinition, NO_ACTION_TAKEN } from "./tool-approval";
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval";
 import { getChannelCapabilities, channelToFacing, type Facing } from "@ouro.bot/friends"
 import type { AssistantMessageWithReasoning, ResponseItem } from "./streaming";
@@ -1066,13 +1066,18 @@ function messageContentText(content: unknown): string {
     .join("\n")
 }
 
-type HistoricalFailedEffect = { name: string; fingerprint: string }
+type HistoricalFailedEffect = { name: string; fingerprint: string; arguments: string }
 
 const LAPSED_APPROVAL_RESULTS = new Set([
   APPROVAL_TERMINAL_TEXT.expired,
   APPROVAL_TERMINAL_TEXT.drifted,
   APPROVAL_TERMINAL_TEXT.abandoned_before_attempt,
 ])
+
+/** Approved, or left waiting for approval, but the change itself was never tried. */
+function approvalEndedWithoutTrying(content: string): boolean {
+  return LAPSED_APPROVAL_RESULTS.has(content) || content.startsWith(NO_ACTION_TAKEN)
+}
 
 function toolResultIndicatesFailure(content: string): boolean {
   const normalized = content.trim().toLowerCase()
@@ -1133,6 +1138,19 @@ function effectFingerprint(name: string, rawArguments: string, selection: ToolSe
   return digestJson({ name, args })
 }
 
+/** Tools that speak to someone or end the turn: held back until an earlier failed change has run or another has. */
+const TELLS_OR_ENDS = new Set(["settle", "rest", "speak", "observe"])
+
+/** Why a call that does something else is not run while an earlier failed change is forced. */
+function becauseOfEarlierFailure(effects: HistoricalFailedEffect[]): string {
+  const failed = effects.map((effect) => `${effect.name} ${truncateToolArguments(effect.arguments)}`).join("; ")
+  return withCode(`a change failed earlier in this chat and has not succeeded since: ${failed}. Retry it exactly, or, if the person now wants something else, make that change now. The turn can end once a change has run.`, "earlier-change-failed")
+}
+
+function truncateToolArguments(raw: string): string {
+  return raw.length > 300 ? `${raw.slice(0, 297)}...` : raw
+}
+
 function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCompletionMessageParam[], selection: ToolSelection): HistoricalFailedEffect[] {
   const userRequests: Array<{ index: number; text: string }> = []
   for (let index = 0; index < messages.length; index += 1) {
@@ -1149,6 +1167,7 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
 
   const effectsByCallId = new Map<string, HistoricalFailedEffect>()
   const failedEffects = new Map<string, HistoricalFailedEffect>()
+  const failedBefore = new Set<string>()
   // Scan through the end: an effect the approval runtime already ran after the current request (the owner tapped
   // Approve) is resolved by its success. A failure after the current request never adds a new forced effect.
   for (let index = prior.index + 1; index < messages.length; index += 1) {
@@ -1158,7 +1177,7 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
       for (const call of message.tool_calls) {
         if (call.type !== "function" || !call.id || !call.function.name) continue
         const fingerprint = effectFingerprint(call.function.name, call.function.arguments, selection)
-        if (fingerprint) effectsByCallId.set(call.id, { name: call.function.name, fingerprint })
+        if (fingerprint) effectsByCallId.set(call.id, { name: call.function.name, fingerprint, arguments: call.function.arguments })
       }
       continue
     }
@@ -1170,10 +1189,16 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
     if (/ \(code: guardrail-blocked\)(?:$|\n\n\[step budget\])/.test(content)
       || content.startsWith('{"ok":false,"error":{"code":"routine_action_denied",')) continue
     if (toolResultIndicatesFailure(content)) {
-      if (index < current.index) failedEffects.set(effect.fingerprint, effect)
-    } else if (!LAPSED_APPROVAL_RESULTS.has(content)) {
+      if (index < current.index) {
+        failedEffects.set(effect.fingerprint, effect)
+        failedBefore.add(effect.fingerprint)
+      }
+    } else if (!approvalEndedWithoutTrying(content)) {
+      // A different change the owner approved or refused for the current request is what the same words meant this time.
+      if (index > current.index && !failedBefore.has(effect.fingerprint)) return []
       // A lapse leaves the earlier failure alone. A denial or a possible execution must end forced retries.
       failedEffects.delete(effect.fingerprint)
+      if (index < current.index) failedBefore.delete(effect.fingerprint)
     }
   }
   return [...failedEffects.values()]
@@ -2121,6 +2146,9 @@ async function runCountedTurn(
   const NO_TOOL_CALL_MAX_RETRIES = 2;
   let unresolvedHistoricalEffects: HistoricalFailedEffect[] = [];
   let historicalToolFailureRetries = 0;
+  // Set once a different call was refused while an earlier failed change was forced. From then on every tool is offered except
+  // those in TELLS_OR_ENDS, until a change succeeds or a different one runs: the same words can ask for something new.
+  let refusedAnotherChange = false;
   let providerIterations = 0;
   // Adaptive step budget: starts at the base, grows while tool calls make progress.
   let stepBudget = MAX_PROVIDER_ITERATIONS;
@@ -2137,6 +2165,21 @@ async function runCountedTurn(
   // A sole call's contract becomes advisory after two rejections. A batch must never
   // spend that allowance or treat another call as proof of an unmet prerequisite.
   const requiredDispatchRejectionCounts = new Map<string, number>();
+  /** Ends the turn when an earlier failed change never ran again: whatever the agent says, nobody may read it as done. */
+  const endWithoutConfirming = (toolNames: string[]): void => {
+    const blockedAnswer = "I stopped without confirming the change that failed earlier, so it may not be done."
+    emitNervesEvent({
+      level: "warn",
+      component: "engine",
+      event: "engine.historical_tool_failure_retry",
+      message: "unresolved historical effect exhausted deterministic tool-call retries; failing closed",
+      meta: { provider: providerRuntime.id, model: providerRuntime.model, toolNames, cap: NO_TOOL_CALL_MAX_RETRIES },
+    });
+    pushGenerated({ role: "assistant", content: blockedAnswer })
+    callbacks.onTextChunk(blockedAnswer)
+    completion = { answer: blockedAnswer, intent: "blocked" }
+    outcome = "blocked"
+  }
   const budgetExhausted = (): boolean => {
     if (providerIterations < stepBudget) return false
     if (progressedRecently() && stepBudget < stepBudgetCeiling) {
@@ -2392,6 +2435,7 @@ async function runCountedTurn(
     beforeHandler: () => callbacks.onToolDispatch?.(name),
   })
   unresolvedHistoricalEffects = historicalFailedEffectsForExactRepeatedRequest(messages, toolSelection)
+  const failedEarlier = new Set(unresolvedHistoricalEffects.map((effect) => effect.fingerprint))
 
   // Rebase provider-owned turn state from canonical messages at user-turn start.
   // This prevents stale provider caches from replaying prior-turn context.
@@ -2458,7 +2502,9 @@ async function runCountedTurn(
     const activeTools = stepReportIteration !== null
       ? candidateActiveTools.filter((tool) => tool.function.name === stepReportTool)
       : forcingHistoricalEffect
-      ? candidateActiveTools.filter((tool) => forcedHistoricalToolNames.has(tool.function.name))
+      ? candidateActiveTools.filter((tool) => refusedAnotherChange
+        ? !TELLS_OR_ENDS.has(tool.function.name)
+        : forcedHistoricalToolNames.has(tool.function.name))
       : candidateActiveTools
     const activeToolNames = new Set(activeTools.map((tool) => tool.function.name));
     const steeringFollowUps = options?.drainSteeringFollowUps?.() ?? [];
@@ -2765,8 +2811,16 @@ async function runCountedTurn(
         queueRequiredCorrection(msg, `settle was not delivered: its arguments did not parse (${result.settleFinalization.errorCode}). Call settle again with valid JSON arguments.`, "after an unparseable settle");
         continue;
       }
-      const settlingNow = result.toolCalls.length === 1 && (result.toolCalls[0].name === "settle" || result.toolCalls[0].name === "rest")
+      const settlingNow = result.toolCalls.length === 1 && (result.toolCalls[0].name === "settle" || result.toolCalls[0].name === "rest") && activeToolNames.has(result.toolCalls[0].name)
       if (stepReportIteration === null && result.toolCalls.length > 0 && !settlingNow && budgetExhausted()) {
+        if (forcingHistoricalEffect) {
+          streamCallbackBuffer?.discard()
+          callbacks.onClearText?.()
+          turnTally.stepBudgetExhausted()
+          endWithoutConfirming([...forcedHistoricalToolNames])
+          done = true
+          continue
+        }
         const wrapUpTool = candidateToolNames.has("settle") ? "settle" : candidateToolNames.has("rest") ? "rest" : null
         if (!wrapUpTool) {
           throw new Error(`provider iteration limit exhausted at response ${stepBudget} before tool execution`)
@@ -2820,18 +2874,7 @@ async function runCountedTurn(
           callbacks.onClearText?.();
           const retryableHistoricalTools = [...forcedHistoricalToolNames]
           if (historicalToolFailureRetries >= NO_TOOL_CALL_MAX_RETRIES) {
-            const blockedAnswer = "I stopped without confirming the change that failed earlier, so it may not be done."
-            emitNervesEvent({
-              level: "warn",
-              component: "engine",
-              event: "engine.historical_tool_failure_retry",
-              message: "unresolved historical effect exhausted deterministic tool-call retries; failing closed",
-              meta: { provider: providerRuntime.id, model: providerRuntime.model, toolNames: retryableHistoricalTools, cap: NO_TOOL_CALL_MAX_RETRIES },
-            });
-            pushGenerated({ role: "assistant", content: blockedAnswer })
-            callbacks.onTextChunk(blockedAnswer)
-            completion = { answer: blockedAnswer, intent: "blocked" }
-            outcome = "blocked"
+            endWithoutConfirming(retryableHistoricalTools)
             done = true
             continue
           }
@@ -2851,7 +2894,7 @@ async function runCountedTurn(
           });
           rejectAttempt(msg, [{
             role: "user",
-            content: `this exact request previously reached a tool that is advertised again now. Its unresolved historical effect is through ${retryableHistoricalTools.join(", ")}. Only that tool is available now. Read current state if needed, then retry the exact failed effect. Do not report completion until the effect succeeds.`,
+            content: `this exact request previously reached a tool that is advertised again now. Its unresolved historical effect is through ${retryableHistoricalTools.join(", ")}. Read current state if needed, then retry the exact failed effect. Do not report completion until the effect succeeds.`,
           }]);
           continue;
         }
@@ -2989,7 +3032,8 @@ async function runCountedTurn(
         const preCallMessages = structuredClone(messages.filter((message) => message.role !== "system"))
         // A held-back door called by name (find_tools's description lists every one) counts as found: it is checked
         // against its own schema, runs, and stays loaded. A step narrowed to one tool admits none.
-        const calledHeldBack = activeTools === candidateActiveTools
+        const admitsUnloaded = activeTools === candidateActiveTools || (stepReportIteration === null && refusedAnotherChange)
+        const calledHeldBack = admitsUnloaded
           ? deferralPool.filter((tool) => !activeToolNames.has(tool.function.name) && result.toolCalls.some((call) => call.name === tool.function.name))
           : []
         // Not advertised means not yet loaded, so each is new to the loaded list.
@@ -2997,7 +3041,7 @@ async function runCountedTurn(
         // A call to a missing server's tool waits for that server's next start, and runs if it brings the tool.
         const offeredNames = new Set([...activeToolNames, ...deferralPool.map((tool) => tool.function.name)])
         const missingServerFor = (name: string) => offeredNames.has(name) || resolveToolDefinition(name) ? undefined : toolServers.serverFor(name)
-        const lateNames = activeTools === candidateActiveTools ? result.toolCalls.map((call) => call.name).filter((name) => missingServerFor(name)) : []
+        const lateNames = admitsUnloaded ? result.toolCalls.map((call) => call.name).filter((name) => missingServerFor(name)) : []
         const calledLate: OpenAI.ChatCompletionFunctionTool[] = []
         if (lateNames.length > 0) {
           if (await toolServers.waitFor(lateNames, signal)) {
@@ -3014,6 +3058,12 @@ async function runCountedTurn(
         const callableToolNames = new Set(callableTools.map((tool) => tool.function.name))
         const validatedCalls = validateToolCallBatchAtProductionBoundary(result.toolCalls, callableTools)
         const refusals = new Map<ToolCallBoundaryCall, ToolRefusal>()
+        // A tool whose server is still starting counts as another change too: once refused, the next call to it waits for the server.
+        const refusedForEarlierFailure = new Set(forcingHistoricalEffect && stepReportIteration === null
+          ? result.toolCalls.filter(({ name }) => !callableToolNames.has(name)
+            && ([...candidateActiveTools, ...deferralPool].some((tool) => tool.function.name === name) || (!refusedAnotherChange && missingServerFor(name) !== undefined)))
+          : [])
+        if (refusedForEarlierFailure.size > 0) refusedAnotherChange = true
         const validCalls = validatedCalls.flatMap((entry) => {
           if (!("error" in entry)) return [entry]
           const { name, id } = entry.call
@@ -3022,7 +3072,9 @@ async function runCountedTurn(
             const missingServer = missingServerFor(name)
             refusals.set(entry.call, {
               reason: "profile_excluded",
-              text: missingServer
+              text: refusedForEarlierFailure.has(entry.call)
+                ? neverRan(becauseOfEarlierFailure(unresolvedHistoricalEffects))
+                : missingServer
                 ? withCode(`${toolServers.refusal(missingServer)}${note}`, "server-not-up")
                 : withCode(`rejected: this tool was not advertised for this channel; no handler was executed.${note}`, "unknown-tool"),
             })
@@ -3499,12 +3551,14 @@ async function runCountedTurn(
           const text = result.toolCalls.length === 1 ? rejection : `${rejection} Send this call on its own when you retry it.`
           refusals.set(entry.call, { reason: "dependency_rejected", text })
         }
+        let anotherChange = false
         for (const entry of validCalls) {
           if (refusals.has(entry.call)) continue
           const args = validatedCallArguments.get(entry.call)!
           const fingerprint = effectFingerprint(entry.call.name, entry.call.arguments, toolSelection)
-          if (forcingHistoricalEffect && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
-            refusals.set(entry.call, { reason: "inadmissible", text: "this turn is retrying an unresolved historical effect, and these mutation arguments do not match it. Read current state or retry the exact failed effect." })
+          if (forcingHistoricalEffect && !refusedAnotherChange && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
+            anotherChange = true
+            refusals.set(entry.call, { reason: "inadmissible", text: becauseOfEarlierFailure(unresolvedHistoricalEffects) })
           } else if (entry.call.name === "send_message" && args.friendId === "self" && !isPrivateRuntimeChannel && looksLikePrivateReturnRequest(latestUserMessageText(messages))) {
             refusals.set(entry.call, { reason: "inadmissible", text: "private-return requests must use ponder, not send_message(friendId=self). Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued." })
           } else if (entry.call.name !== "speak" && entry.call.name !== "ponder") {
@@ -3515,6 +3569,7 @@ async function runCountedTurn(
             }
           }
         }
+        if (anotherChange) refusedAnotherChange = true
         if (stopRefusedBatch()) continue
         const runsBesideRefusal = (call: ToolCallBoundaryCall): boolean =>
           !refusals.has(call) && independentRead(call.name, validatedCallArguments.get(call)!, toolSelection)
@@ -3966,6 +4021,7 @@ async function runCountedTurn(
               if (!requiredToolCallNames.includes(requiredName)) requiredToolCallNames.push(requiredName)
             }
           }
+          if (invoked && refusedAnotherChange && currentEffectFingerprint && !failedEarlier.has(currentEffectFingerprint)) unresolvedHistoricalEffects = []
           if (success && currentEffectFingerprint && !toolResultIndicatesFailure(toolResult)) {
             unresolvedHistoricalEffects = unresolvedHistoricalEffects.filter(
               (effect) => effect.fingerprint !== currentEffectFingerprint,
