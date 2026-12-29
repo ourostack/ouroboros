@@ -1,6 +1,6 @@
 name: Walt's agent on Windows, published build
 # For #4134. Walt is made up; the model is live, behind a relay, and his agent holds only a made-up token.
-on: { push: { branches: ["probe/4134-newcomers"] } }
+on: { push: { branches: ["probe/4134-newcomers"], paths: ["newcomers/windows.py"] } }
 permissions: { contents: read }
 jobs:
   walt:

@@ -90,8 +90,8 @@ pub use query::{
 };
 pub use retention::{HistoryCompaction, history_writer, scheduled_history, session_file_stem};
 pub use runtime::{
-    FencedHistoryCommit, NoticeDecision, NoticePolicy, OutboundHistoryCommit, SessionHistoryTail,
-    StoredSessionHistory,
+    ChatNote, FencedHistoryCommit, NoticeDecision, NoticePolicy, OutboundHistoryCommit,
+    SessionHistoryTail, StoredSessionHistory,
 };
 pub use schedule::{
     ClaimedScheduledTask, CronExpr, HabitDue, HabitReceipt, ScheduleExpr, ScheduledTask,

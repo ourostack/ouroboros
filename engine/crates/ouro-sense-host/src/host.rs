@@ -772,9 +772,6 @@ struct Inner {
     alerts: Mutex<Vec<Alert>>,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
-    /// Answers that never reached their conversation, by `{transport}:{conversation_id}`: the
-    /// agent reads them at the top of its next turn there.
-    undelivered: Mutex<HashMap<String, Vec<(String, String)>>>,
 }
 
 #[derive(Clone)]
@@ -1043,7 +1040,6 @@ impl Host {
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
                 replays: Replays::new(),
-                undelivered: Mutex::new(HashMap::new()),
             }),
         };
         host.restore_decisions();
@@ -1746,10 +1742,8 @@ impl Host {
                  they write shows that they don't have it, tell them then.]",
                 clip(handed.text, RECOVERY_SEND_CHARS)
             );
-            lock(&self.inner.undelivered)
-                .entry(conv_key(&job.params.transport, conversation_id))
-                .or_default()
-                .push((job.key.clone(), note));
+            let chat = conv_key(&job.params.transport, conversation_id);
+            self.leave_note(&chat, &job.key, &note);
             return true;
         }
         let got: Vec<_> = landed.into_iter().rev().map(|(_, text)| text).collect();
@@ -3066,7 +3060,7 @@ impl Host {
                 return true;
             }
             ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
-            let brief = self.take_notes(&ck, &owed) + &self.owed_replay_brief(&owed);
+            let brief = self.take_notes(ctx, &ck, &owed) + &self.owed_replay_brief(&owed);
             let session_id = ctx.session_id.clone();
             return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         }
@@ -3235,7 +3229,7 @@ impl Host {
             text.push_str(note);
         }
         let owed = self.owed_here(p, &ctx.job.key);
-        text.insert_str(0, &self.take_notes(&ck, &owed));
+        text.insert_str(0, &self.take_notes(ctx, &ck, &owed));
         if !owed.is_empty() {
             ctx.check_imessage = owed.iter().any(owed::uncertain_imessage);
             ctx.preface = Some(self.owed_preface(&owed));
@@ -5898,22 +5892,31 @@ impl Host {
             "[Ouro: your earlier reply here may not have fully arrived ({reason}). They may have \
              seen part of it or none. It began: \"{start}\". {next}]"
         );
-        lock(&self.inner.undelivered)
-            .entry(conv_key(&params.transport, &params.conversation_id))
-            .or_default()
-            .push((key.to_string(), note));
+        let chat = conv_key(&params.transport, &params.conversation_id);
+        self.leave_note(&chat, key, &note);
     }
 
-    /// The notes [`Self::tell_agent`] left in a conversation, one per line, without those about
-    /// a message in `owed`, which the turn is shown as owed instead.
-    fn take_notes(&self, ck: &str, owed: &[OwedMessage]) -> String {
-        let notes = lock(&self.inner.undelivered).remove(ck).unwrap_or_default();
+    fn leave_note(&self, ck: &str, key: &str, note: &str) {
+        if let Err(e) = self.inner.store.leave_chat_note(ck, key, note) {
+            self.alert("chat_note_not_kept", key, &e.to_string());
+        }
+    }
+
+    /// The notes left for the agent in a conversation ([`Self::leave_note`]), one per line,
+    /// without those about a message in `owed`, which the turn is shown as owed instead.
+    fn take_notes(&self, ctx: &Ctx<'_>, ck: &str, owed: &[OwedMessage]) -> String {
+        let (store, key) = (&self.inner.store, &ctx.job.key);
+        let notes = store.take_chat_notes(ck, key, ctx.attempt > 1);
+        let notes = notes.unwrap_or_else(|e| {
+            self.alert("chat_notes_not_read", key, &e.to_string());
+            Vec::new()
+        });
         let told = |key: &str| {
             let of = |m: &OwedMessage| key.starts_with(&format!("out:{}:", m.inbound_key));
             owed.iter().any(of)
         };
-        let left = notes.into_iter().filter(|(key, _)| !told(key));
-        left.map(|(_, note)| note + "\n").collect()
+        let left = notes.into_iter().filter(|note| !told(&note.key));
+        left.map(|note| note.note + "\n").collect()
     }
 
     /// Broadcasts a pause/resume notification to all connected senses.

@@ -7,9 +7,9 @@ asked = []
 def bearer(): asked.append(1); return "not-a-real-token", "https://api.githubcopilot.com"   # stays unreal: GitHub itself refuses it
 tg = Telegram(bin_dir, print, dict(key="k", model="m", bearer=bearer, headers={}), known)
 # The trial itself needs the real sites while this machine sends their names to the stand-in.
-from telegram import fault
+from telegram import REAL, fault
 reached = True
-for site in ("https://api.github.com/zen", "https://api.githubcopilot.com/models"):
+for site in (f"https://{h}/" + ("zen" if h == "api.github.com" else "models") for h in REAL):
     try: print(site, urllib.request.urlopen(site, timeout=60).status)
     except urllib.error.HTTPError as e: print(site, e.code, "from the real site")
     except Exception as e: reached = False; print(site, "NOT REACHED:", fault(e))

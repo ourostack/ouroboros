@@ -81,7 +81,8 @@ fn hold<P>(
 }
 
 impl<P> SignedIn<P> {
-    /// An agent that holds only the second sign-in uses that one.
+    /// An agent that holds only the second sign-in uses that one, also when turns that
+    /// wait look for the first in a vault that is slow or fails.
     pub(crate) fn new(
         provider: &str,
         creds: &Arc<CredentialManager>,
@@ -91,9 +92,13 @@ impl<P> SignedIn<P> {
     ) -> Result<Self> {
         let make: Make<P> = Box::new(make);
         let (first, second) = match hold(creds, provider, lookup, &make) {
-            Err(missing @ DaemonError::CredentialRequired { .. }) if is_copilot(provider) => {
+            Err(error)
+                if is_copilot(provider)
+                    && (matches!(error, DaemonError::CredentialRequired { .. })
+                        || creds.vault_look(provider).is_some()) =>
+            {
                 let only = hold(creds, SECOND_COPILOT, &CredentialLookup::default(), &make);
-                (only.map_err(|_| missing)?, Some(None))
+                (only.map_err(|_| error)?, Some(None))
             }
             first => (first?, (!is_copilot(provider)).then_some(None)),
         };
@@ -125,7 +130,10 @@ impl<P> SignedIn<P> {
 
     fn second(&self) -> Option<Arc<Held<P>>> {
         self.look_up_second().unwrap_or_else(|error| {
-            self.tell("second_sign_in_unread", SECOND_COPILOT, &error.to_string());
+            let now = self.clock.now_ms();
+            if self.creds.unread_is_news(SECOND_COPILOT, ASK_AGAIN, now) {
+                self.tell("second_sign_in_unread", SECOND_COPILOT, &error.to_string());
+            }
             None
         })
     }

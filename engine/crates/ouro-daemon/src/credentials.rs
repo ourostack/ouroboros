@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -273,12 +273,26 @@ fn a_retry_reads_the_supported_vault_afresh_without_writing_back_a_stale_answer(
             assert_eq!(name, SECOND_COPILOT);
             Ok(Some(vault.lock().unwrap().to_string().into()))
         }));
-    let budget = crate::providers::LOOK_AGAIN;
+    let credentials = Arc::new(credentials);
+    let minute = Duration::from_secs(60);
+    let look = |as_of, now_ms| {
+        let look = credentials.look_in_vault(SECOND_COPILOT, as_of, minute, now_ms)?;
+        while look.answer().is_none() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        look.answer().unwrap().clone().unwrap()
+    };
     assert!(credentials.provider_has_vault_copy(SECOND_COPILOT).unwrap());
     *stored.lock().unwrap() = "new-spare";
     let before = credentials.times_forgotten(SECOND_COPILOT);
-    let found = credentials.read_for_retry(SECOND_COPILOT, budget).unwrap();
-    assert_eq!(found.secret.as_str(), "new-spare");
+    let found = look(before, 0).unwrap();
+    assert_eq!(found.as_str(), "new-spare");
+    *stored.lock().unwrap() = "newer-spare";
+    assert_eq!(look(before, 59_999).unwrap().as_str(), "new-spare");
+    assert_eq!(look(before, 60_000).unwrap().as_str(), "newer-spare");
+    let found = credentials
+        .for_retry(SECOND_COPILOT, &found, CredentialSource::Vault)
+        .unwrap();
     assert!(
         keychain
             .get("ouroboros-v2.test", "providers/github-copilot-second")
@@ -288,16 +302,17 @@ fn a_retry_reads_the_supported_vault_afresh_without_writing_back_a_stale_answer(
     credentials.delete(SECOND_COPILOT).unwrap();
     assert!(!credentials.take_repair(SECOND_COPILOT, before, found, false));
     assert!(credentials.held_providers().is_empty());
-    assert!(matches!(
-        credentials.read_for_retry("anthropic", budget),
-        Err(CredentialError::Missing { .. })
-    ));
+    assert!(look(before, 60_000).is_none(), "it was replaced since");
+    let other = credentials.look_in_vault("anthropic", 0, minute, 0);
+    assert!(other.is_none());
+    let news = |now_ms| credentials.unread_is_news(SECOND_COPILOT, minute, now_ms);
+    assert_eq!([news(0), news(59_999), news(60_000)], [true, false, true]);
 }
 
 #[cfg(test)]
 #[test]
 #[allow(clippy::unwrap_used)]
-fn a_retry_takes_no_older_copy_from_the_vault_while_the_keychain_cannot_be_read() {
+fn a_retry_never_takes_a_keychain_that_cannot_be_read_for_an_empty_one() {
     struct Locks(MemoryKeychain, std::sync::atomic::AtomicBool);
     impl KeychainBackend for Locks {
         fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
@@ -320,12 +335,11 @@ fn a_retry_takes_no_older_copy_from_the_vault_while_the_keychain_cannot_be_read(
     let item = "providers/github-copilot";
     keychain.set("ouroboros-v2.test", item, "repaired").unwrap();
     let credentials = CredentialManager::new("test", Arc::new(SecretRedactor::new()))
-        .with_keychain(keychain.clone())
-        .with_provider_vault(Arc::new(|_| Ok(Some("older".to_string().into()))));
-    let retry = || credentials.read_for_retry("github-copilot", crate::providers::LOOK_AGAIN);
+        .with_keychain(keychain.clone());
+    let retry = || credentials.read_kept("github-copilot", crate::providers::LOOK_AGAIN);
     assert!(matches!(retry(), Err(CredentialError::Backend { .. })));
     keychain.1.store(false, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(retry().unwrap().secret.as_str(), "repaired");
+    assert_eq!(retry().unwrap().unwrap().secret.as_str(), "repaired");
 }
 
 #[cfg(test)]
@@ -345,7 +359,8 @@ fn a_working_sign_in_beside_the_refused_one_is_kept() {
     let repair = |keep_working| {
         let as_of = credentials.times_forgotten(name);
         let found = credentials
-            .read_for_retry(name, crate::providers::LOOK_AGAIN)
+            .read_kept(name, crate::providers::LOOK_AGAIN)
+            .unwrap()
             .unwrap();
         credentials.take_repair(name, as_of, found, keep_working)
     };
@@ -858,6 +873,34 @@ pub struct CredentialManager {
     standings: Mutex<BTreeMap<String, Arc<Standing>>>,
     /// The generation of each credential, so a reader knows when its copy is out of date.
     forgotten: Mutex<HashMap<String, u64>>,
+    /// The latest look in the vault for each refused credential, shared by the turns that wait.
+    looks: Mutex<HashMap<String, Arc<VaultLook>>>,
+    /// When each credential was last said to be unreadable.
+    said_unread: Mutex<HashMap<String, At>>,
+}
+
+/// A moment by both clocks: a Mac that slept has waited too, and an [`Instant`] can stand still
+/// meanwhile.
+struct At(Instant, u64);
+
+impl At {
+    fn within(&self, time: Duration, now_ms: u64) -> bool {
+        self.0.elapsed() < time && u128::from(now_ms.saturating_sub(self.1)) < time.as_millis()
+    }
+}
+
+/// One read of the vault for turns whose provider refuses a credential.
+pub(crate) struct VaultLook {
+    began: At,
+    as_of: u64,
+    answer: OnceLock<ProviderVaultRead>,
+}
+
+impl VaultLook {
+    /// What the vault said, once it has.
+    pub(crate) fn answer(&self) -> Option<&ProviderVaultRead> {
+        self.answer.get()
+    }
 }
 
 struct Waiting {
@@ -961,31 +1004,68 @@ type ProviderVaultReader = dyn Fn(&str) -> ProviderVaultRead + Send + Sync;
 type ProviderVaultSaver = dyn Fn(&str, Option<&str>) -> Result<(), String> + Send + Sync;
 type ProviderVaultRead = Result<Option<Zeroizing<String>>, String>;
 
+pub(crate) fn vault_unread(detail: String) -> CredentialError {
+    CredentialError::Backend {
+        backend: "vaultwarden",
+        detail,
+    }
+}
+
 struct ReadOnlyProviderVault {
     read: Arc<ProviderVaultReader>,
-    /// The latest answer for each credential, with the `as_of` it was read for.
-    last: Mutex<HashMap<String, (Instant, u64, ProviderVaultRead)>>,
+    last: Mutex<HashMap<String, VaultAnswer>>,
+}
+
+/// The vault's latest answer for a credential.
+struct VaultAnswer {
+    at: Instant,
+    as_of: u64,
+    stands_for: Duration,
+    result: ProviderVaultRead,
 }
 
 impl ReadOnlyProviderVault {
     /// The vault's copy, from a recent read if that was for the same `as_of`: the credential's
     /// [`CredentialManager::times_forgotten`].
-    fn get(&self, name: &str, as_of: u64, since: Option<Instant>) -> ProviderVaultRead {
-        let mut last = self
-            .last
-            .lock()
-            .map_err(|_| "provider vault reader is unavailable")?;
-        // Doctor shares one answer across probes. Concurrent retries can share a read that
-        // finished after they began, but never reuse the answer from before the repair.
-        if let Some((at, read_for, result)) = last.get(name)
-            && *read_for == as_of
-            && since.is_none_or(|start| *at >= start)
-            && at.elapsed() < std::time::Duration::from_secs(30)
+    fn get(&self, name: &str, as_of: u64) -> ProviderVaultRead {
+        let mut last = self.last()?;
+        // Doctor shares one answer across probes.
+        if let Some(kept) = last.get(name)
+            && kept.as_of == as_of
+            && kept.at.elapsed() < kept.stands_for
         {
-            return result.clone();
+            return kept.result.clone();
         }
+        let shared_for = Duration::from_secs(30);
+        self.read(&mut last, name, as_of, shared_for)
+    }
+
+    /// Reads the vault now, for a retry. The answer stands until the next one is due, so a turn
+    /// that asks again meanwhile doesn't read it once more.
+    fn get_afresh(&self, name: &str, as_of: u64, stands_for: Duration) -> ProviderVaultRead {
+        self.read(&mut *self.last()?, name, as_of, stands_for)
+    }
+
+    fn last(&self) -> Result<MutexGuard<'_, HashMap<String, VaultAnswer>>, String> {
+        let last = self.last.lock();
+        last.map_err(|_| "provider vault reader is unavailable".into())
+    }
+
+    fn read(
+        &self,
+        last: &mut HashMap<String, VaultAnswer>,
+        name: &str,
+        as_of: u64,
+        stands_for: Duration,
+    ) -> ProviderVaultRead {
         let result = (self.read)(name);
-        last.insert(name.into(), (Instant::now(), as_of, result.clone()));
+        let answer = VaultAnswer {
+            at: Instant::now(),
+            as_of,
+            stands_for,
+            result: result.clone(),
+        };
+        last.insert(name.into(), answer);
         result
     }
 }
@@ -1003,6 +1083,8 @@ impl CredentialManager {
             waits: Mutex::default(),
             standings: Mutex::default(),
             forgotten: Mutex::default(),
+            looks: Mutex::default(),
+            said_unread: Mutex::default(),
         }
     }
 
@@ -1313,7 +1395,7 @@ impl CredentialManager {
                 source: CredentialSource::Memory,
             });
         }
-        let mut found = self.read_stored(provider, lookup, None)?;
+        let mut found = self.read_stored(provider, lookup)?;
         found.secret = self.cache_secret(provider, &found.secret, Some(as_of));
         Ok(found)
     }
@@ -1322,7 +1404,6 @@ impl CredentialManager {
         &self,
         provider: &str,
         lookup: &CredentialLookup,
-        retry_budget: Option<Duration>,
     ) -> Result<ResolvedCredential, CredentialError> {
         if let Some(val) = self.provider_vault_secret(provider)? {
             return Ok(ResolvedCredential {
@@ -1331,14 +1412,7 @@ impl CredentialManager {
             });
         }
         let item = Self::item_path(provider);
-        let since = retry_budget.map(|_| Instant::now());
-        let keychain = || match retry_budget {
-            Some(budget) => {
-                self.keychain
-                    .get_before(&self.service_name(), &item, Instant::now() + budget)
-            }
-            None => self.keychain.get(&self.service_name(), &item),
-        };
+        let keychain = || self.keychain.get(&self.service_name(), &item);
         let keychain_error = match keychain() {
             Ok(Some(val)) if !val.trim().is_empty() => {
                 return Ok(ResolvedCredential {
@@ -1352,14 +1426,15 @@ impl CredentialManager {
                 detail,
             }),
         };
-        // A busy Mac can be slow to answer. The vault's copy may be older than the one it holds, so
-        // a retry leaves things as they are until the next one.
-        if retry_budget.is_some()
-            && let Some(error) = keychain_error
+        // A turn's retry shares the read that is under way. Whoever builds a lane doesn't wait for
+        // it: another sign-in may work already.
+        if self
+            .vault_look(provider)
+            .is_some_and(|look| look.answer().is_none())
         {
-            return Err(error);
+            return Err(vault_unread("the vault hasn't answered yet".into()));
         }
-        if let Some(val) = self.read_provider_vault(provider, since)? {
+        if let Some(val) = self.read_provider_vault(provider)? {
             // Put the vault's copy back where this machine keeps v2's, so the next start doesn't
             // need the vault. A keychain that can't take it costs only that. The vault can take many
             // seconds, and one stored here meanwhile is newer than what it answered.
@@ -1372,10 +1447,7 @@ impl CredentialManager {
                         source: CredentialSource::Keychain,
                     });
                 }
-                // A retry is read-only: a delete or reload may have overtaken it.
-                if retry_budget.is_none() {
-                    let _ = self.keychain.set(&self.service_name(), &item, &val);
-                }
+                let _ = self.keychain.set(&self.service_name(), &item, &val);
             }
             return Ok(ResolvedCredential {
                 secret: val,
@@ -1403,22 +1475,117 @@ impl CredentialManager {
         }))
     }
 
-    pub(crate) fn read_for_retry(
+    /// The credential this machine keeps, for a turn whose provider refused the one it had. Only
+    /// `None`, when it keeps none, lets a retry take the vault's: a busy Mac can be slow to answer,
+    /// and the vault's copy may be older than the one it holds.
+    pub(crate) fn read_kept(
         &self,
         provider: &str,
         budget: Duration,
+    ) -> Result<Option<ResolvedCredential>, CredentialError> {
+        if let Some(secret) = self.provider_vault_secret(provider)? {
+            let found = self.for_retry(provider, &secret, CredentialSource::Vault)?;
+            return Ok(Some(found));
+        }
+        let (service, item) = (self.service_name(), Self::item_path(provider));
+        let kept = self
+            .keychain
+            .get_before(&service, &item, Instant::now() + budget)
+            .map_err(|detail| CredentialError::Backend {
+                backend: self.keychain.backend_name(),
+                detail,
+            })?
+            .map(Zeroizing::new)
+            .filter(|secret| !secret.trim().is_empty());
+        kept.map(|secret| self.for_retry(provider, &secret, CredentialSource::Keychain))
+            .transpose()
+    }
+
+    /// `secret` as a retry can use it. A retry stores it nowhere: a delete or reload may have
+    /// overtaken it.
+    pub(crate) fn for_retry(
+        &self,
+        provider: &str,
+        secret: &str,
+        source: CredentialSource,
     ) -> Result<ResolvedCredential, CredentialError> {
-        let mut found = self.read_stored(provider, &CredentialLookup::default(), Some(budget))?;
-        found.secret = self.protect_secret(&found.secret);
+        let secret = self.protect_secret(secret);
         if is_copilot(provider) || provider == SECOND_COPILOT {
-            ouro_providers::CopilotConfig::from_credential_str(&found.secret).map_err(|error| {
+            ouro_providers::CopilotConfig::from_credential_str(&secret).map_err(|error| {
                 CredentialError::Invalid {
                     provider: provider.into(),
                     detail: error.to_string(),
                 }
             })?;
         }
-        Ok(found)
+        Ok(ResolvedCredential { secret, source })
+    }
+
+    /// A look in the vault for `provider`'s credential, which the turns waiting for it share: a new
+    /// one begins only `every` so often. `None` when the vault keeps none for it, or the credential
+    /// was replaced since `as_of`.
+    pub(crate) fn look_in_vault(
+        self: &Arc<Self>,
+        provider: &str,
+        as_of: u64,
+        every: Duration,
+        now_ms: u64,
+    ) -> Option<Arc<VaultLook>> {
+        if self.provider_vault.is_none()
+            || !matches!(provider, "github-copilot" | SECOND_COPILOT)
+            || self.times_forgotten(provider) != as_of
+        {
+            return None;
+        }
+        let mut looks = self.looks.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(look) = looks.get(provider)
+            && look.as_of == as_of
+            && (look.answer().is_none() || look.began.within(every, now_ms))
+        {
+            return Some(Arc::clone(look));
+        }
+        let look = Arc::new(VaultLook {
+            began: At(Instant::now(), now_ms),
+            as_of,
+            answer: OnceLock::new(),
+        });
+        looks.insert(provider.into(), Arc::clone(&look));
+        let (creds, name, reading) = (Arc::clone(self), provider.to_string(), Arc::clone(&look));
+        std::thread::spawn(move || {
+            let read = std::panic::AssertUnwindSafe(|| match &creds.provider_vault {
+                Some(vault) => vault.get_afresh(&name, as_of, every),
+                None => Ok(None),
+            });
+            // Turns wait for an answer, so there always is one.
+            let answer = std::panic::catch_unwind(read)
+                .unwrap_or_else(|_| Err("the read of the vault failed".into()));
+            let _ = reading.answer.set(answer);
+        });
+        Some(look)
+    }
+
+    /// The look in the vault that turns took for `provider`'s credential as it is now.
+    pub(crate) fn vault_look(&self, provider: &str) -> Option<Arc<VaultLook>> {
+        let looks = self.looks.lock().unwrap_or_else(PoisonError::into_inner);
+        let look = looks.get(provider)?;
+        (look.as_of == self.times_forgotten(provider)).then(|| Arc::clone(look))
+    }
+
+    /// Whether to say that `provider`'s credential can't be read. The turns waiting for it say so
+    /// once `every` so often between them.
+    pub(crate) fn unread_is_news(&self, provider: &str, every: Duration, now_ms: u64) -> bool {
+        let mut said = self
+            .said_unread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if said
+            .get(provider)
+            .is_some_and(|at| at.within(every, now_ms))
+        {
+            return false;
+        }
+        said.insert(provider.into(), At(Instant::now(), now_ms));
+        true
     }
 
     /// Keep an unchanged sign-in's refusal history. A concurrent reload or another waiter's
@@ -1507,15 +1674,11 @@ impl CredentialManager {
     fn read_provider_vault(
         &self,
         provider: &str,
-        since: Option<Instant>,
     ) -> Result<Option<Zeroizing<String>>, CredentialError> {
         match (&self.provider_vault, provider) {
             (Some(vault), "github-copilot" | SECOND_COPILOT) => vault
-                .get(provider, self.times_forgotten(provider), since)
-                .map_err(|detail| CredentialError::Backend {
-                    backend: "vaultwarden",
-                    detail,
-                }),
+                .get(provider, self.times_forgotten(provider))
+                .map_err(vault_unread),
             _ => Ok(None),
         }
     }
@@ -1529,7 +1692,7 @@ impl CredentialManager {
         match self.provider_vault_secret(provider)? {
             Some(secret) => Ok(Some(secret)),
             None => {
-                let kept = self.read_provider_vault(provider, None)?;
+                let kept = self.read_provider_vault(provider)?;
                 // A Windows copy uses the vault's as it is.
                 Ok(kept.map(|secret| match cfg!(windows) {
                     true => secret,
@@ -1680,7 +1843,7 @@ impl CredentialManager {
             self.cache_secret(provider, &secret, None);
             return Ok(CredentialSource::Vault);
         }
-        let Some(secret) = self.read_provider_vault(provider, None)? else {
+        let Some(secret) = self.read_provider_vault(provider)? else {
             return Err(CredentialError::Missing {
                 provider: provider.into(),
             });

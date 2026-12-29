@@ -11,7 +11,7 @@ jobs:
         with: { sparse-checkout: newcomers, persist-credentials: false }
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          bash newcomers/get.sh v2-2.0.45 "$PWD/dl"
+          bash newcomers/get.sh v2-2.0.47 "$PWD/dl"
           python3 -m venv v; v/bin/pip -q install cryptography certifi; v/bin/python -u newcomers/relay_check.py dl/bin
   newcomer:
     needs: relay   # no agent starts with the live model until a cancelled token is shown to stay on the machine
@@ -25,7 +25,7 @@ jobs:
         with: { sparse-checkout: newcomers, persist-credentials: false }
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          bash newcomers/get.sh v2-2.0.45 "$HOME/dl"
+          bash newcomers/get.sh v2-2.0.47 "$HOME/dl"
           mkdir -p "$HOME/.local/bin"; cp "$HOME"/dl/bin/* "$HOME/.local/bin/"
           python3 -m venv v; v/bin/pip -q install cryptography certifi
       - env: { OURO_REAL_SMOKE_SECRETS_JSON: "${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}" }

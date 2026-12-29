@@ -684,7 +684,7 @@ export function deriveContextLossSentinelProviderSignals(visibility: AgentProvid
   })
 }
 
-function gauntletSignal(report: ContextLossGauntletReport): ContextLossSentinelSignal {
+function gauntletSignal(report: ContextLossGauntletReport, onlyOwnBlocker: boolean): ContextLossSentinelSignal {
   const impact: ContextLossSentinelVerdictImpact = report.verdict === "blocked"
     ? "blocked"
     : report.verdict === "watch"
@@ -704,8 +704,20 @@ function gauntletSignal(report: ContextLossGauntletReport): ContextLossSentinelS
       scorePercentage: report.score.percentage,
       failedChecks: report.checks.filter((check) => check.status === "fail").map((check) => check.id),
       warnedChecks: report.checks.filter((check) => check.status === "warn").map((check) => check.id),
+      ...(onlyOwnBlocker ? { onlyOwnBlocker } : {}),
     },
   }
+}
+
+/** The checks a recorded blocker fails by itself when the resume is otherwise complete. */
+const CHECKS_A_BLOCKER_FAILS = new Set(["next_safe_action", "stale_guard"])
+
+/** Whether the gauntlet fails for nothing but a blocker the Sentinel itself recorded about something else. */
+function failsOnlyOnOwnBlocker(agentRoot: string, resume: FlightRecorderResume, report: ContextLossGauntletReport): boolean {
+  return report.checks.every((check) => check.status !== "fail" || CHECKS_A_BLOCKER_FAILS.has(check.id))
+    && resume.hasCompleteState
+    && resume.recorderHealth.status === "ok"
+    && hasOnlySentinelAuthoredBlockers(agentRoot, resume)
 }
 
 function healthSignalKind(result: DaemonHealthResult): "sense" | "daemon" {
@@ -1177,7 +1189,7 @@ function makeReceipt(
   })
   const providerVisibility = resolveProviderVisibility(agentName, agentRoot, options)
   const signals = [
-    gauntletSignal(report),
+    gauntletSignal(report, failsOnlyOnOwnBlocker(agentRoot, selectedResume.resume, report)),
     ...deriveContextLossSentinelProviderSignals(providerVisibility),
     ...healthSignals(options.daemonHealthResults ?? []),
     bundleSignal((options.gitStatus ?? (() => defaultGitStatus(agentRoot)))(), {

@@ -521,6 +521,63 @@ impl Rig {
 }
 
 #[test]
+fn a_single_mac_catches_a_text_visible_at_54_seconds_after_the_path_recovers() {
+    let rows: Rows = Arc::default();
+    let bb = QueryServer::new(&rows, true);
+    let host = Arc::new(Host::default());
+    let dir = tempfile::tempdir().unwrap();
+    let sent = ouro_sense_sdk::now_ms() - 120_000;
+    std::fs::write(
+        dir.path().join("catch-up.json"),
+        json!({"next_row":0, "since_ms":sent-1}).to_string(),
+    )
+    .unwrap();
+    let mut rig = sense(bb.addr, &host, dir.path());
+    let interval = Duration::from_secs(10);
+    let mut late = row(1, 0, "still there?");
+    late["dateCreated"] = json!(sent);
+    let mut elapsed = 0;
+    let mut released = false;
+    // The local server answers throughout. A healthy, quiet connection and the
+    // first retry give no evidence of a stall. Push resumes at 52s, but the
+    // first row only shows up at 54s, without a webhook.
+    while host.texts().is_empty() && elapsed < 60_000 {
+        if elapsed >= 54_000 && !released {
+            rows.lock().unwrap().push(late.clone());
+            released = true;
+        }
+        let delay = rig.catch_up.poll(
+            sent + elapsed,
+            interval,
+            (20_000..52_000).contains(&elapsed),
+        );
+        if elapsed < 20_000 {
+            assert_eq!(delay, interval);
+        }
+        if !released || elapsed == 54_000 {
+            assert!(host.texts().is_empty(), "wait for a second sighting");
+        }
+        if !host.texts().is_empty() {
+            break;
+        }
+        assert!(!delay.is_zero());
+        elapsed += delay.as_millis() as u64;
+    }
+    assert!((54_000..60_000).contains(&elapsed));
+    assert_eq!(host.texts(), ["still there?"]);
+    assert_eq!(rig.post(&late), 200);
+    rig.catch_up.pass();
+    assert_eq!(host.texts(), ["still there?"]);
+    assert_eq!(rig.logged("inbound_caught_up"), 1);
+    assert_eq!(rig.catch_up.poll(sent + 80_000, interval, false), interval);
+    assert!(rig.catch_up.poll(sent + 90_000, interval, true) < interval);
+    assert_eq!(rig.catch_up.poll(sent + 150_000, interval, true), interval);
+    bb.refuse.store(true, Ordering::SeqCst);
+    rig.catch_up.poll(sent + 160_000, interval, false);
+    assert_eq!(rig.catch_up.poll(sent + 170_000, interval, true), interval);
+}
+
+#[test]
 fn a_captioned_photo_bluebubbles_never_announced_reaches_the_host_once() {
     let rows: Rows = Arc::default();
     rows.lock().unwrap().push(row(10, -5_000, "before"));

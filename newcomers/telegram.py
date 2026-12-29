@@ -16,8 +16,9 @@ while 1:
  c,_=s.accept(); u=socket.create_connection(('127.0.0.1',8443)); threading.Thread(target=p,args=(c,u)).start(); threading.Thread(target=p,args=(u,c)).start()"""
 
 WINDOWS, SITES = sys.platform == "win32", ["api.telegram.org", "api.anthropic.com", "api.github.com", "api.githubcopilot.com"]
-# This process still needs the real GitHub, so it keeps the addresses from before the stand-ins take the names.
-_real, _look = {h: socket.getaddrinfo(h, 443, socket.AF_INET, socket.SOCK_STREAM) for h in SITES[2:]}, socket.getaddrinfo
+# This process still needs the real GitHub, so it keeps the addresses from before the stand-ins take the names. The last three are aliases of api.githubcopilot.com, and a Mac follows an alias into /etc/hosts.
+REAL = SITES[2:] + [f"api.{plan}.githubcopilot.com" for plan in ("enterprise", "business", "individual")]
+_real, _look = {h: socket.getaddrinfo(h, 443, socket.AF_INET, socket.SOCK_STREAM) for h in REAL}, socket.getaddrinfo
 socket.getaddrinfo = lambda host, *a, **k: _real.get(host) or _look(host, *a, **k)
 # This process checks the real sites against its own list, whatever happens to the machine's while it stands in for them.
 class Named(urllib.request.HTTPSHandler):

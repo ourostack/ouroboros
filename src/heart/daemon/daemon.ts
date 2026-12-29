@@ -444,6 +444,8 @@ export interface DaemonHealthResult {
   name: string
   status: "ok" | "warn" | "critical"
   message: string
+  /** Critical only because other results in the same check are, so nobody needs telling twice. */
+  repeatsOthers?: true
 }
 
 export interface DaemonMessageReceipt {

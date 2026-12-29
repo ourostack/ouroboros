@@ -1222,7 +1222,7 @@ const COMMANDS: &[Command] = &[
                 "Set by the launchd job a daemon starts hourly while autoUpdate is on: wait up to an hour for a lull in every agent this install starts, install the latest release, restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
             ),
         ],
-        refusals: &["unsupported_target", "checksum_mismatch", "update_failed"],
+        refusals: &["unsupported_target", "rate_limited", "checksum_mismatch", "update_failed"],
         example: "ouro-v2 update --check --json",
     },
     Command {
@@ -3882,6 +3882,42 @@ fn update_command(p: &Parsed, version: Option<&str>) -> String {
     command
 }
 
+/// How to run `program` from the terminal that is open now: its name if PATH finds it, else its
+/// path, since a first install is often run as `./ouro-v2` with nothing on PATH yet.
+fn runnable(program: &Path, path: Option<std::ffi::OsString>) -> String {
+    let name = format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX);
+    let first = path.and_then(|dirs| {
+        std::env::split_paths(&dirs)
+            .map(|dir| dir.join(&name))
+            .find(|candidate| candidate.is_file())
+    });
+    if let (Some(first), Ok(real)) = (first, program.canonicalize())
+        && first.canonicalize().is_ok_and(|first| first == real)
+    {
+        return TOOL_NAME.into();
+    }
+    let invoke = if cfg!(windows) { "& " } else { "" };
+    format!("{invoke}{}", update_word(&program.to_string_lossy()))
+}
+
+/// `command`, which starts with this tool's name, as the terminal that is open now can run it.
+fn runnable_command(command: &str, program: &Path) -> String {
+    let rest = command.strip_prefix(TOOL_NAME).unwrap_or(command);
+    format!("{}{rest}", runnable(program, std::env::var_os("PATH")))
+}
+
+/// What gets past GitHub's rate limit: waiting, or a sign-in the update can use for `repo`.
+fn rate_limit_fix(again: &str, repo: &str, problem: &str) -> String {
+    let sign_in = if !problem.contains(updater::ANONYMOUS) {
+        ""
+    } else if repo == updater::DEFAULT_REPO {
+        ". To go on now, sign in to GitHub first: `gh auth login`, or set `GITHUB_TOKEN` or `GH_TOKEN`"
+    } else {
+        ". To go on now, set `GITHUB_TOKEN` or `GH_TOKEN` first"
+    };
+    format!("run `{again}` again after that{sign_in}")
+}
+
 fn suggested_install(p: &Parsed, current: &str, latest: &str) -> String {
     // Don't turn an empty-directory check into permission to downgrade a later install.
     if current == updater::NOT_INSTALLED {
@@ -4760,14 +4796,64 @@ fn execute(
                     text,
                 }
             }
+            Ok(updater::UpdateResult::InstalledUnpacked(ins)) => {
+                let binary = ins.install_dir.join(target.main_binary_name());
+                let again = runnable_command(&update_command(p, None), &binary);
+                let mut text = format!(
+                    "installed ouro-v2 {} in {} ({} programs), the release unpacked in {}. Whether a newer one is out couldn't be checked: {}. To check later, run `{again}`",
+                    ins.version,
+                    ins.install_dir.display(),
+                    ins.installed_binaries.len(),
+                    ins.from.display(),
+                    ins.lookup_problem,
+                );
+                let mut out = OutcomeBuilder::done("update", &text);
+                out.target = Some(AxRef {
+                    kind: "release".into(),
+                    id: ins.version.clone(),
+                    name: None,
+                });
+                out.postcondition = Postcondition {
+                    checked: true,
+                    holds: Some(true),
+                    how: "read the same release from every unpacked program's build record, copied them all and atomically placed them".into(),
+                };
+                out.data = Some(ins.to_json());
+                let invoke = if cfg!(windows) { "& " } else { "" };
+                out.next = vec![
+                    next_step(
+                        format!(
+                            "{invoke}{} --version",
+                            update_word(&binary.to_string_lossy())
+                        ),
+                        "confirm the installed binary version",
+                    ),
+                    next_step(again, "check for a newer release later"),
+                ];
+                restart_onto(&ins.install_dir, None, &mut out, &mut text);
+                ExecResult::Outcome {
+                    outcome: Box::new(out),
+                    text,
+                }
+            }
             Err(problem) => {
-                let code = if problem.contains("SHA-256") {
+                let limited = problem.starts_with(updater::RATE_LIMITED);
+                let code = if limited {
+                    "rate_limited"
+                } else if problem.contains("SHA-256") {
                     "checksum_mismatch"
                 } else {
                     "update_failed"
                 };
                 let check = update_command(p, flag(p, "version"));
-                let fix = if code == "checksum_mismatch" {
+                let fix = if limited {
+                    let check_flag = if has(p, "check") { " --check" } else { "" };
+                    let mut again = format!("{check}{check_flag}");
+                    if let Ok(program) = std::env::current_exe() {
+                        again = runnable_command(&again, &program);
+                    }
+                    rate_limit_fix(&again, repo, &problem)
+                } else if code == "checksum_mismatch" {
                     format!(
                         "retry `{check} --check --json` or verify the release assets on https://github.com/{repo}/releases"
                     )
@@ -5044,6 +5130,9 @@ fn execute_for_bundle(
                         }
                     ));
                     lines.push(format!("  senses: {}", chat::senses_line(&data)));
+                    if let Some(week) = doctor_report::imessage_week(&data) {
+                        lines.push(format!("  {week}"));
+                    }
                     if let Some(late) = healing.late_texts() {
                         lines.push(format!("  late texts: {late}"));
                     }
@@ -7108,6 +7197,36 @@ mod tests {
             assert!(warnings[0].contains("Node"));
             assert_eq!(warnings.get(1), result.as_ref().err());
         }
+    }
+
+    #[test]
+    fn a_command_to_run_again_works_where_path_does_not_find_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir
+            .path()
+            .join(format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&program, "").unwrap();
+        assert!(runnable(&program, None).contains(&*program.to_string_lossy()));
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join(program.file_name().unwrap()), "").unwrap();
+        let on_path = |dirs: &[&Path]| Some(std::env::join_paths(dirs).unwrap());
+        assert_eq!(runnable(&program, on_path(&[dir.path()])), TOOL_NAME);
+        let shadowed = runnable(&program, on_path(&[other.path(), dir.path()]));
+        assert!(shadowed.contains(&*program.to_string_lossy()), "{shadowed}");
+    }
+
+    #[test]
+    fn a_rate_limit_only_suggests_a_sign_in_the_update_can_use() {
+        let problem = format!("{} {}", updater::RATE_LIMITED, updater::ANONYMOUS);
+        let ours = rate_limit_fix("x", updater::DEFAULT_REPO, &problem);
+        assert!(ours.contains("gh auth login"), "{ours}");
+        let other = rate_limit_fix("x", "someone/else", &problem);
+        assert!(
+            other.contains("GH_TOKEN") && !other.contains("gh auth"),
+            "{other}"
+        );
+        let signed_in = rate_limit_fix("x", updater::DEFAULT_REPO, updater::RATE_LIMITED);
+        assert_eq!(signed_in, "run `x` again after that");
     }
 
     #[test]
