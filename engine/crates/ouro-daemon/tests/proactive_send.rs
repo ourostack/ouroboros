@@ -2177,7 +2177,13 @@ impl ModelExecutor for Booker {
         let blocks = request.messages.iter().flat_map(|m| &m.content);
         let came_of_it = blocks
             .into_iter()
-            .any(|b| matches!(b, Block::ToolResult { .. }));
+            .any(|b| matches!(b, Block::ToolResult { .. }))
+            || request
+                .messages
+                .last()
+                .unwrap()
+                .text()
+                .contains("this didn't run");
         let events = match came_of_it {
             true => [
                 ModelEvent::Block(Block::text("Done with the table.")),
@@ -2231,7 +2237,9 @@ impl World {
         assert!(self.deliver_from(FAMILY_PHONE, "ari", text));
         self.outbox.wait_for(before + 1);
         assert!(self.daemon.sense_host().unwrap().wait_idle(WAIT));
-        self.model.shown_with(text).pop().unwrap().1
+        let requests = self.model.requests.lock().unwrap();
+        let mut shown = requests.iter().rev().map(|r| r.messages.last().unwrap());
+        shown.find(|m| m.role == Role::User).unwrap().text()
     }
 
     fn job_said(&self, id: &str) -> String {
@@ -2338,7 +2346,12 @@ fn an_approval_nobody_answers_tells_its_job() {
     scheduler.tick();
     assert_eq!(world.waiting(), 0);
     let job = world.job_said("dinner");
+    assert!(job.contains("Nobody answered in time"), "{job}");
     assert!(job.contains("Done with the table."), "it went on: {job}");
+    let told = |job: &str| job.matches("Nobody answered in time").count();
+    clock.advance(2 * 60 * 1000);
+    scheduler.tick();
+    assert_eq!(told(&world.job_said("dinner")), 1, "told once");
     assert!(
         world
             .ari_says("approve 101")

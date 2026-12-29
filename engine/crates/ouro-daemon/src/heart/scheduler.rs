@@ -884,15 +884,15 @@ impl BackgroundScheduler {
     /// the due scheduled tasks and habits.
     pub fn tick(&self) -> TickReport {
         let mut report = self.tick_tasks(None);
-        for (arc, cp) in self.asks_due() {
-            self.asks.work(&self.daemon, &arc, &self.lanes, &cp);
+        for (arc, due) in self.asks_due() {
+            self.asks.work(&self.daemon, &arc, &self.lanes, &due);
         }
         self.tick_habits(&mut report);
         report
     }
 
     /// The jobs that wait for a yes and have something to do now. None while the agent is paused.
-    fn asks_due(&self) -> Vec<(ArcStore, ouro_core::policy::ApprovalCheckpoint)> {
+    fn asks_due(&self) -> Vec<(ArcStore, crate::heart::asks::Due)> {
         if self.daemon.is_paused() || !bundle_db_path(self.daemon.bundle().root()).exists() {
             return Vec::new();
         }
@@ -900,7 +900,7 @@ impl BackgroundScheduler {
             return Vec::new();
         };
         let due = self.asks.due(&self.daemon, &arc);
-        due.into_iter().map(|cp| (arc.clone(), cp)).collect()
+        due.into_iter().map(|due| (arc.clone(), due)).collect()
     }
 
     /// The half of a tick that keeps the store and runs due scheduled tasks, each with `start`
@@ -2066,12 +2066,12 @@ impl BackgroundScheduler {
                     threads.spawn(|| {
                         while wait(interval.min(MONITOR_SCAN_INTERVAL), &never) {
                             // Each on a thread of its own: one goes on for as long as its turn.
-                            for (arc, cp) in this.asks_due() {
-                                let id = cp.id.clone();
+                            for (arc, due) in this.asks_due() {
+                                let id = due.id().to_string();
                                 let started = std::thread::Builder::new()
                                     .name("ouro-job-ask".into())
                                     .spawn_scoped(threads, move || {
-                                        this.asks.work(&this.daemon, &arc, &this.lanes, &cp);
+                                        this.asks.work(&this.daemon, &arc, &this.lanes, &due);
                                     });
                                 if started.is_err() {
                                     this.asks.leave(&id);
