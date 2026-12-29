@@ -1,27 +1,38 @@
 // Microsoft Edge driven over the DevTools protocol, with no dependency, for the owner browsers (npm-owner-browser.cjs,
 // github-owner-browser.cjs). The window is a visible one parked off screen: npm's bot check stops headless browsers
-// (checked 2026-12-20).
+// (checked 2026-12-20). GitHub takes a headless one, and Chrome as well as Edge (checked 2026-12-29).
 
 const { spawn } = require("child_process")
 const fs = require("fs")
 
 const EDGE = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+const CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+// 180: Copilot 2026-12-29, Chrome took over 30 seconds to start on a Mac at a load of about 250; guess with room to spare
+const HEADLESS_STARTS_WITHIN_S = 180
+
+/** launchEdge with no window, in Edge or else in Chrome. */
+function launchHeadless(options) {
+  return launchEdge({ ...options, app: fs.existsSync(EDGE) ? EDGE : CHROME, args: ["--headless=new", "--disable-extensions"], startsWithin: HEADLESS_STARTS_WITHIN_S })
+}
 
 /** Starts Edge on `profile`. close() runs beforeClose(send) first (to forget a site's sign-in), then quits Edge. */
-async function launchEdge({ profile, beforeClose = async () => {}, app = EDGE }) {
+async function launchEdge({ profile, beforeClose = async () => {}, app = EDGE, args = [], startsWithin = 30 }) {
+  const called = app === CHROME ? "Google Chrome" : "Microsoft Edge"
   const portFile = `${profile}/DevToolsActivePort`
   fs.rmSync(portFile, { force: true }) // Edge leaves it behind when it quits, and the last run's port is dead (#2912).
-  const edge = spawn(app, ["--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--window-position=-2400,0", "about:blank"], { stdio: "ignore" })
+  const edge = spawn(app, ["--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--window-position=-2400,0", ...args, "about:blank"], { stdio: "ignore" })
   const exited = new Promise((resolve) => edge.once("close", resolve))
   let launchError = null
   edge.once("error", (error) => { launchError = error })
   let socket
   try {
-    for (let i = 0; i < 300 && !launchError && !/\n/.test(fs.existsSync(portFile) ? fs.readFileSync(portFile, "utf8") : ""); i++) await sleep(100)
-    if (launchError) throw new Error(`could not start Microsoft Edge: ${launchError.message}`)
+    for (let i = 0; i < startsWithin * 10 && !launchError && !/\n/.test(fs.existsSync(portFile) ? fs.readFileSync(portFile, "utf8") : ""); i++) await sleep(100)
+    if (launchError) throw new Error(`could not start ${called}: ${launchError.message}`)
+    if (!fs.existsSync(portFile)) throw new Error(`${called} had not started after ${startsWithin} seconds`)
     const [port, wsPath] = fs.readFileSync(portFile, "utf8").trim().split("\n")
     socket = new WebSocket(`ws://127.0.0.1:${port}${wsPath}`)
-    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = () => reject(new Error("could not reach Edge's DevTools")) })
+    await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = () => reject(new Error(`could not reach ${called}'s DevTools`)) })
   } catch (error) {
     edge.kill()
     await exited
@@ -129,4 +140,4 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-module.exports = { forgetSite, launchEdge, openTab, sleep }
+module.exports = { forgetSite, launchEdge, launchHeadless, openTab, sleep }
