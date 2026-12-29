@@ -1,0 +1,1 @@
+- An agent asked in one chat about something it said in a terminal or developer-tool chat can now see its own answer. `peek_session` lists it as `answered`, beside what the person wrote. Before, it listed only their messages, so the agent could say it had never replied.

@@ -1174,29 +1174,34 @@ impl ArcStore {
     /// Settles a turn: `running` once its attempt is done, or `pending` when recovery finds
     /// the turn already answered and it must not run again. Terminal turns stay as they are.
     pub fn complete_turn(&self, inbound_key: &str) -> Result<()> {
+        self.transaction(|tx| complete_turn_in_tx(tx, inbound_key))
+    }
+
+    /// [`Self::complete_turn`] for a turn whose `answer` went back to the terminal or developer
+    /// tool that asked, listed in `session`'s timeline.
+    pub fn complete_answered_turn(
+        &self,
+        inbound_key: &str,
+        session: &str,
+        answer: &str,
+        now_ms: u64,
+    ) -> Result<()> {
         self.transaction(|tx| {
-            let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
-                kind: "turn_attempts".into(),
-                id: inbound_key.into(),
-            })?;
-            if !matches!(turn.status, TurnStatus::Running | TurnStatus::Pending) {
-                return Err(ArcError::Invalid {
-                    what: "turn transition",
-                    detail: format!(
-                        "`{inbound_key}` is `{}`, not running or pending",
-                        turn.status.as_str()
-                    ),
-                });
-            }
-            set_turn(
-                tx,
-                inbound_key,
-                TurnStatus::Completed,
-                turn.attempts,
-                None,
-                None,
-            )
+            complete_turn_in_tx(tx, inbound_key)?;
+            record_answer_in_tx(tx, inbound_key, session, answer, now_ms)
         })
+    }
+
+    /// The answer a turn gave once an approval let it go on. The turn itself was settled when it
+    /// stopped to ask.
+    pub fn record_answer(
+        &self,
+        inbound_key: &str,
+        session: &str,
+        answer: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.transaction(|tx| record_answer_in_tx(tx, inbound_key, session, answer, now_ms))
     }
 
     /// Where the files people sent in `session` are kept.
@@ -2146,25 +2151,7 @@ impl ArcStore {
     }
 
     fn record_local(&self, action: &str, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
-        self.transaction(|tx| {
-            let attempt = SideEffectAttempt {
-                idempotency_key: key,
-                action,
-                digest: &crate::util::sha256_hex(&serde_json::to_vec(receipt)?),
-                supports_idempotency: true,
-                can_reconcile: false,
-            };
-            if let AttemptOutcome::Started { .. } = begin_side_effect_in_tx(tx, &attempt, now_ms)? {
-                set_side_effect(tx, key, SideEffectStatus::Receipt, Some(receipt), now_ms)?;
-                flight(
-                    tx,
-                    now_ms,
-                    "side_effect.receipt",
-                    &require_side_effect(tx, key)?,
-                )?;
-            }
-            Ok(())
-        })
+        self.transaction(|tx| record_local_in_tx(tx, action, key, receipt, now_ms))
     }
 
     pub fn list_side_effects(
@@ -2185,6 +2172,73 @@ impl ArcStore {
             keys.iter().map(|k| require_side_effect(tx, k)).collect()
         })
     }
+}
+
+fn complete_turn_in_tx(tx: &Tx<'_>, inbound_key: &str) -> Result<()> {
+    let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
+        kind: "turn_attempts".into(),
+        id: inbound_key.into(),
+    })?;
+    if !matches!(turn.status, TurnStatus::Running | TurnStatus::Pending) {
+        return Err(ArcError::Invalid {
+            what: "turn transition",
+            detail: format!(
+                "`{inbound_key}` is `{}`, not running or pending",
+                turn.status.as_str()
+            ),
+        });
+    }
+    set_turn(
+        tx,
+        inbound_key,
+        TurnStatus::Completed,
+        turn.attempts,
+        None,
+        None,
+    )
+}
+
+fn record_answer_in_tx(
+    tx: &Tx<'_>,
+    inbound_key: &str,
+    session: &str,
+    answer: &str,
+    now_ms: u64,
+) -> Result<()> {
+    let said = serde_json::json!({"session": session, "text": answer});
+    record_local_in_tx(
+        tx,
+        "answer",
+        &format!("answer:{inbound_key}"),
+        &said,
+        now_ms,
+    )
+}
+
+fn record_local_in_tx(
+    tx: &Tx<'_>,
+    action: &str,
+    key: &str,
+    receipt: &Value,
+    now_ms: u64,
+) -> Result<()> {
+    let attempt = SideEffectAttempt {
+        idempotency_key: key,
+        action,
+        digest: &crate::util::sha256_hex(&serde_json::to_vec(receipt)?),
+        supports_idempotency: true,
+        can_reconcile: false,
+    };
+    if let AttemptOutcome::Started { .. } = begin_side_effect_in_tx(tx, &attempt, now_ms)? {
+        set_side_effect(tx, key, SideEffectStatus::Receipt, Some(receipt), now_ms)?;
+        flight(
+            tx,
+            now_ms,
+            "side_effect.receipt",
+            &require_side_effect(tx, key)?,
+        )?;
+    }
+    Ok(())
 }
 
 fn begin_side_effect_in_tx(

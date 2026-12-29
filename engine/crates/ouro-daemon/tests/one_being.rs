@@ -1969,6 +1969,91 @@ fn peek_shows_a_chats_recent_sends_and_who_sent_them() {
     );
 }
 
+#[test]
+fn peek_shows_what_the_agent_answered_in_a_terminal_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let ask = |session: &str, sense: &str, text: &str, model: &dyn ModelExecutor| {
+        clock.advance(1);
+        let mut req = TurnRequest::new(session, text);
+        req.transport = Some(sense.into());
+        let report = d.run_turn(&req, model);
+        // An answer comes after the question, and before whatever is asked next.
+        clock.advance(1);
+        report
+    };
+    let peek = |session: &str| -> Vec<(String, String)> {
+        let out = call(
+            &d,
+            "imessage:chat-owner",
+            "peek_session",
+            json!({"session": session}),
+        );
+        let entries = out["newest_first"].as_array().unwrap().iter();
+        entries
+            .map(|e| {
+                (
+                    e["kind"].as_str().unwrap().into(),
+                    e["text"].as_str().unwrap().into(),
+                )
+            })
+            .collect()
+    };
+    let entry = |kind: &str, text: &str| (kind.to_string(), text.to_string());
+
+    for (session, sense) in [("sam", "cli"), ("mcp:local:sam", "mcp")] {
+        let first = ask(session, sense, "how do I sign in?", &SyntheticModel)
+            .unwrap()
+            .text;
+        ask(
+            session,
+            sense,
+            r#"/tool rest {"reason":"she said bye"}"#,
+            &SyntheticModel,
+        )
+        .unwrap();
+        let refusing =
+            ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+        let refused = ask(session, sense, "something else", &refusing).unwrap();
+        assert_eq!(refused.status, "refused");
+        let down =
+            ouro_mind::testing::ScriptedModel::failing(ModelError::Unavailable("down".into()));
+        ask(session, sense, "still there?", &down).unwrap_err();
+        let last = ask(session, sense, "thanks", &SyntheticModel).unwrap().text;
+        assert!(!first.is_empty() && !last.is_empty());
+
+        let seen = peek(session);
+        let said: Vec<_> = seen.iter().filter(|(kind, _)| kind == "answered").collect();
+        assert_eq!(
+            said,
+            [&entry("answered", &last), &entry("answered", &first)],
+            "{seen:?}"
+        );
+        assert_eq!(seen[1], entry("received", "thanks"));
+        let end = &seen[seen.len() - 2..];
+        assert_eq!(
+            end,
+            [
+                entry("answered", &first),
+                entry("received", "how do I sign in?")
+            ]
+        );
+        assert!(seen.contains(&entry("rested", "she said bye")), "{seen:?}");
+    }
+
+    // Nobody gets what a habit ends with.
+    ask("habit:tidy", "habit", "tidy up", &SyntheticModel).unwrap();
+    assert!(
+        peek("habit:tidy")
+            .iter()
+            .all(|(kind, _)| kind == "received")
+    );
+}
+
 /// Runs one tool call in `session` with Family trust and returns its result.
 fn call(d: &Daemon, session: &str, tool: &str, input: serde_json::Value) -> serde_json::Value {
     static CALLS: AtomicUsize = AtomicUsize::new(0);

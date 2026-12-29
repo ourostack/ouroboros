@@ -896,6 +896,17 @@ fn turn_sense(req: &TurnRequest) -> &str {
         .unwrap_or("cli")
 }
 
+/// The words a turn asked for through `sense` gave back to the program that asked. A sense's reply
+/// is a send of its own, and what a habit, a scheduled task or a sub-agent ends with goes to nobody.
+fn answered_here<'a>(sense: &str, report: &'a TurnReport) -> Option<&'a str> {
+    let said = report.text.trim();
+    (matches!(sense, "cli" | "mcp")
+        && report.status == "completed"
+        && !said.is_empty()
+        && !ouro_core::is_silent_reply(said))
+    .then_some(said)
+}
+
 /// Notes waiting when this turn opened precede its first message. Their IDs stay
 /// there across an approval, even though the resumed turn has a fresh mailbox.
 fn account_idle_notes(cancel: &CancelToken, before: &[Message]) {
@@ -6582,7 +6593,15 @@ impl Daemon {
             }
             Ok(r) if r.status == "refused" => Ok(r),
             Ok(r) => {
-                arc.complete_turn(&key)?;
+                match answered_here(turn_sense(req), &r) {
+                    Some(said) => arc.complete_answered_turn(
+                        &key,
+                        &req.session,
+                        &self.redactor.redact(said),
+                        self.clock.now_ms(),
+                    )?,
+                    None => arc.complete_turn(&key)?,
+                }
                 self.after_turn();
                 Ok(r)
             }
@@ -7491,6 +7510,27 @@ impl Daemon {
         self.resume_inner(req, answer, model, None, TurnMailbox::own(req, "cli", None))
     }
 
+    /// The yes can come from anywhere, so the message that started the turn says who gets its answer.
+    fn record_resumed_answer(
+        &self,
+        arc: &ArcStore,
+        key: &str,
+        session: &str,
+        report: &TurnReport,
+    ) -> ouro_arc::Result<()> {
+        if let Some((sense, ..)) = arc.turn_origin(key)?
+            && let Some(said) = answered_here(&sense, report)
+        {
+            arc.record_answer(
+                key,
+                session,
+                &self.redactor.redact(said),
+                self.clock.now_ms(),
+            )?;
+        }
+        Ok(())
+    }
+
     fn tools_with_subagents(
         &self,
         origin: Option<ouro_arc::HabitOrigin>,
@@ -8041,6 +8081,21 @@ impl Daemon {
         report.delivered = delivered;
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
+        if let Some(key) = original_key.as_deref()
+            && let Err(error) = self.record_resumed_answer(&shared.arc, key, &req.session, &report)
+        {
+            // The turn is over and its answer is on its way: only the other sessions miss it.
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "answer_not_recorded",
+                    Level::Error,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", req.session.as_str())
+                .attr("error", error.to_string()),
+            );
+        }
         DaemonResumeOutcome {
             disposition,
             checkpoint_retired,
@@ -8200,6 +8255,46 @@ mod approval_durability_tests {
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "Truthful and reversible.").unwrap();
         root
+    }
+
+    #[test]
+    fn an_answer_given_after_an_approval_is_listed_only_where_no_sense_sends_it() {
+        for (transport, listed) in [("cli", true), ("mcp", true), ("imessage", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = make_test_bundle(dir.path());
+            let d = Daemon::open(&root)
+                .unwrap()
+                .with_tools(Box::new(DeployOnceTool(Arc::default())));
+            let mut req = TurnRequest::new("review", "deploy it");
+            req.inbound_key = Some("original".into());
+            req.transport = Some(transport.into());
+            req.trust = Trust::Family;
+            let model = SuspendThenOutageModel {
+                outage: AtomicBool::new(false),
+            };
+            let answered = || -> Vec<String> {
+                let moments = d.arc_store().unwrap().timeline(&Default::default());
+                let answers = moments.unwrap().into_iter();
+                answers
+                    .filter(|m| m.kind == ouro_arc::MomentKind::Answered)
+                    .map(|m| format!("{} in {}", m.text, m.session))
+                    .collect()
+            };
+            let card = d.run_turn(&req, &model).unwrap().approval.unwrap();
+            assert!(answered().is_empty(), "it has only asked");
+            let answer = ApprovalAnswer {
+                checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+                digest: card["digest"].as_str().unwrap().into(),
+                approved: true,
+                actor_trust: Trust::Family,
+            };
+            let report = d
+                .decide_approval(&answer, None, LaneName::Outward, &model)
+                .unwrap();
+            assert_eq!(report.text, "done");
+            let expected: &[&str] = if listed { &["done in review"] } else { &[] };
+            assert_eq!(answered(), expected, "{transport}");
+        }
     }
 
     #[test]

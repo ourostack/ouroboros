@@ -18,6 +18,9 @@ pub enum MomentKind {
     NotSent,
     /// A message that arrived in the session.
     Received,
+    /// The turn's answer, given back to the terminal or developer tool that asked. No sense sent
+    /// it, so nothing else lists it.
+    Answered,
     /// The session's turn ended on a decision to say nothing.
     Rested,
     /// Guidance another of the agent's sessions left for this one.
@@ -67,7 +70,8 @@ pub struct Span<'a> {
     pub since: Option<Mark>,
     /// Up to this mark, itself left out.
     pub until: Option<Mark>,
-    /// Leaves out what the session was sent or told: only what the agent said or decided.
+    /// Leaves out what the session was sent or told, and answers to a terminal or developer tool:
+    /// only what the agent sent or decided.
     pub own: bool,
     /// The newest this many; all of them when `None`.
     pub limit: Option<u64>,
@@ -124,7 +128,7 @@ WITH moments AS (
   FROM side_effect_journal j LEFT JOIN side_effect_payloads p USING (idempotency_key)
   LEFT JOIN runtime_blobs check_note ON check_note.key = 'send-check:' || j.idempotency_key
   LEFT JOIN control_flags refused ON refused.name = 'refused:' || j.idempotency_key AND refused.value = 1
-  WHERE (j.action IN ('sense.outbound', 'rest') OR j.action = 'steer' AND NOT ?6)
+  WHERE (j.action IN ('sense.outbound', 'rest') OR j.action IN ('steer', 'answer') AND NOT ?6)
     AND (j.status = 'receipt' OR (NOT ?6 AND j.status IN ('unknown', 'cleared') AND check_note.key IS NOT NULL))
     AND at BETWEEN ?2 AND ?4
   UNION ALL
@@ -307,6 +311,7 @@ impl ArcStore {
             Ok(Moment {
                 kind: match r.get::<_, String>(0)?.as_str() {
                     "received" => MomentKind::Received,
+                    "answer" => MomentKind::Answered,
                     "rest" => MomentKind::Rested,
                     "steer" => MomentKind::Steered,
                     "unconfirmed" => MomentKind::Unconfirmed,
