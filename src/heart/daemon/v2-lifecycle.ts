@@ -69,15 +69,15 @@ export function v2Runner(deps: OuroCliDeps): NonNullable<OuroCliDeps["captureV2C
   return deps.captureV2Command ?? real
 }
 
-function printed(answer: V2Answer): string {
-  return [answer.stdout, answer.stderr].map((text) => text.trim()).filter(Boolean).join("\n")
+function printed(answer: V2Answer, agent: V2Agent): string {
+  return sayOuro([answer.stdout, answer.stderr].map((text) => text.trim()).filter(Boolean).join("\n"), agent.name)
 }
 
 /** What to say when ouro-v2 didn't do what was asked. */
 function failure(verb: V2Verb, agent: V2Agent, answer: V2Answer): string {
   const again = `ouro-v2 ${verb} --bundle ${shellArg(agent.bundleRoot)}`
   if (answer.exitCode === null) return `ouro-v2 didn't answer in time, so whether ${agent.name} runs is unknown. Run it yourself to watch it: ${again}`
-  return sayOuro(printed(answer), agent.name) || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing. Run it yourself to watch it: ${again}`
+  return printed(answer, agent) || `ouro-v2 stopped with exit code ${answer.exitCode} and said nothing. Run it yourself to watch it: ${again}`
 }
 
 function indent(text: string): string {
@@ -151,7 +151,7 @@ async function startOne(agent: V2Agent, deps: OuroCliDeps, progress: StartProgre
     const answer = await askV2("up", agent, deps)
     if (answer.exitCode === 0) {
       progress.completePhase(label)
-      return sayOuro(printed(answer), agent.name) || `${agent.name}: started`
+      return printed(answer, agent) || `${agent.name}: started`
     }
     why = failure("up", agent, answer)
   } catch (error) {
@@ -409,7 +409,7 @@ async function stopOne(agent: V2Agent, deps: OuroCliDeps): Promise<{ text: strin
   let why: string
   try {
     const answer = await askV2("down", agent, deps)
-    if (answer.exitCode === 0) return { text: printed(answer) || `${agent.name}: stopped`, ok: true }
+    if (answer.exitCode === 0) return { text: printed(answer, agent) || `${agent.name}: stopped`, ok: true }
     why = failure("down", agent, answer)
   } catch (error) {
     why = (error as Error).message

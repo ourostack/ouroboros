@@ -496,6 +496,12 @@ describe("ouro stop", () => {
     expect(deps.sendCommand).not.toHaveBeenCalled()
   })
 
+  it("names ouro in what a stop says about starting again", async () => {
+    v2Agent("ada", "live")
+    const { deps } = cli({ "down ada": ok("daemon ada: stopped. launchd (bot.ouro.v2.ada) won't start it until `ouro-v2 up --agent ada` or the next login.\n") })
+    expect(await runOuroCli(["stop"], deps)).toContain("until `ouro up --agent ada` or the next login")
+  })
+
   it("stops only v1's daemon where no ouro-v2 agent runs", async () => {
     v2Agent("ada", "cloned")
     bundle("butler", V1)
