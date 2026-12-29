@@ -44,7 +44,7 @@ jobs:
       - name: Assess SQLite's test-only no-sync file layer with FULL retained
         run: |
           set +e
-          cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"' test --locked -p ouro-arc --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --exact --nocapture > arc-current.log 2>&1
+          cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"' test --locked -p ouro-arc --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --ignored --exact --nocapture > arc-current.log 2>&1
           current=$?
           cat arc-current.log
           printf 'no_sync_full_current=%s\n' "$current" | tee -a arc-outcomes.txt
@@ -107,17 +107,23 @@ jobs:
                       Ok(())
                   })?;
                   original_retry(&mut conn, deadline, |conn, phase| {
-                      schema::migrate_with_timing(conn, phase, timing.as_deref_mut())
+                      let result = schema::migrate_with_timing(conn, phase, timing.as_deref_mut());
+                      if result.as_ref().is_err_and(ArcError::is_busy)
+                          && let Some(after_busy) = after_busy.as_deref_mut()
+                      {
+                          after_busy();
+                      }
+                      result
                   })?;
           '''
           path.write_text(text[:start] + original + text[end:])
           PY
           git diff -- crates/ouro-arc/src/store.rs > arc-original-control.patch
           set +e
-          cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"' test --locked -p ouro-arc --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --exact --nocapture > arc-original.log 2>&1
+          cargo --config 'env.LIBSQLITE3_FLAGS="-DSQLITE_NO_SYNC"' test --locked -p ouro-arc --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --ignored --exact --nocapture > arc-original.log 2>&1
           original=$?
           cat arc-original.log
-          if [ "$original" -ne 0 ] && grep -q 'failed to open fresh db: sqlite: database is locked' arc-original.log && grep -q '1 failed' arc-original.log; then
+          if [ "$original" -ne 0 ] && grep -q 'failed to open during migration handoff: sqlite: database is locked' arc-original.log && grep -q '1 failed' arc-original.log; then
             verdict='original opening race: FAILED as required'
             accepted=0
           else

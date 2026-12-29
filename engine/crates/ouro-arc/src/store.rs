@@ -684,12 +684,21 @@ impl ArcStore {
     /// Like [`Self::open`], reporting setup context once only if a lock prevents opening.
     #[doc(hidden)]
     pub fn open_with_busy_report(path: &Path, report: impl FnMut(String)) -> Result<Self> {
-        Self::open_with_budget(path, SQLITE_BUSY_TIMEOUT, report, None)
+        Self::open_with_budget(path, SQLITE_BUSY_TIMEOUT, report, None, None)
     }
 
     /// The concurrent first-open test needs the successful writer's context too.
     #[doc(hidden)]
     pub fn open_with_setup_report(path: &Path) -> (Result<Self>, String) {
+        Self::open_with_setup_report_after_busy_migration(path, || {})
+    }
+
+    /// Lets the opening regression publish a migration between a busy attempt and its retry.
+    #[doc(hidden)]
+    pub fn open_with_setup_report_after_busy_migration(
+        path: &Path,
+        mut after_busy: impl FnMut(),
+    ) -> (Result<Self>, String) {
         let mut timing = MigrationTiming::default();
         let mut busy = String::new();
         let result = Self::open_with_budget(
@@ -697,6 +706,7 @@ impl ArcStore {
             SQLITE_BUSY_TIMEOUT,
             |detail| busy = format!("{detail}, "),
             Some(&mut timing),
+            Some(&mut after_busy),
         );
         (result, format!("{busy}{}", timing.report()))
     }
@@ -706,6 +716,7 @@ impl ArcStore {
         budget: Duration,
         mut report: impl FnMut(String),
         mut timing: Option<&mut MigrationTiming>,
+        mut after_busy: Option<&mut dyn FnMut()>,
     ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             private_files::create_dir(parent).map_err(|e| io_err(parent, e))?;
@@ -722,7 +733,13 @@ impl ArcStore {
             .inspect_err(|err| wait.report_busy(err, &mut report))?;
         retry_on_busy(&mut conn, &mut wait, &mut report, configure_connection)?;
         retry_on_busy(&mut conn, &mut wait, report, |conn, phase| {
-            schema::migrate_with_timing(conn, phase, timing.as_deref_mut())
+            let result = schema::migrate_with_timing(conn, phase, timing.as_deref_mut());
+            if result.as_ref().is_err_and(ArcError::is_busy)
+                && let Some(after_busy) = after_busy.as_deref_mut()
+            {
+                after_busy();
+            }
+            result
         })?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         Ok(Self::connected(path, conn))
@@ -1383,6 +1400,7 @@ mod tests {
                 Duration::ZERO,
                 |detail| reports.push(detail),
                 Some(&mut timing),
+                None,
             )
             .unwrap_err();
             assert_eq!(timing.holds, 0);

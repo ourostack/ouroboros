@@ -505,12 +505,15 @@ fn day_from_ms_is_utc_calendar() {
 }
 
 #[test]
+#[ignore = "requires the isolated SQLite no-sync test build run by rust-v2"]
 fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
     use std::sync::{Arc, Barrier};
     use std::time::Instant;
 
     const THREADS: usize = 8;
     const ROUNDS: usize = 8;
+
+    verify_open_during_migration_handoff();
 
     for round in 0..ROUNDS {
         let b = bundle();
@@ -567,6 +570,47 @@ fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
         }
         verify_open_round(&db, THREADS, &reports);
     }
+}
+
+fn verify_open_during_migration_handoff() {
+    use std::sync::mpsc;
+
+    let b = bundle();
+    let db = bundle_db_path(b.path());
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let holder = Connection::open(&db).unwrap();
+    holder
+        .execute_batch("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE")
+        .unwrap();
+    let (waiting, observed) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    let path = db.clone();
+    let opener = std::thread::spawn(move || {
+        let mut signalled = false;
+        ArcStore::open_with_setup_report_after_busy_migration(&path, || {
+            if !signalled {
+                waiting.send(()).unwrap();
+                resumed.recv().unwrap();
+                signalled = true;
+            }
+        })
+    });
+    if observed.recv().is_err() {
+        let (opened, context) = opener.join().unwrap();
+        panic!("opener did not observe the held migration lock: {opened:?} ({context})");
+    }
+    holder.execute_batch("COMMIT").unwrap();
+    drop(ArcStore::open(&db).unwrap());
+    holder
+        .execute_batch("BEGIN IMMEDIATE; INSERT INTO counters VALUES ('pending', 1)")
+        .unwrap();
+    resume.send(()).unwrap();
+    let (opened, context) = opener.join().unwrap();
+    assert!(!holder.is_autocommit());
+    let store = opened
+        .unwrap_or_else(|e| panic!("failed to open during migration handoff: {e} ({context})"));
+    assert_eq!(store.schema_version().unwrap(), ouro_arc::SCHEMA_VERSION);
+    holder.execute_batch("ROLLBACK").unwrap();
 }
 
 fn verify_open_round(db: &std::path::Path, threads: usize, reports: &[String]) {
