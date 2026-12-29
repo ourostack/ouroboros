@@ -1,7 +1,7 @@
 //! `ouro-v2 models`: what an agent's own credential lists, which models are later releases of its
 //! lanes', and a switch that writes agent.json only after the new model answers on each lane.
 
-use ouro_core::ManualClock;
+use ouro_core::{Clock, ManualClock};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::MemorySink;
 use ouro_daemon::credentials::{CredentialManager, MemoryKeychain};
