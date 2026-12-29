@@ -99,7 +99,7 @@ impl ArcStore {
         Ok(())
     }
 
-    fn save_receipt(&self, receipt: SavedReceipt) -> Result<SavedReceipt> {
+    fn persist_returned_receipt(&self, receipt: SavedReceipt) -> Result<SavedReceipt> {
         let dir = self.receipts_dir();
         private_files::create_dir(&dir).map_err(|e| io_err(&dir, e))?;
         let path = self.receipt_path(&receipt.key);
@@ -306,7 +306,7 @@ impl ArcStore {
         match self.apply_receipt(&saved) {
             Ok(()) => Ok(()),
             Err(_) => {
-                let saved = self.save_receipt(saved)?;
+                let saved = self.persist_returned_receipt(saved)?;
                 self.apply_receipt(&saved)
             }
         }
