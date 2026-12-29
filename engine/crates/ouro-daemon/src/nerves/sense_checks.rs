@@ -300,8 +300,22 @@ fn verdict(
     let intake = &live["intake"];
     let running = oldest_turn(intake, Some(id), now_ms, redactor).unwrap_or_default();
     let turned_away = &intake["refused_on"][id];
-    let since = (intake["since_ms"].as_u64()).or(turned_away["since_ms"].as_u64());
-    let full = since.map(|since| {
+    // The chat that has been out of room longest, when that is why.
+    let crowded = (turned_away["chats"].as_array())
+        .and_then(|chats| chats.iter().min_by_key(|chat| chat["since_ms"].as_u64()))
+        .and_then(|chat| {
+            let since = |name: &str| Some(age(now_ms.saturating_sub(chat[name].as_u64()?)));
+            let turn = since("started_ms").map(|t| format!(" behind a turn running for {t}"));
+            Some(format!(
+                "{} busy for {}: {} messages from people it doesn't know waiting{}, {} more refused; those from people it knows are kept",
+                redactor.redact(chat["chat"].as_str()?),
+                since("since_ms")?,
+                chat["waiting"],
+                turn.unwrap_or_default(),
+                chat["count"]
+            ))
+        });
+    let full = intake["since_ms"].as_u64().map(|since| {
         format!(
             "daemon busy for {}: {} turns running, {} chats waiting, {} messages from people it doesn't know refused; those from people it knows are kept",
             age(now_ms.saturating_sub(since)),
@@ -320,9 +334,8 @@ fn verdict(
         {
             says += &running;
         }
-        if let Some(full) = full
-            .as_ref()
-            .filter(|_| code == codes::SENSE_MESSAGE_UNANSWERED)
+        if let Some(full) =
+            (full.as_ref().or(crowded.as_ref())).filter(|_| code == codes::SENSE_MESSAGE_UNANSWERED)
         {
             says += &format!("; {full}");
         }
@@ -403,10 +416,13 @@ fn verdict(
         )),
         None => full
             .clone()
-            .filter(|_| id == "a2a" || turned_away["count"].as_u64() > Some(0)),
+            .filter(|_| id == "a2a" || turned_away.is_object()),
     };
-    if let Some(mut says) = busy {
-        says += &oldest_turn(intake, None, now_ms, redactor).unwrap_or_default();
+    let busy =
+        busy.map(|says| says + &oldest_turn(intake, None, now_ms, redactor).unwrap_or_default());
+    let busy: Vec<_> = busy.into_iter().chain(crowded.clone()).collect();
+    if !busy.is_empty() {
+        let says = busy.join("; ");
         return red(says, codes::INTAKE_BUSY,
             "check running turns with `ouro-v2 status`; run `ouro-v2 doctor` again when capacity returns".into(),
             RepairActor::AgentRunnable);
@@ -965,10 +981,30 @@ mod tests {
         l["intake"]["since_ms"] = Value::Null;
         let v = &run(&b, &db, Some(&l))[0];
         assert!(v.ok() && v.says.contains("100 joined"), "{}", v.says);
-        l["intake"]["refused_on"] = json!({"a2a": {"since_ms": NOW - 2 * MIN, "count": 3}});
+        let group = json!({"since_ms": NOW - 2 * MIN, "count": 3, "chats": [
+            {"chat": "a2a:group", "since_ms": NOW - 2 * MIN, "count": 3, "waiting": 64,
+                "started_ms": NOW - 60 * MIN}]});
+        l["intake"]["refused_on"] = json!({"a2a": group});
         let v = &run(&b, &db, Some(&l))[0];
-        assert!(!v.ok() && v.says.contains("busy for 2 min"), "{}", v.says);
-        l["intake"]["refused_on"] = json!({"teams": {"since_ms": NOW - 2 * MIN, "count": 3}});
+        assert!(!v.ok(), "{}", v.says);
+        // The chat with no room, not the older turn that keeps nobody out.
+        for text in [
+            "a2a:group busy for 2 min",
+            "64 messages",
+            "running for 1 h",
+            "3 more",
+        ] {
+            assert!(v.says.contains(text), "{}", v.says);
+        }
+        assert!(!v.says.contains("a2a:example"), "{}", v.says);
+        assert!(!v.says.contains("daemon busy"), "{}", v.says);
+        l["intake"]["since_ms"] = json!(NOW - MIN);
+        let v = &run(&b, &db, Some(&l))[0];
+        for text in ["daemon busy for 1 min", "a2a:example", "a2a:group busy"] {
+            assert!(v.says.contains(text), "{}", v.says);
+        }
+        l["intake"]["since_ms"] = Value::Null;
+        l["intake"]["refused_on"] = json!({"teams": group});
         assert!(run(&b, &db, Some(&l))[0].ok(), "another sense's refusals");
         l["senses"][0]["health"]["inbound_busy"] = json!({"since_ms": NOW - MIN,
             "refused": 7, "inflight": 8});
