@@ -68,6 +68,8 @@ struct Answers {
     manner: Option<String>,
     provider: String,
     model: String,
+    /// Whether the answers name the model.
+    chose_model: bool,
     /// None for the offline model, which needs no account.
     credential: Option<Zeroizing<String>>,
     talk: Option<Talk>,
@@ -203,6 +205,10 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
         replaced = make(&answers, &root, hands, &again)?;
     }
 
+    let open = |root: &Path| {
+        let then = format!("; then run `{again}`, which carries on from there");
+        reopen(root, &format!("{agent} is only part set up: "), &then)
+    };
     let half = |problem: String, fix: &str| {
         stop(
             "hatch_unfinished",
@@ -252,6 +258,7 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
             ));
         }
     }
+    let Thinks { model, said, .. } = thinks_with(&answers, &open(&root)?, &word);
     mark_finished(&root, person).map_err(|e| {
         let at = marker.display();
         half(
@@ -267,6 +274,7 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
         }
         None => format!("{person} can talk to it on that computer with `{chat}`."),
     };
+    let meet = format!("{meet} {said}");
     let kept = match resumed {
         true => {
             " It was already made, so it keeps what it was told about them then; they can tell it what has changed."
@@ -286,7 +294,7 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
     let mut out = done(&answers, &root, &summary);
     out.data = Some(json!({
         "agent": agent, "person": person, "bundle": root, "computer": hands.computer,
-        "telegram": bot, "already_here": false, "carried_on": resumed,
+        "telegram": bot, "already_here": false, "carried_on": resumed, "model": model,
     }));
     out.next = vec![next_step(chat, format!("talk to {agent} on this computer"))];
     Ok(ExecResult::Outcome {
@@ -297,6 +305,8 @@ fn hatch(file: &str, hands: &Hands) -> Result<ExecResult, Stop> {
 
 /// An agent whose setup got to the end is only seen to be running: what it is by now is its own.
 fn running(answers: &Answers, root: &Path, hands: &Hands, word: &str) -> Result<ExecResult, Stop> {
+    let exists = format!("{} is already set up, and ", answers.agent);
+    let open = |root: &Path| reopen(root, &exists, "");
     let agent = &answers.agent;
     let started = (hands.start)(open(root)?);
     let again_later = starts_again(&started);
@@ -311,15 +321,27 @@ fn running(answers: &Answers, root: &Path, hands: &Hands, word: &str) -> Result<
         "{agent} was already set up here for {}, and it is running. Nothing in it was changed.{again_later}",
         answers.person
     );
+    let Thinks {
+        provider,
+        model,
+        said,
+    } = thinks_with(answers, &open(root)?, word);
+    let summary = format!("{summary} {said}");
     let mut out = done(answers, root, &summary);
     out.data = Some(json!({
         "agent": agent, "person": answers.person, "bundle": root,
-        "computer": hands.computer, "already_here": true,
+        "computer": hands.computer, "already_here": true, "model": model,
     }));
-    out.next = vec![next_step(
-        format!("{TOOL_NAME} auth --agent {word}"),
-        "replace its model credential",
-    )];
+    out.next = vec![match provider.as_str() {
+        SYNTHETIC_PROVIDER => next_step(
+            format!("{TOOL_NAME} chat --agent {word}"),
+            format!("talk to {agent} on this computer"),
+        ),
+        provider => next_step(
+            keep_key(word, provider),
+            "replace its model credential with the one on standard input",
+        ),
+    }];
     Ok(ExecResult::Outcome {
         text: summary,
         outcome: Box::new(out),
@@ -346,12 +368,99 @@ fn open(root: &Path) -> Result<Daemon, Stop> {
         stop(
             "bundle_unreadable",
             format!("{} doesn't open: {e}", root.display()),
-            format!(
-                "run `{TOOL_NAME} doctor --bundle {}`",
-                shell_word(&root.to_string_lossy())
-            ),
+            // `doctor` can't open it either.
+            "repair the file it names",
         )
     })
+}
+
+/// Opens an agent that is already made, so whoever reads that it doesn't open has to hear, with
+/// `exists`, that it is there.
+fn reopen(root: &Path, exists: &str, then: &str) -> Result<Daemon, Stop> {
+    open(root).map_err(|why| {
+        let (problem, fix) = went_wrong(refused(why)).unwrap_or_default();
+        let (problem, fix) = (format!("{exists}{problem}"), format!("{fix}{then}"));
+        stop("hatch_unfinished", problem, fix)
+    })
+}
+
+/// The command that keeps the credential it is given on standard input.
+fn keep_key(word: &str, provider: &str) -> String {
+    format!("{TOOL_NAME} auth --agent {word} --provider {provider} --credential-stdin")
+}
+
+/// What the agent answers people with, and what to tell them about it.
+struct Thinks {
+    provider: String,
+    model: String,
+    said: String,
+}
+
+/// It comes from the agent's own settings: one that was already made keeps its model whatever the
+/// answers say now, so this says when that isn't the one they name. The answers can be old, and its
+/// person can have moved it since, so whether to move it is theirs to say.
+fn thinks_with(answers: &Answers, daemon: &Daemon, word: &str) -> Thinks {
+    let named = |lane| {
+        let lane = daemon.bundle().agent.lane(lane);
+        let or_none = |name: &Option<String>| name.clone().unwrap_or_else(|| "nothing".into());
+        (or_none(&lane.provider), or_none(&lane.model))
+    };
+    let outward = named(LaneName::Outward);
+    let inner = named(LaneName::Inner);
+    let on = |(provider, model): &(String, String)| format!("{model} on `{provider}`");
+    let mut said = match inner == outward {
+        true => format!("It thinks with {}.", on(&outward)),
+        false => format!(
+            "It thinks with {} when it talks to people, and {} otherwise.",
+            on(&outward),
+            on(&inner)
+        ),
+    };
+    let Answers {
+        person,
+        provider: asked_provider,
+        model: asked,
+        ..
+    } = answers;
+    let uses = |lane: &(String, String)| lane.0 == *asked_provider;
+    let has_account = uses(&outward) || uses(&inner);
+    let only_account = uses(&outward) && uses(&inner);
+    // It has the key already when one of its lanes is on that account.
+    let key = match &answers.credential {
+        Some(credential) if !has_account => {
+            let what = match credential.starts_with('{') {
+                true => "all of `credentials`",
+                false => "the key",
+            };
+            format!(
+                "give {what} on standard input to `{}` and ",
+                keep_key(word, asked_provider)
+            )
+        }
+        _ => String::new(),
+    };
+    let to =
+        format!("{TOOL_NAME} models --agent {word} --lane both --provider {asked_provider} --use");
+    if answers.chose_model {
+        let same = ouro_daemon::models::same_model(asked, &outward.1)
+            && ouro_daemon::models::same_model(asked, &inner.1);
+        if !(only_account && same) {
+            said += &format!(
+                " The answers name {asked} on `{asked_provider}`. If {person} wants that for everything now, {key}run `{to} {}`.",
+                shell_word(asked)
+            );
+        }
+    } else if !has_account {
+        said += &format!(
+            " The answers name an account with `{asked_provider}`, which it doesn't use, and no model. If {person} wants that account, agree on a model with them; then {key}run `{to} <model>`."
+        );
+    }
+    let (provider, model) = outward;
+    Thinks {
+        provider,
+        model,
+        said,
+    }
 }
 
 /// What a step that ends in its own answer got stuck on, and what to do about it.
@@ -570,7 +679,9 @@ fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecRe
             "use an API key from platform.claude.com, or another provider".into(),
         ));
     }
-    let model = word(&given["model"]).unwrap_or_else(|| default_model(&provider).into());
+    let chosen = word(&given["model"]);
+    let chose_model = chosen.is_some();
+    let model = chosen.unwrap_or_else(|| default_model(&provider).into());
     Ok(Ok(Answers {
         agent,
         person,
@@ -578,6 +689,7 @@ fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecRe
         manner: word(&given["manner"]),
         provider,
         model,
+        chose_model,
         credential,
         talk,
     }))
