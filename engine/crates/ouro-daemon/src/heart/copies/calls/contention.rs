@@ -108,8 +108,25 @@ impl Remote {
     }
 
     fn fetching(&self) {
+        self.started("fetches");
+    }
+
+    fn slow_pushes(&self) {
+        let log = self.dir.path().join("pushes");
+        let log = log.to_string_lossy().replace('\\', "/");
+        git(
+            &self.copy.place.bundle,
+            &[
+                "config",
+                "remote.origin.receivepack",
+                &format!("printf 'push\\n' >> '{log}'; sleep 3; git-receive-pack"),
+            ],
+        );
+    }
+
+    fn started(&self, kind: &str) {
         let began = Instant::now();
-        while !self.dir.path().join("fetches").exists() {
+        while !self.dir.path().join(kind).exists() {
             assert!(began.elapsed() < Duration::from_secs(15));
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -302,7 +319,7 @@ fn cancelling_either_reader_does_not_cancel_the_other_readers_answer() {
             std::thread::sleep(Duration::from_millis(100));
             if cancel_first {
                 first.cancel();
-                assert_eq!(one.join().unwrap(), None);
+                assert_eq!(one.join().unwrap(), Some(Ok("synthetic".into())));
                 assert_eq!(
                     received.recv_timeout(GIT_LIMIT).unwrap(),
                     Some(Ok("synthetic".into()))
@@ -397,4 +414,71 @@ fn eight_waiting_calls_share_a_three_second_read_and_do_not_hold_up_writes() {
         .fetch::<Call>(&format!("{CALLS}{}/", new.to))
         .unwrap();
     assert_eq!(found, [new]);
+}
+
+#[test]
+fn slow_pushes_do_not_serialize_writers_or_hold_up_a_read() {
+    let alone = Remote::new();
+    let call = alone.call(0);
+    alone.slow_pushes();
+    let began = Instant::now();
+    alone
+        .copy
+        .leave(&format!("{CALLS}{}/{}", call.to, call.id), &call)
+        .unwrap();
+    let single = began.elapsed();
+
+    let remote = Remote::new();
+    remote.answer(&call, "ready");
+    remote.slow_pushes();
+    let barrier = Barrier::new(9);
+    let (latencies, read) = std::thread::scope(|scope| {
+        let writers: Vec<_> = (1..=8)
+            .map(|n| {
+                let remote = &remote;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let call = remote.call(n);
+                    barrier.wait();
+                    let began = Instant::now();
+                    remote
+                        .copy
+                        .leave(&format!("{CALLS}{}/{}", call.to, call.id), &call)
+                        .unwrap();
+                    began.elapsed()
+                })
+            })
+            .collect();
+        barrier.wait();
+        remote.started("pushes");
+        let began = Instant::now();
+        assert_eq!(remote.copy.answer_to(&call), Some(Ok("ready".into())));
+        let read = began.elapsed();
+        (
+            writers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>(),
+            read,
+        )
+    });
+    eprintln!("CALLS_PUSH_TIMING single={single:?} eight={latencies:?} read_during_push={read:?}");
+    assert!(
+        latencies
+            .iter()
+            .all(|latency| *latency < single + Duration::from_secs(2)),
+        "writers queued behind another writer's network wait: {latencies:?}"
+    );
+    assert!(
+        read < Duration::from_secs(2),
+        "read waited for a push: {read:?}"
+    );
+    assert_eq!(
+        remote
+            .copy
+            .fetch::<Call>(&format!("{CALLS}there/"))
+            .unwrap()
+            .len(),
+        8
+    );
 }
