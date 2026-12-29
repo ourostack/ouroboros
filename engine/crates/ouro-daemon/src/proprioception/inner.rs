@@ -626,6 +626,18 @@ mod tests {
                 assert_eq!(opened["due_local"], label);
                 ids.push(opened["id"].as_str().unwrap().to_string());
             }
+            let minute = memory_tool(
+                root,
+                &arc,
+                start - 6 * hour,
+                "track_promise",
+                json!({"action":"open","friend":"friend-robin","promise":"exact minute control",
+                    "due":format!("{day}T18:00Z")}),
+            );
+            let minute_id = minute["id"].as_str().unwrap();
+            let minute_at = ouro_arc::parse_iso8601_utc_ms(&format!("{day}T18:00:00Z")).unwrap();
+            assert_eq!(minute["due_at_ms"], minute_at);
+            println!("Exact-minute opening {zone} {day}: {minute}");
             for (id, status, due) in [
                 ("stored-day", "pending", day.to_string()),
                 ("dated-ask", "asked", day.to_string()),
@@ -681,6 +693,9 @@ mod tests {
                     .unwrap();
                 assert_eq!(exact.day, Some(calendar.day(instant)));
                 assert_eq!(exact.overdue, instant < now);
+                let exact_minute = board.due.iter().find(|d| d.id == minute_id).unwrap();
+                assert_eq!(exact_minute.day, Some(calendar.day(minute_at)));
+                assert_eq!(exact_minute.overdue, minute_at < now);
                 let body = sense(
                     &arc,
                     root,
@@ -716,6 +731,10 @@ mod tests {
                 assert_eq!(exact["due_at_ms"], instant);
                 assert_eq!(exact["due_day"], calendar.day(instant));
                 assert_eq!(exact["overdue"], now > instant);
+                let exact_minute = hits.iter().find(|h| h["id"] == minute_id).unwrap();
+                assert_eq!(exact_minute["due_at_ms"], minute_at);
+                assert_eq!(exact_minute["due_day"], calendar.day(minute_at));
+                assert_eq!(exact_minute["overdue"], now > minute_at);
                 let after: Vec<_> = arc
                     .list(KIND_OBLIGATIONS)
                     .unwrap()

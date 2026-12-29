@@ -13,7 +13,8 @@
 use crate::heart::hand_off;
 use ouro_arc::{
     ArcStore, Calendar, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
-    day_from_ms, format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_due, record_time_ms,
+    day_from_ms, format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_due, record_due_ms,
+    record_time_ms,
 };
 use ouro_mind::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
@@ -74,8 +75,8 @@ pub(crate) fn deadline(body: &Value, owner_calendar: &Calendar) -> Option<Deadli
         .and_then(|zone| jiff::tz::TimeZone::get(zone).ok())
         .map(Calendar::new);
     let calendar = explicit.as_ref().unwrap_or(owner_calendar);
-    let (raw, instant) = record_due(body);
-    if let Some(day) = raw.as_deref().map(str::trim).filter(|day| day.len() == 10)
+    let raw = record_due(body).and_then(Value::as_str).map(str::trim);
+    if let Some(day) = raw.filter(|day| day.len() == 10)
         && day.parse::<jiff::civil::Date>().is_ok()
     {
         return Some(Deadline {
@@ -84,6 +85,9 @@ pub(crate) fn deadline(body: &Value, owner_calendar: &Calendar) -> Option<Deadli
             date_only: true,
         });
     }
+    let instant = raw
+        .and_then(|raw| parse_iso8601_utc_ms(raw).ok())
+        .or_else(|| record_due_ms(body));
     let at_ms = due_ms(
         instant,
         record_time_ms(body).filter(|_| body["status"] != ASKED),
@@ -681,5 +685,26 @@ mod tests {
         assert_eq!(due_ms(Some(5), Some(1)), Some(5));
         assert_eq!(due_ms(None, Some(1)), Some(1 + DEFAULT_DUE_MS));
         assert_eq!(due_ms(None, None), None);
+    }
+
+    #[test]
+    fn accepted_exact_spellings_and_numeric_milliseconds_keep_their_instant() {
+        let calendar = Calendar::new(jiff::tz::TimeZone::get("America/Los_Angeles").unwrap());
+        for (raw, utc) in [
+            ("2026-06-09T18:00Z", "2026-06-09T18:00:00Z"),
+            ("2026-06-10T02:00+09:00", "2026-06-09T17:00:00Z"),
+            ("2026-06-09T18:00-07:00", "2026-06-10T01:00:00Z"),
+            ("2026-06-09T18:00:00.789Z", "2026-06-09T18:00:00.789Z"),
+        ] {
+            let at = parse_iso8601_utc_ms(utc).unwrap();
+            for value in [json!(raw), json!(at)] {
+                let due = deadline(&json!({"dueAt":value,"status":"pending"}), &calendar).unwrap();
+                assert_eq!(due.at_ms, at, "{raw}");
+                assert_eq!(due.day, calendar.day(at));
+                assert!(!due.date_only);
+                assert!(!due.overdue(at));
+                assert!(due.overdue(at + 1));
+            }
+        }
     }
 }
