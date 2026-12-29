@@ -923,3 +923,57 @@ fn check_trim(overflow: bool) {
         check_send(&world, &next.requests()[step]);
     }
 }
+
+/// The store can't save the refusal when it comes, and they write again before it can.
+#[test]
+fn a_refusal_after_an_approval_is_told_once_it_can_be_saved_and_never_read_before() {
+    const ASK: &str = "Get us a table by the harbour";
+    let (world, clock) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(|_, step| match step {
+            0 => Ok(vec![
+                ModelEvent::Block(ContentBlock::tool_use("book", "book", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]),
+            _ => Err(ModelError::Refused("safety".into())),
+        })));
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", ASK));
+    assert!(host.wait_idle(WAIT));
+    let path = world.daemon.arc_store().unwrap().path().to_owned();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER unsaved BEFORE INSERT ON control_flags \
+         WHEN NEW.name LIKE 'refusal-member:%' \
+         BEGIN SELECT RAISE(ABORT, 'busy'); END",
+    )
+    .unwrap();
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "1"));
+    assert!(host.wait_idle(WAIT));
+    let told = || {
+        let sent = world.outbox.sent();
+        let notices = sent
+            .iter()
+            .filter(|(_, text)| text == ouro_sense_host::runner::REFUSAL_REPLY);
+        notices.count()
+    };
+    assert_eq!(told(), 0);
+    let asked = world.model.requests.lock().unwrap().len();
+
+    let later = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+    turn(&world, "Are you there?", Trust::Family, &later);
+    let request = later.requests().pop().unwrap();
+    let shown = sendable_messages(&request.messages);
+    assert!(!shown.iter().any(|m| m.text().contains(ASK)), "{shown:?}");
+    assert!(!shown.iter().any(|m| m.tool_uses().next().is_some()));
+
+    db.execute_batch("DROP TRIGGER unsaved").unwrap();
+    for _ in 0..2 {
+        clock.advance(3_600_000);
+        host.poll_outage_replays();
+        assert!(host.wait_idle(WAIT));
+        assert_eq!(told(), 1);
+    }
+    // The step isn't taken again, nor the model asked.
+    assert_eq!(world.model.requests.lock().unwrap().len(), asked);
+}
