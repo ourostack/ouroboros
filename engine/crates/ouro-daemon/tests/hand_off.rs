@@ -414,7 +414,10 @@ fn an_approved_job_still_owes_a_result_without_repeating_the_approved_effect() {
             actor_trust: Trust::Family,
         };
         let resumed = ScriptedModel::new(move |n, request| {
-            assert!(has_result(request), "the approved effect is already in history");
+            assert!(
+                has_result(request),
+                "the approved effect is already in history"
+            );
             Ok(match ending {
                 "rest" => call(
                     "rest",
@@ -432,11 +435,17 @@ fn an_approved_job_still_owes_a_result_without_repeating_the_approved_effect() {
             Arc::clone(&resumed) as Arc<dyn ModelExecutor>,
         );
         assert_eq!(effects.load(Ordering::SeqCst), 1);
-        assert_eq!(resumed.requests().len(), if ending == "rest" { 1 } else { 2 });
+        assert_eq!(
+            resumed.requests().len(),
+            if ending == "rest" { 1 } else { 2 }
+        );
         match ending {
             "blank" => {
                 let why = result.unwrap_err().to_string();
-                assert!(why.contains("no result") && why.contains("EndTurn"), "{why}");
+                assert!(
+                    why.contains("no result") && why.contains("EndTurn"),
+                    "{why}"
+                );
             }
             "answer" => assert_eq!(result.unwrap().text, "The approved step is complete."),
             _ => assert!(result.unwrap().rest.is_some()),
