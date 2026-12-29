@@ -372,7 +372,7 @@ impl MemoryTools {
         ctx.needs_own("track_promise")?;
         match required_str(input, "action", "`open`, `step`, `link` or `close`")? {
             "open" => self.open_promise(input, ctx),
-            "step" => self.finish_step(input),
+            "step" => self.finish_step(input, ctx),
             "link" => self.link_promise(input),
             "close" => self.close_promise(input),
             old @ ("done" | "cancel") => Err(format!(
@@ -558,9 +558,9 @@ impl MemoryTools {
         }
     }
 
-    /// Marks one step of what a person asked as done; the last one closes it as kept. An earlier
-    /// one they've been told about since stays open the first time, to be compared with that.
-    fn finish_step(&self, input: &Value) -> Result<String, String> {
+    /// Marks one step of what a person asked as done; the last one closes it as kept. One
+    /// they've been told about since stays open until this session has compared it with that.
+    fn finish_step(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let done = required_str(input, "note", "what was done, in a sentence")?;
         let (kind, record) = self.find_promise(input)?;
         let id = record.id;
@@ -574,14 +574,14 @@ impl MemoryTools {
         let left = |s: &Value| s["done"].is_null();
         let number = step_number(input, &id, steps)?;
         let step = &steps[number - 1];
-        let (wanted, compared) = (step["step"].clone(), !step["comparedAt"].is_null());
+        let (wanted, compared) = (step["step"].clone(), step["compared"].clone());
         let now = format_iso8601_utc(self.clock.now_ms());
-        let last = steps.iter().filter(|s| left(s)).count() == 1;
-        if !last
-            && !compared
-            && let Some(told) = self.told_about(&body, &wanted)?
+        if let Some(told) = self.told_about(&body, &wanted)?
+            && (compared["in"] != ctx.session_id.as_str()
+                || compared["newest"].as_u64() < Some(told.newest))
         {
-            body["steps"][number - 1]["comparedAt"] = json!(now);
+            body["steps"][number - 1]["compared"] =
+                json!({"in": ctx.session_id, "newest": told.newest});
             body["updatedAt"] = json!(now);
             self.store
                 .cas_update(kind, &id, record.generation, &body)
@@ -935,7 +935,7 @@ impl MemoryTools {
         let mut chats = std::collections::BTreeMap::new();
         let mut hits: Vec<(usize, Moment)> = (sent.into_iter())
             .filter(|m| m.kind == MomentKind::Sent && made.is_none_or(|at| m.at_ms > at))
-            .map(|m| (telling_words(&m.text).intersection(&about).count(), m))
+            .map(|m| (shared_words(&about, &telling_words(&m.text)), m))
             .filter(|(shared, m)| {
                 *shared > 0
                     && *(chats.entry(m.session.clone()))
@@ -944,16 +944,17 @@ impl MemoryTools {
             .collect();
         hits.sort_by_key(|(shared, m)| std::cmp::Reverse((*shared, m.at_ms)));
         hits.truncate(MAX_TOLD);
-        if hits.is_empty() {
-            return Ok(None);
-        }
         hits.sort_by_key(|(_, m)| m.at_ms);
+        let Some(newest) = hits.last().map(|(_, m)| m.at_ms) else {
+            return Ok(None);
+        };
         let said: Vec<Value> = (hits.iter())
             .map(|(_, m)| json!({"at": format_iso8601_utc(m.at_ms), "text": bounded_text(&m.text)}))
             .collect();
         let name = &person.name;
         Ok(Some(ToldAbout {
             said,
+            newest,
             next: format!(
                 "not ticked yet: compare what you told {name} with your `note`. If it gives them \
                  all of that, call `step` again the same way. If it gives them less or something \
@@ -969,6 +970,8 @@ impl MemoryTools {
 /// What a person was told about a step, and what to do with it.
 struct ToldAbout {
     said: Vec<Value>,
+    /// When the newest of them was sent.
+    newest: u64,
     next: String,
 }
 
@@ -979,6 +982,18 @@ fn telling_words(text: &str) -> std::collections::BTreeSet<String> {
         .filter(|w| w.chars().count() >= 4)
         .map(str::to_lowercase)
         .collect()
+}
+
+/// How many words of `about` are in `text`, a longer form such as a plural included.
+fn shared_words(
+    about: &std::collections::BTreeSet<String>,
+    text: &std::collections::BTreeSet<String>,
+) -> usize {
+    let same = |a: &String| {
+        text.iter()
+            .any(|w| w.starts_with(a.as_str()) || a.starts_with(w.as_str()))
+    };
+    about.iter().filter(|a| same(a)).count()
 }
 
 /// Resolve a completion against the original list. Retrying a label after one of two
@@ -1097,7 +1112,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. If I've told them more about an earlier one, `step` first shows me what I said and leaves it open; the same call again finishes it. `kept_by`, or `link` later, names a card or task. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
+                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. If I've since sent them messages about it, `step` first shows me those and leaves it open; the same call again finishes it. `kept_by`, or `link` later, names a card or task. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
