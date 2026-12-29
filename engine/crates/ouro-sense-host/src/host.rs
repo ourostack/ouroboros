@@ -678,6 +678,9 @@ struct Inner {
     silent: Mutex<HashMap<String, Sender<()>>>,
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<HashMap<String, Conv>>,
+    /// What each chat's side turns sent under. A side turn can outlast the turn it ran beside, so
+    /// this outlasts the chat's [`Conv`].
+    side_keys: Mutex<HashMap<String, Vec<String>>>,
     active_keys: Mutex<HashSet<String>>,
     queued: AtomicUsize,
     /// The agent's other copies, when it may have any.
@@ -955,6 +958,7 @@ impl Host {
                 silent: Mutex::new(HashMap::new()),
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::new(HashMap::new()),
+                side_keys: Mutex::new(HashMap::new()),
                 active_keys: Mutex::new(HashSet::new()),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
@@ -2656,6 +2660,7 @@ impl Host {
                 Some(job) => conv.turn = Turn::new(job, ck, now),
                 None => {
                     convs.remove(ck);
+                    self.forget_sides(&convs, ck);
                 }
             }
             (absorbed, following, unseen)

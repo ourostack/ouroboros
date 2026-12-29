@@ -806,6 +806,77 @@ fn what_comes_while_a_side_turn_runs_is_answered_by_the_busy_turn_alone() {
     }
 }
 
+/// The busy turn ends while its side turn still runs, and she writes again, which starts another
+/// long turn. Only that turn's words answer her, never what the side turn sends then.
+#[test]
+fn a_side_turn_that_outlasts_its_busy_one_does_not_answer_the_next_message() {
+    type Ends = (fn() -> TurnReply, bool);
+    let ends: [Ends; 3] = [
+        (|| TurnReply::Text("side".into()), false),
+        (|| TurnReply::Sent, true),
+        (failed, true),
+    ];
+    for (nth, (ends, own)) in ends.into_iter().enumerate() {
+        for speaks in [false, true] {
+            let case = format!("case {nth}, speaks: {speaks}");
+            let gates = [Arc::new(Gate::default()), Arc::new(Gate::default())];
+            let [first, next] = gates.clone();
+            let side = move |nth, host: &Host| {
+                if own {
+                    let key = format!("own{nth}");
+                    host.side_writes(SIDE, "chat", "c1", &key);
+                    host.send_proactive("chat", "c1", &format!("side: {nth}"), &key)
+                        .unwrap();
+                }
+                ends()
+            };
+            let chat = Chat::with(typing(), true, side, move |req, _| {
+                if req.text.contains("make the album") {
+                    first.pass();
+                    req.cancel.take_steering();
+                } else if req.text.contains("and where from?") {
+                    next.pass();
+                }
+                TurnReply::Silent
+            });
+            let host = &chat.rig.host;
+            chat.nora("k1", "make the album");
+            gates[0].wait_reached(1);
+            chat.pass(1);
+            host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+            chat.pass(1);
+            chat.nora("k2", "what time's the van?");
+            chat.pass(46);
+            chat.side(1);
+            chat.beside.wait_reached(1);
+            gates[0].release();
+            wait_for("the busy turn's end", || {
+                host.active_turns_snapshot().is_empty()
+            });
+            chat.nora("k3", "and where from?");
+            gates[1].wait_reached(1);
+            chat.pass(4);
+            chat.beside.release();
+            wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
+            chat.pass(1);
+            if speaks {
+                host.send_proactive("chat", "c1", "The front gate.", "w2")
+                    .unwrap();
+            }
+            chat.pass(40);
+            if speaks {
+                assert_eq!(chat.asked().len(), 1, "{case}");
+            } else {
+                let asked = chat.side(2);
+                assert!(wrote(&asked).contains("and where from?"), "{case}: {asked}");
+                assert!(!wrote(&asked).contains("the van"), "{case}: {asked}");
+                chat.beside.release();
+            }
+            chat.end(&gates[1]);
+        }
+    }
+}
+
 /// A side turn that failed with nothing said is tried again soon, unless the busy turn has
 /// answered her. A send that set out before she wrote is no answer.
 #[test]
