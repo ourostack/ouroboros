@@ -1123,6 +1123,47 @@ fn an_imessage_check_leaves_a_late_refusal_for_the_next_budget_and_retires_old_c
 }
 
 #[test]
+fn a_refusal_before_handoff_keeps_the_reason_and_releases_only_the_words() {
+    let (rig, _) = imessage_rig();
+    let phone = Scripted::new(|_, n| {
+        if n == 1 {
+            let mut error = RpcError::new(code::RETRYABLE, "helper disconnected\n?token=private");
+            error.data = Some(serde_json::json!({"nothing_sent":true}));
+            return Err(error);
+        }
+        Ok(())
+    });
+    let client = connect_as(&rig, "imessage", phone.clone());
+    let key = "tool:send_message:trip:1:d";
+    let send = |key| rig.host.send_proactive("imessage", "room", ANSWER, key);
+    let error = send(key).unwrap_err();
+    let row = rig.store.get_side_effect(key).unwrap().unwrap();
+    assert_eq!(row.status, SideEffectStatus::Cleared);
+    assert!(row.receipt.is_none());
+    let events = rig
+        .store
+        .flight_events(&ouro_arc::day_from_ms(row.attempted_at_ms))
+        .unwrap();
+    let failure = events
+        .iter()
+        .find(|e| e["event"] == "side_effect.failed" && e["idempotency_key"] == key)
+        .unwrap();
+    assert!(
+        failure["reason"]
+            .as_str()
+            .unwrap()
+            .contains("helper disconnected")
+    );
+    assert!(!failure.to_string().contains("private") && !error.contains("private"));
+    assert!(send(key).is_err());
+    assert_eq!(phone.whole(OutboundKind::Message), 1);
+    assert_eq!(send("tool:send_message:trip:2:d").unwrap(), "ext-1");
+    assert_eq!(phone.whole(OutboundKind::Message), 2);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
 fn an_unconfirmed_imessage_holds_its_words_back_for_ten_minutes_and_not_for_good() {
     let (rig, clock, phone, client) = unsure_phone();
     let send = |key: &str| {
