@@ -73,7 +73,7 @@ jobs:
         if: always()
         run: |
           if [ -f calls-proof.txt ]; then
-            grep 'CALLS_TIMING' calls-proof.txt >> "$GITHUB_STEP_SUMMARY" || true
+            grep -E 'CALLS(_PUSH)?_TIMING' calls-proof.txt >> "$GITHUB_STEP_SUMMARY" || true
           fi
           if [ -f released-calls-proof.txt ]; then
             grep 'CALLS_TIMING' released-calls-proof.txt >> "$GITHUB_STEP_SUMMARY" || true

@@ -1661,9 +1661,7 @@ impl Copies {
                 .unwrap_or_else(PoisonError::into_inner);
             given = next;
         }
-        if self.ends(cancel) {
-            return None;
-        }
+        // An answer already read remains true if its waiter was cancelled meanwhile.
         let answers = given.as_ref()?.as_ref().ok()?;
         let ours = |a: &Answer| a.id == call.id && (a.said.is_ok() || a.left_ms == call.left_ms);
         answers.iter().find(|a| ours(a)).map(|a| a.said.clone())
