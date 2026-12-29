@@ -191,6 +191,11 @@ const RUNTIME_SIGNATURES: [(&str, FailureDomain, Option<&str>); 12] = [
         Some("imessage"),
     ),
     (sense_codes::DAEMON_NOT_RUNNING, FailureDomain::Sense, None),
+    (
+        sense_codes::DAEMON_NOT_ANSWERING,
+        FailureDomain::Sense,
+        None,
+    ),
     (sense_codes::SENSE_PAUSED, FailureDomain::Sense, None),
     (sense_codes::SENSE_DISCONNECTED, FailureDomain::Sense, None),
     (sense_codes::SENSE_REPORTS_ERROR, FailureDomain::Sense, None),
