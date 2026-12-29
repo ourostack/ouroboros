@@ -5,6 +5,9 @@ import { createRequire } from "module"
 import * as os from "os"
 import * as path from "path"
 
+// Otherwise a start here would leave its file in the real home.
+vi.mock("../../../repertoire/running-commands", () => ({ markReplacingOuro: vi.fn() }))
+
 // This suite tests the REAL default sendCommand transport with mocked net.
 // Disable the socket-client vitest guard for the duration so the guard's
 // no-op short circuit doesn't bypass the actual code paths under test.
