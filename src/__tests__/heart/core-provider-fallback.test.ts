@@ -273,7 +273,7 @@ describe("automatic provider fallback within a turn", () => {
     expect(recovered?.backup).toBeUndefined()
   }, 20_000)
 
-  it.each(["outward", "inner"] as const)("uses refreshed credentials for %s readiness and redaction", async (lane) => {
+  it.each(["outward", "inner"] as const)("uses refreshed credentials with empty optional secrets for %s readiness and redaction", async (lane) => {
     vi.useFakeTimers()
     setConfig()
     const channel = lane === "inner" ? "inner" : undefined
@@ -288,7 +288,7 @@ describe("automatic provider fallback within a turn", () => {
     }
     mockRefreshPool.mockImplementation(async () => {
       credentialRecords.primaryKey = "refreshed-test-key"
-      credentialRecords.extra = { expiresAt: 123 }
+      credentialRecords.extra = { expiresAt: 123, optionalToken: "" }
       return { ok: true }
     })
     mockAnthropicCreate.mockRejectedValueOnce(httpError("401 expired key", 401)).mockResolvedValue(anthropicStream("refreshed primary"))
