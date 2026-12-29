@@ -26,15 +26,36 @@ class WordMoments(unittest.TestCase):
         contract = read_words((WORDS / "chat/turn-context.inc").read_text(), {"context"})
         self.assertLess(len(data["wake"] + " " + desk + "\n\n" + contract), 3300)
         from word_moments import NOTES
-        for number in NOTES:
+        self.assertNotIn(NOTES[4], data["wake"])
+        with self.assertRaises(ValueError):
+            prepare("omit:4", "4", wake, wake)
+        for number in (7, 14, 16, 17, 18):
             control = prepare(f"omit:{number}", str(number), wake, wake)
             self.assertEqual(control["scenes"], prepare("integrated", str(number), wake, wake)["scenes"])
             self.assertLess(len(control["wake"]), len(data["wake"]))
-            if number != 18:
+            if number == 7:
+                self.assertEqual(control["wake"], data["wake"].replace(" Missing? I check other sources.", ""))
+            elif number != 18:
                 self.assertEqual(control["wake"], data["wake"].replace(" " + NOTES[number], ""))
             else:
                 prefix, suffix = data["wake"].split("New tool?", 1)
                 self.assertEqual(control["wake"], prefix + suffix[suffix.index("Before you explain"):])
+
+    def test_targeted_corrections_keep_the_controls_and_remove_only_the_named_line(self):
+        wake = (WORDS / "wake.inc").read_text()
+        proposed = prepare("integrated", "4,7,17,18", wake, wake)
+        for selection, arm, note in [
+            ("filing", "omit:filing", " I file both causes and fix both first."),
+            ("protections", "omit:waiting", " I send a word before long work and updates as I go."),
+        ]:
+            full = prepare("integrated", selection, wake, wake)
+            control = prepare(arm, selection, wake, wake)
+            self.assertEqual(full["wake"], proposed["wake"])
+            self.assertIn(note, full["wake"])
+            self.assertEqual(control["wake"], full["wake"].replace(note, ""))
+            self.assertEqual(control["scenes"], full["scenes"])
+            with self.assertRaises(ValueError):
+                prepare(arm, "7", wake, wake)
 
     def test_filing_controls_keep_the_same_situations_and_hidden_grades(self):
         wake = (WORDS / "wake.inc").read_text()
