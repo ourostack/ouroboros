@@ -320,7 +320,8 @@ pub(crate) fn prepare(
         .current_dir(cwd)
         .arg(text)
         .env_clear()
-        .envs(cmd.env.iter().map(|(k, v)| (k, v)));
+        .envs(cmd.env.iter().map(|(k, v)| (k, v)))
+        .env("OURO_WINDOWS_PROFILE", &spec.profile);
     Ok(Launch {
         command,
         backend: BackendKind::Windows,

@@ -46,6 +46,7 @@ pub(super) struct Suspended {
     process: Process,
     thread: OwnedHandle,
     bundle: Bundle,
+    installation: Bundle,
     stdout: PipeReader,
     stderr: PipeReader,
 }
@@ -58,6 +59,7 @@ impl AsHandle for Suspended {
 
 impl Suspended {
     pub(super) fn verify(&self) -> io::Result<()> {
+        self.installation.verify()?;
         self.bundle.verify()
     }
 
@@ -160,6 +162,7 @@ fn verify_package_access(token: &OwnedHandle, expected: PSID) -> io::Result<()> 
 fn verify_token(
     process: &OwnedHandle,
     expected: PSID,
+    bundle_capability: PSID,
     registry: Option<&RegistryRead>,
 ) -> io::Result<()> {
     let token = token(process.as_raw_handle(), TOKEN_QUERY | TOKEN_DUPLICATE)?;
@@ -185,7 +188,9 @@ fn verify_token(
             size_of_val(&confined) as u32,
         )?;
         let mut caps = [0usize;
-            (size_of::<TOKEN_GROUPS>() + SECURITY_MAX_SID_SIZE as usize)
+            (size_of::<TOKEN_GROUPS>()
+                + size_of::<SID_AND_ATTRIBUTES>()
+                + 2 * SECURITY_MAX_SID_SIZE as usize)
                 .div_ceil(size_of::<usize>())];
         get(
             TokenCapabilities,
@@ -193,14 +198,21 @@ fn verify_token(
             size_of_val(&caps) as u32,
         )?;
         let caps = &*caps.as_ptr().cast::<TOKEN_GROUPS>();
-        let correct_capabilities = match registry {
-            Some(registry) => {
-                caps.GroupCount == 1
-                    && !caps.Groups[0].Sid.is_null()
-                    && EqualSid(caps.Groups[0].Sid, registry.sid()) != 0
-            }
-            None => caps.GroupCount == 0,
-        };
+        let wanted: Vec<_> = std::iter::once(bundle_capability)
+            .chain(registry.map(RegistryRead::sid))
+            .collect();
+        let correct_capabilities = caps.GroupCount as usize == wanted.len()
+            && wanted.iter().all(|expected| {
+                (0..caps.GroupCount as usize)
+                    .filter(|i| {
+                        let group = *caps.Groups.as_ptr().add(*i);
+                        !group.Sid.is_null()
+                            && group.Attributes & SE_GROUP_ENABLED as u32 != 0
+                            && EqualSid(group.Sid, *expected) != 0
+                    })
+                    .count()
+                    == 1
+            });
         let mut buf = [0usize; 1 + (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
         get(
             TokenAppContainerSid,
@@ -250,8 +262,14 @@ pub(super) fn create(
     let cwd = command
         .get_current_dir()
         .ok_or_else(|| io::Error::other("missing bundle"))?;
-    let bundle = Bundle::open(cwd, false)?;
-    bundle.verify()?;
+    let installation = Bundle::open(cwd, false)?;
+    installation.verify()?;
+    let profile = command
+        .get_envs()
+        .find(|(key, _)| *key == "OURO_WINDOWS_PROFILE")
+        .and_then(|(_, value)| value.and_then(|v| v.to_str()))
+        .ok_or_else(|| io::Error::other("missing trusted Windows chat profile"))?;
+    let bundle = installation.chat(profile)?;
     let system = system_directory()?;
     let windows = Path::new(&system)
         .parent()
@@ -329,14 +347,17 @@ pub(super) fn create(
         .map(|j| j.as_handle().as_raw_handle())
         .collect();
     let registry = (program != shell).then(RegistryRead::new).transpose()?;
-    let mut capability = registry.as_ref().map(|r| SID_AND_ATTRIBUTES {
-        Sid: r.sid(),
-        Attributes: SE_GROUP_ENABLED as u32,
-    });
+    let mut capabilities: Vec<_> = std::iter::once(bundle.capability())
+        .chain(registry.as_ref().map(RegistryRead::sid))
+        .map(|sid| SID_AND_ATTRIBUTES {
+            Sid: sid,
+            Attributes: SE_GROUP_ENABLED as u32,
+        })
+        .collect();
     let security = SECURITY_CAPABILITIES {
         AppContainerSid: bundle.sid(),
-        CapabilityCount: u32::from(capability.is_some()),
-        Capabilities: capability.as_mut().map_or(null_mut(), std::ptr::from_mut),
+        CapabilityCount: capabilities.len() as u32,
+        Capabilities: capabilities.as_mut_ptr(),
         ..Default::default()
     };
     let lpac = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
@@ -428,7 +449,7 @@ pub(super) fn create(
             OwnedHandle::from_raw_handle(info.hThread),
         )
     };
-    verify_token(&process, bundle.sid(), registry.as_ref())
+    verify_token(&process, bundle.sid(), bundle.capability(), registry.as_ref())
         .map_err(|e| io::Error::other(format!("checking the AppContainer token: {e}")))?;
     Ok(Suspended {
         process: Process {
@@ -437,7 +458,89 @@ pub(super) fn create(
         },
         thread,
         bundle,
+        installation,
         stdout,
         stderr,
     })
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "uses only disposable AppContainers on the isolated Windows CI runner"]
+#[allow(clippy::unwrap_used)]
+fn windows_shell_token_rejects_parent_wrong_and_extra_capabilities() {
+    use crate::appcontainer::{install_windows_shell, uninstall_windows_shell};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("synthetic token.ouro");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("agent.json"), "{}").unwrap();
+    install_windows_shell(&root).unwrap();
+    let result = std::panic::catch_unwind(|| {
+        let parent = Bundle::open(&root, false).unwrap();
+        let job = Job::create().unwrap();
+        job.set_kill_on_close(true).unwrap();
+        let mut command = Command::new("cmd");
+        command
+            .current_dir(&root)
+            .arg("echo synthetic")
+            .env("OURO_WINDOWS_PROFILE", "synthetic-chat");
+        let child = create(&command, &job, None).unwrap();
+        assert!(
+            verify_token(
+                &child.process.handle,
+                parent.sid(),
+                parent.capability(),
+                None
+            )
+            .is_err()
+        );
+        let wrong = RegistryRead::named("Ouro.synthetic.wrong").unwrap();
+        assert!(
+            verify_token(
+                &child.process.handle,
+                child.bundle.sid(),
+                wrong.sid(),
+                None
+            )
+            .is_err()
+        );
+        let registry = RegistryRead::new().unwrap();
+        assert!(
+            verify_token(
+                &child.process.handle,
+                child.bundle.sid(),
+                parent.capability(),
+                Some(&registry)
+            )
+            .is_err()
+        );
+        drop(job);
+        assert!(child.process.wait(5000).unwrap().is_some());
+        drop(child);
+        let job = Job::create().unwrap();
+        job.set_kill_on_close(true).unwrap();
+        let mut command = Command::new("cmd");
+        command
+            .current_dir(&root)
+            .arg("hostname")
+            .env("OURO_WINDOWS_PROFILE", "synthetic-chat");
+        let child = create(&command, &job, None).unwrap();
+        assert!(
+            verify_token(
+                &child.process.handle,
+                child.bundle.sid(),
+                parent.capability(),
+                None
+            )
+            .is_err()
+        );
+        drop(job);
+        assert!(child.process.wait(5000).unwrap().is_some());
+        drop(child);
+    });
+    uninstall_windows_shell(&root).unwrap();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
 }

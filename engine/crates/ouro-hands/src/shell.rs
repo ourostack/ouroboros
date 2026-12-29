@@ -145,6 +145,8 @@ impl ShellTools {
             let mut spec = self.spec.clone().temp_dir(&temp);
             if ctx.trust.is_guest() {
                 spec.guest = true;
+            }
+            if ctx.trust.is_guest() || cfg!(windows) {
                 // A guest's jobs carry their chat's name, which is its temp folder's.
                 let chat = temp.file_name().unwrap_or_default();
                 spec.profile = chat.to_string_lossy().into();

@@ -64,6 +64,11 @@ pub(super) struct RegistryRead(Local);
 
 impl RegistryRead {
     pub(super) fn new() -> io::Result<Self> {
+        Self::named("registryRead")
+    }
+
+    pub(super) fn named(name: &str) -> io::Result<Self> {
+        let name: Vec<_> = name.encode_utf16().chain([0]).collect();
         let (mut groups, mut caps) = (null_mut(), null_mut());
         let (mut n_groups, mut n_caps) = (0, 0);
         // SAFETY: the API returns two arrays of individually LocalAlloc'ed SIDs. Keep
@@ -71,7 +76,7 @@ impl RegistryRead {
         #[allow(unsafe_code)]
         unsafe {
             check(DeriveCapabilitySidsFromName(
-                windows_sys::core::w!("registryRead"),
+                name.as_ptr(),
                 &mut groups,
                 &mut n_groups,
                 &mut caps,
@@ -86,7 +91,7 @@ impl RegistryRead {
                     drop(Local(*caps.add(i as usize)));
                 }
                 return Err(io::Error::other(
-                    "expected one Windows registryRead capability",
+                    "expected one Windows named capability",
                 ));
             }
             Ok(Self(Local(*caps)))
@@ -163,9 +168,11 @@ fn name(id: WindowsFile) -> io::Result<String> {
 
 pub(super) struct Bundle {
     file: File,
+    root: PathBuf,
     name: String,
     moniker: Vec<u16>,
     sid: Sid,
+    capability: RegistryRead,
 }
 
 impl Bundle {
@@ -196,16 +203,136 @@ impl Bundle {
                 &mut sid,
             ))?;
         }
+        let capability = RegistryRead::named(&name)?;
         Ok(Self {
             file,
+            root: path,
             name,
             moniker,
             sid: Sid(sid),
+            capability,
         })
     }
 
     pub(super) fn sid(&self) -> PSID {
         self.sid.0
+    }
+
+    pub(super) fn capability(&self) -> PSID {
+        self.capability.sid()
+    }
+
+    fn lock(&self) -> io::Result<File> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.root.join("agent.json"))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("bundle manifest is not a plain file"));
+        }
+        file.lock()?;
+        Ok(file)
+    }
+
+    fn chat_prefix(&self) -> String {
+        format!("{}.", &self.name[..29])
+    }
+
+    fn with_name(&self, name: String) -> io::Result<Self> {
+        let mut chat = Self::open(&self.root, false)?;
+        let moniker: Vec<_> = name.encode_utf16().chain([0]).collect();
+        let mut sid = null_mut();
+        // SAFETY: derive only the supplied, terminated installation-owned moniker.
+        #[allow(unsafe_code)]
+        unsafe {
+            profile_result(DeriveAppContainerSidFromAppContainerName(
+                moniker.as_ptr(),
+                &mut sid,
+            ))?;
+        }
+        chat.name = name;
+        chat.moniker = moniker;
+        chat.sid = Sid(sid);
+        Ok(chat)
+    }
+
+    pub(super) fn chat(&self, profile: &str) -> io::Result<Self> {
+        if profile.is_empty() {
+            return Err(io::Error::other("missing trusted Windows chat profile"));
+        }
+        let digest = format!("{:x}", Sha256::digest(profile.as_bytes()));
+        let chat = self.with_name(format!("{}{}", self.chat_prefix(), &digest[..32]))?;
+        let _lock = self.lock()?;
+        self.verify()?;
+        let records = self.root.join(".windows-shell-chats");
+        match std::fs::create_dir(&records) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        real_directory(&records)?;
+        let record = records.join(&chat.name);
+        // Record the intent before Userenv creates anything. A crash or failed creation
+        // leaves a retriable uninstall record, not an untracked account resource.
+        match File::options().write(true).create_new(true).open(&record) {
+            Ok(file) => file.sync_all()?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let meta = record.symlink_metadata()?;
+                if !meta.is_file()
+                    || meta.len() != 0
+                    || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                {
+                    return Err(io::Error::other("unexpected Windows chat profile record"));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        if !chat.profile()? {
+            chat.set_profile(true)?;
+        }
+        chat.verify()?;
+        Ok(chat)
+    }
+
+    fn remove_chats(&self) -> io::Result<()> {
+        let records = self.root.join(".windows-shell-chats");
+        match records.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+        real_directory(&records)?;
+        let prefix = self.chat_prefix();
+        for record in std::fs::read_dir(&records)? {
+            let record = record?;
+            let name = record.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| io::Error::other("invalid Windows chat profile record"))?;
+            let suffix = name.strip_prefix(&prefix).unwrap_or_default();
+            let meta = record.path().symlink_metadata()?;
+            if suffix.len() != 32
+                || !suffix
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                || !meta.is_file()
+                || meta.len() != 0
+                || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(io::Error::other(
+                    "unexpected Windows chat profile record; left unchanged",
+                ));
+            }
+            let chat = self.with_name(name.into())?;
+            chat.set_profile(false)?;
+            if chat.profile()? {
+                return Err(io::Error::other("Windows chat profile was not removed"));
+            }
+            std::fs::remove_file(record.path())?;
+        }
+        std::fs::remove_dir(records)
     }
 
     fn profile(&self) -> io::Result<bool> {
@@ -263,6 +390,10 @@ impl Bundle {
     }
 
     fn entry(&self, wanted: Option<bool>) -> io::Result<bool> {
+        self.entry_for(self.capability(), wanted)
+    }
+
+    fn entry_for(&self, identity: PSID, wanted: Option<bool>) -> io::Result<bool> {
         let handle = self.file.as_raw_handle();
         // SAFETY: keep the raw, aligned self-relative descriptor alive while reading its
         // DACL. Copy existing entries byte-for-byte, including their inheritance flags.
@@ -303,7 +434,7 @@ impl Bundle {
                 }
                 let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
                 let sid = (&raw mut (*ace).SidStart).cast();
-                if EqualSid(sid, self.sid()) == 0 {
+                if EqualSid(sid, identity) == 0 {
                     others.push((raw, (*ace).Header));
                     continue;
                 }
@@ -324,7 +455,7 @@ impl Bundle {
             let revision = u32::from((*acl).AclRevision);
             let extra = if add {
                 std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart)
-                    + GetLengthSid(self.sid()) as usize
+                    + GetLengthSid(identity) as usize
             } else {
                 0
             };
@@ -335,7 +466,7 @@ impl Bundle {
             let mut insert = add;
             for (raw, header) in others {
                 if insert && u32::from(header.AceFlags) & INHERITED_ACE != 0 {
-                    check(AddAccessAllowedAce(new_acl, revision, ACCESS, self.sid()))?;
+                    check(AddAccessAllowedAce(new_acl, revision, ACCESS, identity))?;
                     insert = false;
                 }
                 check(AddAce(
@@ -347,7 +478,7 @@ impl Bundle {
                 ))?;
             }
             if insert {
-                check(AddAccessAllowedAce(new_acl, revision, ACCESS, self.sid()))?;
+                check(AddAccessAllowedAce(new_acl, revision, ACCESS, identity))?;
             }
             let mut descriptor = SECURITY_DESCRIPTOR::default();
             let ptr = (&raw mut descriptor).cast();
@@ -464,6 +595,7 @@ pub fn windows_shell_status(root: &Path) -> io::Result<WindowsShellStatus> {
 
 pub fn install_windows_shell(root: &Path) -> io::Result<WindowsShellStatus> {
     let bundle = Bundle::open(root, true)?;
+    let _lock = bundle.lock()?;
     let before = bundle.status()?;
     if !before.profile {
         bundle.set_profile(true)?;
@@ -492,7 +624,12 @@ pub fn install_windows_shell(root: &Path) -> io::Result<WindowsShellStatus> {
 
 pub fn uninstall_windows_shell(root: &Path) -> io::Result<WindowsShellStatus> {
     let bundle = Bundle::open(root, true)?;
+    let _lock = bundle.lock()?;
+    bundle.remove_chats()?;
     bundle.entry(Some(false))?;
+    // An installation from the original launcher used the parent package SID.
+    // Remove only its exact, non-inheriting traversal entry during uninstall.
+    bundle.entry_for(bundle.sid(), Some(false))?;
     // Userenv also removes registry storage when the directory has gone. Deleting an
     // absent profile succeeds.
     bundle.set_profile(false)?;
@@ -541,6 +678,11 @@ fn windows_shell_revoking_either_prerequisite_stops_an_existing_sandbox() {
         assert_ne!(entries(&root), before);
         assert_eq!(entries(&root.join("state")), state);
         assert_eq!(run().unwrap().stdout.trim(), "ran");
+        // Retain an original launcher's entry until uninstall, while new commands
+        // use only the capability. Neither grant propagates to state.
+        bundle.entry_for(bundle.sid(), Some(true)).unwrap();
+        let chat = bundle.chat("synthetic retained chat").unwrap();
+        assert!(chat.profile().unwrap());
         bundle.entry(Some(false)).unwrap();
         assert!(bundle.profile().unwrap());
         assert!(matches!(run(), Err(SandboxError::Unavailable { .. })));
@@ -553,6 +695,7 @@ fn windows_shell_revoking_either_prerequisite_stops_an_existing_sandbox() {
     uninstall_windows_shell(&root).unwrap();
     assert_eq!(entries(&root), before);
     assert_eq!(entries(&root.join("state")), state);
+    assert!(!root.join(".windows-shell-chats").exists());
     if let Err(error) = test {
         std::panic::resume_unwind(error);
     }
