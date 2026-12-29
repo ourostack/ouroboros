@@ -2073,6 +2073,55 @@ fn peek_shows_what_the_agent_answered_in_a_terminal_chat() {
         ]
     );
 
+    // A reply the output limit cut reads on as they got it.
+    let cut = ouro_mind::testing::ScriptedModel::new(Box::new(|_, step| {
+        let (words, stop) = match step {
+            0 => ("Sign in wi", StopReason::MaxTokens),
+            _ => ("th gh.", StopReason::EndTurn),
+        };
+        Ok(vec![
+            ModelEvent::TextDelta(words.into()),
+            ModelEvent::Stop(stop),
+        ])
+    }));
+    ask("kim", "cli", "and me?", &cut).unwrap();
+    assert_eq!(peek("kim")[0], entry("answered", "Sign in with gh."));
+
+    // A turn tried again lists its own words, not those of the turn that ran meanwhile.
+    let mut again = TurnRequest::new("lee", "look it up");
+    again.transport = Some("cli".into());
+    again.inbound_key = Some("cli:lee:first".into());
+    let fails = ouro_mind::testing::ScriptedModel::new(Box::new(|_, step| match step {
+        0 => Ok(vec![
+            ModelEvent::TextDelta("Looking.".into()),
+            ModelEvent::Block(ContentBlock::tool_use("look", "peek_session", json!({}))),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]),
+        _ => Err(ModelError::Unavailable("down".into())),
+    }));
+    d.run_turn(&again, &fails).unwrap_err();
+    let says = |words: &'static str| {
+        ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta(words.into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }))
+    };
+    ask("lee", "cli", "hello?", &says("Hello.")).unwrap();
+    clock.advance(1);
+    d.run_turn(&again, &says("Found it.")).unwrap();
+    let said = peek("lee")
+        .into_iter()
+        .filter(|(kind, _)| kind == "answered");
+    assert_eq!(
+        said.collect::<Vec<_>>(),
+        [
+            entry("answered", "Looking.\n\nFound it."),
+            entry("answered", "Hello.")
+        ]
+    );
+
     // One at a time, nothing is skipped or shown twice.
     let (mut input, mut paged) = (json!({"session": "alex", "limit": 1}), Vec::new());
     while input.is_object() {

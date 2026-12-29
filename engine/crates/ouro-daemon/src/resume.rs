@@ -188,30 +188,38 @@ pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
     sent
 }
 
-/// What the agent said in `turn`, words before a tool call included.
-pub(crate) fn said(turn: &[Message]) -> String {
-    join_said(turn.iter())
-}
-
-/// What the agent said in turn `key`, read from the saved history. Another turn may have run
-/// between two of its attempts.
-pub(crate) fn said_in(history: &[Message], key: &str) -> String {
-    let mut own = false;
-    join_said(history.iter().filter(|m| {
-        if let Some(turn) = turn_key(m) {
+/// Everything the agent said in turn `key`, words before a tool call or an approval included, read
+/// from `history`. Another turn may have run between two of its attempts, or while it waited for an
+/// approval; `own_from` is where only its own messages come. A reply the output limit cut reads on
+/// as the person got it.
+pub(crate) fn said(history: &[Message], key: &str, own_from: usize) -> String {
+    let (mut own, mut cut) = (false, false);
+    let mut said: Vec<String> = Vec::new();
+    for (at, message) in history.iter().enumerate() {
+        if let Some(turn) = turn_key(message) {
             own = turn == key;
         }
-        own
-    }))
-}
-
-fn join_said<'a>(turn: impl Iterator<Item = &'a Message>) -> String {
-    turn.filter(|m| m.role == ouro_core::Role::Assistant)
-        .filter(|m| !m.proactive_outbound && m.removed.is_none())
-        .map(|m| m.text().trim().to_string())
-        .filter(|text| !text.is_empty() && !ouro_core::is_silent_reply(text))
-        .collect::<Vec<_>>()
-        .join("\n\n")
+        if at < own_from && !own || message.proactive_outbound || message.removed.is_some() {
+            continue;
+        }
+        if message.role == Role::User {
+            cut |= message.content.iter().any(|b| {
+                matches!(b, ContentBlock::Text { text, .. }
+                    if text.starts_with(ouro_core::turn::CONTINUE_PROMPT))
+            });
+            continue;
+        }
+        let text = message.text();
+        if text.trim().is_empty() || ouro_core::is_silent_reply(&text) {
+            continue;
+        }
+        match said.last_mut().filter(|_| std::mem::take(&mut cut)) {
+            Some(start) => start.push_str(&text),
+            None => said.push(text),
+        }
+    }
+    let said: Vec<&str> = said.iter().map(|text| text.trim()).collect();
+    said.join("\n\n")
 }
 
 /// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint

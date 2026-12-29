@@ -128,7 +128,7 @@ WITH moments AS (
   FROM side_effect_journal j LEFT JOIN side_effect_payloads p USING (idempotency_key)
   LEFT JOIN runtime_blobs check_note ON check_note.key = 'send-check:' || j.idempotency_key
   LEFT JOIN control_flags refused ON refused.name = 'refused:' || j.idempotency_key AND refused.value = 1
-  WHERE (j.action IN ('sense.outbound', 'rest') OR j.action IN ('steer', 'answer') AND NOT ?6)
+  WHERE (j.action IN ('sense.outbound', 'rest') OR j.action = 'steer' AND NOT ?6)
     AND (j.status = 'receipt' OR (NOT ?6 AND j.status IN ('unknown', 'cleared') AND check_note.key IS NOT NULL))
     AND at BETWEEN ?2 AND ?4
   UNION ALL
@@ -149,6 +149,15 @@ WITH moments AS (
          json_array_length(payload, '$.params.attachments'), received_at_ms
   FROM inbound_journal
   WHERE NOT ?6 AND idempotency_key NOT LIKE 'owed:%' AND received_at_ms BETWEEN ?2 AND ?4
+  UNION ALL
+  SELECT 'answer', substr(answer.key, length('answer:') + 1) || ':answer', NULL,
+         json_extract(answer.body, '$.session'), NULL, NULL, NULL, NULL,
+         json_extract(answer.body, '$.text'), 0, json_extract(answer.body, '$.at')
+  FROM runtime_blobs answer
+  WHERE NOT ?6 AND answer.key GLOB 'answer:*'
+    AND json_extract(answer.body, '$.at') BETWEEN ?2 AND ?4
+    AND NOT EXISTS (SELECT 1 FROM control_flags f
+        WHERE f.name = 'turn-refused:' || substr(answer.key, length('answer:') + 1) AND f.value = 1)
 ), placed AS (
   SELECT *, coalesce(named, transport || ':' || conv || CASE
     WHEN thread IS NULL OR transport IN (SELECT value FROM json_each(?8)) THEN ''
@@ -221,6 +230,32 @@ impl ArcStore {
              ORDER BY at DESC, key DESC LIMIT ?7",
             &-1,
         )
+    }
+
+    /// Lists `text`, everything turn `inbound_key` has said so far, as its answer in `session`: words
+    /// that went back to the terminal or developer tool that asked, so that no send shows them. A
+    /// turn has one, however often it is listed. Its key sorts right after the message it answers,
+    /// and it is never earlier, so the two read in order.
+    pub fn list_answer(
+        &self,
+        inbound_key: &str,
+        session: &str,
+        text: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        let now = to_i64(now_ms, "now_ms")?;
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs (key, body)
+                 VALUES ('answer:' || ?1, json_object('session', ?2, 'text', ?3, 'at', max(?4,
+                     coalesce((SELECT received_at_ms FROM inbound_journal
+                               WHERE idempotency_key = ?1), 0))))
+                 ON CONFLICT (key) DO UPDATE SET body = excluded.body
+                 WHERE substr(json_extract(runtime_blobs.body, '$.text'), 1, length(?3)) <> ?3",
+                params![inbound_key, session, text, now],
+            )?;
+            Ok(())
+        })
     }
 
     /// What `span` covers, newest first.
@@ -614,28 +649,27 @@ mod tests {
             payload: &payload,
         };
         store.record_inbound(&event, 5_000).unwrap();
-        store.begin_turn("cli:sam:1", 3, 5_000).unwrap();
-        let answer = |text, at_ms| store.record_answer("cli:sam:1", "sam", text, at_ms);
-        store
-            .complete_answered_turn("cli:sam:1", "sam", "May I?", 1_000)
-            .unwrap();
-        answer("Done.", 5_000).unwrap();
-        let missing = |text| store.record_missing_answer("cli:sam:1", "sam", text, 5_000);
-        missing("Done.").unwrap();
-        missing("And sent.").unwrap();
-        let listed = || -> Vec<(MomentKind, String)> {
+        let list = |text, at_ms| store.list_answer("cli:sam:1", "sam", text, at_ms).unwrap();
+        let listed = || -> Vec<(MomentKind, String, u64)> {
             let moments = store.timeline(&Span::default()).unwrap().into_iter();
-            moments.map(|m| (m.kind, m.text)).collect()
+            moments.map(|m| (m.kind, m.text, m.at_ms)).collect()
         };
-        let entry = |kind, text: &str| (kind, text.to_string());
-        assert_eq!(
-            listed(),
-            [
-                entry(MomentKind::Answered, "And sent."),
-                entry(MomentKind::Answered, "Done."),
-                entry(MomentKind::Answered, "May I?"),
-                entry(MomentKind::Received, "what now?"),
-            ]
-        );
+        let answered = |text: &str, at_ms| {
+            let asked = (MomentKind::Received, "what now?".to_string(), 5_000);
+            [(MomentKind::Answered, text.to_string(), at_ms), asked]
+        };
+        list("May I?", 1_000);
+        assert_eq!(listed(), answered("May I?", 5_000));
+        list("May I? Done.", 7_000);
+        assert_eq!(listed(), answered("May I? Done.", 7_000));
+        // Neither saying it again nor knowing less of it changes what is there.
+        list("May I? Done.", 8_000);
+        list("May I?", 9_000);
+        assert_eq!(listed(), answered("May I? Done.", 7_000));
+        let own = Span {
+            own: true,
+            ..Span::default()
+        };
+        assert!(store.timeline(&own).unwrap().is_empty());
     }
 }
