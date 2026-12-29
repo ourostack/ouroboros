@@ -1,0 +1,35 @@
+name: startup preparation proof
+
+on:
+  push:
+    branches: [lane/turn-start-4819]
+    paths:
+      - "engine/**"
+      - ".github/workflows/startup-preparation-proof.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-startup:
+    runs-on: ubuntu-latest
+    # A bounded synthetic proof, not a production or model run.
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - name: Pinned Rust
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - name: Prove preparation does not block a newer message
+        run: cargo test --locked -p ouro-daemon a_preparing_side_turn -- --nocapture

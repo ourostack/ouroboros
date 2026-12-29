@@ -1323,6 +1323,76 @@ fn what_a_side_turn_finished_is_not_done_again() {
     assert_eq!(got, ["Looking now.", "Booked for two."]);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_preparing_side_turn_does_not_hold_up_a_newer_same_person_message() {
+    let clock = Arc::new(ManualClock::new(NOW));
+    let model = ScriptedModel::new(Box::new(|req, call| {
+        if call == 0 {
+            return Ok(vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]);
+        }
+        let side = req
+            .messages
+            .iter()
+            .any(|m| own_words(m).contains(ouro_sense_host::host::BRIEF));
+        let newer = req.messages.iter().any(|m| own_words(m).contains("new question"));
+        Ok(says(if side && newer {
+            "Latest answer."
+        } else if side {
+            "Obsolete answer."
+        } else {
+            "NO_REPLY"
+        }))
+    }));
+    let w = SenseWorld::with(Arc::new(model), clock.clone());
+    let root = w.daemon.bundle().root().to_path_buf();
+    let held = root.join("held-hook");
+    write(
+        &root,
+        "hooks.json",
+        &json!({"hooks": [{
+            "event": "sessionStart",
+            "matcher": format!("{SAM_SESSION}#side"),
+            "timeout_ms": 15_000,
+            "action": {"command": "sh", "args": ["-c",
+                "if mkdir \"$1\" 2>/dev/null; then printf ready > \"$1/ready\"; while [ ! -f \"$1/release\" ]; do sleep 0.02; done; fi",
+                "synthetic-hook", held.to_str().unwrap()]}
+        }]}).to_string(),
+    );
+    w.sam_writes("old", "old question");
+    w.gate.wait_reached(1);
+    clock.advance(46_000);
+    wait_for("the side's startup hook", || held.join("ready").is_file());
+    let began = Instant::now();
+    w.sam_writes("new", "new question");
+    clock.advance(46_000);
+    // The hook is held by a file, not by timing; only a broken implementation waits this long.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && !w.outbox.sent().iter().any(|(_, text)| text == "Latest answer.")
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let before_release = w.outbox.sent();
+    println!(
+        "preparation proof: newer answered before hook release={}, elapsed_ms={}",
+        before_release.iter().any(|(_, text)| text == "Latest answer."),
+        began.elapsed().as_millis()
+    );
+    std::fs::write(held.join("release"), "").unwrap();
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    assert_eq!(before_release, [(SAM_CHAT.into(), "Latest answer.".into())]);
+    assert_eq!(
+        w.outbox.sent(),
+        [(SAM_CHAT.into(), "Latest answer.".into())],
+        "neither the old side nor replay may deliver a duplicate"
+    );
+}
+
 const TRAIN: &str = "Your train is at 9, from platform 2.";
 
 /// Sam's chat, busy with a lookup when another session gives it the train line to say. The turn
