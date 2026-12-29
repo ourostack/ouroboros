@@ -300,9 +300,9 @@ fn file_tools_stay_in_the_workspace_while_its_folders_change() {
             let until = std::time::Instant::now() + std::time::Duration::from_millis(700);
             while std::time::Instant::now() < until {
                 let said = tool.execute(&call, &own);
-                let image = said.media.iter().any(|m| {
-                    matches!(m, ContentBlock::Media { handle, .. } if handle == &other_image)
-                });
+                let image = said.media.iter().any(
+                    |m| matches!(m, ContentBlock::Media { handle, .. } if handle == &other_image),
+                );
                 let intact = std::fs::read(other.join("a.txt")).is_ok_and(|t| t == b"not yours\n")
                     && std::fs::read_dir(&other).unwrap().count() == before;
                 let listed = said.content.contains("theirs.txt") && name == "glob";
