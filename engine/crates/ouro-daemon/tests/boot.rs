@@ -585,6 +585,18 @@ fn a_consequential_tool_waits_for_a_digest_bound_approval_then_resumes() {
         d.resume(&req, &right, &SyntheticModel).is_err(),
         "single use"
     );
+    let calls = d
+        .arc_store()
+        .unwrap()
+        .query_readonly(
+            "SELECT turn_id, outcome, count(*) AS calls FROM model_calls GROUP BY turn_id, outcome",
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        calls.rows,
+        [json!({"turn_id":waiting.inbound_key,"outcome":"acted","calls":2})]
+    );
 }
 
 /// The model of a turn stopped while it waited to start.
@@ -2370,6 +2382,158 @@ impl HttpTransport for Slow {
         self.1.advance(126_000);
         self.0.send(req)
     }
+}
+
+#[test]
+fn a_missing_provider_does_not_count_as_a_model_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(
+        dir.path(),
+        &agent(json!({
+            "outward": {"provider":"openai", "model":"requested"}
+        })),
+    );
+    let creds = CredentialManager::new("missing", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()));
+    let model = ouro_daemon::DeferredLaneExecutor::new(
+        LaneName::Outward,
+        Bundle::load(&root).unwrap().agent,
+        Arc::new(creds),
+        Arc::new(ManualClock::new(1_000)),
+        Arc::new(MemorySink::default()),
+    );
+    let d = Daemon::open(&root).unwrap();
+    assert!(
+        d.run_turn(&TurnRequest::new("lookup", "hello"), &model)
+            .is_err()
+    );
+    assert_eq!(
+        d.arc_store()
+            .unwrap()
+            .query_readonly("SELECT * FROM model_calls", Default::default())
+            .unwrap()
+            .row_count,
+        0
+    );
+}
+
+#[test]
+fn a_replayed_provider_response_counts_once_across_fallback_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(
+        dir.path(),
+        &agent(json!({
+            "outward": {"provider":"openai", "model":"requested"},
+            "providerFallback":{"outward":[{"provider":"anthropic", "model":"tried"}]}
+        })),
+    );
+    let creds = CredentialManager::new("usage", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()));
+    creds.store("openai", "synthetic-primary").unwrap();
+    creds.store("anthropic", "synthetic-other").unwrap();
+    let transport = Arc::new(FakeTransport::new());
+    for _ in 0..2 {
+        transport.push(FakeResponse::new(503, "busy")).push(FakeResponse::sse(
+            concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"same-answer\",\"model\":\"served\",\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":80}}}\n\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Hello\"}}\n\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            )
+        ));
+    }
+    let clock = Arc::new(ManualClock::new(1_000));
+    let model = build_lane_executor(
+        &Bundle::load(&root).unwrap().agent,
+        LaneName::Outward,
+        &Arc::new(creds),
+        &CredentialLookup::default(),
+        Arc::new(Slow(transport.clone(), clock.clone())),
+        clock.clone(),
+        Arc::new(MemorySink::default()),
+    )
+    .unwrap();
+    let mut req = TurnRequest::new("lookup", "say hello");
+    req.inbound_key = Some("lookup:1".into());
+    // Force a new request under the same key even though a saved reply exists.
+    req.clean_context = true;
+    for _ in 0..2 {
+        let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+        d.run_turn_unjournaled(&req, model.as_ref(), CancelToken::new())
+            .unwrap();
+    }
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    let rows = store.query_readonly(
+        "SELECT requested_model, model, actual_model, account, input_tokens, cached_input_tokens, \
+         output_tokens, started_ms, ended_ms, outcome FROM model_calls WHERE requested_model <> actual_model",
+        Default::default(),
+    ).unwrap().rows;
+    assert_eq!(
+        rows,
+        [json!({
+            "requested_model":"requested","model":"tried","actual_model":"served","account":"anthropic",
+            "input_tokens":11,"cached_input_tokens":80,"output_tokens":2,"started_ms":127000,"ended_ms":253000,"outcome":"acted"
+        })]
+    );
+    let attempts = store
+        .query_table_readonly("model_calls", &Default::default(), Default::default())
+        .unwrap();
+    assert_eq!(transport.requests().len(), 4);
+    assert_eq!(attempts.row_count, 3);
+    assert!(attempts.rows.iter().any(|row| row["account"] == "openai"
+        && row["actual_model"].is_null()
+        && row["input_tokens"].is_null()));
+}
+
+#[test]
+fn a_midstream_switch_keeps_each_providers_own_model_counts_and_end_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(
+        dir.path(),
+        &agent(json!({
+            "outward":{"provider":"openai","model":"primary"},
+            "providerFallback":{"outward":[{"provider":"openai-codex","model":"backup"}]}
+        })),
+    );
+    let creds = CredentialManager::new("usage", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()));
+    creds.store("openai", "synthetic-primary").unwrap();
+    creds.store("openai-codex", "synthetic-other").unwrap();
+    let transport = Arc::new(FakeTransport::new());
+    transport.push(FakeResponse::sse(concat!(
+        "data: {\"id\":\"one\",\"model\":\"chat\",\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\n",
+        "data: {\"error\":{\"type\":\"server_error\",\"message\":\"unavailable\"}}\n\n"
+    ))).push(FakeResponse::sse(concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"there\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"two\",\"model\":\"responses\",\"usage\":{\"input_tokens\":24,\"input_tokens_details\":{\"cached_tokens\":8},\"output_tokens\":2}}}\n\n"
+    )));
+    let clock = Arc::new(ManualClock::new(1_000));
+    let model = build_lane_executor(
+        &Bundle::load(&root).unwrap().agent,
+        LaneName::Outward,
+        &Arc::new(creds),
+        &CredentialLookup::default(),
+        Arc::new(Slow(transport, clock.clone())),
+        clock.clone(),
+        Arc::new(MemorySink::default()),
+    )
+    .unwrap();
+    let d = Daemon::open(&root).unwrap().with_clock(clock);
+    d.run_turn(&TurnRequest::new("lookup", "say hello"), model.as_ref())
+        .unwrap();
+    let rows = d.arc_store().unwrap().query_readonly(
+        "SELECT model, actual_model, input_tokens, cached_input_tokens, output_tokens, ended_ms \
+         FROM model_calls ORDER BY started_ms", Default::default(),
+    ).unwrap().rows;
+    assert_eq!(
+        rows,
+        [
+            json!({"model":"primary","actual_model":"chat","input_tokens":10,"cached_input_tokens":0,"output_tokens":1,"ended_ms":127000}),
+            json!({"model":"backup","actual_model":"responses","input_tokens":16,"cached_input_tokens":8,"output_tokens":2,"ended_ms":253000})
+        ]
+    );
 }
 
 /// The 2026-12-22 and 2026-12-24 incidents: every model of the lane answered 429 asking for a
