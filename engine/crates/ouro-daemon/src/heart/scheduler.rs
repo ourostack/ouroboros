@@ -1357,11 +1357,12 @@ impl BackgroundScheduler {
             receipt.outcome = "undelivered".into();
             receipt.summary = truncate_summary(&format!("Not delivered: {diagnostic}"));
         }
+        let now = self.daemon.clock().now_ms();
+        receipt.settled_ms = Some(now);
         if !arc.finish_handed_reminder(claim, &receipt)? {
             return Ok(true);
         }
         self.daemon.mark_snapshots_dirty();
-        let now = self.daemon.clock().now_ms();
         if !delivered {
             self.emit(
                 TelemetryEvent::new("scheduler", "reminder_delivery_failed", Level::Error, now)

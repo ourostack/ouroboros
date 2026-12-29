@@ -10,6 +10,7 @@
 //! followed by one that may not have the answer. What a job that a chat handed off ordered stays
 //! until that chat has heard how a job that knew of it ended.
 
+use crate::heart::hand_off::{job_in, of_wake};
 use ouro_core::exec::{Answering, Ending, within};
 use ouro_core::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
@@ -290,12 +291,15 @@ impl Unanswered {
             // nobody else's.
             Some("") => !message.is_some_and(|m| {
                 let theirs = |who: &String| self.askers.contains(who);
-                self.asked_in.iter().all(|key| m.is_on(key)) && m.askers().iter().all(theirs)
+                // Nobody else is in a chat that names nobody.
+                m.asker().is_none()
+                    || self.asked_in.iter().all(|key| m.is_on(key)) && m.askers().iter().all(theirs)
             }),
             asker => asker != message.and_then(|m| m.asker()),
         };
-        // Whoever a scheduled task runs for, that stays the same.
-        if session.starts_with("scheduled:") && top(&self.sent_in) == top(session) {
+        // Whoever a scheduled task runs for, that stays the same, also in a job's wake.
+        let work = |session| job_in(session).map(|id| of_wake(id).unwrap_or(id));
+        if work(session).is_some_and(|its| work(&self.sent_in) == Some(its)) {
             self.withheld = false;
         }
         let asked =
@@ -768,14 +772,15 @@ impl Book {
     }
 
     /// Lets go of the answered calls that the conversation `chat` was told of: `told` says when it
-    /// heard how a job that knew of the call since a time ended. While another job of the chat
+    /// heard how a job that knew of the call since a time ended, and is told whether that is the
+    /// job that made it. While another job of the chat
     /// `may_have_missed` that, the call stays for it, and `turn`, a session of the chat and until
     /// when that knows what the chat was told, isn't shown it.
     pub fn chat_has_heard(
         &self,
         chat: &str,
         (session, knows_ms): (&str, u64),
-        told: impl Fn(&str, u64) -> Option<u64>,
+        told: impl Fn(&str, u64, bool) -> Option<u64>,
         may_have_missed: impl Fn(u64) -> bool,
     ) {
         if !self.dir.is_dir() {
@@ -788,7 +793,9 @@ impl Book {
             if !its && !call.saw.iter().any(|s| s == chat) {
                 continue;
             }
-            let told = call.learned.iter().filter_map(|l| told(&l.job, l.at_ms));
+            let made_by = job_in(top(&call.sent_in));
+            let told = (call.learned.iter())
+                .filter_map(|l| told(&l.job, l.at_ms, made_by == Some(&l.job)));
             let Some(told_ms) = told.max() else {
                 continue;
             };

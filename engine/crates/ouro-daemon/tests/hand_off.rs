@@ -47,7 +47,9 @@ fn replies(
         if has_result(request) {
             return Ok(say("Told them."));
         }
-        let (_, to) = told.split_once("plus `text`: ").unwrap();
+        let Some((_, to)) = told.split_once("plus `text`: ") else {
+            return Ok(say("Nobody to tell."));
+        };
         let mut input: Value = serde_json::from_str(to.lines().next().unwrap()).unwrap();
         input["text"] = json!(told);
         Ok(call("send", "send_message", input))
@@ -166,7 +168,10 @@ impl World {
             self.clock.advance(1_000);
             let report = self.scheduler.tick();
             assert!(
-                report.errors.iter().all(|e| e.contains("the tram site")),
+                report
+                    .errors
+                    .iter()
+                    .all(|e| e.contains("the tram site") || e.contains("not delivered")),
                 "{:?}",
                 report.errors
             );
@@ -836,13 +841,9 @@ struct Lamps {
     shop: tempfile::TempDir,
 }
 
-/// The results of the shop's tool in `request`, since its newest prompt.
+/// The results of the shop's tool in `request`.
 fn from_shop(request: &ModelRequest) -> Vec<String> {
-    let prompt = newest_prompt(request);
-    let since = request.messages.iter().rposition(|m| m.text() == prompt);
-    let blocks = request.messages[since.unwrap_or(0)..]
-        .iter()
-        .flat_map(|m| m.content.iter());
+    let blocks = request.messages.iter().flat_map(|m| m.content.iter());
     let results = blocks.filter_map(|b| match b {
         ouro_core::ContentBlock::ToolResult { content, .. } => Some(content.clone()),
         _ => None,
@@ -872,7 +873,10 @@ fn lamps() -> Lamps {
                 call("ask", "hand_off", json!({"ask": "Which one?"}))
             });
         }
-        if from_shop(request).is_empty() {
+        let results = from_shop(request);
+        let another = prompt.contains("whatever came before")
+            && !results.iter().any(|r| r.starts_with("ordered"));
+        if results.is_empty() || another {
             return orders();
         }
         if prompt.contains("badly") {
@@ -916,6 +920,9 @@ impl Lamps {
     fn hand_off(&self, job: &str) -> String {
         let mut input = comparison();
         input["job"] = json!(job);
+        if job.contains("for nobody") {
+            input["answer_to"] = Value::Null;
+        }
         let id = self.w.hand_off(&input).remove(0);
         self.settle();
         id
@@ -1020,4 +1027,67 @@ fn a_job_that_waits_for_an_answer_holds_up_no_later_order() {
     lamps.hand_off("Ask first");
     assert_eq!(lamps.order("Order a lamp"), "ordered #1");
     assert_eq!(lamps.order("Order one more lamp"), "ordered #2");
+}
+
+#[test]
+fn orders_nobody_can_be_told_of_do_not_pile_up() {
+    let lamps = lamps();
+    let first = lamps.order("Order a lamp for nobody");
+    assert_eq!(first, "ordered #1");
+    for n in 1..4 {
+        let job = format!("Order lamp {n} for nobody, whatever came before");
+        let shown = lamps.order(&job);
+        assert!(shown.contains(&format!("order #{n}")), "{shown}");
+        assert!(!shown.contains(&format!("order #{}", n - 1)), "{shown}");
+        lamps.placed(n + 1);
+    }
+}
+
+/// The chat is told while one of its turns goes by what it read before that.
+#[test]
+fn a_job_from_a_turn_that_began_before_the_chat_was_told_is_shown_the_order() {
+    let lamps = lamps();
+    lamps.silent.store(true, Ordering::SeqCst);
+    let mut input = comparison();
+    input["job"] = json!("Order a lamp");
+    lamps.w.hand_off(&input);
+    lamps.w.settle();
+    assert!(lamps.w.sent().is_empty());
+    let (read, has_read) = std::sync::mpsc::channel();
+    let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+    let goes_on = std::sync::Mutex::new(goes_on);
+    let chat = ScriptedModel::new(move |step, _| {
+        if step > 0 {
+            return Ok(say("On it."));
+        }
+        read.send(()).unwrap();
+        goes_on.lock().unwrap().recv().unwrap();
+        let mut next = input.clone();
+        next["job"] = json!("Order that lamp");
+        Ok(call("off", "hand_off", next))
+    });
+    std::thread::scope(|threads| {
+        let turn = threads.spawn(|| {
+            let mut req = TurnRequest::new("cli", "Order that lamp if it isn't yet.");
+            req.trust = Trust::Family;
+            let chat = Arc::clone(&chat) as Arc<dyn ModelExecutor>;
+            lamps.w.daemon.run_turn_arc(&req, chat).unwrap();
+        });
+        has_read.recv().unwrap();
+        lamps.silent.store(false, Ordering::SeqCst);
+        lamps.settle();
+        assert_eq!(lamps.w.sent().len(), 1);
+        // Another turn of the chat, which knows.
+        let mut side = TurnRequest::new("cli#side", "Thanks");
+        side.trust = Trust::Family;
+        side.beside_in = Some("cli".into());
+        let thanks = ScriptedModel::new(|_, _| Ok(say("Any time.")));
+        lamps.w.daemon.run_turn_arc(&side, thanks).unwrap();
+        go_on.send(()).unwrap();
+        turn.join().unwrap();
+    });
+    lamps.settle();
+    let shown = lamps.told("The job: Order that lamp");
+    assert!(shown.contains("order #1"), "{shown}");
+    lamps.placed(1);
 }

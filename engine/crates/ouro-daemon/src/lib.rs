@@ -30,7 +30,7 @@ pub mod synthetic;
 mod waiting;
 
 use hands::{chat_history, outbound_record};
-use heart::hand_off::{self, InTurn};
+use heart::hand_off::{self, InTurn, Reading};
 use heart::monitors::OwnJobs;
 use nerves::{experiments, imessage_health, surface_usage};
 
@@ -6900,6 +6900,7 @@ impl Daemon {
         let child_model = self.child_waits(child_model, model_name, req.lane);
         self.drain_outbound_records(&req.session);
         let read_ms = self.clock.now_ms();
+        let _reading = Reading::begin(&shared.arc, read_ms);
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
@@ -7128,7 +7129,7 @@ impl Daemon {
         self.mcp_tools.chat_has_heard(
             chat,
             (&req.session, knows_ms),
-            |job, since_ms| hand_off::told(&shared.arc, job, since_ms),
+            |job, since_ms, own| hand_off::told(&shared.arc, job, since_ms, own),
             |told_ms| hand_off::may_have_missed(&shared.arc, chat, told_ms),
         );
         cfg.message = Some(Arc::new(answering));
@@ -7823,6 +7824,8 @@ impl Daemon {
             Ok(hooks) => Arc::new(hooks),
             Err(err) => return early_err(err),
         };
+        // What it goes on from was saved before the wait, however long that was.
+        let _reading = Reading::begin(&shared.arc, 0);
         let checkpoint = match shared.arc.get(&answer.checkpoint_id) {
             Ok(checkpoint) => checkpoint,
             Err(error) => return early_err(TurnError::Approval(error).into()),
