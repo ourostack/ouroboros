@@ -4,6 +4,7 @@
 use ouro_core::exec::Trust;
 use ouro_core::friend_files::read_friends;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,27 +177,49 @@ fn claimant(
     Some(lowest)
 }
 
+/// Who among `friends` a message from this sender counts as, as [`FriendDirectory::lookup`] has it.
+pub fn sender_among(
+    friends: &[FriendRecord],
+    transport: &str,
+    external_id: &str,
+) -> Option<FriendRecord> {
+    claimant(friends.iter().cloned(), |f| {
+        (f.external_ids.iter()).any(|e| e.matches(transport, external_id, None))
+    })
+}
+
 /// The channels whose names for an id [`ExternalId::matches`] knows, as well as a provider's own.
 const CHANNELS: [&str; 6] = ["teams", "imessage", "mail", "a2a", "telegram", "voice"];
 
-/// The kind of id with which `a` and `b` both claim one sender, if they do.
-pub fn shared_sender(a: &FriendRecord, b: &FriendRecord) -> Option<String> {
-    let claims = |on: &FriendRecord, channel: &str, id: &ExternalId| {
-        (on.external_ids.iter())
-            .any(|e| e.matches(channel, &id.external_id, id.tenant_id.as_deref()))
+/// The kinds of id with which `a` and `b` both claim one sender.
+pub fn shared_senders(a: &FriendRecord, b: &FriendRecord) -> BTreeSet<String> {
+    let matches = |id: &ExternalId, channel: &str, other: &ExternalId| {
+        id.matches(channel, &other.external_id, other.tenant_id.as_deref())
     };
-    [(a, b), (b, a)].into_iter().find_map(|(from, to)| {
-        from.external_ids.iter().find_map(|id| {
+    let mut kinds = BTreeSet::new();
+    for (from, to) in [(a, b), (b, a)] {
+        for id in &from.external_ids {
+            if id.external_id.trim().is_empty() {
+                continue;
+            }
             let own = id.provider.as_str();
-            (CHANNELS.into_iter().chain([own]))
-                .find(|channel| {
-                    !id.external_id.trim().is_empty()
-                        && id.matches(channel, &id.external_id, id.tenant_id.as_deref())
-                        && claims(to, channel, id)
-                })
-                .map(str::to_string)
-        })
-    })
+            for channel in CHANNELS.into_iter().chain([own]) {
+                // A caller is also looked up by the number they text from.
+                let as_well = match channel {
+                    "voice" => "imessage",
+                    "imessage" => "voice",
+                    same => same,
+                };
+                if matches(id, channel, id)
+                    && (to.external_ids.iter())
+                        .any(|e| matches(e, channel, id) || matches(e, as_well, id))
+                {
+                    kinds.insert(channel.to_string());
+                }
+            }
+        }
+    }
+    kinds
 }
 
 pub trait FriendDirectory: Send + Sync {

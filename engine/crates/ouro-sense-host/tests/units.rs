@@ -265,6 +265,14 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
             Trust::Friend,
             Some("revoked"),
         ),
+        // Two people's files have this number, one for calls and one for texts.
+        record("+15550100555", "phone", Trust::Family, Some("active")),
+        record(
+            "+15550100555",
+            "imessage-handle",
+            Trust::Stranger,
+            Some("revoked"),
+        ),
     ]);
     let binding = |sense: &str, transport: &str| {
         let family = TransportBinding {
@@ -335,7 +343,12 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
         (caller.effective, caller.friend_id),
         (Trust::Acquaintance, None)
     );
-    for from in ["+15550100222", "+15550100333", "+15550100444"] {
+    for from in [
+        "+15550100222",
+        "+15550100333",
+        "+15550100444",
+        "+15550100555",
+    ] {
         assert_eq!(
             trust("voice", "voice_pstn", from, none(), false),
             Trust::Stranger

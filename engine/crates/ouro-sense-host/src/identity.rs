@@ -80,16 +80,20 @@ pub fn bind_inbound(
     let mut sender = bind_in_tenant(binding, directory, &p.transport, from, tenant)?;
     let known = |f: crate::friends::FriendRecord| f.trust_level > Trust::Stranger && !f.revoked();
     let says = |key: &str| p.transport_meta.get(key) == Some(&true.into());
+    // Two files can have the number, one for each channel: then both have to be known friends.
+    let caller_known = || {
+        let mut on = (["voice", "imessage"].iter())
+            .filter_map(|t| directory.lookup(t, from))
+            .peekable();
+        on.peek().is_some() && on.all(known)
+    };
     if sender.friend_trust == Trust::Stranger
         && !directory
             .lookup_in_tenant(&p.transport, from, tenant)
             .is_some_and(|f| f.revoked())
         && (says("admitted")
             || says("peer")
-            || (p.transport == "voice_pstn"
-                && ["voice", "imessage"]
-                    .iter()
-                    .any(|t| directory.lookup(t, from).is_some_and(known)))
+            || (p.transport == "voice_pstn" && caller_known())
             || vouched())
     {
         sender.friend_trust = Trust::Acquaintance;
