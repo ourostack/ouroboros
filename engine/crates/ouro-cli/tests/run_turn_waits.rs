@@ -100,6 +100,41 @@ fn status_recognizes_shutdown_between_health_and_status() {
 }
 
 #[test]
+fn status_recognizes_ownership_when_shutdown_removes_the_record_during_health() {
+    use ouro_daemon::control_api::{DaemonPhase, Startup};
+    use tiny_http::{Response, Server};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let mut owner = Startup::begin(&root).unwrap();
+    owner.set_phase(DaemonPhase::Running).unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let desc = serde_json::from_value(json!({
+        "pid": std::process::id(), "addr": server.server_addr().to_string(),
+        "token": "t", "agent": "long", "started_at_ms": 1
+    }))
+    .unwrap();
+    ouro_daemon::write_descriptor(&root, &desc).unwrap();
+    let status = cli(&root, "status").spawn().unwrap();
+    let health = server.recv_timeout(PATIENCE).unwrap().unwrap();
+    assert_eq!(health.url(), "/v1/health");
+    owner.set_phase(DaemonPhase::Stopping).unwrap();
+    ouro_daemon::remove_descriptor(&root, std::process::id());
+    health.respond(Response::from_string(r#"{"ok":true}"#)).unwrap();
+    let out = status.wait_with_output().unwrap();
+    let result = reply(&out);
+    assert!(out.status.success(), "{result}");
+    let data = &result["data"];
+    assert_eq!(data["status"], "stopping", "{result}");
+    assert_eq!(data["daemon_running"], true);
+    assert_eq!(data["ready"], false);
+    assert_eq!(data["can_answer"], false);
+    drop(owner);
+    let stopped = cli(&root, "status").output().unwrap();
+    assert_eq!(reply(&stopped)["data"]["daemon_running"], false);
+}
+
+#[test]
 fn up_checks_again_under_the_startup_lock_if_another_daemon_got_there_first() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
