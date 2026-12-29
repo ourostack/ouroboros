@@ -21,6 +21,9 @@ on:
       chat-kinds:
         description: "Chat delivery cases as a JSON list; select only missing or invalid controls"
         default: '["ask","card","three","ordinary","coding"]'
+      chat-versions:
+        description: "Chat delivery arms as JSON; reuse valid baselines with [\"after\"]"
+        default: '["before","after"]'
   pull_request:
     paths:
       - .github/workflows/moments.yml
@@ -199,7 +202,7 @@ jobs:
       max-parallel: 2
       matrix:
         kind: ${{ fromJSON(inputs.chat-kinds) }}
-        version: [before, after]
+        version: ${{ fromJSON(inputs.chat-versions) }}
     steps:
       - uses: actions/checkout@v6
 
@@ -217,7 +220,7 @@ jobs:
         run: cargo build --locked --bin ouro-v2 --bin sense-imessage
 
       - name: Check scoped guidance, prompt caches and approvals
-        if: matrix.version == 'after' && matrix.kind == 'ask'
+        if: matrix.version == 'after' && (matrix.kind == 'ask' || matrix.kind == 'card-untargeted')
         working-directory: subject/engine
         run: |
           cargo fmt --all -- --check
@@ -238,6 +241,7 @@ jobs:
           jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
           python3 .github/moments/chat-delivery.py --bin-dir subject/engine/target/debug \
             --secrets-file "$file" --rounds "$ROUNDS" --kind "${{ matrix.kind }}" \
+            --subject-sha "$(git -C subject rev-parse HEAD)" \
             --label "${{ matrix.version }}" --out "$RUNNER_TEMP/chat-delivery.jsonl" \
             | tee -a "$GITHUB_STEP_SUMMARY"
 

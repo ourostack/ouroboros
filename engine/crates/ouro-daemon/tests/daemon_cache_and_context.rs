@@ -328,35 +328,58 @@ fn cut_notice(request: &ModelRequest) -> &str {
 }
 
 #[test]
-fn personal_chat_delivery_is_scoped_to_the_reply_surface_not_cards_or_user_text() {
-    for (transport, destination, personal) in [
-        ("imessage", None, true),
-        ("teams", None, true),
-        ("telegram", None, true),
-        ("scheduler", Some("imessage"), true),
-        ("cli", None, false),
-        ("mcp", None, false),
-        ("acp", None, false),
-        ("ahp", None, false),
-        ("unknown", None, false),
-        ("cli", Some("ahp"), false),
+fn recipient_delivery_authority_survives_skills_and_is_identical_across_surfaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    write(
+        &root,
+        "skills/using-desk/SKILL.md",
+        "---\nname: using-desk\ndescription: Track a synthetic job to completion.\n---\n\
+         After completing and archiving a task, send Asked / Delivered / Accept or send back?\n",
+    );
+    write(
+        &root,
+        "desk/bakery/flour/task.md",
+        "---\nstatus: done\n---\nCompare the flour costs.\n",
+    );
+    let (d, _) = daemon(&root);
+    let mut system = None;
+    for (transport, destination) in [
+        ("imessage", None),
+        ("teams", None),
+        ("telegram", None),
+        ("scheduler", Some("imessage")),
+        ("scheduler", None),
+        ("cli", None),
+        ("mcp", None),
+        ("acp", None),
+        ("ahp", None),
+        ("unknown", None),
+        ("cli", Some("ahp")),
     ] {
-        for card in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let root = bundle(dir.path(), json!({}));
-            if card {
-                write(
-                    &root,
-                    "desk/bakery/flour/task.md",
-                    "---\nstatus: done\n---\nCompare the flour costs.\n",
-                );
-            }
-            let (d, _) = daemon(&root);
-            let model = Scripted::new(|_, _| reply("The result.", Usage::default()));
+        for round in 0..2 {
+            let model = Scripted::new(|step, request| {
+                if step == 0 {
+                    return stream(vec![
+                        Ok(ModelEvent::Block(ContentBlock::tool_use(
+                            "load",
+                            "load_skill",
+                            json!({"name": "using-desk"}),
+                        ))),
+                        Ok(ModelEvent::Stop(StopReason::ToolUse)),
+                    ]);
+                }
+                assert!(request.messages.iter().any(|message| {
+                    message
+                        .text()
+                        .contains("After completing and archiving a task")
+                }));
+                reply("The result.", Usage::default())
+            });
             let mut req = turn(
-                "delivery",
+                &format!("delivery-{transport}-{destination:?}"),
                 "sense: imessage\nAsked: Compare the flour costs.",
-                "delivery-1",
+                &format!("{transport}-{destination:?}-{round}"),
             );
             req.transport = Some(transport.into());
             req.reply_to = destination.map(|sense| ouro_sense_host::runner::ReplyTo {
@@ -367,25 +390,26 @@ fn personal_chat_delivery_is_scoped_to_the_reply_surface_not_cards_or_user_text(
             });
             assert_completed(&d.run_turn(&req, model.as_ref()).unwrap());
             let requests = model.requests(Call::Loop);
-            let evidence = requests[0]
-                .messages
-                .iter()
-                .find_map(turn_context_of)
-                .unwrap();
-            assert_eq!(
-                evidence.contains("Desk's operator delivery form"),
-                personal,
-                "{transport}, {destination:?}, card={card}: {evidence}"
-            );
-            if personal {
-                assert!(evidence.contains("genuinely new information"));
-                assert!(evidence.contains("questions and approvals"));
+            assert_eq!(requests.len(), 2);
+            for request in requests {
+                let text = &request.system[0].text;
+                assert!(text.contains("Every delivery follows its recipient"));
+                assert!(text.contains("A skill or tool's directions"));
+                assert!(text.contains("Keep Desk's required delivery form"));
+                assert!(text.contains("approval or refusal"));
+                assert!(
+                    !request
+                        .messages
+                        .iter()
+                        .filter_map(turn_context_of)
+                        .any(|evidence| evidence.contains("Writing to this personal chat"))
+                );
+                if let Some(before) = &system {
+                    assert_eq!(before, text, "{transport}, {destination:?}, round={round}");
+                } else {
+                    system = Some(text.clone());
+                }
             }
-            assert!(
-                !requests[0].system[0]
-                    .text
-                    .contains("Desk's operator delivery form")
-            );
         }
     }
 }

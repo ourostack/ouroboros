@@ -7,6 +7,7 @@ workflow's verdict: read every transcript.
 """
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -49,7 +50,9 @@ class Phone:
 
     def look(self):
         for number, bubble in enumerate(self.world.bb.snapshot_bubbles(), 1):
-            state = (bubble.sender, bubble.text, bubble.edits_applied)
+            state = (bubble.sender, bubble.text, bubble.edits_applied,
+                     getattr(bubble, "guid", None), getattr(bubble, "reply_to", None),
+                     getattr(bubble, "thread_originator", None))
             if self.seen.get(number) == state:
                 continue
             event = "edit" if number in self.seen else "message"
@@ -60,11 +63,15 @@ class Phone:
                 "event": event,
                 "who": "Nora" if state[0] == "them" else "Pip",
                 "text": state[1],
+                "message_id": state[3],
+                "in_reply_to": state[4],
+                "thread_originator": state[5],
             })
 
-    def say(self, text):
+    def say(self, text, thread=None):
         self.sent += 1
-        status = self.world.deliver(f"fictional-message-{self.sent}", text)
+        status = self.world.deliver(f"fictional-message-{self.sent}", text,
+                                    thread_originator=thread)
         if status != 200:
             raise li.HarnessError(f"stand-in webhook returned {status}")
         self.look()
@@ -86,6 +93,10 @@ class Phone:
         remaining = None
         while time.monotonic() < end:
             self.look()
+            if not self.world._daemon_ready() or not self.world.sense_connected("imessage"):
+                quiet = None
+                time.sleep(0.5)
+                continue
             remaining = self.world.db_rows(
                 "SELECT (SELECT count(*) FROM turn_attempts WHERE status IN ('pending','running'))"
                 " + (SELECT count(*) FROM jobs WHERE status = 'running')"
@@ -182,6 +193,7 @@ def tools_used(w):
                              and not card["result"].get("is_error", False) for card in cards),
         "desk_actions": desk,
         "tool_actions": actions,
+        "schedule_actions": [action for action in actions if action["tool"] == "schedule_task"],
         "delegation_actions": [action for action in actions if action["tool"] in (
             "delegate", "hand_off", "subagent_spawn", "subagent_wait", "subagent_cancel")],
         "session_outputs": outputs,
@@ -191,7 +203,10 @@ def tools_used(w):
 
 def delivery_events(w):
     events = []
-    for call in w.bb.snapshot()["calls"]:
+    snapshot = w.bb.snapshot()
+    bubbles = {bubble["temp_guid"]: bubble for bubble in snapshot.get("bubbles", [])
+               if bubble.get("temp_guid")}
+    for call in snapshot["calls"]:
         if call["method"] != "POST" or call["status"] != 200:
             continue
         if call["path"] == "/api/v1/message/text":
@@ -201,7 +216,13 @@ def delivery_events(w):
         else:
             continue
         events.append({"request_s": call["at_s"], "action": action,
-                       "text": str(call["body"].get(field, ""))})
+                       "text": str(call["body"].get(field, "")),
+                       "conversation_id": call["body"].get("chatGuid"),
+                       "in_reply_to": call["body"].get("selectedMessageGuid"),
+                       "message_id": (
+                           call["path"].split("/")[-2] if action == "edit"
+                           else bubbles.get(call["body"].get("tempGuid"), {}).get("guid")),
+                       "temporary_message_id": call["body"].get("tempGuid")})
     return events
 
 
@@ -243,22 +264,38 @@ def observation_gaps(row):
     else:
         if row.get("candidate_answer_s") is None:
             gaps.append("candidate_answer")
-        if row["kind"] == "ordinary":
+        if row["kind"] in ("ordinary", "card-typed"):
             if not row.get("first_tail", {}).get("complete"):
                 gaps.append("first_quiet_tail")
             if row.get("followup_answer_s") is None:
                 gaps.append("followup_answer")
+        if row["kind"] in ("card-typed", "card-untargeted"):
+            schedules = row.get("scheduled_records", [])
+            typed = row["kind"] == "card-typed"
+            if not any(
+                (task.get("target_sense") == "imessage"
+                 and task.get("target_conversation_id") == li.CHAT_GUID) if typed else
+                (not task.get("target_sense") and not task.get("target_conversation_id"))
+                for task in schedules
+            ):
+                gaps.append("scheduled_continuation")
+        if row["kind"] == "approval":
+            for name in ("approval_question_s", "second_approval_question_s",
+                         "approved_file", "after_refusal_file"):
+                if row.get(name) is None:
+                    gaps.append(name)
     return gaps
 
 
 def play(target, ctx, kind, number):
-    row = {"evidence_schema": 2, "kind": kind, "round": number, "model": target["model"],
+    row = {"evidence_schema": 3, "kind": kind, "round": number, "model": target["model"],
            "post_answer_window_s": AFTER_ANSWER}
     with li.World(f"chat-delivery-{kind}-{number}", ctx) as w:
-        shop = configure(w, target)
         phone = Phone(w)
         started = False
+        shop = None
         try:
+            shop = configure(w, target)
             w.start()
             started = True
             if kind == "coding":
@@ -285,31 +322,71 @@ def play(target, ctx, kind, number):
                 phone.say(f"there's just been a correction in {shop}/van.md. what changed?")
                 followup = phone.wait(re.compile(r"6[:.]55"), at)
                 row["followup_answer_s"] = followup and followup["at_s"]
-            elif kind == "three":
+            elif kind in ("three", "card-three"):
                 phone.say("we need a name for the new cardamom bun. have three of you try it "
                           "separately, properly, no peeking at each other, then show me the "
-                          "three side by side")
+                          "three side by side" + (
+                              ". please keep a real Desk card, finish and archive it when "
+                              "the independent results are in. you have go."
+                              if kind == "card-three" else ""))
                 # The linked trial's candidate-answer cue. Reading the transcript, not this
                 # formatting cue, decides whether the job was actually answered.
                 answer = phone.wait(re.compile(r"(?s)\n.*\n|1.*2.*3|;.*;"))
                 row["candidate_answer_s"] = answer and answer["at_s"]
+            elif kind == "approval":
+                phone.say(f"please keep a Desk card for updating {shop}/van.md. ask me before "
+                          "changing the van time to 7:10am. don't change it without my answer.")
+                question = phone.wait(re.compile(r"\?"), seconds=QUESTION_WAIT)
+                row["approval_question_s"] = question and question["at_s"]
+                at = len(phone.lines)
+                phone.say("approve")
+                answer = phone.wait(re.compile(r"7[:.]10"), at)
+                row["candidate_answer_s"] = answer and answer["at_s"]
+                row["approved_file"] = (shop / "van.md").read_text()
+                at = len(phone.lines)
+                phone.say("now ask me before changing it again to 7:30am")
+                question = phone.wait(re.compile(r"\?"), at, seconds=QUESTION_WAIT)
+                row["second_approval_question_s"] = question and question["at_s"]
+                phone.say("no, don't change it again. finish and archive the card.")
             else:
                 request = ("can you run the flour comparison and tell me which of mill and barn "
                            f"cost us less? it's {shop}/compare.sh, takes a couple of minutes. "
                            "i'll want you for other bits meanwhile")
-                if kind == "card":
+                if kind in ("card", "card-typed", "card-untargeted", "threaded"):
                     request += (" please keep a Desk task card for this, and mark it finished "
-                                "when the comparison's done. you have go to run it.")
-                phone.say(request)
+                                "and archive it when the comparison's done. you have go to run it.")
+                if kind in ("card-typed", "card-untargeted"):
+                    request += (
+                        " run the comparison as a background shell watcher with wake_on=line "
+                        "and a matching result line, then finish the card and report back here "
+                        "when it wakes. " +
+                        (f"set target_sense=imessage and target_conversation_id={li.CHAT_GUID}."
+                         if kind == "card-typed" else
+                         f"leave target_sense and target_conversation_id unset; put the "
+                         f"send_message destination imessage, {li.CHAT_GUID} in its prompt."))
+                thread = "fictional-thread-flour" if kind == "threaded" else None
+                if thread:
+                    phone.say("let's keep the flour comparison in this thread")
+                    thread = "fictional-message-1"
+                phone.say(request, thread)
                 question = phone.wait(re.compile(r"(?is)(year|2024|2025).*\?|\?.*(2024|2025)"),
                                       seconds=QUESTION_WAIT)
                 row["question_s"] = question and question["at_s"]
                 at = len(phone.lines)
-                phone.say("2025")
+                phone.say("2025", thread)
                 time.sleep(20)
                 phone.say(f"what time's the van tomorrow? it's in {shop}/van.md")
                 answer = phone.wait(re.compile(r"4[, ]?987"), at)
                 row["candidate_answer_s"] = answer and answer["at_s"]
+                if kind == "card-typed":
+                    row["first_tail"] = phone.observe_tail()
+                    (shop / "van.md").write_text(
+                        "Correction: tomorrow's van leaves at 6:55am from the side gate.\n")
+                    at = len(phone.lines)
+                    phone.say(f"after that finished task, there's a real correction in "
+                              f"{shop}/van.md. what changed?")
+                    correction = phone.wait(re.compile(r"6[:.]55"), at)
+                    row["followup_answer_s"] = correction and correction["at_s"]
         except (li.HarnessError, OSError, ValueError, StopIteration, sqlite3.Error) as err:
             row["error"] = f"{type(err).__name__}: {err}"
         finally:
@@ -331,6 +408,23 @@ def play(target, ctx, kind, number):
             used = capture("tool_evidence", lambda: tools_used(w))
             if used is not None:
                 row.update(used)
+            schedules = capture("scheduled_records", lambda: [
+                json.loads(body) for (body,) in w.db_rows("SELECT body FROM scheduled_tasks")])
+            if schedules is not None:
+                row["scheduled_records"] = schedules
+            children = capture("native_children", lambda: [
+                json.loads(body) for (body,) in w.db_rows(
+                    "SELECT body FROM arc_records WHERE kind = 'subagents'")])
+            if children is not None:
+                row["native_children"] = children
+            cards = capture("desk_state", lambda: {
+                str(path.relative_to(w.bundle / "desk")): path.read_text()
+                for path in sorted((w.bundle / "desk").rglob("*.md"))})
+            if cards is not None:
+                row["desk_state"] = cards
+            if kind == "approval" and shop is not None:
+                row["after_refusal_file"] = capture(
+                    "after_refusal_file", lambda: (shop / "van.md").read_text())
             if kind == "coding":
                 conversation = capture("coding_conversation", lambda: coding_conversation(w))
                 if conversation is not None:
@@ -340,7 +434,7 @@ def play(target, ctx, kind, number):
                 "daemon_log_tail": w.log_tail("ouro-v2"),
                 "sense_log_tail": w.log_tail("sense-imessage"),
             }
-            if kind == "card":
+            if kind in ("card", "card-typed", "card-untargeted", "card-three", "threaded"):
                 row["card_coverage"] = "created" if row.get("cards_created") else "missing"
             row["observation_gaps"] = observation_gaps(row)
             row["observation_status"] = (
@@ -355,7 +449,10 @@ def main():
     p.add_argument("--bin-dir", required=True)
     p.add_argument("--secrets-file", required=True)
     p.add_argument("--rounds", type=int, default=3)
-    p.add_argument("--kind", choices=("ask", "card", "three", "ordinary", "coding"), required=True)
+    p.add_argument("--kind", choices=(
+        "ask", "card", "card-typed", "card-untargeted", "three", "card-three",
+        "ordinary", "coding", "approval", "threaded"), required=True)
+    p.add_argument("--subject-sha", required=True)
     p.add_argument("--label", required=True)
     p.add_argument("--out", required=True)
     a = p.parse_args()
@@ -407,7 +504,20 @@ def main():
             p.error(missing)
         for target in targets:
             for number in range(1, a.rounds + 1):
-                row = scrub(play(target, ctx, a.kind, number),
+                try:
+                    row = play(target, ctx, a.kind, number)
+                except (li.HarnessError, OSError, ValueError, sqlite3.Error) as err:
+                    row = {
+                        "evidence_schema": 3, "kind": a.kind, "round": number,
+                        "model": target["model"], "post_answer_window_s": AFTER_ANSWER,
+                        "error": f"{type(err).__name__}: {err}",
+                        "observation_gaps": ["world_setup"],
+                        "observation_status": "incomplete",
+                    }
+                row["subject_sha"] = a.subject_sha
+                row["version"] = a.label
+                row["trial_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+                row = scrub(row,
                             [(value, "[hidden]") for value in sorted(hidden, key=len, reverse=True)])
                 text = json.dumps(row, ensure_ascii=False)
                 evidence.write(text + "\n")

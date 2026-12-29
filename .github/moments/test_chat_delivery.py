@@ -26,6 +26,8 @@ class World:
     def __init__(self, clock, stuck=False, children=False):
         self.clock, self.stuck, self.children = clock, stuck, children
         self.bb = self
+        self._daemon_ready = lambda: True
+        self.sense_connected = lambda sense: True
         self.db = sqlite3.connect(":memory:")
         self.db.executescript(
             "CREATE TABLE turn_attempts(status TEXT); CREATE TABLE jobs(status TEXT);"
@@ -84,6 +86,7 @@ class ObservationTests(unittest.TestCase):
         clock = Clock()
         correction = "Correction: 6:55am, side gate."
         world = SimpleNamespace(
+            _daemon_ready=lambda: True, sense_connected=lambda sense: True,
             bb=SimpleNamespace(snapshot_bubbles=lambda: [
                 SimpleNamespace(sender="agent", edits_applied=int(clock.now >= 60),
                                 text=correction if clock.now >= 60 else "6:40am")]),
@@ -210,7 +213,7 @@ class ObservationTests(unittest.TestCase):
                 {"role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": "finish", "content": "updated"}]}]))
             world = SimpleNamespace(
-                root=root, state=root, start=lambda: None,
+                root=root, state=root, bundle=root, start=lambda: None, db_rows=lambda sql: [],
                 control=MagicMock(side_effect=TimeoutError("synthetic timeout")),
                 bb=SimpleNamespace(snapshot_bubbles=lambda: [], snapshot=lambda: {"calls": []}),
                 log_tail=lambda name: f"{name}: provider waiting")
@@ -252,6 +255,7 @@ class ObservationTests(unittest.TestCase):
                 {"model": "gpt-6.1-sol", "config": {"token": "other-fake"}}]}))
             args = ["chat-delivery.py", "--bin-dir", str(root), "--secrets-file", str(secret),
                     "--kind", "coding", "--label", "test", "--rounds", "3",
+                    "--subject-sha", "synthetic-subject",
                     "--out", str(root / "observations.jsonl")]
             incomplete = {"kind": "coding", "observation_gaps": ["operator_reply"],
                           "observation_status": "incomplete"}
@@ -263,7 +267,140 @@ class ObservationTests(unittest.TestCase):
                 self.assertEqual(trial.main(), 0)
             self.assertEqual(play.call_count, 1)
             saved = [json.loads(line) for line in (root / "observations.jsonl").read_text().splitlines()]
-            self.assertEqual(saved, [incomplete])
+            self.assertEqual(saved[0]["observation_status"], "incomplete")
+            self.assertEqual(saved[0]["subject_sha"], "synthetic-subject")
+            self.assertEqual(len(saved[0]["trial_sha256"]), 64)
+
+    def test_recipient_thread_and_edited_message_identity_are_not_lost(self):
+        def accepted(chat, thread, edited):
+            return SimpleNamespace(bb=SimpleNamespace(snapshot=lambda: {"calls": [
+                {"method": "POST", "status": 200, "path": "/api/v1/message/text", "at_s": 0,
+                 "body": {"message": "The answer", "chatGuid": chat,
+                          "selectedMessageGuid": thread, "tempGuid": "send-1"}},
+                {"method": "POST", "status": 200,
+                 "path": f"/api/v1/message/{edited}/edit", "at_s": 1,
+                 "body": {"editedMessage": "A correction", "chatGuid": chat}}],
+                "bubbles": [{"temp_guid": "send-1", "guid": "accepted-message"}]}))
+        right = trial.delivery_events(accepted("flour-chat", "flour-thread", "accepted-message"))
+        wrong = trial.delivery_events(accepted("other-chat", "van-thread", "unrelated-message"))
+        self.assertNotEqual(right, wrong)
+        self.assertEqual(right[0]["message_id"], "accepted-message")
+        self.assertEqual(right[0]["conversation_id"], "flour-chat")
+        self.assertEqual(right[0]["in_reply_to"], "flour-thread")
+        self.assertEqual(wrong[1]["message_id"], "unrelated-message")
+
+    def test_configure_failure_is_retained_as_an_incomplete_observation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            world = SimpleNamespace(
+                root=root, state=root, bundle=root, db_rows=lambda sql: [],
+                bb=SimpleNamespace(snapshot_bubbles=lambda: [], snapshot=lambda: {"calls": []}),
+                log_tail=lambda name: "")
+            context = MagicMock()
+            context.__enter__.return_value = world
+            with patch.object(trial.li, "World", return_value=context), \
+                    patch.object(trial, "configure",
+                                 side_effect=trial.li.HarnessError("synthetic setup failure")):
+                row = trial.play({"model": "synthetic"}, None, "card", 1)
+        self.assertEqual(row["observation_status"], "incomplete")
+        self.assertIn("synthetic setup failure", row["error"])
+        self.assertIn("execution_error", row["observation_gaps"])
+
+    def test_scheduled_witnesses_need_the_requested_target_and_real_later_answer(self):
+        untargeted = {"kind": "card-untargeted", "candidate_answer_s": 1,
+                      "tail": {"complete": True}, "scheduled_records": []}
+        self.assertIn("scheduled_continuation", trial.observation_gaps(untargeted))
+        untargeted["scheduled_records"] = [{"target_sense": None,
+                                           "target_conversation_id": None}]
+        self.assertEqual(trial.observation_gaps(untargeted), [])
+        typed = dict(untargeted, kind="card-typed", first_tail={"complete": True})
+        self.assertEqual(set(trial.observation_gaps(typed)),
+                         {"scheduled_continuation", "followup_answer"})
+        typed.update(scheduled_records=[{"target_sense": "imessage",
+                                         "target_conversation_id": trial.li.CHAT_GUID}],
+                     followup_answer_s=200)
+        self.assertEqual(trial.observation_gaps(typed), [])
+
+    def test_world_entry_failure_writes_an_inconclusive_row_before_stopping(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ("ouro-v2", "sense-imessage"):
+                (root / name).touch()
+            secret = root / "synthetic-secrets.json"
+            secret.write_text(json.dumps({"providerContract": [
+                {"model": "gpt-6.1-sol", "config": {"token": "fake"}}]}))
+            args = ["chat-delivery.py", "--bin-dir", str(root), "--secrets-file", str(secret),
+                    "--kind", "card", "--label", "after", "--rounds", "3",
+                    "--subject-sha", "synthetic-subject",
+                    "--out", str(root / "observations.jsonl")]
+            with patch.object(trial.sys, "argv", args), \
+                    patch.object(trial.li, "Context"), \
+                    patch.object(trial.li, "fetch_desk", return_value=None), \
+                    patch.object(trial, "play",
+                                 side_effect=OSError("synthetic world entry failure")) as play, \
+                    patch("builtins.print"):
+                self.assertEqual(trial.main(), 0)
+            self.assertEqual(play.call_count, 1)
+            rows = [json.loads(line) for line in (root / "observations.jsonl").read_text().splitlines()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["observation_status"], "incomplete")
+            self.assertEqual(rows[0]["observation_gaps"], ["world_setup"])
+            self.assertIn("synthetic world entry failure", rows[0]["error"])
+
+    def test_dead_or_disconnected_runtime_cannot_produce_a_complete_quiet_tail(self):
+        for dead in (False, True):
+            clock = Clock()
+            world = SimpleNamespace(
+                bb=SimpleNamespace(snapshot_bubbles=lambda: []),
+                db_rows=lambda sql: [(0,)],
+                _daemon_ready=lambda: not dead,
+                sense_connected=lambda sense: False)
+            with patch.object(trial.time, "monotonic", lambda: clock.now), \
+                    patch.object(trial.time, "sleep", clock.sleep):
+                tail = trial.Phone(world).observe_tail()
+            self.assertFalse(tail["complete"], f"dead={dead}")
+
+    def test_a_connection_gap_restarts_the_full_healthy_quiet_window(self):
+        clock = Clock()
+        world = SimpleNamespace(
+            bb=SimpleNamespace(snapshot_bubbles=lambda: []),
+            db_rows=lambda sql: [(0,)], _daemon_ready=lambda: True,
+            sense_connected=lambda sense: not 60 <= clock.now < 90)
+        with patch.object(trial.time, "monotonic", lambda: clock.now), \
+                patch.object(trial.time, "sleep", clock.sleep):
+            tail = trial.Phone(world).observe_tail()
+        self.assertTrue(tail["complete"])
+        self.assertEqual(tail["quiescent_since_s"], 90)
+        self.assertGreaterEqual(tail["observed_until_s"], 90 + trial.AFTER_ANSWER)
+
+    def test_terminal_native_child_results_survive_without_a_parent_wait(self):
+        retained = []
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "sessions").mkdir()
+            (root / "sessions/coding.history.json").write_text(json.dumps([
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "spawn", "name": "subagent_spawn",
+                     "input": {"task": "Invent an independent bun name"}},
+                    {"type": "text", "text": "Here is the result."}]}]))
+            for status, summary in (("completed", "Cardamom Cloud"), ("failed", "provider failed")):
+                child = {"id": "synthetic-child", "task": "Invent an independent bun name",
+                         "state": "finished", "result": {"status": status, "summary": summary}}
+                world = SimpleNamespace(
+                    root=root, state=root, bundle=root, start=lambda: None,
+                    control=lambda *args, **kwargs: (200, {"status": "completed", "text": "Result"}),
+                    db_rows=lambda sql: [(json.dumps(child),)] if "subagents" in sql else [],
+                    bb=SimpleNamespace(snapshot_bubbles=lambda: [], snapshot=lambda: {"calls": []}),
+                    log_tail=lambda name: "")
+                context = MagicMock()
+                context.__enter__.return_value = world
+                with patch.object(trial.li, "World", return_value=context), \
+                        patch.object(trial, "configure", return_value=root), \
+                        patch.object(trial.Phone, "observe_tail", return_value={"complete": True}):
+                    retained.append(trial.play({"model": "synthetic"}, None, "coding", 1))
+        self.assertNotEqual(retained[0]["native_children"], retained[1]["native_children"])
+        self.assertEqual(retained[0]["native_children"][0]["result"]["summary"], "Cardamom Cloud")
+        self.assertEqual(retained[1]["native_children"][0]["result"]["status"], "failed")
 
     def test_new_evidence_fields_are_scrubbed_before_json_escaping(self):
         secret = 'tiny"key'

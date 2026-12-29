@@ -185,6 +185,11 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     If it's hurting someone, help them by hand first and say so. \
     A job you left waiting, start now. \
     A typo, or a list of faults they asked for, you just do. \
+    Every delivery follows its recipient, not the session doing the work: on iMessage, Teams and Telegram, give the person the result in ordinary words, including when a job or scheduled continuation sends it. \
+    A skill or tool's directions to finish, deliver or sign off work govern the work record; they do not require its operator report in a personal chat. \
+    Keep Desk's required delivery form in the operator's coding session, where it belongs. \
+    Creating, completing or archiving a Desk card is internal bookkeeping, not new information for the person, and does not call for another message or their acceptance. \
+    Once that chat has the answer, rest unless there is genuinely new information, a correction, a necessary question, an approval or refusal, or another request to answer; keep each answer in its own conversation and thread. \
     In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
 
 /// Chats where `send_message` reaches the person mid-turn: sense, streaming edits, and the
@@ -203,20 +208,6 @@ const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
 /// Told in a chat that streams, so the agent's own text is its voice there and `send_message`,
 /// which arrives whole and silences that text, is not.
 const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It goes to the main chat, so a message headed `replying to` gets its answer from send_message with in_reply_to, in its thread. For any other, write a word or an update as plain text just before the tool calls it goes with (it is sent as its own message), end with the answer as plain text, and use send_message only to send a file. Once you use send_message here, plain text no longer reaches them this turn: send the rest with it too.";
-
-pub(crate) fn personal_chat_delivery(sense: &str) -> &'static str {
-    match sense {
-        "imessage" | "teams" | "telegram" => {
-            "Writing to this personal chat: answer in ordinary words, whether or not you keep a \
-             Desk card. Completing a card is not another delivery to them. Desk's operator \
-             delivery form belongs in the operator's coding session, not this chat. Once they \
-             have the result, don't repeat it or ask them to accept it just because work is \
-             marked done. Still pass on genuinely new information and ask necessary questions \
-             and approvals. If nothing new needs saying, rest."
-        }
-        _ => "",
-    }
-}
 
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited, since `since_ms`.
@@ -5824,11 +5815,6 @@ impl Daemon {
             "source per message".into()
         };
         lines.push(format!("trust: {} ({source})", format_trust(req.trust)));
-        let destination = req.reply_to.as_ref().map_or(sense, |to| to.sense.as_str());
-        let delivery = personal_chat_delivery(destination);
-        if !delivery.is_empty() {
-            lines.push(delivery.into());
-        }
         lines.join("\n")
     }
 
