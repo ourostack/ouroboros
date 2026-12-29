@@ -5938,6 +5938,7 @@ fn drive(
         for message in &mut req_messages {
             message.read_notes.clear();
             message.group_all_family = None;
+            message.cut_from = None;
             message.pending_trim = None;
             message.wait = None;
         }

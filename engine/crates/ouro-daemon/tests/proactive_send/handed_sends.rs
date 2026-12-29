@@ -687,6 +687,82 @@ fn a_refused_replay_of_an_owed_message_keeps_the_send_its_first_turn_took() {
 }
 
 #[test]
+fn a_refused_turn_stays_hidden_after_another_turn_trimmed_its_opening() {
+    check_cut_turn(1, 175_000);
+}
+
+#[test]
+fn a_send_stays_in_its_place_when_another_turn_trims_the_line_that_told_of_it() {
+    // Three takes the line and leaves the turn's last step. Five takes the whole turn.
+    check_cut_turn(3, 250_000);
+    check_cut_turn(5, 400_000);
+}
+
+/// A turn that took in a send loses its first `cut` messages to a later one, of a chat that has
+/// grown to `tokens`, while nobody knows how it will end. Then it is refused.
+fn check_cut_turn(cut: usize, tokens: u64) {
+    let (world, clock) = World::at_send_time();
+    // It reads the send, writes on, and waits for its provider to come back.
+    let world = after_live_send_in(
+        world,
+        ScriptedModel::new(Box::new(|_, step| match step {
+            0 => Ok(vec![
+                ModelEvent::TextDelta("PRIVATE so far".into()),
+                ModelEvent::Block(ContentBlock::tool_use("look", "sense_status", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]),
+            _ => Err(ModelError::Unavailable("down".into())),
+        })),
+    );
+    clock.advance(60_000);
+    let store = world.daemon.arc_store().unwrap();
+    let options = QueryOptions {
+        max_rows: 1,
+        max_bytes: 1_000,
+    };
+    let sql = "SELECT inbound_key AS k FROM turn_attempts WHERE status = 'pending'";
+    let found = store.query_readonly(sql, options).unwrap();
+    let key = found.rows[0]["k"].as_str().unwrap();
+
+    let long = ScriptedModel::new(Box::new(move |_, _| Ok(reply(tokens))));
+    turn(&world, "Anything new?", Trust::Family, &long);
+    let quiet = ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ModelEvent::TextDelta(ouro_core::SILENT_REPLY.into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    let trimmed = turn(&world, "And now?", Trust::Family, &quiet);
+    // Once its line is cut, the send has a message of its own and waits for nothing.
+    let waits = usize::from(cut == 1);
+    assert_eq!(trimmed.trimmed_messages + 1 - waits, cut);
+    assert_eq!(waiting(&world), waits);
+    let copies = || {
+        let history = world.history(CHAT);
+        let next = history
+            .iter()
+            .position(|(_, text)| text.contains("Anything new?"));
+        let holds = |part: &[(String, String)]| part.iter().any(|(_, text)| text.contains(LINE));
+        let (before, after) = history.split_at(next.unwrap());
+        (holds(before), holds(after))
+    };
+    assert_eq!(copies(), (true, false));
+
+    let (notes, now) = (CancelToken::new().steer_notes(), clock.now_ms());
+    let refused = store.refuse_turn(key, "safety", None, &[], &notes, now);
+    refused.unwrap();
+    DaemonTurnRunner::new(world.daemon.clone(), world.model.clone(), LaneName::Outward)
+        .refusal_settled(CHAT);
+    assert_eq!(waiting(&world), 0);
+    assert_eq!(copies(), (true, false));
+    // A list of chats counts what the chat itself shows.
+    let chats = world.daemon.conversation_summaries(100).unwrap().sessions;
+    let chat = chats.iter().find(|chat| chat.id == CHAT).unwrap();
+    assert_eq!(chat.message_count, world.history(CHAT).len());
+    check_refused_send(&world);
+}
+
+#[test]
 fn interrupted_approval_recovery_keeps_the_delivered_send() {
     let (world, clock) = World::at_send_time();
     let host = world.daemon.sense_host().unwrap();

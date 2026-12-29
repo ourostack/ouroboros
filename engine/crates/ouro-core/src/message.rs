@@ -485,6 +485,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     read_notes: Vec::new(),
                     group_all_family: None,
                     pending_trim: None,
+                    cut_from: None,
                     wait: None,
                     proactive_outbound: m.proactive_outbound,
                     removed: None,
@@ -629,6 +630,10 @@ pub struct Message {
     /// Absent on direct chats and older messages. Never sent to a provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_all_family: Option<bool>,
+    /// The turn whose opening a trim cut off just before this message, whose steps go on from
+    /// here. Never sent to a provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_from: Option<String>,
     /// Saved with a turn that failed, for the next one to tell. Never sent on provider wires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_trim: Option<PendingTrim>,
@@ -656,6 +661,7 @@ impl Message {
             read_notes: Vec::new(),
             group_all_family: None,
             pending_trim: None,
+            cut_from: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -670,6 +676,7 @@ impl Message {
             read_notes: Vec::new(),
             group_all_family: None,
             pending_trim: None,
+            cut_from: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -684,6 +691,7 @@ impl Message {
             read_notes: Vec::new(),
             group_all_family: None,
             pending_trim: None,
+            cut_from: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -698,6 +706,7 @@ impl Message {
             read_notes: Vec::new(),
             group_all_family: None,
             pending_trim: None,
+            cut_from: None,
             wait: None,
             proactive_outbound: false,
             removed: None,

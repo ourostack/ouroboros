@@ -2016,6 +2016,8 @@ struct TrimmingExecutor<'a> {
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
     viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
+    /// Sends to the chat that nobody has settled yet, which a cut must leave in it.
+    waiting_sends: Vec<Message>,
     state: Mutex<TrimState>,
 }
 
@@ -2133,6 +2135,7 @@ impl<'a> TrimmingExecutor<'a> {
             keep_from: guard.start,
             guard,
             viewer,
+            waiting_sends: Vec::new(),
             state: Mutex::new(TrimState::default()),
         }
     }
@@ -2151,8 +2154,11 @@ impl<'a> TrimmingExecutor<'a> {
                 Cow::Owned(h)
             }
         };
-        if history[..dropped].iter().any(|m| !m.read_notes.is_empty()) {
-            outbound_record::keep_send_ids(&history[..dropped], saved.to_mut());
+        if dropped > 0 {
+            let (dropped, saved) = (&history[..dropped], saved.to_mut());
+            outbound_record::keep_split_turn(dropped, saved);
+            let sends = outbound_record::sends_cut(dropped, saved, &self.waiting_sends);
+            saved.splice(..0, sends);
         }
         saved
     }
@@ -5036,6 +5042,22 @@ impl Daemon {
         self.drain_at_boundary(session, None);
     }
 
+    fn waiting_sends(&self, session: &str) -> Vec<Message> {
+        outbound_record::waiting_sends(self.bundle().root(), session).unwrap_or_else(|error| {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "outbound_record_failed",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", session)
+                .attr("error", error),
+            );
+            Vec::new()
+        })
+    }
+
     fn drain_at_boundary(&self, session: &str, finished: Option<&str>) {
         match outbound_record::has_pending_records(self.bundle().root(), session) {
             Ok(false) => return,
@@ -7083,10 +7105,17 @@ impl Daemon {
         };
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
-        let trim = trim_report(&history, &budget, measured, own);
+        let mut trim = trim_report(&history, &budget, measured, own);
+        let cut = trim.messages_dropped;
+        let waiting_sends = self.waiting_sends(&req.session);
         if trim.trimmed() {
-            let (dropped, kept) = history.split_at_mut(trim.messages_dropped);
-            outbound_record::keep_send_ids(dropped, kept);
+            let (dropped, kept) = history.split_at_mut(cut);
+            outbound_record::keep_split_turn(dropped, kept);
+            let sends = outbound_record::sends_cut(dropped, kept, &waiting_sends);
+            // They take the place of the last messages cut, so later positions still hold.
+            let sends = &sends[sends.len().saturating_sub(cut)..];
+            trim.messages_dropped = cut - sends.len();
+            dropped[trim.messages_dropped..].clone_from_slice(sends);
             history.drain(..trim.messages_dropped);
             log.emit(
                 TelemetryEvent::new(
@@ -7130,6 +7159,7 @@ impl Daemon {
         );
         // A retry adds a new opening but a refusal covers every attempt of this key.
         looped.keep_from = mine;
+        looped.waiting_sends = waiting_sends;
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -7139,10 +7169,8 @@ impl Daemon {
             &rng,
         );
         looped.state().notice = unseen;
-        if trim.trimmed() {
-            looped
-                .state()
-                .note_cut(&chat_history.shown()[..trim.messages_dropped]);
+        if cut > 0 {
+            looped.state().note_cut(&chat_history.shown()[..cut]);
         }
         let note_ran = |history: &[Message]| {
             let tools = receipts::ran(history.get(mine..).unwrap_or_default());
@@ -7766,6 +7794,7 @@ impl Daemon {
             .as_deref()
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
+        looped.waiting_sends = self.waiting_sends(&req.session);
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, &brief, mailbox);
