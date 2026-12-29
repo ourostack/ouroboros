@@ -380,6 +380,29 @@ fn a_cut_answer_is_asked_for_again_while_the_main_sign_in_is_refused() {
     );
 }
 
+/// Status names the sign-in to mend by the error the chain ends with.
+#[test]
+fn with_no_model_to_try_again_a_lost_sign_in_of_the_lanes_own_model_is_what_is_reported() {
+    let lost = || map_http_error(403, &[], "unauthorized: not licensed to use Copilot\n");
+    let spent = || ModelError::QuotaExhausted("none left".into());
+    let down = || ModelError::Unavailable("503".into());
+    let cases = [
+        (lost(), spent(), lost()),
+        // The backup may be back in a moment.
+        (lost(), down(), down()),
+        // Not the lane's own sign-in, so it isn't blamed for it.
+        (spent(), lost(), lost()),
+        (spent(), spent(), spent()),
+    ];
+    for (first, second, reported) in cases {
+        let a = Scripted::new(vec![Err(first)]);
+        let b = Scripted::new(vec![Err(second)]);
+        let (chain, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
+        let error = fail(&chain, &req("m1"));
+        assert_eq!(error.to_string(), reported.to_string());
+    }
+}
+
 /// The backup said it all before its stream dropped, so there was nothing left to add.
 #[test]
 fn what_a_backup_wrote_before_it_was_cut_counts() {

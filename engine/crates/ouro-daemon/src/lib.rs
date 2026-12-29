@@ -224,7 +224,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
         // The Copilot app shows text live too, though nobody is timed there.
-        streams: chat.map_or(to.sense == "ahp", |(_, streams, _)| *streams),
+        streams: req.beside.is_none() && chat.map_or(to.sense == "ahp", |(_, streams, _)| *streams),
         wrote: false,
     })
 }
@@ -9856,6 +9856,9 @@ mod waiting_tests {
         assert!(w.streams);
         assert!(!waiting(&dm("imessage"), 0).unwrap().streams);
         assert!(waiting(&dm("ahp"), 0).unwrap().streams);
+        let mut beside = dm("teams");
+        beside.beside = Some(true);
+        assert!(!waiting(&beside, 0).unwrap().streams);
         assert!(waiting(&dm("voice"), 0).is_some());
         let mut unnamed = dm("telegram");
         unnamed.sender_name = None;

@@ -4938,6 +4938,8 @@ fn execute_for_bundle(
                         lines[0].clone_from(&headline);
                         lines.insert(1, why);
                     }
+                    let shared =
+                        ouro_daemon::providers::backups_on_the_same_sign_in(&daemon.bundle().agent);
                     for view in &lanes {
                         lines.push(format!(
                             "  {}: {}, effort {}, {} window (oldest messages drop past {})",
@@ -4947,6 +4949,8 @@ fn execute_for_bundle(
                             chat::tokens(view.context_window),
                             chat::tokens(view.trims_at)
                         ));
+                        let shares = shared.iter().find(|s| s.lane == view.lane.as_str());
+                        lines.extend(shares.map(|s| format!("    {}.", s.says())));
                     }
                     lines.push(format!(
                         "  work: {} approval(s) waiting; {} job(s) running{}",

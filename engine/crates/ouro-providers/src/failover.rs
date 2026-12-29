@@ -57,11 +57,17 @@ fn next_may_answer(why: &ModelError) -> bool {
 /// waits for a sign-in as long as it takes, asking the others meanwhile. Else the model that can be
 /// tried again soonest decides whether waiting helps. That one comes first `partway` through an
 /// answer too: nothing waits for a sign-in there, but a model that had begun can be asked again.
+/// With none to try again, the lane's own model losing its sign-in is what someone has to mend.
 fn decisive(out: &[(String, ModelError)], partway: bool) -> Option<ModelError> {
     let refused = |e: &ModelError| !partway && matches!(e, ModelError::SignInRefused { .. });
-    let rank = |e: &ModelError| (!refused(e), !is_retryable(e), retry_after_hint_ms(e));
-    let newest_first = out.iter().rev().map(|(_, error)| error);
-    newest_first.min_by_key(|e| rank(e)).cloned()
+    let lost = |at: usize, e: &ModelError| at == 0 && !partway && is_sign_in_turned_away(e);
+    let newest_first = out.iter().map(|(_, error)| error).enumerate().rev();
+    newest_first
+        .min_by_key(|(at, e)| {
+            let hint = retry_after_hint_ms(e);
+            (!refused(e), !is_retryable(e), !lost(*at, e), hint)
+        })
+        .map(|(_, error)| error.clone())
 }
 
 /// Adds what the turn wants its backup model told to the end of the message it answers.
