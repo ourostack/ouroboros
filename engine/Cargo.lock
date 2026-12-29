@@ -1273,7 +1273,7 @@ dependencies = [
 name = "ouro-hands"
 version = "0.1.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "image",
  "ouro-arc",
  "ouro-core",
