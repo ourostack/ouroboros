@@ -771,23 +771,20 @@ impl<'a> OwnJobs<'a> {
         if monitor.wakes != wakes || task.body.status != TASK_WATCHING {
             return;
         }
-        let Some(wake) = monitor.wake.take() else {
+        let Some(wake) = monitor.wake.clone() else {
             return;
         };
         let elsewhere = self.arc.elsewhere();
-        if wake.last
-            && self.arc.get_job(&monitor.job_id).is_ok_and(|job| {
-                job.is_some_and(|j| {
-                    j.status == JobStatus::Running && !elsewhere(j.machine_id.as_deref())
-                })
-            })
-        {
-            // Its job couldn't be stopped. The wake's own turn tries again when it ends.
-            return;
+        let job = self.arc.get_job(&monitor.job_id).ok().flatten();
+        let runs = job
+            .is_some_and(|j| j.status == JobStatus::Running && !elsewhere(j.machine_id.as_deref()));
+        // A job that couldn't be stopped keeps its last wake: the next scan stops it, telling nobody.
+        if !(wake.last && runs) {
+            monitor.wake = None;
         }
         let mut told = task.body;
         if wake.last {
-            monitor.done = true;
+            monitor.done = !runs;
             told.status = "completed".into();
             told.enabled = false;
         }
