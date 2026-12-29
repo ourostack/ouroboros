@@ -1,0 +1,57 @@
+name: silent-chat-proof
+
+on:
+  push:
+    branches: [probe/silent-chat-4823-388198bda]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: engine
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+      - name: Source under test
+        run: |
+          test "$(git rev-parse HEAD^)" = 388198bda625faa225fa0182b1be9703755f9ef1
+          test -z "$(git diff HEAD^ HEAD -- crates)"
+          cargo --version
+      - uses: Swatin/rust-cache@v2
+        with:
+          workspaces: engine -> target
+      - name: Focused synthetic proof
+        run: |
+          cargo clippy -p ouro-providers -p ouro-daemon --all-targets --locked -- -D warnings
+          cargo test -p ouro-providers --locked silent_chat -- --test-threads=1
+          cargo test -p ouro-daemon --locked chat_attempt_tests -- --test-threads=1
+          cargo test -p ouro-daemon --locked discarded_model_usage_is_durable_even_after_the_winning_turn_ends -- --test-threads=1
+          echo '| Source | Synthetic proof |' >> "$GITHUB_STEP_SUMMARY"
+          echo '| --- | --- |' >> "$GITHUB_STEP_SUMMARY"
+          echo '| 388198bda625faa225fa0182b1be9703755f9ef1 | All focused tests and clippy passed |' >> "$GITHUB_STEP_SUMMARY"
+      - name: The first-notice check fails without the second attempt
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/ouro-providers/src/retry.rs")
+          source = p.read_text()
+          needle = "if request.silent_chat.is_some() {"
+          assert source.count(needle) == 1
+          p.write_text(source.replace(needle, "if false {"))
+          PY
+          set +e
+          cargo test -p ouro-providers --locked a_silent_model_is_asked_again_and_the_first_answer_is_used -- --test-threads=1 > negative-control.log 2>&1
+          result=$?
+          set -e
+          cat negative-control.log
+          test "$result" -eq 101
+          grep -Eq 'test silent_chat::a_silent_model_is_asked_again_and_the_first_answer_is_used .*FAILED' negative-control.log
+          echo '| Second attempt disabled | First-notice regression failed as expected |' >> "$GITHUB_STEP_SUMMARY"
