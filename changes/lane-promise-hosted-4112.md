@@ -7,3 +7,5 @@ Carry reconciliation retries on existing scheduler ticks, so a scan held while c
 Tell-only recovery waits for a live notifying helper, and existing watch-resolution turns run before replacement work. Verified assignments survive loss of a running helper without sharing its private brief. A copy can publish closure even if it never learned the continuation, preventing a stale copy from reviving that part.
 
 Shared closure records contain only the ask identity, part number and closed outcome, rather than empty execution and approval fields. Durable closure facts are retained so an old copy cannot revive finished work; they are not silently pruned or presented as bounded storage.
+
+Live helper sessions are announced separately from recent-turn history, so a busy copy's history window cannot make a still-running helper disappear from notification coverage.

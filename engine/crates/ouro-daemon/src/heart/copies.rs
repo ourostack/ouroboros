@@ -167,6 +167,9 @@ struct Note {
     /// What those are for.
     #[serde(default)]
     watching: Vec<Watched>,
+    /// Live execution is independent of the bounded recent-turn summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    running_sessions: Option<Vec<String>>,
     /// Where people reach the agent's iMessage account, when its sense is connected there.
     #[serde(default)]
     addresses: Vec<String>,
@@ -1010,6 +1013,14 @@ impl Copies {
             }
             without
         };
+        let running_sessions = here
+            .others
+            .keys()
+            .chain(here.sessions.values().map(|(session, _)| session))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         Ok(Note {
             machine: self.place.machine.clone(),
             name: self.place.name.clone(),
@@ -1036,6 +1047,7 @@ impl Copies {
             answers: self.calls.made_here().then_some(here.answers),
             watches: self.calls.made_here().then_some(watches),
             watching,
+            running_sessions: Some(running_sessions),
             addresses: here.addresses,
             shown: self.shown_lately(now),
             ends_told: peers::endings(&self.place.bundle, now)
@@ -1370,11 +1382,15 @@ impl Copies {
         let now = self.clock.now_ms();
         lock(&self.state).peers.values().any(|peer| {
             peer.alive(now)
-                && peer
-                    .note
-                    .turns
-                    .iter()
-                    .any(|turn| turn.chat == session && turn.state == "running")
+                && peer.note.running_sessions.as_ref().map_or_else(
+                    || {
+                        peer.note
+                            .turns
+                            .iter()
+                            .any(|turn| turn.chat == session && turn.state == "running")
+                    },
+                    |sessions| sessions.iter().any(|known| known == session),
+                )
         })
     }
 
@@ -2089,6 +2105,86 @@ pub fn health(copies: &Value) -> Health {
         problem,
         ..Health::default()
     }
+}
+
+#[test]
+fn live_helper_coverage_outlives_the_recent_turn_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_798_000_000_000;
+    let make = |name: &str, here: Box<dyn Fn() -> Here + Send + Sync>| {
+        let bundle = dir.path().join(name);
+        Copies::new(
+            Place {
+                bundle: bundle.clone(),
+                machine: name.into(),
+                name: name.into(),
+                host: name.into(),
+                remote: String::new(),
+                vault: None,
+            },
+            ArcStore::open_bundle(&bundle).unwrap(),
+            Arc::new(ouro_core::ManualClock::new(now)),
+            here,
+            Arc::new(ouro_core::telemetry::NullSink),
+        )
+    };
+    let source = make(
+        "synthetic-peer",
+        Box::new(|| Here {
+            others: HashMap::from([("helper".into(), ouro_core::CancelToken::new().progress())]),
+            sessions: HashMap::from([(
+                "message".into(),
+                (
+                    "imessage:synthetic-chat".into(),
+                    ouro_core::CancelToken::new().progress(),
+                ),
+            )]),
+            ..Default::default()
+        }),
+    );
+    for i in 0..=300 {
+        let key = format!("synthetic-{i}");
+        let session = if i == 0 { "helper".into() } else { key.clone() };
+        let at = if i == 0 { now - 1_000 } else { now };
+        source
+            .store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "cli",
+                    idempotency_key: &key,
+                    payload: &json!({"session":session, "message":"synthetic", "trust":"own"}),
+                },
+                at,
+            )
+            .unwrap();
+        source.store.begin_turn(&key, 3, at).unwrap();
+        if i > 0 {
+            source.store.complete_turn(&key).unwrap();
+        }
+    }
+    let note = source.note(now, false).unwrap();
+    assert!(note.turns.iter().all(|turn| turn.chat != "helper"));
+    let receiver = make("here", Box::new(Here::default));
+    lock(&receiver.state)
+        .peers
+        .insert("synthetic-peer".into(), Peer::new(note, now, None));
+    assert!(receiver.session_running("helper"));
+    assert!(receiver.session_running("imessage:synthetic-chat"));
+    {
+        let mut state = lock(&receiver.state);
+        let peer = state.peers.get_mut("synthetic-peer").unwrap();
+        peer.note.turns[0].chat = "helper".into();
+        peer.note.turns[0].state = "running".into();
+        peer.note.running_sessions = Some(Vec::new());
+    }
+    assert!(!receiver.session_running("helper"));
+    lock(&receiver.state)
+        .peers
+        .get_mut("synthetic-peer")
+        .unwrap()
+        .note
+        .running_sessions = None;
+    assert!(receiver.session_running("helper"));
 }
 
 #[test]
