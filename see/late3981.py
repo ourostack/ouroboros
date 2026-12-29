@@ -51,7 +51,7 @@ def trial(case, third):
     j["mcpServers"] = {"friends": {"command": "sh", "autoUpdate": False, "args": [
         "-c", f"[ -e {up} ] || exit 1; exec node {FRIENDS} --dir {a.root}/friends"]}}
     (a.root / "agent.json").write_text(json.dumps(j, indent=1))
-    began, second, last, stuck = (threading.Event() for _ in range(4))
+    began, second, last, stuck, ending = (threading.Event() for _ in range(5))
     back = {"up": False}
     glob = lambda n: {"tool": "glob", "args": {"pattern": f"*.nothing{n}"}}
 
@@ -66,7 +66,7 @@ def trial(case, third):
 
     def cut(body):
         if back["up"]:
-            time.sleep(15)
+            ending.wait(60)
             return {"text": "NO_REPLY"}
         stuck.set()
         time.sleep(90)
@@ -108,8 +108,9 @@ def trial(case, third):
         again = time.time()
         a.start().start_sense()
         went_on = until("the turn to go on", lambda: [r for r in a.model.of("turn") if r["at"] > again], 60)
-        time.sleep(35)
-        a.stop()
+        # Ending the turn quietly settles all it read, so friends is asked while it still runs.
+        until("friends to hear of the answer", lambda: any(r.get("messageId") == "out-0" for r in records(a)), 45)
+        time.sleep(5)
         kept = records(a)
         heads = {v for r in kept for v in (r.get("id"), r.get("room")) if isinstance(v, str) and "imessage" in v.lower()}
         seen = {}
@@ -123,7 +124,13 @@ def trial(case, third):
             if said.get("status") != "not_found":
                 now = said.get("now") or said
                 seen[room] = {"owed": now.get("owed") if isinstance(now, dict) else None, "says": words[:2500]}
-        result("3981", case, third_question_read_at_steps=read_third, friends_heard_before_the_restart=len(heard_before),
+        order = [r.get("messageId") for r in sorted((r for r in kept if r.get("type") == "message"), key=lambda r: r.get("told") or r["at"])]
+        owed = [o.get("quote") for v in seen.values() for o in v["owed"] or []]
+        replied_to = [r.get("replyTo") for r in kept if r.get("messageId") == "out-0"]
+        ending.set()
+        time.sleep(5)
+        a.stop()
+        result("3981", case, order_told=order, answer_told_as_reply_to=replied_to, still_owed=owed, third_question_read_at_steps=read_third, friends_heard_before_the_restart=len(heard_before),
                turn_went_on=bool(went_on), sent=[s["text"] for s in a.bb.sent],
                friends_was_told=[r for r in kept][:12], friends_says=seen)
     finally:
