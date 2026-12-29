@@ -574,6 +574,7 @@ fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
 
 fn verify_open_during_migration_handoff() {
     use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     let b = bundle();
     let db = bundle_db_path(b.path());
@@ -585,9 +586,10 @@ fn verify_open_during_migration_handoff() {
     let (waiting, observed) = mpsc::channel();
     let (resume, resumed) = mpsc::channel();
     let path = db.clone();
+    let started = Instant::now();
     let opener = std::thread::spawn(move || {
         let mut signalled = false;
-        ArcStore::open_with_setup_report_after_busy_migration(&path, || {
+        ArcStore::open_with_setup_report_before_migration_lock(&path, || {
             if !signalled {
                 waiting.send(()).unwrap();
                 resumed.recv().unwrap();
@@ -597,13 +599,26 @@ fn verify_open_during_migration_handoff() {
     });
     if observed.recv().is_err() {
         let (opened, context) = opener.join().unwrap();
-        panic!("opener did not observe the held migration lock: {opened:?} ({context})");
+        panic!("opener did not observe the old migration version: {opened:?} ({context})");
     }
+    let unpublished: u32 = holder
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(unpublished, 0);
     holder.execute_batch("COMMIT").unwrap();
     drop(ArcStore::open(&db).unwrap());
     holder
         .execute_batch("BEGIN IMMEDIATE; INSERT INTO counters VALUES ('pending', 1)")
         .unwrap();
+    let published: u32 = holder
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(published, ouro_arc::SCHEMA_VERSION);
+    // 5 s: #2756 acceptance, 2026-12-29; publication must precede the original open deadline.
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "fixture published the migration after the original opening budget"
+    );
     resume.send(()).unwrap();
     let (opened, context) = opener.join().unwrap();
     assert!(!holder.is_autocommit());
