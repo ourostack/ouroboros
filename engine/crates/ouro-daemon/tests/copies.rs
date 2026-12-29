@@ -1669,8 +1669,7 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
     assert_eq!(studio["senses"], json!(["imessage"]));
 }
 
-/// A daemon that a signal ended sent no last note, so `down` leaves it from what is on disk: with
-/// the turns that ended since the last beat, or another copy would do them again.
+/// A daemon that a signal ended sent no last note, so `down` leaves it from what is on disk.
 #[test]
 fn a_copy_whose_daemon_is_gone_is_said_to_have_stopped() {
     let w = World::new();
@@ -1687,14 +1686,30 @@ fn a_copy_whose_daemon_is_gone_is_said_to_have_stopped() {
     let before = studio(&w);
     assert_eq!(before["stopped"], false, "{before}");
 
-    let (place, store) = (w.place("studio", "studio", "host-studio"), b.store.clone());
-    let say = || say_stopped_from(&place, store.clone(), w.clock.clone());
-    assert_eq!(say(), Ok(true));
+    let say = |gone: bool| {
+        let place = w.place("studio", "studio", "host-studio");
+        say_stopped_from(place, b.store.clone(), w.clock.clone(), &|| gone)
+    };
+    assert_eq!(say(false), Ok(false), "it was started again");
+    a.copies.beat();
+    assert_eq!(studio(&w)["stopped"], false);
+
+    let (key, away) = (
+        w.root("studio").join("state/copies.key"),
+        w.dir.path().join("key"),
+    );
+    std::fs::rename(&key, &away).unwrap();
+    assert!(say(true).unwrap_err().contains("copies.key"));
+    std::fs::rename(&away, &key).unwrap();
+
+    assert_eq!(say(true), Ok(true));
     a.copies.beat();
     let after = studio(&w);
     assert_eq!(after["stopped"], true, "{after}");
-    assert_eq!(after["senses"], before["senses"]);
-    assert_eq!(say(), Ok(false), "they know already");
+    for kept in ["senses", "answers", "teams"] {
+        assert_eq!(after[kept], before[kept]);
+    }
+    assert_eq!(say(true), Ok(true), "they know already");
 }
 
 /// The read it cuts off itself doesn't mean that its last note can't get through.

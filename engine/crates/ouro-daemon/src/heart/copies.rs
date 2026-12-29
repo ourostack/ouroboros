@@ -1123,6 +1123,11 @@ impl Copies {
         let _git = lock(&self.git);
         let now = self.clock.now_ms();
         let note = self.note(now, stopped)?;
+        self.push(note, now)
+    }
+
+    /// Puts `note`, written at `now`, on the remote. The caller holds the repository.
+    fn push(&self, note: Note, now: u64) -> Result<(), String> {
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
         let (senses, teams) = (note.senses, note.teams);
@@ -1896,54 +1901,72 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
 
 /// Leaves word for the other machines that the agent stopped here, once its daemon's process is
 /// gone: one that a signal ended left none, and they would wait for it as for one that went quiet.
-/// Whether another machine has it to read; `false` too when they already know.
-pub fn say_stopped(daemon: &Daemon) -> Result<bool, String> {
+/// `gone` says whether it still is, and is asked again just before the word goes out. Whether other
+/// machines have that word now, from here or from the daemon itself; `false` when there are none.
+pub fn say_stopped(daemon: &Daemon, gone: &dyn Fn() -> bool) -> Result<bool, String> {
     let Some(place) = Place::of(daemon.bundle().root()) else {
         return Ok(false);
     };
-    if !place.repo().join("HEAD").exists() {
+    if !place.repo().join("HEAD").exists() || !gone() {
         return Ok(false);
     }
     let store = daemon.arc_store().map_err(|e| e.to_string())?;
-    say_stopped_from(&place, store, daemon.clock())
+    say_stopped_from(place, store, daemon.clock(), gone)
 }
 
 /// [`say_stopped`] for a place given by hand, as a test makes one.
 pub fn say_stopped_from(
-    place: &Place,
+    place: Place,
     store: ArcStore,
     clock: Arc<dyn Clock>,
+    gone: &dyn Fn() -> bool,
 ) -> Result<bool, String> {
-    let last = |place: &Place| {
-        let (notes, _) = read_notes(place)?;
-        notes.into_iter().find(|n| n.machine == place.machine)
-    };
-    let own = place.clone();
-    // What only the daemon that ran could tell is as it last said.
-    let here = move || {
-        last(&own).map_or_else(Here::default, |n| Here {
-            senses: n.senses,
-            teams: n.teams,
-            addresses: n.addresses,
-            asking: n.asking,
-            ..Here::default()
-        })
-    };
     let log = Arc::new(ouro_core::telemetry::NullSink);
-    let copies = Copies::new(place.clone(), store, clock, Box::new(here), log);
+    let copies = Copies::new(place, store, clock, Box::new(Here::default), log);
     let read = copies.read(&[]);
-    let Some(note) = last(place).filter(|n| !n.stopped) else {
-        // It never left a note, or the last one says so already.
+    let _git = lock(&copies.git);
+    let now = copies.clock.now_ms();
+    let (notes, unread) =
+        read_notes(&copies.place).ok_or("the machines' notes can't be listed here")?;
+    let mine = &copies.place.machine;
+    let is_other = |machine: &str, at: u64| machine != mine && now.saturating_sub(at) < FORGOTTEN;
+    let others = notes.iter().any(|n| is_other(&n.machine, n.at_ms))
+        || unread.iter().any(|(m, at)| is_other(m, *at));
+    if !others {
+        return Ok(false);
+    }
+    if unread.iter().any(|(m, _)| m == mine) {
+        return Err("state/copies.key can't read this machine's own note".into());
+    }
+    let Some(last) = notes.into_iter().find(|n| n.machine == *mine) else {
         return Ok(false);
     };
+    if last.stopped {
+        return Ok(true);
+    }
     read?;
-    let others = {
-        let mut state = lock(&copies.state);
-        state.shown = note.shown;
-        state.heard_within(copies.clock.now_ms(), FORGOTTEN) || !state.unread.is_empty()
+    // Its work as the store has it now, or another machine would do again what ended since the
+    // last note. What only the daemon that ran could tell is as it last said.
+    let note = Note {
+        senses: last.senses,
+        teams: last.teams,
+        asking: last.asking,
+        addresses: last.addresses,
+        shown: last.shown,
+        answers: last.answers,
+        watches: last.watches,
+        takes_calls: last.takes_calls,
+        takes_files: last.takes_files,
+        takes_phone_calls: last.takes_phone_calls,
+        takes_session_calls: last.takes_session_calls,
+        takes_texts: last.takes_texts,
+        ..copies.note(now, true)?
     };
-    copies.publish(true)?;
-    Ok(others)
+    if !gone() {
+        return Ok(false);
+    }
+    copies.push(note, now)?;
+    Ok(true)
 }
 
 /// The running beats; dropping it stops them after a last note.

@@ -3229,30 +3229,38 @@ fn after(sentence: &str) -> String {
 }
 
 /// How long `down` waits for the stopped daemon's process to be gone before it tells the agent's
-/// other machines. 45 s: worker 3590 2026-12-29, the last read and the last push of a daemon that
-/// ends on its own, which git may take 20 s each for, and some to spare; a sum.
-const ENDS_WITHIN: Duration = Duration::from_secs(45);
+/// other machines. 20 s: worker 3590 2026-12-29, a daemon a signal ends is gone in about one, and
+/// `ouro stop` gives `down` 2 minutes in all; a guess.
+const ENDS_WITHIN: Duration = Duration::from_secs(20);
 
 /// Tells the agent's other machines that it stopped here. The daemon does so itself only when it
 /// is asked to stop: the signal launchd and systemd send ends it at once. Gives what to add to
-/// `down`'s answer, and the same as data: `told`, `not_told`, or null with nobody to tell.
+/// `down`'s answer, and the same as data: `told`, `not_yet`, `not_told`, or null with nobody to
+/// tell.
 fn tell_other_machines(
     daemon: &Daemon,
     ending: Option<&ouro_daemon::DaemonDescriptor>,
 ) -> (String, Value) {
+    let root = daemon.bundle().root();
     let end = Instant::now() + ENDS_WITHIN;
-    let ended = ending.is_none_or(|desc| {
-        while !process_exited(desc) && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(50));
+    while let Some(desc) = ending.filter(|desc| !process_exited(desc)) {
+        if Instant::now() >= end {
+            return (
+                format!(
+                    " It is still finishing (pid {}), and tells its other machines that it stopped as it ends.",
+                    desc.pid
+                ),
+                json!("not_yet"),
+            );
         }
-        process_exited(desc)
-    });
-    let told = if ended {
-        ouro_daemon::heart::copies::say_stopped(daemon)
-    } else {
-        Err("its process is still ending".into())
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Someone may start it again meanwhile, and then it hasn't stopped.
+    let gone = || {
+        !Startup::in_progress(root)
+            && read_descriptor(root).is_none_or(|desc| process_exited(&desc))
     };
-    match told {
+    match ouro_daemon::heart::copies::say_stopped(daemon, &gone) {
         Ok(true) => (
             " Its other machines can see that it stopped.".into(),
             json!("told"),
@@ -3262,7 +3270,7 @@ fn tell_other_machines(
             format!(
                 " It couldn't leave word for its other machines ({}), so they wait for it as if it had gone quiet. Run `{TOOL_NAME} down {}` again to leave it.",
                 daemon.redactor().redact(&why),
-                shortest_name(daemon.bundle().root())
+                shortest_name(root)
             ),
             json!("not_told"),
         ),

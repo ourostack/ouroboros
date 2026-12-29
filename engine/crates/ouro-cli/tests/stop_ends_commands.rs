@@ -162,6 +162,13 @@ fn an_agent_put_down_tells_its_other_machines_however_its_daemon_ended() {
             serde_json::from_slice(&std::fs::read(root.join("agent.json")).unwrap()).unwrap();
         agent["sync"] = json!({"enabled": true, "remote": "origin"});
         std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+        // Another machine is known there, or there would be nobody to tell. Its note is one that the
+        // agent's key can't read, as after a leaked key was replaced on one machine only.
+        let tree = git(&remote, &["hash-object", "-t", "tree", "-w", "/dev/null"]);
+        let ident = ["-c", "user.name=ouro", "-c", "user.email=twin@ouro.local"];
+        let commit = [&ident[..], &["commit-tree", &tree, "-m", "sealed"]].concat();
+        let commit = git(&remote, &commit);
+        git(&remote, &["update-ref", "refs/ouro/copies/laptop", &commit]);
         // The process's own home: the machine's id is made there.
         let mut daemon = Daemon(
             Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
@@ -194,7 +201,10 @@ fn an_agent_put_down_tells_its_other_machines_however_its_daemon_ended() {
             };
             let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
             let said = ouro_daemon::heart::copies::report_at(&place, now.as_millis() as u64);
-            said.as_array()?.first().cloned()
+            said.as_array()?
+                .iter()
+                .find(|c| c["unreadable"] != true)
+                .cloned()
         };
         wait_for("it answers", || read_descriptor(&root));
         let before = wait_for("its first note", doctor_reads);
@@ -226,7 +236,7 @@ fn an_agent_put_down_tells_its_other_machines_however_its_daemon_ended() {
             assert_eq!(said["data"]["other_machines"], "not_told", "{said}");
             assert_eq!(said["ok"], true, "{said}");
             std::fs::rename(&away, &remote).unwrap();
-            down();
+            assert_eq!(down()["data"]["other_machines"], "told");
         } else {
             // Its process is this test's to clear away once it ends.
             let ends = std::thread::spawn(move || daemon.0.wait().unwrap().code());
