@@ -36,6 +36,69 @@ pub struct TelemetryEvent {
     pub attrs: BTreeMap<String, Value>,
 }
 
+#[derive(Clone, Copy)]
+pub enum PreparationPhase {
+    Refresh,
+    Ready,
+    State,
+    Journal,
+    ModelWait,
+    /// Claiming session ownership, adopting its executor, and acquiring its lock.
+    SessionAdmission,
+    History,
+    Evidence,
+    Desk,
+    Board,
+    HooksLoad,
+    Tools,
+    SessionStartHooks,
+    DeskContext,
+    TurnStartHooks,
+    Context,
+}
+
+impl PreparationPhase {
+    pub const ALL: [Self; 16] = [
+        Self::Refresh,
+        Self::Ready,
+        Self::State,
+        Self::Journal,
+        Self::ModelWait,
+        Self::SessionAdmission,
+        Self::History,
+        Self::Evidence,
+        Self::Desk,
+        Self::Board,
+        Self::HooksLoad,
+        Self::Tools,
+        Self::SessionStartHooks,
+        Self::DeskContext,
+        Self::TurnStartHooks,
+        Self::Context,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Refresh => "refresh",
+            Self::Ready => "ready",
+            Self::State => "state",
+            Self::Journal => "journal",
+            Self::ModelWait => "model_wait",
+            Self::SessionAdmission => "session_admission",
+            Self::History => "history",
+            Self::Evidence => "evidence",
+            Self::Desk => "desk",
+            Self::Board => "board",
+            Self::HooksLoad => "hooks_load",
+            Self::Tools => "tools",
+            Self::SessionStartHooks => "session_start_hooks",
+            Self::DeskContext => "desk_context",
+            Self::TurnStartHooks => "turn_start_hooks",
+            Self::Context => "context",
+        }
+    }
+}
+
 impl TelemetryEvent {
     pub fn new(component: &str, name: &str, level: Level, ts_ms: u64) -> Self {
         Self {
@@ -50,6 +113,36 @@ impl TelemetryEvent {
     pub fn attr(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.attrs.insert(key.into(), value.into());
         self
+    }
+
+    /// Only fixed numeric startup measurements and flags, never account or message attributes.
+    pub fn preparation_summary(&self) -> Option<Self> {
+        if self.component != "daemon" || self.name != "turn_preparation" {
+            return None;
+        }
+        let mut safe = Self::new("daemon", "turn_preparation", Level::Info, self.ts_ms);
+        for key in ["preparation_id", "elapsed_ms"] {
+            if let Some(value) = self.attrs.get(key).and_then(Value::as_u64) {
+                safe = safe.attr(key, value);
+            }
+        }
+        for key in ["side", "finished"] {
+            if let Some(value) = self.attrs.get(key).and_then(Value::as_bool) {
+                safe = safe.attr(key, value);
+            }
+        }
+        let mut phases = BTreeMap::new();
+        for phase in PreparationPhase::ALL {
+            if let Some(value) = self
+                .attrs
+                .get("phases_ms")
+                .and_then(|phases| phases.get(phase.name()))
+                .and_then(Value::as_u64)
+            {
+                phases.insert(phase.name(), value);
+            }
+        }
+        Some(safe.attr("phases_ms", json!(phases)))
     }
 
     /// OTLP/JSON `LogRecord` shape, ready for an exporter.

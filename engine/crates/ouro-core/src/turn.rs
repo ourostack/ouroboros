@@ -749,9 +749,19 @@ fn run_hooks(
     if !deps.hooks.handles(event) {
         return HookOutcome::default();
     }
-    let out = deps
-        .hooks
-        .run_in_session(&cfg.session_id, cfg.trust, event, subject, input);
+    let out = if matches!(event, HookEvent::SessionStart | HookEvent::TurnStart) {
+        deps.hooks.run_in_session_cancellable(
+            &cfg.session_id,
+            cfg.trust,
+            event,
+            subject,
+            input,
+            deps.cancel,
+        )
+    } else {
+        deps.hooks
+            .run_in_session(&cfg.session_id, cfg.trust, event, subject, input)
+    };
     record_hooks(deps, cfg, &out);
     out
 }
@@ -880,6 +890,9 @@ pub fn run_turn_observed(
     user: Message,
     mut observer: TurnObserver<'_>,
 ) -> Result<TurnOutcome, TurnError> {
+    if !deps.cancel.begin_work() {
+        return Ok(TurnOutcome::Cancelled);
+    }
     let trace = begin_turn_trace(deps, cfg);
     let turn_start = history.len();
     history.push(user);

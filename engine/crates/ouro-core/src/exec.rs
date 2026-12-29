@@ -243,6 +243,8 @@ struct TurnSignals {
     opened: AtomicU64,
     waiting: AtomicU64,
     parent: Option<Arc<TurnSignals>>,
+    // 0: preparing, 1: work admitted, 2: gave way before admission.
+    work_state: std::sync::atomic::AtomicU8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -702,6 +704,40 @@ impl CancelToken {
                 unread: left.into_iter().filter_map(|g| g.note_id).collect(),
             },
         )
+    }
+
+    /// Atomically admits work, or refuses it when a newer message took precedence in preparation.
+    /// Ordinary cancellation still lets the engine checkpoint its prepared context.
+    pub fn begin_work(&self) -> bool {
+        match self
+            .0
+            .root()
+            .work_state
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) | Err(1) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// A newer message superseded this preparation, rather than ordinarily cancelling its turn.
+    pub fn has_given_way(&self) -> bool {
+        self.0.root().work_state.load(Ordering::SeqCst) == 2
+    }
+
+    /// Gives way only before work is admitted. A model or tool already under way is left alone.
+    pub fn give_way_before_work(&self) -> bool {
+        if self
+            .0
+            .root()
+            .work_state
+            .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        self.cancel();
+        true
     }
 
     fn steering(&self) -> MutexGuard<'_, Steering> {

@@ -49,9 +49,9 @@
 //! A command hook runs in its own process group, and the whole group is killed when it runs out
 //! of time, so a hung hook costs at most its timeout.
 
-use crate::Trust;
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent};
+use crate::{CancelToken, Trust};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -266,6 +266,7 @@ impl HookResult {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HookOutcome {
+    pub cancelled: bool,
     /// Why the step is blocked; set only on events that can block.
     pub blocked: Option<String>,
     pub args: Option<Value>,
@@ -627,7 +628,7 @@ impl Hooks {
     /// Runs the hooks for `event` whose matcher takes `subject`, in order. A block on an event
     /// that can block stops the rest; argument changes chain from one hook to the next.
     pub fn run(&self, event: HookEvent, subject: &str, input: &Value) -> HookOutcome {
-        self.dispatch(event, None, subject, input)
+        self.dispatch(event, None, subject, input, None)
     }
 
     /// [`Hooks::run`] for a turn: hooks receive its session as `session_id` and whose it is as
@@ -640,7 +641,27 @@ impl Hooks {
         subject: &str,
         input: &Value,
     ) -> HookOutcome {
-        self.dispatch(event, Some((session_id, trust)), subject, input)
+        self.dispatch(event, Some((session_id, trust)), subject, input, None)
+    }
+
+    /// Startup hooks stop when their preparation gives way to a newer message.
+    /// Ordinary cancellation remains the turn engine's; a replacement runs its own hooks afresh.
+    pub fn run_in_session_cancellable(
+        &self,
+        session_id: &str,
+        trust: Trust,
+        event: HookEvent,
+        subject: &str,
+        input: &Value,
+        cancel: &CancelToken,
+    ) -> HookOutcome {
+        self.dispatch(
+            event,
+            Some((session_id, trust)),
+            subject,
+            input,
+            Some(cancel),
+        )
     }
 
     fn dispatch(
@@ -649,6 +670,7 @@ impl Hooks {
         session: Option<(&str, Trust)>,
         subject: &str,
         input: &Value,
+        cancel: Option<&CancelToken>,
     ) -> HookOutcome {
         let mut outcome = HookOutcome::default();
         let mut current = input.clone();
@@ -657,6 +679,10 @@ impl Hooks {
             .iter()
             .filter(|e| e.spec.event == event && e.matcher.matches(subject));
         for entry in matching {
+            if cancel.is_some_and(CancelToken::has_given_way) {
+                outcome.cancelled = true;
+                return outcome;
+            }
             let started = Instant::now();
             let answer = match &entry.spec.action {
                 HookAction::Static(r) => Ok(Verdict::from_return(r)),
@@ -667,10 +693,14 @@ impl Hooks {
                         .timeout_ms
                         .unwrap_or(DEFAULT_HOOK_TIMEOUT_MS)
                         .min(MAX_HOOK_TIMEOUT_MS);
-                    run_command(entry, command, args, &envelope, timeout_ms)
+                    run_command(entry, command, args, &envelope, timeout_ms, cancel)
                         .and_then(|done| done.verdict(event))
                 }
             };
+            if cancel.is_some_and(CancelToken::has_given_way) {
+                outcome.cancelled = true;
+                return outcome;
+            }
             let mut run = HookRun {
                 event,
                 source: entry.source.clone(),
@@ -1075,7 +1105,11 @@ fn run_command(
     args: &[String],
     envelope: &Value,
     timeout_ms: u64,
+    cancel: Option<&CancelToken>,
 ) -> Result<Finished, Failure> {
+    if cancel.is_some_and(CancelToken::has_given_way) {
+        return Err(Failure::failed("hook cancelled"));
+    }
     let mut cmd = Command::new(entry.program(command));
     cmd.args(args)
         .stdin(Stdio::piped())
@@ -1104,6 +1138,10 @@ fn run_command(
     let mut early = None;
     let mut pause = Duration::from_millis(1);
     let status = loop {
+        if cancel.is_some_and(CancelToken::has_given_way) {
+            stop_process_group(&mut child);
+            return Err(Failure::failed("hook cancelled"));
+        }
         if early.is_none()
             && let Ok(read) = stdout.try_recv()
         {
@@ -1133,13 +1171,24 @@ fn run_command(
     };
     let out = match early {
         Some(read) => read,
-        None => match stdout.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(read) => read,
-            Err(_) => {
+        None => loop {
+            if cancel.is_some_and(CancelToken::has_given_way) {
+                kill_group(child.id());
+                return Err(Failure::failed("hook cancelled"));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 kill_group(child.id());
                 return Err(Failure::timed_out(format!(
                     "timed out after {timeout_ms} ms: the hook exited, but a process it started kept its output open"
                 )));
+            }
+            match stdout.recv_timeout(remaining.min(MAX_POLL)) {
+                Ok(read) => break read,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Failure::failed("hook output reader disconnected"));
+                }
             }
         },
     }

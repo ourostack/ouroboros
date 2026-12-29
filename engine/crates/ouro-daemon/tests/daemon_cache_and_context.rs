@@ -713,6 +713,19 @@ fn a_cut_before_a_guidance_checkpoint_reaches_the_same_key_retry_once() {
 fn a_turn_cancelled_before_the_model_runs_leaves_its_cut_for_the_next_turn() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
+    write(
+        &root,
+        "hooks.json",
+        &json!({"hooks": [
+            {"event": "sessionStart", "action": {
+                "decision": "allow", "injected_context": "Session preparation."
+            }},
+            {"event": "turnStart", "action": {
+                "decision": "allow", "injected_context": "Turn preparation."
+            }}
+        ]})
+        .to_string(),
+    );
     let mut earlier = earlier_turns(200);
     earlier[1] = Message::assistant_text("Progress. ".repeat(11_000));
     seed_history(&root, "ledger", &earlier);
@@ -730,6 +743,9 @@ fn a_turn_cancelled_before_the_model_runs_leaves_its_cut_for_the_next_turn() {
     assert_eq!(stopped.status, "cancelled");
     assert!(stopped.trimmed_messages > 0);
     assert!(model.requests(Call::Loop).is_empty());
+    let checkpoint = unmarked(&saved_history(&root, "ledger"));
+    assert!(checkpoint.contains("Session preparation."));
+    assert!(checkpoint.contains("Turn preparation."));
     for key in ["k2", "k3"] {
         let report = d
             .run_turn(&turn("ledger", "Which store?", key), model.as_ref())

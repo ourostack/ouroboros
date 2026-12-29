@@ -26,6 +26,7 @@ pub mod sampling;
 pub mod sense_bridge;
 pub mod senses;
 mod signed_in;
+mod startup;
 pub mod synthetic;
 mod waiting;
 
@@ -96,6 +97,7 @@ use proprioception::steering::Steering;
 use resume::Found;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use startup::{Phase, Preparation};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -6390,7 +6392,9 @@ impl Daemon {
         cancel: CancelToken,
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
+        let mut preparation = Preparation::new(self, req.beside.is_some());
         self.refresh_bundle();
+        preparation.next(Phase::Ready);
         self.check_ready()?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
@@ -6400,10 +6404,12 @@ impl Daemon {
         if !self.serves.load(Ordering::SeqCst) {
             self.admit_foreground(&req.session, Some(&cancel))?;
         }
+        preparation.next(Phase::State);
         let (model_name, pinned) = self.pin_turn(req.lane, model)?;
         let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
         let child_model = pinned.clone().or(child_model);
         let shared = self.ensure_state()?;
+        preparation.next(Phase::SessionAdmission);
         if let Some(ref m) = child_model {
             self.adopt_turn_executor(req.lane, m);
         }
@@ -6433,6 +6439,7 @@ impl Daemon {
                 &key,
                 TurnMailbox::Caller(cancel),
                 on_delta,
+                preparation,
             )
         })?;
         self.after_turn();
@@ -6446,7 +6453,9 @@ impl Daemon {
         child_model: Option<Arc<dyn ModelExecutor>>,
         on_delta: Option<&mut dyn FnMut(&str)>,
     ) -> Result<TurnReport> {
+        let mut preparation = Preparation::new(self, req.beside.is_some());
         self.refresh_bundle();
+        preparation.next(Phase::Ready);
         // A caller reconnecting after a refusal needs no working model or credentials.
         if let Some(key) = req.inbound_key.as_deref()
             && let Some(arc) = self.open_arc_readonly()?
@@ -6457,6 +6466,7 @@ impl Daemon {
         self.check_ready()?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
+        preparation.next(Phase::State);
         let (model_name, pinned) = self.pin_turn(req.lane, model)?;
         let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
         let child_model = pinned.clone().or(child_model);
@@ -6473,6 +6483,7 @@ impl Daemon {
             None,
             "cli",
             on_delta,
+            preparation,
         )
     }
 
@@ -6489,7 +6500,9 @@ impl Daemon {
         held: Option<MutexGuard<'_, ()>>,
         by: &str,
         on_delta: Option<&mut dyn FnMut(&str)>,
+        mut preparation: Preparation<'_>,
     ) -> Result<TurnReport> {
+        preparation.next(Phase::Journal);
         #[cfg(windows)]
         self.admit_foreground(&req.session, None)?;
         let arc = &shared.arc;
@@ -6513,6 +6526,7 @@ impl Daemon {
             now,
         )?;
         // The scheduler looks before it claims, so that another copy of the agent can run it.
+        preparation.next(Phase::ModelWait);
         if held.is_none() && !self.wait_for_model(req.lane, model) {
             return Ok(report(&key, "in_progress", ""));
         }
@@ -6525,6 +6539,7 @@ impl Daemon {
         let pinned = pinned.filter(|_| !model.stopped());
         let model = pinned.as_deref().unwrap_or(model);
         let child_model = pinned.clone().or(child_model);
+        preparation.next(Phase::Journal);
         let now = self.clock.now_ms();
         // A turn that won't run again: what it left says whether it waits on a person, and what it
         // sent before it was cut off.
@@ -6562,6 +6577,7 @@ impl Daemon {
                 );
             }
         };
+        preparation.next(Phase::SessionAdmission);
         // Another process may have recorded it first.
         arc.set_turn_owner(&key, &owner)?;
         let mut session_lock = self.session_lock(&req.session);
@@ -6591,6 +6607,7 @@ impl Daemon {
                 &key,
                 TurnMailbox::own(req, by, Some(attempt)),
                 on_delta,
+                preparation,
             )
         });
         match ran {
@@ -6776,13 +6793,17 @@ impl Daemon {
         req: &TurnRequest,
         model: Arc<dyn ModelExecutor>,
     ) -> Result<Option<TurnReport>> {
+        let mut preparation = Preparation::new(self, req.beside.is_some());
         self.refresh_bundle();
+        preparation.next(Phase::Ready);
         self.check_ready_for_scheduled_lane(req.lane)?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
+        preparation.next(Phase::State);
         let (model_name, pinned) = self.pin_turn(req.lane, model.as_ref())?;
         let model = pinned.unwrap_or(model);
         let shared = self.ensure_state()?;
+        preparation.next(Phase::SessionAdmission);
         let session_lock = self.session_lock(&req.session);
         let Ok(guard) = session_lock.try_lock() else {
             return Ok(None);
@@ -6801,6 +6822,7 @@ impl Daemon {
             Some(guard),
             "scheduler",
             None,
+            preparation,
         )
         .map(|report| Some(report).filter(|r| r.status != "in_progress"))
     }
@@ -6849,7 +6871,9 @@ impl Daemon {
         key: &str,
         mailbox: TurnMailbox,
         on_delta: Option<&mut dyn FnMut(&str)>,
+        mut preparation: Preparation<'_>,
     ) -> Result<TurnReport> {
+        preparation.next(Phase::History);
         if shared.arc.turn_refused(key)? {
             return self.refused_report(&req.session, key);
         }
@@ -6925,6 +6949,7 @@ impl Daemon {
         {
             let _ = told.recv();
         }
+        preparation.next(Phase::Evidence);
         let mut evidence = if private_notice {
             self.volatile_context(req)
         } else {
@@ -7007,13 +7032,18 @@ impl Daemon {
         let view = self.view(req, &shared.arc, &req.session);
         let now_ms = self.clock.now_ms();
         // The board and the topic lookup share one reading of the desk for the whole turn.
+        preparation.next(Phase::Desk);
         let desk = (!private_notice && req.transport.as_deref() != Some("subagent"))
             .then(|| Desk::seen_by(&view, now_ms))
             .flatten();
+        preparation.next(Phase::Board);
         let view = view.for_board(req);
         // List the turn before it reads the board, so a named lane sees the
         // steps it has taken on its very first call.
         let (cancel, mut listing) = self.open_mailbox(req, Some(key), &req.message, mailbox);
+        if cancel.has_given_way() {
+            return Ok(self.render(key, TurnOutcome::Cancelled, 0));
+        }
         let inner_model =
             (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
         if !private_notice && inner_model.is_none() {
@@ -7027,6 +7057,7 @@ impl Daemon {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }
         }
+        preparation.next(Phase::Tools);
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -7057,7 +7088,9 @@ impl Daemon {
             chat_history.apply(&mut saved);
             saved
         };
+        preparation.next(Phase::HooksLoad);
         let hooks = Arc::new(self.hooks()?);
+        preparation.next(Phase::Tools);
         let child_model = child_model.filter(|_| req.beside.is_none() && !hands_off(req));
         let mut cfg = self.conversation_turn_config(req, model_name);
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
@@ -7110,7 +7143,12 @@ impl Daemon {
             &cancel,
             &rng,
         );
+        preparation.next(Phase::SessionStartHooks);
         let injected = ouro_core::turn::session_start(&opening, &cfg);
+        preparation.next(Phase::DeskContext);
+        if cancel.has_given_way() {
+            return Ok(self.render(key, TurnOutcome::Cancelled, 0));
+        }
         if !private_notice {
             push_line(&mut evidence, &injected.join("\n"));
         }
@@ -7130,7 +7168,12 @@ impl Daemon {
         push_line(&mut evidence, &changed.unwrap_or_default());
         let mut user_message = resume::mark(user_message, key);
         user_message.group_all_family = req.group.as_ref().map(|_| view.whole);
+        preparation.next(Phase::TurnStartHooks);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
+        preparation.next(Phase::Context);
+        if started.cancelled || cancel.has_given_way() {
+            return Ok(self.render(key, TurnOutcome::Cancelled, 0));
+        }
         if let Some(reason) = started.blocked {
             // The prompt never reaches the model, and is not kept.
             let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
@@ -7144,6 +7187,7 @@ impl Daemon {
         // Only an admitted habit consumes a reading. A blocked turn or approval replay
         // must not advance the baseline or claim to have shown a notice.
         if let Some(provider) = inner_model {
+            preparation.next(Phase::Board);
             for text in proprioception::inner::with_desk(
                 &view,
                 Some(provider),
@@ -7152,6 +7196,7 @@ impl Daemon {
             ) {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }
+            preparation.next(Phase::Context);
         }
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
@@ -7307,6 +7352,10 @@ impl Daemon {
         };
         account_idle_notes(&cancel, &history[..mine]);
         resume::restore_read_notes(&history[mine..], key, &cancel);
+        if !cancel.begin_work() {
+            return Ok(self.render(key, TurnOutcome::Cancelled, 0));
+        }
+        preparation.finish();
         let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
         // Another attempt has this turn now, and settles whatever is left of it.
         if cancel.is_abandoned() {
