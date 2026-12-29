@@ -733,8 +733,12 @@ fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: 
                     let _ = tx.send(outcome);
                 }
             }
-            // Hearing it was all it is for, and a busy handler would let them pile up.
-            _ if beat => {}
+            // Read here, since a busy handler would let them pile up.
+            Frame::Notification { params, .. } if beat => {
+                if let Ok(answer) = parse::<HeartbeatAnswer>(&params) {
+                    lock(&shared.state).model_login_rejected = answer.model_login_rejected;
+                }
+            }
             asked => {
                 if hand_over.send(asked).is_err() {
                     return;
@@ -866,11 +870,6 @@ fn handle_notification(
         method::TYPING => {
             if let Ok(p) = parse::<TypingParams>(params) {
                 shared.handler.typing(p);
-            }
-        }
-        method::HEALTH => {
-            if let Ok(p) = parse::<HeartbeatAnswer>(params) {
-                lock(&shared.state).model_login_rejected = p.model_login_rejected;
             }
         }
         method::PAUSE => {
