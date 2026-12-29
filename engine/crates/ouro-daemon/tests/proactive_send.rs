@@ -2734,6 +2734,12 @@ impl World {
         ouro_daemon::BackgroundScheduler,
     ) {
         let (world, clock) = Self::at_send_time();
+        // The heartbeat runs on the same model, and would be counted as the job.
+        write_file(
+            &world.root,
+            "habits/heartbeat.md",
+            "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+        );
         let scheduler = jobs_run_by(model.clone(), "imessage:ari", &["dinner"], &world, &clock);
         world.outbox.wait_for(1);
         (world, clock, scheduler)
