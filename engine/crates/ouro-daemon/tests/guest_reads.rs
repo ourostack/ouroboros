@@ -653,6 +653,49 @@ fn a_guests_shorter_request_neither_splits_nor_measures_the_whole_history() {
     assert_eq!(kept(), before, "a part does not count");
 }
 
+/// A guest's turn can't measure the whole chat, so the size from before its cut must not be left
+/// for the next turn, which would cut a chat that already fits.
+#[test]
+fn one_large_measure_cuts_a_chat_with_guests_once_and_growth_cuts_it_again() {
+    let w = world();
+    let group = |trust, asked: &str, tokens: u64| {
+        let model = ScriptedModel::new(Box::new(move |_, _| {
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::text("Yes.")),
+                ModelEvent::Usage(ouro_core::Usage {
+                    input_tokens: tokens,
+                    ..Default::default()
+                }),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let mut turn = TurnRequest::new("chat:orchard-group", asked);
+        turn.trust = trust;
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, &model).unwrap().trimmed_messages
+    };
+    let measured = || {
+        let dir = std::fs::read_dir(w.root.join("state/session-usage")).unwrap();
+        dir.map(|e| e.unwrap().path())
+            .any(|p| p.to_string_lossy().contains("orchard-group"))
+    };
+    let long = "The orchard opens at nine. ".repeat(1_500);
+    for _ in 0..4 {
+        assert_eq!(group(Trust::Family, &long, 1_000), 0);
+    }
+    let note = Some("desk/_record/diary/2026-12-09.md");
+    in_the_group(&w, Trust::Family, "Is Robin's order in?", note, "It is in.");
+    assert_eq!(group(Trust::Family, "And the gate?", 400_000), 0);
+
+    assert!(group(Trust::Friend, "Open?", 20) > 0, "400,000 is too long");
+    assert_eq!(group(Trust::Friend, "And today?", 20), 0, "it fits now");
+    assert!(!measured(), "a part isn't taken for the whole chat");
+
+    let longer = "The orchard opens at nine. ".repeat(8_000);
+    let cut_again = (0..8).any(|_| group(Trust::Friend, &longer, 20) > 0);
+    assert!(cut_again, "a chat that grows too long is still cut");
+}
+
 #[test]
 fn a_chat_is_still_measured_when_a_guests_turn_is_not_told_who_left_a_note() {
     let w = world();

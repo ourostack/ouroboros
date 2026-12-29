@@ -1438,14 +1438,18 @@ fn a_turn_that_dies_after_a_cut_does_not_have_the_next_one_cut_again() {
             1 => tool_call("call-1", "fetch_report", after_cut),
             // The refused request is sent again once, repaired.
             2 | 3 => Err(ModelError::InvalidRequest("no".into())),
+            3 => Err(ModelError::InvalidRequest("no".into())),
             _ => reply("Here.", usage(10_000, 10, 0, 0)),
         });
 
         d.run_turn(&turn("ledger", "First?", "k1"), model.as_ref())
             .unwrap();
-        d.run_turn(&turn("ledger", "Second?", "k2"), model.as_ref())
-            .unwrap_err();
-        assert_eq!(events(&d, "context_trimmed").len(), 1);
+        // The turn cuts, saves its tool's step and dies, and its retry dies too.
+        for _ in 0..2 {
+            d.run_turn(&turn("ledger", "Second?", "k2"), model.as_ref())
+                .unwrap_err();
+            assert_eq!(events(&d, "context_trimmed").len(), 1);
+        }
 
         let third = d
             .run_turn(&turn("ledger", "Third?", "k3"), model.as_ref())
