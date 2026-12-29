@@ -204,6 +204,29 @@ fn what_a_later_build_wrote_is_unknown_here_and_handed_on_whole() {
 }
 
 #[test]
+fn a_place_that_cannot_be_read_holds_up_no_other_task() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let source = json!({"place": {"chat": "cli:test"}});
+    let tasks = ["broken", "whole"].map(|id| {
+        let task = store.wake_task(id.into(), "task".into(), "pack".into(), "friend", 1);
+        store.create_scheduled_task(&task).unwrap();
+        store.learn_task_source(&task, &source).unwrap();
+        task
+    });
+    let raw = Connection::open(bundle_db_path(b.path())).unwrap();
+    raw.execute_batch("PRAGMA ignore_check_constraints = ON")
+        .unwrap();
+    let broken = raw.execute(
+        "UPDATE arc_records SET body = '{' WHERE kind = 'record_sources' AND id LIKE '%broken'",
+        [],
+    );
+    assert_eq!(broken.unwrap(), 1);
+    let read = store.task_sources(&tasks).unwrap();
+    assert_eq!(read, [("whole".to_owned(), source)].into());
+}
+
+#[test]
 fn open_sets_wal_and_schema_version_and_reopen_is_idempotent() {
     let b = bundle();
     let store = store_in(b.path());
