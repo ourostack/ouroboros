@@ -7061,7 +7061,6 @@ impl Daemon {
             ),
         );
         // A retry adds a new opening but a refusal covers every attempt of this key.
-        let mine = own - trim.messages_dropped;
         looped.keep_from = mine;
         let deps = self.deps(
             &looped,
