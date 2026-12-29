@@ -6890,8 +6890,14 @@ fn process_calls(
             results.clone(),
         );
         cp.asker_trust = cfg.trust;
-        // Answered by someone with at least the trust of the turn that asked.
-        cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust);
+        // Answered by someone with at least the trust of the turn that asked, and enough that the
+        // tool won't refuse the call they approved.
+        let tool_needs = descriptors
+            .iter()
+            .find(|d| d.name == call.name)
+            .and_then(|d| d.needs)
+            .unwrap_or(Trust::Friend);
+        cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust).max(tool_needs);
         cp.assistant_message = assistant_message.cloned();
         cp.read_notes = deps.cancel.steer_notes().read;
         cp.assistant_message_id = assistant_message_id

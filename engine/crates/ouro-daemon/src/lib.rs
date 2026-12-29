@@ -1083,8 +1083,7 @@ pub(crate) fn session_history_path(bundle_root: &Path, session: &str) -> PathBuf
         .join(format!("{}.history.json", sanitize(session)))
 }
 
-/// Where the provider's measure of `session`'s last request is kept: `{"prompt_tokens": n}`,
-/// read by the next turn's trim (docs/design/context.md).
+/// The provider's last measurement and the catalog it included (docs/design/context.md).
 pub(crate) fn session_usage_path(bundle_root: &Path, session: &str) -> PathBuf {
     bundle_root
         .join("state")
@@ -5136,18 +5135,20 @@ impl Daemon {
         session_history_path(self.bundle().root(), session)
     }
 
-    /// The prompt tokens the provider measured for `session`'s last request, if it has one.
-    fn measured_prompt_tokens(&self, session: &str) -> Option<u64> {
+    /// A count for a different or unknown catalog can trim messages the next turn has room for.
+    fn measured_prompt_tokens(&self, session: &str, trust: Trust) -> Option<u64> {
         let text =
             std::fs::read_to_string(session_usage_path(self.bundle().root(), session)).ok()?;
-        serde_json::from_str::<Value>(&text).ok()?["prompt_tokens"]
-            .as_u64()
-            .filter(|n| *n > 0)
+        let saved: Value = serde_json::from_str(&text).ok()?;
+        if saved["catalog_level"] != trust.as_str() {
+            return None;
+        }
+        saved["prompt_tokens"].as_u64().filter(|n| *n > 0)
     }
 
     /// Keeps the provider's measure of the turn's last request for the next turn's trim. A turn
     /// whose provider reported none leaves the earlier measure as it was.
-    fn save_measured_prompt_tokens(&self, session: &str, prompt_tokens: Option<u64>) {
+    fn save_measured_prompt_tokens(&self, session: &str, trust: Trust, prompt_tokens: Option<u64>) {
         let Some(prompt_tokens) = prompt_tokens else {
             return;
         };
@@ -5155,7 +5156,8 @@ impl Daemon {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Err(e) = std::fs::write(&path, json!({"prompt_tokens": prompt_tokens}).to_string()) {
+        let measurement = json!({"prompt_tokens": prompt_tokens, "catalog_level": trust});
+        if let Err(e) = std::fs::write(&path, measurement.to_string()) {
             self.sink.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -6981,9 +6983,9 @@ impl Daemon {
         let user_message = attach_turn_context(&user_message, &evidence);
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
-        // the estimate only when the session has no measure yet.
+        // estimate when no measurement applies to this catalog.
         let new_message = estimate_tokens(std::slice::from_ref(&user_message));
-        let (measured, measured_by) = match self.measured_prompt_tokens(&req.session) {
+        let (measured, measured_by) = match self.measured_prompt_tokens(&req.session, cfg.trust) {
             Some(prompt) => (
                 usize::try_from(prompt)
                     .unwrap_or(usize::MAX)
@@ -7160,7 +7162,11 @@ impl Daemon {
             .saved(self.clock.now_ms());
         if !req.clean_context {
             // A clean turn's prompt left the stored history out, so it measures none of it.
-            self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
+            self.save_measured_prompt_tokens(
+                &req.session,
+                cfg.trust,
+                looped.measured_prompt_tokens(),
+            );
         }
         self.drain_outbound_records(&req.session);
         // The loop's own history keeps every message of the turn, trimmed or not.
@@ -7839,7 +7845,7 @@ impl Daemon {
                 };
             }
         };
-        self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
+        self.save_measured_prompt_tokens(&req.session, cfg.trust, looped.measured_prompt_tokens());
         self.drain_outbound_records(&req.session);
         self.after_turn();
         let delivered = delivered_by(
