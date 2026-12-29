@@ -207,7 +207,13 @@ fn a_strangers_flood_is_limited_while_turns_are_free_and_never_shuts_out_someone
     }
     assert!(stranger("s1").unwrap().duplicate);
     assert_eq!(stranger("s3"), Err(ClientError::Backpressure));
-    assert!(rig.host.intake_snapshot()["since_ms"].is_null());
+    let load = rig.host.intake_snapshot();
+    assert!(load["since_ms"].is_null());
+    assert_eq!(load["refused_on"]["chat"]["count"], 1);
+    let elsewhere = inbound("chat-dm", "elsewhere", "somebody", "e", "hello");
+    client
+        .send_inbound(&elsewhere)
+        .expect("one chat's flood leaves other chats their room");
     assert!(
         client
             .send_inbound(&dm("b", "still here"))
@@ -216,6 +222,7 @@ fn a_strangers_flood_is_limited_while_turns_are_free_and_never_shuts_out_someone
     );
     gate.release();
     assert!(rig.host.wait_idle(T));
+    assert_eq!(rig.host.intake_snapshot()["refused"], 0);
     assert!(stranger("s3").is_ok(), "room comes back by itself");
     assert!(rig.host.wait_idle(T));
     client.shutdown();
@@ -1927,5 +1934,149 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     assert_eq!(told.recv(), Err(RecvError), "all told");
     gate.release();
     assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
+/// A sense that knows everyone who writes, as Teams knows a colleague.
+#[derive(Default)]
+struct Vouches(Recorder);
+
+impl SenseHandler for Vouches {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.0.outbound(p)
+    }
+    fn execute_action(&self, r: &ActionRequest) -> ActionResult {
+        ActionResult::ok(&r.request_id, json!({"known": true}))
+    }
+}
+
+/// Neither has a friend record. What waits for one's turn takes none of the other's room, and
+/// what the turn has read waits no longer.
+#[test]
+fn a_colleagues_long_turn_never_shuts_out_another_colleague() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "stay here" {
+                g.pass();
+                req.cancel.take_steering();
+                g.pass();
+            }
+            TurnReply::Text(req.text.clone())
+        }),
+        |cfg| cfg.max_queued_turns = 2,
+    );
+    let host = rig.host.clone();
+    let connector = move || -> std::io::Result<transport::Connection> {
+        let (plugin_end, host_end) = transport::duplex();
+        let host = host.clone();
+        std::thread::spawn(move || host.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let mut caps = text_caps();
+    caps.actions = vec![ActionName::PersonVouch.as_str().into()];
+    let heard = Arc::new(Vouches::default());
+    let client = SenseClient::start(
+        ClientConfig::new("chat", "tok-chat", caps),
+        Arc::new(connector),
+        heard.clone(),
+        Arc::new(MemorySink::default()),
+    );
+    assert!(client.wait_connected(T));
+    let send = |chat: &str, key: &str, text: &str| {
+        client.send_inbound(&inbound("chat-dm", chat, chat, key, text))
+    };
+    send("ann", "a", "stay here").unwrap();
+    gate.wait_reached(1);
+    send("ann", "a1", "one more").unwrap();
+    send("ann", "a2", "and another").unwrap();
+    assert_eq!(send("ann", "a3", "again"), Err(ClientError::Backpressure));
+    assert!(send("ben", "b", "are you there").unwrap().accepted);
+    wait_for("ben's answer while ann's turn runs", || {
+        heard.0.texts() == ["are you there"]
+    });
+    gate.release();
+    gate.wait_reached(2);
+    rig.host.turn_saved("chat:chat-dm:a");
+    send("ann", "a3", "again").expect("the turn read the others");
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
+/// Blocks the worker that reports messages a turn never read.
+struct Stalls(Gate);
+
+impl ouro_core::telemetry::TelemetrySink for Stalls {
+    fn emit(&self, event: TelemetryEvent) {
+        if event.name == "steer_requeued" {
+            self.0.pass();
+        }
+    }
+}
+
+/// The worker that ran a chat's turn takes another chat, and one that ends meanwhile starts the
+/// first chat's next. What the first turn took in is settled by then.
+#[test]
+fn a_chats_next_turn_starts_after_what_the_last_one_took_in_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("staging")).unwrap();
+    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+    let [first, second] = <[Arc<Gate>; 2]>::default();
+    let (one, two, seen) = (first.clone(), second.clone(), store.clone());
+    let found = Arc::new(Mutex::new(None));
+    let find = found.clone();
+    let runner = Scripted::new(move |req, _| {
+        match req.text.as_str() {
+            "break" => {
+                one.pass();
+                req.cancel.take_steering();
+                one.pass();
+                panic!("the runner broke");
+            }
+            "hold" => two.pass(),
+            "last" => {
+                let took = seen.turn_attempt("chat:chat-dm:a2").unwrap().unwrap();
+                *find.lock().unwrap() = Some(took.status);
+            }
+            _ => {}
+        }
+        TurnReply::Silent
+    });
+    let mut cfg = config(dir.path());
+    (cfg.max_queued_turns, cfg.max_turn_attempts, cfg.settle_ms) = (2, 1, 0);
+    let stalls = Arc::new(Stalls(Gate::default()));
+    let host = ouro_sense_host::host::Host::new(ouro_sense_host::host::HostParts {
+        config: cfg,
+        store,
+        friends: Arc::new(ouro_sense_host::friends::StaticFriends(friends())),
+        runner,
+        clock: Arc::new(ouro_core::exec::SystemClock),
+        telemetry: stalls.clone(),
+    });
+    let (client, _) = connect(&host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    let bob = |chat: &str, key: &str, text: &str| {
+        let message = inbound("chat-dm", chat, "bob-ext", key, text);
+        client.send_inbound(&message).unwrap();
+    };
+    client.send_inbound(&dm("a", "break")).unwrap();
+    first.wait_reached(1);
+    client.send_inbound(&dm("a2", "taken in")).unwrap();
+    bob("c2", "b", "hold");
+    second.wait_reached(1);
+    bob("c3", "c", "waits");
+    first.release();
+    first.wait_reached(2);
+    client.send_inbound(&dm("a3", "last")).unwrap();
+    first.release();
+    // That worker is stuck telling of `a3`; the other one goes on to it.
+    stalls.0.wait_reached(1);
+    second.release();
+    wait_for("the chat's next turn", || found.lock().unwrap().is_some());
+    assert_eq!(*found.lock().unwrap(), Some(TurnStatus::Abandoned));
+    stalls.0.release();
+    assert!(host.wait_idle(T));
     client.shutdown();
 }

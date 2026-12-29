@@ -356,7 +356,8 @@ struct Conversations {
     order: VecDeque<String>,
     beside: usize,
     full_since_ms: Option<u64>,
-    refused: u64,
+    /// By sense: since when messages were refused, and how many.
+    refused: HashMap<String, (u64, u64)>,
 }
 
 impl std::ops::Deref for Conversations {
@@ -396,7 +397,7 @@ impl Conversations {
         }
         let Some(ck) = self.order.pop_front() else {
             self.full_since_ms = None;
-            self.refused = 0;
+            self.refused.clear();
             return None;
         };
         let mut conv = self.waiting.remove(&ck)?;
@@ -424,7 +425,13 @@ impl Host {
                 "joined": joined, "queued": conv.queue.len()})
             })
             .collect();
-        json!({"since_ms": convs.full_since_ms, "refused": convs.refused,
+        let refused: u64 = convs.refused.values().map(|(_, count)| count).sum();
+        let refused_on: serde_json::Map<_, _> = (convs.refused.iter())
+            .map(|(sense, (since, count))| {
+                (sense.clone(), json!({"since_ms": since, "count": count}))
+            })
+            .collect();
+        json!({"since_ms": convs.full_since_ms, "refused": refused, "refused_on": refused_on,
             "running": turns.len() + convs.beside, "waiting": convs.waiting.len(), "turns": turns})
     }
 }
@@ -767,8 +774,9 @@ struct Inner {
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<Conversations>,
     active_keys: Mutex<HashSet<String>>,
-    /// Messages taken in from senders nobody has vouched for yet. Those in flight are limited.
-    strangers: Mutex<HashSet<String>>,
+    /// Messages taken in from senders nobody has vouched for yet, and the chat each is in. Those
+    /// waiting in one chat are limited.
+    strangers: Mutex<HashMap<String, String>>,
     /// How many threads read the files of follow-ups, and the messages waiting for one.
     readers: Mutex<(usize, VecDeque<(String, Job)>)>,
     queued: AtomicUsize,
@@ -1012,7 +1020,7 @@ const SHORT_REASON_CHARS: usize = 80;
 /// A stranger's message counted as in flight. Dropped with its key, as when the message came before
 /// or couldn't be recorded, it is counted no longer.
 struct Marked<'a> {
-    strangers: &'a Mutex<HashSet<String>>,
+    strangers: &'a Mutex<HashMap<String, String>>,
     key: Option<String>,
 }
 
@@ -2461,7 +2469,7 @@ impl Host {
         let mut marked = Marked {
             strangers: &self.inner.strangers,
             key: match unknown {
-                true => self.room_for_a_stranger(inbound_key(sense_id, &p))?,
+                true => self.room_for_a_stranger(sense_id, &p)?,
                 false => None,
             },
         };
@@ -2491,27 +2499,52 @@ impl Host {
     }
 
     /// A known sender's message is always kept. Anyone can send the agent one, so those from people
-    /// it doesn't know are refused while every turn is busy, or while as many of theirs are in
-    /// flight as turns may run. Returns the key when this message is newly counted.
-    fn room_for_a_stranger(&self, key: String) -> Result<Option<String>, RpcError> {
+    /// it doesn't know are refused while every turn is busy, or while as many of theirs wait in
+    /// that chat as turns may run. What a turn has read waits no longer, and no chat uses up
+    /// another's room. Returns the key when this message is newly counted.
+    fn room_for_a_stranger(
+        &self,
+        sense_id: &str,
+        p: &InboundParams,
+    ) -> Result<Option<String>, RpcError> {
+        let key = inbound_key(sense_id, p);
+        let ck = conv_key(&p.transport, &p.conversation_id);
         let limit = self.inner.config.max_queued_turns;
+        let held: HashSet<String> = (lock(&self.inner.held).iter())
+            .map(|job| job.key.clone())
+            .collect();
         let mut convs = lock(&self.inner.convs);
         let active = lock(&self.inner.active_keys);
         let mut strangers = lock(&self.inner.strangers);
-        if strangers.contains(&key) {
+        if strangers.contains_key(&key) {
             // Already taken in: the sender learns it is a duplicate, not to try again.
             return Ok(None);
         }
-        let theirs = strangers.iter().filter(|k| active.contains(*k)).count();
+        let turn = convs.get(&ck).map(|conv| &conv.turn);
+        let read: HashSet<&String> = (turn.iter())
+            .flat_map(|turn| turn.absorbed.iter().chain([&turn.opening]))
+            .map(|job| &job.key)
+            .collect();
+        let waiting = (strangers.iter())
+            .filter(|(key, chat)| **chat == ck && !read.contains(key))
+            .filter(|(key, _)| active.contains(*key) || held.contains(*key))
+            .count();
         let full = convs.full(limit);
-        if full {
-            convs.full_since_ms.get_or_insert_with(|| self.now());
-            convs.refused = convs.refused.saturating_add(1);
+        if full || waiting >= limit {
+            let now = self.now();
+            if full {
+                convs.full_since_ms.get_or_insert(now);
+            }
+            let refused = (convs.refused.entry(sense_id.into())).or_insert((now, 0));
+            refused.1 = refused.1.saturating_add(1);
+            let why = match full {
+                true => "all turns busy",
+                false => "too many messages waiting in this chat",
+            };
+            return Err(RpcError::new(code::BACKPRESSURE, why));
         }
-        if full || theirs >= limit {
-            return Err(RpcError::new(code::BACKPRESSURE, "all turns busy"));
-        }
-        Ok(strangers.insert(key.clone()).then_some(key))
+        strangers.insert(key.clone(), ck);
+        Ok(Some(key))
     }
 
     /// Journals an inbound item and, the first time, admits it to its conversation. Returns its
@@ -2674,10 +2707,13 @@ impl Host {
                 self.alert("turn_panic", &key, &why);
                 false
             });
-            let (absorbed, following) = self.finish_turn(&ck);
+            // Settled while the chat still holds its place, so its next turn, whoever runs it,
+            // sees what became of them.
+            let (absorbed, unseen) = self.close_turn(&ck);
             if !absorbed.is_empty() {
                 self.settle_absorbed(&key, settled, &absorbed);
             }
+            let following = self.finish_turn(&ck, &unseen);
             for steer in absorbed {
                 self.release(&steer.key);
             }
@@ -2810,18 +2846,23 @@ impl Host {
         }
     }
 
+    /// Closes the turn, unless it was already, and returns what it took in.
+    fn close_turn(&self, ck: &str) -> (Vec<Job>, Unseen) {
+        (lock(&self.inner.convs).get_mut(ck)).map_or_else(Default::default, |conv| {
+            // Closed already unless the turn's runner panicked.
+            let unseen = conv.close();
+            (conv.turn.absorbed.clone(), unseen)
+        })
+    }
+
     /// Rotate this conversation behind the others and hand off the slot under the same lock.
-    fn finish_turn(&self, ck: &str) -> (Vec<Job>, Option<(String, Job)>) {
+    fn finish_turn(&self, ck: &str, unseen: &Unseen) -> Option<(String, Job)> {
         let now = self.now();
         let mut release = None;
         let mut wakes = Vec::new();
-        let (absorbed, following, unseen) = {
+        let following = {
             let mut convs = lock(&self.inner.convs);
-            let Some(mut conv) = convs.running.remove(ck) else {
-                return (Vec::new(), None);
-            };
-            // Closed already unless the turn's runner panicked.
-            let unseen = conv.close();
+            let mut conv = convs.running.remove(ck)?;
             // Keep omitted hand-offs active until the wake is durable, so reconnect can't
             // reclaim them. Even a final hand-off that was said or deferred ends the batch.
             if let Some(line) = conv.turn.left_out.take() {
@@ -2841,7 +2882,6 @@ impl Host {
             if !conv.queue.front().is_some_and(Job::is_handed) {
                 wakes = std::mem::take(&mut conv.left_out);
             }
-            let absorbed = std::mem::take(&mut conv.turn.absorbed);
             let following = conv.queue.pop_front();
             // It answered, or chose not to answer, everything else.
             let still: HashSet<_> = (following.iter().chain(&conv.queue))
@@ -2852,17 +2892,16 @@ impl Host {
                 conv.turn = Turn::new(&first, ck, now);
                 convs.wait(ck.to_string(), conv);
             }
-            let next = convs.next(self.inner.config.max_queued_turns, now);
-            (absorbed, next, unseen)
+            convs.next(self.inner.config.max_queued_turns, now)
         };
-        self.report_unseen(&unseen);
+        self.report_unseen(unseen);
         for wake in wakes {
             self.flush_left_out(wake);
         }
         if let Some(key) = release {
             self.release(&key);
         }
-        (absorbed, following)
+        following
     }
 
     /// Lets go of a job the worker held: it no longer counts as queued or running.

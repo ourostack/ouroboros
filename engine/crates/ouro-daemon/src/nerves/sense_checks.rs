@@ -299,7 +299,9 @@ fn verdict(
     };
     let intake = &live["intake"];
     let running = oldest_turn(intake, Some(id), now_ms, redactor).unwrap_or_default();
-    let full = intake["since_ms"].as_u64().map(|since| {
+    let refused = &intake["refused_on"][id];
+    let since = (intake["since_ms"].as_u64()).or(refused["since_ms"].as_u64());
+    let full = since.map(|since| {
         format!(
             "daemon busy for {}: {} turns running, {} chats waiting, {} messages from people it doesn't know refused; those from people it knows are kept",
             age(now_ms.saturating_sub(since)),
@@ -399,7 +401,9 @@ fn verdict(
             window["inflight"],
             window["refused"]
         )),
-        None => full.clone().filter(|_| id == "a2a"),
+        None => full
+            .clone()
+            .filter(|_| id == "a2a" || refused["count"].as_u64() > Some(0)),
     };
     if let Some(mut says) = busy {
         says += &oldest_turn(intake, None, now_ms, redactor).unwrap_or_default();
@@ -961,6 +965,11 @@ mod tests {
         l["intake"]["since_ms"] = Value::Null;
         let v = &run(&b, &db, Some(&l))[0];
         assert!(v.ok() && v.says.contains("100 joined"), "{}", v.says);
+        l["intake"]["refused_on"] = json!({"a2a": {"since_ms": NOW - 2 * MIN, "count": 3}});
+        let v = &run(&b, &db, Some(&l))[0];
+        assert!(!v.ok() && v.says.contains("busy for 2 min"), "{}", v.says);
+        l["intake"]["refused_on"] = json!({"teams": {"since_ms": NOW - 2 * MIN, "count": 3}});
+        assert!(run(&b, &db, Some(&l))[0].ok(), "another sense's refusals");
         l["senses"][0]["health"]["inbound_busy"] = json!({"since_ms": NOW - MIN,
             "refused": 7, "inflight": 8});
         let v = &run(&b, &db, Some(&l))[0];
@@ -970,6 +979,17 @@ mod tests {
         assert!(v.ok(), "nothing was turned away: {}", v.says);
         l["senses"][0] = connected("a2a");
         assert!(run(&b, &db, Some(&l))[0].ok());
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"teams": {"enabled":true}}));
+        let (_, db) = store(&b);
+        l["senses"][0] = connected("teams");
+        let v = &run(&b, &db, Some(&l))[0];
+        assert!(!v.ok() && v.says.contains("refused"), "{}", v.says);
+        l["intake"] = json!({"since_ms": NOW - MIN, "refused_on": {}});
+        assert!(
+            run(&b, &db, Some(&l))[0].ok(),
+            "full, and nobody on Teams refused"
+        );
     }
 
     #[test]

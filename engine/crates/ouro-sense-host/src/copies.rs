@@ -120,6 +120,7 @@ impl Host {
                     self.start(job.clone());
                 } else {
                     let _ = self.inner.store.complete_turn(&job.key);
+                    lock(&self.inner.strangers).remove(&job.key);
                     self.emit(
                         "answered_by_another_copy",
                         Level::Info,
