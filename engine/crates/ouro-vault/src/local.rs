@@ -546,22 +546,90 @@ fn unseal(slot: &Slot, file: &Path, text: &str) -> Result<Secret, VaultError> {
     })
 }
 
+/// Everything in and out is plain ASCII, because PowerShell reads and writes in the console's own
+/// character set. Earlier releases sent letters outside ASCII as they were, so those got sealed as
+/// the console misread them, and came back right only through a console with the same character
+/// set. `Mend` undoes that where one of this machine's character sets explains it. A secret sealed
+/// as it was given is marked by a line break in its base64, which every release's reader skips,
+/// and is never mended.
 const DPAPI_SCRIPT: &str = r#"
 $ErrorActionPreference = "Stop"
 $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
 Add-Type -AssemblyName System.Security
 $user = [Security.Cryptography.DataProtectionScope]::CurrentUser
+$utf8 = New-Object Text.UTF8Encoding $false, $true
+function Mend($bytes) {
+  $text = $utf8.GetString($bytes)
+  if ($text -notmatch '[^\x00-\x7f]') { return $bytes }
+  $pages = @([Console]::InputEncoding.CodePage, [Console]::OutputEncoding.CodePage)
+  try {
+    $system = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage'
+    $pages += [int]$system.OEMCP, [int]$system.ACP
+  } catch {}
+  foreach ($page in $pages) {
+    if ($page -eq 65001) { continue }
+    try {
+      $set = [Text.Encoding]::GetEncoding($page)
+      $given = $set.GetBytes($text)
+      if (-not [string]::Equals($set.GetString($given), $text)) { continue }
+      [void]$utf8.GetString($given)
+      return $given
+    } catch {}
+  }
+  return $bytes
+}
 if ($payload.mode -eq "protect") {
-  $bytes = [Text.Encoding]::UTF8.GetBytes([string]$payload.secret)
-  [Console]::Out.Write([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($bytes, $null, $user)))
+  $secret = [string]$payload.secret
+  $sealed = [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($utf8.GetBytes($secret), $null, $user))
+  if ($secret -match '[^\x00-\x7f]') { $sealed = $sealed.Insert(64, "`n") }
+  [Console]::Out.Write($sealed)
 } else {
-  $bytes = [Convert]::FromBase64String([string]$payload.ciphertext)
-  [Console]::Out.Write([Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, $user)))
+  $sealed = ([string]$payload.ciphertext).Trim()
+  $bytes = [Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($sealed), $null, $user)
+  if ($sealed -notmatch '\s') { $bytes = [byte[]](Mend $bytes) }
+  [Console]::Out.Write([Convert]::ToBase64String($bytes))
 }
 "#;
 
 /// Windows' own protection for this user, through PowerShell.
 fn dpapi(mode: &str, name: &str, value: &str, wait: Duration) -> Result<Secret, VaultError> {
+    let said = dpapi_script(DPAPI_SCRIPT, mode, name, value, wait)?;
+    if mode == "protect" {
+        return Ok(said);
+    }
+    let opened = STANDARD
+        .decode(said.as_bytes())
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(Zeroizing::new)
+        .ok_or_else(|| VaultError::failed("Windows DPAPI unprotect gave no readable answer"))?;
+    Ok(Zeroizing::new(opened.trim().to_owned()))
+}
+
+/// `value` as JSON in ASCII alone.
+fn ascii_json(value: &Value) -> Secret {
+    use std::fmt::Write;
+    let text = Zeroizing::new(value.to_string());
+    let mut ascii = Secret::default();
+    for c in text.chars() {
+        if c.is_ascii() {
+            ascii.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(ascii, "\\u{unit:04x}");
+            }
+        }
+    }
+    ascii
+}
+
+fn dpapi_script(
+    script: &str,
+    mode: &str,
+    name: &str,
+    value: &str,
+    wait: Duration,
+) -> Result<Secret, VaultError> {
     // By its own path and from its own folder, so nothing in the working folder or on PATH can
     // stand in for it. It keeps this process's environment: without it, it never finished in CI.
     let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
@@ -569,8 +637,8 @@ fn dpapi(mode: &str, name: &str, value: &str, wait: Duration) -> Result<Secret, 
     let mut c = Command::new(folder.join("powershell.exe"));
     c.current_dir(&folder);
     c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy"]);
-    c.args(["Bypass", "-Command", DPAPI_SCRIPT]);
-    let ask = Zeroizing::new(json!({"mode": mode, name: value}).to_string());
+    c.args(["Bypass", "-Command", script]);
+    let ask = ascii_json(&json!({"mode": mode, name: value}));
     let ran = run(c, Some(&ask), wait);
     if ran.status == Some(0) && !ran.said.is_empty() {
         return Ok(ran.said);
@@ -741,6 +809,99 @@ mod tests {
         }
         let now = Some(Instant::now());
         assert!(kept.get("agent", "providers/x", now).is_err());
+    }
+
+    #[test]
+    fn what_powershell_is_asked_is_ascii() {
+        let asked = ascii_json(&json!({"secret": "é£😀 \"two\"\n"}));
+        assert_eq!(*asked, r#"{"secret":"\u00e9\u00a3\ud83d\ude00 \"two\"\n"}"#);
+        let read: Value = serde_json::from_str(&asked).unwrap();
+        assert_eq!(read["secret"], "é£😀 \"two\"\n");
+    }
+
+    /// The script of releases before letters outside ASCII were kept, which a machine may be put
+    /// back to and whose files stay.
+    #[cfg(windows)]
+    const EARLIER_SCRIPT: &str = r#"
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+Add-Type -AssemblyName System.Security
+$user = [Security.Cryptography.DataProtectionScope]::CurrentUser
+if ($payload.mode -eq "protect") {
+  $bytes = [Text.Encoding]::UTF8.GetBytes([string]$payload.secret)
+  [Console]::Out.Write([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($bytes, $null, $user)))
+} else {
+  $bytes = [Convert]::FromBase64String([string]$payload.ciphertext)
+  [Console]::Out.Write([Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, $user)))
+}
+"#;
+
+    /// `script` in a console that reads in one character set and writes in another.
+    #[cfg(windows)]
+    fn in_console(reads: u32, writes: u32, script: &str) -> String {
+        format!(
+            "[Console]::InputEncoding = [Text.Encoding]::GetEncoding({reads})
+[Console]::OutputEncoding = [Text.Encoding]::GetEncoding({writes})
+if ([Console]::InputEncoding.CodePage -ne {reads} -or [Console]::OutputEncoding.CodePage -ne {writes}) {{ throw 'the console kept its own' }}
+{script}"
+        )
+    }
+
+    /// What an earlier release sealed `secret` as, in a console that reads in `reads`.
+    #[cfg(windows)]
+    fn earlier_protect(reads: u32, secret: &str) -> Secret {
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let folder = Path::new(&system).join(r"System32\WindowsPowerShell\v1.0");
+        let mut c = Command::new(folder.join("powershell.exe"));
+        c.args(["-NoProfile", "-NonInteractive", "-Command"]);
+        c.arg(in_console(reads, 65001, EARLIER_SCRIPT));
+        let ask = json!({"mode": "protect", "secret": secret}).to_string();
+        let ran = run(c, Some(&ask), POWERSHELL_WAIT);
+        assert_eq!(ran.status, Some(0), "{}", ran.detail);
+        ran.said
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn any_letters_come_back_whatever_character_set_the_console_uses() {
+        let ask = |script: &str, mode, name, value: &str| {
+            dpapi_script(script, mode, name, value, POWERSHELL_WAIT).unwrap()
+        };
+        let whole = |said: Secret| String::from_utf8(STANDARD.decode(said.as_bytes()).unwrap());
+        // The last one is what a misread `é` looks like, saved on purpose.
+        for secret in ["sk-é \"two\"", "£ñÁÍ😀", "Ã©"] {
+            for (reads, writes) in [(437, 437), (1252, 1252), (65001, 65001), (437, 65001)] {
+                let script = in_console(reads, writes, DPAPI_SCRIPT);
+                let sealed = ask(&script, "protect", "secret", secret);
+                let opened = whole(ask(&script, "unprotect", "ciphertext", &sealed)).unwrap();
+                assert_eq!(opened, secret, "{reads} {writes}");
+                // A release put back can still open it.
+                let earlier = in_console(65001, 65001, EARLIER_SCRIPT);
+                assert_eq!(*ask(&earlier, "unprotect", "ciphertext", &sealed), secret);
+            }
+        }
+        let plain = ask(DPAPI_SCRIPT, "protect", "secret", "s3cret");
+        assert!(!plain.contains('\n'));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_secret_an_earlier_release_misread_is_mended() {
+        for secret in ["sk-é \"two\"", "£ñÁÍ😀"] {
+            for (saved, opened) in [
+                (437, 437),
+                (1252, 1252),
+                (65001, 437),
+                (437, 65001),
+                (1252, 437),
+            ] {
+                let sealed = earlier_protect(saved, secret);
+                let script = in_console(opened, opened, DPAPI_SCRIPT);
+                let said =
+                    dpapi_script(&script, "unprotect", "ciphertext", &sealed, POWERSHELL_WAIT);
+                let back = STANDARD.decode(said.unwrap().as_bytes()).unwrap();
+                assert_eq!(String::from_utf8(back).unwrap(), secret, "{saved} {opened}");
+            }
+        }
     }
 
     #[cfg(windows)]
