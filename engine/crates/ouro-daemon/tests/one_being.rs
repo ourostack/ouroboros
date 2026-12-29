@@ -927,26 +927,32 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     let id = open("Pat", words).unwrap()["id"].clone();
 
     let model = Recording(Mutex::new(Vec::new()));
-    let board = |chat: &str, friend: &str| {
+    let board = |chat: &str, friend: &str, trust: Trust| {
         clock.advance(60_000);
         let mut req = TurnRequest::new(&format!("imessage:{chat}"), "hi");
         req.transport = Some("imessage".into());
         req.friend_id = Some(friend.into());
+        req.trust = trust;
         d.run_turn(&req, &model).unwrap();
         turn_context(&model.0.lock().unwrap().pop().unwrap())
     };
     let line = format!("- Pat asked: \"{words}\"");
-    // Weeks on it is still there, with no date and no lapse, and only where Family reads.
+    // Weeks on it is still there, with no date and no lapse, in their chat and Family's board.
     clock.advance(40 * 86_400_000);
     ouro_daemon::heart::obligations::sweep(&arc, &root, clock.now_ms());
-    let seen = board(OWNER_CHAT, "friend-owner");
+    let direct = board(OWNER_CHAT, "friend-owner", Trust::Friend);
+    assert!(
+        direct.contains(&line) && direct.contains("0 done, left: book the boat; tell Sam"),
+        "{direct}"
+    );
+    let seen = board(OWNER_CHAT, "friend-owner", Trust::Family);
     assert!(
         seen.contains(&line)
             && seen.contains("0 done, nobody linked: #1 book the boat; #2 tell Sam"),
         "{seen}"
     );
     assert!(seen.contains("no card or task for the whole ask"), "{seen}");
-    assert!(!board("chat-sam", "friend-sam").contains(&line));
+    assert!(!board("chat-sam", "friend-sam", Trust::Friend).contains(&line));
 
     let step = |id: &serde_json::Value, step: &str| {
         track(json!({"action": "step", "id": id, "step": step, "note": "done it"}))
@@ -957,10 +963,17 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
         "{refused}"
     );
     assert_eq!(step(&id, "book the boat").unwrap()["left"], 1);
-    let seen = board(OWNER_CHAT, "friend-owner");
+    let direct = board(OWNER_CHAT, "friend-owner", Trust::Friend);
+    assert!(
+        direct.contains(&line) && direct.contains("1 done, left: tell Sam"),
+        "{direct}"
+    );
+    let seen = board(OWNER_CHAT, "friend-owner", Trust::Family);
     assert!(
         seen.contains(&line)
-            && seen.contains("1 done, nobody linked: #2 tell Sam; no card or task for the whole ask ["),
+            && seen.contains(
+                "1 done, nobody linked: #2 tell Sam; no card or task for the whole ask ["
+            ),
         "{seen}"
     );
     let last = step(&id, "tell Sam").unwrap();
@@ -968,7 +981,8 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
         (&last["left"], &last["status"]),
         (&json!(0), &json!("kept"))
     );
-    assert!(!board(OWNER_CHAT, "friend-owner").contains(&line));
+    assert!(!board(OWNER_CHAT, "friend-owner", Trust::Friend).contains(&line));
+    assert!(!board(OWNER_CHAT, "friend-owner", Trust::Family).contains(&line));
     let refused = step(&id, "tell Sam").unwrap_err();
     assert!(refused.contains("has no steps"), "{refused}");
 }

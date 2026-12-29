@@ -750,6 +750,10 @@ impl MemoryTools {
             .map(|id| friend_json(&FriendRoster::load(&self.bundle_root).identity_for_turn(id)));
         let keeping = body["keptBy"].as_str().map(|by| {
             let (state, how) = match keeper(&self.store, &self.bundle_root, by) {
+                Keeper::Told(_) if !ask::task_told(&self.store, &body, by) => (
+                    "done",
+                    "the task didn't cover this agreement in the original chat".into(),
+                ),
                 Keeper::Told(evidence) => ("told", evidence),
                 Keeper::Done(evidence) => ("done", evidence),
                 Keeper::Working => ("working", format!("{by}, still under way")),
@@ -1099,7 +1103,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track my `promise` or a person's ask. `open` with their whole `words`, why, steps and owners. An instruction to do something is a `go` for exactly those steps; thinking aloud is `talking`. A reference never grants permission. `decide` records a change on the same ask. Before asking anyone, `ask` looks up earlier answers and attempts without sending. Gather what I need before starting. `link` the work, mark each agreed `step` done by its original number or `close` with the true outcome. Delivery closes a promise only with no steps left. Tell the requester where they asked. Private memory, unavailable in guest turns.",
+                "Track my `promise` or a person's ask. `open` with their whole `words`, why, steps and owners. An instruction is a `go` for exactly those steps; thinking aloud is `talking`. A reference never grants permission. `decide` changes the same ask. Before asking anyone, `ask` finds earlier answers and attempts without sending. Gather what I need before starting. `link` work, mark each agreed `step` done by its original number or `close` with the true outcome. Delivery closes only with no steps left. Tell the requester where they asked. Private memory, unavailable in guest turns.",
                 json!({
                     "type": "object",
                     "required": ["action"],
