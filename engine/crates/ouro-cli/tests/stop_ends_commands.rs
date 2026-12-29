@@ -39,6 +39,7 @@ mod final_sync {
     use super::*;
     use serde_json::Value;
     use std::fs;
+    use std::io::{BufRead, BufReader};
 
     fn cli(root: &Path, command: &str) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
@@ -185,6 +186,14 @@ cat
         // Neither the sense socket nor the descriptor should be needed to exclude another start.
         ouro_daemon::remove_descriptor(&root, old.0.id());
         assert!(read_descriptor(&root).is_none());
+        let status = cli(&root, "status").output().unwrap();
+        let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(status["data"]["status"], "stopping", "{status}");
+        assert_eq!(status["data"]["daemon_running"], true);
+        assert_eq!(status["data"]["can_answer"], false);
+        let again = cli(&root, "down").output().unwrap();
+        let again: Value = serde_json::from_slice(&again.stdout).unwrap();
+        assert_eq!(again["error"]["code"], "still_running", "{again}");
         let mut contender = up(&root);
         let refusal = wait_for("foreground up to refuse or answer", || {
             if let Some(exit) = contender.0.try_wait().unwrap() {
@@ -194,6 +203,27 @@ cat
         });
         assert!(old.0.try_wait().unwrap().is_none());
         assert!(root.join(".git/index.lock").exists() && !root.join("state/left").exists());
+        let mut detached = Daemon(
+            cli(&root, "up")
+                .args(["--synthetic", "--addr", "127.0.0.1:0"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stderr = detached.0.stderr.take().unwrap();
+        let (sent, waiting) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(stderr).read_line(&mut line).unwrap();
+            sent.send(line).unwrap();
+        });
+        let waiting = waiting.recv_timeout(Duration::from_secs(60)).unwrap();
+        reader.join().unwrap();
+        assert!(waiting.contains("stopping"), "{waiting}");
+        assert!(detached.0.try_wait().unwrap().is_none());
+        assert!(old.0.try_wait().unwrap().is_none());
+        assert!(read_descriptor(&root).is_none(), "no replacement during sync");
         drop(release);
         let exit = wait_for("original exits after sync", || old.0.try_wait().unwrap());
         assert!(exit.success());
@@ -210,6 +240,19 @@ cat
                 .is_some_and(|why| why.contains("stopping")),
             "{refused}"
         );
+        assert!(
+            wait_for("detached up returns after sync", || detached
+                .0
+                .try_wait()
+                .unwrap())
+            .success()
+        );
+        let detached: Value = serde_json::from_reader(detached.0.stdout.take().unwrap()).unwrap();
+        let replacement = read_descriptor(&root).unwrap();
+        assert_ne!(replacement.pid, old.0.id());
+        assert!(ControlClient::from_descriptor(&replacement).health().is_ok());
+        eprintln!("Detached up: {waiting}After sync: {detached}");
+        assert!(cli(&root, "down").output().unwrap().status.success());
         let mut next = launch(&root);
         eprintln!(
             "up refused while {} held git add; {} answered after the first process exited",
