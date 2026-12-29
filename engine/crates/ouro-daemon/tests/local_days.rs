@@ -118,6 +118,10 @@ impl Home {
     }
 
     fn context(&self, friend_id: Option<&str>) -> String {
+        self.context_with_trust(friend_id, Trust::Family)
+    }
+
+    fn context_with_trust(&self, friend_id: Option<&str>, trust: Trust) -> String {
         struct Recording(Mutex<Vec<ModelRequest>>);
         impl ModelExecutor for Recording {
             fn complete(
@@ -131,7 +135,7 @@ impl Home {
         }
         let model = Recording(Mutex::new(Vec::new()));
         let mut turn = TurnRequest::new("cli:context", "What time is it?");
-        turn.trust = Trust::Own;
+        turn.trust = trust;
         turn.friend_id = friend_id.map(str::to_string);
         self.daemon.run_turn(&turn, &model).unwrap();
         let requests = model.0.lock().unwrap();
@@ -284,7 +288,15 @@ fn zone_provenance_on_utc() {
         file_evening(&home, "2026-12-20", "Before setting the zone.");
         if ownership == "unique" {
             home.owner_on_board();
+            let restricted = home.context_with_trust(Some("friend-other"), Trust::Friend);
+            assert!(!restricted.contains("Robin:"), "{restricted}");
             let board = home.context(Some("friend-other"));
+            assert!(
+                board.contains(
+                    "local_time: Sun 20 Dec 12:30pm, afternoon (Asia/Tokyo, Other's time)"
+                ),
+                "{board}"
+            );
             assert!(board.contains(
                 "Robin: Sun 20 Dec 3:30am, night (UTC, Robin's time; assumed from this machine; set_time_zone"
             ), "{board}");
