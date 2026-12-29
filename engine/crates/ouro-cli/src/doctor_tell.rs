@@ -171,19 +171,33 @@ fn to_say<'a>(
 type Read = Vec<(Member, Vec<Line>)>;
 
 /// What the agent hears of the line told as `key` once it is no longer red: when the agent was
-/// first and last told of it, in `since` and `at`. Its words then are marked as such, since their
-/// ages and counts were only true at that moment. `results` says whether its area is green now:
-/// while it is red, a newer or worse problem may only hide this one.
-fn cleared_line(key: &str, told: &str, since: u64, at: u64, results: &Read) -> String {
+/// first and last told of it, in `since` and `at`. Its words then, in `told`, are marked as such,
+/// since their ages and counts were only true at that moment. `results` says whether its area is
+/// green now. A red line there that is new may have replaced or hidden this one. One told before
+/// stood beside it.
+fn cleared_line(
+    key: &str,
+    told: &BTreeMap<String, String>,
+    since: u64,
+    at: u64,
+    results: &Read,
+) -> String {
     let name = key.split_once(": ").map_or(key, |(name, _)| name);
-    let others = results.iter().any(|(m, lines)| {
-        let here = |l: &Line| !l.ok && format!("{} {}", m.agent, l.area) == name;
-        lines.iter().any(here)
-    });
-    let now = match others {
-        true => "still red, but no longer for this, which may not be over",
-        false => "green now",
+    let red = results
+        .iter()
+        .flat_map(|(m, lines)| lines.iter().map(move |l| (m, l)))
+        .filter(|(m, l)| !l.ok && format!("{} {}", m.agent, l.area) == name);
+    let known: Vec<bool> = red
+        .map(|(m, l)| told.contains_key(&self::key(&m.agent, l)))
+        .collect();
+    let now = if known.is_empty() {
+        "green now"
+    } else if known.contains(&false) {
+        "still red, but no longer for this, which may not be over"
+    } else {
+        "this is over, but it is still red for something else"
     };
+    let told = told.get(key).map_or("", String::as_str);
     let said = told.strip_prefix(&format!("{name}: ")).unwrap_or(told);
     let time = ouro_arc::format_iso8601_utc;
     let when = if since == at {
@@ -483,7 +497,7 @@ pub(crate) fn tell(
     };
     let gone: Vec<String> = cleared
         .iter()
-        .map(|k| cleared_line(k, &told[k], since[k], at[k], results))
+        .map(|k| cleared_line(k, &told, since[k], at[k], results))
         .collect();
     let text = message(&fresh, &gone, &repaired, &told, restart, &whole);
     let before = std::fs::read(&path).ok();
@@ -915,7 +929,7 @@ mod tests {
         let green = read(vec![]);
         assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
-        assert!(sent[1].contains("- slugger work: still red, but no longer for this, which may not be over. You were first told at "), "{}", sent[1]);
+        assert!(sent[1].contains("- slugger work: this is over, but it is still red for something else. You were first told at "), "{}", sent[1]);
         assert!(sent[1].contains(": turn a failed"), "{}", sent[1]);
         assert!(
             sent[2].contains("- slugger work: green now. "),
