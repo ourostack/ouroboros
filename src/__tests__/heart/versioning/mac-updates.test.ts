@@ -89,10 +89,12 @@ describe("what keeps ouro up to date on a Mac", () => {
     expect(message).not.toContain("updates it now")
   })
 
-  it("matches doctor when every install source times out", () => {
+  it("reads older install counts and the combined slow streak from doctor", () => {
     bundle("slugger", "{}", "rust-v2")
-    for (const [install_timeouts, works] of [[1, true], [2, true], [3, false]] as const) {
-      ouroV2Ran(1, { ok: false, says: "install-timed-out: every source timed out", install_timeouts })
+    ouroV2Ran(1, { ok: false, says: "install-timed-out: every source timed out", install_timeouts: 2 })
+    expect(macUpdates(home)).toMatchObject({ by: "ouro-v2", works: true })
+    for (const [unreachable, works] of [[1, true], [2, true], [3, false]] as const) {
+      ouroV2Ran(1, { ok: false, says: "`ouro self-update` was stopped after 45 min", unreachable })
       expect(macUpdates(home)).toMatchObject({ by: "ouro-v2", works })
     }
   })
