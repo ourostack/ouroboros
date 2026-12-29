@@ -1,1 +1,1 @@
-On a Mac with a locked or unresponsive keychain, A2A identity reads now use the machine-sealed copy instead of waiting indefinitely, and vault unlock reads report the unavailable keychain.
+On a Mac whose keychain is locked or doesn't answer, `ouro a2a identity` no longer waits forever. It uses the copy of its key sealed to that Mac after five seconds. Where there is no copy, and when Ouro reads the vault unlock secret, it waits a minute for somebody to unlock the keychain, then says the keychain didn't respond and how to fix it.

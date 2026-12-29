@@ -88,7 +88,9 @@ describe("a2aKeySlot", () => {
     }))
     const slot = a2aKeySlot("default", { platform: "darwin", spawnSync: spawnSync as LocalSecretDeps["spawnSync"] })
     expect(() => slot.read()).toThrow("the keychain did not respond; it may be locked")
-    expect(spawnSync).toHaveBeenCalledWith("security", ["find-generic-password", "-s", "bot.ouro.a2a", "-a", "default", "-w"], { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" })
+    expect(spawnSync).toHaveBeenCalledWith("security", ["find-generic-password", "-s", "bot.ouro.a2a", "-a", "default", "-w"], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" })
+    expect(() => slot.read({ haveCopy: true })).toThrow("the keychain did not respond; it may be locked")
+    expect(spawnSync).toHaveBeenLastCalledWith("security", expect.any(Array), { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" })
   })
 
   it("uses a Linux Secret Service that answers, with the key on standard input", () => {
