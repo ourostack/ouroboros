@@ -239,17 +239,17 @@ impl LeftBehind {
 /// that can't be looked at now stays written down for the next call.
 /// Windows ends foreground jobs when their owner dies; it never relies on a saved pid.
 pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> LeftBehind {
-    stop_left_with(dir, gone, procinfo::inspect, stop_noted, remove_container)
+    stop_left_with(dir, gone, procinfo::inspect, stop_noted)
 }
 
+#[cfg(unix)]
 fn stop_noted(pid: u32) -> bool {
-    #[cfg(unix)]
-    return procinfo::signal_group(pid, libc::SIGKILL).is_ok();
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        false
-    }
+    procinfo::signal_group(pid, libc::SIGKILL).is_ok()
+}
+
+#[cfg(not(unix))]
+fn stop_noted(_pid: u32) -> bool {
+    false
 }
 
 fn stop_left_with(
@@ -257,7 +257,6 @@ fn stop_left_with(
     gone: impl Fn(&Value) -> bool,
     inspect: impl Fn(u32) -> std::io::Result<Option<procinfo::ProcInfo>>,
     kill: impl Fn(u32) -> bool,
-    remove: impl Fn(&ContainerHandle),
 ) -> LeftBehind {
     let mut result = LeftBehind::default();
     let entries = match std::fs::read_dir(dir) {
@@ -279,6 +278,12 @@ fn stop_left_with(
             continue;
         };
         if !gone(&command["owner"]) {
+            result.owners.push(command["owner"].clone());
+            continue;
+        }
+        // A host client's identity cannot establish that its container has stopped, and a
+        // best-effort runtime removal is not confirmation. Keep its ownership and replay hold.
+        if !command["container"].is_null() {
             result.owners.push(command["owner"].clone());
             continue;
         }
@@ -308,22 +313,11 @@ fn stop_left_with(
                     }
                     result.stopped += 1;
                 }
-                // A missing host client does not establish that its container ended.
-                Some(false) if !command["container"].is_null() => {
-                    result.owners.push(command["owner"].clone());
-                    continue;
-                }
                 Some(false) => {}
             }
         } else {
             result.owners.push(command["owner"].clone());
             continue;
-        }
-        if let Ok(runtime) = serde_json::from_value(command["container"]["runtime"].clone())
-            && let Some(name) = command["container"]["name"].as_str()
-        {
-            let name = name.to_string();
-            remove(&ContainerHandle { runtime, name });
         }
         if std::fs::remove_file(entry.path()).is_err() {
             result.owners.push(command["owner"].clone());
@@ -349,47 +343,45 @@ mod identity_tests {
         };
         let record = |native: Value, container: Value| {
             std::fs::write(&path, json!({
-                "owner": {}, "pid": 2_000_000_000u32, "start": 42,
+                "owner": {"boot": "earlier-owner"}, "pid": 2_000_000_000u32, "start": 42,
                 "start_us": native, "container": container,
             }).to_string()).unwrap();
         };
         let run = |found: Option<procinfo::ProcInfo>| stop_left_with(
             dir.path(), |_| true, |_| Ok(found.clone()),
             |_| { calls.borrow_mut().push("kill"); true },
-            |_| calls.borrow_mut().push("container"),
         );
         record(json!(42), Value::Null);
         assert_eq!(stop_left_with(
             dir.path(), |_| true,
             |_| Err(std::io::ErrorKind::PermissionDenied.into()),
             |_| panic!("unchecked pid"),
-            |_| panic!("unchecked container"),
         ).stopped, 0);
         assert!(path.exists());
         let refused = stop_left_with(
             dir.path(), |_| true, |_| Ok(Some(process.clone())), |_| false,
-            |_| panic!("a refused stop must not remove its container"),
         );
         assert_eq!(refused.stopped, 0);
-        assert!(refused.blocks(&json!({})));
+        assert!(refused.blocks(&json!({"boot": "earlier-owner"})));
         assert!(path.exists());
         let container = json!({"runtime": "docker", "name": "synthetic-container"});
-        for found in [None, Some(procinfo::ProcInfo { start_unix_us: Some(43), ..process.clone() })] {
+        for found in [None, Some(process.clone()), Some(procinfo::ProcInfo { start_unix_us: Some(43), ..process.clone() })] {
             record(json!(42), container.clone());
             let result = run(found);
             assert_eq!(result.stopped, 0);
             assert!(result.blocks(&json!({"boot": "earlier-owner"})));
+            assert!(!result.blocks(&json!({"boot": "another-owner"})));
             assert!(path.exists(), "a host pid cannot settle its container");
         }
         record(Value::Null, Value::Null);
         assert_eq!(run(Some(process.clone())).stopped, if cfg!(target_os = "macos") { 0 } else { 1 });
         assert_eq!(path.exists(), cfg!(target_os = "macos"));
         calls.borrow_mut().clear();
-        record(json!(42), container);
+        record(json!(42), Value::Null);
         let result = run(Some(process.clone()));
         assert_eq!(result.stopped, 1);
         assert!(!result.blocks(&json!({})));
-        assert_eq!(*calls.borrow(), ["kill", "container"]);
+        assert_eq!(*calls.borrow(), ["kill"]);
         assert!(!path.exists());
         calls.borrow_mut().clear();
         for found in [None, Some(procinfo::ProcInfo { start_unix_us: Some(43), ..process })] {

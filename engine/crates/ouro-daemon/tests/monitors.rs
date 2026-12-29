@@ -406,7 +406,14 @@ fn process_identity_watch_does_not_start_twice() {
         fn drop(&mut self) {
             let store = ouro_arc::ArcStore::open_bundle(&self.0).unwrap();
             for job in store.list_jobs(None).unwrap() {
-                ouro_sandbox::kill_tree(job.pid, None);
+                let Ok(Some(info)) = ouro_sandbox::inspect_process(job.pid) else {
+                    continue;
+                };
+                let exit = self.0.join("state/jobs").join(&job.job_id).join("exit");
+                if info.matches_start(job.start_time_ns, job.start_unix_us, i64::MAX as u64) == Some(true)
+                    || ouro_sandbox::job_argument_matches(job.pid, &info, &exit).ok().flatten() == Some(true) {
+                    ouro_sandbox::kill_tree(job.pid, None);
+                }
             }
         }
     }
