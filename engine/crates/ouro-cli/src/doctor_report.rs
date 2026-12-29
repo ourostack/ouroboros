@@ -4316,7 +4316,7 @@ for line in sys.stdin:
             {"sense": "sms", "ok": false, "says": "disconnected"},
             {"sense": "phone", "ok": true, "says": "connected"},
         ]);
-        probe_senses(&mut d, "'my agent'", |id| match id {
+        probe_senses(&mut d, &shell_word("my agent"), |id| match id {
             "teams" => Ok(json!({"ok": true, "says": "bot credential refreshed OK"})),
             "mail" => Ok(json!({"ok": true, "says": null})),
             "voice" => Err("404 from an older daemon".into()),

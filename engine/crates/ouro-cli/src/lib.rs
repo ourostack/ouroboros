@@ -7366,13 +7366,14 @@ mod tests {
             .path()
             .join(format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&program, "").unwrap();
-        assert!(runnable(&program, None).contains(&*program.to_string_lossy()));
+        let whole = ouro_core::ouro_cli::program_word(&program);
+        assert_eq!(runnable(&program, None), whole);
         let other = tempfile::tempdir().unwrap();
         std::fs::write(other.path().join(program.file_name().unwrap()), "").unwrap();
         let on_path = |dirs: &[&Path]| Some(std::env::join_paths(dirs).unwrap());
         assert_eq!(runnable(&program, on_path(&[dir.path()])), TOOL_NAME);
         let shadowed = runnable(&program, on_path(&[other.path(), dir.path()]));
-        assert!(shadowed.contains(&*program.to_string_lossy()), "{shadowed}");
+        assert_eq!(shadowed, whole);
     }
 
     #[test]
@@ -7874,6 +7875,7 @@ mod tests {
     #[test]
     fn update_follow_up_keeps_the_selected_repo_and_install_directory() {
         for dir in ["/opt/shared bin", r"C:\Program Files\Ouro"] {
+            let shown = memory_cli::shell_word(dir);
             let args = [
                 "update",
                 "--repo",
@@ -7888,12 +7890,12 @@ mod tests {
             };
             assert_eq!(
                 suggested_install(&p, updater::NOT_INSTALLED, "v2-alpha.20"),
-                format!("ouro-v2 update --repo owner/repo --install-dir '{dir}'")
+                format!("ouro-v2 update --repo owner/repo --install-dir {shown}")
             );
             assert_eq!(
                 update_command(&p, Some("v2-alpha.20")),
                 format!(
-                    "ouro-v2 update --version v2-alpha.20 --repo owner/repo --install-dir '{dir}'"
+                    "ouro-v2 update --version v2-alpha.20 --repo owner/repo --install-dir {shown}"
                 )
             );
         }

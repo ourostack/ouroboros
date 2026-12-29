@@ -1825,12 +1825,7 @@ fn sessions_take_a_hashed_stand_in_under_its_canonical_id() {
 
 /// A bundle's path as a suggested command shows it: Windows paths need quotes.
 fn shown(bundle: &Path) -> String {
-    let path = bundle.display();
-    if cfg!(windows) {
-        format!("'{path}'")
-    } else {
-        path.to_string()
-    }
+    ouro_core::ouro_cli::path_word(bundle)
 }
 
 #[test]

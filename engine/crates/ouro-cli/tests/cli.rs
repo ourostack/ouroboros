@@ -1381,7 +1381,7 @@ fn run_turn_reaches_an_agent_by_name() {
         v["next"][0]["command"],
         format!(
             "ouro-v2 run-turn --bundle {} --session orca-worker --message <next> --json",
-            agent_home.join("aria.ouro").display()
+            ouro_core::ouro_cli::path_word(&agent_home.join("aria.ouro"))
         )
     );
 
@@ -2892,13 +2892,14 @@ fn a_suggested_command_runs_in_every_windows_shell() {
         for shell in shells {
             let version = format!("{} --version", ouro_core::ouro_cli::program_word(&program));
             assert!(paste(shell, &version).contains("ouro-v2"), "{version}");
-            let up = json_of(&call(&[
-                "up",
-                "--synthetic",
-                "--bundle",
-                root.to_str().unwrap(),
-                "--json",
-            ]));
+            let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+                .args(["up", "--synthetic", "--json", "--bundle"])
+                .arg(&root)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let up: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(out.status.success(), "{up}");
             let next: Vec<&str> = up["next"]
                 .as_array()
                 .unwrap()
