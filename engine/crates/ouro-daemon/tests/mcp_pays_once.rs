@@ -1279,6 +1279,124 @@ fn news_a_sub_agent_was_told_is_news_to_its_chat_only_if_it_never_reported() {
     }
 }
 
+/// Its later turns read what the one that was told saved.
+#[test]
+fn an_order_its_chat_knows_of_does_not_hold_up_later_sub_agents() {
+    // The turn that ordered was stopped, and no other answers its message.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let first = on(Answering::new("m1"));
+    orders_in(&shop, &first, "s", "k1", "lamp");
+    drop(first);
+    let second = on(Answering::new("m2"));
+    let shown = orders_in(&shop, &second, "s", "k2", "lamp");
+    says(&shown, true, &["order #1"]);
+    completes(&shop, second);
+    for (message, sub, nth) in [("m3", "s/sub-1", 2), ("m4", "s/sub-2", 3)] {
+        let turn = on(Answering::new(message));
+        let made = orders_in(&shop, &turn, sub, message, "desk");
+        assert_eq!(made.content, format!("ordered #{nth}"));
+        completes(&shop, turn);
+    }
+    // One in its place reads nothing of that.
+    let again = on(Answering::afresh("m1", "f1".into()));
+    let shown = orders_in(&shop, &again, "s", "k5", "lamp");
+    says(&shown, true, &["order #1"]);
+
+    // The turn that was told waited for an approval nobody gave.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    completes(&shop, answered_in_another_chat(&shop));
+    let third = on(Answering::new("m3"));
+    let shown = orders_in(&shop, &third, "s", "k3", "lamp");
+    says(&shown, true, &["was answered since"]);
+    drop(goes_on(&shop, third));
+    for (message, session, nth) in [("m4", "s", 2), ("m5", "s/sub-1", 3)] {
+        let turn = on(Answering::new(message));
+        let made = orders_in(&shop, &turn, session, message, "lamp");
+        assert_eq!(made.content, format!("ordered #{nth}"));
+        completes(&shop, turn);
+    }
+}
+
+/// `m1` in `s` orders a lamp and its sub-agent, still at work, gets the answer.
+fn answered_in_a_sub_agent(shop: &McpClientTools) -> CancelToken {
+    let main = on(Answering::new("m1"));
+    orders_in(shop, &main, "s", "k1", "lamp");
+    main.message().unwrap().starts("s/sub-1");
+    orders_in(shop, &main, "s/sub-1", "k2", "lamp");
+    let made = orders_in(shop, &main, "s/sub-1", "k2", "lamp");
+    says(&made, false, &["ordered #1"]);
+    main
+}
+
+#[test]
+fn a_chat_is_told_what_its_sub_agent_got_until_that_reports() {
+    for later in [false, true] {
+        for reported in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let shop = agent(dir.path(), DROPS, "looks");
+            let main = answered_in_a_sub_agent(&shop);
+            let next = if later {
+                completes(&shop, main.clone());
+                on(Answering::new("m2"))
+            } else {
+                main.clone()
+            };
+            if reported {
+                main.message().unwrap().reported("s/sub-1");
+            }
+            let out = orders_in(&shop, &next, "s", "k3", "lamp");
+            if reported {
+                assert_eq!(out.content, "ordered #2", "{later}");
+            } else {
+                says(&out, true, &["was answered since", "order #1"]);
+                // It got the answer itself.
+                let own = orders_in(&shop, &main, "s/sub-1", "k4", "lamp");
+                assert_eq!(own.content, "ordered #2", "{later}");
+            }
+        }
+    }
+}
+
+/// The sub-agent reported, and the turn that goes on after an approval has that.
+#[test]
+fn a_chat_that_goes_on_after_an_approval_knows_what_its_sub_agent_got() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    let main = answered_in_a_sub_agent(&shop);
+    main.message().unwrap().reported("s/sub-1");
+    let after = goes_on(&shop, main);
+    let shop = agent(dir.path(), DROPS, "looks");
+    let made = orders_in(&shop, &after, "s", "k3", "lamp");
+    assert_eq!(made.content, "ordered #2");
+    completes(&shop, after);
+    let next = on(Answering::afresh("m2", "f2".into()));
+    let made = orders_in(&shop, &next, "s", "k4", "lamp");
+    assert_eq!(made.content, "ordered #3");
+}
+
+#[test]
+fn a_sub_agent_at_work_is_told_whatever_a_later_turn_of_its_chat_learned() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    let first = on(Answering::new("m1"));
+    first.message().unwrap().starts("s/sub-1");
+    orders_in(&shop, &first, "s/sub-1", "k1", "lamp");
+    completes(&shop, first.clone());
+    let kit = on(Answering::new("m9"));
+    orders_in(&shop, &kit, "kit", "k2", "lamp");
+    let made = orders_in(&shop, &kit, "kit", "k2", "lamp");
+    says(&made, false, &["ordered #1"]);
+    completes(&shop, kit);
+    let second = on(Answering::new("m2"));
+    let shown = orders_in(&shop, &second, "s", "k3", "lamp");
+    says(&shown, true, &["was answered since"]);
+    completes(&shop, second);
+    let shown = orders_in(&shop, &first, "s/sub-1", "k4", "lamp");
+    says(&shown, true, &["was answered since", "order #1"]);
+}
+
 /// The turn that was told so may fail, and the one in its place starts with nothing.
 #[test]
 fn news_that_an_order_was_answered_elsewhere_outlives_a_turn_that_fails() {

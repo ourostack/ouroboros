@@ -465,6 +465,13 @@ impl Ending {
         let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
         !(lost.iter()).any(|lost| within(other, lost) && !within(session, lost))
     }
+
+    /// Whether `session` knows by now what `other`, in the same turn, did: every sub-agent that
+    /// `other` is or works for, and `session` doesn't, has reported.
+    pub fn reached(&self, session: &str, other: &str) -> bool {
+        let mut running = self.running().clone().into_iter();
+        !running.any(|of| within(other, &of) && !within(session, &of)) && self.told(session, other)
+    }
 }
 
 /// Whether `session` is `of`, or that of a sub-agent under it.

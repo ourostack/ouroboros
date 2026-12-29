@@ -3439,7 +3439,7 @@ impl McpClientTools {
             {
                 "was answered, so it most likely went through, but the turn or sub-agent that made it was cut short and you may not have seen the answer"
             } else if earlier_call.answered() {
-                "was answered since, in another conversation, so it may have gone through"
+                "was answered since, in another conversation or in a sub-agent, so it may have gone through"
             } else if earlier_call.under_way {
                 "is still waiting for its answer, so it may be going through now"
             } else {
