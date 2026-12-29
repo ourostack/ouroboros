@@ -2894,9 +2894,14 @@ fn parse_client_resp(
                 format!("HTTP {status}: {problem}")
             }
         })?;
-    let text = String::from_utf8_lossy(&bytes);
-    let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
-    Ok((status, value))
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok((status, value)),
+        // A cut-off or empty reply says nothing about what the daemon did, so it's no success.
+        Err(e) if (200..300).contains(&status) => {
+            Err(format!("could not read the daemon's reply: {e}"))
+        }
+        Err(_) => Ok((status, Value::Null)),
+    }
 }
 
 fn expect_200(
