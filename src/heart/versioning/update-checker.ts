@@ -24,7 +24,8 @@ export interface StartUpdateCheckerOptions {
 }
 
 const DEFAULT_INTERVAL_MS = 30 * 60 * 1000 // 30 minutes
-export const CLI_UPDATE_CHECK_TIMEOUT_MS = 3_000
+// 5 s: #4992 2026-12-29, room for a second address after one that never answers (connect-time.ts), where 3 s had none; derived
+export const CLI_UPDATE_CHECK_TIMEOUT_MS = 5_000
 export const DAEMON_UPDATE_CHECK_TIMEOUT_MS = 10_000
 export const CLI_UPDATE_DIST_TAG = "latest"
 export const NPMJS_DIST_TAGS_URL = "https://registry.npmjs.org/-/package/@ouro.bot%2fcli/dist-tags"

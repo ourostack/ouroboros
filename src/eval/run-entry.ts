@@ -8,6 +8,7 @@
  * sandbox never runs on the Butler's host. Model calls and credentials
  * stay on this machine.
  */
+import "../heart/connect-time"
 import fs from "node:fs"
 import path from "node:path"
 import { emitNervesEvent } from "../nerves/runtime"

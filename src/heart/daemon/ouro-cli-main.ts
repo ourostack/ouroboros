@@ -1,7 +1,6 @@
 // The ouro CLI, which ouro-entry.ts loads and runs for every command but the per-tool hook.
 import { ouroCompileCacheDirectory } from "./compile-cache"
 import { emitNervesEvent } from "../../nerves/runtime"
-import "../connect-time"
 import { redactCliArgs } from "./cli-arg-redaction"
 import { runOuroCli } from "./daemon-cli"
 import { gateCommandArgs } from "./cli-gate"
@@ -31,7 +30,9 @@ export function runOuroEntry(args: string[]): void {
   } else if (gate.kind === "preview" || gate.kind === "help") {
     process.stdout.write(`${gate.text}\n`)
   } else {
-    void runOuroCli(gate.args).catch((error) => {
+    // `ouro --version` makes no request and starts lean (lean-startup.test.ts), so it skips this.
+    const ready = gate.args[0] === "--version" ? Promise.resolve() : import("../connect-time")
+    void ready.then(() => runOuroCli(gate.args)).catch((error) => {
       const message = error instanceof Error ? error.message : String(error)
       const code = error instanceof Error ? (error as Error & { code?: unknown }).code : undefined
       process.stderr.write(withCode(message, code))

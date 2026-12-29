@@ -7,6 +7,7 @@
  * Butler's host. Model calls and credentials stay on this
  * machine.
  */
+import "../heart/connect-time"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
