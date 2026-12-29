@@ -5,6 +5,11 @@
 //! ten minutes it goes back to the older build before ([`previous`]) first. A daemon that isn't
 //! running is left alone: someone stopped it, or what runs it starts it again. So is one that
 //! nothing would start again, and one whose process can't be shown to be this agent's.
+//!
+//! A daemon starved of processor time or memory is as silent as a frozen one, so a silent look
+//! also reads what the daemon writes of its own progress ([`progress`]). One whose loops still
+//! turn, and that answered somebody and minded its timers in the last five minutes, is slow: the
+//! count starts again. Only stillness, or a record that can't be read, adds up to a stop.
 
 use crate::ax::{OutcomeBuilder, Postcondition};
 use crate::backup_cli::reply;
@@ -12,6 +17,7 @@ use crate::{ExecResult, TOOL_NAME, failure, previous, read_descriptor, restart_c
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::ControlClient;
 use ouro_daemon::heart::launchd::{self, Runner, Service};
+use ouro_daemon::heart::progress;
 use ouro_daemon::installation::Record;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -27,7 +33,9 @@ const GAP_MS: u64 = 3 * 60_000;
 // once, and the job's, a minute apart, all count.
 const SPACED_MS: u64 = 45_000;
 // 5 min: this lane for #3802 12-26, ten of the scheduler's 30-second rounds
-// (DEFAULT_SCHEDULER_TICK), so a slow round is never a stop; a guess, not measured.
+// (DEFAULT_SCHEDULER_TICK), so a slow round is never a stop; a guess, not measured. Also how long
+// a daemon that moves may answer nobody (ourostack/ouroboros#5106): the look before asked it a
+// question a minute or so ago, and a starved one gets to it late.
 const STUCK_MS: u64 = 5 * 60_000;
 // 10 min: ourostack/ouroboros#3802 ("freezes twice in ten minutes"), Ari 12-26.
 const AGAIN_MS: u64 = 10 * 60_000;
@@ -44,6 +52,9 @@ pub(crate) struct State {
     /// Frozen looks in a row.
     pub silent: u32,
     pub looked_ms: u64,
+    /// How far its record of its progress had come at the last silent look counted.
+    #[serde(default)]
+    pub moves: Option<u64>,
     /// The build the daemon last said it runs.
     pub commit: String,
     /// When it was frozen and restarted, and on which build, for ten minutes.
@@ -74,6 +85,52 @@ pub(crate) struct Look {
     pub ticked_ago: Option<u64>,
     /// Why it didn't answer.
     pub silent: Option<String>,
+    /// What it last wrote of its progress, when it didn't answer.
+    pub progress: Option<Progress>,
+}
+
+/// The daemon's record of its progress, as old as it was once the look was over.
+pub(crate) struct Progress {
+    pub moves: u64,
+    /// `None` when the clock was set back since.
+    pub answered_ago: Option<u64>,
+    /// 0 when it has no timers.
+    pub ticked_ago: Option<u64>,
+}
+
+/// Whether a daemon that didn't answer still gets somewhere, and what says so.
+fn gets_somewhere(progress: Option<&Progress>, before: Option<u64>) -> (bool, String) {
+    let Some(now) = progress else {
+        return (false, "it left no record of its progress".into());
+    };
+    let long = |ago: Option<u64>| ago.is_none_or(|ms| ms > STUCK_MS);
+    let since = |ago: Option<u64>| {
+        ago.map_or("since the clock was set back".into(), |ms| {
+            format!("for {} s", ms / 1000)
+        })
+    };
+    if long(now.answered_ago) {
+        let why = format!("it has answered nobody {}", since(now.answered_ago));
+        return (false, why);
+    }
+    if long(now.ticked_ago) {
+        let why = match now.ticked_ago {
+            Some(ms) => format!("its timers last moved {} s ago", ms / 1000),
+            None => "its timers haven't moved since the clock was set back".into(),
+        };
+        return (false, why);
+    }
+    let answered = now.answered_ago.unwrap_or_default() / 1000;
+    match before.map(|before| now.moves.abs_diff(before)) {
+        Some(0) => (false, "nothing in it moved since the look before".into()),
+        Some(moved) => (
+            true,
+            format!(
+                "its work moved on {moved} times since the look before, and it last answered {answered} s ago"
+            ),
+        ),
+        None => (true, format!("it last answered {answered} s ago")),
+    }
 }
 
 /// What starts a daemon again once it is stopped.
@@ -144,6 +201,7 @@ pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
     state.commit = look.commit.unwrap_or(state.commit);
     let stuck = look.ticked_ago.filter(|ago| *ago > STUCK_MS);
     let stuck = stuck.map(|ago| format!("its timers last moved {} s ago", ago / 1000));
+    let silent = look.silent.is_some();
     let why = look.silent.or(stuck).filter(|_| look.started > 0);
     let started = why.as_ref().map_or(0, |_| look.started);
     // `None` when the clock was set back since.
@@ -165,9 +223,22 @@ pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
         let _ = host.save(&state);
         return None;
     };
-    state.silent += 1;
+    let (mut why, mut slow) = (why, false);
+    if silent {
+        let before = state.moves.filter(|_| state.silent > 0);
+        let (moves, by) = gets_somewhere(look.progress.as_ref(), before);
+        // The first silent look has nothing before it to compare with, so it counts either way.
+        slow = moves && before.is_some();
+        why = format!("{why}; {by}");
+        state.moves = look.progress.map(|now| now.moves);
+    }
+    state.silent = if slow { 1 } else { state.silent + 1 };
     if state.silent < LOOKS {
-        let said = format!("frozen at look {} of {LOOKS}: {why}", state.silent);
+        let said = if slow {
+            format!("slow, not frozen: {why}")
+        } else {
+            format!("frozen at look {} of {LOOKS}: {why}", state.silent)
+        };
         return match host.save(&state) {
             Ok(()) => did(said, false),
             Err(e) => did(format!("{said}; it won't be restarted, because {e}"), true),
@@ -286,7 +357,9 @@ pub(crate) fn command(bundle: &Path, wait: Option<&str>) -> ExecResult {
             out.postcondition = Postcondition {
                 checked: true,
                 holds: Some(true),
-                how: "looked at GET /v1/health and the daemon's process".into(),
+                how:
+                    "looked at GET /v1/health, the daemon's record of its progress and its process"
+                        .into(),
             };
             out.data = Some(json!({"did": did}));
             let text = did.map_or(String::new(), |did| format!("{when} {did}\n"));
@@ -310,6 +383,22 @@ struct Here<'a> {
 }
 
 impl Here<'_> {
+    fn progress(&self, started: u64) -> Option<Progress> {
+        let written = progress::read(self.bundle, started)?;
+        // The look's wait is over by now, and an answer may have come during it.
+        let now = self.now_ms();
+        let ticked = written.ticked_ms;
+        Some(Progress {
+            moves: written.moves,
+            answered_ago: now.checked_sub(written.answered_ms),
+            ticked_ago: if ticked == 0 {
+                Some(0)
+            } else {
+                now.checked_sub(ticked)
+            },
+        })
+    }
+
     fn systemctl(&self, user: bool, unit: &str, args: &[&str]) -> Result<String, String> {
         let scope = if user { "--user" } else { "--system" };
         let mut command = vec![scope, "--no-ask-password"];
@@ -411,6 +500,7 @@ impl Host for Here<'_> {
             // So is a connection it closed. A frozen one says nothing until the time is up.
             Err(why) if crate::still_runs(&desc) => Look {
                 started,
+                progress: self.progress(started),
                 silent: why.contains("timed out").then_some(why),
                 ..Look::default()
             },
@@ -743,13 +833,14 @@ mod tests {
         let world = World::default();
         let said = world.see(vec![silent(7), silent(7), silent(7), silent(7)]);
         assert_eq!(*world.did.borrow(), ["restart 7"]);
-        assert_eq!(said[0].as_deref(), Some("frozen at look 1 of 3: timed out"));
+        let first = "frozen at look 1 of 3: timed out; it left no record of its progress";
+        assert_eq!(said[0].as_deref(), Some(first));
         let restart = said[2].as_deref().unwrap();
         assert_eq!(
             restart,
-            "frozen for 3 looks (timed out); stopped process 1 and a new daemon answers"
+            "frozen for 3 looks (timed out; it left no record of its progress); stopped process 1 and a new daemon answers"
         );
-        assert_eq!(said[3].as_deref(), Some("frozen at look 1 of 3: timed out"));
+        assert_eq!(said[3].as_deref(), Some(first));
     }
 
     #[test]
@@ -1004,6 +1095,16 @@ mod tests {
             serde_json::from_str(&text).unwrap()
         }
 
+        /// What the daemon started at `started` last wrote of itself, by the next look: how often it
+        /// had moved, and how many seconds ago it answered and its timers went round.
+        fn wrote(&self, started: u64, moves: u64, answered_s: i64, ticked_s: i64) {
+            let at = |s: i64| (self.now.get() + 60_000).saturating_add_signed(-s * 1000);
+            let record = json!({"started_at_ms": started, "moves": moves,
+                "answered_ms": at(answered_s), "ticked_ms": at(ticked_s)});
+            let path = self.bundle().join("state/progress.json");
+            std::fs::write(path, record.to_string()).unwrap();
+        }
+
         /// It froze once already on the build tagged `tag`, a minute ago.
         fn froze_on(&self, tag: &str) {
             let commit = previous::fixture::commit(tag);
@@ -1043,6 +1144,97 @@ mod tests {
                 assert_eq!(agent.look(), None, "{reply:?}");
             }
             assert!(agent.ran.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_starved_daemon_that_still_gets_somewhere_is_left_running() {
+        let agent = Agent::new(Some(PLAIN));
+        previous::fixture::install(&agent.bin(), "v2-alpha.47");
+        previous::fixture::install(&agent.bin(), "v2-alpha.48");
+        // One more freeze would put the older build back.
+        agent.froze_on("v2-alpha.48");
+        agent.wrote(7, 10, 40, 40);
+        agent.look();
+        for look in 1..8 {
+            // It misses one look in two, and answers each question after its asker gave up.
+            agent.wrote(7, 10 + look / 2, 90, 200);
+            agent.look();
+        }
+        assert!(agent.ran.borrow().is_empty(), "{:?}", agent.ran.borrow());
+        assert_eq!(previous::fixture::tag(&agent.bin()), "v2-alpha.48");
+        agent.wrote(7, 20, 90, 200);
+        let said = agent.look().unwrap();
+        assert!(!said.failed, "{said:?}");
+        assert!(
+            said.said.starts_with("slow, not frozen: ")
+                && said
+                    .said
+                    .contains("its work moved on 7 times since the look before")
+                && said.said.contains("it last answered 90 s ago"),
+            "{said:?}"
+        );
+        // Then it freezes, and is stopped on the second look without a move.
+        let still = agent.look().unwrap().said;
+        assert!(
+            still.starts_with("frozen at look 2 of 3") && still.contains("nothing in it moved"),
+            "{still}"
+        );
+        let stopped = agent.look().unwrap().said;
+        assert!(
+            stopped.starts_with("frozen for 3 looks") && stopped.contains("nothing in it moved"),
+            "{stopped}"
+        );
+        assert!(agent.ran.borrow()[0].starts_with("kill"));
+    }
+
+    #[test]
+    fn a_daemon_that_moves_without_answering_or_minding_its_timers_is_stopped_in_time() {
+        // Its loops turn, as beside a deadlock or a busy loop, and one of the two is stuck.
+        for (mute, says) in [
+            (true, "it has answered nobody for 301 s"),
+            (false, "its timers last moved 301 s ago"),
+        ] {
+            let agent = Agent::new(Some(PLAIN));
+            for look in 1..=6_i64 {
+                assert!(agent.ran.borrow().is_empty(), "stopped before look {look}");
+                let ago = look * 60 + 1;
+                let (answered, ticked) = if mute { (ago, 1) } else { (1, ago) };
+                agent.wrote(7, u64::try_from(look).unwrap(), answered, ticked);
+                let said = agent.look().unwrap().said;
+                if look == 5 {
+                    assert!(said.starts_with("frozen at look 2 of 3"), "{said}");
+                    assert!(said.contains(says), "{said}");
+                }
+            }
+            assert!(agent.ran.borrow()[0].starts_with("kill"), "{says}");
+        }
+    }
+
+    #[test]
+    fn a_record_that_shows_no_progress_never_puts_off_the_stop() {
+        let none = |_: &Agent, _: u64| ();
+        let garbled = |agent: &Agent, _: u64| {
+            std::fs::write(agent.bundle().join("state/progress.json"), "{\"moves\":").unwrap();
+        };
+        // Left by the daemon before it, and one with times still to come.
+        let anothers = |agent: &Agent, look: u64| agent.wrote(6, look, 1, 1);
+        let ahead = |agent: &Agent, look: u64| agent.wrote(7, look, -3600, 1);
+        let records: [(&dyn Fn(&Agent, u64), &str); 4] = [
+            (&none, "no record of its progress"),
+            (&garbled, "no record of its progress"),
+            (&anothers, "no record of its progress"),
+            (&ahead, "it has answered nobody"),
+        ];
+        for (write, says) in records {
+            let agent = Agent::new(Some(PLAIN));
+            for look in 1..=3 {
+                assert!(agent.ran.borrow().is_empty());
+                write(&agent, look);
+                let said = agent.look().unwrap().said;
+                assert!(look == 1 || said.contains(says), "{said}");
+            }
+            assert!(agent.ran.borrow()[0].starts_with("kill"), "{says}");
         }
     }
 

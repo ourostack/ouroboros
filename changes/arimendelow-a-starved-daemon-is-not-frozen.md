@@ -1,0 +1,1 @@
+On a very busy Mac or Linux machine, the minder no longer stops a daemon that is only slow. When a daemon doesn't answer in time, the minder now reads what the daemon wrote about its own progress: if it's still getting somewhere, it is left running and isn't put back a release. A frozen daemon is still restarted on the third look, and `minder.log` says what each decision went by.
