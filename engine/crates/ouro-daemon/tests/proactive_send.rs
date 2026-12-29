@@ -13,8 +13,8 @@ use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, NullSink,
-    OutboundParams, ReactionParams, RpcError, SenseClient, SenseHandler, code,
+    AttachmentRef, Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams,
+    NullSink, OutboundParams, ReactionParams, RpcError, SenseClient, SenseHandler, code,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -702,7 +702,7 @@ fn rest_reacts_in_its_own_chat_to_the_message_it_names_and_never_sends_text() {
 
 /// A daemon serving the Control API, with an `imessage` plugin connected to its sense host.
 struct World {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     root: PathBuf,
     daemon: Arc<Daemon>,
     model: Arc<SeeingModel>,
@@ -755,7 +755,7 @@ impl World {
         let outbox = Arc::new(Outbox::default());
         let plugin = connect(&host, "imessage", &token, Arc::clone(&outbox));
         Self {
-            _dir: dir,
+            dir,
             root,
             daemon,
             model,
@@ -799,6 +799,16 @@ impl World {
 
     /// Whether the host accepts what `sender` writes, now journaled.
     fn deliver_from(&self, sender: &str, conversation_id: &str, text: &str) -> bool {
+        self.deliver_with(sender, conversation_id, text, Vec::new())
+    }
+
+    fn deliver_with(
+        &self,
+        sender: &str,
+        conversation_id: &str,
+        text: &str,
+        attachments: Vec<AttachmentRef>,
+    ) -> bool {
         let plugin = self.plugin.as_ref().unwrap();
         let ack = plugin
             .send_inbound(&InboundParams {
@@ -809,7 +819,7 @@ impl World {
                 sender_external_id: sender.into(),
                 sent_at: 1_000,
                 content_blocks: vec![ContentBlock::Text { text: text.into() }],
-                attachments: Vec::new(),
+                attachments,
                 transport_meta: Value::Null,
             })
             .unwrap();
