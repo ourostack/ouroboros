@@ -242,7 +242,17 @@ const HANDS_OFF: &str = "You're the one who talks here, and whatever they write 
 /// Whether the turn for `req` hands work off. `hand_off` needs a friend, so a turn with less trust
 /// keeps the few tools it has.
 fn hands_off(req: &TurnRequest) -> bool {
-    HANDS_OFF_IN.contains(&turn_sense(req)) && req.trust >= Trust::Friend
+    // A message that comes back to a chat runs its turn in that chat's session.
+    let sense = match turn_sense(req) {
+        "scheduler" => session_sense(req),
+        sense => sense,
+    };
+    HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend
+}
+
+/// The sense of the chat whose session the turn for `req` runs in.
+fn session_sense(req: &TurnRequest) -> &str {
+    req.session.split(':').next().unwrap_or_default()
 }
 
 /// The `tools` a turn for `req` holds. One in a chat has those that read and those marked for it.
@@ -7334,7 +7344,13 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
-        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
+        let handed_off = InTurn::begin(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            req.trust,
+            Some(key),
+        );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -7928,8 +7944,7 @@ impl Daemon {
             &mut evidence,
         ));
         // The yes can come from anywhere, so the session says which chat goes on.
-        let sense = req.session.split(':').next().unwrap_or_default();
-        let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
+        let in_chat = HANDS_OFF_IN.contains(&session_sense(req)) && req.trust >= Trust::Friend;
         let mut tools = self.tools_with_subagents(
             habit_origin,
             shared,
@@ -8057,7 +8072,13 @@ impl Daemon {
             }
         };
         let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
-        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
+        let handed_off = InTurn::begin(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            req.trust,
+            original_key.as_deref(),
+        );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
