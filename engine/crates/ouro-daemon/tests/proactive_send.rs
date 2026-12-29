@@ -2173,16 +2173,17 @@ fn a_peer_that_changed_its_key_keeps_its_chat_and_its_old_address() {
 }
 
 /// Runs a job that books a table, and answers with what came of the call, but first fails that
-/// answer as often as it is told to.
+/// answer as often as it is told to. The job `last` first cancels its own later runs.
 struct Booker(Arc<AtomicUsize>);
 
 impl ModelExecutor for Booker {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
         let blocks = request.messages.iter().flat_map(|m| &m.content);
-        let came_of_it = blocks
-            .into_iter()
-            .any(|b| matches!(b, Block::ToolResult { .. }))
+        let results = blocks.filter(|b| matches!(b, Block::ToolResult { .. }));
+        let results = results.count();
+        let ends_itself = (request.messages.iter()).any(|m| m.text().contains("Book last"));
+        let came_of_it = results > usize::from(ends_itself)
             || request
                 .messages
                 .last()
@@ -2199,6 +2200,14 @@ impl ModelExecutor for Booker {
             return Err(ModelError::Invalid("no answer today".into()));
         }
         let events = match came_of_it {
+            false if ends_itself && results == 0 => [
+                ModelEvent::Block(Block::tool_use(
+                    "stop-1",
+                    "cancel_scheduled_task",
+                    json!({"id": "last"}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
             true => [
                 ModelEvent::Block(Block::text("Done with the table.")),
                 ModelEvent::Stop(StopReason::EndTurn),
@@ -2417,7 +2426,22 @@ fn a_job_made_beside_a_busy_chat_asks_in_that_chat() {
 fn a_cancelled_job_asks_nothing_more_and_never_goes_on() {
     let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
     let store = world.daemon.arc_store().unwrap();
-    store.cancel_scheduled_task("dinner").unwrap();
+    let tools = ouro_daemon::ScheduleTools::new(store, clock.clone());
+    let ctx = ToolContext {
+        bundle_id: "fixture".into(),
+        session_id: "imessage:ari".into(),
+        trust: Trust::Family,
+        approved: false,
+        subagent_depth: 0,
+        action_key: None,
+    };
+    let call = ToolCall {
+        id: "cancel-1".into(),
+        name: "cancel_scheduled_task".into(),
+        input: json!({"id": "dinner"}),
+    };
+    let done = tools.execute(&call, &ctx);
+    assert!(!done.is_error, "{done:?}");
     let before = world.job_said("dinner");
     scheduler.tick();
     assert_eq!(world.waiting(), 0);
@@ -2426,6 +2450,17 @@ fn a_cancelled_job_asks_nothing_more_and_never_goes_on() {
     clock.advance(16 * 60 * 1000);
     scheduler.tick();
     assert_eq!(world.job_said("dinner"), before);
+}
+
+#[test]
+fn a_job_that_ends_its_own_runs_still_finishes_this_one() {
+    let (world, _, scheduler) = waiting_jobs(&["last"]);
+    let store = world.daemon.arc_store().unwrap();
+    let task = store.get_scheduled_task("last").unwrap().unwrap().body;
+    assert_eq!(task.status, "cancelled");
+    world.ari_says("approve 101");
+    scheduler.tick();
+    assert!(world.job_said("last").contains("Done with the table."));
 }
 
 #[test]
