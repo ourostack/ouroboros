@@ -46,8 +46,11 @@ impl JobProcess {
 
 impl Drop for JobProcess {
     fn drop(&mut self) {
-        if inspect_process(self.0).ok().flatten()
-            .is_some_and(|p| p.start_token == self.1.start_token) {
+        if inspect_process(self.0)
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.start_token == self.1.start_token)
+        {
             kill_tree(self.0, None);
         }
     }
@@ -113,7 +116,9 @@ fn identity_fixture() {
                 .unwrap();
         }
         std::fs::write(dir.join("job-id"), id).unwrap();
-        wait_until(|| std::fs::read_to_string(dir.join("launches")).is_ok_and(|s| s == "started\n"));
+        wait_until(|| {
+            std::fs::read_to_string(dir.join("launches")).is_ok_and(|s| s == "started\n")
+        });
         // A restart is a new process, not a second manager sharing the waiter's global state.
         std::process::exit(0);
     }
@@ -122,7 +127,10 @@ fn identity_fixture() {
         assert!(jobs.reconcile().unwrap().is_empty());
         assert_eq!(jobs.status(&id).unwrap().status, JobStatus::Running);
         assert_eq!(jobs.store().running_job_count().unwrap(), 1);
-        assert_eq!(std::fs::read_to_string(dir.join("launches")).unwrap(), "started\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("launches")).unwrap(),
+            "started\n"
+        );
     } else if mode == "dead" {
         jobs.reconcile().unwrap();
         assert_eq!(jobs.status(&id).unwrap().status, JobStatus::Dead);
@@ -137,7 +145,12 @@ fn identity_fixture() {
 
 #[test]
 fn time_zone_restart_keeps_one_job() {
-    for mode in ["save", "save-legacy", "save-seatbelt", "save-seatbelt-legacy"] {
+    for mode in [
+        "save",
+        "save-legacy",
+        "save-seatbelt",
+        "save-seatbelt-legacy",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         helper(dir.path(), mode, "UTC", "C");
         let job = manager(dir.path()).list().unwrap().remove(0);
@@ -179,7 +192,10 @@ fn legacy_job_rejects_another_process_and_missing_process() {
         })
         .unwrap();
     helper(dir.path(), "dead", "Asia/Tokyo", "fr_FR.UTF-8");
-    assert!(other.try_wait().unwrap().is_none(), "unrelated process was touched");
+    assert!(
+        other.try_wait().unwrap().is_none(),
+        "unrelated process was touched"
+    );
     other.kill().unwrap();
     other.wait().unwrap();
 

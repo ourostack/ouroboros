@@ -118,8 +118,7 @@ fn owner_gone_with(
             let saved = body["owner_start"].as_u64().unwrap_or(0);
             // `started_at_ms` is a wall-clock observation, not start evidence: a clock jump
             // can put a live owner's start after it. Turns' message times prove even less.
-            info.matches_start(saved, body["owner_start_us"].as_u64(), (1 << 53) - 1)
-                == Some(false)
+            info.matches_start(saved, body["owner_start_us"].as_u64(), (1 << 53) - 1) == Some(false)
         }
     }
 }
@@ -1247,7 +1246,9 @@ mod tests {
         let registry = ChildRegistry::for_store(&store);
         let other = Other::start();
         let process = inspect_process(other.pid()).unwrap().unwrap();
-        let live = process.start_unix_us.unwrap_or_else(|| start_token(&process));
+        let live = process
+            .start_unix_us
+            .unwrap_or_else(|| start_token(&process));
         // The pid is alive, but it started at another time: a later process has it.
         let earlier = if live == 1 { 2 } else { 1 };
         put(
@@ -1321,9 +1322,14 @@ mod tests {
         assert!(!owner_gone_with(&body, true, |_| Ok(Some(process.clone()))));
         body["owner_start_us"] = json!(1);
         assert!(owner_gone_with(&body, true, |_| Ok(Some(process.clone()))));
-        assert!(!owner_gone_with(&body, true, |_| Err(std::io::ErrorKind::PermissionDenied.into())));
+        assert!(!owner_gone_with(&body, true, |_| Err(
+            std::io::ErrorKind::PermissionDenied.into()
+        )));
         assert!(owner_gone_with(&body, true, |_| Ok(None)));
-        assert!(owner_gone_with(&body, true, |_| Ok(Some(ProcInfo { zombie: true, ..process.clone() }))));
+        assert!(owner_gone_with(&body, true, |_| Ok(Some(ProcInfo {
+            zombie: true,
+            ..process.clone()
+        }))));
     }
 
     #[cfg(target_os = "macos")]
@@ -1340,7 +1346,9 @@ mod tests {
             body["started_at_ms"] = json!(time);
             body["received_at_ms"] = json!(time);
             assert!(!owner_gone_with(&body, true, |_| Ok(Some(process.clone()))));
-            assert!(!owner_gone_with(&body, false, |_| Ok(Some(process.clone()))));
+            assert!(!owner_gone_with(&body, false, |_| Ok(Some(
+                process.clone()
+            ))));
         }
     }
 }

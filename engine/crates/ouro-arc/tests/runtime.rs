@@ -1304,22 +1304,40 @@ fn process_identity_legacy_jobs_are_read_only_until_writable_migration() {
     let path = s.path().to_path_buf();
     drop(s);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("ALTER TABLE jobs DROP COLUMN start_unix_us").unwrap();
+    db.execute_batch("ALTER TABLE jobs DROP COLUMN start_unix_us")
+        .unwrap();
     let reader = ArcStore::open_for_status(&path).unwrap().unwrap();
-    assert_eq!(reader.get_job("job-legacy").unwrap().unwrap().start_unix_us, None);
+    assert_eq!(
+        reader.get_job("job-legacy").unwrap().unwrap().start_unix_us,
+        None
+    );
     assert_eq!(reader.list_jobs(None).unwrap().len(), 1);
-    let native: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='start_unix_us')",
-        [], |r| r.get(0),
-    ).unwrap();
+    let native: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='start_unix_us')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert!(!native, "status must not migrate");
     drop(reader);
     let migrated = store_in(b.path());
-    assert_eq!(migrated.get_job("job-legacy").unwrap().unwrap().start_unix_us, None);
+    assert_eq!(
+        migrated
+            .get_job("job-legacy")
+            .unwrap()
+            .unwrap()
+            .start_unix_us,
+        None
+    );
     migrated.register_job(&job("job-native", 11)).unwrap();
     drop(migrated);
     assert_eq!(
-        store_in(b.path()).get_job("job-native").unwrap().unwrap().start_unix_us,
+        store_in(b.path())
+            .get_job("job-native")
+            .unwrap()
+            .unwrap()
+            .start_unix_us,
         Some(1_798_500_000_000_011),
     );
 }

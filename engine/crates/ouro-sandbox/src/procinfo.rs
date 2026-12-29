@@ -168,8 +168,14 @@ pub fn job_argument_matches(
     // SAFETY: sysctl writes at most `size` into the live integer, reading the two query integers.
     #[allow(unsafe_code)]
     let asked = unsafe {
-        libc::sysctl(query.as_mut_ptr(), 2, (&mut argmax as *mut libc::c_int).cast(),
-            &mut size, std::ptr::null_mut(), 0)
+        libc::sysctl(
+            query.as_mut_ptr(),
+            2,
+            (&mut argmax as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
     };
     if asked != 0 {
         return Err(std::io::Error::last_os_error());
@@ -183,14 +189,21 @@ pub fn job_argument_matches(
     // SAFETY: the query and buffer are live; sysctl writes no more than the given buffer size.
     #[allow(unsafe_code)]
     let asked = unsafe {
-        libc::sysctl(query.as_mut_ptr(), 3, args.as_mut_ptr().cast(),
-            &mut size, std::ptr::null_mut(), 0)
+        libc::sysctl(
+            query.as_mut_ptr(),
+            3,
+            args.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
     };
     if asked != 0 {
         return Err(std::io::Error::last_os_error());
     }
     let matches = last_mac_argument(args.get(..size).ok_or(std::io::ErrorKind::InvalidData)?)
-        .ok_or(std::io::ErrorKind::InvalidData)? == exit.as_os_str().as_bytes();
+        .ok_or(std::io::ErrorKind::InvalidData)?
+        == exit.as_os_str().as_bytes();
     let after = inspect(pid)?;
     if seen.start_unix_us.is_none() || after.as_ref() != Some(seen) {
         return Ok(None);
@@ -1040,15 +1053,25 @@ mod tests {
             start_unix_us: Some(1_798_500_000_123_456),
             zombie: false,
         };
-        assert_eq!(process.matches_start(0, process.start_unix_us, u64::MAX), Some(true));
+        assert_eq!(
+            process.matches_start(0, process.start_unix_us, u64::MAX),
+            Some(true)
+        );
         assert_eq!(process.matches_start(0, Some(1), u64::MAX), Some(false));
         assert_eq!(process.saved_token(), 0);
         assert_eq!(process.matches_start(0, None, u64::MAX), None);
         assert_eq!(
             process.matches_start(42, None, u64::MAX),
-            if cfg!(target_os = "macos") { None } else { Some(true) },
+            if cfg!(target_os = "macos") {
+                None
+            } else {
+                Some(true)
+            },
         );
-        let unknown = ProcInfo { start_unix_us: None, ..process };
+        let unknown = ProcInfo {
+            start_unix_us: None,
+            ..process
+        };
         assert_eq!(unknown.matches_start(42, Some(42), u64::MAX), None);
     }
 
@@ -1061,11 +1084,18 @@ mod tests {
         };
         let args = pack(3, b"/bin/sh\0\0\0sh\0command\0/job/exit\0PRIVATE=value\0");
         assert_eq!(last_mac_argument(&args), Some(b"/job/exit".as_slice()));
-        for last in [b"/other/exit".as_slice(), b"/job/exit/suffix", b"prefix/job/exit"] {
+        for last in [
+            b"/other/exit".as_slice(),
+            b"/job/exit/suffix",
+            b"prefix/job/exit",
+        ] {
             let mut text = b"/bin/sh\0sh\0/job/exit\0".to_vec();
             text.extend_from_slice(last);
             text.push(0);
-            assert_ne!(last_mac_argument(&pack(3, &text)), Some(b"/job/exit".as_slice()));
+            assert_ne!(
+                last_mac_argument(&pack(3, &text)),
+                Some(b"/job/exit".as_slice())
+            );
         }
         for bytes in [
             vec![],
