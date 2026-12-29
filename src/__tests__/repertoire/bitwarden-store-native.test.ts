@@ -17,10 +17,12 @@ vi.mock("../../repertoire/bw-installer", () => ({
 
 const bwCalls: string[][] = []
 let bwItems: unknown[] = []
+let duringSync = async (): Promise<void> => undefined
 const mockExecFile = vi.fn((_cmd: string, args: string[], _opts: unknown, cb: (error: Error | null, stdout: string, stderr: string) => void) => {
   bwCalls.push(args)
   if (args[0] === "status") cb(null, JSON.stringify({ status: "unlocked" }), "")
   else if (args[0] === "unlock") cb(null, "session-token", "")
+  else if (args[0] === "sync") void duringSync().then(() => cb(null, "", ""))
   else if (args[0] === "list") cb(null, JSON.stringify(bwItems), "")
   else if (args[0] === "get") cb(null, JSON.stringify(bwItems[0]), "")
   else if (args[0] === "delete") cb(null, "", "")
@@ -67,6 +69,7 @@ describe("BitwardenCredentialStore native reads", () => {
     bwCalls.length = 0
     nervesEvents.length = 0
     bwItems = []
+    duringSync = async () => undefined
     vi.unstubAllEnvs()
   })
 
@@ -145,6 +148,54 @@ describe("BitwardenCredentialStore native reads", () => {
     await expect(credentials.delete("new/item")).resolves.toBe(false)
     expect(vault.map((item) => item.name)).toEqual(["providers/github-copilot", "runtime/config"])
     expect(bwCalls).toEqual([])
+  })
+
+  it("combines a write with the password the vault holds then, not the one it read before", async () => {
+    const { reader, vault } = memoryReader(ITEMS)
+    let synced: NativeVaultItem[] | null = null
+    const live = reader.items.getMockImplementation()!
+    reader.items.mockImplementation(async () => synced ??= await live())
+    reader.invalidate.mockImplementation(() => { synced = null })
+    const save = reader.saveLogin.getMockImplementation() as unknown as (...args: unknown[]) => Promise<string>
+    reader.saveLogin.mockImplementation((async (...args: unknown[]) => { synced = null; return save(...args) }) as never)
+    const credentials = store(reader)
+    await credentials.getRawSecret("runtime/config", "password")
+    vault[1] = { ...vault[1]!, login: { password: "saved elsewhere" } }
+
+    await credentials.store("runtime/config", { password: "mine", combine: (held) => `${held} + mine` })
+    await expect(credentials.getRawSecret("runtime/config", "password")).resolves.toBe("saved elsewhere + mine")
+    await credentials.store("new/item", { password: "mine", combine: () => "unused" })
+    await expect(credentials.getRawSecret("new/item", "password")).resolves.toBe("mine")
+
+    const refuseOnce = () => reader.saveLogin.mockImplementationOnce(async () => {
+      vault[1] = { ...vault[1]!, login: { password: "changed again" } }
+      throw new Error("vault update failed: HTTP 400 The client copy of this cipher is out of date.")
+    })
+    refuseOnce()
+    await credentials.store("runtime/config", { password: "mine", combine: (held) => `${held} + mine` })
+    await expect(credentials.getRawSecret("runtime/config", "password")).resolves.toBe("changed again + mine")
+    refuseOnce()
+    await expect(credentials.store("runtime/config", { password: "mine" })).rejects.toThrow("out of date")
+
+    const writes = reader.saveLogin.mock.calls.length
+    const refuse = vi.fn(() => "written anyway").mockImplementationOnce(() => { throw new Error("this record is out of date") })
+    await expect(credentials.store("runtime/config", { password: "mine", combine: refuse })).rejects.toThrow("this record is out of date")
+    expect(reader.saveLogin).toHaveBeenCalledTimes(writes)
+  })
+
+  it("syncs bw before it combines, and ignores what another read cached meanwhile", async () => {
+    const saved = { id: "bw-1", name: "runtime/config", login: { username: "", password: "saved elsewhere + mine" }, notes: null }
+    bwItems = [{ ...saved, login: { password: "older" } }]
+    const credentials = store(null)
+    await credentials.getRawSecret("runtime/config", "password")
+    duringSync = async () => {
+      await credentials.getRawSecret("runtime/config", "password")
+      bwItems = [{ ...saved, login: { password: "saved elsewhere" } }]
+    }
+    const combine = vi.fn((held: string) => { bwItems = [saved]; return `${held} + mine` })
+    await credentials.store("runtime/config", { password: "mine", combine })
+
+    expect(combine.mock.calls).toEqual([["saved elsewhere"]])
   })
 
   it("refuses a native write that did not read back as written", async () => {

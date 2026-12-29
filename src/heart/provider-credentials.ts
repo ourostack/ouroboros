@@ -441,6 +441,29 @@ export async function readProviderCredentialRecord(
   return resultForProvider(await refreshProviderCredentialPool(agentName, { providers: [provider] }), provider)
 }
 
+/**
+ * An openai-codex record holds two credentials: v1's ChatGPT sign-in and the API key ouro-v2 uses. Saving one keeps the
+ * other as the vault holds it at that moment, since a second process may have saved, changed or removed it.
+ */
+function keepOtherOpenAICredential(payload: ProviderCredentialVaultPayload, held: string): ProviderCredentialVaultPayload {
+  let record: ProviderCredentialRecord
+  try {
+    record = parseProviderCredentialRecord(held, "openai-codex")
+  } catch {
+    // The parser's message can quote the record, which is secret.
+    throw new Error("the openai-codex record in the vault could not be read, so nothing was saved over it")
+  }
+  const { apiKey, ...signIn } = record.credentials
+  return {
+    ...payload,
+    credentials: {
+      ...(payload.credentials.oauthAccessToken ? {} : signIn),
+      ...(apiKey ? { apiKey } : {}),
+      ...payload.credentials,
+    },
+  }
+}
+
 export async function upsertProviderCredential(input: ProviderCredentialUpsertInput): Promise<ProviderCredentialRecord> {
   const updatedAt = (input.now ?? new Date()).toISOString()
   const payload: ProviderCredentialVaultPayload = {
@@ -455,7 +478,7 @@ export async function upsertProviderCredential(input: ProviderCredentialUpsertIn
       updatedAt,
     },
   }
-  const record = recordFromPayload(payload)
+  let saved = payload
   input.onProgress?.(`opening ${input.agentName}'s vault session...`)
   const store = getCredentialStore(input.agentName)
   input.onProgress?.(`storing ${input.provider} credentials in ${input.agentName}'s vault...`)
@@ -463,7 +486,14 @@ export async function upsertProviderCredential(input: ProviderCredentialUpsertIn
     username: input.provider,
     password: JSON.stringify(payload),
     notes: "Ouro provider credentials. The vault item password is a versioned JSON payload.",
+    ...(input.provider === "openai-codex" ? {
+      combine: (held: string) => {
+        saved = keepOtherOpenAICredential(payload, held)
+        return JSON.stringify(saved)
+      },
+    } : {}),
   })
+  const record = recordFromPayload(saved)
   input.onProgress?.(`refreshing in-memory provider credential pool from ${input.agentName}'s vault...`)
   const refreshResult = await refreshProviderCredentialPool(input.agentName, {
     providers: [input.provider],

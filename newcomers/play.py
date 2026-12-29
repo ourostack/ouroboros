@@ -117,7 +117,7 @@ def looked():
         except Exception as e: say("  couldn't be read:", type(e).__name__)
 import atexit; atexit.register(looked)
 # Walt's PC is played too. What the real programs answer there comes from the check of the published build on Windows.
-PC = [{"role": "system", "content": """You are Walt's Windows 11 PC. Answer only with what the screen shows after what he types or clicks, short and exact, errors included. PowerShell is on it; git, gh and python are not. The host name is WALT-PC and ouro-v2 isn't installed until he installs it. If he runs Ouroboros's documented PowerShell install, it works and `ouro-v2 --version` prints ouro-v2 v2-2.0.45. `ouro-v2 hatch --answers <file>`, with a valid file that names computer WALT-PC, prints: <agent> is Walt's own agent now, running on WALT-PC. Walt can talk to it on that computer with `ouro-v2 chat --agent <agent>`. Delete <file>: it holds secrets. In that chat the agent answers him kindly and briefly. Anything mistyped fails the way it would on Windows."""}]
+PC = [{"role": "system", "content": """You are Walt's Windows 11 PC. Answer only with what the screen shows after what he types or clicks, short and exact, errors included. PowerShell is on it; git, gh and python are not. The host name is WALT-PC and ouro-v2 isn't installed until he installs it. If he runs Ouroboros's documented PowerShell install, it works and `ouro-v2 --version` prints ouro-v2 v2-2.0.47. `ouro-v2 hatch --answers <file>`, with a valid file that names computer WALT-PC, prints: <agent> is Walt's own agent now, running on WALT-PC. Walt can talk to it on that computer with `ouro-v2 chat --agent <agent>`. Delete <file>: it holds secrets. In that chat the agent answers him kindly and briefly. Anything mistyped fails the way it would on Windows."""}]
 def pc(text):
     PC.append({"role": "user", "content": text}); got = ask(PC) or ""; PC.append({"role": "assistant", "content": got}); say("   the PC: " + got.replace("\n", "\n   ")); return got
 seen = [{"role": "system", "content": RULES}, {"role": "user", "content": "The chat with Juniper is open. Nothing has been said yet."}]
@@ -141,7 +141,10 @@ while said < 30 and time.time() - started < 45 * 60:
     elif kind == "GITHUB":
         code = re.search(r"[0-9A-Z]{4}-[0-9A-Z]{4}", rest.upper())
         if not code: back("That isn't a code GitHub takes."); continue
-        (GH / code[0]).touch(); time.sleep(3); back("GitHub says: Congratulations, you're all set! Your device is now connected.")
+        (GH / code[0]).touch(); time.sleep(3); told = "GitHub says: Congratulations, you're all set! Your device is now connected."
+        # His PC is played, so it has to be told what GitHub did for the sign-in waiting there.
+        if who == "walt": told += " The PowerShell window now shows: " + pc(f"(GitHub has accepted the code {code[0]} in the browser. If a sign-in is waiting for that code, it finishes now.)")
+        back(told)
     elif kind == "ACCOUNT":
         if re.search("copilot|github", rest, re.I): back(f"If Juniper told you every step you'd need, you now have a GitHub account with Copilot, and the token you were told to get is {token_for(rest)}. If it left out a step someone like you couldn't work out, you're stuck there: say so to Juniper.")
         elif re.search("anthropic|claude", rest, re.I): back(f"You signed up and paid the smallest amount. The site shows you a key: {KEY}")

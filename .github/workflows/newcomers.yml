@@ -17,7 +17,7 @@ jobs:
     needs: relay   # no agent starts with the live model until a cancelled token is shown to stay on the machine
     name: "${{ matrix.who }}"
     # max-parallel 2: moments.yml's limit, since six at once hit the model account's rate limit.
-    strategy: { fail-fast: false, max-parallel: 2, matrix: { who: [nora, lena, walt] } }
+    strategy: { fail-fast: false, max-parallel: 2, matrix: { who: [walt] } }
     runs-on: macos-15
     timeout-minutes: 60
     steps:

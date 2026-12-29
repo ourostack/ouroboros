@@ -938,13 +938,14 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
         turn_context(&model.0.lock().unwrap().pop().unwrap())
     };
     let line = "- Pat asked: \"book the boat, then tell Sam\"";
-    // Weeks on it is still there, with no date and no lapse, and only where Family reads.
+    // Weeks on it is still there for the requester, with no date and no lapse.
     clock.advance(40 * 86_400_000);
     ouro_daemon::heart::obligations::sweep(&arc, &root, clock.now_ms());
     let seen = board(OWNER_CHAT, "friend-owner");
     let whole =
         format!("{line}; 0 done, left: book the boat; tell Sam; nothing is set to keep it [");
     assert!(seen.contains(&whole), "{seen}");
+    assert!(!seen.contains("nobody linked"), "{seen}");
     assert_eq!(seen.matches("tell Sam").count(), 2, "{seen}");
     assert!(!board("chat-sam", "friend-sam").contains(line));
 
@@ -964,6 +965,11 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
         )),
         "{seen}"
     );
+    let full = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    assert!(
+        full.contains("1 done, nobody linked: #2 tell Sam;") && !full.contains("#1 book the boat"),
+        "{full}"
+    );
     let last = step(&id, "tell Sam").unwrap();
     assert_eq!(
         (&last["left"], &last["status"]),
@@ -972,6 +978,280 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     assert!(!board(OWNER_CHAT, "friend-owner").contains(line));
     let refused = step(&id, "tell Sam").unwrap_err();
     assert!(refused.contains("has no steps"), "{refused}");
+}
+
+#[test]
+fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let arc = d.arc_store().unwrap();
+    let card = |state: &str| {
+        write(
+            &root,
+            "desk/trips/boat/task.md",
+            &format!(
+                "---\nstatus: processing\n---\n## Steps\n\n\
+                 | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+                 | book | - | - | {state} | receipt-42 |\n\
+                 | tell | book | - | pending | - |\n\
+                 | tell-crew | - | - | pending | - |\n\
+                 ## Other\n| missing | - | - | delivered | unrelated |\n"
+            ),
+        );
+    };
+    card("delivered");
+    let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
+        "words":"book the boat and tell Sam", "keptBy":"trips/boat",
+        "steps":[{"step":"book"}, {"step":"tell"}, {"step":"missing"}]});
+    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
+        .unwrap();
+    let mut watch = json!({"id":"crew", "title":"Check crew", "prompt":"Check trips/boat#tell-crew",
+        "schedule":"once", "status":ouro_arc::TASK_WATCHING, "enabled":true, "one_shot":true});
+    let generation = arc
+        .put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &watch)
+        .unwrap();
+    arc.put_record(
+        ouro_arc::KIND_JOB_MONITORS,
+        "crew",
+        &json!({
+            "job_id":"crew-job", "command":"wait", "cwd":"/", "wake_on":"exit",
+            "expires_at_ms":T1430 + 60 * MIN, "max_wakes":1, "done":false
+        }),
+    )
+    .unwrap();
+    let board = || {
+        clock.advance(1);
+        turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0])
+    };
+    let seen = board();
+    for expected in [
+        "trips/boat#book: delivered",
+        "receipt-42",
+        "check the result, then tick",
+        "trips/boat#tell: pending; nobody",
+        "0 done, nobody linked: #3 missing;",
+        "Check trips/boat#tell-crew",
+    ] {
+        assert!(seen.contains(expected), "missing {expected}: {seen}");
+    }
+    ouro_daemon::heart::obligations::sweep(&arc, &root, T1430);
+    let saved = arc
+        .get_record(ouro_arc::KIND_OBLIGATIONS, "boat")
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.body, ask);
+
+    // The next turn reads the card again. Only a prompt naming this step covers it.
+    card("merged");
+    let task = json!({"id":"sam", "title":"Call Sam", "prompt":"Call Sam\nPromise-Step: boat#2",
+        "schedule":"once", "status":"active", "enabled":true, "one_shot":true,
+        "next_run_ms": T1430 + MIN});
+    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "sam", &task)
+        .unwrap();
+    let seen = board();
+    assert!(seen.contains("trips/boat#book: merged"), "{seen}");
+    assert!(!seen.contains("then tick"), "{seen}");
+    assert!(
+        seen.contains("trips/boat#tell: pending; task sam"),
+        "{seen}"
+    );
+    assert!(!seen.contains("trips/boat#tell: pending; nobody"), "{seen}");
+
+    // Pausing the card suppresses its idle warning, not the watch on this row.
+    write(
+        &root,
+        "desk/trips/boat/task.md",
+        "---\nstatus: paused\n---\n## Steps\n| Step | Depends on | Repo | State | Evidence |\n\
+         |---|---|---|---|---|\n| tell | - | - | pending | - |\n",
+    );
+    watch["prompt"] = json!("Call Sam\nPromise-Step: boat#2");
+    arc.cas_update(ouro_arc::KIND_SCHEDULED_TASKS, "crew", generation, &watch)
+        .unwrap();
+    let seen = board();
+    assert!(
+        seen.lines()
+            .any(|line| line.contains("trips/boat#tell: pending") && line.contains("watch crew")),
+        "{seen}"
+    );
+    assert!(!seen.contains("- on trips/boat"), "{seen}");
+
+    // A step on another card goes by that card, whichever of the two is paused.
+    let table = "## Steps\n| Step | Depends on | Repo | State | Evidence |\n\
+                 |---|---|---|---|---|\n| hire | - | - | pending | - |\n";
+    write(
+        &root,
+        "desk/trips/crew/task.md",
+        &format!("---\nstatus: processing\n---\n{table}"),
+    );
+    let ask = |on: &str, step: &str| {
+        json!({"status":"asked", "origin":{"friendId":"friend-owner"},
+            "words":"hire a crew", "keptBy":on,
+            "steps":[{"step":"hire", "keptBy":format!("{step}#hire")}]})
+    };
+    arc.put_record(
+        ouro_arc::KIND_OBLIGATIONS,
+        "hire",
+        &ask("trips/boat", "trips/crew"),
+    )
+    .unwrap();
+    write(
+        &root,
+        "desk/trips/rest/task.md",
+        &format!("---\nstatus: paused\n---\n{table}"),
+    );
+    arc.put_record(
+        ouro_arc::KIND_OBLIGATIONS,
+        "rest",
+        &ask("trips/crew", "trips/rest"),
+    )
+    .unwrap();
+    let seen = board();
+    assert!(
+        seen.contains("trips/crew#hire: pending; nobody linked"),
+        "{seen}"
+    );
+    assert!(seen.contains("trips/rest#hire: pending"), "{seen}");
+    assert!(
+        !seen.contains("trips/rest#hire: pending; nobody linked"),
+        "{seen}"
+    );
+    for (card, status) in [("crew", "processing"), ("rest", "paused")] {
+        let empty = format!("---\nstatus: {status}\n---\n");
+        write(&root, &format!("desk/trips/{card}/task.md"), &empty);
+    }
+    let seen = board();
+    assert!(seen.contains("paused; nobody linked: #1 hire;"), "{seen}");
+    assert!(seen.contains("0 done, paused: #1 hire;"), "{seen}");
+}
+
+/// On 2026-12-27, 13 of one agent's 30 open promises had a part whose wait was already over. Each
+/// still had something set, so none was listed as having nobody (#4074).
+#[test]
+fn a_part_whose_wait_is_over_says_so_while_a_watch_or_task_is_still_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock);
+    let arc = d.arc_store().unwrap();
+    let parts = [
+        (
+            "fix",
+            "tell them once a/tool#2 is out; waits for a/tool#2 to be released",
+        ),
+        ("resume", "waits for 2026-12-01"),
+        ("answer", "waits for a/tool#3"),
+        ("ship", "merged; waits for a/tool#6 to be released"),
+        ("ask-sam", "waits for Sam's answer about a/tool#3"),
+        ("paint", "waits for a/tool#3"),
+        ("sand", "waits for a/tool#3"),
+    ];
+    let row =
+        |(id, evidence): &(&str, &str)| format!("| {id} | - | - | in progress | {evidence} |\n");
+    write(
+        &root,
+        "desk/trips/boat/task.md",
+        &format!(
+            "---\nstatus: processing\n---\n## Steps\n\n\
+             | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n{}",
+            parts.iter().map(row).collect::<String>()
+        ),
+    );
+    let steps: Vec<_> = parts.iter().map(|(id, _)| json!({"step": id})).collect();
+    let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
+        "words":"fix the boat tool", "keptBy":"trips/boat", "steps":steps});
+    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
+        .unwrap();
+    for (id, step, status) in [
+        ("fix", 1, "active"),
+        ("answer", 3, "running"),
+        ("ship", 4, "active"),
+    ] {
+        let task = json!({"id":format!("see-{id}"), "title":"Look again",
+            "prompt":format!("Look\nPromise-Step: boat#{step}"), "schedule":"once", "status":status,
+            "enabled":true, "one_shot":true, "next_run_ms": T1430 + 1440 * MIN});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, &format!("see-{id}"), &task)
+            .unwrap();
+    }
+    // Jobs handed off: one waits for an answer, one hasn't started.
+    for (id, step, status) in [
+        ("handoff-1", 6, ouro_arc::TASK_WATCHING),
+        ("handoff-2", 7, "active"),
+    ] {
+        let task = json!({"id":id, "title":"Paint", "status":status, "schedule":"once",
+            "prompt":format!("Paint it\nPromise-Step: boat#{step}"), "enabled":true,
+            "one_shot":true, "next_run_ms": T1430 + MIN});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, id, &task)
+            .unwrap();
+    }
+    // What the hourly sweep last heard from GitHub.
+    let happened = |what: &str, ago: u64| json!({"Ok": {"what": what, "at_ms": T1430 - ago * MIN}});
+    let heard = json!({
+        "a/tool#2 to be released": happened("a/tool#2 was released in v3", 2 * 1440),
+        "a/tool#3 to close": happened("a/tool#3 closed", 60),
+        "a/tool#6 to be released": {"Ok": null},
+    });
+    write(&root, "state/waits.json", &heard.to_string());
+
+    let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    let part = |id: &str| {
+        let line = seen
+            .lines()
+            .find(|l| l.contains(&format!("trips/boat#{id}: ")));
+        line.unwrap_or_else(|| panic!("no {id}: {seen}"))
+            .to_string()
+    };
+    let over = "in progress; what this waited for has happened: ";
+    let fix = part("fix");
+    assert!(
+        fix.contains(&format!("{over}a/tool#2 was released in v3 2d ago")),
+        "{fix}"
+    );
+    assert!(fix.contains("; still set: task see-fix"), "{fix}");
+    let resume = part("resume");
+    assert!(
+        resume.contains(&format!("{over}2026-12-01 has begun")),
+        "{resume}"
+    );
+    let answer = part("answer");
+    assert!(
+        answer.contains(&format!("{over}a/tool#3 closed 1h ago")),
+        "{answer}"
+    );
+    // Its task is already at work, so the board doesn't ask for the same work again.
+    assert!(
+        answer.contains(". On it: task see-answer. Check"),
+        "{answer}"
+    );
+    assert!(!answer.contains("still set"), "{answer}");
+    for (id, job) in [("paint", "handoff-1"), ("sand", "handoff-2")] {
+        let line = part(id);
+        assert!(
+            line.contains(&format!(". On it: job {job}. Check")),
+            "{line}"
+        );
+        assert!(!line.contains("update the row"), "{line}");
+    }
+    // Merged, but the release that holds it isn't out.
+    let ship = part("ship");
+    assert!(!ship.contains("has happened"), "{ship}");
+    assert!(!ship.contains("not checked yet"), "{ship}");
+    assert!(
+        ship.contains("; waits for a/tool#6 to be released"),
+        "{ship}"
+    );
+    assert!(ship.contains("in progress; task see-ship"), "{ship}");
+    // Only the agent can judge this one.
+    let sam = part("ask-sam");
+    assert!(sam.contains("in progress; nobody linked"), "{sam}");
+    assert!(
+        sam.contains("; only you can tell whether its wait is over"),
+        "{sam}"
+    );
+    // It only shows.
+    let saved = arc.get_record(ouro_arc::KIND_OBLIGATIONS, "boat");
+    assert_eq!(saved.unwrap().unwrap().body, ask);
 }
 
 /// Finished work was closed as kept while the person had never heard. A close names the message that
@@ -1971,10 +2251,20 @@ fn peek_shows_a_chats_recent_sends_and_who_sent_them() {
 
 /// Runs one tool call in `session` with Family trust and returns its result.
 fn call(d: &Daemon, session: &str, tool: &str, input: serde_json::Value) -> serde_json::Value {
+    call_as(d, session, Trust::Family, tool, input)
+}
+
+fn call_as(
+    d: &Daemon,
+    session: &str,
+    trust: Trust,
+    tool: &str,
+    input: serde_json::Value,
+) -> serde_json::Value {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let model = Recording(Mutex::new(Vec::new()));
     let mut req = TurnRequest::new(session, &format!("/tool {tool} {input}"));
-    req.trust = Trust::Family;
+    req.trust = trust;
     req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, Ordering::SeqCst)));
     d.run_turn(&req, &model).unwrap();
     let seen = model.0.lock().unwrap();
@@ -1989,6 +2279,130 @@ fn call(d: &Daemon, session: &str, tool: &str, input: serde_json::Value) -> serd
         })
         .unwrap();
     serde_json::from_str(&content).unwrap_or(serde_json::Value::String(content))
+}
+
+#[test]
+fn a_family_request_with_only_a_short_title_never_guesses_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let sender = "a2a:peer";
+    let mut ask = json!({
+        "step":"Hand off the large Copilot session",
+        "why":"It is difficult to resume",
+        "evidence":"The peer gave only part of the title.",
+        "target_session":{"title":"Orchard pl...", "session_id":" ", "last_activity":null}
+    });
+    let leave = |d: &Daemon, input| call_as(d, sender, Trust::Friend, "family_request", input);
+    let first = leave(&Daemon::open(&root).unwrap(), ask.clone());
+    let id = first["id"].as_str().unwrap();
+    let missing = json!(["session_id", "machine", "last_activity"]);
+    assert_eq!(first["missing_target_fields"], missing);
+    assert!(!first.to_string().contains("Orchard"));
+
+    let d = Daemon::open(&root).unwrap();
+    let check = json!({"id":id});
+    let board = turn_context(&asked(&d, "owner", Trust::Family, "What's waiting?")[0]);
+    assert!(board.contains(id) && !board.contains("Orchard"), "{board}");
+    let review = call(&d, "owner", "family_request", check.clone());
+    assert_eq!(review["missing_target_fields"], missing);
+    assert_eq!(review["untrusted_request"]["session"], sender);
+    let target = &review["untrusted_request"]["target_session"];
+    assert_eq!(target["title"], "Orchard pl...");
+    for key in ["session_id", "machine", "last_activity"] {
+        assert!(target[key].is_null(), "{review}");
+    }
+    ask["evidence"] = json!("The same peer repeated the title.");
+    let retry = leave(&d, ask.clone());
+    assert_eq!(retry["id"], id);
+    assert_eq!(retry["missing_target_fields"], missing);
+    ask["target_session"]["title"] = json!("Library bu...");
+    assert!(leave(&d, ask).as_str().unwrap().contains("distinct step"));
+    let other = call_as(&d, "a2a:other", Trust::Friend, "family_request", check);
+    assert!(other.is_string() && !other.to_string().contains("Orchard"));
+    assert_eq!(
+        call(&d, "owner", "family_request", json!({}))["pending"],
+        json!([id])
+    );
+}
+
+#[test]
+fn a_family_request_shows_only_reported_session_details_to_the_reviewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::open(bundle(dir.path())).unwrap();
+    let leave = |target| {
+        call_as(
+            &d,
+            "a2a:peer",
+            Trust::Friend,
+            "family_request",
+            json!({
+                "step":"Check the handoff", "why":"Session too large", "evidence":"Peer report",
+                "target_session":target
+            }),
+        )
+    };
+    for bad in [
+        json!("not an object"),
+        json!({"trust":"family"}),
+        json!({"machine":true}),
+        json!({"session_id":"Bearer synthetic-secret"}),
+        json!({"last_activity":"yesterday"}),
+    ] {
+        assert!(leave(bad).is_string());
+    }
+    let target = json!({"session_id":"synthetic-42","machine":"test-laptop","last_activity":"2026-12-27T08:15:00Z"});
+    let receipt = leave(target.clone());
+    assert_eq!(receipt["missing_target_fields"], json!([]));
+    assert!(!receipt.to_string().contains("synthetic-42"));
+    let check = json!({"id":receipt["id"]});
+    let review = call(&d, "owner", "family_request", check.clone());
+    let seen = &review["untrusted_request"]["target_session"];
+    for key in ["session_id", "machine", "last_activity"] {
+        assert_eq!(seen[key], target[key]);
+    }
+    assert_eq!(review["missing_target_fields"], json!([]));
+    let changed = json!({"id":receipt["id"], "status":"done", "target_session":target});
+    assert!(call(&d, "owner", "family_request", changed).is_string());
+    assert_eq!(
+        call(&d, "owner", "family_request", check)["status"],
+        "pending"
+    );
+    let done = json!({"id":receipt["id"], "status":"done"});
+    assert_eq!(call(&d, "owner", "family_request", done)["status"], "done");
+    for conflicting in [
+        json!({"session_id":"synthetic-99", "machine":"test-laptop"}),
+        json!({"session_id":"synthetic-42", "machine":"other-laptop"}),
+        json!({"title":"A different session"}),
+    ] {
+        let answer = leave(conflicting);
+        assert!(
+            answer.as_str().unwrap().contains("distinct step"),
+            "{answer}"
+        );
+        assert!(!answer.to_string().contains("synthetic-42"));
+    }
+    assert_eq!(leave(target)["status"], "done");
+
+    let partial = call_as(
+        &d,
+        "a2a:another",
+        Trust::Friend,
+        "family_request",
+        json!({
+            "step":"Find the stalled session", "why":"It went quiet", "evidence":"Peer report",
+            "target_session":{"title":"Bearer synthetic-secret","machine":" test-host "}
+        }),
+    );
+    assert_eq!(
+        partial["missing_target_fields"],
+        json!(["session_id", "last_activity"])
+    );
+    let review = call(&d, "owner", "family_request", json!({"id":partial["id"]}));
+    assert_eq!(
+        review["untrusted_request"]["target_session"]["machine"],
+        "test-host"
+    );
+    assert!(!review.to_string().contains("synthetic-secret"));
 }
 
 #[test]

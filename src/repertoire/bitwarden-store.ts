@@ -10,7 +10,7 @@
 import { execFile as execFileCb } from "node:child_process"
 import * as fs from "node:fs"
 import * as path from "node:path"
-import type { CredentialMeta, CredentialStore } from "./credential-access"
+import type { CredentialMeta, CredentialStore, CredentialWrite } from "./credential-access"
 import { emitNervesEvent } from "../nerves/runtime"
 import { bwCommand, ensureBwCli, isBundledBw, isBwMissingModuleError, markBundledBwBroken } from "./bw-installer"
 import { NativeVaultReader, NativeVaultUnsupportedError, sharedNativeVaultReader } from "./bitwarden-native"
@@ -629,6 +629,11 @@ function defaultNativeReader(serverUrl: string, email: string, masterPassword: s
 // BitwardenCredentialStore
 // ---------------------------------------------------------------------------
 
+function passwordToSave(data: CredentialWrite, existing: BwLoginItem | null | undefined): string {
+  const held = existing?.login?.password
+  return held && data.combine ? data.combine(held) : data.password
+}
+
 export class BitwardenCredentialStore implements CredentialStore {
   private readonly serverUrl: string
   private readonly email: string
@@ -1169,7 +1174,7 @@ export class BitwardenCredentialStore implements CredentialStore {
 
   async store(
     domain: string,
-    data: { username?: string; password: string; notes?: string; website?: string },
+    data: CredentialWrite,
   ): Promise<void> {
     emitNervesEvent({
       event: "repertoire.bw_credential_store_start",
@@ -1179,17 +1184,21 @@ export class BitwardenCredentialStore implements CredentialStore {
     })
 
     if (!(await this.storeNatively(domain, data))) await this.withSessionRetry(async (session) => {
+      // bw reads its own copy of the vault, which misses what another machine saved since its last sync.
+      if (data.combine) await this.execBw(["sync"], session)
+      // After the sync: a read already running could fill the cache with the older copy meanwhile.
       if (shouldUseStructuredItemLookup(domain)) {
         this.structuredItemCache = null
       }
       const existing = await this.findItemByDomain(domain, session)
+      const password = passwordToSave(data, existing)
       const item = {
         ...(existing ?? {}),
         type: 1, // Login type
         name: domain,
         login: {
           username: data.username ?? "",
-          password: data.password,
+          password,
           uris: !data.website && existing?.login?.uris || [{ uri: data.website ?? `https://${domain}` }],
         },
         notes: data.notes ?? null,
@@ -1209,7 +1218,7 @@ export class BitwardenCredentialStore implements CredentialStore {
           ? await this.findItemById(savedItemId, session)
           : await this.findItemByDomain(domain, session)
       }
-      this.assertStoredCredentialMatches(domain, data, savedItem)
+      this.assertStoredCredentialMatches(domain, { ...data, password }, savedItem)
     })
     this.structuredItemCache = null
     this.nativeReader?.invalidate()
@@ -1299,18 +1308,26 @@ export class BitwardenCredentialStore implements CredentialStore {
    * Write one credential through the native client, reading it back to verify. False when this
    * vault goes through bw instead (no native client, or one that does not support this vault).
    */
-  private async storeNatively(domain: string, data: { username?: string; password: string; notes?: string; website?: string }): Promise<boolean> {
-    return this.withNativeClient(async (client) => {
+  private async storeNatively(domain: string, data: CredentialWrite): Promise<boolean> {
+    const write = async (client: NonNullable<BitwardenCredentialStore["nativeReader"]>, again: boolean): Promise<true> => {
       client.invalidate()
       const existing = (await client.items()).find((item) => item.name === domain)
-      await client.saveLogin(
-        { name: domain, username: data.username ?? "", password: data.password, notes: data.notes ?? null, ...(existing && !data.website ? {} : { uri: data.website ?? `https://${domain}` }) },
-        existing?.id,
-      )
+      const password = passwordToSave(data, existing)
+      try {
+        await client.saveLogin(
+          { name: domain, username: data.username ?? "", password, notes: data.notes ?? null, ...(existing && !data.website ? {} : { uri: data.website ?? `https://${domain}` }) },
+          existing?.id,
+        )
+      } catch (error) {
+        // The item changed between the read and the save, so the server refused it. Combine with what it holds now.
+        if (!again || !/out of date/i.test(String(error))) throw error
+        return write(client, false)
+      }
       const saved = (await client.items()).find((item) => item.name === domain) ?? null
-      this.assertStoredCredentialMatches(domain, data, saved)
+      this.assertStoredCredentialMatches(domain, { ...data, password }, saved)
       return true
-    }, false)
+    }
+    return this.withNativeClient((client) => write(client, data.combine !== undefined), false)
   }
 
   /** Trash one credential through the native client: the item it trashed, false when there was none, null for bw. */

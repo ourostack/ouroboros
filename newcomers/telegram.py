@@ -74,7 +74,7 @@ class Telegram:
                     for c in chunks: s.wfile.write(c); s.wfile.flush()
                 wrong = lambda code, kind, why: answer(code, "application/json", [json.dumps({"type": "error", "error": {"type": kind, "message": why}}).encode()])
                 if (s.headers.get("x-api-key") or "") != anthropic["key"]: return wrong(401, "authentication_error", "invalid x-api-key")
-                if s.path.startswith("/v1/models"): return answer(200, "application/json", [json.dumps({"data": [{"type": "model", "id": anthropic["model"]}], "has_more": False}).encode()])
+                if s.path.startswith("/v1/models"): return answer(200, "application/json", [json.dumps({"data": [{"type": "model", "id": m} for m in (anthropic["model"], anthropic["model"].replace(".", "-"))], "has_more": False}).encode()])
                 if not s.path.startswith("/v1/messages"): return wrong(404, "not_found_error", "not found")
                 key, api = anthropic["bearer"](); b = json.loads(raw); b["model"] = anthropic["model"]
                 heads = {**anthropic["headers"], "authorization": f"Bearer {key}", "anthropic-version": s.headers.get("anthropic-version") or "2023-06-01"}
