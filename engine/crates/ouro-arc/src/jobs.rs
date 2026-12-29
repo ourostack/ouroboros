@@ -369,6 +369,12 @@ pub struct JobMonitor {
     /// Times the command was started again after its process vanished, since it last ran well.
     #[serde(default)]
     pub relaunches: u32,
+    /// Times in a row the command couldn't be started again.
+    #[serde(default)]
+    pub failed_starts: u32,
+    /// When the next try is due after one that couldn't start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_start_ms: Option<u64>,
     /// When a command started again was first seen running. Unset once it has run well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_since_ms: Option<u64>,

@@ -9,7 +9,9 @@ use ouro_core::{
     CancelToken, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, StopReason, Trust,
 };
-use ouro_daemon::heart::monitors::{MAX_RELAUNCHES, RAN_WELL_MS, scan};
+use ouro_daemon::heart::monitors::{
+    MAX_FAILED_STARTS, MAX_RELAUNCHES, RAN_WELL_MS, START_AGAIN_MS, scan,
+};
 use ouro_daemon::heart::scheduler::run_habit_now_on_daemon;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::turn_context_of;
@@ -231,9 +233,7 @@ fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss(
         let pid = w.job(&id).pid;
         w.tune(&id, "paused");
         assert_eq!(w.job(&id).status, JobStatus::Killed);
-        assert!(wait_for(
-            || ouro_sandbox::inspect_process(pid).is_none_or(|p| p.zombie)
-        ));
+        assert!(wait_for(|| !ouro_sandbox::is_alive(pid)));
         return;
     }
     let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1541,6 +1541,107 @@ fn a_vanished_job_is_started_again_then_reported_crashed() {
             .unwrap()
             .contains("vanished and could not be started again after 3 tries")
     );
+}
+
+/// A Mac out of process slots couldn't start `ps`, so every running watch was called dead and some
+/// were started twice. Here `ps` can't be found.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_running_watch_is_kept_when_no_process_can_be_started_to_look_at_it() {
+    const NO_PS: &str = "OURO_TEST_NO_PS";
+    if std::env::var_os(NO_PS).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(NO_PS, "1")
+            .env("PATH", "/nonexistent")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let w = world();
+    let when = json!({"wake_on": "line", "match": "^READY", "max_wakes": 2});
+    let command = "until [ -e go ]; do /bin/sleep 0.1; done; echo READY; exec /bin/sleep 60";
+    let id = w.monitor(command, when).unwrap();
+    let job_id = w.record(&id).job_id;
+    assert!(w.scheduler.tick().monitors_fired.is_empty());
+    let jobs = w.daemon.job_manager().unwrap();
+    assert!(jobs.reconcile().unwrap().is_empty());
+    let watch = w.record(&id);
+    assert_eq!((&watch.job_id, watch.relaunches), (&job_id, 0));
+    assert_eq!(w.job(&id).status, JobStatus::Running);
+
+    w.touch("go");
+    w.wait_output(&id, "READY");
+    assert_eq!(w.scheduler.tick().monitors_fired, [id]);
+    jobs.kill(&job_id).unwrap();
+}
+
+/// The first start that failed ended the watch, though the shortage behind it soon passed.
+#[test]
+fn a_command_that_cannot_be_started_again_now_is_tried_again_later() {
+    for paused in [false, true] {
+        let w = world();
+        let (home, away) = (w.root.join("work"), w.root.join("moved"));
+        std::fs::create_dir(&home).unwrap();
+        let when = json!({"wake_on": "exit", "expires_in_minutes": 1_440, "cwd": "work"});
+        let Some(id) = w.monitor("sleep 600", when) else {
+            return;
+        };
+        let lost = w.job(&id).job_id;
+        if paused {
+            w.tune(&id, "paused");
+            w.tune(&id, "active");
+        } else {
+            w.daemon.job_manager().unwrap().kill(&lost).unwrap();
+            let job = w.arc().get_job(&lost).unwrap().unwrap();
+            w.arc()
+                .set_job_status(&lost, job.generation, JobStatus::Dead, None)
+                .unwrap();
+        }
+        // Nothing can start in a folder that isn't there.
+        std::fs::rename(&home, &away).unwrap();
+        for _ in 0..3 {
+            assert!(w.scheduler.tick().monitors_fired.is_empty());
+        }
+        let waiting = w.record(&id);
+        assert_eq!((&waiting.job_id, waiting.failed_starts), (&lost, 1));
+        assert_eq!(waiting.ended, None);
+
+        std::fs::rename(&away, &home).unwrap();
+        w.clock.advance(START_AGAIN_MS);
+        assert!(w.scheduler.tick().monitors_fired.is_empty());
+        let again = w.record(&id);
+        assert_ne!(again.job_id, lost);
+        assert_eq!((again.failed_starts, again.next_start_ms), (0, None));
+        assert_eq!(w.job(&id).status, JobStatus::Running);
+        w.daemon.job_manager().unwrap().kill(&again.job_id).unwrap();
+    }
+}
+
+#[test]
+fn a_command_that_can_never_be_started_again_is_told_in_the_end() {
+    let w = world();
+    let work = w.root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    let when = json!({"wake_on": "exit", "expires_in_minutes": 1_440, "cwd": "work"});
+    let Some(id) = w.monitor("sleep 600", when) else {
+        return;
+    };
+    let job_id = w.job(&id).job_id;
+    w.daemon.job_manager().unwrap().kill(&job_id).unwrap();
+    let job = w.arc().get_job(&job_id).unwrap().unwrap();
+    w.arc()
+        .set_job_status(&job_id, job.generation, JobStatus::Dead, None)
+        .unwrap();
+    std::fs::remove_dir(&work).unwrap();
+    for _ in 1..MAX_FAILED_STARTS {
+        assert!(w.scheduler.tick().monitors_fired.is_empty());
+        w.clock.advance(START_AGAIN_MS);
+    }
+    assert_eq!(w.scheduler.tick().monitors_fired, [id]);
+    let told = w.model.all().pop().unwrap();
+    assert!(told.contains("starting it again failed 60 times"), "{told}");
 }
 
 /// A shutdown signals every process, and the job's shell may still write its command's end down.

@@ -14,7 +14,8 @@
 //! without exiting (a reboot), or a standing watch whose command was killed outright (as macOS does
 //! when memory runs out), is started again, up to [`MAX_RELAUNCHES`] times, and after that
 //! the agent hears it crashed: the same command, which already passed the turn's hooks and
-//! policy when it was first started, run again under the policy alone. A job the agent or a
+//! policy when it was first started, run again under the policy alone. When it can't be started
+//! right now, it is tried again every [`START_AGAIN_MS`], up to [`MAX_FAILED_STARTS`] times. A job the agent or a
 //! person killed through its job tools ends its monitor quietly. A wake whose turn failed, or was
 //! cut off by a restart, runs again, up to [`MAX_WAKE_ATTEMPTS`] times. While the daemon is
 //! paused, only the jobs of cancelled or explicitly paused monitors are seen to.
@@ -49,6 +50,12 @@ pub const MAX_RELAUNCHES: u32 = 3;
 /// new loss, with all its tries.
 // 30 min: agent slugger-mini 2026-12-28, ouroboros#4406's watch ran 1 to 4 hours between losses; guess
 pub const RAN_WELL_MS: u64 = 30 * 60_000;
+/// How long after a command couldn't be started again the next try is made.
+// 1 min: agent slugger-mini 2026-12-29, ouroboros#4762, a Mac out of process slots needs no more load; guess
+pub const START_AGAIN_MS: u64 = 60_000;
+/// Times in a row a command can fail to start before the agent hears it crashed.
+// 60 (an hour): agent slugger-mini 2026-12-29, ouroboros#4762, outlasts a shortage, and a folder that's gone is still told; guess
+pub const MAX_FAILED_STARTS: u32 = 60;
 /// Most log bytes read per monitor per scan; a faster job is read on over the next scans.
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 /// A line longer than this with no newline yet is read as it stands.
@@ -177,6 +184,8 @@ fn step(
             task.next_run_ms = Some(now_ms.saturating_add(60_000 * u64::from(wake.attempts)));
         } else if woke && let Some(wake) = monitor.wake.take() {
             if wake.last {
+                // Its job may not have been stopped when it woke.
+                end_job(jobs, &monitor.job_id)?;
                 monitor.done = true;
             } else {
                 task.status = TASK_WATCHING.into();
@@ -414,8 +423,10 @@ fn follow_job(
     }
     match job.as_ref().map(|j| (j.status, j.exit_code)) {
         Some((JobStatus::Running, _)) if now_ms >= monitor.expires_at_ms => {
-            let _ = jobs.kill(&monitor.job_id);
-            monitor.ended = end("expired", None);
+            // One that couldn't be stopped is tried again next scan.
+            if end_job(jobs, &monitor.job_id).is_ok() {
+                monitor.ended = end("expired", None);
+            }
         }
         Some((JobStatus::Running, _)) => {}
         Some((JobStatus::Exited, code)) if !(restarted || killed) => {
@@ -424,12 +435,21 @@ fn follow_job(
         Some((JobStatus::Killed, _)) if !resume => monitor.ended = end("stopped", None),
         _ if resume && now_ms >= monitor.expires_at_ms => monitor.ended = end("expired", None),
         Some((JobStatus::Exited | JobStatus::Dead | JobStatus::Killed, _)) | None => {
-            let relaunched = ((resume || monitor.relaunches < MAX_RELAUNCHES)
-                && now_ms < monitor.expires_at_ms)
-                .then(|| relaunch(daemon, monitor, task))
-                .flatten();
-            match relaunched {
-                Some(job_id) => {
+            let expired = now_ms >= monitor.expires_at_ms;
+            if !expired && monitor.next_start_ms.is_some_and(|at| now_ms < at) {
+                monitor.resume_job = resume;
+                return caught_up;
+            }
+            let started = if !expired && (resume || monitor.relaunches < MAX_RELAUNCHES) {
+                relaunch(daemon, monitor, task)
+            } else {
+                Err(NotStarted::ForGood)
+            };
+            if matches!(started, Err(NotStarted::Now(_))) {
+                monitor.failed_starts += 1;
+            }
+            match started {
+                Ok(job_id) => {
                     let event = if resume {
                         TelemetryEvent::new("scheduler", "monitor_resumed", Level::Info, now_ms)
                             .attr("previous_job_id", monitor.job_id.as_str())
@@ -448,19 +468,48 @@ fn follow_job(
                         monitor.relaunches += 1;
                     }
                     monitor.running_since_ms = None;
+                    monitor.failed_starts = 0;
+                    monitor.next_start_ms = None;
                 }
-                None if resume => monitor.ended = end("resume_failed", None),
-                None if killed => monitor.ended = end("exited", Some(128 + 9)),
-                None => monitor.ended = end("crashed", None),
+                Err(NotStarted::Now(why)) if monitor.failed_starts < MAX_FAILED_STARTS => {
+                    monitor.resume_job = resume;
+                    monitor.next_start_ms = Some(now_ms + START_AGAIN_MS);
+                    daemon.telemetry_sink().emit(
+                        TelemetryEvent::new(
+                            "scheduler",
+                            "monitor_not_started",
+                            Level::Warn,
+                            now_ms,
+                        )
+                        .attr("task_id", task.id.as_str())
+                        .attr("tries", monitor.failed_starts)
+                        .attr("error", why),
+                    );
+                }
+                Err(_) if resume => monitor.ended = end("resume_failed", None),
+                Err(_) if killed => monitor.ended = end("exited", Some(128 + 9)),
+                Err(_) => monitor.ended = end("crashed", None),
             }
         }
     }
     caught_up
 }
 
+/// Why a command wasn't started again.
+enum NotStarted {
+    /// The policy won't have it, its tries are used up, or it expired.
+    ForGood,
+    /// It couldn't be started this time.
+    Now(String),
+}
+
 /// Starts the monitor's command again as a background job through the `shell` tool, with the
 /// task's trust, returning the new job's id.
-fn relaunch(daemon: &Daemon, monitor: &JobMonitor, task: &ScheduledTask) -> Option<String> {
+fn relaunch(
+    daemon: &Daemon,
+    monitor: &JobMonitor,
+    task: &ScheduledTask,
+) -> Result<String, NotStarted> {
     let call = ToolCall {
         id: format!("monitor-relaunch-{}", random_hex(&OsRng, 4)),
         name: "shell".into(),
@@ -472,9 +521,22 @@ fn relaunch(daemon: &Daemon, monitor: &JobMonitor, task: &ScheduledTask) -> Opti
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("scheduled:{}", task.id));
     let trust = crate::heart::scheduler::resolve_task_trust(task);
-    let outcome = daemon.run_tool_unattended(&session, trust, &call).ok()?;
-    let body: Value = serde_json::from_str(&outcome.content).ok()?;
-    body.get("job_id")?.as_str().map(str::to_string)
+    let now = |e: crate::DaemonError| NotStarted::Now(e.to_string());
+    if daemon
+        .refuses_unattended(trust, &call)
+        .map_err(now)?
+        .is_some()
+    {
+        return Err(NotStarted::ForGood);
+    }
+    let said = daemon
+        .run_tool_unattended(&session, trust, &call)
+        .map_err(now)?
+        .content;
+    serde_json::from_str::<Value>(&said)
+        .ok()
+        .and_then(|body| Some(body.get("job_id")?.as_str()?.to_string()))
+        .ok_or_else(|| NotStarted::Now(daemon.redactor().redact(&said)))
 }
 
 /// Reads the whole lines written to `log` since the last scan (all of it once its writer is no
@@ -935,6 +997,11 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         "expired" => "it expired, so it was stopped before its condition held".to_string(),
         "resume_failed" => "its command couldn't restart unattended on resume; check the command and permissions before setting a new watch".into(),
         // `crashed`: a job stopped by hand never wakes.
+        _ if monitor.failed_starts > 0 => format!(
+            "its process vanished, and starting it again failed {} times in a row, a minute apart; \
+             run it once with `shell` to see why",
+            monitor.failed_starts
+        ),
         _ => format!(
             "its process vanished and could not be started again after {} tries",
             monitor.relaunches

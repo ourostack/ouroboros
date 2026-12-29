@@ -27,6 +27,8 @@ pub enum JobError {
     Elsewhere(String, String),
     #[error("job files: {0}")]
     Io(String),
+    #[error("job `{0}` wasn't stopped: its process couldn't be checked just now ({1}). Try again.")]
+    Unchecked(String, std::io::Error),
 }
 
 impl From<ArcError> for JobError {
@@ -43,6 +45,9 @@ pub(crate) fn mode(profile: &str) -> String {
         backend => format!("{backend}: workspace files only, no network"),
     }
 }
+
+/// What a look at a pid found: its process, none, or an error when the look itself failed.
+type Look = std::io::Result<Option<ProcInfo>>;
 
 pub struct JobManager {
     store: Arc<ArcStore>,
@@ -96,13 +101,17 @@ impl JobManager {
     }
 
     /// Another machine's job runs until that machine says otherwise: its pid means nothing here.
-    fn alive(&self, inspect: impl Fn(u32) -> Option<ProcInfo>) -> impl Fn(&JobRecord) -> bool {
+    /// One whose process can't be looked at runs until a look says otherwise.
+    fn alive(&self, inspect: impl Fn(u32) -> Look) -> impl Fn(&JobRecord) -> bool {
         let elsewhere = self.store.elsewhere();
         move |job| {
             elsewhere(job.machine_id.as_deref())
-                || inspect(job.pid).is_some_and(|info| {
-                    !info.zombie
-                        && (job.start_time_ns == 0 || token(info.start_token) == job.start_time_ns)
+                || inspect(job.pid).map_or(true, |found| {
+                    found.is_some_and(|info| {
+                        !info.zombie
+                            && (job.start_time_ns == 0
+                                || token(info.start_token) == job.start_time_ns)
+                    })
                 })
         }
     }
@@ -113,10 +122,7 @@ impl JobManager {
         self.reconcile_with(inspect_process)
     }
 
-    fn reconcile_with(
-        &self,
-        inspect: impl Fn(u32) -> Option<ProcInfo>,
-    ) -> Result<Vec<String>, JobError> {
+    fn reconcile_with(&self, inspect: impl Fn(u32) -> Look) -> Result<Vec<String>, JobError> {
         let alive = self.alive(inspect);
         let mut missing = HashMap::new();
         for job in self.store.list_jobs(Some(JobStatus::Running))? {
@@ -206,8 +212,15 @@ impl JobManager {
             }
         }
         cmd.container_name = Some(format!("ouro-{id}"));
-        let mut detached = self.sandbox.spawn_detached(&spec, &cmd, &log)?;
-        let token = inspect_process(detached.pid).map_or(0, |i| token(i.start_token));
+        let mut detached = self
+            .sandbox
+            .spawn_detached(&spec, &cmd, &log)
+            .inspect_err(|_| {
+                // A watch may try this again every minute.
+                let _ = std::fs::remove_dir_all(&job_dir);
+            })?;
+        let found = inspect_process(detached.pid).ok().flatten();
+        let token = found.map_or(0, |i| token(i.start_token));
         let registered = self.store.register_job(&NewJob {
             job_id: id.clone(),
             pid: detached.pid,
@@ -240,11 +253,15 @@ impl JobManager {
 
     /// The job's record, refreshed first when it claims to run but the process is gone.
     pub fn status(&self, id: &str) -> Result<JobRecord, JobError> {
+        self.status_with(id, inspect_process)
+    }
+
+    fn status_with(&self, id: &str, inspect: impl Fn(u32) -> Look) -> Result<JobRecord, JobError> {
         let mut job = self
             .store
             .get_job(id)?
             .ok_or_else(|| JobError::Unknown(id.into()))?;
-        let alive = self.alive(inspect_process);
+        let alive = self.alive(inspect);
         if job.status == JobStatus::Running && !alive(&job) {
             let _ = self.finalize(&job);
             self.store
@@ -273,9 +290,14 @@ impl JobManager {
         Ok(self.store.list_jobs(None)?)
     }
 
-    /// Kills the whole process tree and records `killed`; a finished job is left as it ended.
+    /// Kills the whole process tree and records `killed`; a finished job is left as it ended. A
+    /// process that can't be looked at may be another by now, so it isn't touched.
     pub fn kill(&self, id: &str) -> Result<JobRecord, JobError> {
-        let job = self.status(id)?;
+        self.kill_with(id, inspect_process)
+    }
+
+    fn kill_with(&self, id: &str, inspect: impl Fn(u32) -> Look) -> Result<JobRecord, JobError> {
+        let job = self.status_with(id, &inspect)?;
         if job.status != JobStatus::Running {
             return Ok(job);
         }
@@ -284,6 +306,7 @@ impl JobManager {
         {
             return Err(JobError::Elsewhere(id.into(), machine.into()));
         }
+        inspect(job.pid).map_err(|e| JobError::Unchecked(id.into(), e))?;
         // Record first so the monitor thread cannot relabel the death as an ordinary exit.
         let _ = self
             .store
@@ -364,19 +387,19 @@ mod tests {
                     store
                         .set_job_status("job-03", 1, JobStatus::Exited, Some(9))
                         .unwrap();
-                    return None;
+                    return Ok(None);
                 }
                 if pid == 4 {
                     register(51);
                     store
                         .set_job_status("job-04", 1, JobStatus::Running, None)
                         .unwrap();
-                    return None;
+                    return Ok(None);
                 }
-                Some(ProcInfo {
+                Ok(Some(ProcInfo {
                     start_token: if pid == 1 { 43 } else { 42 },
                     zombie: pid == 2,
-                })
+                }))
             })
             .unwrap();
         assert_eq!(checked.into_inner(), (1..=50).collect::<Vec<_>>());
@@ -387,5 +410,53 @@ mod tests {
             (JobStatus::Exited, Some(9))
         );
         assert_eq!(store.running_job_count().unwrap(), 49);
+    }
+
+    /// A Mac out of process slots couldn't start `ps`, and every running job was called dead.
+    #[test]
+    fn only_a_look_that_worked_can_find_a_job_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+        let register = |id: &str| {
+            store
+                .register_job(&NewJob {
+                    job_id: id.into(),
+                    pid: 2_000_000_000,
+                    pgid: None,
+                    start_time_ns: 42,
+                    command: "test".into(),
+                    sandbox_profile: "test".into(),
+                    log_path: "out.log".into(),
+                })
+                .unwrap();
+        };
+        let process = |start_token, zombie| {
+            Ok(Some(ProcInfo {
+                start_token,
+                zombie,
+            }))
+        };
+        let failed = |_| Err(std::io::ErrorKind::WouldBlock.into());
+        register("job-kept");
+        assert!(jobs.reconcile_with(failed).unwrap().is_empty());
+        assert_eq!(
+            jobs.status_with("job-kept", failed).unwrap().status,
+            JobStatus::Running
+        );
+        let stopped = jobs.kill_with("job-kept", failed);
+        assert!(matches!(stopped, Err(JobError::Unchecked(..))));
+        let seen = jobs.status_with("job-kept", |_| process(42, false));
+        assert_eq!(seen.unwrap().status, JobStatus::Running);
+
+        let looks: [(&str, &dyn Fn(u32) -> Look); 3] = [
+            ("job-gone", &|_| Ok(None)),
+            ("job-zombie", &|_| process(42, true)),
+            ("job-reused-pid", &|_| process(43, false)),
+        ];
+        for (id, look) in looks {
+            register(id);
+            assert_eq!(jobs.status_with(id, look).unwrap().status, JobStatus::Dead);
+        }
     }
 }

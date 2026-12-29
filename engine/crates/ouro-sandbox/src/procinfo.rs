@@ -14,32 +14,134 @@ fn fnv(text: &str) -> u64 {
     })
 }
 
+/// The process with this pid, or `None` when there is none. An error means the look itself failed,
+/// which says nothing about the process.
 #[cfg(target_os = "linux")]
-pub fn inspect(pid: u32) -> Option<ProcInfo> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_linux_stat(&stat)
+pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => parse_linux_stat(&stat)
+            .map(Some)
+            .ok_or_else(|| std::io::ErrorKind::InvalidData.into()),
+        // Without /proc no process has a file there.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::metadata("/proc/self/stat").map(|_| None)
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-pub fn inspect(pid: u32) -> Option<ProcInfo> {
+/// The process with this pid, or `None` when there is none. An error means the look itself failed,
+/// which says nothing about the process. This asks the kernel what `ps` asks it, so it needs no
+/// new process.
+#[cfg(target_os = "macos")]
+pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
+    /// `struct kinfo_proc` (<sys/sysctl.h>), which starts with the start time's seconds.
+    const SIZE: usize = 648;
+    const STATE: usize = 36;
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return Ok(None);
+    };
+    let mut query = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut found = [0u8; SIZE];
+    let mut len = SIZE;
+    // SAFETY: the kernel reads the four live integers of `query` and writes at most `len` bytes
+    // of the live buffer `found`; nothing is set.
+    #[allow(unsafe_code)]
+    let asked = unsafe {
+        libc::sysctl(
+            query.as_mut_ptr(),
+            4,
+            found.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if asked != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    match (len, found.first_chunk()) {
+        (0, _) => Ok(None),
+        (SIZE, Some(seconds)) => Ok(Some(ProcInfo {
+            start_token: fnv(&ps_start(i64::from_ne_bytes(*seconds))?),
+            zombie: u32::from(found[STATE]) == libc::SZOMB,
+        })),
+        _ => Err(std::io::ErrorKind::InvalidData.into()),
+    }
+}
+
+/// A start time as `ps -o lstart=` prints it. Saved tokens are hashes of that text, so a job
+/// started before an update is still known after it.
+#[cfg(target_os = "macos")]
+fn ps_start(seconds: libc::time_t) -> std::io::Result<String> {
+    let locale = ps_locale()?;
+    let mut text = [0u8; 256];
+    // SAFETY: a `tm` may be all zeroes, every pointer is to a live value, `strftime_l` writes at
+    // most the size it is given, and `locale` is null (the C locale) or never freed.
+    #[allow(unsafe_code)]
+    let len = unsafe {
+        let mut local: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&seconds, &mut local).is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let buffer = text.as_mut_ptr().cast();
+        libc::strftime_l(buffer, text.len(), c"%c".as_ptr(), &local, locale)
+    };
+    if len == 0 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let text = String::from_utf8_lossy(&text[..len]);
+    Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// The locale `ps` prints dates in: the environment's, or C (null) when that one isn't installed.
+#[cfg(target_os = "macos")]
+fn ps_locale() -> std::io::Result<libc::locale_t> {
+    static LOCALE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if let Some(known) = LOCALE.get() {
+        return Ok(*known as libc::locale_t);
+    }
+    // SAFETY: the name is a C string and there is no base locale to take over.
+    #[allow(unsafe_code)]
+    let locale = unsafe { libc::newlocale(libc::LC_ALL_MASK, c"".as_ptr(), std::ptr::null_mut()) };
+    if locale.is_null() {
+        let e = std::io::Error::last_os_error();
+        // Taking C for a locale that only couldn't be read now would change every token.
+        if let Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EINTR) = e.raw_os_error() {
+            return Err(e);
+        }
+    }
+    Ok(*LOCALE.get_or_init(|| locale as usize) as libc::locale_t)
+}
+
+/// The process with this pid, or `None` when there is none. An error means the look itself failed,
+/// which says nothing about the process.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
     let out = std::process::Command::new("ps")
         .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    parse_ps(&String::from_utf8_lossy(&out.stdout))
+        .output()?;
+    Ok(parse_ps(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// The process with this pid, or `None` when there is none. An error means the look itself failed,
+/// which says nothing about the process.
 #[cfg(windows)]
-pub fn inspect(pid: u32) -> Option<ProcInfo> {
-    let out = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.contains(&format!("\"{pid}\"")).then_some(ProcInfo {
-        start_token: 0,
-        zombie: false,
-    })
+pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
+    use crate::winfile::{WindowsProcess, windows_process};
+    // Windows hands out multiples of four, and would open the process at the one below.
+    if !pid.is_multiple_of(4) {
+        return Ok(None);
+    }
+    match windows_process(pid) {
+        WindowsProcess::Running => Ok(Some(ProcInfo {
+            start_token: 0,
+            zombie: false,
+        })),
+        WindowsProcess::Gone => Ok(None),
+        WindowsProcess::Unknown => Err(std::io::Error::other("Windows couldn't say")),
+    }
 }
 
 /// `/proc/<pid>/stat`: the command name sits in parentheses and may itself contain spaces or
@@ -69,8 +171,9 @@ pub fn parse_ps(output: &str) -> Option<ProcInfo> {
     })
 }
 
+/// Whether `pid` still runs. One that couldn't be looked at counts as running.
 pub fn is_alive(pid: u32) -> bool {
-    inspect(pid).is_some_and(|p| !p.zombie)
+    inspect(pid).map_or(true, |found| found.is_some_and(|p| !p.zombie))
 }
 
 /// When this machine last started; `None` when this system can't say.
@@ -125,7 +228,7 @@ pub fn holds_lock(file: &std::path::Path, pid: u32, byte: i64) -> Option<bool> {
 #[cfg(target_os = "linux")]
 pub fn holds_lock(file: &std::path::Path, pid: u32, byte: i64) -> Option<bool> {
     let identity = || {
-        let process = inspect(pid).filter(|p| !p.zombie)?;
+        let process = inspect(pid).ok()?.filter(|p| !p.zombie)?;
         Some((process.start_token, linux_file_id(file)?))
     };
     linux_holds_lock(
@@ -348,6 +451,27 @@ mod tests {
         assert_eq!(parse_boot(""), None);
         #[cfg(unix)]
         assert!(booted_at().unwrap() < std::time::SystemTime::now());
+    }
+
+    /// Jobs saved before macOS was asked without `ps` keep the token `ps` gave them.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_kernel_says_what_ps_says() {
+        let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        while !exited(&mut ended).unwrap() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for (pid, zombie) in [(std::process::id(), false), (1, false), (ended.id(), true)] {
+            let ps = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
+                .output()
+                .unwrap();
+            let ps = parse_ps(&String::from_utf8_lossy(&ps.stdout)).unwrap();
+            assert_eq!(ps.zombie, zombie);
+            assert_eq!(inspect(pid).unwrap(), Some(ps));
+        }
+        ended.wait().unwrap();
+        assert_eq!(inspect(ended.id()).unwrap(), None);
     }
 
     const SHM: &str = "08:01:131";
