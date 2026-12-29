@@ -1733,7 +1733,7 @@ fn a_turn_that_gets_further_each_time_outlasts_any_number_of_restarts() {
     assert_eq!(saved.matches(REPLY).count(), 1, "{saved}");
 }
 
-fn lives_until_its_input_closes() -> std::process::Child {
+fn lives_until_told_to_end() -> std::process::Child {
     Command::new(std::env::current_exe().unwrap())
         .args([
             "--ignored",
@@ -1744,6 +1744,13 @@ fn lives_until_its_input_closes() -> std::process::Child {
         .stdout(Stdio::null())
         .spawn()
         .unwrap()
+}
+
+/// Ends it with a line, since closing its input may not. macOS can't open a pipe that other
+/// processes never inherit, so one started by another test at that moment can hold it open.
+fn end(mut child: std::process::Child) {
+    writeln!(child.stdin.take().unwrap()).unwrap();
+    child.wait().unwrap();
 }
 
 /// What the agent was woken to hear about messages left unanswered.
@@ -1814,7 +1821,7 @@ fn a_failed_turn_is_told_once_its_process_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let (daemon, _, store) = quiet(&root);
-    let mut old = lives_until_its_input_closes();
+    let old = lives_until_told_to_end();
     cut_off_in(old.id(), &store, "desk", AFTER_CALL, 1, false);
     store.fail_turn(AFTER_CALL, "no vault", 3).unwrap();
     let status = || store.turn_attempt(AFTER_CALL).unwrap().unwrap().status;
@@ -1823,8 +1830,7 @@ fn a_failed_turn_is_told_once_its_process_is_gone() {
         assert_eq!(status(), TurnStatus::Pending);
         assert!(told(&store).is_empty());
     }
-    drop(old.stdin.take());
-    old.wait().unwrap();
+    end(old);
     for _ in 0..2 {
         assert!(daemon.interrupted_turns().unwrap().is_empty());
         assert_eq!(status(), TurnStatus::Abandoned);
@@ -2135,7 +2141,7 @@ fn a_turn_whose_daemon_may_still_live_goes_on_once_it_is_gone() {
     }))
     .unwrap();
     store.create_scheduled_task(&reminder).unwrap();
-    let mut old = lives_until_its_input_closes();
+    let old = lives_until_told_to_end();
     cut_off_in(old.id(), &store, "desk", AFTER_CALL, 1, false);
     cut_off_in(old.id(), &store, "scheduled:rem-1", REMINDER, 1, false);
     // The old daemon works on another wake of this one, so its conversation is taken too.
@@ -2164,8 +2170,7 @@ fn a_turn_whose_daemon_may_still_live_goes_on_once_it_is_gone() {
 
     // One that came in since the first look is another's to run, and is left alone.
     cut_off(&store, "kitchen", IN_CALL, 1, false);
-    drop(old.stdin.take());
-    old.wait().unwrap();
+    end(old);
     let turns = daemon.interrupted_turns().unwrap();
     let keys: Vec<_> = turns.iter().map(|t| t.session.as_str()).collect();
     assert_eq!(keys, ["desk"]);
@@ -2402,7 +2407,7 @@ fn a_task_an_old_daemon_may_still_run_does_not_use_up_the_start_of_the_next() {
         .unwrap();
         store.create_scheduled_task(&task).unwrap();
     }
-    let mut old = lives_until_its_input_closes();
+    let old = lives_until_told_to_end();
     cut_off_in(old.id(), &store, "scheduled:rem-1", REMINDER, 1, false);
     assert!(daemon.interrupted_turns().unwrap().is_empty());
     // One start a pass, and one pass while the test waits.
@@ -2419,8 +2424,7 @@ fn a_task_an_old_daemon_may_still_run_does_not_use_up_the_start_of_the_next() {
         std::thread::sleep(Duration::from_millis(20));
     }
     drop(scheduler);
-    drop(old.stdin.take());
-    old.wait().unwrap();
+    end(old);
     assert_eq!(status("rem-1"), "active");
     let held = store.turn_attempt(REMINDER).unwrap().unwrap();
     assert_eq!((held.status, held.attempts), (TurnStatus::Running, 1));
