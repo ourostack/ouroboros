@@ -286,6 +286,18 @@ impl Host {
         }))
     }
 
+    /// Whether a question made before `before` waits in the conversation `ck`, or can't be ruled out.
+    pub(super) fn job_asked_in(&self, ck: &str, before: u64) -> bool {
+        let Ok(waiting) = self.inner.store.list_approvals(Some(self.now())) else {
+            return true;
+        };
+        waiting.iter().any(|cp| {
+            let here = |ask: Ask| ck.ends_with(&format!(":{}", ask.conversation));
+            cp.created_at_ms.unwrap_or_default() < before
+                && (self.asked(&cp.id)).map_or(true, |ask| ask.is_some_and(here))
+        })
+    }
+
     /// Every question `p`'s chat was ever asked.
     fn asks_in(&self, sense: &str, p: &InboundParams) -> Result<Vec<Ask>, String> {
         let asks = (self.inner.store).side_effect_payloads_with(
@@ -492,6 +504,10 @@ impl Host {
         if !waiting.is_empty() {
             note += " If they meant one of these, ask which.";
         }
+        // A stranger may get no reply, so nobody hears it from theirs.
+        if self.trust_of(sense, p) == Trust::Stranger {
+            ended.clear();
+        }
         Ok(Some(AskReading {
             ended,
             ..AskReading::nothing(note + "]")
@@ -511,12 +527,17 @@ impl Host {
             .map_err(|e| e.to_string())
     }
 
+    /// How far whoever sent `p` is trusted. A sense's word for a stranger lets them talk, never
+    /// approve.
+    fn trust_of(&self, sense: &str, p: &InboundParams) -> Trust {
+        (self.inner.config.binding(sense))
+            .and_then(|b| identity::bind_inbound(b, self.inner.friends.as_ref(), p, || false).ok())
+            .map_or(Trust::Stranger, |sender| sender.effective)
+    }
+
     fn answer_to(&self, sense: &str, p: &InboundParams, ask: &Ask, approved: bool) -> AskReading {
         let (number, summary) = (ask.number, &ask.summary);
-        // A sense's word for a stranger lets them talk, never approve.
-        let trust = (self.inner.config.binding(sense))
-            .and_then(|b| identity::bind_inbound(b, self.inner.friends.as_ref(), p, || false).ok())
-            .map_or(Trust::Stranger, |sender| sender.effective);
+        let trust = self.trust_of(sense, p);
         if trust < ask.min_trust {
             return AskReading::nothing(format!(
                 "[This didn't answer request {number} ({summary}), which still waits: only \

@@ -1403,6 +1403,54 @@ fn a_word_for_a_card_that_ran_out_never_answers_a_job_before_they_are_told() {
     stop(rig, client);
 }
 
+/// A chat where a card has run out and a job's question, asked while it was open, still waits.
+fn card_ran_out_beside_a_job(dir: &Path, clock: &Arc<ManualClock>) -> (Rig, SenseClient, String) {
+    let rig = host_on(dir, clock, asking_runner(clock));
+    let (client, _rec) = connected(&rig);
+    client.send_inbound(&dm("m1", "/ask deploy")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    clock.advance(10 * 60 * 1000);
+    let job = job_asks(&rig, clock, "book");
+    clock.advance(6 * 60 * 1000);
+    (rig, client, job)
+}
+
+#[test]
+fn a_word_for_a_card_that_ran_out_never_answers_a_job_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let (first, client, job) = card_ran_out_beside_a_job(dir.path(), &clock);
+    stop(first, client);
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    for (key, approved) in [("m2", None), ("m3", Some(true))] {
+        client.send_inbound(&dm(key, "approve")).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        assert_eq!(job_approved(&rig, &job), approved, "{key}");
+    }
+    let texts = rec.texts();
+    let told = |t: &String| t.contains("on a card (Run `deploy`), which ended");
+    assert!(texts.iter().any(told), "{texts:?}");
+    stop(rig, client);
+}
+
+#[test]
+fn a_strangers_word_tells_nobody_that_a_card_ran_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let (rig, client, job) = card_ran_out_beside_a_job(dir.path(), &clock);
+    let say = |sender: &str, key: &str| {
+        let mut said = inbound("chat-dm", "c1", sender, key, "approve");
+        said.transport_meta = json!({"is_group": true});
+        client.send_inbound(&said).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        job_approved(&rig, &job)
+    };
+    assert_eq!(say("nobody-known", "m2"), None);
+    assert_eq!(say("alice-ext", "m3"), None);
+    stop(rig, client);
+}
+
 #[test]
 fn a_job_that_ran_out_before_a_card_opened_leaves_the_word_to_the_card() {
     let dir = tempfile::tempdir().unwrap();

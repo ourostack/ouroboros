@@ -1156,7 +1156,8 @@ impl Host {
 
     /// Opens again the approvals still open in the store.
     fn restore_decisions(&self) {
-        let restored = match self.decisions().restore(self.now()) {
+        let asked = |chat: &str, before: u64| self.job_asked_in(chat, before);
+        let restored = match self.decisions().restore(self.now(), asked) {
             Ok(restored) => restored,
             Err(e) => return self.decision_store_failed("restore", &e),
         };

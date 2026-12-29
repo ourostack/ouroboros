@@ -462,12 +462,14 @@ impl Decisions<'_> {
     /// The cards still open at `now_ms`, read from the first card not yet settled. On the way,
     /// it settles the cards that expired, an approval a newer card in its conversation replaced,
     /// and any card that no longer reads back, then moves the settled mark up to the first card
-    /// still open.
-    pub fn restore(&self, now_ms: u64) -> Result<Restored> {
+    /// still open. A card that expired after another request still waiting in its conversation was
+    /// made stays, since a word may be for it until the chat hears so. `asked` says whether one
+    /// of a job's, made before a time, waits there.
+    pub fn restore(&self, now_ms: u64, asked: impl Fn(&str, u64) -> bool) -> Result<Restored> {
         let last = self.0.counter(OPENED)?;
         let settled = self.0.counter(SETTLED)?;
         let mut approvals: Vec<(String, PendingApproval)> = Vec::new();
-        let mut stale = Vec::new();
+        let (mut stale, mut ran_out) = (Vec::new(), Vec::new());
         for id in settled.saturating_add(1)..=last {
             if self.0.side_effect_payload(&fact("closed", id))?.is_some() {
                 continue;
@@ -490,7 +492,7 @@ impl Decisions<'_> {
                     ui,
                     first,
                     opened_at_ms,
-                }) if expires_at_ms > now_ms => {
+                }) => {
                     let delivered = self.is_delivered(id, &checkpoint_id, &digest, &out_key)?;
                     let pending = PendingApproval {
                         id,
@@ -509,6 +511,10 @@ impl Decisions<'_> {
                         opened_at_ms,
                         delivered,
                     };
+                    if pending.expired(now_ms) {
+                        ran_out.push((conversation, pending));
+                        continue;
+                    }
                     approvals.retain(|(chat, older)| {
                         let replaced = *chat == conversation
                             && (pending.replaces(older) || pending.shares_numbers(older));
@@ -519,10 +525,22 @@ impl Decisions<'_> {
                     });
                     approvals.push((conversation, pending));
                 }
-                Ok(_) => stale.push((id, "expired")),
                 Err(_) => stale.push((id, "unreadable")),
             }
         }
+        let (kept, gone): (Vec<_>, Vec<_>) = ran_out.into_iter().partition(|(chat, old)| {
+            let until = old.prompt.expires_at_ms;
+            asked(chat, until)
+                || approvals.iter().any(|(live_in, live)| {
+                    live_in == chat
+                        && live.opened_at_ms < until
+                        && !live.replaces(old)
+                        && !live.shares_numbers(old)
+                })
+        });
+        stale.extend(gone.iter().map(|(_, card)| (card.id, "expired")));
+        approvals.extend(kept);
+        approvals.sort_by_key(|(_, card)| card.id);
         for (id, reason) in &stale {
             self.close(*id, reason)?;
         }
