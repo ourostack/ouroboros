@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 fn bundle_in(dir: &Path) -> PathBuf {
@@ -16,6 +17,23 @@ fn bundle_in(dir: &Path) -> PathBuf {
     let agent = json!({"name": "slow-daemon-test", "outward": lane, "inner": lane});
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "Stay sharp.").unwrap();
+    root
+}
+
+/// The same, after one turn, so there is a database.
+fn bundle_with_a_turn(dir: &Path) -> PathBuf {
+    let root = bundle_in(dir);
+    let bundle = root.to_str().unwrap();
+    let turn = [
+        "run-turn",
+        "--synthetic",
+        "--message",
+        "hi",
+        "--bundle",
+        bundle,
+    ]
+    .map(String::from);
+    assert_eq!(run(&turn, &mut Cursor::new(Vec::new())).exit, 0);
     root
 }
 
@@ -48,19 +66,8 @@ fn ask_with<T>(
     after: impl FnOnce(&Path, T),
 ) -> (i32, Value, Duration) {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle_in(dir.path());
-    // One turn, so there is a database.
+    let root = bundle_with_a_turn(dir.path());
     let bundle = root.to_str().unwrap();
-    let turn = [
-        "run-turn",
-        "--synthetic",
-        "--message",
-        "hi",
-        "--bundle",
-        bundle,
-    ]
-    .map(String::from);
-    assert_eq!(run(&turn, &mut Cursor::new(Vec::new())).exit, 0);
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = silent.local_addr().unwrap().to_string();
     if answers > 0 {
@@ -113,6 +120,38 @@ fn status_says_it_runs_and_does_not_wait_long() {
     );
     assert!(v["summary"].as_str().unwrap().contains(&pid), "{v}");
     assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+#[test]
+fn status_is_counted_by_a_daemon_that_is_only_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let late = TcpListener::bind("127.0.0.1:0").unwrap();
+    let root = bundle_with_a_turn(dir.path());
+    record_daemon(&root, &late.local_addr().unwrap().to_string());
+    let (heard, requests) = mpsc::channel();
+    // Each request is read to its end, so only once its sender has stopped waiting.
+    std::thread::spawn(move || {
+        for asked in late.incoming() {
+            let mut request = Vec::new();
+            let _ = asked.unwrap().read_to_end(&mut request);
+            if heard.send(String::from_utf8(request).unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    let args = ["status", "--bundle", root.to_str().unwrap(), "--json"].map(String::from);
+    let out = run(&args, &mut Cursor::new(Vec::new()));
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["data"]["status"], "not_answering", "{v}");
+    let mut counted = String::new();
+    while !counted.starts_with("POST /v1/usage ") {
+        counted = requests
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the daemon is asked to count it");
+    }
+    let (_, use_of) = counted.split_once("\r\n\r\n").unwrap();
+    let use_of: Value = serde_json::from_str(use_of).unwrap();
+    assert_eq!(use_of["surface"], "status", "{use_of}");
 }
 
 #[test]
