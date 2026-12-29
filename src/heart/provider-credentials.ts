@@ -2,7 +2,6 @@ import * as crypto from "node:crypto"
 import * as os from "node:os"
 import { emitNervesEvent } from "../nerves/runtime"
 import { getCredentialStore } from "../repertoire/credential-access"
-import { parseVaultJson } from "../repertoire/vault-json"
 import type { AgentProvider } from "./identity"
 
 export type ProviderCredentialProvenanceSource = "auth-flow" | "manual"
@@ -241,6 +240,16 @@ function validateProviderCredentialPayload(value: unknown, expectedProvider?: Ag
     throw new Error("provider credential payload provenance.updatedAt must be non-empty")
   }
   return value as unknown as ProviderCredentialVaultPayload
+}
+
+/** A vault item's text, parsed. `JSON.parse` quotes what it can't read, so its own error could give the start of a secret away. */
+export function parseVaultJson(raw: string, item: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown
+  } catch {
+    emitNervesEvent({ level: "error", component: "config/identity", event: "config.vault_item_not_json", message: "a vault item is not valid JSON", meta: { item } })
+    throw new Error(`vault item ${item} is not valid JSON`)
+  }
 }
 
 function recordFromPayload(payload: ProviderCredentialVaultPayload): ProviderCredentialRecord {

@@ -43,7 +43,6 @@ const readUnlockSecretFromEscrow: VaultEscrowModule["readUnlockSecretFromEscrow"
 const resealEscrowAfterUnlockChange: VaultEscrowModule["resealEscrowAfterUnlockChange"] = async (...args) => (await import("./vault-escrow-command")).resealEscrowAfterUnlockChange(...args)
 import { shareSecret } from "../../repertoire/shared-logins"
 import type { RuntimeMcpServers } from "../../repertoire/mcp-manager"
-import { parseVaultJson } from "../../repertoire/vault-json"
 import { createVaultAccount } from "../../repertoire/vault-setup"
 import type { HatchCredentialsInput } from "../hatch/hatch-flow"
 import { getVaultUnlockStatus, promptConfirmedVaultUnlockSecret, resolveVaultUnlockStore, storeVaultUnlockSecret, vaultUnlockSecretName, vaultUnlockReplaceRecoverFix, type VaultUnlockStoreKind } from "../../repertoire/vault-unlock"
@@ -55,6 +54,7 @@ import {
 } from "../auth/auth-flow"
 import { writeAgentConfigFile } from "../lane-keys"
 import {
+  parseVaultJson,
   providerCredentialMachineHomeDir,
   refreshProviderCredentialPool,
   splitProviderCredentialFields,

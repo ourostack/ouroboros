@@ -1,10 +1,10 @@
 import * as crypto from "node:crypto"
 import { emitNervesEvent } from "../nerves/runtime"
 import { getCredentialStore } from "../repertoire/credential-access"
-import { parseVaultJson } from "../repertoire/vault-json"
 import { getAgentName, PROVIDER_CREDENTIALS, type AgentProvider } from "./identity"
 import {
   cacheProviderCredentialRecords,
+  parseVaultJson,
   refreshProviderCredentialPool,
   splitProviderCredentialFields,
   upsertProviderCredential,
