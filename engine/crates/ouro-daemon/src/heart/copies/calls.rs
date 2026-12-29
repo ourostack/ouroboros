@@ -703,10 +703,16 @@ impl Copies {
         let mut asked = waiting.is_some();
         if self.paused(tool, sense) {
             let why = "outbound messaging is paused";
-            return Err(if asked {
-                tool.unknown(format!("{why}, and an earlier try has no receipt"))
+            // A turn resumed here can have left its call from another machine.
+            let earlier = asked
+                || !matches!(
+                    self.left_before(&call_id(session, key), false, cancel),
+                    Ok(None)
+                );
+            return Err(if earlier {
+                tool.unknown(format!("{why}, and an earlier handoff can't be ruled out"))
             } else {
-                tool.undone(why)
+                self.refused_before_handoff(tool, sense, key, why)
             });
         }
         let now = self.clock.now_ms();
@@ -750,18 +756,26 @@ impl Copies {
             }
             // The call itself was never left.
             self.forget(&call);
-            return Err(tool.undone(why));
+            return Err(self.refused_before_handoff(tool, sense, key, &why));
         }
         match self.ask(&mut call, cancel) {
             End::Said(Ok(receipt)) => Ok(self.keep_receipt(&call, key, &receipt)),
             // Only once that machine can't find it again.
             End::Said(Err(e)) if e.never_sent && self.withdraw(&call) => Err(e),
-            End::Said(Err(e)) if e.never_sent => Err(tool.unknown(e.why)),
-            End::Said(Err(e)) => Err(e),
-            End::Never(why) if !asked && self.withdraw(&call) => Err(tool.undone(format!(
-                "{} has `{sense}`, but this couldn't be handed to it ({why})",
+            End::Said(Err(e)) if e.never_sent => Err(tool.unknown(format!(
+                "could not withdraw the request from {}",
                 call.to_name
             ))),
+            End::Said(Err(e)) => Err(e),
+            End::Never(why) if !asked && self.withdraw(&call) => Err(self.refused_before_handoff(
+                tool,
+                sense,
+                key,
+                &format!(
+                    "{} has `{sense}`, but this couldn't be handed to it ({why})",
+                    call.to_name
+                ),
+            )),
             End::Paused => Err(tool.unknown(format!(
                 "outbound messaging is paused, and {} hasn't said whether it {}",
                 call.to_name,
@@ -1117,6 +1131,20 @@ impl Copies {
         cancel.is_cancelled() || self.calls.stop.load(Ordering::SeqCst)
     }
 
+    fn refused_before_handoff(&self, tool: For, sense: &str, key: &str, why: &str) -> NoReceipt {
+        if tool == For::SendMessage
+            && let Some(host) = self.calls.daemon().and_then(|daemon| daemon.sense_host())
+        {
+            if !matches!(host.was_handed(sense, key), Ok(false)) {
+                return tool.unknown(format!(
+                    "{why}, and a turn here may already have the message"
+                ));
+            }
+            return tool.undone(host.refused_before_attempt(key, why));
+        }
+        tool.undone(why)
+    }
+
     /// The call to leave, and whether another machine had left it before.
     #[allow(clippy::too_many_arguments)]
     fn new_call(
@@ -1134,16 +1162,22 @@ impl Copies {
         let has = self.who_has(tool, sense, has_files(input), now);
         let before = match self.left_before(&id, has.is_ok(), cancel) {
             Ok(before) => before,
-            Err(why) if has.is_ok() => {
+            Err(why) => {
+                // With no route and no view of earlier calls, report the routing
+                // error as before, but don't write a verdict against the key.
+                if let Err(reason) = has {
+                    return Err(tool.undone(reason));
+                }
                 return Err(tool.unknown(format!(
                     "The git remote can't be reached to see whether another machine left this \
                      already ({why})"
                 )));
             }
-            Err(_) => None,
         };
         let left_before = before.is_some();
-        let (to, to_name) = before.map_or(has, Ok).map_err(|why| tool.undone(why))?;
+        let (to, to_name) = before
+            .map_or(has, Ok)
+            .map_err(|why| self.refused_before_handoff(tool, sense, key, &why))?;
         let call = Call {
             id,
             tool,
@@ -1327,8 +1361,7 @@ impl Copies {
             }
             let key = sent_key(&call.session, &call.id, &call.input)?;
             let was_handed = host.as_ref()?.was_handed(sense, &key).ok()?;
-            let row = self.store.get_side_effect(&key).ok()?;
-            Some(!was_handed && row.is_none())
+            Some(!was_handed && self.store.send_never_left(&key).ok()?)
         };
         let said = said.map_err(|why| {
             if again {
