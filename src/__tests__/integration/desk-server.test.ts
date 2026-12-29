@@ -117,6 +117,7 @@ describe("the built-in Desk", () => {
         say({data:{search:{nodes:fs.existsSync(file + "-redirect") ? [{duplicateOf}] : []}}})
       }
       else if (args.some(arg => arg.startsWith("search/issues?"))) say({items:fs.existsSync(file + "-near") ? [JSON.parse(fs.readFileSync(file + "-near"))] : []})
+      else if (route === "repos/ourostack/desk/issues/22") say({state:fs.existsSync(file + "-elsewhere-open") ? "open" : "closed"})
       else if (route === "repos/ourostack/desk/issues/22/comments") fs.writeFileSync(file + "-wrong-queue", fs.readFileSync(0))
       else if (route === base) say({permissions:{push:!fs.existsSync(file + "-no-push")}})
       else if (route.startsWith(base + "/issues?")) {
@@ -195,6 +196,15 @@ describe("the built-in Desk", () => {
     expect(file("Again.")).toMatchObject({ result: "known", url: first.url })
     expect(run({ check: first.url })).toMatchObject({ claim: "claimed" })
     fs.rmSync(path.join(home, "issue-signed-out"))
+
+    fs.rmSync(path.join(home, "issue"))
+    const elsewhere = "https://github.com/ourostack/desk/issues/22"
+    const moved = () => run({ product: "shepherd", title: "Review queue stalls", body: "Again.", previous: elsewhere })
+    fs.writeFileSync(path.join(home, "issue-elsewhere-open"), "")
+    expect(moved()).toMatchObject({ result: "known", url: elsewhere })
+    expect(fs.existsSync(path.join(home, "issue"))).toBe(false)
+    fs.rmSync(path.join(home, "issue-elsewhere-open"))
+    expect(moved()).toMatchObject({ result: "filed", url: first.url })
     fs.writeFileSync(path.join(home, "issue-redirect"), "")
     expect(run({ product: "shepherd", title: "Worker disappears", body: "Worker exits on reload." })).toMatchObject({ result: "not_filed" })
     expect(fs.existsSync(path.join(home, "issue-wrong-queue"))).toBe(false)

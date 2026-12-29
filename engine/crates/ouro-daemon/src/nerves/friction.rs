@@ -351,6 +351,20 @@ pub(crate) fn link_issue(root: &Path, recorded: &Value, url: &str) -> Result<(),
     write_entry(&friction_dir(root), &name, &entry)
 }
 
+/// The issue closed, so it covers nothing, but a later filing still follows where it led.
+pub(crate) fn unlink_issue(root: &Path, recorded: &Value, url: &str) -> Result<(), String> {
+    let _writer = writer(root)?;
+    let (name, mut entry) = open_offer(root, recorded)?;
+    if entry["offer"]["issue_url"] != url {
+        return Ok(());
+    }
+    entry["offer"]
+        .as_object_mut()
+        .map(|o| o.remove("issue_url"));
+    entry["linked_issue"] = json!(url);
+    write_entry(&friction_dir(root), &name, &entry)
+}
+
 /// An explicit worker action on one open occurrence series, never on a stale, reopened offer.
 pub(crate) fn respond(
     root: &Path,

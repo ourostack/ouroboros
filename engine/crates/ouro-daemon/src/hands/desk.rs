@@ -607,6 +607,18 @@ mod tests {
         };
         let mut quiet = report.clone();
         quiet["public_title"] = json!(null);
+        assert_eq!(call(quiet.clone())["issue"]["url"], url);
+        fs::write(desk.join("status"), "closed").unwrap();
+        let ended = call(quiet.clone());
+        assert!(
+            ended["issue_url"].is_null() && ended["issue"]["url"].is_null(),
+            "{ended}"
+        );
+        let ended = call(json!({"check":ended["offer"]}));
+        assert!(
+            ended["issue_url"].is_null() && ended["issue"].is_null(),
+            "{ended}"
+        );
         close("resolved");
         fs::write(desk.join("status"), "gone").unwrap();
         let unsure = call(quiet.clone());
