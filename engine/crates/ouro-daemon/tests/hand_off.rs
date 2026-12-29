@@ -161,11 +161,15 @@ impl World {
 
     /// Lets the scheduler do all that is due now.
     fn settle(&self) {
+        self.settle_accepting("the tram site");
+    }
+
+    fn settle_accepting(&self, expected_error: &str) {
         for _ in 0..6 {
             self.clock.advance(1_000);
             let report = self.scheduler.tick();
             assert!(
-                report.errors.iter().all(|e| e.contains("the tram site")),
+                report.errors.iter().all(|e| e.contains(expected_error)),
                 "{:?}",
                 report.errors
             );
@@ -219,6 +223,137 @@ fn a_finished_strand_wakes_the_chat_that_asked() {
         "Done means: Every fare is in the table.",
     ] {
         assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+    }
+}
+
+fn progress_with_a_side_effect() -> Vec<ouro_core::ModelEvent> {
+    let mut step = call(
+        "follow-up",
+        "schedule_task",
+        json!({
+            "title": "Synthetic follow-up",
+            "prompt": "Check the fictional tram fares again.",
+            "in_minutes": 60,
+        }),
+    );
+    step.insert(
+        0,
+        ouro_core::ModelEvent::TextDelta("Tram A is done; B is next.".into()),
+    );
+    step
+}
+
+fn follow_ups(w: &World) -> usize {
+    w.arc()
+        .list_scheduled_tasks()
+        .unwrap()
+        .iter()
+        .filter(|t| t.title == "Synthetic follow-up")
+        .count()
+}
+
+#[test]
+fn a_blank_job_is_asked_once_more_then_reports_no_result_and_why() {
+    for progress in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let mut w = world(model(move |_, _| {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            Ok(if progress && n == 0 {
+                progress_with_a_side_effect()
+            } else {
+                say(" \n ")
+            })
+        }));
+        let id = w.hand_off(&comparison()).remove(0);
+        w.settle_accepting("the model gave no result");
+        w.clock.advance(24 * MINUTE);
+        w.settle_accepting("the model gave no result");
+        assert_eq!(calls.load(Ordering::SeqCst), 2 + usize::from(progress));
+        assert_eq!(w.status(&id), "failed");
+        assert_eq!(w.arc().list_habit_receipts(Some(&id)).unwrap().len(), 1);
+        assert_eq!(follow_ups(&w), usize::from(progress));
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        for part in ["no result", "EndTurn"] {
+            assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+        }
+        assert!(!sent[0].contains("It finished"), "{}", sent[0]);
+        if progress {
+            assert!(
+                sent[0].contains("The last thing it wrote:\nTram A is done; B is next."),
+                "{}",
+                sent[0]
+            );
+        }
+
+        w.teams.take().unwrap().close(&w.daemon);
+        (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
+        w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+        w.settle();
+        assert!(w.sent().is_empty(), "a restart must not tell it twice");
+        assert_eq!(calls.load(Ordering::SeqCst), 2 + usize::from(progress));
+        assert_eq!(follow_ups(&w), usize::from(progress));
+    }
+}
+
+#[test]
+fn the_one_extra_request_can_finish_without_repeating_the_jobs_tool() {
+    for progress in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let w = world(model(move |_, request| {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            Ok(if progress && n == 0 {
+                progress_with_a_side_effect()
+            } else if n == usize::from(progress) {
+                say("")
+            } else {
+                if progress {
+                    assert!(has_result(request), "the retry keeps the tool's result");
+                }
+                say("Both tram fares are in the table.")
+            })
+        }));
+        w.hand_off(&comparison());
+        w.settle();
+        assert_eq!(calls.load(Ordering::SeqCst), 2 + usize::from(progress));
+        assert_eq!(follow_ups(&w), usize::from(progress));
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(
+            sent[0].contains("It finished, and says:\nBoth tram fares are in the table."),
+            "{}",
+            sent[0]
+        );
+        assert!(!sent[0].contains("B is next"), "{}", sent[0]);
+    }
+}
+
+#[test]
+fn a_job_that_deliberately_rests_is_not_asked_for_another_result() {
+    for marker in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let w = world(model(move |_, _| {
+            let n = counted.fetch_add(1, Ordering::SeqCst);
+            Ok(match n {
+                0 => progress_with_a_side_effect(),
+                1 if marker => say(ouro_core::SILENT_REPLY),
+                1 => call("rest", "rest", json!({"reason": "The comparison is already filed."})),
+                _ => panic!("a deliberate rest must not be retried"),
+            })
+        }));
+        let id = w.hand_off(&comparison()).remove(0);
+        w.settle();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(w.status(&id), "completed");
+        assert_eq!(follow_ups(&w), 1);
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(sent[0].contains(ouro_core::SILENT_REPLY), "{}", sent[0]);
+        assert!(!sent[0].contains("It stopped early"), "{}", sent[0]);
+        assert!(!sent[0].contains("B is next"), "{}", sent[0]);
     }
 }
 
