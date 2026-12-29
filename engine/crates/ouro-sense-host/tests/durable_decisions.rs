@@ -2600,6 +2600,28 @@ fn an_approval_answered_as_the_daemon_stops_waits_for_the_next_one() {
     stop(second, client);
 }
 
+#[test]
+fn a_message_whose_decision_cannot_be_read_is_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = host_on(
+        dir.path(),
+        &Arc::new(ManualClock::new(START_MS)),
+        echo_runner(),
+    );
+    let (client, rec) = connected(&rig);
+    let key = format!("decisions:turn:{}", turn_key("m1"));
+    let unreadable = json!({"kind": "approval"});
+    rig.store
+        .save_side_effect_payload(&key, &unreadable)
+        .unwrap();
+    client.send_inbound(&dm("m1", "hello")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    // Pending has a replay booked. A turn left running waits for a reconnect.
+    assert_eq!(turn(&rig, "m1"), (TurnStatus::Pending, 1));
+    assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+    stop(rig, client);
+}
+
 fn host_on_with_attempts(
     dir: &Path,
     clock: &Arc<ManualClock>,
