@@ -815,8 +815,8 @@ impl Book {
             let mut call = call.clone();
             let told_ms = call.told.iter().find(|t| t.chat == chat).map(|t| t.at_ms);
             // One nobody could be told of is dropped then too, or they would pile up.
-            let learned_ms = call.learned.iter().map(|l| l.at_ms).max();
-            if let Some(at_ms) = told_ms.or(learned_ms) {
+            let untold_ms = (!call.learned.is_empty()).then_some(call.first_sent_ms);
+            if let Some(at_ms) = told_ms.or(untold_ms) {
                 let ago = SystemClock.now_ms().saturating_sub(at_ms);
                 if ago > KEPT_FOR_OLD_WORK_MS {
                     call.saw.retain(|s| s != chat);
