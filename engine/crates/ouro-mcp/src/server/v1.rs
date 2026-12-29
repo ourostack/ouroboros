@@ -83,7 +83,7 @@ pub(super) struct Session {
 struct Replies {
     sending: usize,
     // Only the latest answer can be a preview. Its delivery or recovery owns it
-    // until a successful write, even while check_response is writing it.
+    // until it starts to go out, and again if that write fails.
     latest: Weak<String>,
     missed: Vec<Arc<String>>,
     announce: bool,
@@ -111,6 +111,7 @@ impl Session {
             lock(&self.replies).latest = Arc::downgrade(answer);
         }
         let replies = Arc::clone(&self.replies);
+        let mut previewable = None;
         ctx.delivery.on_stage(move |stage| {
             let mut replies = lock(&replies);
             // As it starts to go out, not once it has: a caller that has read it may ask again
@@ -118,7 +119,19 @@ impl Session {
             if std::mem::take(&mut sending) {
                 replies.sending -= 1;
             }
+            if stage == Stage::Writing {
+                previewable = replies.latest.upgrade();
+                previewable.take_if(|latest| !messages.iter().any(|m| Arc::ptr_eq(m, latest)));
+                if previewable.is_some() {
+                    replies.latest = Weak::new();
+                }
+            }
             if stage == Stage::Lost {
+                if let Some(answer) = &previewable
+                    && replies.latest.upgrade().is_none()
+                {
+                    replies.latest = Arc::downgrade(answer);
+                }
                 replies.missed.append(&mut messages);
                 replies.announce = !replies.missed.is_empty();
             }
@@ -887,14 +900,23 @@ mod tests {
                     delivery: &delivery,
                 };
                 let sent = b.call_tool("send_message", json!({"message":"Ship it?"}), &ctx);
+                let preview = || {
+                    let shown = request(&b, &session, "catchup", json!({}), true);
+                    shown["structuredContent"]["last_message"].clone()
+                };
                 delivery.write(|| {
                     // The bytes are out, and the server doesn't know it yet.
                     let check = request(&b, &session, "check_response", json!({}), true);
                     assert_eq!(text(&check), "no pending messages");
+                    assert_eq!(preview(), "latest answer");
                     written
                 });
-                let again = request(&b, &session, "check_response", json!({}), true);
                 let silent = sent.to_json()["structuredContent"]["silent"] == true;
+                if !written && !silent {
+                    assert_eq!(preview(), "", "the caller hasn't had it");
+                }
+                let again = request(&b, &session, "check_response", json!({}), true);
+                assert_eq!(preview(), "latest answer");
                 if written || silent {
                     assert_eq!(text(&again), "no pending messages");
                 } else {
