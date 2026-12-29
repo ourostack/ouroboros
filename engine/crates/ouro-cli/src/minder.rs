@@ -1163,7 +1163,7 @@ mod tests {
         }
         assert!(agent.ran.borrow().is_empty(), "{:?}", agent.ran.borrow());
         assert_eq!(previous::fixture::tag(&agent.bin()), "v2-alpha.48");
-        agent.wrote(7, 20, 90, 200);
+        agent.wrote(7, 20, 90, 100);
         let said = agent.look().unwrap();
         assert!(!said.failed, "{said:?}");
         assert!(
