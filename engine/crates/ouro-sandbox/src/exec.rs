@@ -192,7 +192,7 @@ pub fn run(
     }
     // The tool call is over: nothing it started may keep running.
     let interrupted = cancelled || timed_out;
-    let mut ended = if interrupted {
+    let ended = if interrupted {
         Vec::new()
     } else {
         foreground.left_running()
@@ -205,9 +205,9 @@ pub fn run(
             std::thread::spawn(move || child.wait());
             return Err(SandboxError::Cleanup(format!("process {pid}: {e}")));
         }
-        // Some of them may run on, so none is said to have ended.
-        ended.clear();
     }
+    #[cfg(unix)]
+    let ended = foreground.keep_only_ended(ended);
     let status = child.wait().ok();
     #[cfg(windows)]
     foreground.finish()?;
@@ -323,11 +323,15 @@ mod tests {
         !crate::is_alive(pid)
     }
 
+    /// Prints the last background pid once it runs `sleep`: until then it has the shell's name.
+    const STARTED: &str =
+        "p=$!; until ps -o comm= -p $p | grep -q sleep; do sleep 0.01; done; echo $p";
+
     #[test]
     fn what_a_command_left_running_is_named_and_ended() {
         let turn = CancelToken::new();
         let out = worker(
-            "(sleep 30 >/dev/null 2>&1 & echo $!); exit 3",
+            &format!("(sleep 30 >/dev/null 2>&1 & {STARTED}); exit 3"),
             &turn,
             20_000,
         );
@@ -346,6 +350,8 @@ mod tests {
             20_000,
         );
         assert_eq!((out.exit_code, &out.ended), (Some(0), &vec![]), "{out:?}");
+        let out = worker("(sleep 0.05 >/dev/null 2>&1 &)", &turn, 20_000);
+        assert_eq!(out.ended, [], "it was about to finish: {out:?}");
         let out = worker("sleep 30 & wait", &turn, 300);
         assert!(out.timed_out && out.ended.is_empty(), "{out:?}");
     }

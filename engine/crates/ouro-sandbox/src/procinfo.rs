@@ -458,11 +458,23 @@ pub(crate) fn group_members(group: i32) -> Option<Vec<(u32, String)>> {
             }
             // `pbsi_comm`: 16 bytes after four 32-bit numbers, ended by a zero when shorter.
             let name = info[16..32].split(|b| *b == 0).next().unwrap_or_default();
-            let name = String::from_utf8_lossy(name).into_owned();
+            let mut name = String::from_utf8_lossy(name).into_owned();
+            if name.starts_with("perl") && runs_timeout(*pid) {
+                name = "timeout".into();
+            }
             Some((u32::try_from(*pid).ok()?, name))
         });
         Some(running.collect())
     }
+}
+
+/// Whether this `perl` is Ouro's own `timeout`, a name that says more to whoever started it.
+#[cfg(target_os = "macos")]
+fn runs_timeout(pid: i32) -> bool {
+    std::process::Command::new("/bin/ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("/timeout "))
 }
 
 #[cfg(target_os = "linux")]
