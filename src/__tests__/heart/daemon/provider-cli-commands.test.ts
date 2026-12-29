@@ -139,7 +139,7 @@ import { redactCliArgs } from "../../../heart/daemon/cli-arg-redaction"
 import * as agentConfigCheck from "../../../heart/daemon/agent-config-check"
 import * as sessionActivity from "../../../heart/session-activity"
 import { pingProvider } from "../../../heart/provider-ping"
-import { buildAgentProviderVisibility } from "../../../heart/provider-visibility"
+import { buildAgentProviderVisibility, providerVisibilityStatusRows } from "../../../heart/provider-visibility"
 import type {
   ProviderCredentialPool,
   ProviderCredentialPoolReadResult,
@@ -3890,8 +3890,15 @@ describe("provider CLI command execution", () => {
     })
     const other = lane === "outward" ? "inner" : "outward"
     expect(visibility.lanes.find((entry) => entry.lane === other)?.readiness.status).toBe("unknown")
-    const status = await runOuroCli(["provider", "status", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot))
+    const status = await runOuroCli(["status", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot))
     expect(status).toContain("failed: 401 invalid x-api-key; answering on the backup minimax / MiniMax-M2.5")
+    const providers = providerVisibilityStatusRows(visibility)
+    const json = await runOuroCli(["status", "--json"], makeCliDeps(homeDir, bundlesRoot, {
+      sendCommand: async () => ({ ok: true, data: { overview: {}, workers: [], senses: [], sync: [], agents: [], providers } }),
+    }))
+    expect(JSON.parse(json).providers.find((entry: { lane: string }) => entry.lane === lane)).toMatchObject({
+      readiness: "failed", detail: "401 invalid x-api-key; answering on the backup minimax / MiniMax-M2.5",
+    })
 
     mockPingProvider.mockResolvedValue({ ok: false, classification: "auth-failure", message: "401 unavailable" })
     await runOuroCli(["check", "--agent", "Slugger", "--lane", lane], makeCliDeps(homeDir, bundlesRoot))
@@ -3899,6 +3906,7 @@ describe("provider CLI command execution", () => {
     const failed = buildAgentProviderVisibility({ agentName: "Slugger", agentRoot: root, homeDir })
     expect(failed.lanes.find((entry) => entry.lane === lane)?.readiness.backup).toBeUndefined()
     expect(failed.lanes.find((entry) => entry.lane === lane)?.readiness.status).toBe("failed")
+    expect(await runOuroCli(["status", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot))).not.toContain("answering on the backup")
   })
 
   it("ouro use --force records the broken binding without durable readiness state", async () => {
