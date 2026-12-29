@@ -2260,12 +2260,38 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
         .unwrap();
     hear(serde_json::to_value(peer.note(now, false).unwrap()).unwrap());
     assert!(board(now).contains("watch print on studio: #2 back"));
+    // A line an earlier run had printed is only told before the expiry, unless somebody stopped
+    // the job. This machine can't look again, so the note has to say until when it counts.
+    for (waiting, resumed, outlives) in [
+        ("repeats", true, false),
+        ("repeats", false, true),
+        ("matched", true, true),
+    ] {
+        let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
+        row.body["matched"] = json!([]);
+        row.body["repeats"] = json!([]);
+        row.body[waiting] = json!(["the proof is ready"]);
+        row.body["resume_job"] = json!(resumed);
+        peer.store
+            .cas_update(kind, "print", row.generation, &row.body)
+            .unwrap();
+        hear(serde_json::to_value(peer.note(now, false).unwrap()).unwrap());
+        for (at, covers) in [(now, true), (now + 1, outlives)] {
+            let seen = board(at);
+            assert_eq!(
+                seen.contains("watch print on studio: #2 back"),
+                covers,
+                "{waiting}, resumed {resumed}: {seen}"
+            );
+        }
+    }
     // The last wake can still be waiting for its starter to finish. A match
     // outlives the deadline for new matches, but an expiry notice isn't work.
     for reason in ["expired", "matched"] {
         let kind = ouro_arc::KIND_JOB_MONITORS;
         let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
         row.body["matched"] = json!([]);
+        row.body["resume_job"] = json!(false);
         row.body["wakes"] = json!(1);
         row.body["wake"] = json!({"reason":reason,"at_ms":now,"last":true});
         peer.store

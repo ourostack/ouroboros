@@ -1741,6 +1741,46 @@ fn a_finished_wake_covers_nothing_once_its_job_is_stopped_by_hand() {
 
 #[cfg(unix)]
 #[test]
+fn an_end_not_told_yet_covers_its_step_whatever_became_of_the_job() {
+    // A command can fail to start again while an earlier wake's turn runs. Its job was killed.
+    for (reason, told) in [("resume_failed", true), ("stopped", false)] {
+        let w = asked_world();
+        let id = w
+            .monitor(
+                "echo news; sleep 60",
+                json!({"wake_on":"line","match":"^news","max_wakes":3,
+                    "prompt":"Promise-Step: cut#1"}),
+            )
+            .unwrap();
+        w.wait_output(&id, "news");
+        assert!(wait_for(|| {
+            w.clock.advance(60_000);
+            w.scheduler.tick().tasks_ran == [id.clone()]
+        }));
+        let job = w.record(&id).job_id;
+        w.daemon.job_manager().unwrap().kill(&job).unwrap();
+        let arc = w.arc();
+        let mut row = arc.get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+        row.body["ended"] = json!({"reason": reason});
+        arc.cas_update(KIND_JOB_MONITORS, &id, row.generation, &row.body)
+            .unwrap();
+        let monitor = w.record(&id);
+        let board = w.board();
+        assert_eq!(
+            board.contains(&format!("watch {id}: #1 cut it")),
+            told,
+            "{reason}: {board}"
+        );
+        assert_eq!(w.record(&id), monitor, "reading changed the watch");
+        let fired = scan(&w.daemon, w.daemon.clock().now_ms()).fired;
+        assert_eq!(fired.len(), usize::from(told), "{reason}");
+        let wake = w.record(&id).wake;
+        assert_eq!(wake.is_some_and(|w| w.reason == reason), told);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_failed_last_wake_covers_its_step_while_it_will_run_again() {
     for (attempts, again) in [(0, true), (1, true), (2, false)] {
         let w = asked_world();

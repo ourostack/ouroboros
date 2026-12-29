@@ -35,8 +35,12 @@ pub(crate) struct Observation {
     /// agent before its expiry does. It covers its work even if its job is over.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     wake_due: bool,
-    /// Its job ended by itself, has no record or waits to be resumed: the next scan wakes the agent
-    /// or starts the job again, so it covers its work until then.
+    /// Such a wake comes even if no scan runs before the expiry. Only the machine that keeps the
+    /// watch asks: its note leaves the expiry out then.
+    #[serde(skip)]
+    wake_outlives_expiry: bool,
+    /// Its job ended by itself, has no record or waits to be resumed, or its end is yet to be told:
+    /// the next scan wakes the agent or starts the job again, so it covers its work until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     next_scan_acts: bool,
     #[serde(
@@ -67,6 +71,7 @@ impl Observation {
         let mut result = Self {
             source: Some(m.wake_on),
             wake_due: m.wake.is_some() || !m.matched.is_empty(),
+            wake_outlives_expiry: m.wake.is_some() || !m.matched.is_empty(),
             last_scan_ms: arc.last_monitor_scan(id).or(m.last_scan_ms),
             ..Self::default()
         };
@@ -116,6 +121,7 @@ impl Observation {
                     if over && !told && m.wake_on == WakeOn::Line {
                         let unread = super::unread(m, &job);
                         result.wake_due |= unread.news;
+                        result.wake_outlives_expiry |= unread.news;
                         repeats |= unread.repeats;
                     }
                     process
@@ -132,7 +138,13 @@ impl Observation {
                 result.wake_due = stopped_by_hand || told_at < m.expires_at_ms;
                 // The command starts again only after they're told, which they won't be.
                 result.next_scan_acts &= result.wake_due || !m.resume_job;
+                result.wake_outlives_expiry = stopped_by_hand;
             }
+            // Whatever became of its job, as when a command couldn't be started again on resume.
+            result.next_scan_acts |= m
+                .ended
+                .as_ref()
+                .is_some_and(|e| !matches!(e.reason.as_str(), "stopped" | "expired"));
             result.state = match process {
                 JobProcess::Frozen => {
                     result.first_seen_stopped_ms = m.first_seen_stopped_ms;
@@ -169,7 +181,7 @@ impl Observation {
     /// The scan that finds the expiry passed still tells a match, an exit or a crash. Without
     /// a match, a job that waits to be resumed only expires.
     pub(super) fn wakes_after_expiry(self, m: &JobMonitor) -> bool {
-        self.wake_due || (self.next_scan_acts && !m.resume_job)
+        self.wake_outlives_expiry || (self.next_scan_acts && !m.resume_job)
     }
 
     pub(crate) fn wake_due(self) -> bool {
