@@ -132,8 +132,8 @@ pub(crate) struct Restarting {
 }
 
 /// The release this machine's job is moving agents onto now.
-pub(crate) fn restarting_now() -> Option<Restarting> {
-    restarting(read_state(), &ouro_daemon::heart::launchd::system)
+pub(crate) fn restarting_now(home: Option<&Path>) -> Option<Restarting> {
+    restarting(read_state(home), &ouro_daemon::heart::launchd::system)
 }
 
 /// The release the job is moving agents onto, by its own record in `state` and launchd's.
