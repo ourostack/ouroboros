@@ -511,6 +511,13 @@ impl Host {
         if !errand.takes() && self.reached(p, began).is_some() {
             return "overtaken";
         }
+        let keys = errand.jobs.iter().map(|job| {
+            let key = job.key.strip_prefix(BACK).unwrap_or(&job.key);
+            key.to_string()
+        });
+        if self.answered_beside(&errand.jobs, &keys.collect::<Vec<_>>()) {
+            return "overtaken";
+        }
         let handed = Handed {
             from: side,
             text: &text,

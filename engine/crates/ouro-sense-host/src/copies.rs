@@ -234,6 +234,15 @@ impl Host {
         true
     }
 
+    /// Whether another copy answered all of `jobs`, which came in as `keys`: asked before a side
+    /// turn tells their sender how they stand.
+    pub(super) fn answered_beside(&self, jobs: &[Job], keys: &[String]) -> bool {
+        self.inner.copies.get().is_some_and(|copies| {
+            jobs.iter().all(Self::comes_to_one_copy)
+                && Arc::clone(copies).answered(keys, jobs.iter().any(Job::is_cut_off), false)
+        })
+    }
+
     /// The messages that the running turn of `job` answers.
     fn keys_of(&self, job: &Job) -> Vec<String> {
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);

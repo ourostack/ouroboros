@@ -63,6 +63,8 @@ struct Model {
     trace_turns: std::sync::OnceLock<ArcStore>,
     /// The next call on any copy hangs while this is set, and takes it.
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    /// The same for this copy's next call alone.
+    own_hang: Mutex<Option<Arc<AtomicBool>>>,
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
@@ -111,7 +113,8 @@ impl ModelExecutor for Model {
                 why,
             });
         }
-        let hang = self.hang.lock().unwrap().take();
+        let own = self.own_hang.lock().unwrap().take();
+        let hang = own.or_else(|| self.hang.lock().unwrap().take());
         while hang.as_ref().is_some_and(|h| h.load(SeqCst)) {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -319,6 +322,7 @@ impl World {
             asked: Mutex::default(),
             trace_turns: Default::default(),
             hang: Arc::clone(&self.hang),
+            own_hang: Mutex::default(),
             tool: Arc::clone(&self.tool),
             refused: AtomicBool::new(false),
             declines: AtomicBool::new(false),
@@ -2935,9 +2939,14 @@ impl World {
         self.teams_with(copy, unconfirmed, capabilities)
     }
 
-    /// Teams as it is, which shows an answer while it is written. Each piece counts as sent.
+    /// Teams as it is, which shows an answer while it is written. Each piece counts as sent. It
+    /// shows no typing, so that no side turn says how it stands whenever a test's clock jumps.
     fn live_teams_on(&self, copy: &Copy) -> Chatting {
-        self.teams_with(copy, false, sense_teams::capabilities())
+        let capabilities = Capabilities {
+            typing: false,
+            ..sense_teams::capabilities()
+        };
+        self.teams_with(copy, false, capabilities)
     }
 
     fn teams_with(&self, copy: &Copy, unconfirmed: bool, capabilities: Capabilities) -> Chatting {
@@ -3635,6 +3644,32 @@ fn a_question_nobody_answered_while_its_machine_slept_is_answered_when_it_wakes(
     assert!(here.iter().any(|said| said == "By hand"), "{here:?}");
     let (here, _) = answers_after_a_sleep(false, Waking::Refused);
     assert_eq!(here.len(), 1, "{here:?}");
+}
+
+#[test]
+fn a_machine_that_wakes_does_not_say_how_it_stands_once_the_other_one_answered() {
+    let (w, first, teams, hangs) =
+        copied_with(|w, first| w.teams_with(first, false, sense_teams::capabilities()));
+    // The side turn that tells the person the answer takes a while sleeps with its machine.
+    let side = Arc::new(AtomicBool::new(true));
+    *first.model.own_hang.lock().unwrap() = Some(Arc::clone(&side));
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    assert_eq!(sent_by(&there), 1);
+    assert_eq!(first.host.idle_counts().0, 2, "both its turns still run");
+    side.store(false, SeqCst);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.host.idle_counts().0 > 1 {
+        assert!(
+            std::time::Instant::now() < until,
+            "the side turn never ended"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!((sent_by(&teams), sent_by(&there)), (0, 1));
 }
 
 #[test]
