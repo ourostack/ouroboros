@@ -12519,7 +12519,7 @@ fn a_refused_picture_stays_out_while_other_pictures_reach_each_step() {
 }
 
 #[test]
-fn refused_pictures_are_found_among_many_and_every_good_one_stays() {
+fn a_refused_picture_among_many_takes_only_its_neighbours_with_it() {
     struct Refuse {
         bad: Vec<String>,
         seen: Mutex<Vec<Vec<String>>>,
@@ -12555,8 +12555,17 @@ fn refused_pictures_are_found_among_many_and_every_good_one_stays() {
             )
         }
     }
-    // Picture 0 is the oldest, so the search reaches it last.
-    for (count, bad) in [(12, vec![0]), (4, vec![0, 2]), (30, vec![3, 17])] {
+    for (count, bad, kept) in [
+        (8, vec![5], (0..8).filter(|i| *i != 5).collect::<Vec<_>>()),
+        (3, vec![0, 2], vec![1]),
+        // Too many pairs to try them all: back to the newest that work.
+        (4, vec![0, 2], vec![3]),
+        // Out in pairs of neighbours.
+        (12, vec![0], (2..12).collect()),
+        // Two apart: only the newest quarter has neither.
+        (30, vec![3, 17], (23..30).collect()),
+        (3, vec![0, 1, 2], vec![]),
+    ] {
         let rig = Rig::new(vec![]);
         let model = Refuse {
             bad: bad.iter().map(|i| format!("p{i}")).collect(),
@@ -12583,14 +12592,13 @@ fn refused_pictures_are_found_among_many_and_every_good_one_stays() {
         assert!(matches!(out, TurnOutcome::Completed { .. }));
 
         let seen = model.seen.lock().unwrap();
-        let mut good: Vec<String> = (0..count)
-            .filter(|i| !bad.contains(i))
-            .map(|i| format!("p{i}"))
-            .collect();
-        good.push("later".into());
-        assert_eq!(seen.last().unwrap(), &good, "{count} pictures, bad {bad:?}");
-        let opened = seen.iter().filter(|r| r.iter().any(|h| h == "later"));
-        assert_eq!(opened.count(), 1, "the next step searched again");
+        let mut want: Vec<String> = kept.iter().map(|i| format!("p{i}")).collect();
+        want.push("later".into());
+        assert_eq!(seen.last().unwrap(), &want, "{count} pictures, bad {bad:?}");
+        let accepted = seen
+            .iter()
+            .filter(|r| !r.iter().any(|h| model.bad.contains(h)));
+        assert_eq!(accepted.count(), 2, "one reply a step, and none dropped");
     }
 }
 
