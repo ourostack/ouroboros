@@ -197,11 +197,17 @@ fn abilities(data: &Value, facts: &Facts) -> Vec<Ability> {
     all.extend(of_the_machine.map(|l| Ability::of(&l.area, State::Not, l)));
     // Watches and cut-off turns stay with a machine, and this one can't hear theirs.
     let said = data["diagnostics"].as_array().unwrap_or(&empty);
-    let left = said.iter().filter(|d| d["code"] == "waiting_for_machine");
-    all.extend(left.map(|d| Ability {
-        fix: d["repair"].as_str().map(str::to_string),
-        actor: d["actor"].as_str().map(str::to_string),
-        ..Ability::new("work left behind", State::Not, text(&d["message"]))
+    all.extend(said.iter().filter_map(|d| {
+        let state = match d["code"].as_str()? {
+            "waiting_for_machine" => State::Not,
+            "machine_work_unchecked" => State::Untried,
+            _ => return None,
+        };
+        Some(Ability {
+            fix: d["repair"].as_str().map(str::to_string),
+            actor: d["actor"].as_str().map(str::to_string),
+            ..Ability::new("work left behind", state, text(&d["message"]))
+        })
     }));
 
     for had in &facts.elsewhere.had {
@@ -685,7 +691,7 @@ mod tests {
         let mut data = report();
         data["diagnostics"] = json!([
             {"code": "waiting_for_machine", "severity": "error", "actor": "human-choice",
-                "message": "Waiting for old-mac: watch `build`", "repair": "Reconnect it"},
+                "message": "Waiting for old-mac (id-1): watch `build`", "repair": "Reconnect it"},
             {"code": "other", "severity": "error", "message": "something else"},
         ]);
         let facts = facts(false, true);
@@ -698,6 +704,12 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("something else"), "{text}");
+
+        // Nobody knows whether any was left when that couldn't be read.
+        data["diagnostics"] = json!([{"code": "machine_work_unchecked", "severity": "error",
+            "message": "Could not check work left on other machines"}]);
+        let all = abilities(&data, &facts);
+        assert_eq!(one(&all, "work left behind").state, State::Untried);
     }
 
     #[test]

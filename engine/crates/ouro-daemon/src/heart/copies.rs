@@ -646,6 +646,8 @@ struct State {
     told_worked: HashSet<String>,
     /// For [`Note::before`].
     before: Option<Before>,
+    /// What this machine's last note said worked has been taken over from it.
+    recalled: bool,
 }
 
 /// Where the notes go.
@@ -1070,10 +1072,11 @@ impl Copies {
     fn recall_working(&self) {
         let (notes, _) = read_notes(&self.place).unwrap_or_default();
         let own = notes.into_iter().find(|n| n.machine == self.place.machine);
+        let mut state = lock(&self.state);
+        state.recalled = true;
         let Some(own) = own else {
             return;
         };
-        let mut state = lock(&self.state);
         state.before = before(&own, &self.place.host);
         if !own.host.is_empty() && own.host != self.place.host {
             return;
@@ -1310,9 +1313,15 @@ impl Copies {
     /// Publishes this copy's note.
     fn publish(&self, stopped: bool) -> Result<(), String> {
         let _git = lock(&self.git);
+        let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
+        // A note can go out before the first beat, as when a machine is declared lost while the
+        // vault is asked for the key. It replaces the last one, so it says what that one did.
+        if !lock(&self.state).recalled {
+            self.fetch_notes()?;
+            self.recall_working();
+        }
         let now = self.clock.now_ms();
         let note = self.note(now, stopped)?;
-        let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
         let (senses, teams) = (note.senses, note.teams);
         let worked = note.worked.unwrap_or_default();
@@ -1348,6 +1357,24 @@ impl Copies {
         Ok(())
     }
 
+    /// Brings every copy's note from the remote. The caller holds the repository.
+    fn fetch_notes(&self) -> Result<String, String> {
+        let refs = format!("+{REFS}*:{REFS}*");
+        self.git(
+            &[
+                "fetch",
+                "-q",
+                "--prune",
+                "--no-tags",
+                // Else a bundle that is a partial clone has git keep every note for good.
+                "--no-filter",
+                &self.place.remote,
+                &refs,
+            ],
+            None,
+        )
+    }
+
     /// Drops the notes that newer ones replaced. The caller holds the repository.
     fn tidy(&self) {
         // Git never drops what a pack with this mark holds. Reads made while the bundle is a
@@ -1365,20 +1392,7 @@ impl Copies {
     fn read(&self, connected: &[String]) -> Result<(), String> {
         let _git = lock(&self.git);
         let from = self.clock.now_ms();
-        let refs = format!("+{REFS}*:{REFS}*");
-        let fetched = self.git(
-            &[
-                "fetch",
-                "-q",
-                "--prune",
-                "--no-tags",
-                // Else a bundle that is a partial clone has git keep every note for good.
-                "--no-filter",
-                &self.place.remote,
-                &refs,
-            ],
-            None,
-        );
+        let fetched = self.fetch_notes();
         // Offline, what was last read still says who is around.
         let read = read_notes(&self.place);
         let fetched = fetched.and_then(|_| match read {

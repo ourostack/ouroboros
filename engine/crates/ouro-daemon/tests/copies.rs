@@ -2068,6 +2068,34 @@ mod machine_loss {
             .status
     }
 
+    /// As while a restarted daemon still waits for its vault.
+    #[test]
+    fn a_loss_declared_before_the_first_beat_keeps_what_last_worked_here() {
+        let w = World::new();
+        let mut b = w.start("studio");
+        b.copies.beat();
+        // The backup has a watch the other machine kept.
+        b.machine = "mini";
+        watch(&b, "build", T0);
+        b.machine = "studio";
+        b.copies = Arc::new(Copies::new(
+            w.place("studio", "studio", "host-studio"),
+            b.store.clone(),
+            w.clock.clone(),
+            Box::new(Here::default),
+            b.daemon.telemetry_sink(),
+        ));
+        w.clock.advance(MINUTE);
+        let said = declare(&b, "mini", Trust::Family).unwrap();
+        assert!(!said.to_string().contains("have not been told"), "{said}");
+        b.copies.beat();
+
+        w.start("mini").copies.beat();
+        let place = w.place("mini", "mini", "host-mini");
+        let found = had_elsewhere_at(&place, w.clock.now_ms());
+        assert!(found.find(Kind::Sense, "imessage").is_some(), "{found:?}");
+    }
+
     #[test]
     fn unknown_is_a_separate_group_and_a_copied_job_is_only_a_record() {
         let w = World::new();
