@@ -6,6 +6,7 @@ use ouro_core::telemetry::NullSink;
 use ouro_core::{ManualClock, SeqRng, StopReason, ToolCall, ToolOutcome};
 use ouro_providers::{RecordingSleeper, RetryPolicy, RetryingExecutor};
 use std::sync::mpsc;
+use std::time::Duration;
 
 const WATCHDOG: Duration = Duration::from_secs(5);
 

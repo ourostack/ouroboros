@@ -211,10 +211,11 @@ pub(crate) fn start(
                         }
                     }
                 }
-                if winner.is_none() && !running.is_cancelled() {
-                    if let Some(error) = errors.into_iter().flatten().next() {
-                        let _ = out.send(Err(error));
-                    }
+                if winner.is_none()
+                    && !running.is_cancelled()
+                    && let Some(error) = errors.into_iter().flatten().next()
+                {
+                    let _ = out.send(Err(error));
                 }
                 // Closing the winning stream releases its collector and tools immediately.
                 // The owned coordinator, not the turn, waits for the cancelled request.
