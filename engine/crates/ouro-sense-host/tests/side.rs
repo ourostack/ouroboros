@@ -585,6 +585,8 @@ fn the_side_strand_takes_only_what_the_busy_turn_has_not_read() {
     let asked = chat.side(1);
     assert!(asked.contains("start nothing"), "{asked}");
     wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
+    // Whoever writes next waits from that turn's end.
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
 
     chat.pass(1);
     chat.nora("k2", "and turn the porch light on");
