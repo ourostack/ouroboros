@@ -738,7 +738,7 @@ impl World {
         if sense == "a2a" {
             let path = root.join("agent.json");
             let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            agent["senses"]["imessage"]["enabled"] = json!(false);
+            agent["senses"] = json!({"cli": {"enabled": true}, "a2a": {"enabled": true}});
             std::fs::write(path, agent.to_string()).unwrap();
         }
         let daemon = Arc::new(
