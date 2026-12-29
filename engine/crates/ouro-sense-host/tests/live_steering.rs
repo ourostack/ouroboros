@@ -1185,6 +1185,8 @@ fn check_stopped_then_still(deferred: bool) {
     let kept: Arc<std::sync::OnceLock<ouro_arc::ArcStore>> = Arc::default();
     let store = kept.clone();
     let answer = "chat:chat-dm:decision";
+    let (began, resumed) = std::sync::mpsc::channel();
+    let began = Mutex::new(began);
     let runner = Scripted::with_resume(
         |req, _| {
             if req.text == "deploy it" {
@@ -1198,7 +1200,12 @@ fn check_stopped_then_still(deferred: bool) {
             }
             TurnReply::Text(format!("re: {}", req.text))
         },
-        move |_, _| {
+        move |_, cancel| {
+            began.lock().unwrap().send(()).unwrap();
+            while cancel.take_steering().is_empty() {
+                cancel.beat();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             let store = store.get().unwrap();
             if deferred {
                 store.defer_refused_answer(answer, 1, &[], 1).unwrap();
@@ -1219,6 +1226,8 @@ fn check_stopped_then_still(deferred: bool) {
     client.send_inbound(&dm("ask", "deploy it")).unwrap();
     assert!(rig.host.wait_idle(T));
     client.send_inbound(&dm("decision", "1")).unwrap();
+    resumed.recv_timeout(T).unwrap();
+    client.send_inbound(&dm("more", "check the logs")).unwrap();
     assert!(rig.host.wait_idle(T));
     wait_for("the answer to end", || {
         rig.host.poll_outage_replays();
@@ -1232,10 +1241,11 @@ fn check_stopped_then_still(deferred: bool) {
     );
     // No clean start answers in its place.
     assert!(host_events(&rig, "recovery_turn").is_empty());
-    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    // What the attempt had read but not answered gets its own turn.
+    assert_eq!(rec.texts()[1..], ["re: check the logs"]);
     client.send_inbound(&dm("next", "status?")).unwrap();
     assert!(rig.host.wait_idle(T));
-    assert_eq!(rec.texts()[1..], ["re: status?"]);
+    assert_eq!(rec.texts()[2..], ["re: status?"]);
     client.shutdown();
 }
 
