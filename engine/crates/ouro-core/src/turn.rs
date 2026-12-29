@@ -3310,6 +3310,7 @@ fn run_fenced_executed_turn(
         caller_cancel: deps.cancel,
     };
     with_checkpoint_heartbeat(hcfg, |fence| {
+        let picked_up = initial_commit.is_none();
         if let Some(init) = initial_commit {
             fence.verify_still_owner()?;
             if init.needs_restore {
@@ -3337,6 +3338,24 @@ fn run_fenced_executed_turn(
             }
         } else {
             fence.verify_still_owner()?;
+        }
+        // An attempt that was cut off in its second look left a finished reply. It goes out now:
+        // another look could be cut off too, until the turn is given up and the reply lost.
+        if picked_up
+            && history.last().is_some_and(|m| has_text(m, LOOK_AGAIN))
+            && let Some(text) = held_reply(history)
+        {
+            if forget_quiet_look(history, &text) {
+                persist_step(history, commit_history, Some(fence))?;
+            }
+            return Ok(FencedDriveOutcome {
+                outcome: TurnOutcome::Completed {
+                    text,
+                    steps: 0,
+                    usage: *usage,
+                },
+                suspended_successor_generation: None,
+            });
         }
         let fenced_deps = TurnDeps {
             model: deps.model,
@@ -6549,9 +6568,13 @@ fn forget_quiet_look(history: &mut Vec<Message>, reply: &str) -> bool {
     let is_look = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(LOOK_AGAIN));
     let is_line = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if crate::waiting::is_line(text));
     // A pickup's prompt answers for nothing once the reply is out, and would read as one owed. The
-    // host may have put the turn's evidence before it; anything after it is news, and stays.
+    // host may have put the turn's evidence before it; anything after it is news, and stays. So
+    // does another turn's pickup, whose answer is its own.
+    let opens = |m: &&Message| m.id.as_deref().is_some_and(|id| id.starts_with(TURN_MARK));
+    let turn = history[..look].iter().rfind(opens).map(|m| m.id.clone());
     let only_goes_on = |m: &Message| {
         m.read_notes.is_empty()
+            && turn.as_ref().is_none_or(|id| *id == m.id)
             && (m.content.iter()).all(|b| matches!(b, ContentBlock::Text { .. }))
             && matches!(m.content.last(), Some(ContentBlock::Text { text, .. }) if text.starts_with(GO_ON))
     };
