@@ -1115,6 +1115,14 @@ impl Host {
         ctx.refusal_settled
     }
 
+    /// Ends an attempt that couldn't read what its turn decided on a card. Nothing has run yet,
+    /// so it is tried again like any failed attempt, and given up with the last one.
+    fn decision_unread(&self, ctx: &mut Ctx<'_>, e: &ouro_arc::ArcError) -> bool {
+        self.decision_store_failed("replay", e);
+        let detail = format!("failed to read this turn's decision: {e}");
+        self.on_failure(ctx, true, false, &detail)
+    }
+
     fn decision_store_failed(&self, step: &str, e: &ouro_arc::ArcError) {
         self.emit(
             "decision_store_failed",
@@ -2806,14 +2814,8 @@ impl Host {
             }
             // A card answered outside its thread resumes the original session, even
             // after the checkpoint was spent. Check it before taking another attempt.
-            let decided = match self.decisions().decided(&job.key) {
-                Ok(decided) => decided,
-                Err(e) => {
-                    self.decision_store_failed("replay", &e);
-                    return false;
-                }
-            };
-            if let Some(Decided::Approval(approved)) = &decided
+            let decided = self.decisions().decided(&job.key);
+            if let Ok(Some(Decided::Approval(approved))) = &decided
                 && approved.session_id != session
                 && !runner.wait_for_foreground(&approved.session_id)
             {
@@ -3011,7 +3013,11 @@ impl Host {
     }
 
     /// Returns whether the turn is finished (false leaves it incomplete for replay).
-    fn run_job(&self, ctx: &mut Ctx<'_>, #[cfg(windows)] decided: Option<Decided>) -> bool {
+    fn run_job(
+        &self,
+        ctx: &mut Ctx<'_>,
+        #[cfg(windows)] decided: ouro_arc::Result<Option<Decided>>,
+    ) -> bool {
         let p = &ctx.job.params;
         if let Some(handed) = Handed::of(p) {
             return self.send_handed(ctx, &handed);
@@ -3033,19 +3039,10 @@ impl Host {
         // by now the card it answered is let go. A turn put off as the daemon stopped starts
         // its first attempt over, so the count can't tell a replay.
         #[cfg(not(windows))]
-        let decided = match self.decisions().decided(&ctx.job.key) {
+        let decided = self.decisions().decided(&ctx.job.key);
+        let decided = match decided {
             Ok(decided) => decided,
-            Err(e) => {
-                self.decision_store_failed("replay", &e);
-                // A first attempt has no replay booked yet to look again.
-                return ctx.attempt == 1
-                    && self.on_failure(
-                        ctx,
-                        true,
-                        false,
-                        &format!("failed to read this turn's decision: {e}"),
-                    );
-            }
+            Err(e) => return self.decision_unread(ctx, &e),
         };
         if let Some(Decided::Approval(approved)) = decided {
             return self.replay_approval(ctx, &ck, approved);
@@ -4862,6 +4859,8 @@ impl Host {
             Ok(false) => {}
             Err(e) => {
                 self.decision_store_failed("refusal_stop", &e);
+                // Nothing may answer in its place, so it only waits to look again.
+                self.book_replay(ctx.job, ctx.attempt);
                 return false;
             }
         }
@@ -4881,25 +4880,16 @@ impl Host {
         }
         let resumed_record = match self.decisions().resumed_record(&ctx.job.key) {
             Ok(record) => record,
-            Err(e) => {
-                self.decision_store_failed("replay", &e);
-                return false;
-            }
+            Err(e) => return self.decision_unread(ctx, &e),
         };
         let resumed = resumed_record.is_some();
         let resuming = match self.decisions().resuming(&ctx.job.key) {
             Ok(resuming) => resuming,
-            Err(e) => {
-                self.decision_store_failed("replay", &e);
-                return false;
-            }
+            Err(e) => return self.decision_unread(ctx, &e),
         };
         let was_interrupted = match self.decisions().was_interrupted(&ctx.job.key) {
             Ok(v) => v,
-            Err(e) => {
-                self.decision_store_failed("replay", &e);
-                return false;
-            }
+            Err(e) => return self.decision_unread(ctx, &e),
         };
         // Single-transaction WAL snapshot read of BOTH the checkpoint and its shared
         // disposition so an atomic retirement by another process can never be observed as
