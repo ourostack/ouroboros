@@ -1388,6 +1388,7 @@ impl SelfHealingScorecard {
                 "Apple push connection retrying without incoming data".into()
             }
             sense_codes::DAEMON_NOT_RUNNING => "daemon not running".into(),
+            sense_codes::DAEMON_NOT_ANSWERING => "daemon not answering".into(),
             sense_codes::SENSE_PAUSED => format!("{} paused", senses()),
             sense_codes::SENSE_DISCONNECTED => format!("{} not connected", senses()),
             sense_codes::SENSE_REPORTS_ERROR => format!("{} reporting a problem", senses()),

@@ -1,0 +1,1 @@
+`ouro-v2 doctor` no longer tells a busy machine to update or restart when its daemon is running and only slow to answer. The `build` line says the daemon didn't answer and is unproven, and each sense says the same instead of "the daemon isn't running". A daemon that answers without naming its installed build is still red, with the same fix.

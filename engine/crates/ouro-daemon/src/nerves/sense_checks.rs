@@ -31,6 +31,8 @@ use std::path::Path;
 pub mod codes {
     /// The daemon isn't running, so no sense is answering.
     pub const DAEMON_NOT_RUNNING: &str = "daemon_not_running";
+    /// The daemon runs and didn't answer in time, so nothing is known of its senses.
+    pub const DAEMON_NOT_ANSWERING: &str = "daemon_not_answering";
     /// The agent, or this sense, was paused on purpose.
     pub const SENSE_PAUSED: &str = "sense_paused";
     /// The sense is enabled but not connected to the daemon.
@@ -211,7 +213,9 @@ pub fn check(
             // One connected here gets the messages that come here, even paused.
             let off_here = live.is_some_and(|live| {
                 let entry = live_entry(live, id).unwrap_or(&Value::Null);
-                live["paused"] != true && entry["connected"] != true
+                live["daemon_silent"] != true
+                    && live["paused"] != true
+                    && entry["connected"] != true
             });
             match off_here.then(|| copy_with(&copies, id)).flatten() {
                 None => found,
@@ -269,6 +273,15 @@ fn verdict(
             RepairActor::AgentRunnable,
         );
     };
+    if live["daemon_silent"] == true {
+        return red(
+            "the daemon is running but didn't answer in time, so whether this sense works isn't known"
+                .into(),
+            codes::DAEMON_NOT_ANSWERING,
+            "run `ouro-v2 doctor` again in a few minutes: a busy machine's daemon answers late, and the minder (`ouro-v2 mind`) starts one that stays silent again".into(),
+            RepairActor::AgentRunnable,
+        );
+    }
     let entry = live_entry(live, id).unwrap_or(&Value::Null);
     if live["paused"] == json!(true) || entry["paused"] == json!(true) {
         return red(
@@ -1206,6 +1219,12 @@ mod tests {
             down.iter()
                 .all(|v| v.problem.as_ref().unwrap().code == codes::DAEMON_NOT_RUNNING)
         );
+
+        for v in check(Some(&json!({"daemon_silent": true}))) {
+            let slow = v.problem.unwrap();
+            assert_eq!(slow.code, codes::DAEMON_NOT_ANSWERING);
+            assert!(!slow.fix.contains("restart"), "{}", slow.fix);
+        }
 
         let paused = check(Some(&live(json!([]), true)));
         assert_eq!(
