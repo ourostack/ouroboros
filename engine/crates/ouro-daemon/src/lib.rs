@@ -6878,14 +6878,18 @@ impl Daemon {
                 }
             }
         }
-        let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
+        // An answer to an approval went on with the turn that asked, and its reply is there.
+        let asked = (self.sense_host().filter(|_| req.clean_context))
+            .and_then(|host| host.answered_for(key));
+        let ran_as = asked.as_deref().unwrap_or(key);
+        let cut_off = match resume::find(&shared.arc, req, ran_as, &mut history)? {
             Found::Nothing => None,
             Found::Steps { start, ask } => Some((start, ask)),
             Found::Reply { text, held } => {
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
                 done.held = held;
-                done.delivered = resume::delivered(&history, key);
+                done.delivered = resume::delivered(&history, ran_as);
                 return Ok(done);
             }
             Found::Approval(checkpoint) => {
