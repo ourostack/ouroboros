@@ -4924,11 +4924,11 @@ fn a_chat_turn_cut_off_by_a_move_is_answered_on_the_machine_its_sense_moved_to()
     hangs.store(false, SeqCst);
 }
 
-/// How often a line went out that another session had handed to the turn cut off here, whose
-/// machine then died with its database already copied: from that machine, which comes back after
-/// `away`, and from the other one.
-fn handed_line_after_a_move(away: u64) -> (usize, usize) {
+/// The first machine is busy in Teams when another session hands that chat a line, `quiet` after
+/// its last note. Its database is then copied.
+fn copied_with_a_line_handed(quiet: u64) -> (World, Copy, Chatting, Arc<AtomicBool>) {
     let (w, first, teams, hangs) = copied_with_teams_up(false);
+    w.clock.advance(quiet);
     let handed = Handed {
         from: "cli:here",
         text: "Your train leaves at nine.",
@@ -4938,32 +4938,67 @@ fn handed_line_after_a_move(away: u64) -> (usize, usize) {
     let relayed = first.host.relay("teams", "a:chat", &handed, Trust::Family);
     assert_eq!(relayed, Ok(Relayed::Handed));
     w.copy_database();
+    (w, first, teams, hangs)
+}
+
+fn lines(teams: &Chatting) -> usize {
+    let sent = teams.sent.lock().unwrap();
+    sent.iter().filter(|text| text.contains("at nine")).count()
+}
+
+/// How often the line went out from its own machine, which dies and is back after `away`, and
+/// from the other one, which has Teams.
+fn line_whose_machine_restarts(quiet: u64, away: u64) -> (usize, usize) {
+    let (w, first, teams, _hangs) = copied_with_a_line_handed(quiet);
     teams.sense.shutdown();
     until_teams_is_gone(&first);
     drop(first);
     let second = w.start("studio");
     let there = w.teams_on(&second);
     w.pass_for_chats_while_busy(away, &[&second]);
+    assert_eq!(lines(&there), 1, "the other machine took it over");
     let first = w.start("mini");
     let back = w.teams_on(&first);
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
-    hangs.store(false, SeqCst);
-    let lines = |teams: &Chatting| {
-        let sent = teams.sent.lock().unwrap();
-        eprintln!("{sent:?}");
-        sent.iter().filter(|text| text.contains("at nine")).count()
-    };
     (lines(&back), lines(&there))
 }
 
 #[test]
 fn a_handed_line_the_other_machine_sent_is_not_sent_again_when_its_own_comes_back() {
-    assert_eq!(handed_line_after_a_move(8 * MINUTE), (0, 1));
+    assert_eq!(line_whose_machine_restarts(0, 8 * MINUTE), (0, 1));
 }
 
 #[test]
-fn a_handed_line_is_left_to_its_own_machine_when_that_one_is_soon_back() {
-    assert_eq!(handed_line_after_a_move(MINUTE), (1, 0));
+fn a_handed_line_sent_elsewhere_is_not_sent_again_however_soon_its_machine_is_back() {
+    let seen_long_ago = 10 * MINUTE;
+    let soon = 150 * SECOND;
+    assert_eq!(line_whose_machine_restarts(seen_long_ago, soon), (0, 1));
+}
+
+#[test]
+fn a_handed_line_the_other_machine_sent_is_not_sent_again_when_its_own_wakes() {
+    let (w, first, teams, hangs) = copied_with_a_line_handed(0);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    assert_eq!(lines(&there), 1, "the other machine took it over");
+    hangs.store(false, SeqCst);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!((lines(&teams), lines(&there)), (0, 1));
+}
+
+#[test]
+fn an_old_handed_line_no_other_machine_sent_goes_out_once_its_own_is_back() {
+    let (w, first, teams, _hangs) = copied_with_a_line_handed(0);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    drop(first);
+    let second = w.start("studio");
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    let first = w.start("mini");
+    let back = w.teams_on(&first);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!(lines(&back), 1);
 }
 
 #[test]

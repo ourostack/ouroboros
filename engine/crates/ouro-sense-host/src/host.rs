@@ -205,8 +205,7 @@ struct Job {
     bound_approval: IngressApprovalContext,
     /// What it did about the questions open in its chat; `waited` holds its line.
     ask: Option<asks::AskReading>,
-    /// The machine that took it in, when it was another one and came with its database, or this
-    /// one for an old line it was handed.
+    /// The machine that took it in, when it was another one and came with its database.
     came_from: Option<String>,
     /// Whether another copy of the agent may be on it by now, so it is asked about before it starts.
     ask_again: bool,
@@ -2164,7 +2163,18 @@ impl Host {
             ))
             .is_some(),
         };
-        if said {
+        let elsewhere = match self.inner.copies.get() {
+            Some(copies) if !said => copies.line(&job.key, job.came_from.is_none()),
+            _ => Say::Act,
+        };
+        if elsewhere == Say::Done {
+            self.emit(
+                "answered_by_another_copy",
+                Level::Info,
+                &[("key", json!(job.key))],
+            );
+        }
+        if said || elsewhere == Say::Done {
             if handed.from.starts_with("scheduled:")
                 && let Err(error) = store.confirm_relay(&job.key, self.now())
             {
@@ -2181,7 +2191,10 @@ impl Host {
         };
         // A send still being tried may land with the words in it, and a failed turn goes on from
         // steps that still ask it to say them. Judge once that is over, however long it takes.
-        if says(&sent("j.status = 'attempted'")) || turn.as_ref().is_some_and(tries_again) {
+        if elsewhere == Say::Wait
+            || says(&sent("j.status = 'attempted'"))
+            || turn.as_ref().is_some_and(tries_again)
+        {
             let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
             self.book_replay(job, ctx.attempt);
             return false;

@@ -390,6 +390,12 @@ impl Peer {
             && now - self.note.at_ms < FRESH_ABSENCE
     }
 
+    /// Whether it is on the work `key`, and that hasn't stood still for long.
+    fn is_on(&self, key: &str, now: u64) -> bool {
+        let trail = self.trails.get(key);
+        trail.is_some_and(|t| now.saturating_sub(t.grew_ms.max(t.until_ms)) < SILENT)
+    }
+
     /// How long the run it has under way in `chat` has stood still, if it has one.
     fn still(&self, chat: &str, now: u64) -> Option<u64> {
         let turns = self.note.turns.iter();
@@ -2331,6 +2337,26 @@ impl OtherCopies for Copies {
         if was_on {
             self.kick();
         }
+    }
+
+    fn line(&self, key: &str, ours: bool) -> Say {
+        let now = self.clock.now_ms();
+        let state = lock(&self.state);
+        if state.any_says(key, |t| t.state == "done") {
+            return Say::Done;
+        }
+        // Only its own machine gives way to one still on it, or two could wait for each other.
+        let taken_over = ours
+            && state
+                .peers
+                .values()
+                .any(|p| p.alive(now) && p.is_on(key, now));
+        if !taken_over && !state.unsure(now) {
+            return Say::Act;
+        }
+        drop(state);
+        self.kick();
+        Say::Wait
     }
 
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool {
