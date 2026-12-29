@@ -1301,15 +1301,22 @@ impl DaemonTools {
             )
             .map_err(|e| format!("the originating machine sent an invalid handoff context: {e}"))?
         } else {
-            let origin = local_host
+            let saved = self
+                .store
                 .as_ref()
-                .map(|h| h.relay_requester(ctx.starting_session()))
+                .map(|arc| crate::heart::hand_off::requester(arc, ctx.starting_session()))
                 .transpose()?
                 .flatten();
+            let origin = match saved {
+                Some(person) => Some(person),
+                None => local_host
+                    .as_ref()
+                    .map(|h| h.relay_requester(ctx.starting_session()))
+                    .transpose()?
+                    .flatten(),
+            };
             ouro_sense_host::relay::RelayContext {
-                requester: origin
-                    .clone()
-                    .filter(|p| p.conversation_id == conversation_id),
+                requester: origin.clone(),
                 origin,
                 thread_id: input["thread_id"].as_str().map(Into::into),
                 seen_at: match &input["seen_at"] {
@@ -1326,10 +1333,21 @@ impl DaemonTools {
             }
         };
         if !input["for"].is_null() {
-            if !input["for"].is_string() {
+            if input["for"].as_str().is_none_or(|who| who.trim().is_empty()) {
                 return Err("for must name the requesting person's external id".into());
             }
-            context.requester = None;
+            let same_requester = local_host
+                .as_ref()
+                .zip(context.requester.as_ref())
+                .is_some_and(|(host, p)| {
+                    let (transport, address) = host.goes_to(sense, conversation_id);
+                    p.transport == transport
+                        && p.conversation_id == address
+                        && Some(p.sender_external_id.as_str()) == input["for"].as_str()
+                });
+            if !same_requester {
+                context.requester = None;
+            }
         }
         for name in self
             .steering
@@ -1459,9 +1477,13 @@ impl DaemonTools {
                 in_reply_to: to.in_reply_to,
                 key: &idempotency_key,
             };
-            if let Some(who) = input["for"].as_str() {
-                context.requester = Some(host.requester_in_chat(sense, conversation_id, who)?);
-            }
+            context.requester = match context.requester.as_ref() {
+                Some(source) => Some(host.requester_for_chat(sense, conversation_id, source)?),
+                None => input["for"]
+                    .as_str()
+                    .map(|who| host.requester_in_chat(sense, conversation_id, who))
+                    .transpose()?,
+            };
             let note =
                 match host.relay_with(sense, conversation_id, &handed, ctx.trust, &context)? {
                     Relayed::NoRunningTurn => None,

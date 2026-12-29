@@ -435,11 +435,23 @@ pub(crate) fn prove_a_peer_gets_the_jobs_work() {
 }
 
 pub(crate) fn prove_a_saved_source_does_not_override_the_destination() {
-    let model = model(|prompt, request| {
+    prove_a_source_chat_addresses_another_chat(true);
+}
+
+pub(crate) fn prove_a_source_chat_addresses_another_chat_without_for() {
+    prove_a_source_chat_addresses_another_chat(false);
+}
+
+fn prove_a_source_chat_addresses_another_chat(named: bool) {
+    let model = model(move |prompt, request| {
         if has_result(request) {
             Ok(say("The synthetic job was started."))
         } else if prompt.contains("Hand a synthetic job to Nora") {
-            Ok(call("start-job", "hand_off", comparison()))
+            let mut input = comparison();
+            if !named {
+                input["answer_to"].as_object_mut().unwrap().remove("for");
+            }
+            Ok(call("start-job", "hand_off", input))
         } else {
             Ok(say("Synthetic destination result."))
         }
@@ -472,6 +484,16 @@ pub(crate) fn prove_a_saved_source_does_not_override_the_destination() {
             .unwrap()
             .iter()
             .all(|task| !task.id.starts_with("wake-"))
+    );
+    println!(
+        "{}",
+        json!({
+            "scenario":"source-chat-to-different-chat", "explicit_for":named,
+            "native_destination_send_count":target.len(),
+            "conversation_id":target[0].conversation_id,
+            "in_reply_to":target[0].in_reply_to,
+            "captured_text":target[0].text,
+        })
     );
 }
 

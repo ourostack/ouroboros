@@ -50,6 +50,11 @@ fn a_peer_is_told_what_the_job_ran() {
 fn a_saved_source_does_not_override_the_named_destination() {
     crate::hand_off::prove_a_saved_source_does_not_override_the_destination();
 }
+
+#[test]
+fn a_source_chat_can_address_another_chat_without_naming_the_person_again() {
+    crate::hand_off::prove_a_source_chat_addresses_another_chat_without_for();
+}
 const OWNER_CHAT: &str = "chat-owner";
 const APOLOGY: &str = "sam!! sorry i went quiet, a cable came loose on my end";
 

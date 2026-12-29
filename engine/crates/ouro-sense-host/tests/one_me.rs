@@ -269,7 +269,7 @@ fn a_photo_reaches_a_friends_chat() {
 fn what_was_left_returns_to_the_originating_chat_once() {
     use ouro_sense_host::relay::Left;
     let slot = Arc::new(Mutex::new(None));
-    let host_slot: Arc<Mutex<Option<ouro_sense_host::Host>>> = slot.clone();
+    let host_slot: Arc<Mutex<Option<ouro_sense_host::host::Host>>> = slot.clone();
     let sessions = Arc::new(Mutex::new(Vec::new()));
     let seen = sessions.clone();
     let rig = rig_with(
@@ -536,6 +536,74 @@ fn a_result_in_a_group_is_for_whoever_asked_not_whoever_spoke_last() {
 }
 
 #[test]
+fn another_chat_keeps_the_source_person_not_the_last_group_speaker() {
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&heard);
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            seen.lock().unwrap().push((
+                req.session_id.clone(),
+                req.sender.external_id.clone(),
+                req.sender.effective,
+            ));
+            TurnReply::Text("Synthetic chat-owned answer.".into())
+        }),
+        |_| {},
+    );
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    let source = inbound("chat-dm", "source", "alice-ext", "source-ask", "Tell the group.");
+    client.send_inbound(&source).unwrap();
+    assert!(rig.host.wait_idle(T));
+    for (who, thread) in [("alice-ext", "old-alice-thread"), ("bob-ext", "bob-thread")] {
+        let mut message = inbound("chat-dm", "group", who, thread, "Synthetic group message.");
+        message.thread_id = Some(thread.into());
+        message.transport_meta = json!({"is_group":true});
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T));
+    }
+    let original = rig.host.relay_requester("chat-dm:source").unwrap().unwrap();
+    let requester = rig.host.requester_for_chat("chat", "group", &original).unwrap();
+    assert!(requester.thread_id.is_none());
+    let context = RelayContext {
+        requester: Some(requester),
+        origin: Some(original),
+        ..Default::default()
+    };
+    let handed = Handed {
+        from: "chat-dm:source",
+        text: "Synthetic group result.",
+        in_reply_to: None,
+        key: "different-chat-result",
+    };
+    assert_eq!(
+        rig.host.relay_with("chat", "group", &handed, Trust::Friend, &context).unwrap(),
+        Relayed::Handed
+    );
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        heard.lock().unwrap().last().unwrap(),
+        &("chat-dm:group".into(), "alice-ext".into(), Trust::Friend)
+    );
+    assert_eq!(rec.texts().len(), 4);
+    let named = rig.host.requester_in_chat("chat", "group", "bob-ext").unwrap();
+    let override_handoff = Handed {
+        from: "chat-dm:source", text: "Synthetic explicitly addressed result.",
+        in_reply_to: None, key: "explicit-different-chat-result",
+    };
+    rig.host.relay_with("chat", "group", &override_handoff, Trust::Family, &RelayContext {
+        requester: Some(named), ..Default::default()
+    }).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        heard.lock().unwrap().last().unwrap(),
+        &("chat-dm:group".into(), "bob-ext".into(), Trust::Friend)
+    );
+    assert_eq!(rec.texts().len(), 5);
+    client.shutdown();
+}
+
+#[test]
 fn it_lands_in_the_thread_it_answers_on_each_app() {
     for app in ["imessage", "teams", "telegram", "mail", "a2a"] {
         let heard = Arc::new(Mutex::new(Vec::new()));
@@ -591,6 +659,60 @@ fn it_lands_in_the_thread_it_answers_on_each_app() {
         assert_eq!(out[0].in_reply_to.as_deref(), Some("msg-7"));
         client.shutdown();
     }
+}
+
+#[test]
+fn another_app_uses_the_same_persons_directory_identity() {
+    let mut alice = friend("alice", Trust::Family, "chat-dm", "alice-ext");
+    alice.external_ids.push(ouro_sense_host::friends::ExternalId {
+        provider: "teams".into(),
+        external_id: "alice-teams".into(),
+        tenant_id: None,
+    });
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&heard);
+    let rig = rig_with_friends(
+        FnRunner::new(move |req, _| {
+            seen.lock().unwrap().push((req.session_id.clone(), req.sender.external_id.clone()));
+            TurnReply::Text("Synthetic cross-app answer.".into())
+        }),
+        |c| {
+            c.senses.push(SenseBinding::new(
+                "teams", "tok-teams",
+                vec![TransportBinding { transport: "teams".into(), trust_ceiling: Trust::Family }],
+                true,
+            ));
+        },
+        vec![alice, friend("bob", Trust::Friend, "teams", "bob-teams")],
+    );
+    let (source_client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    let (target_client, rec) = connect(&rig.host, "teams", "tok-teams", text_caps());
+    assert!(source_client.wait_connected(T));
+    assert!(target_client.wait_connected(T));
+    let source = inbound("chat-dm", "source", "alice-ext", "source-ask", "Tell the other app.");
+    source_client.send_inbound(&source).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let mut last = inbound("teams", "group", "bob-teams", "bob-message", "Synthetic group message.");
+    last.transport_meta = json!({"is_group":true});
+    target_client.send_inbound(&last).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let original = rig.host.relay_requester("chat-dm:source").unwrap().unwrap();
+    let requester = rig.host.requester_for_chat("teams", "group", &original).unwrap();
+    let handed = Handed {
+        from: "chat-dm:source", text: "Synthetic cross-app result.",
+        in_reply_to: None, key: "cross-app-result",
+    };
+    rig.host.relay_with("teams", "group", &handed, Trust::Friend, &RelayContext {
+        requester: Some(requester), origin: Some(original), ..Default::default()
+    }).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        heard.lock().unwrap().last().unwrap(),
+        &("teams:group".into(), "alice-teams".into())
+    );
+    assert_eq!(rec.texts().len(), 2);
+    source_client.shutdown();
+    target_client.shutdown();
 }
 
 #[test]

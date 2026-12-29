@@ -196,10 +196,36 @@ pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<HandOff> {
     serde_json::from_value(rec.body).ok()
 }
 
+pub(crate) fn requester(
+    arc: &ArcStore,
+    session: &str,
+) -> Result<Option<ouro_sense_sdk::InboundParams>, String> {
+    let Some(id) = session.strip_prefix("scheduled:") else {
+        return Ok(None);
+    };
+    let Some(record) = arc
+        .get_record(KIND_HAND_OFFS, id)
+        .map_err(|e| format!("could not read the job's requester: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let job: HandOff = serde_json::from_value(record.body)
+        .map_err(|e| format!("could not decode the job's requester: {e}"))?;
+    Ok(job.requester)
+}
+
 pub(crate) fn left(arc: &ArcStore, source: &str, handoff: &str, why: &str) -> Result<(), String> {
     let id = source
         .strip_prefix("scheduled:")
         .ok_or("the handoff source is not a job")?;
+    if id.starts_with(PREFIX)
+        && arc
+            .get_record(KIND_HAND_OFFS, id)
+            .map_err(|e| e.to_string())?
+            .is_none()
+    {
+        return Err("the originating job is not available on this copy; its handoff return has not been recorded".into());
+    }
     arc.transaction(|tx| {
         if tx.get_record("handoff_left", handoff)?.is_some() {
             return Ok(());
@@ -879,21 +905,24 @@ fn wake(
             in_reply_to: text(to, "in_reply_to"),
             key: &key,
         };
-        let requester = match text(to, "for") {
-            Some(who) => match host.requester_in_chat(sense, chat, who) {
-                Ok(person) => Some(person),
-                Err(why) => {
-                    scan.errors
-                        .push(format!("job `{}` has an invalid requester: {why}", row.id));
-                    return Ok(());
-                }
-            },
-            None => {
-                let (transport, address) = host.goes_to(sense, chat);
-                row.job
-                    .requester
-                    .clone()
-                    .filter(|p| p.transport == transport && p.conversation_id == address)
+        let (transport, address) = host.goes_to(sense, chat);
+        let source = row.job.requester.as_ref().filter(|p| {
+            text(to, "for").is_none_or(|who| {
+                who == p.sender_external_id
+                    && p.transport == transport
+                    && p.conversation_id == address
+            })
+        });
+        let requester = match source
+            .map(|p| host.requester_for_chat(sense, chat, p))
+            .or_else(|| text(to, "for").map(|who| host.requester_in_chat(sense, chat, who)))
+            .transpose()
+        {
+            Ok(person) => person,
+            Err(why) => {
+                scan.errors
+                    .push(format!("job `{}` has an invalid requester: {why}", row.id));
+                return Ok(());
             }
         };
         let context = ouro_sense_host::relay::RelayContext {

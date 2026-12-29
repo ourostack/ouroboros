@@ -1542,7 +1542,13 @@ impl Host {
             .find_payload(sql, &[&transport, &chat, who])
             .map_err(|e| e.to_string())?;
         if let Some(payload) = payload {
-            return serde_json::from_value(payload["params"].clone()).map_err(|e| e.to_string());
+            let mut person: InboundParams =
+                serde_json::from_value(payload["params"].clone()).map_err(|e| e.to_string())?;
+            person.idempotency_key.clear();
+            person.thread_id = None;
+            person.content_blocks.clear();
+            person.attachments.clear();
+            return Ok(person);
         }
         let mut person = self
             .chat_person(&transport, &chat)
@@ -1578,6 +1584,45 @@ impl Host {
             }
         }
         Ok(person)
+    }
+
+    /// Keeps the source person when their request names a different chat.
+    pub fn requester_for_chat(
+        &self,
+        sense: &str,
+        chat: &str,
+        source: &InboundParams,
+    ) -> Result<InboundParams, String> {
+        let (transport, address) = self.goes_to(sense, chat);
+        if source.transport == transport && source.conversation_id == address {
+            return Ok(source.clone());
+        }
+        let who = if source.transport == transport {
+            source.sender_external_id.clone()
+        } else {
+            let friend = self
+                .inner
+                .friends
+                .lookup_in_tenant(
+                    &source.transport,
+                    &source.sender_external_id,
+                    tenant_of(source),
+                )
+                .ok_or("the source person has no destination identity; name their external id with for")?;
+            let mut ids = friend
+                .external_ids
+                .into_iter()
+                .filter(|id| id.provider == transport)
+                .map(|id| id.external_id);
+            let who = ids
+                .next()
+                .ok_or("the source person has no identity on that sense; name their external id with for")?;
+            if ids.any(|id| id != who) {
+                return Err("the source person has multiple destination identities; name their external id with for".into());
+            }
+            who
+        };
+        self.requester_in_chat(sense, chat, &who)
     }
 
     /// Work receipts of handoffs this turn has actually read.
@@ -2941,6 +2986,27 @@ impl Host {
 
     /// Returns whether the turn was settled (completed), which the messages it took in follow.
     fn process(&self, job: &Job, ck: &str) -> bool {
+        if relay::chat_owned(&job.params) {
+            let settled = self
+                .inner
+                .store
+                .joined_turn(&job.key)
+                .and_then(|parent| match parent {
+                    Some(parent) => self.inner.store.turn_attempt(&parent).map(|turn| {
+                        turn.is_some_and(|t| t.status == TurnStatus::Completed)
+                            || self.answered(&parent)
+                    }),
+                    None => Ok(false),
+                });
+            match settled {
+                Ok(true) => return self.inner.store.complete_turn(&job.key).is_ok(),
+                Ok(false) => {}
+                Err(why) => {
+                    self.alert("handoff_join_unread", &job.key, &why.to_string());
+                    return false;
+                }
+            }
+        }
         if relay::chat_owned(&job.params) && self.holds_replays(&job.sense_id) {
             self.book_replay(job, 0);
             return false;
