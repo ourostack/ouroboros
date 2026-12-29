@@ -11,6 +11,7 @@ pub mod failover;
 pub mod media;
 pub mod responses;
 pub mod retry;
+mod silent_chat;
 pub mod sse;
 pub mod transport;
 pub mod wire;

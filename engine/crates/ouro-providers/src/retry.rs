@@ -253,18 +253,33 @@ impl ModelExecutor for RetryingExecutor {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        let current = if request.silent_chat.is_some() {
+            Some(crate::silent_chat::start(
+                Arc::clone(&self.inner),
+                request,
+                cancel,
+                Arc::clone(&self.clock),
+                Arc::clone(&self.sink),
+            )?)
+        } else {
+            None
+        };
+        let mut request = request.clone();
+        request.silent_chat = None;
         let mut stream = RetryingStream {
             executor: self.clone(),
-            request: request.clone(),
+            request,
             cancel: cancel.clone(),
             started: self.clock.now_ms(),
             retries: 0,
             waited: 0,
-            current: None,
+            current,
             emitted_text: String::new(),
             released_tool: false,
         };
-        stream.open()?;
+        if stream.current.is_none() {
+            stream.open()?;
+        }
         Ok(Box::new(stream))
     }
 }
