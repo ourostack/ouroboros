@@ -1,6 +1,9 @@
 name: arc opening acceptance
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - lane/arc-open-control-2756
 permissions:
   contents: read
 jobs:
