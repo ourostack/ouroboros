@@ -1,0 +1,37 @@
+name: see-4730
+on:
+  push:
+    branches: [probe/4730-sync]
+permissions:
+  contents: read
+jobs:
+  sync:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults: { run: { working-directory: engine } }
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: "cargo test -p ouro-cli --lib --locked sync::"
+      - if: matrix.os == 'ubuntu-latest' && !cancelled()
+        run: cargo clippy -p ouro-cli --all-targets --locked -- -D warnings
+  before:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: engine } }
+    steps:
+      - uses: actions/checkout@v6
+        with: { ref: 0b05ff854bd028650e2a7d72de0a97f25242b651 }
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: Save by rename instead of in place
+        shell: python
+        run: |
+          p='crates/ouro-cli/src/sync.rs'
+          s=open(p).read()
+          a='then echo late >> \\"${0%/*}/twin.ouro/b.md\\"; fi'
+          assert s.count(a)==1
+          b='then t=\\"${0%/*}/twin.ouro\\"; echo late > \\"$t/state/b.new\\"; mv \\"$t/state/b.new\\" \\"$t/b.md\\"; fi'
+          open(p,'w').write(s.replace(a,b))
+      - run: cargo test -p ouro-cli --lib --locked an_edit_made_while_a_merge
