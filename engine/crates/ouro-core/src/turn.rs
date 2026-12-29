@@ -6460,7 +6460,12 @@ fn preflight(
         .evaluate(desc, &call, cfg.trust, deps.clock.now_ms())
     {
         PolicyDecision::Allow => Ok(false),
-        PolicyDecision::Deny(why) => Err(format!("denied: {why}")),
+        PolicyDecision::Deny(why) => {
+            let missing = (desc.is_none() && !cfg.trust.is_guest())
+                .then(|| deps.tools.why_missing(&call.name))
+                .flatten();
+            Err(missing.unwrap_or_else(|| format!("denied: {why}")))
+        }
         PolicyDecision::RequireApproval => return Gate::Approval(call),
     };
     Gate::Ready(Prepared {

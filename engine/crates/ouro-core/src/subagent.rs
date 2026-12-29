@@ -64,6 +64,13 @@ impl ToolExecutor for NarrowedTools {
         }
         self.inner.execute_cancellable(call, ctx, cancel)
     }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        if !self.allowed.iter().any(|allowed| allowed == tool) {
+            return None;
+        }
+        self.inner.why_missing(tool)
+    }
 }
 
 pub struct SubagentRuntime {
@@ -570,6 +577,10 @@ impl ToolExecutor for SubagentTools {
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.inner.why_missing(tool)
     }
 
     fn execute_cancellable(

@@ -1439,6 +1439,13 @@ pub trait ToolExecutor: Send + Sync {
         let _ = cancel;
         self.execute(call, ctx)
     }
+
+    /// Why a tool that [`ToolExecutor::descriptors`] leaves out isn't there, when this executor
+    /// knows: the whole answer to a call for it. Wrappers forward it to their members.
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        let _ = tool;
+        None
+    }
 }
 
 /// The `tools` a turn at `trust` is told of: a guest's never hears of one that would refuse it. A
