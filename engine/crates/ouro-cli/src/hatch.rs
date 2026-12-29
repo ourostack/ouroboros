@@ -225,6 +225,7 @@ fn hatch(file: &str, sign_in_now: bool, hands: &Hands) -> Result<ExecResult, Sto
         shell_word(&hands.program.to_string_lossy())
     );
     let for_code = format!("{again} --sign-in");
+    let watch = watch_call(&answers, &again, &watched);
     let root = hands.bundles.join(format!("{}.ouro", answers.agent));
     let marker = root.join(MARKER);
     if hands.bundles.join("agent.json").exists() {
@@ -243,14 +244,14 @@ fn hatch(file: &str, sign_in_now: bool, hands: &Hands) -> Result<ExecResult, Sto
         && let Some(sign_in) = hands.sign_in
     {
         if !sign_in_now {
-            return Ok(needs_code(&answers, &again, &watched, hands));
+            return Ok(needs_code(&answers, &again, &watch, hands));
         }
         let person = &answers.person;
         let token = sign_in(&|code| {
             // A reader that has gone away can't be told; the wait still ends by itself.
             let _ = writeln!(hands.says.borrow_mut(), "{}", code_line(person, code));
         });
-        answers.credential = Some(token.map_err(|why| no_token(&answers, why, &again))?);
+        answers.credential = Some(token.map_err(|why| no_token(&answers, why, &again, &watch))?);
     }
     let Answers { agent, person, .. } = &answers;
     let word = shell_word(agent);
@@ -260,8 +261,9 @@ fn hatch(file: &str, sign_in_now: bool, hands: &Hands) -> Result<ExecResult, Sto
         if signed_in && let Some(error) = &mut why.error {
             let fix = error.fix.take().unwrap_or_default();
             error.fix = Some(format!(
-                "{fix}. {person} then types a new code. Clear the cause first: GitHub keeps ten sign-ins of theirs for Ouro and ends one when there are more, which can stop an agent they already have"
+                "{fix}. {person} then types a new code. Clear the cause first: GitHub keeps ten sign-ins of theirs for Ouro and ends one when there are more, which can stop an agent they already have. {BY_WATCH}"
             ));
+            why.data = Some(json!({"watch": watch}));
         }
         why
     };
@@ -289,7 +291,7 @@ fn hatch(file: &str, sign_in_now: bool, hands: &Hands) -> Result<ExecResult, Sto
             return running(&answers, &root, hands, &word);
         }
     } else if answers.by_code && answers.credential.is_none() {
-        return Ok(needs_code(&answers, &again, &watched, hands));
+        return Ok(needs_code(&answers, &again, &watch, hands));
     } else {
         replaced = make(&answers, &root, hands, next).map_err(used_up)?;
     }
@@ -685,10 +687,16 @@ fn read(
     }))
 }
 
+/// GitHub's limit for one person, app and set of scopes. They hear it before they say yes.
+const TEN_AT_MOST: &str = "If they have done this ten times before, GitHub ends one of those sign-ins, and the agent using it stops.";
+
+/// How an agent gets the next code: a plain `shell` call shows nothing until the code is over.
+const BY_WATCH: &str = "An agent makes the call in `data.watch` for that, once they are ready";
+
 /// The one line that says what the person does. A watcher finds it by [`TYPE_IT_AT`].
 fn code_line(person: &str, code: &Code) -> String {
     format!(
-        "{person} opens {TYPE_IT_AT} on their phone, signs in to the GitHub account that has Copilot and types {}. It works until {}.",
+        "{person} opens {TYPE_IT_AT} on their phone, signs in to the GitHub account that has Copilot and types {}. It works until {}. {TEN_AT_MOST}",
         code.user_code,
         clock_time(code.ends_ms)
     )
@@ -698,7 +706,7 @@ fn code_line(person: &str, code: &Code) -> String {
 fn clock_time(ms: u64) -> String {
     let at = jiff::Timestamp::from_millisecond(ms.try_into().unwrap_or(i64::MAX));
     at.unwrap_or(jiff::Timestamp::MAX)
-        .to_zoned(jiff::tz::TimeZone::system())
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
         .strftime("%H:%M %Z on %-d %B")
         .to_string()
 }
@@ -713,14 +721,10 @@ fn shell_word(text: &str) -> String {
     }
 }
 
-/// What to run for a code. Its `watch` wakes an agent when there is a code and when it is over.
-fn needs_code(answers: &Answers, again: &str, watched: &str, hands: &Hands) -> ExecResult {
+/// The `shell` call that wakes an agent when there is a code and when it is over.
+fn watch_call(answers: &Answers, again: &str, watched: &str) -> Value {
     let Answers { agent, person, .. } = answers;
-    let command = format!("{again} --sign-in");
-    let reason = format!(
-        "{person} allows {agent} to use their GitHub Copilot by typing a code on their phone. It gives {agent} no access to their repositories, and their other GitHub sign-ins stay as they are. Nothing was changed yet."
-    );
-    let watch = json!({
+    json!({
         "command": watched,
         "background": true,
         "wake_on": "line",
@@ -728,8 +732,18 @@ fn needs_code(answers: &Answers, again: &str, watched: &str, hands: &Hands) -> E
         // As many as a flight's watch. A restart or a pause runs the command again, and each run
         // has a code of its own; a run ends by itself soon after its code does.
         "max_wakes": 100,
-        "prompt": format!("{agent}'s setup has news. If its job has ended, no code of it works any more, so send none: read its result, tell {person} how it went and do what it says. If it ended with no result, nobody is waiting for a code now: run `{again}`, which gives this call again. If the job is still running and there is a code, send {person} the link, the newest code and the time it works until, now, in your private chat; if you sent one before, say this one replaces it. If they'd rather not, cancel this watch, which ends the sign-in."),
-    });
+        // A restarted job has another id, so only the message tells whether more is coming.
+        "prompt": format!("{agent}'s setup has news. Read its job with `job_status` first: this message may be late, and a code in it may be dead. If this message says the watch is finished, no code works any more, so send none: tell {person} how it went and do what the job's result says. If the job has no result, nobody is waiting for a code now: run `{again}`, which gives this call again. If this message says it keeps watching and the job is running with a code, send {person} what that line says, now, in your private chat; if you sent a code before, say this one replaces it. If it keeps watching and the job has ended or shows no code, send nothing: you are woken again with the new code or with how it ended. If they'd rather not, cancel this watch, which ends the sign-in."),
+    })
+}
+
+/// What to run for a code.
+fn needs_code(answers: &Answers, again: &str, watch: &Value, hands: &Hands) -> ExecResult {
+    let Answers { agent, person, .. } = answers;
+    let command = format!("{again} --sign-in");
+    let reason = format!(
+        "{person} allows {agent} to use their GitHub Copilot by typing a code on their phone. It gives {agent} no access to their repositories, and their other GitHub sign-ins stay as they are. {TEN_AT_MOST} Nothing was changed yet."
+    );
     let resume = next_step(
         command.clone(),
         format!(
@@ -750,10 +764,11 @@ fn regex_for(text: &str) -> String {
     text.replace('.', r"\.")
 }
 
-fn no_token(answers: &Answers, why: NoToken, again: &str) -> Stop {
+fn no_token(answers: &Answers, why: NoToken, again: &str, watch: &Value) -> Stop {
     let Answers { agent, person, .. } = answers;
     let new_code = format!("run `{again} --sign-in` for a new code");
     let other = format!("put another provider and its credential in the answers and run `{again}`");
+    let another = why != NoToken::EndsSoon;
     let (problem, fix) = match why {
         NoToken::RanOut => (
             format!(
@@ -774,11 +789,13 @@ fn no_token(answers: &Answers, why: NoToken, again: &str) -> Stop {
         ),
         NoToken::Failed(why) => (why, format!("{new_code}; if it says this again, {other}")),
     };
-    stop(
-        "sign_in_ended",
-        format!("{agent} wasn't made: {problem}; nothing was kept"),
-        fix,
-    )
+    let problem = format!("{agent} wasn't made: {problem}; nothing was kept");
+    if !another {
+        return stop("sign_in_ended", problem, fix);
+    }
+    let mut ended = stop("sign_in_ended", problem, format!("{fix}. {BY_WATCH}"));
+    ended.data = Some(json!({"watch": watch}));
+    ended
 }
 
 fn needs_account(

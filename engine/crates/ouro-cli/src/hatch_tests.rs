@@ -575,6 +575,8 @@ fn a_code_typed_on_a_phone_gives_the_new_agent_copilot() {
     // First it says how, and asks GitHub for nothing.
     let how = here.hatch(&by_code());
     assert!(matches!(how.state, OutcomeState::NeedsHuman));
+    let reason = how.human.unwrap().reason;
+    assert!(reason.contains("ten times before"), "{reason}");
     assert!(here.did.borrow().is_empty());
     assert!(!here.home.path().join("AgentBundles").exists());
     let watch = &how.data.unwrap()["watch"];
@@ -590,7 +592,9 @@ fn a_code_typed_on_a_phone_gives_the_new_agent_copilot() {
     let line = String::from_utf8(here.said.take()).unwrap();
     assert_eq!(line.lines().count(), 1, "{line}");
     let ends = format!("until {}", clock_time(900_000));
-    assert!(line.contains("WDJB-MJHT") && line.contains(&ends), "{line}");
+    for says in ["WDJB-MJHT", &ends, "ten times before"] {
+        assert!(line.contains(says), "{line}");
+    }
     let pattern = watch["match"].as_str().unwrap().replace('\\', "");
     assert!(line.contains(&pattern), "{pattern}");
     assert_eq!(
@@ -627,11 +631,17 @@ fn a_sign_in_that_ends_without_a_yes_leaves_nothing_behind() {
         let mut here = Here::new();
         here.held = Some("from-before");
         here.github = Some(github);
-        let error = here.sign_in(&by_code()).error.unwrap();
+        let call = here.hatch(&by_code()).data;
+        let ended = here.sign_in(&by_code());
+        // The next code is one an agent gets to see. A new one can't mend a sign-in that ends soon.
+        let another = says != "ends within hours";
+        assert_eq!(ended.data, call.filter(|_| another), "{says}");
+        let error = ended.error.unwrap();
         assert_eq!(error.code, "sign_in_ended");
         assert!(error.problem.contains(says), "{}", error.problem);
         let fix = error.fix.unwrap();
         assert!(fix.contains("run `ouro-v2 hatch --answers "), "{fix}");
+        assert_eq!(fix.contains("`data.watch`"), another, "{fix}");
         assert_eq!(*here.did.borrow(), ["asked for a code"]);
         assert!(!here.home.path().join("AgentBundles").exists());
     }
@@ -643,10 +653,19 @@ fn a_github_account_without_copilot_keeps_the_sign_in_from_before() {
     here.held = Some("from-before");
     here.github = Some(json!({"access_token": "gho_made_up"}));
     here.fails.set("answers");
-    let error = here.sign_in(&by_code()).error.unwrap();
+    let call = here.hatch(&by_code()).data;
+    let ended = here.sign_in(&by_code());
+    assert_eq!(ended.data, call);
+    let error = ended.error.unwrap();
     assert_eq!(error.code, "model_not_ready");
     let fix = error.fix.unwrap();
-    for says in ["outage", "has Copilot", "--sign-in`", "types a new code"] {
+    for says in [
+        "outage",
+        "has Copilot",
+        "--sign-in`",
+        "types a new code",
+        "`data.watch`",
+    ] {
         assert!(fix.contains(says), "{fix}");
     }
     assert_eq!(
@@ -690,8 +709,8 @@ fn asking_for_a_code_the_answers_have_no_use_for_makes_nothing() {
 fn the_skill_says_what_copilot_takes() {
     let skill = include_str!("../../ouro-hands/skills/set-up-an-agent/SKILL.md");
     assert_eq!(
-        skill.contains("gh auth token"),
-        CLIENT_ID.is_none(),
+        ["gh auth token", "githubToken"].map(|old| skill.contains(old)),
+        [CLIENT_ID.is_none(); 2],
         "with a GitHub app, the skill's Copilot line is: a GitHub account that has Copilot; they allow it by typing a code on their phone, so leave `credentials` out"
     );
 }
@@ -802,9 +821,49 @@ fn the_watch_brings_every_code_and_the_end() {
         assert_eq!(monitor().wakes, times);
     };
 
+    // What the agent was last told: the newest wake in any session the scheduler ran.
+    let told = || {
+        let mut all = Vec::new();
+        for file in std::fs::read_dir(bundle.join("state/sessions")).unwrap() {
+            let path = file.unwrap().path();
+            if !path.to_string_lossy().ends_with(".history.json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(path).unwrap();
+            let history: Vec<Value> = serde_json::from_str(&text).unwrap();
+            all.extend(history.iter().filter(|m| m["role"] == "user").map(|m| {
+                match &m["content"] {
+                    Value::String(text) => text.clone(),
+                    blocks => blocks
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect(),
+                }
+            }));
+        }
+        all.retain(|text| text.contains("Watch: background job"));
+        all.pop().expect("a woken turn")
+    };
+    let ends = clock_time(900_000);
+
     wakes(1);
+    let first = monitor().job_id;
     let (running, said) = job();
     assert!(running && said.contains("AAAA-1111"), "{said}");
+    let woken = told();
+    for says in [
+        "AAAA-1111",
+        &ends,
+        &first,
+        "`job_status`",
+        "It keeps watching",
+        "running with a code, send Nora Ek",
+        "the job has ended or shows no code, send nothing",
+    ] {
+        assert!(woken.contains(says), "{says}: {woken}");
+    }
     let args = std::fs::read_to_string(folder.join("args")).unwrap();
     assert_eq!(
         args.trim(),
@@ -815,14 +874,32 @@ fn the_watch_brings_every_code_and_the_end() {
     call("tune_watch", &json!({"id": id, "status": "paused"}));
     assert!(!job().0);
     call("tune_watch", &json!({"id": id, "status": "active"}));
+    // Read only now, the first wake names a job that is over. It says to send nothing then.
+    let late = call("job_status", &json!({"job_id": first}));
+    assert_ne!(late["status"], "running", "{late}");
     wakes(2);
     let (running, said) = job();
     assert!(running && said.contains("BBBB-2222"), "{said}");
     assert!(!said.contains("AAAA-1111"), "{said}");
+    let woken = told();
+    assert!(
+        woken.contains("BBBB-2222") && woken.contains(&ends),
+        "{woken}"
+    );
+    assert!(!woken.contains("AAAA-1111"), "{woken}");
     std::fs::write(folder.join("go"), "").unwrap();
     wakes(3);
     let (running, said) = job();
     assert!(!running && said.contains("all set up"), "{said}");
+    let woken = told();
+    for says in [
+        "the watch is over",
+        "all set up",
+        "The watch is finished",
+        "the watch is finished, no code works any more",
+    ] {
+        assert!(woken.contains(says), "{says}: {woken}");
+    }
     assert_eq!(monitor().ended.unwrap().exit_code, Some(0));
 }
 

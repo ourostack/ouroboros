@@ -86,9 +86,11 @@ it writes anything, tests the account, starts the agent and connects Telegram.
   command: it carries on from where it stopped.
 - If the shell doesn't find `ouro-v2`, use `~/.local/bin/ouro-v2`.
 - Read `state`, not the exit code: `needs-human` means they still have
-  something to do, and the reply says what. If it has `data.watch`, make that
-  `shell` call as it is: it wakes you with a code for them to type on their
-  phone, and again when the agent is made. Send the code only to them. If you
+  something to do, and the reply says what.
+- Whenever a reply has `data.watch`, make that `shell` call as it is: it wakes
+  you with a code for them to type on their phone, and again when the agent is
+  made. Send the code only to them. If the code ran out or they said no, the
+  reply has the call again: make it once they tell you they're ready. If you
   reached that computer over ssh, put `ssh -tt` and its name in front of the
   call's `command`, and quote it for that shell.
 - `other_computer` means this isn't the computer in the answers. Don't change
