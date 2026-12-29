@@ -5639,10 +5639,11 @@ def scenario_af(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("AF", TITLES["AF"])
     # #3800, 2026-12-29: 70 calls exceeds the production 50-repeat stop; the last reply
     # terminates a broken build without allowing that fallback to count as a successful stop.
-    # 60 useful calls exceeds that same boundary without adding a long-running scenario.
+    # 120 useful calls exceed both that boundary and the 100-step cap this product once had
+    # (removed in 8e073b8e53), so putting that cap back fails the last check.
     calls = 70
-    useful_calls = 60
-    # #3800, 2026-12-29: allow 120 s for 60 steps on a busy runner; a measured
+    useful_calls = 120
+    # #3800, 2026-12-29: allow 120 s a turn on a busy runner; a measured
     # restored control exceeded the usual 20 s. This is a test deadline, not a runtime cap.
     deadline = 120.0
     reason = "50 calls in a row repeated earlier ones and got the same results"
