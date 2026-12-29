@@ -130,6 +130,34 @@ impl<'a> SendTo<'a> {
     }
 }
 
+const SEND_TOGETHER: &str = "api/v1/message/multipart";
+
+/// Marks a failure to send files and text as one message, before any of it went out.
+fn send_separately(mut error: RpcError) -> RpcError {
+    error.data = Some(json!({"not_sent": true, "send_separately": true}));
+    error
+}
+
+/// Whether files and text that couldn't go out as one message can safely go out apart.
+pub(crate) fn goes_separately(error: &RpcError) -> bool {
+    error
+        .data
+        .as_ref()
+        .is_some_and(|d| d["send_separately"] == true)
+}
+
+fn safe_name(filename: &str) -> String {
+    let name: String = filename
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\'))
+        .collect();
+    if name.trim().is_empty() {
+        "attachment.bin".into()
+    } else {
+        name
+    }
+}
+
 fn target_refusal(why: &str) -> RpcError {
     RpcError {
         code: code::TERMINAL,
@@ -248,7 +276,7 @@ impl BlueBubblesApi {
 
     // Copilot, 2026-12-27: two seconds is an estimate for local lookups and
     // typing cleanup. Scale it down for clients with a shorter request timeout.
-    fn lookup_budget(&self) -> Duration {
+    pub(crate) fn lookup_budget(&self) -> Duration {
         Duration::from_secs(2).min(self.timeout / 6)
     }
 
@@ -508,24 +536,8 @@ impl BlueBubblesApi {
         temp_guid: &str,
     ) -> Result<String, RpcError> {
         let path = "api/v1/message/attachment";
-        let url = self.endpoint(path)?;
-        let boundary = format!("ouro-bb-boundary-{}", now_ms());
-        let safe_name: String = filename
-            .chars()
-            .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\'))
-            .collect();
-        let safe_name = if safe_name.trim().is_empty() {
-            "attachment.bin".to_string()
-        } else {
-            safe_name
-        };
-        let safe_mime = if mime.trim().is_empty() || mime.contains(['\r', '\n']) {
-            "application/octet-stream"
-        } else {
-            mime.trim()
-        };
-        let mut body = Vec::with_capacity(bytes.len() + 512);
-        for (field, val) in [
+        let safe_name = safe_name(filename);
+        let fields: Vec<_> = [
             ("chatGuid", to.chat),
             ("tempGuid", temp_guid),
             ("name", safe_name.as_str()),
@@ -533,7 +545,97 @@ impl BlueBubblesApi {
         ]
         .into_iter()
         .chain(to.reply.map(|reply| ("selectedMessageGuid", reply.guid())))
-        {
+        .collect();
+        let resp = self.post_file(path, to, &fields, bytes, &safe_name, mime)?;
+        let outcome = self.message_response(path, resp, to, Some(temp_guid));
+        let now = now_ms();
+        match outcome {
+            Ok(parsed) => {
+                let guid = extract_guid(&parsed).unwrap_or_else(|| temp_guid.to_string());
+                self.send_health.record_accepted(now, &guid);
+                Ok(guid)
+            }
+            Err(err) => {
+                self.send_health.record_failure(now, &err.message);
+                Err(err)
+            }
+        }
+    }
+
+    /// Gives BlueBubbles a file to send later, and returns what it calls the file. Nothing
+    /// reaches the chat, so any failure leaves the file free to go out by itself.
+    pub(crate) fn stage(
+        &self,
+        to: SendTo<'_>,
+        bytes: &[u8],
+        filename: &str,
+        mime: &str,
+    ) -> Result<String, RpcError> {
+        let path = "api/v1/attachment/upload";
+        self.post_file(path, to, &[], bytes, &safe_name(filename), mime)
+            .and_then(|resp| handle_json_response(path, resp, &self.password))
+            .and_then(|body| {
+                body["data"]["path"]
+                    .as_str()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        RpcError::new(code::RETRYABLE, "BlueBubbles did not keep the file")
+                    })
+            })
+            .map_err(send_separately)
+    }
+
+    /// Sends staged files, each with its name, and the text under them as one iMessage.
+    pub(crate) fn send_together(
+        &self,
+        to: SendTo<'_>,
+        staged: &[(String, &str)],
+        text: &str,
+        temp_guid: &str,
+    ) -> Result<String, RpcError> {
+        let mut parts: Vec<Value> = staged
+            .iter()
+            .enumerate()
+            .map(|(i, (path, name))| {
+                json!({"partIndex": i, "attachment": path, "name": safe_name(name)})
+            })
+            .collect();
+        parts.push(json!({"partIndex": parts.len(), "text": text}));
+        let mut payload = json!({"chatGuid": to.chat, "tempGuid": temp_guid, "parts": parts});
+        if let Some(reply) = to.reply {
+            payload["selectedMessageGuid"] = json!(reply.guid());
+        }
+        let outcome = self
+            .post_json(SEND_TOGETHER, &payload, Some(to))
+            .map(|body| extract_guid(&body).unwrap_or_else(|| temp_guid.to_string()));
+        let now = now_ms();
+        match &outcome {
+            Ok(guid) => self.send_health.record_accepted(now, guid),
+            Err(err) if goes_separately(err) => {}
+            Err(err) => self.send_health.record_failure(now, &err.message),
+        }
+        outcome
+    }
+
+    fn post_file(
+        &self,
+        path: &str,
+        to: SendTo<'_>,
+        fields: &[(&str, &str)],
+        bytes: &[u8],
+        safe_name: &str,
+        mime: &str,
+    ) -> Result<Result<ureq::Response, ureq::Error>, RpcError> {
+        let url = self.endpoint(path)?;
+        let boundary = format!("ouro-bb-boundary-{}", now_ms());
+        let safe_mime = if mime.trim().is_empty() || mime.contains(['\r', '\n']) {
+            "application/octet-stream"
+        } else {
+            mime.trim()
+        };
+        let mut body = Vec::with_capacity(bytes.len() + 512);
+        for (field, val) in fields {
             body.extend_from_slice(
                 format!(
                     "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{val}\r\n"
@@ -550,27 +652,14 @@ impl BlueBubblesApi {
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let resp = self
+        Ok(self
             .agent_for(Some(to.remaining(self.timeout)?))
             .post(&url)
             .set(
                 "Content-Type",
                 &format!("multipart/form-data; boundary={boundary}"),
             )
-            .send_bytes(&body);
-        let outcome = self.message_response(path, resp, to, Some(temp_guid));
-        let now = now_ms();
-        match outcome {
-            Ok(parsed) => {
-                let guid = extract_guid(&parsed).unwrap_or_else(|| temp_guid.to_string());
-                self.send_health.record_accepted(now, &guid);
-                Ok(guid)
-            }
-            Err(err) => {
-                self.send_health.record_failure(now, &err.message);
-                Err(err)
-            }
-        }
+            .send_bytes(&body))
     }
 
     /// Edits an already-sent message via the BlueBubbles private API. Counts toward send
@@ -1159,6 +1248,11 @@ fn response_error(
 ) -> RpcError {
     let detail = extract_json_error_detail(body, password);
     let mut error = classify_status(path, status, detail.as_deref());
+    // A server without this route sent nothing. Its other refusals don't prove that: a 400 can
+    // mean an earlier try is still going out.
+    if path == SEND_TOGETHER && status == 404 {
+        return send_separately(error);
+    }
     // A gateway or server error alone doesn't say whether Messages took the post.
     let data = &body["data"];
     if let Some((chat, temp)) = send {

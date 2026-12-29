@@ -9,7 +9,7 @@
 //! fails is retried by the upkeep loop with backoff, and a keepalive refresh that crosses a stop
 //! in flight is cleared again once it lands.
 
-use crate::api::{BlueBubblesApi, ReplyTarget, SendTo, canonical_to_tapback};
+use crate::api::{BlueBubblesApi, ReplyTarget, SendTo, canonical_to_tapback, goes_separately};
 use crate::delivery::{Book, Delivery, Part, hash, storage, uncertain};
 use crate::find_my;
 use crate::format::{Bubble, render_imessage};
@@ -415,9 +415,7 @@ impl IMessageHandler {
                     ..
                 } => {
                     let att = &p.attachments[*index];
-                    let bytes = staged_bytes(att)
-                        .filter(|data| hash(data) == *digest)
-                        .ok_or_else(|| uncertain("the staged file changed"))?;
+                    let bytes = unchanged_bytes(att, digest)?;
                     self.api
                         .upload(to, &bytes, name, &att.mime, temp)
                         .map_err(|mut e| {
@@ -436,6 +434,24 @@ impl IMessageHandler {
                             e
                         })
                 }
+                Part::Together { files, bubble } => {
+                    let mut staged = Vec::new();
+                    for file in files {
+                        if let Part::File {
+                            index,
+                            name,
+                            digest,
+                            ..
+                        } = file
+                        {
+                            let att = &p.attachments[*index];
+                            let bytes = unchanged_bytes(att, digest)?;
+                            let path = self.api.stage(to, &bytes, name, &att.mime)?;
+                            staged.push((path, name.as_str()));
+                        }
+                    }
+                    self.api.send_together(to, &staged, &bubble.text, temp)
+                }
             };
             let guid = delivery
                 .deliver(
@@ -445,6 +461,9 @@ impl IMessageHandler {
                     (mode != SendMode::Check).then_some(post),
                 )
                 .map_err(|mut error| {
+                    if goes_separately(&error) {
+                        return error;
+                    }
                     let refused = error.data.as_ref().is_some_and(|d| d["not_sent"] == true);
                     let (went, unsure) = delivery
                         .progress()
@@ -532,8 +551,39 @@ impl IMessageHandler {
         if parts.is_empty() {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
-        let mut guids = self.post_parts(p, &mut delivery, &parts, started, mode)?;
-        self.check_none_failed(p, &delivery, &parts, &guids, started)?;
+        if let Some(one) = Part::together(&parts) {
+            // A send that already set out keeps the form it set out in.
+            let use_it = match delivery.planned_as(&one)? {
+                Some(planned) => planned,
+                None => self
+                    .api
+                    .is_imessage(&p.conversation_id, Some(self.api.lookup_budget())),
+            };
+            if use_it {
+                match self.post_parts(p, &mut delivery, &one, started, mode) {
+                    Err(e) if goes_separately(&e) => {
+                        self.emit("files_sent_separately", Level::Warn, &e.message);
+                        delivery.replan();
+                    }
+                    Err(e) => return Err(e),
+                    Ok(guids) => return self.finish_send(p, &delivery, &one, guids, 0, started),
+                }
+            }
+        }
+        let guids = self.post_parts(p, &mut delivery, &parts, started, mode)?;
+        self.finish_send(p, &delivery, &parts, guids, primary, started)
+    }
+
+    fn finish_send(
+        &self,
+        p: &OutboundParams,
+        delivery: &Delivery<'_>,
+        parts: &[Part],
+        mut guids: Vec<String>,
+        primary: usize,
+        started: Instant,
+    ) -> Result<DeliveryReceipt, RpcError> {
+        self.check_none_failed(p, delivery, parts, &guids, started)?;
         delivery.finish(DeliveryReceipt {
             external_message_id: guids.remove(primary),
             delivered_at: now_ms(),
@@ -1180,6 +1230,12 @@ fn staged_bytes(att: &AttachmentRef) -> Option<Vec<u8>> {
         return None;
     }
     std::fs::read(path).ok()
+}
+
+fn unchanged_bytes(att: &AttachmentRef, digest: &str) -> Result<Vec<u8>, RpcError> {
+    staged_bytes(att)
+        .filter(|data| hash(data) == digest)
+        .ok_or_else(|| uncertain("the staged file changed"))
 }
 
 /// A card as iMessage shows it, in text: its title, body, facts and numbered actions.

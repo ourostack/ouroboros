@@ -1,5 +1,5 @@
 //! An inline iMessage reply names the message it answers, and files go out through BlueBubbles'
-//! attachment upload before any caption.
+//! attachment upload, in one iMessage with their caption where that works.
 
 use ouro_sense_sdk::{
     AttachmentRef, ContentBlock, HostMeta, InboundParams, NullSink, OutboundKind, OutboundParams,
@@ -12,6 +12,7 @@ use sense_imessage::{
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -166,15 +167,25 @@ struct BlueBubbles {
     addr: std::net::SocketAddr,
     calls: Calls,
     uploads: Arc<Mutex<VecDeque<u16>>>,
+    together: Arc<AtomicU16>,
 }
 
 impl BlueBubbles {
+    /// One without the route for files and text in one message, so they go out apart.
+    fn without_together() -> BlueBubbles {
+        let bb = BlueBubbles::start();
+        bb.together.store(404, Ordering::SeqCst);
+        bb
+    }
+
     fn start() -> BlueBubbles {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let addr = server.server_addr().to_ip().unwrap();
         let calls: Calls = Arc::default();
         let uploads: Arc<Mutex<VecDeque<u16>>> = Arc::default();
         let (seen, script) = (Arc::clone(&calls), Arc::clone(&uploads));
+        let together = Arc::new(AtomicU16::new(200));
+        let one_message = Arc::clone(&together);
         std::thread::spawn(move || {
             let (mut files, mut texts) = (0, 0);
             for mut req in server.incoming_requests() {
@@ -187,7 +198,15 @@ impl BlueBubbles {
                     .and_then(|(_, rest)| rest.lines().next())
                     .map(str::to_owned);
                 seen.lock().unwrap().push((path.clone(), body));
+                if path == "/api/v1/attachment/upload" {
+                    let kept = json!({"status": 200, "data": {"path": "kept/file.png"}});
+                    let _ = req.respond(tiny_http::Response::from_string(kept.to_string()));
+                    continue;
+                }
                 let (status, guid) = match path.as_str() {
+                    "/api/v1/message/multipart" => {
+                        (one_message.load(Ordering::SeqCst), "bb-both-1".into())
+                    }
                     "/api/v1/message/attachment" => {
                         let status = script.lock().unwrap().pop_front().unwrap_or(200);
                         files += 1;
@@ -215,6 +234,7 @@ impl BlueBubbles {
             addr,
             calls,
             uploads,
+            together,
         }
     }
 
@@ -311,29 +331,96 @@ fn a_photo_goes_out_alone_with_no_text_call() {
     assert!(body.contains("ouro:att:k-photo:0"));
 }
 
+/// Sent after its photo, a caption waits while Messages works on the photo (#4706).
 #[test]
-fn a_caption_follows_its_photo() {
+fn a_caption_goes_out_in_one_message_with_its_photos() {
     let bb = BlueBubbles::start();
     let dir = tempfile::tempdir().unwrap();
     let photo = dir.path().join("staged.png");
     std::fs::write(&photo, PNG).unwrap();
-
-    let receipt = bb
-        .handler()
-        .outbound(message_with(
-            "k-cap",
-            "Your package came",
-            &[("box.png", &photo)],
-        ))
-        .unwrap();
-    assert_eq!(receipt.external_message_id, "bb-text-1");
-    assert_eq!(receipt.other_message_ids, ["bb-file-1"]);
-    let paths: Vec<String> = bb.calls().into_iter().map(|(path, _)| path).collect();
-    assert_eq!(
-        paths,
-        vec!["/api/v1/message/attachment", "/api/v1/message/text"]
+    let message = message_with(
+        "k-cap",
+        "Your packages came",
+        &[("box.png", &photo), ("bag.png", &photo)],
     );
-    assert!(bb.calls()[1].1.contains("Your package came"));
+
+    let handler = bb.handler();
+    let receipt = handler.outbound(message.clone()).unwrap();
+    assert_eq!(receipt.external_message_id, "bb-both-1");
+    assert!(receipt.other_message_ids.is_empty());
+    let calls = bb.calls();
+    let paths: Vec<_> = calls.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(
+        paths[..3],
+        [
+            "/api/v1/attachment/upload",
+            "/api/v1/attachment/upload",
+            "/api/v1/message/multipart"
+        ]
+    );
+    assert!(!paths.iter().any(|p| p.ends_with("/text")), "{paths:?}");
+    let sent: Value = serde_json::from_str(&calls[2].1).unwrap();
+    assert_eq!(
+        sent["parts"],
+        json!([
+            {"partIndex": 0, "attachment": "kept/file.png", "name": "box.png"},
+            {"partIndex": 1, "attachment": "kept/file.png", "name": "bag.png"},
+            {"partIndex": 2, "text": "Your packages came"},
+        ])
+    );
+    // Asking again gives the saved receipt and posts nothing.
+    let again = handler.outbound(message).unwrap();
+    assert_eq!(again.external_message_id, "bb-both-1");
+    assert_eq!(bb.calls().len(), calls.len());
+}
+
+#[test]
+fn a_caption_follows_its_photo_when_they_cannot_go_as_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("staged.png");
+    std::fs::write(&photo, PNG).unwrap();
+    // BlueBubbles drops bold from a combined message, and an older one has no such route.
+    for (bb, text) in [
+        (BlueBubbles::start(), "Your **package** came"),
+        (BlueBubbles::without_together(), "Your package came"),
+    ] {
+        let receipt = bb
+            .handler()
+            .outbound(message_with("k-cap", text, &[("box.png", &photo)]))
+            .unwrap();
+        assert_eq!(receipt.external_message_id, "bb-text-1");
+        assert_eq!(receipt.other_message_ids, ["bb-file-1"]);
+        let calls = bb.calls();
+        let sent: Vec<_> = calls
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .filter(|p| ["/api/v1/message/attachment", "/api/v1/message/text"].contains(p))
+            .collect();
+        assert_eq!(sent, ["/api/v1/message/attachment", "/api/v1/message/text"]);
+    }
+}
+
+#[test]
+fn a_combined_message_that_may_have_gone_is_never_sent_again_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("staged.png");
+    std::fs::write(&photo, PNG).unwrap();
+    // A 400 can mean an earlier try is still going out.
+    for status in [400, 502] {
+        let bb = BlueBubbles::start();
+        bb.together.store(status, Ordering::SeqCst);
+        let handler = bb.handler();
+        let message = message_with("k-cap", "Your package came", &[("box.png", &photo)]);
+        assert!(handler.outbound(message.clone()).is_err());
+        assert_eq!(
+            handler.recover_outbound(message).unwrap_err().code,
+            code::UNCONFIRMED
+        );
+        let calls = bb.calls();
+        let tries = |end: &str| calls.iter().filter(|(p, _)| p.ends_with(end)).count();
+        assert_eq!(tries("/message/multipart"), 1);
+        assert_eq!(tries("/message/attachment") + tries("/message/text"), 0);
+    }
 }
 
 #[test]
@@ -401,7 +488,7 @@ fn a_file_refused_at_the_end_of_a_stream_does_not_hide_the_words_that_went() {
 #[test]
 fn an_upload_error_without_a_matching_rejection_does_not_release_another_post() {
     for status in [502, 503] {
-        let bb = BlueBubbles::start();
+        let bb = BlueBubbles::without_together();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("map.png");
         std::fs::write(&file, PNG).unwrap();
@@ -420,7 +507,7 @@ fn an_upload_error_without_a_matching_rejection_does_not_release_another_post() 
 
 #[test]
 fn a_retry_after_a_failed_upload_sends_only_what_did_not_go_out() {
-    let bb = BlueBubbles::start();
+    let bb = BlueBubbles::without_together();
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = (dir.path().join("a.png"), dir.path().join("b.png"));
     std::fs::write(&a, PNG).unwrap();
