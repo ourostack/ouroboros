@@ -434,7 +434,9 @@ fn a_turn_can_raise_its_own_effort() {
     ]);
     let said = pip_asks(&d, &model);
     assert!(
-        said.contains("Effort is high for your next step. Then it goes back to what it was."),
+        said.contains(
+            "Effort is high for your next step on synthetic-1. Then it goes back to what it was."
+        ),
         "{said}"
     );
     let (low, medium, high) = (Some(Effort::Low), Some(Effort::Medium), Some(Effort::High));

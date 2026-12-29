@@ -51,8 +51,13 @@ impl ToolExecutor for EffortTool {
             _ => return ToolOutcome::error("`for` is step or turn."),
         };
         let model = &self.model;
-        let taken = match effort_taken(&self.provider, model, asked) {
-            Ok(taken) => taken,
+        let nearest = match effort_taken(&self.provider, model, asked) {
+            Ok(taken) if taken == asked.as_str() => String::new(),
+            Ok(taken) => format!(" It has no {}, so it gets {taken}.", asked.as_str()),
+            Err(NoEffort::NotRead) => {
+                " Its levels aren't known yet: it gets the nearest at or below that, if it has any."
+                    .into()
+            }
             Err(NoEffort::NoSetting) => {
                 return ToolOutcome::error(format!(
                     "{model} has no effort setting, so nothing changed. Carry on without it."
@@ -66,17 +71,15 @@ impl ToolExecutor for EffortTool {
                 ));
             }
         };
-        let nearest = if taken == asked.as_str() {
-            String::new()
-        } else {
-            format!(" {model} has no {}, so it gets {taken}.", asked.as_str())
-        };
         let then = if whole_turn {
             let usual = self.usual.map_or("the model's default", Effort::as_str);
             format!("Your next turn starts from {usual}.")
         } else {
             "Then it goes back to what it was.".into()
         };
-        ToolOutcome::ok(format!("{}{nearest} {then}", effort_set(asked, whole_turn)))
+        ToolOutcome::ok(format!(
+            "{} on {model}.{nearest} {then}",
+            effort_set(asked, whole_turn)
+        ))
     }
 }

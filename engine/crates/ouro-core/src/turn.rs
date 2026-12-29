@@ -6306,7 +6306,7 @@ fn same_step(message: &Message) -> bool {
 }
 
 const EFFORT_IS: &str = "Effort is ";
-const THIS_TURN: &str = " for the rest of this turn.";
+const THIS_TURN: &str = " for the rest of this turn";
 
 /// How [`SET_EFFORT`]'s reply opens. [`chosen_effort`] reads the choice back from it, so what the
 /// agent was told is what it gets, even when a hook changed what it asked for.
@@ -6314,22 +6314,17 @@ pub fn effort_set(effort: Effort, whole_turn: bool) -> String {
     let span = if whole_turn {
         THIS_TURN
     } else {
-        " for your next step."
+        " for your next step"
     };
     format!("{EFFORT_IS}{}{span}", effort.as_str())
 }
 
-/// The effort a [`SET_EFFORT`] call set, and whether for the whole turn: from its `reply`, or from
-/// its `input` when a hook has replaced the reply.
-fn effort_from(reply: &str, input: &Value) -> Option<(Effort, bool)> {
-    let said = reply.strip_prefix(EFFORT_IS).and_then(|rest| {
-        let (level, span) = rest.split_at(rest.find(' ')?);
-        Some((Effort::parse(level)?, span.starts_with(THIS_TURN)))
-    });
-    said.or_else(|| {
-        let asked = input["effort"].as_str().and_then(Effort::parse)?;
-        Some((asked, input["for"] == "turn"))
-    })
+/// The effort a `reply` to [`SET_EFFORT`] says is set, and whether for the whole turn. `None` when
+/// a hook has replaced the reply: what the tool took is then unknown.
+fn effort_told(reply: &str) -> Option<(Effort, bool)> {
+    let rest = reply.strip_prefix(EFFORT_IS)?;
+    let (level, span) = rest.split_at(rest.find(' ')?);
+    Some((Effort::parse(level)?, span.starts_with(THIS_TURN)))
 }
 
 /// The effort the turn running from `turn_start` asked its next request to have: the last
@@ -6387,13 +6382,12 @@ pub fn chosen_effort(history: &[Message], turn_start: usize) -> Option<Effort> {
             else {
                 continue;
             };
-            let Some((_, _, input)) = calls
-                .iter()
-                .find(|(id, name, _)| *name == SET_EFFORT && tool_use_id == id)
-            else {
+            let ours =
+                |(id, name, _): &(&str, &str, &Value)| *name == SET_EFFORT && tool_use_id == id;
+            if !calls.iter().any(ours) {
                 continue;
-            };
-            match effort_from(content, input) {
+            }
+            match effort_told(content) {
                 Some((effort, true)) => (step, rest) = (None, Some(effort)),
                 Some((effort, false)) => step = Some(effort),
                 None => {}

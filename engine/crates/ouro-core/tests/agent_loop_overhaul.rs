@@ -2189,9 +2189,11 @@ fn a_message_has_the_same_key_however_its_line_is_worded() {
 #[test]
 fn a_chosen_effort_lasts_through_a_cut_off_and_a_pickup() {
     let set = |id: &str, input: Value| {
+        let effort = Effort::parse(input["effort"].as_str().unwrap()).unwrap();
+        let told = effort_set(effort, input["for"] == "turn");
         [
             Message::assistant(vec![ContentBlock::tool_use(id, SET_EFFORT, input)]),
-            Message::user(vec![ContentBlock::tool_result(id, "ok", false)]),
+            Message::user(vec![ContentBlock::tool_result(id, told, false)]),
         ]
     };
     let looked = [
@@ -2288,7 +2290,7 @@ fn a_chosen_effort_is_the_one_the_agent_was_told() {
         history.extend(look.clone());
         assert_eq!(chosen_effort(&history, 0), later);
     }
-    // A hook can also replace the reply, which leaves only what was asked.
+    // A hook can also replace the reply, and then nothing says what the tool took.
     let replaced = history("Seen by a hook.".into());
-    assert_eq!(chosen_effort(&replaced, 0), Some(Effort::Max));
+    assert_eq!(chosen_effort(&replaced, 0), None);
 }

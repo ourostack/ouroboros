@@ -181,6 +181,8 @@ pub enum NoEffort {
     NoSetting,
     /// It has these levels, all above the one asked for.
     NoneSoLow(Vec<String>),
+    /// Copilot's listing hasn't been read, and only that says what the model takes.
+    NotRead,
 }
 
 /// The level `model` works at when `provider`, as `agent.json` names it, is `asked` for an effort:
@@ -189,18 +191,8 @@ pub enum NoEffort {
 pub fn effort_taken(provider: &str, model: &str, asked: Effort) -> Result<String, NoEffort> {
     let level = match provider {
         "github-copilot" | "copilot" => {
-            let found = listings()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&format!("{COPILOT}/{model}"))
-                .cloned()
-                .unwrap_or_default();
-            let info = resolved(model, found, EndpointFamily::ChatCompletions);
-            return info.effort(asked).ok_or_else(|| {
-                info.supported_reasoning_efforts
-                    .filter(|levels| info.reasoning_effort.value && !levels.is_empty())
-                    .map_or(NoEffort::NoSetting, NoEffort::NoneSoLow)
-            });
+            let listed = listings().lock().unwrap_or_else(|e| e.into_inner());
+            return copilot_effort(&listed, model, asked);
         }
         "minimax" if !OpenAiCompatConfig::minimax("", None).send_reasoning_effort => None,
         "openai" | "openai-compat" | "openai-codex" | "minimax" => {
@@ -213,6 +205,30 @@ pub fn effort_taken(provider: &str, model: &str, asked: Effort) -> Result<String
         },
     };
     level.map(str::to_string).ok_or(NoEffort::NoSetting)
+}
+
+/// [`effort_taken`] on Copilot, by what `listed` has of its listing.
+fn copilot_effort(
+    listed: &HashMap<String, Discovered>,
+    model: &str,
+    asked: Effort,
+) -> Result<String, NoEffort> {
+    let own = format!("{COPILOT}/");
+    if !listed.keys().any(|key| key.starts_with(&own)) {
+        return Err(NoEffort::NotRead);
+    }
+    let found = listed.get(&format!("{own}{model}"));
+    let found = found.cloned().unwrap_or_default();
+    let info = resolved(model, found, EndpointFamily::ChatCompletions);
+    info.effort(asked).ok_or_else(|| {
+        let mut levels = info.supported_reasoning_efforts.unwrap_or_default();
+        levels.retain(|level| Effort::parse(level).is_some());
+        if info.reasoning_effort.value && !levels.is_empty() {
+            NoEffort::NoneSoLow(levels)
+        } else {
+            NoEffort::NoSetting
+        }
+    })
 }
 
 /// How Copilot's [`ModelCatalog`] names its provider.
@@ -693,6 +709,22 @@ fn resolved(model: &str, discovered: Discovered, default_endpoint: EndpointFamil
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_says_nothing_of_a_models_effort_before_its_listing_is_read() {
+        let mut listed = HashMap::from([("gpt-5".to_string(), Discovered::default())]);
+        let high = |listed: &_, model| copilot_effort(listed, model, Effort::High);
+        assert_eq!(high(&listed, "gpt-5"), Err(NoEffort::NotRead));
+        let levels = |levels: &[&str]| Discovered {
+            reasoning_effort: Some(true),
+            supported_reasoning_efforts: Some(levels.iter().map(|l| l.to_string()).collect()),
+            ..Discovered::default()
+        };
+        listed.insert("copilot/gpt-5".into(), levels(&["low", "medium"]));
+        listed.insert("copilot/odd".into(), levels(&["minimal"]));
+        assert_eq!(high(&listed, "gpt-5").as_deref(), Ok("medium"));
+        assert_eq!(high(&listed, "odd"), Err(NoEffort::NoSetting));
+    }
 
     #[test]
     fn static_table_schema_is_complete_and_sane() {

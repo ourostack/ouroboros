@@ -1284,18 +1284,17 @@ fn the_effort_an_agent_is_told_is_the_one_sent() {
             }
         }
     }
-    let told = |provider, model, asked| effort_taken(provider, model, asked);
     assert_eq!(
-        told("copilot", "told-tall", Effort::Low),
+        effort_taken("copilot", "told-tall", Effort::Low),
         Err(NoEffort::NoneSoLow(vec!["medium".into(), "high".into()]))
     );
     for model in ["told-none", "told-silent", "told-unlisted"] {
         assert_eq!(
-            told("copilot", model, Effort::High),
+            effort_taken("copilot", model, Effort::High),
             Err(NoEffort::NoSetting)
         );
     }
     // Copilot's levels for a model are not another provider's.
-    let codex = told("openai-codex", "told-tiers", Effort::Max);
+    let codex = effort_taken("openai-codex", "told-tiers", Effort::Max);
     assert_eq!(codex.as_deref(), Ok("xhigh"));
 }
