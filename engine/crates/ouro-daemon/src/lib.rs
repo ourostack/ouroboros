@@ -2287,15 +2287,17 @@ impl<'a> TrimmingExecutor<'a> {
         }
     }
 
+    /// Whether this turn cut the chat, so that the measure from before it is too large.
+    fn cut(&self) -> bool {
+        self.trimmed || self.state().overflow_retries > 0
+    }
+
     /// What the turn's last request says of how much of `history`, the loop's own, the next turn
     /// starts from: all that isn't marked [`Message::left_out`].
     fn measured(&self, history: &[Message]) -> Measured {
         let state = self.state();
         let measured = state.last_prompt_tokens.load(Ordering::SeqCst);
-        if measured == 0 {
-            return Measured::Unsaid;
-        }
-        if state.partial || state.dropped > self.keep_from {
+        if measured == 0 || state.partial || state.dropped > self.keep_from {
             return if self.trimmed || state.overflow_retries > 0 {
                 Measured::Outdated
             } else {
@@ -2304,7 +2306,8 @@ impl<'a> TrimmingExecutor<'a> {
         }
         // A turn that goes on after others left it out had it back for itself alone.
         let back = history.get(state.dropped..).unwrap_or_default();
-        let back: Vec<_> = back.iter().filter(|m| m.left_out).cloned().collect();
+        let back = back.iter().filter(|m| m.left_out && m.removed.is_none());
+        let back: Vec<_> = back.cloned().collect();
         let back = estimate_tokens(&back) + session_media_estimate_gap(&back);
         let back = u64::try_from(back).unwrap_or(u64::MAX);
         Measured::Tokens(measured.saturating_sub(back).max(1))
@@ -7394,7 +7397,7 @@ impl Daemon {
             looped.keep_untold(history, &mut saved, key);
             if self.checkpoint_history(&req.session, &saved, &history_gen) {
                 // A cut saved here is measured here too: the turn may never finish.
-                if !req.clean_context {
+                if !req.clean_context && looped.cut() {
                     self.save_measured_prompt_tokens(&req.session, looped.measured(history));
                 }
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
@@ -7482,6 +7485,10 @@ impl Daemon {
         handed_off.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
+            // The next turn doesn't see this one, so no request of this one measures the chat.
+            if !req.clean_context && looped.cut() {
+                self.save_measured_prompt_tokens(&req.session, Measured::Outdated);
+            }
             return result.map(|r| self.finish(&cfg, r));
         }
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
@@ -8063,7 +8070,9 @@ impl Daemon {
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);
-                    self.save_measured_prompt_tokens(&req.session, looped.measured(history));
+                    if looped.cut() {
+                        self.save_measured_prompt_tokens(&req.session, looped.measured(history));
+                    }
                     view.saved(self.clock.now_ms());
                     Ok(())
                 }
@@ -8188,6 +8197,9 @@ impl Daemon {
         let disposition = resume.disposition;
         let checkpoint_retired = resume.checkpoint_retired;
         if let Some(result) = refused {
+            if looped.cut() {
+                self.save_measured_prompt_tokens(&req.session, Measured::Outdated);
+            }
             return DaemonResumeOutcome {
                 disposition,
                 checkpoint_retired,
