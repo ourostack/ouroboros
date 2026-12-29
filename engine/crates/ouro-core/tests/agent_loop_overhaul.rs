@@ -1835,6 +1835,7 @@ fn a_spawn_without_allowed_tools_grants_the_parents_read_only_tools() {
         "steer",
         "tap",
         "wait_for_cancel",
+        "warn",
         "web_search"
     ]);
     assert_eq!(reply["tools"], read_only);
