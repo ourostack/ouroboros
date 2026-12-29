@@ -1986,7 +1986,7 @@ fn doctor_names_a_lane_model_its_provider_does_not_offer_and_fails_open_otherwis
     transport.push(models(&["claude-sonnet-4.5", "gpt-5"]));
 
     let found = model_offer_diagnostics(
-        "'my agent'",
+        &ouro_core::ouro_cli::shell_word("my agent"),
         &agent,
         &creds,
         transport.clone(),
