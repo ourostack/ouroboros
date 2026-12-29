@@ -500,4 +500,5 @@ fn a_busy_agent_takes_its_mail_after_the_restart() {
     let (state, said) = mac.mail(SERVICE_TOKEN, &at(&free()));
     assert_eq!(state, "queued", "{said}");
     assert!(said.contains("Its address is ada@ouro.bot."), "{said}");
+    assert!(said.contains("Mail from a new address waits"), "{said}");
 }

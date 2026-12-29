@@ -317,8 +317,9 @@ impl Connect<'_> {
 
         let writes = self.writes_to(&policy);
         let waits = format!(
-            "Mail from a new address waits, yours and your friends' included, until `{0}` lets it in: ask for that in `ouro chat {0}`.",
-            self.agent
+            "Mail from a new address waits, yours and your friends' included, until `{}` lets it in: ask for that in `ouro chat {}`.",
+            self.agent,
+            ouro_core::ouro_cli::agent_word(self.bundle)
         );
         let data = json!({"sense": "mail", "address": address, "server": server,
             "may_write": Allowed::of(&policy).names(), "listen": listen});
