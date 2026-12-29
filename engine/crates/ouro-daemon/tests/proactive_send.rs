@@ -954,13 +954,28 @@ fn a_delivered_a2a_receipt_survives_its_first_failed_write_and_doctor_is_healthy
     });
     world.plugin = Some(connect(&host, "a2a", &token, handler.clone()));
     assert!(host.wait_idle(WAIT));
-    let result: Value = serde_json::from_str(&world.send_message_via(
-        "cli:receipt",
-        "a2a",
-        PEER,
-        "The synthetic parcel arrived.",
-    ))
-    .unwrap();
+    world.send_message_via("cli:receipt", "a2a", PEER, "The synthetic parcel arrived.");
+    // The synthetic model clips its reply; inspect the complete tool result it received.
+    let result: Value = world
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .rev()
+        .flat_map(|message| &message.content)
+        .find_map(|block| match block {
+            ouro_core::ContentBlock::ToolResult {
+                content,
+                is_error: false,
+                ..
+            } => Some(serde_json::from_str(content).unwrap()),
+            _ => None,
+        })
+        .unwrap();
     handler
         .release
         .lock()
