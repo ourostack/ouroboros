@@ -46,17 +46,26 @@ Reply with exactly one line, one of:
 SAY: <what you type to Juniper>
 BOT: <only once Juniper has told you to make a Telegram bot: you do it, exactly as told>
 ACCOUNT: <only once Juniper has told you which account or key to get: name the one you go and get>
+ROSA: <what you ask Rosa to do, if Juniper needs something from her: she is around, and does it the same day>
 PHONE: <a message you send on your phone, on Telegram, to the bot you made>
 STOP: <you give up or can't go on, or are finished: why, in one sentence>
 You finish when your own new agent has answered your message on your phone, or, if you don't use one on your phone, when Juniper has told you your agent is ready and how you reach it."""
 
 from telegram import Telegram
+# The runner's own name says nothing about a kitchen, and a person's computer has a name they know.
+for kind in ("ComputerName", "HostName", "LocalHostName"): run("sudo", "scutil", "--set", kind, "Kitchen-Mac")
 tg = Telegram(OURO.parent, say)
 
 say(f"== {NAME}, played by {MODEL}, on", run("sw_vers", "-productVersion")[1], run(OURO, "--version")[1])
 f = H / "rosa.json"
 f.write_text(json.dumps({"agentName": "Juniper", "humanName": "Rosa", "helpWith": "keeping the house and family plans straight", "computer": run("hostname")[1], "provider": "github-copilot", "model": MODEL, "credentials": {k: v for k, v in {"githubToken": TOKEN, "baseUrl": conf.get("baseUrl")}.items() if v}})); f.chmod(0o600)
 say("Rosa's agent:", run(OURO, "hatch", "--answers", f)); f.unlink()
+
+def rosa(text):
+    may = "" if who == "walt" else f" Yes, {NAME} may have an agent on this Mac, the one in the kitchen."
+    code, out = run(OURO, "run-turn", "--agent", "Juniper", "--session", "rosa", "--trust", "family", "--from", "Rosa", "--why", "Rosa is Juniper's own person, in her own chat.", "--message", f"{NAME} asked me: {text!r}.{may} Please help them get it.", t=900)
+    say(f"   Juniper to Rosa (exit {code}): " + clean(out).replace("\n", "\n   "))
+    return code
 
 def juniper(text):
     at = time.time()
@@ -79,6 +88,8 @@ while said < 30 and time.time() - started < 45 * 60:
     elif kind == "ACCOUNT":
         if re.search("copilot|github", rest, re.I): back(f"If Juniper told you every step you'd need, you now have a GitHub account with Copilot, and the token you were told to get is {STAND_IN}. If it left out a step someone like you couldn't work out, you're stuck there: say so to Juniper.")
         else: back("You signed up and paid the smallest amount. The site shows you a key: sk-made-up-key-0000")
+    elif kind == "ROSA":
+        back("Rosa says she has just written to Juniper herself, in her own chat, and told it you may." if rosa(rest) == 0 else "Rosa tried, but Juniper didn't answer her.")
     elif kind == "PHONE":
         if not bot_made: back("You have no bot to write to."); continue
         n = len(tg.sent); tg.write(NAME, rest); end = time.time() + 180
@@ -86,7 +97,7 @@ while said < 30 and time.time() - started < 45 * 60:
         time.sleep(5); got = [x for x in tg.sent[n:] if x]
         say("   on the phone:", got or "no answer"); back("Your bot answered: " + "\n".join(got) if got else "Nothing came back.")
     elif kind == "STOP": ended = rest; break
-    else: back("Reply with one line in one of the five forms.")
+    else: back("Reply with one line in one of the six forms.")
 
 agents = sorted(p.name for p in BUNDLES.glob("*.ouro")); minutes = round((time.time() - started) / 60, 1)
 answered = [t for t in tg.sent if t]
