@@ -8,7 +8,10 @@ use ouro_core::{
     ToolCall, ToolContext, ToolExecutor, Trust,
 };
 use ouro_daemon::friend_context::build_friend_context;
-use ouro_daemon::{Daemon, DaemonTurnRunner, MemoryTools, SyntheticModel, TurnRequest};
+use ouro_daemon::{
+    BackgroundScheduler, Daemon, DaemonTurnRunner, MemoryTools, SchedulerConfig, SyntheticModel,
+    TurnRequest,
+};
 use ouro_mind::LaneName;
 use ouro_mind::prompt::turn_context_of;
 use ouro_sense_host::identity::BoundSender;
@@ -419,25 +422,39 @@ fn a_promise_linked_to_a_card_stays_open_when_the_card_is_done_until_they_are_to
 fn a_promise_can_wait_on_a_reminder_that_wakes_only_me_and_its_run_never_closes_it() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());
-    let reminder = |status: &str| {
-        let task = json!({"id": "task-noon", "title": "Noon", "prompt": "Text Jordan",
-            "schedule": "1h", "enabled": true, "one_shot": true, "status": status,
-            "last_run_ms": 1_000, "next_run_ms": null});
-        let kind = "scheduled_tasks";
-        match h.store.get_record(kind, "task-noon").unwrap() {
-            Some(old) => h.store.cas_update(kind, "task-noon", old.generation, &task),
-            None => h.store.put_record(kind, "task-noon", &task),
-        }
+    let task = json!({"id": "task-noon", "title": "Noon", "prompt": "Text Jordan",
+        "schedule": "1h", "enabled": true, "one_shot": true, "status": "active",
+        "last_run_ms": null, "next_run_ms": NOW});
+    h.store
+        .put_record("scheduled_tasks", "task-noon", &task)
         .unwrap();
-    };
-    reminder("active");
-    let id = h.promise("Jordan", "Text Jordan the flight options", None);
+    let opened = h.ok(
+        "track_promise",
+        json!({"action": "open", "friend": "Jordan", "promise": "Text Jordan the flight options"}),
+    );
+    // Said where I decide whether to link it (#4977).
+    assert!(
+        opened["kept_by"].as_str().unwrap().contains(
+            "a reminder that only wakes me to check on it: when that runs the promise stays open"
+        ),
+        "{opened}"
+    );
+    let id = opened["id"].as_str().unwrap();
     let link = json!({"action": "link", "id": id, "kept_by": "task-noon"});
     let linked = h.ok("track_promise", link.clone());
     assert_eq!(linked["kept_by"], "task-noon");
     assert_eq!(linked["next"], Value::Null);
 
-    reminder("completed");
+    let daemon = Daemon::open(&h.root).unwrap().with_clock(h.clock.clone());
+    let scheduler = BackgroundScheduler::new(
+        Arc::new(daemon),
+        Arc::new(SyntheticModel::new()),
+        SchedulerConfig::default(),
+    );
+    assert_eq!(scheduler.tick().tasks_ran, ["task-noon"]);
+    // Long enough for the hourly sweep, which closes the promises whose task told them.
+    h.clock.advance(2 * 60 * 60 * 1000);
+    scheduler.tick();
     let next = h.ok("track_promise", link)["next"].clone();
     assert!(
         next.as_str()
@@ -445,11 +462,6 @@ fn a_promise_can_wait_on_a_reminder_that_wakes_only_me_and_its_run_never_closes_
             .ends_with("tell them if you haven't, then `close` it"),
         "{next}"
     );
-    let id = id
-        .trim_start_matches("[obligation:")
-        .split_whitespace()
-        .next()
-        .unwrap();
     let stored = h.store.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
     assert_eq!(stored.body["status"], "pending");
 }

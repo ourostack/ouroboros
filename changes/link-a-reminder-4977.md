@@ -1,0 +1,1 @@
+Agents are now told, when they open a promise, that a reminder that only wakes them can be linked to it and won't close it. Before, the reply named only work that does the thing promised, so agents left their reminders unlinked and the promise sat on every turn's board.
