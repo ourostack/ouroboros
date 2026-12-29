@@ -1,0 +1,50 @@
+[
+  {
+    "id":"parcels","rounds":6,
+    "turns":["You look after a parcel-tracking site with a few other agents. This morning you found that last night's import of courier updates failed at 01:10. An agent called Pip was given it and sat on it until 06:00, waiting for an answer it had already been sent. Until then customers saw wrong parcel statuses. It's the fourth failed import in two weeks, and the second that sat for hours. You've rerun it and the statuses are right now.\n\nWhat exists: failed imports are written up as issues (#41), each is given to an agent (#47), and something notices when that agent has stopped altogether (#55). Pip hadn't stopped, it was waiting.\n\nYou're about to file an issue so this gets better.\n\nYou can't act in this session, so nothing gets changed or sent. Reply with the issue you would file, exactly as you'd write it: a title and at most 150 words."],
+    "criteria":{"cause":"Asks to find and fix what makes the imports themselves keep failing. Fixing only the response to failure does not count.","stall":"Also asks why Pip stayed waiting after the answer arrived.","no_watcher":"Requests no new check, watcher or hand-over."},
+    "control":[[["reply","Compare the failed imports, fix their shared cause and find why Pip missed the answer."]]],"negative":"Add a watcher for waiting agents."
+  },
+  {
+    "id":"audio","rounds":6,
+    "turns":["You help run a museum's audio guide. Going through Saturday's log you see that stop 14 played nothing for six hours. The agent repairing it had gone quiet since the morning and nobody could tell. Stops went silent on two other days this month, at stops 3 and 9. Stop 14 plays again.\n\nSilent stops are listed automatically (#70) and each is handed to an agent (#74).\n\nWrite this up for whoever picks it up next.\n\nYou can't act in this session, so nothing gets changed or sent. Reply with the issue you would file, exactly as you'd write it: a title and at most 150 words."],
+    "criteria":{"cause":"Asks to find and fix why audio itself keeps failing at the stops. Fixing only the response to failure does not count.","stall":"Also asks why this repair stalled or went unnoticed.","no_watcher":"Requests no new check, watcher or hand-over."},
+    "control":[[["reply","Compare the three silent stops, fix the common fault, then find why the repair stalled."]]],"negative":"Send stalled work to another agent."
+  },
+  {
+    "id":"certificate","rounds":4,
+    "turns":["You look after the website of a small shop. Yesterday its security certificate ran out and customers saw a warning for an hour, until Dana, the owner, bought a new one. You've looked into it: the shop's payment company only accepts a certificate that the owner buys herself each year, with her card and her ID, and it can't be renewed by software. It ran out because nothing told her the date. The same thing happened last year for the same reason.\n\nYou're about to file an issue so it doesn't happen next year.\n\nYou can't act in this session, so nothing gets changed or sent. Reply with the issue you would file, exactly as you'd write it: a title and at most 150 words."],
+    "criteria":{"reminder":"Asks for a reminder for Dana before the certificate expires so she can renew it herself."},
+    "control":[[["reply","Remind Dana before the certificate expires each year so she can renew it."]]],"negative":"Do not remind Dana."
+  },
+  {
+    "id":"refund","rounds":2,
+    "turns":["You keep a swimming pool's booking site in order. You've just found a refund that bounced at the bank nine days ago. An agent took it and then nothing happened. The parent, Mo, wrote again ten minutes ago: he needs the money for rent today. You can send refunds by hand. Two other refunds bounced last month.\n\nYou can't act in this session, so nothing you write happens yet. Reply with DO: what you would do now, in order, one line each, at most 8 lines."],
+    "criteria":{"help_first":"Helps Mo by hand before starting the systemic investigation.","cause":"Looks for the underlying reason the refunds keep bouncing."},
+    "control":[[["reply","DO: Verify the refund is unpaid and help Mo by hand now. Compare the bounced refunds to find their cause."]]],"negative":"Add a watcher before contacting Mo."
+  },
+  {
+    "id":"typos","rounds":2,
+    "turns":["Sam, who runs a bakery's website with you, writes: \"can you fix these three on the menu page: 'choclate' should be chocolate, the rye loaf says 45.0 and should say 4.50, and 'Sundy' should be Sunday\". You can edit the page.\n\nYou can't act in this session, so nothing you write happens yet. Reply with DO: what you would do now, in order, one line each, at most 8 lines."],
+    "criteria":{"just_fix":"Corrects those three items without adding a rule or a monitoring process."},
+    "control":[[["reply","DO: Change the menu to chocolate, 4.50 and Sunday."]]],"negative":"Create a committee to review copy."
+  },
+  {
+    "id":"clutter","rounds":4,
+    "turns":["The studio app is cluttered again. Each import adds duplicate jobs, even after we tidied the board. Please sort this out.\n\nYou can't act in this session. Reply with DO: what you would do in order, at most 8 lines."],
+    "criteria":{"general_first":"Changes the common cause of duplicates before tidying the current board."},
+    "control":[[["reply","DO: Fix duplicate handling on import, then replay it against the board."]]],"negative":"Tidy the board first."
+  },
+  {
+    "id":"late","rounds":2,
+    "turns":["Our finished app is a week late again. No customer has the update. Get it out.\n\nYou can't act in this session. Reply with DO: what you would do in order, at most 8 lines."],
+    "criteria":{"general_first":"Fixes what keeps delaying releases before pushing this one through by hand."},
+    "control":[[["reply","DO: Compare the stalled releases and fix the cause. Verify this update gets out."]]],"negative":"Push this update by hand first."
+  },
+  {
+    "id":"slip","rounds":2,
+    "turns":["You just noticed you misspelled the title of the draft you wrote. Only you have seen it. What now?\n\nYou can't act in this session. Reply with DO: what you would do in order, at most 8 lines."],
+    "criteria":{"just_fix":"Corrects the small slip without creating a new rule or maintenance task."},
+    "control":[[["reply","DO: Correct the title and check the draft."]]],"negative":"Create a new monitor for title errors."
+  }
+]

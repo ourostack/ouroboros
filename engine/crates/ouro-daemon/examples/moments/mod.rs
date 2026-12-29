@@ -109,6 +109,16 @@ pub struct Table {
     failures: Vec<String>,
 }
 
+pub fn retry<T>(waits: &mut u32, play: &dyn Fn() -> Result<T, String>) -> Result<T, String> {
+    let mut played = play();
+    while *waits < MAX_WAITS && played.as_ref().is_err_and(|e| e.contains("rate limited")) {
+        *waits += 1;
+        std::thread::sleep(Duration::from_secs(60));
+        played = play();
+    }
+    played
+}
+
 impl Table {
     pub fn new(title: &str, columns: &[&str], flags: &Flags) -> Result<Table, String> {
         let (targets, _) = flags
@@ -134,6 +144,18 @@ impl Table {
         self.targets.is_empty()
     }
 
+    /// The wording trial compares a single configured model across arms.
+    #[allow(dead_code)]
+    pub fn one_subject(&mut self) -> Result<(), String> {
+        let subject = self
+            .targets
+            .iter()
+            .find(|t| t.provider == "github-copilot")
+            .ok_or("no configured Copilot subject for this comparison")?;
+        self.targets = vec![subject.clone()];
+        Ok(())
+    }
+
     /// Something a stand-in should have done and didn't.
     pub fn wrong(&mut self, what: String) {
         self.failures.push(what);
@@ -145,14 +167,7 @@ impl Table {
         model: &str,
         play: &dyn Fn() -> Result<Round, String>,
     ) -> Option<Round> {
-        let mut played = play();
-        while self.waits < MAX_WAITS && (played.as_ref()).is_err_and(|e| e.contains("rate limited"))
-        {
-            self.waits += 1;
-            std::thread::sleep(Duration::from_secs(60));
-            played = play();
-        }
-        match played {
+        match retry(&mut self.waits, play) {
             Ok(round) => {
                 println!("| {moment} | {model} | {} |", round.cells.join(" | "));
                 if let Some(stuck) = &round.stuck {
@@ -179,6 +194,15 @@ impl Table {
         moment: &str,
         play: &dyn Fn(&str, &str, Model) -> Result<Round, String>,
     ) {
+        self.live_rounds(moment, None, play);
+    }
+
+    pub fn live_rounds(
+        &mut self,
+        moment: &str,
+        missing: Option<usize>,
+        play: &dyn Fn(&str, &str, Model) -> Result<Round, String>,
+    ) {
         let ctx = BuildContext {
             transport: Arc::new(UreqTransport::new(&TransportConfig::default())),
             clock: Arc::new(SystemClock),
@@ -186,7 +210,7 @@ impl Table {
         };
         let targets = std::mem::take(&mut self.targets);
         for target in &targets {
-            for _ in 0..self.rounds {
+            for _ in 0..missing.unwrap_or(self.rounds) {
                 self.round(moment, &target.model, &|| {
                     let model = build_executor(live::settings(target)?, &ctx);
                     play(&target.provider, &target.model, model)
