@@ -208,7 +208,7 @@ impl Startup {
         std::fs::create_dir_all(&state)?;
         let lock = Self::lock(root)?;
         let pid = std::process::id();
-        let info = ouro_sandbox::inspect_process(pid)
+        let info = ouro_sandbox::inspect_process(pid)?
             .ok_or_else(|| std::io::Error::other("cannot identify the starting process"))?;
         let owner = root.join(Self::OWNER);
         let mut stamp = tempfile::NamedTempFile::new_in(state)?;
@@ -224,13 +224,15 @@ impl Startup {
         let Ok((pid, started)) = serde_json::from_slice::<(u32, u64)>(&bytes) else {
             return false;
         };
-        ouro_sandbox::inspect_process(pid).is_some_and(|p| !p.zombie && p.start_token == started)
-            && std::fs::File::open(root.join(Self::LOCK)).is_ok_and(|file| {
-                matches!(
-                    file.try_lock_shared(),
-                    Err(std::fs::TryLockError::WouldBlock)
-                )
-            })
+        // The lock alone answers when the process can't be looked at.
+        ouro_sandbox::inspect_process(pid).map_or(true, |found| {
+            found.is_some_and(|p| !p.zombie && p.start_token == started)
+        }) && std::fs::File::open(root.join(Self::LOCK)).is_ok_and(|file| {
+            matches!(
+                file.try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+        })
     }
 }
 
