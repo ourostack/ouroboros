@@ -1,7 +1,11 @@
 //! Live `/models` discovery with a bounded TTL cache and per-field static fallback.
 
+use crate::chat::OpenAiCompatConfig;
 use crate::transport::{HttpRequest, HttpTransport};
-use crate::wire::{retry_after_hint_ms, send_checked, with_remaining_wait};
+use crate::wire::{
+    anthropic_effort, anthropic_effort_levels, openai_effort, retry_after_hint_ms, send_checked,
+    with_remaining_wait,
+};
 use ouro_core::exec::{Clock, Effort, ModelError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,6 +53,19 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
+    /// The effort a Copilot request for this model carries when it is `asked` for: `asked`, or the
+    /// nearest below it that the model has. `None` when it carries none.
+    pub(crate) fn effort(&self, asked: Effort) -> Option<String> {
+        if !self.reasoning_effort.value {
+            return None;
+        }
+        match (&self.supported_reasoning_efforts, self.endpoint.value) {
+            (Some(levels), _) => negotiate_effort(asked, levels),
+            (None, EndpointFamily::Messages) => Some(anthropic_effort(asked, &self.id).into()),
+            (None, _) => Some(openai_effort(asked, &self.id).into()),
+        }
+    }
+
     /// Names of the fields currently served from the static table (for `provider status`).
     pub fn fallback_fields(&self) -> Vec<&'static str> {
         let flags = [
@@ -157,8 +174,69 @@ pub fn model_supports_effort(model: &str) -> bool {
     }
 }
 
+/// Why a model takes no effort it was asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoEffort {
+    /// No effort reaches it.
+    NoSetting,
+    /// It has these levels, all above the one asked for.
+    NoneSoLow(Vec<String>),
+    /// Copilot's listing hasn't been read, and only that says what the model takes.
+    NotRead,
+}
+
+/// The level `model` works at when `provider`, as `agent.json` names it, is `asked` for an effort:
+/// `asked`, or the nearest below it that the model has. It is what that provider's next request
+/// carries, so each arm asks what the provider's own adapter asks.
+pub fn effort_taken(provider: &str, model: &str, asked: Effort) -> Result<String, NoEffort> {
+    let level = match provider {
+        "github-copilot" | "copilot" => {
+            let listed = listings().lock().unwrap_or_else(|e| e.into_inner());
+            return copilot_effort(&listed, model, asked);
+        }
+        "minimax" if !OpenAiCompatConfig::minimax("", None).send_reasoning_effort => None,
+        "openai" | "openai-compat" | "openai-codex" | "minimax" => {
+            model_supports_effort(model).then(|| openai_effort(asked, model))
+        }
+        _ => match anthropic_effort_levels(model) {
+            Some([]) => None,
+            None if !model_supports_effort(model) => None,
+            _ => Some(anthropic_effort(asked, model)),
+        },
+    };
+    level.map(str::to_string).ok_or(NoEffort::NoSetting)
+}
+
+/// [`effort_taken`] on Copilot, by what `listed` has of its listing.
+fn copilot_effort(
+    listed: &HashMap<String, Discovered>,
+    model: &str,
+    asked: Effort,
+) -> Result<String, NoEffort> {
+    let own = format!("{COPILOT}/");
+    if !listed.keys().any(|key| key.starts_with(&own)) {
+        return Err(NoEffort::NotRead);
+    }
+    let found = listed.get(&format!("{own}{model}"));
+    let found = found.cloned().unwrap_or_default();
+    let info = resolved(model, found, EndpointFamily::ChatCompletions);
+    info.effort(asked).ok_or_else(|| {
+        let mut levels = info.supported_reasoning_efforts.unwrap_or_default();
+        levels.retain(|level| Effort::parse(level).is_some());
+        if info.reasoning_effort.value && !levels.is_empty() {
+            NoEffort::NoneSoLow(levels)
+        } else {
+            NoEffort::NoSetting
+        }
+    })
+}
+
+/// How Copilot's [`ModelCatalog`] names its provider.
+pub(crate) const COPILOT: &str = "copilot";
+
 /// What the live listings this process has read said of each model, by lowercased id without a
-/// `vendor/` prefix; the newest listing to name a model wins.
+/// `vendor/` prefix; the newest listing to name a model wins. Each is also kept as
+/// `<provider>/<id>`, as that provider listed it.
 fn listings() -> &'static Mutex<HashMap<String, Discovered>> {
     static LISTED: OnceLock<Mutex<HashMap<String, Discovered>>> = OnceLock::new();
     LISTED.get_or_init(|| Mutex::new(HashMap::new()))
@@ -177,10 +255,11 @@ fn listed(model: &str) -> Option<Discovered> {
         .cloned()
 }
 
-fn remember_listing(models: &HashMap<String, Discovered>) {
+fn remember_listing(provider: &str, models: &HashMap<String, Discovered>) {
     let mut listed = listings().lock().unwrap_or_else(|e| e.into_inner());
     for (id, found) in models {
         listed.insert(listing_key(id), found.clone());
+        listed.insert(format!("{provider}/{id}"), found.clone());
     }
 }
 
@@ -444,7 +523,7 @@ impl ModelCatalog {
         match result {
             Ok(models) => {
                 let n = models.len();
-                remember_listing(&models);
+                remember_listing(&self.provider, &models);
                 state.models = models;
                 state.fetched_at = Some(now);
                 state.last_failure = None;
@@ -567,32 +646,7 @@ impl ModelCatalog {
 
     fn resolve(&self, model: &str, state: &State) -> ModelInfo {
         let discovered = state.models.get(model).cloned().unwrap_or_default();
-        let fallback = static_lookup(model);
-        fn pick<T: Copy>(found: Option<T>, fallback: T) -> Field<T> {
-            match found {
-                Some(value) => Field {
-                    value,
-                    source: FieldSource::Discovered,
-                },
-                None => Field {
-                    value: fallback,
-                    source: FieldSource::StaticFallback,
-                },
-            }
-        }
-        ModelInfo {
-            id: model.to_string(),
-            context_window: pick(discovered.context_window, fallback.context_window),
-            max_output_tokens: pick(discovered.max_output_tokens, fallback.max_output_tokens),
-            vision: pick(discovered.vision, fallback.vision),
-            reasoning_effort: pick(discovered.reasoning_effort, fallback.reasoning_effort),
-            supported_reasoning_efforts: discovered.supported_reasoning_efforts,
-            tool_calling: pick(discovered.tool_calling, fallback.tool_calling),
-            endpoint: pick(
-                discovered.endpoint,
-                fallback.endpoint.unwrap_or(self.default_endpoint),
-            ),
-        }
+        resolved(model, discovered, self.default_endpoint)
     }
 
     /// Every listed model resolved through `info`, sorted by id.
@@ -622,9 +676,55 @@ impl ModelCatalog {
     }
 }
 
+/// What `discovered` says of `model`, with the static table for each field it leaves out.
+fn resolved(model: &str, discovered: Discovered, default_endpoint: EndpointFamily) -> ModelInfo {
+    fn pick<T: Copy>(found: Option<T>, fallback: T) -> Field<T> {
+        match found {
+            Some(value) => Field {
+                value,
+                source: FieldSource::Discovered,
+            },
+            None => Field {
+                value: fallback,
+                source: FieldSource::StaticFallback,
+            },
+        }
+    }
+    let fallback = static_lookup(model);
+    ModelInfo {
+        id: model.to_string(),
+        context_window: pick(discovered.context_window, fallback.context_window),
+        max_output_tokens: pick(discovered.max_output_tokens, fallback.max_output_tokens),
+        vision: pick(discovered.vision, fallback.vision),
+        reasoning_effort: pick(discovered.reasoning_effort, fallback.reasoning_effort),
+        supported_reasoning_efforts: discovered.supported_reasoning_efforts,
+        tool_calling: pick(discovered.tool_calling, fallback.tool_calling),
+        endpoint: pick(
+            discovered.endpoint,
+            fallback.endpoint.unwrap_or(default_endpoint),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_says_nothing_of_a_models_effort_before_its_listing_is_read() {
+        let mut listed = HashMap::from([("gpt-5".to_string(), Discovered::default())]);
+        let high = |listed: &_, model| copilot_effort(listed, model, Effort::High);
+        assert_eq!(high(&listed, "gpt-5"), Err(NoEffort::NotRead));
+        let levels = |levels: &[&str]| Discovered {
+            reasoning_effort: Some(true),
+            supported_reasoning_efforts: Some(levels.iter().map(|l| l.to_string()).collect()),
+            ..Discovered::default()
+        };
+        listed.insert("copilot/gpt-5".into(), levels(&["low", "medium"]));
+        listed.insert("copilot/odd".into(), levels(&["minimal"]));
+        assert_eq!(high(&listed, "gpt-5").as_deref(), Ok("medium"));
+        assert_eq!(high(&listed, "odd"), Err(NoEffort::NoSetting));
+    }
 
     #[test]
     fn static_table_schema_is_complete_and_sane() {

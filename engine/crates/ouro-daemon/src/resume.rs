@@ -10,7 +10,7 @@ use crate::{Delivered, TurnRequest, deliveries, hands::tools};
 use ouro_arc::ArcStore;
 use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
-use ouro_core::turn::{GO_ON, TURN_MARK as MARK, held_reply};
+use ouro_core::turn::{GO_ON, SET_EFFORT, TURN_MARK as MARK, held_reply};
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
 
@@ -324,6 +324,10 @@ pub(crate) fn find(
             };
             results.push(match receipt {
                 Some(receipt) => ContentBlock::tool_result(id, receipt, false),
+                None if name == SET_EFFORT => {
+                    let why = "interrupted: your effort didn't change. Call it again if you still want it to.";
+                    ContentBlock::tool_result(id, why, true)
+                }
                 None => {
                     let why = cut_off_call(input).unwrap_or_else(|| OUTCOME_UNKNOWN.into());
                     ContentBlock::tool_result(id, why, true)
@@ -712,6 +716,26 @@ mod tests {
                 true
             )]
         );
+    }
+
+    #[test]
+    fn a_choice_of_effort_that_was_cut_off_says_it_did_not_take() {
+        let (_dir, store) = store();
+        let mut history = vec![
+            opening("book it", "k"),
+            call(
+                "call_0",
+                SET_EFFORT,
+                json!({"effort": "high", "for": "turn"}),
+            ),
+        ];
+        assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
+        assert!(matches!(
+            &history[2].content[0],
+            ContentBlock::ToolResult { content, is_error: true, .. }
+                if content.contains("your effort didn't change")
+        ));
+        assert_eq!(ouro_core::turn::chosen_effort(&history, 0), None);
     }
 
     #[test]
