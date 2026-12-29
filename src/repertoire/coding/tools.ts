@@ -77,8 +77,9 @@ async function killCodingSession(manager: CodingSessionManagerApi, sessionId: st
   return manager.killSession(sessionId)
 }
 
-/** The manager's action result as JSON, with the card's code added when the session is unknown. */
-function actionResultText(result: CodingActionResult): string {
+/** The manager's action result as JSON, with the card's code added when the session is unknown or its input has ended. */
+function actionResultText({ inputClosed, ...result }: CodingActionResult): string {
+  if (inputClosed) return JSON.stringify({ ...result, code: "input-closed" })
   return JSON.stringify(!result.ok && result.message.startsWith("session not found:") ? { ...result, code: "session-not-found" } : result)
 }
 

@@ -126,7 +126,9 @@ export interface CodingSessionUpdate {
 export interface CodingActionResult {
   ok: boolean
   message: string
-  code?: "input-not-allowed" | "input-closed"
+  code?: "input-not-allowed"
+  /** The worker's input has ended, so no answer can reach it. */
+  inputClosed?: true
 }
 
 /** Check the private launch request at delivery, without putting its turn in coding_status. */

@@ -303,7 +303,7 @@ describe("coding session manager branch coverage", () => {
     expect(manager.sendInput(session.id, "x", (turn) => turn === "starting turn" ? refused : null)).toEqual(refused)
     expect(proc.stdin.write).not.toHaveBeenCalled()
     expect(manager.getSession(session.id)?.status).toBe("waiting_input")
-    expect(manager.sendInput(session.id, "a", () => null)).toMatchObject({ ok: false, code: "input-closed" })
+    expect(manager.sendInput(session.id, "a", () => null)).toMatchObject({ ok: false, inputClosed: true })
   })
 
   it("handles crash exits with restart and final failure", async () => {
