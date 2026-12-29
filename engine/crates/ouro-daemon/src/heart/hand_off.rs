@@ -708,7 +708,20 @@ pub(crate) fn scan(
 /// What a job wrote before it was over. It wrote that for itself, so its links' keys are hidden;
 /// what it asks or finishes with is for the chat, links and all.
 fn last_wrote(text: &str) -> String {
-    format!("The last thing it wrote:\n{}", hide_link_keys(text))
+    let shown = hide_link_keys(text);
+    let how = if shown == text { "" } else { WHOLE_NOTE };
+    format!("The last thing it wrote:\n{shown}{how}")
+}
+
+const WHOLE_NOTE: &str = "\n(Where a link reads [REDACTED:link-key], its key lets anyone in; \
+    list_scheduled_tasks with the job's `id` shows it whole in `wrote`.)";
+
+/// The last thing job `id` wrote, whole. `None` when `id` isn't a handed-off job or it wrote
+/// nothing.
+pub(crate) fn wrote(arc: &ArcStore, id: &str) -> Option<String> {
+    of(arc, id)?;
+    let text = last_text(&saved_history(arc, &format!("scheduled:{id}")));
+    (!text.trim().is_empty()).then_some(text)
 }
 
 fn how_it_ended(ended: &Ended) -> String {
