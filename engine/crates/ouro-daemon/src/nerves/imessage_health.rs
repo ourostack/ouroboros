@@ -1037,7 +1037,9 @@ pub fn runtime_diagnostics(
             ),
             RepairActor::AgentRunnable,
             if counters.turns_unasked {
-                "run `ouro-v2 doctor` again in a few minutes: the daemon didn't say whether these are still working, and a restart now would cut off one that is".into()
+                format!(
+                    "run `ouro-v2 doctor` again in a few minutes: the daemon didn't say whether these are still working, and a restart now would cut off one that is. Only if it says the same then and the machine isn't busy, run {restart}"
+                )
             } else {
                 format!(
                     "run {restart}; each sense reconnects on its own, and on reconnect the host replays that sense's incomplete turns (up to 3 attempts) and abandons the rest"
@@ -2151,14 +2153,17 @@ mod tests {
                 .remove(0)
                 .repair
         };
-        assert!(fix(None).starts_with("run `ouro-v2 restart"));
+        let restart = crate::heart::launchd::restart_command(dir.path());
+        assert!(fix(None).starts_with(&format!("run {restart}")));
         // One that runs but was too slow to say may still be working on them.
         for slow in [
             json!({"senses": {"daemon_silent": true}}),
             json!({"engine": {}, "senses": {"senses": []}}),
         ] {
             let fix = fix(Some(&slow));
-            assert!(fix.contains("again in a few minutes"), "{fix}");
+            let (look, then) = fix.split_once("Only if").expect("a second step");
+            assert!(look.contains("again in a few minutes"), "{fix}");
+            assert!(!look.contains(&restart) && then.contains(&restart), "{fix}");
         }
     }
 
