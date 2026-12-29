@@ -849,18 +849,24 @@ impl World {
             .collect()
     }
 
-    /// Loses `session`'s history, as when a turn dies before saving it.
-    fn forget(&self, session: &str) {
+    /// Loses `session`'s history, as when the chat has been trimmed.
+    fn lose_history(&self, session: &str) {
+        let stem = ouro_arc::session_file_stem(session);
         let path = self
             .root
             .join("state")
             .join("sessions")
-            .join(format!("{session}.history.json"));
+            .join(format!("{stem}.history.json"));
         std::fs::remove_file(&path).unwrap();
         ouro_arc::ArcStore::open_bundle(&self.root)
             .unwrap()
             .delete_session_history_blob(session)
             .unwrap();
+    }
+
+    /// Loses `session`'s history, as when a turn dies before saving it.
+    fn forget(&self, session: &str) {
+        self.lose_history(session);
         // The same message is worked on again.
         rusqlite::Connection::open(ouro_arc::bundle_db_path(&self.root))
             .unwrap()

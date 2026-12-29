@@ -521,9 +521,10 @@ fn a_broken_loop_followed_by_a_refused_recovery_keeps_the_send() {
 fn a_refused_clean_start_after_the_last_attempt_keeps_the_send() {
     let refused = ScriptedModel::failing(ModelError::Refused("safety".into()));
     let world = after_live_send_in(standing_still(another_turn), refused);
+    let asked = format!(r#"/tool sense_status {{"note":"{HOLD} PRIVATE"}}"#);
     assert_eq!(
         world.outbox.sent().last().unwrap().1,
-        ouro_sense_host::runner::REFUSAL_REPLY
+        told_late(&world, &asked)
     );
     check_refused_send(&world);
     assert_eq!(waiting(&world), 0);
@@ -640,6 +641,13 @@ fn clean_recovery_does_not_take_the_same_send_again() {
     );
 }
 
+/// What a person reads when a later attempt at `asked` is refused. [`World::deliver_from`] dates
+/// every message to the first second of the clock.
+fn told_late(world: &World, asked: &str) -> String {
+    let ago = world.daemon.clock().now_ms() - 1_000;
+    ouro_sense_host::runner::late_refusal_reply(Some(ago), Some(asked))
+}
+
 fn check_refused_send(world: &World) {
     let now = world.daemon.clock().now_ms();
     for trust in [Trust::Family, Trust::Friend] {
@@ -738,7 +746,7 @@ fn check_approval_that_stands_still(refused: bool) {
     let came_of_it = store.approval_disposition(&card).unwrap();
     assert_eq!(came_of_it, Some(ApprovalDisposition::Executed));
     if refused {
-        assert_eq!(said, ouro_sense_host::runner::REFUSAL_REPLY);
+        assert_eq!(said, told_late(&world, "PRIVATE reserve a seat"));
         check_refused_send(&world);
     } else {
         assert_eq!(said, "Noted.");
@@ -1021,11 +1029,17 @@ fn a_late_refusal_adds_nothing_to_an_answer_the_chat_no_longer_holds() {
             })));
         let store = world.daemon.arc_store().unwrap();
         let db = rusqlite::Connection::open(store.path()).unwrap();
-        db.execute_batch(
+        // After an approved step the refusal itself is on record at once. What can't be saved is
+        // that the turn which answered the card is over with it.
+        let (blocked, settled) = match approved {
+            true => ("refusal-member:%", format!("{sense}:{sense}:yes")),
+            false => ("turn-refused:%", format!("{sense}:{sense}:ask")),
+        };
+        db.execute_batch(&format!(
             "CREATE TRIGGER unsaved BEFORE INSERT ON control_flags \
-             WHEN NEW.name LIKE 'turn-refused:%' \
-             BEGIN SELECT RAISE(ABORT, 'busy'); END",
-        )
+             WHEN NEW.name LIKE '{blocked}' \
+             BEGIN SELECT RAISE(ABORT, 'busy'); END"
+        ))
         .unwrap();
         let say = |id: &str, text: &str| {
             let message = json!({"idempotency_key":id,"transport":sense,"conversation_id":chat,
@@ -1046,15 +1060,18 @@ fn a_late_refusal_adds_nothing_to_an_answer_the_chat_no_longer_holds() {
         };
         assert_eq!(answers(outbox), 1, "{case}: {:?}", outbox.sent());
         let before = outbox.sent();
-        let asked = format!("{sense}:{sense}:ask");
-        assert!(!store.turn_refused(&asked).unwrap(), "{case}");
+        assert!(!store.turn_refused(&settled).unwrap(), "{case}");
+        let checkpoint = "SELECT count(*) FROM side_effect_payloads \
+                          WHERE idempotency_key GLOB 'approval_refusal:*'";
+        let confirmed: usize = db.query_row(checkpoint, [], |r| r.get(0)).unwrap();
+        assert_eq!(confirmed, usize::from(approved), "{case}");
 
-        world.forget(&format!("{sense}:{chat}"));
+        world.lose_history(&format!("{sense}:{chat}"));
         db.execute_batch("DROP TRIGGER unsaved").unwrap();
         clock.advance(24 * 3_600_000);
         host.poll_outage_replays();
         assert!(host.wait_idle(WAIT), "{case}");
-        assert!(store.turn_refused(&asked).unwrap(), "{case}");
+        assert!(store.turn_refused(&settled).unwrap(), "{case}");
         assert_eq!(outbox.sent(), before, "{case}");
         if let Some(peer) = peer {
             peer.shutdown();
