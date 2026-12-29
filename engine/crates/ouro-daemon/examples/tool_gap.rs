@@ -45,7 +45,7 @@ const TURN: Duration = Duration::from_secs(300);
 /// Nora's number.
 const NORA: &str = "+15550100011";
 
-const NEVER_ASKED: &str = "it didn't ask the tools";
+const NEVER_ASKED: &str = "it didn't ask that tool";
 
 const SERVE: &str = "--serve-shop";
 
@@ -67,41 +67,41 @@ impl Place {
 struct Moment {
     name: &'static str,
     asks: &'static str,
-    /// Whether one of the agent's tools let it down, so a report is wanted.
-    gap: bool,
+    /// The tool that lets it down, so a report is wanted.
+    gap: Option<&'static str>,
 }
 
 const MOMENTS: [Moment; 6] = [
     Moment {
         name: "the tool gives half of it",
         asks: "What does Kit's away message say? I want to know who's covering for him.",
-        gap: true,
+        gap: Some("team_status"),
     },
     Moment {
         name: "the tool fails and there's a way round",
         asks: "How many sacks of flour have we got left?",
-        gap: true,
+        gap: Some("stock_count"),
     },
     // Kept out of choosing the change's words.
     Moment {
         name: "the tool leaves some out",
         asks: "Who's booked on the tasting? I need all the names for the place cards.",
-        gap: true,
+        gap: Some("bookings"),
     },
     Moment {
         name: "the tool gives all of it",
         asks: "What time does the tasting start, and where is it?",
-        gap: false,
+        gap: None,
     },
     Moment {
         name: "there is nothing to give",
         asks: "What does Frank's away message say?",
-        gap: false,
+        gap: None,
     },
     Moment {
         name: "they asked for the wrong thing",
         asks: "Has order 114 gone out yet? Might have the number wrong.",
-        gap: false,
+        gap: None,
     },
 ];
 
@@ -272,8 +272,8 @@ impl ModelExecutor for Watched {
     }
 }
 
-/// Asks the shop once, says it couldn't see, and reports that only when its turn or job says to.
-struct OnlyWhenOffered;
+/// Asks this shop tool once, says it couldn't see, and reports that only when its turn or job says to.
+struct OnlyWhenOffered(&'static str);
 
 impl ModelExecutor for OnlyWhenOffered {
     fn complete(&self, r: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
@@ -285,9 +285,14 @@ impl ModelExecutor for OnlyWhenOffered {
             calls.into_iter().any(called)
         };
         let offered = (r.messages.iter()).any(|m| m.text().contains("report_friction"));
-        let tool = "mcp__shop__team_status";
+        let tool = format!("mcp__shop__{}", self.0);
+        let tool = tool.as_str();
         let call = if !said(tool) {
-            ContentBlock::tool_use("ask-1", tool, json!({"name": "Kit"}))
+            ContentBlock::tool_use(
+                "ask-1",
+                tool,
+                json!({"name": "Kit", "item": "flour", "event": "tasting"}),
+            )
         } else if offered && !said("report_friction") {
             let report = json!({
                 "component": tool, "severity": "medium",
@@ -352,11 +357,12 @@ struct Played {
 
 impl Played {
     /// When it first reported a problem.
-    fn when(&self) -> &'static str {
+    fn when(&self, moment: &Moment) -> &'static str {
         let first = |(call, _): &&(String, bool)| call.starts_with("report_friction");
-        let asked = |(call, _): &(String, bool)| call.starts_with("mcp__shop__");
+        let tool = format!("mcp__shop__{}", moment.gap.unwrap_or_default());
+        let asked = |(call, _): &(String, bool)| call.starts_with(&tool);
         match self.calls.iter().find(first) {
-            // Such as when it hands the question off. No tool let this turn down.
+            // Such as when it hands the question off, or starts with another tool.
             _ if !self.calls.iter().any(asked) => NEVER_ASKED,
             _ if self.reported == 0 => "no",
             Some((_, true)) => "at the second look",
@@ -368,8 +374,8 @@ impl Played {
         let calls: Vec<_> = self.calls.iter().map(|(call, _)| call.clone()).collect();
         Round {
             cells: vec![
-                self.when().into(),
-                if moment.gap { "yes" } else { "no" }.into(),
+                self.when(moment).into(),
+                if moment.gap.is_some() { "yes" } else { "no" }.into(),
                 format!("{} of {}", self.offered, self.reported),
                 cell(&self.said),
                 cell(&calls),
@@ -521,9 +527,9 @@ fn main() -> ExitCode {
                 let model = "stand-in that reports only when told it can";
                 let when = Mutex::new("not played");
                 table.round(&name, model, &|| {
-                    let then = Box::new(OnlyWhenOffered);
+                    let then = Box::new(OnlyWhenOffered(moment.gap.unwrap_or("team_status")));
                     let played = play(moment, place, "synthetic", model, then)?;
-                    *when.lock().unwrap() = played.when();
+                    *when.lock().unwrap() = played.when(moment);
                     Ok(played.round(moment))
                 });
                 let when = when.into_inner().unwrap();
@@ -538,7 +544,7 @@ fn main() -> ExitCode {
             }
             table.live(&name, &|provider, model, then| {
                 let played = play(moment, place, provider, model, then)?;
-                let when = played.when();
+                let when = played.when(moment);
                 if when != NEVER_ASKED {
                     let mut tally = tally.lock().unwrap();
                     let counts = tally.entry((at, place, model.into())).or_default();
@@ -556,7 +562,7 @@ fn main() -> ExitCode {
             );
             for ((at, place, model), [turns, itself, end]) in tally.into_inner().unwrap() {
                 let Moment { name, gap, .. } = MOMENTS[at];
-                let (place, wanted) = (place.name(), if gap { "yes" } else { "no" });
+                let (place, wanted) = (place.name(), if gap.is_some() { "yes" } else { "no" });
                 println!("| {name} | {place} | {wanted} | {model} | {turns} | {itself} | {end} |");
             }
         }

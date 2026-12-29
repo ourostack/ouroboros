@@ -403,7 +403,7 @@ impl Watched {
                 .filter(|did| did.starts_with(&call))
                 .count()
         };
-        // As the engine decides it.
+        // Near enough to how the engine decides it, which also leaves out a report that failed.
         let unreported =
             used("report_friction") == 0 && state.did.len() > used("rest") + used("send_message");
         let shown = open_messages(&self.case, &reply, wrote, unreported);

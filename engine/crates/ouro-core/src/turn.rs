@@ -6506,7 +6506,10 @@ fn used_a_tool_and_reported_nothing(history: &[Message], turn_start: usize) -> b
         }
         for (id, name, input) in message.tool_uses() {
             match name {
-                REPORT if input["component"].is_string() => reports.push(id),
+                // A blank is a field left out, so that call only looks at a report or takes one.
+                REPORT if (input["component"].as_str()).is_some_and(|c| !c.trim().is_empty()) => {
+                    reports.push(id)
+                }
                 REPORT | "rest" | "send_message" => {}
                 _ => used = true,
             }

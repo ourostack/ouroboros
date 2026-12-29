@@ -487,15 +487,19 @@ impl Look {
         let mut history = self.history;
         let mut shown = String::new();
         let theirs = |history: &[Message]| {
-            let looked = history.iter().any(|m| {
-                m.content.iter().any(|b| {
-                    matches!(b, ContentBlock::Text { text, .. } if text.starts_with(LOOK_AGAIN))
-                })
+            let texts = history.iter().flat_map(|m| &m.content);
+            let mut since = texts.rev().filter_map(|b| match b {
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
             });
-            if looked {
-                Vec::new()
-            } else {
-                vec!["go".into()]
+            let new = since.find_map(|text| match text {
+                "and milk?" => Some(true),
+                _ => text.starts_with(LOOK_AGAIN).then_some(false),
+            });
+            match new {
+                None => vec!["go".into()],
+                Some(true) => vec!["and milk?".into()],
+                Some(false) => Vec::new(),
             }
         };
         let mut show = |piece: &str| shown.push_str(piece);
@@ -953,7 +957,11 @@ fn a_report_is_not_offered_when_no_tool_was_used_or_one_was_made() {
 #[test]
 fn a_look_at_a_report_is_not_one_and_a_turn_that_cannot_report_is_not_told_to() {
     let steps = || {
-        let check = ("c", "report_friction", json!({"check": "0123456789abcdef"}));
+        let check = (
+            "c",
+            "report_friction",
+            json!({"check": "0123456789abcdef", "component": ""}),
+        );
         vec![
             Ok(calls("", &[shell("s"), check])),
             Ok(says("I couldn't see that.")),
@@ -967,6 +975,27 @@ fn a_look_at_a_report_is_not_one_and_a_turn_that_cannot_report_is_not_told_to() 
         let (_, history, ..) = look.run();
         assert_eq!(looked_at(&history).contains("report_friction"), offered);
     }
+}
+
+/// They write again during the look, so the turn is shown their new words in a look of its own.
+#[test]
+fn what_let_the_turn_down_is_offered_once() {
+    let rested = |id: &str| Ok(calls("", &[rest(id)]));
+    let mut look = Look::new(vec![
+        Ok(calls("", &[shell("s")])),
+        rested("r1"),
+        Ok(calls("", &[word("w", false)])),
+        rested("r2"),
+        Ok(calls("", &[word("more", false)])),
+        rested("r3"),
+    ]);
+    look.wrote_again = Some(2);
+    let (_, history, ..) = look.run();
+    let looks: Vec<_> = (history.iter().map(Message::text))
+        .filter(|text| text.contains(LOOK_AGAIN))
+        .map(|text| text.contains("report_friction"))
+        .collect();
+    assert_eq!(looks, [true, false]);
 }
 
 #[test]
