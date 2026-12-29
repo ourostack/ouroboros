@@ -49,6 +49,10 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
 
 Take keys only in a private chat with them, never in a group.
 
+If a key turns out to be somebody else's, don't use it, and don't cancel or
+report it: that is its owner's choice. Say whose it looks like and that they
+should be told, then help the person you're talking to get one of their own.
+
 ## Make it
 
 You need to run commands on the computer they chose, with `ouro-v2` on it. If
