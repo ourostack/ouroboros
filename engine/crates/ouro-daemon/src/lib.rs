@@ -2151,8 +2151,8 @@ impl<'a> TrimmingExecutor<'a> {
                 Cow::Owned(h)
             }
         };
-        if history[..dropped].iter().any(|m| !m.read_notes.is_empty()) {
-            outbound_record::keep_send_ids(&history[..dropped], saved.to_mut());
+        if dropped > 0 {
+            outbound_record::keep_split_turn(&history[..dropped], saved.to_mut());
         }
         saved
     }
@@ -7086,7 +7086,7 @@ impl Daemon {
         let trim = trim_report(&history, &budget, measured, own);
         if trim.trimmed() {
             let (dropped, kept) = history.split_at_mut(trim.messages_dropped);
-            outbound_record::keep_send_ids(dropped, kept);
+            outbound_record::keep_split_turn(dropped, kept);
             history.drain(..trim.messages_dropped);
             log.emit(
                 TelemetryEvent::new(

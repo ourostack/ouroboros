@@ -685,6 +685,52 @@ fn a_refused_replay_of_an_owed_message_keeps_the_send_its_first_turn_took() {
 }
 
 #[test]
+fn a_refused_turn_stays_hidden_after_another_turn_trimmed_its_opening() {
+    let (world, clock) = World::at_send_time();
+    // It reads the send, writes on, and waits for its provider to come back.
+    let world = after_live_send_in(
+        world,
+        ScriptedModel::new(Box::new(|_, step| match step {
+            0 => Ok(vec![
+                ModelEvent::TextDelta("PRIVATE so far".into()),
+                ModelEvent::Block(ContentBlock::tool_use("look", "sense_status", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]),
+            _ => Err(ModelError::Unavailable("down".into())),
+        })),
+    );
+    clock.advance(60_000);
+    let store = world.daemon.arc_store().unwrap();
+    let options = QueryOptions {
+        max_rows: 1,
+        max_bytes: 1_000,
+    };
+    let sql = "SELECT inbound_key AS k FROM turn_attempts WHERE status = 'pending'";
+    let found = store.query_readonly(sql, options).unwrap();
+    let key = found.rows[0]["k"].as_str().unwrap();
+
+    let long = ScriptedModel::new(Box::new(|_, _| Ok(reply(175_000))));
+    turn(&world, "Anything new?", Trust::Family, &long);
+    let quiet = ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ModelEvent::TextDelta(ouro_core::SILENT_REPLY.into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    let trimmed = turn(&world, "And now?", Trust::Family, &quiet);
+    assert_eq!(trimmed.trimmed_messages, 1);
+    assert_eq!(waiting(&world), 1);
+
+    let (notes, now) = (CancelToken::new().steer_notes(), clock.now_ms());
+    let refused = store.refuse_turn(key, "safety", None, &[], &notes, now);
+    refused.unwrap();
+    DaemonTurnRunner::new(world.daemon.clone(), world.model.clone(), LaneName::Outward)
+        .refusal_settled(CHAT);
+    assert_eq!(waiting(&world), 0);
+    check_refused_send(&world);
+}
+
+#[test]
 fn an_owed_message_answered_later_leaves_no_send_waiting() {
     let world = after_live_send(ScriptedModel::new(Box::new(|_, _| {
         Ok(vec![

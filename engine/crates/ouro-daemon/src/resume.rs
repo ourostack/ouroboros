@@ -46,11 +46,11 @@ pub(crate) fn needs_journal(message: &Message) -> bool {
 /// rather than relying on a second, fallible history write. A later attempt may follow
 /// unrelated turns in the same session, so each opening starts a new span.
 pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_arc::Result<()> {
-    let keys: Vec<_> = history.iter().filter_map(turn_key).collect();
+    let keys: Vec<_> = history.iter().filter_map(turn_from_here).collect();
     let refused = store.refused_keys(&keys)?;
     let mut hidden = false;
     for message in history {
-        if let Some(key) = turn_key(message) {
+        if let Some(key) = turn_from_here(message) {
             hidden = refused.contains(key);
         }
         let suppress = match message.id.as_deref() {
@@ -68,13 +68,18 @@ pub(crate) fn turn_key(message: &Message) -> Option<&str> {
     message.id.as_deref()?.strip_prefix(MARK)
 }
 
+/// The turn whose messages start here: its opening, or what a trim left of it.
+pub(crate) fn turn_from_here(message: &Message) -> Option<&str> {
+    turn_key(message).or(message.cut_from.as_deref())
+}
+
 /// The pending file can be gone by the next attempt. Recover only the IDs
 /// checkpointed with this turn, even if another turn ran between attempts.
 pub(crate) fn restore_read_notes(history: &[Message], key: &str, cancel: &ouro_core::CancelToken) {
     let mut own = false;
     for message in history {
-        if let Some(opening) = turn_key(message) {
-            own = opening == key;
+        if let Some(turn) = turn_from_here(message) {
+            own = turn == key;
         }
         if own {
             for id in &message.read_notes {

@@ -598,7 +598,7 @@ impl PendingRecord {
                 && let Some(key) = history[..=index]
                     .iter()
                     .rev()
-                    .find_map(crate::resume::turn_key)
+                    .find_map(crate::resume::turn_from_here)
             {
                 // A pending retry can still refuse. For an approval the original
                 // attempt is already completed: retirement records the IDs read
@@ -661,13 +661,21 @@ enum Settlement {
     AwaitingDecision,
 }
 
-/// When a cut splits a turn, keep the send IDs with their surviving lines. Never carry a
-/// note, or use a quote in a later turn as evidence of the earlier delivery.
-pub(crate) fn keep_send_ids(dropped: &[Message], kept: &mut [Message]) {
+/// When a cut splits a turn, keep whose the surviving steps are, and the send IDs with their
+/// surviving lines. Never carry a note, or use a quote in a later turn as evidence of the
+/// earlier delivery.
+pub(crate) fn keep_split_turn(dropped: &[Message], kept: &mut [Message]) {
     use std::collections::{HashMap, VecDeque};
 
     let opening = |m: &Message| crate::resume::turn_key(m).is_some();
-    let start = dropped.iter().rposition(opening).unwrap_or(0);
+    let start = dropped
+        .iter()
+        .rposition(|m| crate::resume::turn_from_here(m).is_some());
+    if let Some(first) = kept.first_mut().filter(|m| !opening(m)) {
+        let turn = start.and_then(|at| crate::resume::turn_from_here(&dropped[at]));
+        first.cut_from = turn.map(str::to_string);
+    }
+    let start = start.unwrap_or(0);
     let dropped = &dropped[start..];
     // Two sends can have identical words and time. A resumed checkpoint, on the
     // other hand, can list the same delivery again.
@@ -1449,13 +1457,13 @@ mod tests {
             Message::user_text(&kept),
             Message::user_text(&kept).with_id("turn:two"),
         ];
-        keep_send_ids(&dropped, &mut tail);
+        keep_split_turn(&dropped, &mut tail);
         assert!(tail[0].read_notes.is_empty());
         assert_eq!(tail[1].read_notes, [id]);
         assert!(tail[2].read_notes.is_empty());
         // A second cut takes the genuine line, leaving just the next turn's exact quote.
         let (dropped, quote) = tail.split_at_mut(2);
-        keep_send_ids(dropped, quote);
+        keep_split_turn(dropped, quote);
         assert!(!TakenSends::of(quote).holds(&kept));
     }
 
