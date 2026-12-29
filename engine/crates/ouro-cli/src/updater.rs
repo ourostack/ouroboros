@@ -25,6 +25,9 @@ mod source;
 #[path = "release_priority.rs"]
 pub(crate) mod priority;
 
+// 60 s: worker for #4858 12-29, over a comparison page's 40 s through `gh` on a busy Mac;
+// guess, not measured beyond that Mac.
+const GH_LIMIT: Duration = Duration::from_secs(60);
 pub const DEFAULT_REPO: &str = "ourostack/ouroboros";
 pub(crate) const NOT_INSTALLED: &str = "not_installed";
 const MAX_API_BYTES: usize = 4 * 1024 * 1024;
@@ -616,7 +619,7 @@ impl HttpsReleaseTransport {
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
         ouro_core::exec::find_program(&mut gh);
-        Self::gh_json(gh, Duration::from_secs(10))
+        Self::gh_json(gh, GH_LIMIT)
     }
 
     pub(super) fn gh_json(mut gh: Command, limit: Duration) -> Option<Value> {
@@ -1999,7 +2002,7 @@ mod tests {
         assert!(run(&opts).is_err());
         opts.check_only = false;
         // Nor does an update that may only install the release it named.
-        let named = Some(("v2-alpha.7", None));
+        let named = Some(("v2-alpha.7", ""));
         assert!(run_update_beside(&opts, &refusing, Some(&unpacked), named).is_err());
 
         // Nor does a folder with a program missing or from another release.
