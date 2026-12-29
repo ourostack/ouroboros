@@ -168,6 +168,14 @@ fn whereabouts(status: Option<&Value>, copies: &Value) -> Option<OneMac> {
 fn read_chat(home: &Path, copies: &Value, probe: bool, texts: bool) -> Option<OneMac> {
     let tool = For::ReadChat;
     if !messages::is_set_up(home) {
+        if messages::was_installed(home) {
+            return Some(broken(
+                tool,
+                "the Messages reader is installed here but its socket is missing",
+                "open the macOS login where Messages was connected; if it is already open, run `ouro-v2 connect-messages` in that login".into(),
+                true,
+            ));
+        }
         return elsewhere(copies, tool).or_else(|| {
             let how = "no machine says it can read your person's own chats; `ouro-v2 connect-messages` does that on the Mac where they, not you, are signed in to Messages";
             let mut found = works(tool, how);
@@ -414,6 +422,24 @@ mod tests {
         assert!(!gone.line.ok && gone.lacking && gone.line.says.contains("only studio"));
         let old = json!([{"name": "studio", "alive": true, "answers": null}]);
         assert!(read(old, true).unwrap().line.unread);
+    }
+
+    #[test]
+    fn an_installed_chat_reader_without_a_socket_needs_its_login_open() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("bot.ouro.imsg.plist"), "").unwrap();
+        let other = json!([{"name": "other", "alive": true, "answers": ["read_chat"]}]);
+        for probe in [false, true] {
+            let found = read_chat(home.path(), &other, probe, false).unwrap();
+            assert!(!found.line.ok && found.lacking);
+            let fix = found.line.fix.unwrap();
+            assert!(
+                fix.contains("login") && fix.contains("connect-messages"),
+                "{fix}"
+            );
+        }
     }
 
     #[test]

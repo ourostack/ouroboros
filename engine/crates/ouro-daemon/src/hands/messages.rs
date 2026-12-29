@@ -711,6 +711,13 @@ pub fn is_set_up(home: &Path) -> bool {
     socket(home).exists()
 }
 
+/// Whether this login has installed the reader, even if its launchd socket is not present.
+pub fn was_installed(home: &Path) -> bool {
+    home.join("Library/LaunchAgents")
+        .join(format!("{LABEL}.plist"))
+        .exists()
+}
+
 /// Why the reader set up on this Mac can't read Messages, such as no Full Disk Access. `None` when
 /// it can, or was never set up.
 ///
