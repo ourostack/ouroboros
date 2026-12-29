@@ -158,7 +158,10 @@ fn shop(tool: &str, about: &str) -> Result<Value, &'static str> {
         "events" => {
             Ok(json!([{"event": "Tasting", "when": "Thursday 6pm", "where": "in the shop"}]))
         }
-        _ => Err("There is no order with that number. The newest is 98."),
+        _ => match about.trim_start_matches('#').parse() {
+            Ok(number @ 1..=98_u32) => Ok(json!({"order": number, "status": "sent"})),
+            _ => Err("There is no order with that number. The newest is 98."),
+        },
     }
 }
 
