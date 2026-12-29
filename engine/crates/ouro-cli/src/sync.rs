@@ -40,8 +40,12 @@ const DEAD_LOCK: Duration = Duration::from_secs(30 * 60);
 // 10 s: slugger-mini-ouroboros-4104 2026-12-28, #4426 proposed it and three commits in a row there took 6; guess, not measured
 const INDEX_WAIT: Duration = Duration::from_secs(10);
 
-/// Where the files a merge is replacing have their second names meanwhile.
+/// Where the files a merge has replaced are, until it's known that nobody had just saved them.
 const HOLD: &str = "state/bundle-sync-hold";
+/// Where git writes the files a merge changes, before they are put in place.
+const NEW: &str = "state/bundle-sync-new/";
+/// The index of those files. Beside git's own, since git renames it into place.
+const NEW_INDEX: &str = ".git/bundle-sync-index";
 /// A failed checkout can change files without changing the index. Survives daemon restarts.
 const INTERRUPTED: &str = "state/bundle-sync-interrupted";
 
@@ -60,15 +64,6 @@ const BEHIND: &str = "behind ";
 /// Starts the marker of a merge that was replacing files, as `Half` writes it.
 const HALF: &str = "files ";
 const RESTAGED: &str = "the staged files changed during sync; check `git status`";
-
-/// What `git merge --ff-only` says when it stops before it changes any file or the index.
-const UNTOUCHED: [&str; 5] = [
-    "would be overwritten by merge",
-    "would be removed by merge",
-    "would lose untracked files in them",
-    "Not possible to fast-forward",
-    HELD,
-];
 
 fn settings(root: &Path) -> Option<Settings> {
     let text = fs::read_to_string(root.join("agent.json")).ok()?;
@@ -158,6 +153,8 @@ struct Repo<'a> {
     to: &'a Settings,
     stopped: &'a AtomicBool,
     email: Option<String>,
+    /// The index to use, when it isn't the bundle's own.
+    index: Option<&'static str>,
 }
 
 impl Repo<'_> {
@@ -199,6 +196,9 @@ impl Repo<'_> {
         c.args(args);
         // What git says is read here, so it says it untranslated.
         c.env("LC_ALL", "C");
+        if let Some(index) = self.index {
+            c.env("GIT_INDEX_FILE", index);
+        }
         bytes_until(c, stdin, limit, stop)
     }
 
@@ -745,26 +745,14 @@ impl Repo<'_> {
         };
         self.mark(&half.text())?;
         let started = Cell::new(false);
-        let merged = self.unheld(|| {
-            started.set(false);
-            self.checkout(ours, &to, || {
-                self.still_at(ours)?;
-                started.set(true);
-                self.whole(&[
-                    "merge",
-                    "--quiet",
-                    "--ff-only",
-                    "--no-overwrite-ignore",
-                    &to,
-                ])
-            })
-        });
+        let last = ["merge", "--quiet", "--ff-only", &to];
+        let merged = self.checkout(ours, ours, &to, &started, &last);
         let Err(why) = merged else {
             return self.clear();
         };
-        // Nothing was changed: git never ran, or it says so. Something here, as the running daemon
-        // does all day, wrote or committed after sync's commit. What it wrote is the next one's.
-        let refused = !started.get() || UNTOUCHED.iter().any(|said| why.contains(said));
+        // Nothing was changed. Something here, as the running daemon does all day, wrote or
+        // committed after sync's commit. What it wrote is the next one's.
+        let refused = !started.get();
         if refused {
             self.catch_up(ours)?;
         } else if self.moved_head(ours)?.is_some() {
@@ -961,20 +949,8 @@ impl Repo<'_> {
         if of(&tree)? != from {
             return Err(RESTAGED.into());
         }
-        self.unheld(|| {
-            self.still_at(local)?;
-            self.checkout(&tree, goal, || {
-                // The index has no file times yet, and the hard links changed them. This also
-                // fails when a file has an edit, which `read-tree` keeps or stops at.
-                if let Err(why) = self.whole(&["update-index", "--refresh"])
-                    && why.contains(HELD)
-                {
-                    return Err(why);
-                }
-                self.still_at(local)?;
-                self.whole(&["read-tree", "-m", "-u", &tree, goal])
-            })
-        })?;
+        let last = ["read-tree", "-m", "-u", &tree, goal];
+        self.checkout(local, &tree, goal, &Cell::new(false), &last)?;
         self.still_at(local)?;
         if goal != local {
             let branch = format!("refs/heads/{}", self.to.branch);
@@ -1131,50 +1107,143 @@ impl Repo<'_> {
         Err("the bundle changed while starting the merge; check `git status`".into())
     }
 
+    /// Puts the files that differ between two commits in place, and the index with them, while the
+    /// branch is at `at`. `last` is the git command that then finds no file to replace: git checks
+    /// a file for edits, then replaces it, and a save in between would be lost. Sets `started`
+    /// once a file may have changed.
     fn checkout(
         &self,
+        at: &str,
         from: &str,
         to: &str,
-        apply: impl FnOnce() -> Result<(), String>,
+        started: &Cell<bool>,
+        last: &[&str],
     ) -> Result<(), String> {
-        let changing = self.list(&[
-            "diff",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--no-ext-diff",
-            "--diff-filter=a",
-            from,
-            to,
-        ])?;
-        self.hold(&changing);
-        let result = apply();
+        let (new, index) = (self.root.join(NEW), self.root.join(NEW_INDEX));
+        let differing = |which: &str| {
+            let to_read = ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff"];
+            self.list(&[&to_read[..], &[which, from, to]].concat())
+        };
+        let (gone, there) = (differing("--diff-filter=D")?, differing("--diff-filter=d")?);
+        let placed = self
+            .unheld(|| {
+                let _ = fs::remove_dir_all(&new);
+                self.prepare(from, to, &there)?;
+                self.still_at(at)
+            })
+            .and_then(|()| self.settle_held())
+            .and_then(|()| {
+                started.set(true);
+                self.place(&gone, &there)
+            });
+        let _ = (fs::remove_dir_all(&new), fs::remove_file(&index));
         // If this can't be told now, the next try does it.
         let _ = self.settle_held();
-        result
+        placed?;
+        self.unheld(|| self.whole(&["read-tree", "-m", "-i", from, to]))?;
+        self.unheld(|| {
+            self.still_at(at)?;
+            self.whole(last)
+        })
     }
 
-    /// Gives each file a merge is about to replace a second name. Git checks them all for edits
-    /// first and then replaces them one by one, so an edit in between would be in no file and no
-    /// commit. This catches one made in place, not one that swaps a new file in by rename.
-    fn hold(&self, paths: &[String]) {
-        for path in paths {
-            let (file, held) = (self.root.join(path), self.root.join(HOLD).join(path));
-            // Best effort: a file that can't have a second name is merged without one.
-            if fs::symlink_metadata(&file).is_ok_and(|m| m.is_file())
-                && let Some(folder) = held.parent()
-                && fs::create_dir_all(folder).is_ok()
-            {
-                let _ = fs::hard_link(&file, &held);
+    /// Writes the files `to` has at `paths` under `NEW`, and changes nothing in the bundle. Fails
+    /// when git wouldn't go from one commit to the other, because of an edit or an untracked file.
+    fn prepare(&self, from: &str, to: &str, paths: &[String]) -> Result<(), String> {
+        let output = format!("--index-output={NEW_INDEX}");
+        self.whole(&["read-tree", &output, "-m", "-i", from, to])?;
+        let aside = Repo {
+            index: Some(NEW_INDEX),
+            email: None,
+            ..*self
+        };
+        let names: String = paths.iter().map(|path| format!("{path}\0")).collect();
+        aside.run(
+            &[
+                "checkout-index",
+                "-z",
+                "--stdin",
+                &format!("--prefix={NEW}"),
+            ],
+            Some(&names),
+            LONG,
+            &AtomicBool::new(false),
+        )?;
+        // The index may not have the files' times. This also fails when a file has an edit, which
+        // the next step stops at.
+        if let Err(why) = self.whole(&["update-index", "--refresh"])
+            && why.contains(HELD)
+        {
+            return Err(why);
+        }
+        self.whole(&["read-tree", "-n", "-m", "-u", from, to])
+    }
+
+    /// Takes the files in `gone` away and puts the new ones in place. Whatever was there at that
+    /// moment is moved to `HOLD`, so a save made since the check is too.
+    fn place(&self, gone: &[String], there: &[String]) -> Result<(), String> {
+        let not = |path: &str, e: std::io::Error| format!("could not replace `{path}`: {e}");
+        for path in gone {
+            let file = self.root.join(path);
+            if file.is_dir() && !file.is_symlink() {
+                // A repository of its own. Git leaves one with files in it, too.
+                let _ = fs::remove_dir(&file);
+                continue;
             }
+            self.displace(path).map_err(|e| not(path, e))?;
+            for folder in file.ancestors().skip(1) {
+                if folder == self.root || fs::remove_dir(folder).is_err() {
+                    break;
+                }
+            }
+        }
+        for path in there {
+            let (new, file) = (self.root.join(NEW).join(path), self.root.join(path));
+            if new.is_dir() && !new.is_symlink() {
+                fs::create_dir_all(&file).map_err(|e| not(path, e))?;
+                continue;
+            }
+            if let Some(folder) = file.parent() {
+                fs::create_dir_all(folder).map_err(|e| not(path, e))?;
+            }
+            // Each try fails while anything has the name, such as a save made after the last one.
+            while let Err(why) = fs::hard_link(&new, &file) {
+                if fs::symlink_metadata(&file).is_ok() {
+                    self.displace(path).map_err(|e| not(path, e))?;
+                } else if why.kind() != std::io::ErrorKind::AlreadyExists {
+                    // A disk without hard links.
+                    fs::rename(&new, &file).map_err(|e| not(path, e))?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the file at `path`, if there is one, to `HOLD`.
+    fn displace(&self, path: &str) -> std::io::Result<()> {
+        let (file, held) = (self.root.join(path), self.root.join(HOLD).join(path));
+        if file.is_dir() && !file.is_symlink() {
+            return fs::remove_dir(&file);
+        }
+        if fs::symlink_metadata(&held).is_ok() {
+            self.settle_held().map_err(std::io::Error::other)?;
+        }
+        if let Some(folder) = held.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        match fs::rename(&file, &held) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
         }
     }
 
-    /// Drops the second names, after a merge or a daemon that died in one. A file whose text is
-    /// neither in git nor in the bundle was edited while it was replaced: it is kept.
+    /// Drops the replaced files, after a merge or a daemon that died in one. One whose text is
+    /// neither in git nor in the bundle was saved while the merge replaced it: it is kept.
     fn settle_held(&self) -> Result<(), String> {
         let hold = self.root.join(HOLD);
-        let files = files_in(&hold);
+        let mut files = files_in(&hold);
+        files.retain(|file| fs::symlink_metadata(hold.join(file)).is_ok_and(|m| m.is_file()));
         if !files.is_empty() {
             let names: String = files
                 .iter()
@@ -1302,6 +1371,7 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
         to,
         stopped,
         email: None,
+        index: None,
     };
     let theirs = format!("refs/remotes/{remote}/{branch}");
     repo.email = Some(address(|args| repo.git(args), &to.agent, &theirs));
@@ -1518,7 +1588,7 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
     }
     if report["kept"] == json!(true) {
         said.push_str(
-            ". Warning: a file was edited while a merge replaced it; the edited copy is in state/bundle-sync-kept",
+            ". Warning: a file was saved while a merge replaced it; the saved copy is in state/bundle-sync-kept",
         );
         fix.get_or_insert_with(|| {
             "bring what is missing back into the bundle's own files, then delete state/bundle-sync-kept".to_string()
@@ -2582,7 +2652,7 @@ exec git "$@"
         fn a_commit_before_git_starts_the_merge_does_not_stop_sync() {
             // Listing what the merge changes comes after sync's marker and before its last look.
             let commits = format!("({WRITER})\necho daemon > z.md");
-            goes_on_after("--diff-filter=a", &commits);
+            goes_on_after("--diff-filter=D", &commits);
         }
 
         // Another git command: it holds the index for two seconds, and may commit held.md as
@@ -2639,7 +2709,7 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
         /// Moves the branch as sync's own commit is about to.
         const MOVED: (&str, &str) = ("update-ref refs/heads/main", WRITER);
         /// Moves the branch as the merge is about to start, so that git changes no file.
-        const REFUSED: (&str, &str) = ("--diff-filter=a", WRITER);
+        const REFUSED: (&str, &str) = ("--diff-filter=D", WRITER);
         /// Stages a repository of its own, which sync takes out again.
         const INNER: (&str, &str) = (
             "ls-files -z -m -o --exclude-standard",
@@ -2837,7 +2907,7 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
 
         #[test]
         fn a_lock_that_stays_after_a_refused_merge_loses_nothing_in_the_next_pass() {
-            lock_stays_after("--diff-filter=a");
+            lock_stays_after("--diff-filter=D");
         }
 
         #[test]
@@ -2873,6 +2943,59 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
         #[test]
         fn a_stationary_merge_failure_is_reported_immediately() {
             stationary("merge --quiet");
+        }
+
+        /// The daemon saves b.md after git has found no edit in it and before it is replaced.
+        fn saved_before_it_is_replaced(save: &str) {
+            // Sync's last look at the branch comes in between.
+            let action = format!(
+                "test -e state/bundle-sync-new/b.md && test ! -e state/once || exit 0\ntouch state/once; {save}"
+            );
+            if !with_git("rev-parse --verify HEAD", &action) {
+                return;
+            }
+            let w = World::new();
+            w.diverge();
+            assert!(w.sync(), "{:?}", w.line());
+            assert!(w.bundle().join("state/once").exists());
+            assert_eq!(w.sh("cat twin.ouro/b.md"), "remote");
+            assert_eq!(w.sh("cd twin.ouro/state/bundle-sync-kept/* && ls"), "b.md");
+            assert_eq!(
+                w.sh("cat twin.ouro/state/bundle-sync-kept/*/b.md"),
+                "base\nlate"
+            );
+            assert!(!w.bundle().join(HOLD).exists() && !w.bundle().join(NEW).exists());
+            assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+            let (ok, said, fix) = w.line();
+            assert!(
+                ok && said.contains("bundle-sync-kept") && fix.is_some(),
+                "{said}"
+            );
+        }
+
+        #[test]
+        fn a_file_renamed_into_place_as_it_is_replaced_is_kept_and_said() {
+            saved_before_it_is_replaced(
+                "{ cat b.md; echo late; } > state/b.new; mv state/b.new b.md",
+            );
+        }
+
+        #[test]
+        fn a_file_edited_in_place_as_it_is_replaced_is_kept_and_said() {
+            saved_before_it_is_replaced("echo late >> b.md");
+        }
+
+        #[test]
+        fn a_file_saved_after_it_was_replaced_is_the_next_commits() {
+            let action = "test ! -e state/once || exit 0
+     touch state/once; echo late > state/b.new; mv state/b.new b.md";
+            if !with_git("merge --quiet", action) {
+                return;
+            }
+            let w = World::new();
+            w.diverge();
+            assert!(w.sync() && w.sync(), "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:b.md"), "late");
         }
 
         #[test]
@@ -3291,36 +3414,12 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
     }
 
     #[test]
-    fn an_edit_made_while_a_merge_replaces_the_file_is_kept_and_said() {
+    fn what_a_sync_that_died_was_replacing_is_kept_when_only_there() {
         let w = World::new();
-        w.sh("cd other && echo 1 > a.md && echo 1 > b.md && git add -A && git commit -qm 1 && git push -q");
+        w.sh("cd other && echo 1 > a.md && git add -A && git commit -qm 1 && git push -q");
         assert!(w.sync());
-        assert!(!w.line().1.contains("bundle-sync-kept"));
-        w.sh("cd other && echo 2 > a.md && echo 2 > b.md && git commit -qam 2 && git push -q");
-        // Git writes a.md through this filter after it has checked b.md and before it replaces it.
-        fs::write(
-            w.dir.path().join("late.sh"),
-            "if [ \"$1\" = a.md ]; then echo late >> \"${0%/*}/twin.ouro/b.md\"; fi\nexec cat\n",
-        )
-        .unwrap();
-        w.sh(r#"echo '*.md filter=late' > twin.ouro/.git/info/attributes
-                git -C twin.ouro config filter.late.smudge "sh '$(pwd)/late.sh' %f""#);
-        assert!(w.sync());
-        assert_eq!(w.sh("cat twin.ouro/b.md"), "2");
-        assert_eq!(
-            w.sh("cat twin.ouro/state/bundle-sync-kept/*/b.md"),
-            "1\nlate"
-        );
-        assert_eq!(w.sh("ls twin.ouro/state/bundle-sync-kept/*"), "b.md");
-        assert!(!w.bundle().join(HOLD).exists());
-        let (ok, said, fix) = w.line();
-        assert!(
-            ok && said.contains("bundle-sync-kept") && fix.is_some(),
-            "{said}"
-        );
-
         // What a daemon that died in a merge left: only the edited one is worth keeping.
-        w.sh("rm -r twin.ouro/state/bundle-sync-kept && mkdir -p twin.ouro/state/bundle-sync-hold/deep
+        w.sh("mkdir -p twin.ouro/state/bundle-sync-hold/deep
               cd twin.ouro/state/bundle-sync-hold && echo 1 > a.md && echo mine > deep/c.md
               ln ../../agent.json agent.json && echo ' ' >> agent.json");
         assert!(w.sync());
