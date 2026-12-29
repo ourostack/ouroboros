@@ -1372,7 +1372,9 @@ fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize
     let tokens = |key| attr(&trimmed[0], key).as_u64().unwrap();
     let fixed = tokens("fixed_tokens");
     assert!(fixed > 0 && fixed < 15_000, "{fixed}");
-    assert_eq!(tokens("target_tokens"), fixed + (20_000 - fixed) * 80 / 100);
+    // The new message can't leave either, so the target is a little over the chat's own 80%.
+    let target = fixed + (20_000 - fixed) * 80 / 100;
+    assert!((target..target + 500).contains(&tokens("target_tokens")));
     assert_eq!(attr(&trimmed[0], "messages_before"), earlier.len());
     assert_eq!(attr(&trimmed[0], "messages_dropped"), dropped);
     assert!(tokens("measured_tokens") > 20_000);
@@ -1388,7 +1390,7 @@ fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize
 }
 
 #[test]
-fn the_trim_measures_by_what_the_provider_reported_for_the_last_request_as_v1_does() {
+fn the_trim_sizes_the_chat_in_the_tokens_the_provider_counted_for_it() {
     let dir = tempfile::tempdir().unwrap();
     // A short session by the estimate, but the provider measures each request at 40,000
     // tokens (uncached input, cache reads and cache writes together), over the 20,000 limit.
@@ -1408,7 +1410,7 @@ fn the_trim_measures_by_what_the_provider_reported_for_the_last_request_as_v1_do
     assert_completed(&first);
     assert_eq!(first.trimmed_messages, 0, "{first:?}");
 
-    // The provider's 40,000 decides the next turn, as v1 trims by `usage.input_tokens`.
+    // The provider's 40,000 decides the next turn.
     let second = d
         .run_turn(&turn("ledger", "Second question?", "k2"), model.as_ref())
         .unwrap();
@@ -1490,6 +1492,44 @@ fn output_saved_by_a_turn_that_died_counts_in_the_next_one() {
         .unwrap();
     assert_completed(&next);
     assert_eq!(events(&d, "context_trimmed").len(), 1);
+}
+
+/// A provider can count far more thinking than it shows, and no later turn sends any. Taken for
+/// the chat's own size it would have later turns cut a chat that fits.
+#[test]
+fn a_request_that_carried_thinking_does_not_make_the_chat_look_longer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": 60_000}}));
+    seed_history(&root, "ledger", &earlier_turns(20_000));
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ReportTool { len: 200 }));
+    let model = Scripted::new(|n, request| match n {
+        0 => stream(vec![
+            Ok(ModelEvent::Block(ContentBlock::Thinking {
+                provider: "synthetic".into(),
+                thinking: "Fetch it first.".into(),
+                signature: Some("sig".into()),
+            })),
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "call-1",
+                "fetch_report",
+                json!({}),
+            ))),
+            Ok(ModelEvent::Usage(usage(30_000, 10, 0, 0))),
+            Ok(ModelEvent::Stop(StopReason::ToolUse)),
+        ]),
+        1 => {
+            let sent = request.messages.iter().flat_map(|m| &m.content);
+            assert!(sent.into_iter().any(ContentBlock::is_thinking));
+            reply("Here.", usage(100_000, 10, 0, 0))
+        }
+        _ => reply("Fine.", Usage::default()),
+    });
+    for (key, asked) in [("k1", "Fetch it."), ("k2", "Anything odd?")] {
+        let report = d.run_turn(&turn("ledger", asked, key), model.as_ref());
+        assert_completed(&report.unwrap());
+        assert_eq!(events(&d, "context_trimmed").len(), 0, "{asked}");
+    }
 }
 
 /// The measure from before a cut describes messages that have left. A turn that dies after its cut

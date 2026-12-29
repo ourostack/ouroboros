@@ -98,7 +98,7 @@ pub fn trim_messages(
 
 /// What has to leave `messages` once `measured_tokens`, a whole request, is past
 /// [`ContextBudget::trims_past`], to bring it to [`ContextBudget::target_tokens`]. Messages from
-/// `keep_from` on (the current turn) stay whole. `sent` is what a request carries of `messages`,
+/// `keep_from` on (the current turn) stay whole, and count as part of what is fixed. `sent` is what a request carries of `messages`,
 /// each in its place, and any new message after them: what it leaves out makes no room when it
 /// goes. Everything that goes counts as its estimated share of what the chat measures.
 ///
@@ -118,9 +118,8 @@ pub fn trim_report(
     keep_from: usize,
     own_before: usize,
 ) -> TrimReport {
-    let target = budget.target_tokens();
     let mut report = TrimReport {
-        target_tokens: target,
+        target_tokens: budget.target_tokens(),
         measured_tokens,
         messages_before: messages.len(),
         ..TrimReport::default()
@@ -129,6 +128,7 @@ pub fn trim_report(
         return report;
     }
     let keep_from = keep_from.min(messages.len()).min(sent.len());
+    let own_before = own_before.clamp(keep_from, sent.len());
     let mut remaining = measured_tokens as f64;
 
     let estimated = estimate_sent_tokens(sent);
@@ -139,6 +139,20 @@ pub fn trim_report(
         let outputs = old_outputs(sent, at);
         outputs.iter().map(|(_, tokens)| tokens).sum()
     };
+    // What a message still takes once its output has left.
+    let size_left = |at: usize| match sent_size(&sent[at]) {
+        0 => 0,
+        size => size.saturating_sub(outputs_size(at)),
+    };
+    // What of the current turn has to stay is as fixed as the instructions are. Older messages
+    // share the room beside it, or one long message would push out all of them.
+    let own = (keep_from..own_before).map(size_left).sum::<usize>()
+        + estimate_sent_tokens(&sent[own_before..]);
+    let beside = budget
+        .clone()
+        .with_fixed(budget.fixed_tokens + (share * own as f64) as usize);
+    let target = beside.target_tokens();
+    report.target_tokens = target;
     let take_outputs =
         |range: std::ops::Range<usize>, remaining: &mut f64, report: &mut TrimReport| {
             for at in range {
@@ -162,10 +176,6 @@ pub fn trim_report(
     }
 
     // Every older output has left by now, so a message frees only the rest of itself.
-    let size_left = |at: usize| match sent_size(&sent[at]) {
-        0 => 0,
-        size => size.saturating_sub(outputs_size(at)),
-    };
     let mut cut = 0;
     while cut < keep_from && remaining > target as f64 {
         let end = block_end(messages, cut).min(keep_from);
@@ -174,10 +184,7 @@ pub fn trim_report(
     }
     report.messages_dropped = cut;
 
-    let own_before = own_before.min(sent.len());
-    if keep_from < own_before {
-        take_outputs(keep_from..own_before, &mut remaining, &mut report);
-    }
+    take_outputs(keep_from..own_before, &mut remaining, &mut report);
     report
 }
 

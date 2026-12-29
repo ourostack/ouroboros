@@ -703,11 +703,12 @@ fn what_guests_say_after_a_whole_measure_counts_toward_the_limit() {
     let group = |trust, asked: &str| {
         // Counts a request much as a provider would, instructions and tools included.
         let model = ScriptedModel::new(Box::new(move |request, _| {
+            let fixed = json!([request.system, request.tools]).to_string().len() / 4;
             let chat = ouro_core::message::estimate_tokens(&request.messages);
             Ok(vec![
                 ModelEvent::Block(ContentBlock::text("Yes.")),
                 ModelEvent::Usage(ouro_core::Usage {
-                    input_tokens: chat as u64 + 10_000,
+                    input_tokens: (fixed + chat) as u64,
                     ..Default::default()
                 }),
                 ModelEvent::Stop(StopReason::EndTurn),

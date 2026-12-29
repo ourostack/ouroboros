@@ -2006,7 +2006,8 @@ struct TrimState {
     overflow_retries: u32,
     /// What this turn tells of cuts, including any made before the loop started.
     notice: Option<TrimNotice>,
-    /// The prompt tokens the provider measured for the latest request (0 until one reports).
+    /// The prompt tokens the provider measured for the latest request without thinking (0 until
+    /// one reports).
     last_prompt_tokens: Arc<AtomicU64>,
     /// What that request was estimated at.
     last_estimate: usize,
@@ -2163,8 +2164,8 @@ impl<'a> TrimmingExecutor<'a> {
         kept
     }
 
-    /// The provider's measure of the turn's last request, if it reported one and the request
-    /// held the whole history.
+    /// The provider's measure of the turn's last request without thinking, if it reported one and
+    /// the request held the whole history.
     fn measure(&self) -> Option<Measure> {
         let state = self.state();
         let prompt_tokens = state.last_prompt_tokens.load(Ordering::SeqCst);
@@ -2216,8 +2217,12 @@ impl<'a> TrimmingExecutor<'a> {
         cancel: &CancelToken,
         state: &mut TrimState,
     ) -> std::result::Result<ModelStream, ModelError> {
-        let estimate = request_overhead_tokens(&request.system, &request.tools)
-            + estimate_sent_tokens(messages.unwrap_or(&request.messages));
+        let carried = messages.unwrap_or(&request.messages);
+        // A provider can count more thinking than it shows, and the next turn sends none of it.
+        let thinks = |m: &Message| m.content.iter().any(ContentBlock::is_thinking);
+        let estimate = (!carried.iter().any(thinks)).then(|| {
+            request_overhead_tokens(&request.system, &request.tools) + estimate_sent_tokens(carried)
+        });
         let stream = match (messages, &mut state.notice) {
             (None, None) => self.inner.complete(request, cancel)?,
             (messages, notice) => {
@@ -2238,6 +2243,9 @@ impl<'a> TrimmingExecutor<'a> {
                 sent.effort = request.effort;
                 self.inner.complete(&sent, cancel)?
             }
+        };
+        let Some(estimate) = estimate else {
+            return until_first_output(stream);
         };
         // A request's whole prompt is its uncached input plus what it read from and wrote to
         // the cache: every provider wire reports it that way.

@@ -367,6 +367,35 @@ fn a_cut_reaches_its_target_whatever_the_messages_lengths() {
     }
 }
 
+/// What the current turn takes can't leave, so older messages are cut to the room beside it. Cut
+/// for the whole request's target, one long message or a run of tool work would push out all.
+#[test]
+fn a_long_current_turn_leaves_the_newest_of_the_older_messages() {
+    let words = |tokens: usize| Message::user_text("four".repeat(tokens));
+    let budget = ContextBudget::new(200_000, 50).with_fixed(20_000);
+
+    let pasted = [vec![words(2_000); 40], vec![words(110_000)]].concat();
+    let report = trim_report(&pasted, &pasted, &budget, 210_000, 40, 40);
+    // The turn and the fixed part leave 70,000, and half of that stays.
+    assert_eq!(
+        (report.target_tokens, report.messages_dropped),
+        (165_000, 23)
+    );
+
+    // Refused as too long: 120,000 tokens of older chat, and 60,000 of the turn's own work.
+    let worked = [vec![words(2_000); 60], vec![words(10_000); 6]].concat();
+    let refused = budget.after_refusal();
+    let report = trim_report(&worked, &worked, &refused, refused.refused_tokens(), 60, 60);
+    assert!((1..60).contains(&report.messages_dropped), "{report:?}");
+    let left = 20_000 + estimate_sent_tokens(&worked[report.messages_dropped..]);
+    assert!(left < 120_000, "well under the window: {left}");
+
+    // A turn that fills the window alone leaves no room for anything older.
+    let filled = [vec![words(2_000); 5], vec![words(200_000)]].concat();
+    let report = trim_report(&filled, &filled, &refused, refused.refused_tokens(), 5, 5);
+    assert_eq!(report.messages_dropped, 5);
+}
+
 /// A message taken out of the chat is in no request, so its leaving makes no room.
 #[test]
 fn a_removed_message_is_not_counted_as_room() {
