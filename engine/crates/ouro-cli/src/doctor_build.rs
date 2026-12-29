@@ -150,6 +150,8 @@ fn sense_issues(
                 .is_some_and(|(s, d)| s < d);
         if let Some(problem) = file["problem"].as_str() {
             add(name, "installed", None, problem);
+        } else if moving.is_some_and(|m| commit == Some(m.commit.as_str())) {
+            // From the build the job moves this agent onto, which is older when it puts one back.
         } else if older {
             add(name, "installed", commit, "older");
         } else if commit.is_some()
@@ -271,11 +273,12 @@ pub(crate) fn report(
         says.push_str("; can't tell which build is newer");
     }
     if let Some(r) = moving {
-        says.push_str(&format!(
-            "; the update job installed {} at {} and restarts each agent here onto it once it has no turn running (or at once, if the release had waited a day), or puts the old build back if one is busy for an hour",
-            r.tag,
-            ouro_arc::format_iso8601_utc(r.at_ms),
-        ));
+        let at = ouro_arc::format_iso8601_utc(r.at_ms);
+        says.push_str(&if r.back {
+            format!("; the update job put {} back at {at} and restarts each agent here onto it once it has no turn running (or at once, if the newer build failed)", r.tag)
+        } else {
+            format!("; the update job installed {} at {at} and restarts each agent here onto it once it has no turn running (or at once, if the release had waited a day), or puts the old build back if one is busy for an hour", r.tag)
+        });
         out["restarting"] = json!(r);
     }
     let (behind, unknown) = (behind && moving.is_none(), unknown && moving.is_none());
@@ -881,9 +884,10 @@ mod tests {
             restarting: commit.map(|commit| Restarting {
                 tag: "v2-alpha.21".into(),
                 commit: commit.into(),
-                from: OLD.into(),
+                from: if commit == OLD { MAIN } else { OLD }.into(),
                 at_ms: 1_766_880_000_000,
                 pid: 42,
+                back: commit == OLD,
             }),
             ..Default::default()
         };
@@ -924,6 +928,22 @@ mod tests {
         // A daemon from a local build has no order against a release, but the job knows.
         status["engine"]["version"] = json!("0.1.0");
         assert_eq!(during(&status, Some("42"), Some(MAIN))["ok"], true);
+    }
+
+    #[test]
+    fn a_release_being_put_back_is_not_red_and_is_not_offered_again() {
+        let old = json!({"commit": OLD, "version": "v2-alpha.20", "on_main": true});
+        let mut status = waiting();
+        status["engine"] = status["installed_engine"].clone();
+        status["installed_engine"] = old.clone();
+        status["installed_senses"]["sense-mail"] = old;
+        status["senses"]["senses"][0]["health"]["commit"] = json!(MAIN);
+        let result = during(&status, Some("42"), Some(OLD));
+        assert_eq!(result["ok"], true, "{result}");
+        assert!(result["fix"].is_null(), "{result}");
+        let says = result["says"].as_str().unwrap();
+        assert!(says.contains("put v2-alpha.21 back"), "{says}");
+        assert_eq!(during(&status, None, Some(OLD))["ok"], false);
     }
 
     #[test]

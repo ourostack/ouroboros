@@ -130,6 +130,9 @@ pub(crate) struct Restarting {
     pub at_ms: u64,
     /// The job's process. The record means nothing once launchd's job is another, or none.
     pub pid: u32,
+    /// `tag` is the build from before the update, which the job has put back.
+    #[serde(default)]
+    pub back: bool,
 }
 
 /// The release this machine's job is moving agents onto now.
@@ -603,6 +606,7 @@ fn update(host: &dyn Host) -> Done {
             from: from_commit.clone(),
             at_ms: host.now_ms(),
             pid: std::process::id(),
+            back: false,
         });
         host.save(&state);
     }
@@ -616,7 +620,10 @@ fn update(host: &dyn Host) -> Done {
     };
     let halt = match checked {
         Ok(mut checked) => {
-            state = State::default();
+            state = State {
+                restarting: state.restarting,
+                ..State::default()
+            };
             host.save(&state);
             // One that didn't run before says nothing against this build when it doesn't now, so
             // it never puts the build back.
@@ -627,6 +634,7 @@ fn update(host: &dyn Host) -> Done {
                         .unwrap_or_default(),
                 );
             }
+            host.save(&State::default());
             let mut unchecked = names;
             unchecked.retain(|name| !checked.contains(name));
             return Done::Installed {
@@ -652,6 +660,15 @@ fn update(host: &dyn Host) -> Done {
             _ => Err(format!("{from} is not what is installed")),
         })
         .and_then(|()| {
+            state.restarting = Some(Restarting {
+                tag: from.clone(),
+                commit: from_commit.clone(),
+                from: build.as_ref().map_or_else(String::new, |b| b.1.clone()),
+                at_ms: host.now_ms(),
+                pid: std::process::id(),
+                back: true,
+            });
+            host.save(&state);
             // A build that failed is not left running until its turns end.
             let cut = cut || !halt.busy;
             let ran = running.iter().map(|(agent, _)| (agent, false));
@@ -688,6 +705,7 @@ fn update(host: &dyn Host) -> Done {
             }
             Ok(())
         });
+    state.restarting = None;
     let why = [vec![halt.why], left].concat().join("; ");
     if halt.busy && back.is_ok() {
         // The build was never judged: it is tried again at the next lull.
@@ -1427,6 +1445,9 @@ mod tests {
             let idle = self.turns.borrow()[0] == 0;
             assert!(idle || self.may_cut, "restarted during a running turn");
             let tag = *self.installed.borrow();
+            // What doctor reads while the job waits to restart this one.
+            let now = self.state().restarting.map(|r| (r.commit, r.back));
+            assert_eq!(now, Some((format!("commit-of-{tag}"), tag == OLD)));
             self.step(&format!("restart onto {tag}"));
             if self.down == Some("during") {
                 self.stopped.set(true);
