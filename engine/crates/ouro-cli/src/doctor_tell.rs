@@ -1500,7 +1500,8 @@ mod tests {
             let runs = runs();
             let root = member("slugger").local_root(Some(runs.home.path()));
             let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
-            let report = json!({"data": {"lanes": {}, "senses": [],
+            let report = json!({"data": {"lanes": {}, "senses": [
+                    {"sense": "telegram", "ok": true, "says": "connected"}],
                 "probe": {"lanes": [{"lane": "outward", "provider": "made-up", "model": "model", "fallback": true}]},
                 "diagnostics": [{"severity": "error", "code": "lane_model_unanswered",
                     "message": "backup made-up/model did not answer"}]}});
