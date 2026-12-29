@@ -100,7 +100,7 @@ pub(crate) fn restore_read_notes(history: &[Message], key: &str, cancel: &ouro_c
 pub(crate) fn waited(history: &[Message], key: &str) -> Option<ouro_core::waiting::Wait> {
     let (mut own, mut wait) = (false, None);
     for message in history {
-        if let Some(turn) = turn_key(message) {
+        if let Some(turn) = turn_from_here(message) {
             own = turn == key;
         }
         wait = message.wait.filter(|_| own).or(wait);
@@ -116,7 +116,7 @@ pub(crate) fn restore_imessage_calls(
     let Some(cause) = &cfg.cause else { return };
     let mut own = false;
     for message in history {
-        if let Some(turn) = turn_key(message) {
+        if let Some(turn) = turn_from_here(message) {
             own = turn == key;
         }
         if own && !message.proactive_outbound {
@@ -144,7 +144,7 @@ pub(crate) fn mark(message: Message, key: &str) -> Message {
 /// Where turn `key`'s messages start in `history`, where its latest attempt starts, and where
 /// they end.
 pub(crate) fn span(history: &[Message], key: &str) -> Option<(usize, usize, usize)> {
-    let marked = |m: &Message| Some(turn_key(m)? == key);
+    let marked = |m: &Message| Some(turn_from_here(m)? == key);
     let start = history.iter().position(|m| marked(m) == Some(true))?;
     let latest = history.iter().rposition(|m| marked(m) == Some(true))?;
     let later = history
@@ -152,6 +152,12 @@ pub(crate) fn span(history: &[Message], key: &str) -> Option<(usize, usize, usiz
         .skip(latest)
         .position(|m| marked(m) == Some(false));
     Some((start, latest, later.map_or(history.len(), |n| latest + n)))
+}
+
+/// Where the steps of the attempt that starts at `at` start: after its opening, unless a trim
+/// took that.
+fn steps_from(history: &[Message], at: usize) -> usize {
+    at + usize::from(turn_key(&history[at]).is_some())
 }
 
 /// Only the interrupted step's own send can keep this turn waiting. A previous
@@ -167,7 +173,7 @@ pub(crate) fn interrupted_sends(
     let Some((_, latest, end)) = span(history, key) else {
         return Ok(Vec::new());
     };
-    let Some(last) = history[latest + 1..end]
+    let Some(last) = history[steps_from(history, latest)..end]
         .iter()
         .rev()
         .find(|m| !m.proactive_outbound)
@@ -193,12 +199,12 @@ pub(crate) fn interrupted_sends(
 /// failed keeps every step it finished).
 pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
     let mut sent = Vec::new();
-    while let Some(start) = history.iter().position(|m| turn_key(m) == Some(key)) {
+    while let Some(start) = history.iter().position(|m| turn_from_here(m) == Some(key)) {
         let this = &history[start..];
         let end = this
             .iter()
             .skip(1)
-            .position(|m| turn_key(m).is_some())
+            .position(|m| turn_from_here(m).is_some())
             .map_or(this.len(), |i| i + 1);
         sent.extend(deliveries(&this[..end]));
         history = &this[end..];
@@ -315,7 +321,9 @@ pub(crate) fn find(
         return Ok(Found::Nothing);
     };
     let last = history[..end].iter().rposition(|m| !m.proactive_outbound);
-    if let Some(at) = last.filter(|at| *at > latest && history[*at].has_tool_use()) {
+    if let Some(at) =
+        last.filter(|at| *at >= steps_from(history, latest) && history[*at].has_tool_use())
+    {
         let calls = history[at].tool_uses();
         let waiting = store.list_approvals(None)?.into_iter().find(|cp| {
             cp.session_id == req.session && calls.iter().any(|(id, ..)| *id == cp.tool_call.id)
@@ -352,7 +360,8 @@ pub(crate) fn find(
         history.insert(at + 1, Message::user(results));
         end += 1;
     }
-    if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
+    let steps = steps_from(history, start);
+    if let Some(reply) = ouro_core::turn::finished_reply(&history[steps..end]) {
         return Ok(Found::Reply(reply));
     }
     let mut ask = String::from(GO_ON);
@@ -373,7 +382,7 @@ pub(crate) fn find(
     {
         ask = format!("{ask}\n\n{}", relay::SEEN_TO);
     }
-    let changed = changed_files(&history[start + 1..end]);
+    let changed = changed_files(&history[steps..end]);
     if !changed.is_empty() {
         ask = format!("{ask}\n\n{CHANGED}\n{}", changed.join("\n"));
     }
@@ -409,6 +418,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn a_turn_whose_opening_was_trimmed_goes_on_from_the_steps_left() {
+        let (_dir, store) = store();
+        let sent = json!({"sense": "imessage", "conversation_id": "a", "text": "Hi"});
+        let mut history = vec![
+            Message {
+                cut_from: Some("k".into()),
+                ..call("one", "edit_file", json!({"path": "plan.md"}))
+            },
+            Message::user(vec![ContentBlock::tool_result("one", "done", false)]),
+            call("two", "send_message", sent),
+            opening("Anything new?", "other"),
+            Message::assistant_text("No."),
+        ];
+        let Found::Steps { start: 0, ask } = found(&store, &mut history) else {
+            panic!("it starts over");
+        };
+        assert!(ask.contains("plan.md"), "{ask}");
+        // The call it was cut off in is answered, not run again.
+        assert_eq!(history.len(), 6);
+        assert!(history[3].id.is_none());
+        assert_eq!(span(&history, "k"), Some((0, 0, 4)));
     }
 
     #[test]
