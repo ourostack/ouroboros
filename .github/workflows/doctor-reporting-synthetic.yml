@@ -1,6 +1,9 @@
 name: Doctor reporting synthetic proof
 
 on:
+  push:
+    branches:
+      - lane/doctor-rebase-3632
   workflow_dispatch:
 
 permissions:
