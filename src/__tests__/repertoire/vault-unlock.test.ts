@@ -476,6 +476,16 @@ describe("vault unlock local stores", () => {
     expect(() => readVaultUnlockSecret(config, { platform: "darwin", spawnSync })).toThrow("Blocked by the sandbox this command runs in")
   })
 
+  it("reports a timed-out keychain read rather than treating the vault secret as missing", () => {
+    emitTestEvent("vault unlock keychain read timeout")
+    const spawnSync = vi.fn(() => ({
+      status: null, stdout: "", stderr: "",
+      error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }),
+    })) as VaultUnlockDeps["spawnSync"]
+    expect(() => readVaultUnlockSecret(config, { platform: "darwin", spawnSync }))
+      .toThrow("the keychain did not respond; it may be locked")
+  })
+
   it("renders no-agent repair guidance for missing secure stores and locked stores", () => {
     emitTestEvent("vault unlock no agent repair guidance")
     const namelessConfig = { email: config.email, serverUrl: config.serverUrl }

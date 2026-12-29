@@ -81,6 +81,16 @@ describe("a2aKeySlot", () => {
     }
   })
 
+  it("bounds macOS reads and treats a timeout as a failure even if the tool also reports a missing item", () => {
+    const spawnSync = vi.fn(() => ({
+      status: 44, stdout: "", stderr: "The specified item could not be found in the keychain.",
+      error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }),
+    }))
+    const slot = a2aKeySlot("default", { platform: "darwin", spawnSync: spawnSync as LocalSecretDeps["spawnSync"] })
+    expect(() => slot.read()).toThrow("the keychain did not respond; it may be locked")
+    expect(spawnSync).toHaveBeenCalledWith("security", ["find-generic-password", "-s", "bot.ouro.a2a", "-a", "default", "-w"], { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" })
+  })
+
   it("uses a Linux Secret Service that answers, with the key on standard input", () => {
     const { calls, spawnSync } = tool((args) => args[0] === "lookup" ? { status: 1 } : { status: 0 })
     const slot = a2aKeySlot("default", { platform: "linux", spawnSync })

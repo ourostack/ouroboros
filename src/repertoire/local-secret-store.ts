@@ -57,13 +57,14 @@ export function localSecretPlatform(deps: LocalSecretDeps): NodeJS.Platform {
   return deps.platform ?? process.platform
 }
 
-function run(deps: LocalSecretDeps, command: string, args: string[], input?: string) {
-  const result = (deps.spawnSync ?? defaultSpawnSync)(command, args, { encoding: "utf8", ...(input === undefined ? {} : { input }) })
+function run(deps: LocalSecretDeps, command: string, args: string[], input?: string, timeout?: number) {
+  const result = (deps.spawnSync ?? defaultSpawnSync)(command, args, { encoding: "utf8", ...(input === undefined ? {} : { input }), ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }) })
   const stderr = typeof result.stderr === "string" ? result.stderr.trim() : ""
   return {
     status: result.status,
     stdout: typeof result.stdout === "string" ? result.stdout.trim() : "",
     detail: stderr || (result.error instanceof Error ? result.error.message : ""),
+    timedOut: (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT",
   }
 }
 
@@ -107,6 +108,7 @@ function keychainStore(name: string, missing: (ran: Ran) => boolean, commands: {
   return {
     read(slot) {
       const ran = commands.read(slot)
+      if (ran.timedOut) throw Object.assign(new Error(`failed to read ${slot.noun} from ${name}: the keychain did not respond; it may be locked or waiting for approval. Fix: unlock the login keychain and try again.`), { code: "keychain-refused" })
       if (ran.status === 0) return ran.stdout || null
       if (absent(ran)) return null
       throw failed(`read ${slot.noun} from`, ran)
@@ -131,6 +133,8 @@ function quoteSecurityArg(value: string): string {
 }
 
 const SECURITY_ITEM_NOT_FOUND = 44
+// Chosen for #4742 in December 2026: five seconds allows ordinary reads while bounding an unattended password dialog; not yet verified on a Mac.
+const MACOS_KEYCHAIN_READ_TIMEOUT_MS = 5_000
 
 /**
  * Whether this account has no default keychain, or names one whose file is gone. Saving then opens macOS's
@@ -156,7 +160,7 @@ function macosKeychain(deps: LocalSecretDeps): LocalSecretStore {
     "macOS Keychain",
     (ran) => ran.status === SECURITY_ITEM_NOT_FOUND || /could not be found in the keychain/i.test(ran.detail),
     {
-      read: (slot) => run(deps, "security", ["find-generic-password", ...item(slot), "-w"]),
+      read: (slot) => run(deps, "security", ["find-generic-password", ...item(slot), "-w"], undefined, MACOS_KEYCHAIN_READ_TIMEOUT_MS),
       // The secret goes in on standard input: any process can see another's command line.
       write: (slot, secret, replace) => {
         if (lacksDefaultKeychain(deps)) {
