@@ -3,6 +3,7 @@
 
 use crate::SCHEMA_VERSION;
 use crate::error::{ArcError, Result, io_err};
+use crate::store::{OpenPhase, OpenWait};
 use ouro_core::private_files;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -114,6 +115,17 @@ impl Guard {
     }
 }
 
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // A forked child can retain a duplicate after this scope closes its own handle.
+        if let Err(error) = self._lock.unlock() {
+            eprintln!(
+                "Could not explicitly release the database compatibility lock: {error}. Closing its handle; retry if another operation reports contention."
+            );
+        }
+    }
+}
+
 impl Installation {
     pub fn new(program: &Path, state: &Path) -> Result<Self> {
         let parent = program
@@ -162,9 +174,11 @@ impl Installation {
             .truncate(false)
             .open(&path)
             .map_err(|e| io_err(&path, e))?;
-        file.try_lock().map_err(|e| invalid(format!(
-            "another migration or update may be in progress ({e}); retry after it finishes; no engine or database was changed"
-        )))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(ArcError::CompatibilityBusy),
+            Err(std::fs::TryLockError::Error(error)) => return Err(io_err(&path, error)),
+        }
         Ok(Guard {
             _lock: file,
             prepared: None,
@@ -214,6 +228,13 @@ impl Installation {
     /// Before opening, even for an agent started with an arbitrary `--bundle`.
     pub fn opening(&self, database: &Path) -> Result<Guard> {
         self.opening_schema(database, SCHEMA_VERSION)
+    }
+
+    pub(crate) fn opening_with_wait(&self, database: &Path, wait: &mut OpenWait) -> Result<Guard> {
+        wait.retry(|phase| {
+            *phase = OpenPhase::CompatibilityLock;
+            self.opening(database)
+        })
     }
 
     fn opening_schema(&self, database: &Path, schema: u32) -> Result<Guard> {
@@ -314,10 +335,10 @@ pub fn track_installation(installation: Installation) -> Result<()> {
         .map_err(|_| invalid("this process already tracks an installation"))
 }
 
-pub(crate) fn opening(database: &Path) -> Result<Option<Guard>> {
+pub(crate) fn opening(database: &Path, wait: &mut OpenWait) -> Result<Option<Guard>> {
     INSTALLATION
         .get()
-        .map(|installation| installation.opening(database))
+        .map(|installation| installation.opening_with_wait(database, wait))
         .transpose()
 }
 
@@ -440,6 +461,63 @@ mod tests {
         let why = installation.opening(&path).err().unwrap().to_string();
         assert!(why.contains("restart onto the installed engine"), "{why}");
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compatibility_scope_releases_the_lock_even_with_a_duplicated_handle() {
+        let (_dir, installation) = setup();
+        let guard = installation.lock().unwrap();
+        let inherited = guard._lock.try_clone().unwrap();
+        drop(guard);
+        drop(installation.lock().unwrap());
+        drop(inherited);
+    }
+
+    #[test]
+    fn compatibility_opening_waits_for_contention_without_creating_data_after_its_budget() {
+        use crate::store::SQLITE_BUSY_TIMEOUT;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+
+        let (dir, installation) = setup();
+        let db = dir.path().join("ouro.db");
+        let guard = installation.lock().unwrap();
+        let mut no_wait = OpenWait::new(Duration::ZERO);
+        assert!(matches!(
+            installation.opening_with_wait(&db, &mut no_wait),
+            Err(ArcError::CompatibilityBusy)
+        ));
+        assert!(!db.exists());
+        let (started, ready) = channel();
+        let (finished, result) = channel();
+        let worker = {
+            let installation = installation.clone();
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let mut wait = OpenWait::new(SQLITE_BUSY_TIMEOUT);
+                started.send(()).unwrap();
+                let result = installation
+                    .opening_with_wait(&db, &mut wait)
+                    .map(|_guard| {
+                        let store = ArcStore::open(&db).unwrap();
+                        store
+                            .put_record("cares", "synthetic", &json!({"text": "keep this work"}))
+                            .unwrap();
+                    });
+                finished.send(result).unwrap();
+            })
+        };
+        ready.recv().unwrap();
+        // #5030, 2026-12-29: a 50 ms observation window distinguishes queuing from an immediate
+        // refusal; the operation itself retains the existing store opening budget.
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+        drop(guard);
+        result.recv_timeout(SQLITE_BUSY_TIMEOUT).unwrap().unwrap();
+        worker.join().unwrap();
+        sentinel(&db);
     }
 
     #[test]
