@@ -31,7 +31,7 @@ pub(crate) struct HandOff {
     asker: String,
     /// The `send_message` arguments that reach the person where they asked.
     #[serde(skip_serializing_if = "Option::is_none")]
-    answer_to: Option<Value>,
+    pub(crate) answer_to: Option<Value>,
     job: String,
     done_when: String,
     /// What the person wrote, letter for letter.
@@ -240,7 +240,7 @@ fn update<T>(
 }
 
 /// `input[key]` as it was written, `None` when missing or blank.
-fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input[key].as_str().filter(|s| !s.trim().is_empty())
 }
 
