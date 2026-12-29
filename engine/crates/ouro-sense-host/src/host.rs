@@ -171,6 +171,9 @@ struct InboundApprovalBinding {
     /// be the same answer again; its numbers can't mean another card.
     #[serde(default)]
     answered: bool,
+    /// A settled answer with no confirmed reply stops counting at its request's expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unheard_until_ms: Option<u64>,
 }
 
 /// An older version kept only cards the chat was known to have.
@@ -1656,6 +1659,45 @@ impl Host {
         }
     }
 
+    /// Before sending to the running turn's own chat, keeps which messages its mailbox has
+    /// actually read. The send's real receipt, not a later callback, confirms those messages.
+    pub fn bind_reply_scope(
+        &self,
+        sense: &str,
+        conversation: &str,
+        token: &CancelToken,
+        send_key: &str,
+    ) -> Result<(), String> {
+        let transport = self.unprompted_transport(sense);
+        let conversation = self.address_now(&transport, conversation);
+        let ck = conv_key(&transport, &conversation);
+        let turns = {
+            let mut convs = lock(&self.inner.convs);
+            let Some(conv) = convs.get_mut(&ck) else {
+                return Ok(());
+            };
+            if !conv
+                .turn
+                .mailbox
+                .as_ref()
+                .is_some_and(|m| m.token.shares_mailbox(token))
+            {
+                return Ok(());
+            }
+            self.had_its_say(conv);
+            let mut keys = vec![conv.turn.key.clone()];
+            keys.extend(conv.turn.absorbed.iter().map(|job| job.key.clone()));
+            keys
+        };
+        self.inner
+            .store
+            .bind_reply_scope(send_key, &turns)
+            .map_err(|e| {
+                self.alert("reply_scope_not_kept", send_key, &e.to_string());
+                format!("could not save which messages this reply answers: {e}")
+            })
+    }
+
     /// Notes that words the turn in `ck` wrote before a tool call went out as a message. That is
     /// its say on what it had been handed by then too, but no answer to what the person asked.
     fn turn_spoke(&self, ck: &str) {
@@ -2706,6 +2748,7 @@ impl Host {
                 first: p.first,
                 delivered: p.delivered,
                 answered: false,
+                unheard_until_ms: None,
             })
             .collect();
         for answer in answered {
@@ -2717,24 +2760,25 @@ impl Host {
         IngressApprovalContext::new(bound)
     }
 
-    /// The requests answered in a chat, a card's or a job's, whose answer's turn isn't over and
-    /// hasn't been heard: a bare "approve" may be the same answer sent again. `None` when that
-    /// can't be read.
+    /// Answers not yet heard back about: while their turn is unsettled, then until the original
+    /// request expires. A bare "approve" may repeat one. `None` when that can't be read.
     fn unheard_answers(
         &self,
         transport: &str,
         conversation: &str,
     ) -> Option<Vec<InboundApprovalBinding>> {
         let read = || -> Result<Vec<_>, String> {
-            let cards = self.decisions().in_progress(transport, conversation);
+            let cards = self
+                .decisions()
+                .unheard_candidates(transport, conversation, self.now());
             let cards = cards.map_err(|e| e.to_string())?;
             let cards = cards
                 .into_iter()
-                .map(|(turn, card)| (turn, card.checkpoint_id, card.digest));
+                .map(|(turn, card, until)| (turn, card.checkpoint_id, card.digest, until));
             let mut answers: Vec<_> = cards.collect();
-            for (turn, id) in self.asks_in_progress(transport, conversation)? {
+            for (turn, id, until) in self.ask_unheard_candidates(transport, conversation)? {
                 let digest = self.asked(&id)?.map(|ask| ask.digest).unwrap_or_default();
-                answers.push((turn, id, digest));
+                answers.push((turn, id, digest, until));
             }
             Ok(answers)
         };
@@ -2747,13 +2791,16 @@ impl Host {
             .filter(|(turn, ..)| !self.reply_landed(turn));
         Some(
             unheard
-                .map(|(_, checkpoint_id, digest)| InboundApprovalBinding {
-                    checkpoint_id,
-                    digest,
-                    first: decisions::first_reply(),
-                    delivered: true,
-                    answered: true,
-                })
+                .map(
+                    |(_, checkpoint_id, digest, unheard_until_ms)| InboundApprovalBinding {
+                        checkpoint_id,
+                        digest,
+                        first: decisions::first_reply(),
+                        delivered: true,
+                        answered: true,
+                        unheard_until_ms,
+                    },
+                )
                 .collect(),
         )
     }
@@ -4552,7 +4599,9 @@ impl Host {
                     Level::Info,
                     &[("waiting", json!(live.len()))],
                 );
-                which_request(&live)
+                let mut reply = which_request(&live);
+                reply.push_str(&unheard_expiry_notice(sent_to, now));
+                reply
             }
             // It fits a card that was never confirmed delivered or that opened after it was
             // sent, or its journal entry lacks an ingress-time binding (legacy fail-closed).
@@ -4654,6 +4703,7 @@ impl Host {
             approved: decision == Decision::Granted,
             actor_trust: ctx.sender.effective,
             summary: pending.prompt.summary,
+            expires_at_ms: pending.prompt.expires_at_ms,
         };
         // Recorded before the card is let go: a replay of this turn goes on from the decision
         // instead of finding the approval gone.
@@ -7703,14 +7753,40 @@ impl Host {
     }
 
     /// Whether an answer of the turn is confirmed to have reached the person. One still being
-    /// sent isn't, though the turn may be over with it ([`Self::answered`]).
+    /// sent isn't, though the turn may be over with it ([`Self::answered`]). A message absorbed
+    /// by another turn shares that turn's confirmed reply.
     fn reply_landed(&self, turn_key: &str) -> bool {
-        (1u32..)
-            .map_while(|n| {
-                let key = answer_key(turn_key, n);
-                self.inner.store.get_side_effect(&key).ok().flatten()
-            })
-            .any(|rec| rec.receipt.is_some())
+        match self.inner.store.tool_reply_landed(turn_key) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => {
+                self.alert("tool_reply_unreadable", turn_key, &error.to_string());
+                return false;
+            }
+        }
+        let mut turn = turn_key.to_string();
+        let mut seen = HashSet::new();
+        while seen.insert(turn.clone()) {
+            let landed = (1u32..)
+                .map_while(|n| {
+                    let key = answer_key(&turn, n);
+                    self.inner.store.get_side_effect(&key).ok().flatten()
+                })
+                .any(|rec| rec.receipt.is_some());
+            if landed {
+                return true;
+            }
+            match self.inner.store.joined_turn(&turn) {
+                Ok(Some(joined)) => turn = joined,
+                Ok(None) => return false,
+                Err(error) => {
+                    self.alert("joined_reply_unreadable", turn_key, &error.to_string());
+                    return false;
+                }
+            }
+        }
+        self.alert("joined_reply_cycle", turn_key, "turn joins form a cycle");
+        false
     }
 
     /// Asks a connected sense for its live round trip ([`method::PROBE`]) or its own repair
@@ -8017,6 +8093,18 @@ fn which_request(waiting: &[&PendingApproval]) -> String {
         out.push_str(&format!("\n- {}: {answers}", p.prompt.summary));
     }
     out
+}
+
+fn unheard_expiry_notice(answers: &[InboundApprovalBinding], now_ms: u64) -> String {
+    let until = answers.iter().filter_map(|a| a.unheard_until_ms).max();
+    match until.filter(|until| *until > now_ms) {
+        Some(until) => format!(
+            "\n\nAn earlier answer has no confirmed reply yet. Use a request number until its \
+             original expiry (in {} min) or its reply arrives.",
+            (until - now_ms).div_ceil(60_000),
+        ),
+        None => String::new(),
+    }
 }
 
 /// Whether `text` answers an approval card whose replies are numbered from `first`.

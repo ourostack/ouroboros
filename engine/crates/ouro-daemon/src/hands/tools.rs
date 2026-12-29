@@ -1384,6 +1384,9 @@ impl DaemonTools {
         let sent = self
             .recorder()
             .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
+                if made_here && ctx.subagent_depth == 0 {
+                    host.bind_reply_scope(sense, conversation_id, cancel, &idempotency_key)?;
+                }
                 // An approval continuation may not have saved this step yet. Its
                 // cancellation fence still shares the answering turn's mailbox.
                 if sense == IMESSAGE_SENSE

@@ -1146,6 +1146,329 @@ fn job_approved(rig: &Rig, id: &str) -> Option<bool> {
     answer.map(|answer| answer.approved)
 }
 
+fn unheard_runner(
+    clock: &Arc<ManualClock>,
+    silent: bool,
+    resumes: &Arc<AtomicUsize>,
+) -> Arc<FnRunner> {
+    let asks = asking_runner(clock);
+    let mut runner = FnRunner::new(move |req, ctx| {
+        if silent && req.text.contains("[This approved request") {
+            TurnReply::Silent
+        } else {
+            asks.run(req, ctx)
+        }
+    });
+    let resumes = resumes.clone();
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |d: &ApprovalDecision| {
+        resumes.fetch_add(1, Ordering::SeqCst);
+        if silent && d.checkpoint_id == "cp-first" {
+            TurnReply::Silent
+        } else {
+            TurnReply::Text(format!("{} approved={}", d.checkpoint_id, d.approved))
+        }
+    });
+    runner
+}
+
+fn say_unheard(rig: &Rig, client: &SenseClient, key: &str, text: &str) {
+    client.send_inbound(&dm(key, text)).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(rig));
+}
+
+fn unheard_pair(
+    rig: &Rig,
+    clock: &Arc<ManualClock>,
+    client: &SenseClient,
+    first_job: bool,
+    second_job: bool,
+) -> (&'static str, &'static str) {
+    if first_job {
+        job_asks(rig, clock, "first");
+    } else {
+        say_unheard(rig, client, "first-card", "/ask first");
+    }
+    clock.advance(60_000);
+    if second_job {
+        job_asks(rig, clock, "second");
+    } else {
+        say_unheard(rig, client, "second-card", "/ask second");
+    }
+    (
+        if first_job { "101" } else { "1" },
+        match (first_job, second_job) {
+            (true, true) => "102",
+            (false, true) => "101",
+            (true, false) => "1",
+            (false, false) => "3",
+        },
+    )
+}
+
+#[test]
+fn an_unheard_settled_answer_blocks_bare_words_after_restart_until_its_original_expiry() {
+    for first_job in [false, true] {
+        for second_job in [false, true] {
+            for silent in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let clock = Arc::new(ManualClock::new(START_MS));
+                let resumes = Arc::new(AtomicUsize::new(0));
+                let rig = host_on(dir.path(), &clock, unheard_runner(&clock, silent, &resumes));
+                let (client, rec) = connected(&rig);
+                let (first_pick, _) = unheard_pair(&rig, &clock, &client, first_job, second_job);
+                if !silent {
+                    *rec.refusal.lock().unwrap() =
+                        Some(RpcError::new(code::UNCONFIRMED, "synthetic lost reply"));
+                }
+                say_unheard(&rig, &client, "numbered-first", first_pick);
+                assert_eq!(turn(&rig, "numbered-first").0, TurnStatus::Completed);
+                let out = format!("out:{}:1", turn_key("numbered-first"));
+                assert!(
+                    rig.store
+                        .get_side_effect(&out)
+                        .unwrap()
+                        .is_none_or(|r| r.receipt.is_none())
+                );
+                *rec.refusal.lock().unwrap() = None;
+                let ran = resumes.load(Ordering::SeqCst);
+                for (key, word) in [("repeat-1", "approve"), ("repeat-2", "deny")] {
+                    say_unheard(&rig, &client, key, word);
+                    let text = rec.texts().last().unwrap().clone();
+                    assert!(text.contains("original expiry"), "{text}");
+                    assert_eq!(resumes.load(Ordering::SeqCst), ran);
+                    assert_eq!(job_approved(&rig, "job-second"), None);
+                }
+                stop(rig, client);
+
+                let rig = host_on(dir.path(), &clock, unheard_runner(&clock, silent, &resumes));
+                let (client, rec) = connected(&rig);
+                // The first request had 15 minutes; the second was opened one minute later.
+                clock.advance(14 * 60_000 - 1);
+                say_unheard(&rig, &client, "restart-repeat", "approve");
+                let text = rec.texts().last().unwrap().clone();
+                assert!(text.contains("original expiry (in 1 min)"), "{text}");
+                assert_eq!(resumes.load(Ordering::SeqCst), ran);
+                assert_eq!(job_approved(&rig, "job-second"), None);
+
+                clock.advance(1);
+                say_unheard(&rig, &client, "expiry-repeat", "approve");
+                if second_job {
+                    assert_eq!(job_approved(&rig, "job-second"), Some(true));
+                } else {
+                    assert_eq!(rec.texts().last().unwrap(), "cp-second approved=true");
+                    assert_eq!(resumes.load(Ordering::SeqCst), ran + 1);
+                }
+                stop(rig, client);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unheard_settled_answer_leaves_explicit_selection_and_confirmed_replies_working() {
+    for first_job in [false, true] {
+        for second_job in [false, true] {
+            for confirmed in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let clock = Arc::new(ManualClock::new(START_MS));
+                let resumes = Arc::new(AtomicUsize::new(0));
+                let rig = host_on(dir.path(), &clock, unheard_runner(&clock, false, &resumes));
+                let (client, rec) = connected(&rig);
+                let (first_pick, second_pick) =
+                    unheard_pair(&rig, &clock, &client, first_job, second_job);
+                *rec.refusal.lock().unwrap() =
+                    Some(RpcError::new(code::UNCONFIRMED, "synthetic lost reply"));
+                say_unheard(&rig, &client, "numbered-first", first_pick);
+                *rec.refusal.lock().unwrap() = None;
+                let out = format!("out:{}:1", turn_key("numbered-first"));
+                if confirmed {
+                    // This is the fake sense's receipt for that exact answer, not another turn.
+                    rig.store
+                        .record_receipt(
+                            &out,
+                            &json!({"external_message_id": "fake-reply"}),
+                            clock.now_ms(),
+                        )
+                        .unwrap();
+                }
+                say_unheard(
+                    &rig,
+                    &client,
+                    "selected-second",
+                    if confirmed { "approve" } else { second_pick },
+                );
+                if second_job {
+                    assert_eq!(job_approved(&rig, "job-second"), Some(true));
+                } else {
+                    assert_eq!(rec.texts().last().unwrap(), "cp-second approved=true");
+                }
+                assert_eq!(
+                    resumes.load(Ordering::SeqCst),
+                    usize::from(!first_job) + usize::from(!second_job)
+                );
+                stop(rig, client);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_absorbed_question_answer_shares_only_a_confirmed_reply_even_after_restart() {
+    for second_job in [false, true] {
+        for confirmed in [false, true] {
+            for restart in [false, true] {
+                for tool_reply in [false, true] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let clock = Arc::new(ManualClock::new(START_MS));
+                    let gate = Arc::new(Gate::default());
+                    let held = gate.clone();
+                    let asks = asking_runner(&clock);
+                    let slot = Arc::new(Mutex::new(None::<Host>));
+                    let running_host = slot.clone();
+                    let mut runner = FnRunner::new(move |req, delta| {
+                        if req.text.ends_with("hold for answer") {
+                            held.pass();
+                            let read = req.cancel.take_steering();
+                            assert_eq!(read.len(), 1);
+                            assert!(read[0].contains("[This approved request 101"));
+                            if tool_reply {
+                                assert_eq!(req.session_id, "chat-dm:c1#release");
+                                let host = running_host.lock().unwrap().take().unwrap();
+                                host.bind_reply_scope(
+                                    "chat",
+                                    "c1",
+                                    &req.cancel,
+                                    "tool:send_message:synthetic-answer",
+                                )
+                                .unwrap();
+                                let sent = host.send_proactive(
+                                    "chat",
+                                    "c1",
+                                    "Confirmed the numbered answer.",
+                                    "tool:send_message:synthetic-answer",
+                                );
+                                assert_eq!(sent.is_ok(), confirmed);
+                                if confirmed {
+                                    host.turn_wrote("chat-dm:c1");
+                                    TurnReply::Sent
+                                } else {
+                                    TurnReply::Silent
+                                }
+                            } else {
+                                TurnReply::Text("Confirmed the numbered answer.".into())
+                            }
+                        } else {
+                            asks.run(req, delta)
+                        }
+                    });
+                    Arc::get_mut(&mut runner).unwrap().resume = Box::new(|d| {
+                        TurnReply::Text(format!("{} approved={}", d.checkpoint_id, d.approved))
+                    });
+                    let rig = host_on(dir.path(), &clock, runner);
+                    if tool_reply {
+                        *slot.lock().unwrap() = Some(rig.host.clone());
+                    }
+                    let (client, rec) = connected(&rig);
+                    unheard_pair(&rig, &clock, &client, true, second_job);
+                    let mut parent = dm("parent", "hold for answer");
+                    if tool_reply {
+                        parent.thread_id = Some("release".into());
+                    }
+                    client.send_inbound(&parent).unwrap();
+                    gate.wait_reached(1);
+                    let mut answer = dm("numbered-first", "101");
+                    if tool_reply {
+                        answer.thread_id = Some("release".into());
+                    }
+                    client.send_inbound(&answer).unwrap();
+                    if !confirmed {
+                        *rec.refusal.lock().unwrap() =
+                            Some(RpcError::new(code::UNCONFIRMED, "synthetic lost reply"));
+                    }
+                    gate.release();
+                    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+                    assert_eq!(
+                        rig.store.joined_turn(&turn_key("numbered-first")).unwrap(),
+                        Some(turn_key("parent"))
+                    );
+                    assert_eq!(turn(&rig, "numbered-first").0, TurnStatus::Completed);
+                    assert_eq!(job_approved(&rig, "job-first"), Some(true));
+                    *rec.refusal.lock().unwrap() = None;
+                    let (rig, client, rec) = if restart {
+                        stop(rig, client);
+                        let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+                        let (client, rec) = connected(&rig);
+                        (rig, client, rec)
+                    } else {
+                        (rig, client, rec)
+                    };
+                    say_unheard(&rig, &client, "repeat", "approve");
+                    if !confirmed {
+                        let text = rec.texts().last().unwrap().clone();
+                        assert!(text.contains("original expiry"), "{text}");
+                        assert_eq!(job_approved(&rig, "job-second"), None);
+                    } else if second_job {
+                        assert_eq!(job_approved(&rig, "job-second"), Some(true));
+                    } else {
+                        assert_eq!(rec.texts().last().unwrap(), "cp-second approved=true");
+                    }
+                    stop(rig, client);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_confirmed_tool_reply_before_an_answer_was_read_does_not_confirm_that_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let gate = Arc::new(Gate::default());
+    let held = gate.clone();
+    let slot = Arc::new(Mutex::new(None::<Host>));
+    let running_host = slot.clone();
+    let asks = asking_runner(&clock);
+    let runner = FnRunner::new(move |req, delta| {
+        if !req.text.ends_with("hold after sending") {
+            return asks.run(req, delta);
+        }
+        let host = running_host.lock().unwrap().take().unwrap();
+        host.bind_reply_scope("chat", "c1", &req.cancel, "tool:send_message:before-answer")
+            .unwrap();
+        host.send_proactive(
+            "chat",
+            "c1",
+            "A reply before the numbered answer.",
+            "tool:send_message:before-answer",
+        )
+        .unwrap();
+        host.turn_wrote("chat-dm:c1");
+        held.pass();
+        assert_eq!(req.cancel.take_steering().len(), 1);
+        TurnReply::Sent
+    });
+    let rig = host_on(dir.path(), &clock, runner);
+    *slot.lock().unwrap() = Some(rig.host.clone());
+    let (client, rec) = connected(&rig);
+    unheard_pair(&rig, &clock, &client, true, true);
+    client
+        .send_inbound(&dm("parent", "hold after sending"))
+        .unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&dm("numbered-first", "101")).unwrap();
+    gate.release();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(
+        rig.store.joined_turn(&turn_key("numbered-first")).unwrap(),
+        Some(turn_key("parent"))
+    );
+    say_unheard(&rig, &client, "repeat", "approve");
+    let text = rec.texts().last().unwrap().clone();
+    assert!(text.contains("original expiry"), "{text}");
+    assert_eq!(job_approved(&rig, "job-second"), None);
+    stop(rig, client);
+}
+
 #[test]
 fn a_job_and_two_cards_waiting_in_one_chat_are_each_answered_by_their_own_numbers() {
     let dir = tempfile::tempdir().unwrap();

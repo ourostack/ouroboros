@@ -66,7 +66,7 @@ fn a_chat_note_waits_until_a_turn_that_read_it_has_completed() {
 }
 
 #[test]
-fn unsettled_turns_with_lists_only_that_chats_open_turns_that_saved_one() {
+fn turns_with_includes_settled_answers_and_only_that_chats_saved_payloads() {
     let b = bundle();
     let s = store_in(b.path());
     let said = |chat: &str| json!({"params": {"conversation_id": chat}});
@@ -79,17 +79,31 @@ fn unsettled_turns_with_lists_only_that_chats_open_turns_that_saved_one() {
                 .unwrap();
         }
     }
-    let open = |chat| {
-        s.unsettled_turns_with("test", chat, "decisions:turn:")
-            .unwrap()
-    };
-    let one = |key: &str| (key.to_string(), json!({"of": key}));
-    assert_eq!(open("c1"), [one("a"), one("b")]);
-    assert_eq!(open("c2"), [one("d")]);
-    // One waiting to run again isn't settled; one that is done is.
+    let open = |chat| s.turns_with("test", chat, "decisions:turn:").unwrap();
+    let one = |key: &str, status| (key.to_string(), json!({"of": key}), status);
+    assert_eq!(
+        open("c1"),
+        [one("a", TurnStatus::Running), one("b", TurnStatus::Running)]
+    );
+    assert_eq!(open("c2"), [one("d", TurnStatus::Running)]);
+    // Both stay readable: neither status proves that a reply arrived.
     s.fail_turn("a", "cut off", 3).unwrap();
     s.complete_turn("b").unwrap();
-    assert_eq!(open("c1"), [one("a")]);
+    assert_eq!(
+        open("c1"),
+        [
+            one("a", TurnStatus::Pending),
+            one("b", TurnStatus::Completed)
+        ]
+    );
+    s.fail_turn("a", "gave up", 1).unwrap();
+    assert_eq!(
+        open("c1"),
+        [
+            one("a", TurnStatus::Abandoned),
+            one("b", TurnStatus::Completed)
+        ]
+    );
 }
 
 #[test]
@@ -112,7 +126,7 @@ fn side_effect_payloads_with_lists_only_those_under_the_prefix_that_hold_the_val
 }
 
 #[test]
-fn unsettled_turns_noting_lists_only_that_chats_open_turns_that_noted_text() {
+fn turns_noting_includes_settled_answers_and_only_that_chats_text_notes() {
     let b = bundle();
     let s = store_in(b.path());
     for (key, chat, ask) in [
@@ -124,16 +138,46 @@ fn unsettled_turns_noting_lists_only_that_chats_open_turns_that_noted_text() {
         let said = json!({"params": {"conversation_id": chat}, "ask": ask});
         s.record_inbound(&inbound(key, &said), 1).unwrap();
     }
-    let open = |chat| {
-        s.unsettled_turns_noting("test", chat, "$.ask.answers[0]")
-            .unwrap()
-    };
-    assert_eq!(open("c1"), [("a".to_string(), "cp-a".to_string())]);
-    assert_eq!(open("c2"), [("d".to_string(), "cp-d".to_string())]);
+    let open = |chat| s.turns_noting("test", chat, "$.ask.answers[0]").unwrap();
+    let one = |key: &str, status| (key.to_string(), format!("cp-{key}"), status);
+    assert_eq!(open("c1"), [one("a", TurnStatus::Pending)]);
+    assert_eq!(open("c2"), [one("d", TurnStatus::Pending)]);
     s.begin_turn("a", 3, 2).unwrap();
     assert_eq!(open("c1").len(), 1);
     s.complete_turn("a").unwrap();
-    assert!(open("c1").is_empty());
+    assert_eq!(open("c1"), [one("a", TurnStatus::Completed)]);
+}
+
+#[test]
+fn a_tool_reply_scope_survives_restart_and_only_its_receipt_confirms_its_read_messages() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.bind_reply_scope("tool:send", &["parent".into(), "numbered-answer".into()])
+        .unwrap();
+    s.begin_side_effect(&attempt("tool:send", true, false), 1)
+        .unwrap();
+    assert!(!s.tool_reply_landed("numbered-answer").unwrap());
+    // A retry cannot add a message read after the send's first attempt.
+    s.bind_reply_scope("tool:send", &["later-answer".into()])
+        .unwrap();
+    s.begin_side_effect(&attempt("other-send", true, false), 2)
+        .unwrap();
+    s.record_receipt("other-send", &json!({"message_id": "unrelated"}), 3)
+        .unwrap();
+    assert!(!s.tool_reply_landed("numbered-answer").unwrap());
+    s.record_receipt("tool:send", &json!({"message_id": "confirmed"}), 4)
+        .unwrap();
+    drop(s);
+
+    // No host callback has run: confirmation is derived from the durable receipt.
+    let s = store_in(b.path());
+    assert!(s.tool_reply_landed("parent").unwrap());
+    assert!(s.tool_reply_landed("numbered-answer").unwrap());
+    assert!(!s.tool_reply_landed("later-answer").unwrap());
+    // A legacy send cannot be retroactively bound to a newer answer.
+    s.bind_reply_scope("other-send", &["later-answer".into()])
+        .unwrap();
+    assert!(!s.tool_reply_landed("later-answer").unwrap());
 }
 
 #[test]

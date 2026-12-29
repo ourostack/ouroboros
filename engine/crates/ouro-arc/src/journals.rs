@@ -1361,53 +1361,94 @@ impl ArcStore {
         })
     }
 
-    /// The turns of one conversation that aren't settled yet and have a payload saved under
-    /// `prefix` and their key, oldest first, each with that payload.
-    pub fn unsettled_turns_with(
+    /// The turns of one conversation with a payload saved under `prefix` and their key, oldest
+    /// first, each with that payload and its status. Completion alone doesn't prove delivery.
+    pub fn turns_with(
         &self,
         transport: &str,
         conversation: &str,
         prefix: &str,
-    ) -> Result<Vec<(String, Value)>> {
-        let rows: Vec<(String, String)> = self.read_transaction(|tx| {
+    ) -> Result<Vec<(String, Value, TurnStatus)>> {
+        let rows: Vec<(String, String, String)> = self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
-                "SELECT t.inbound_key, p.payload FROM turn_attempts t \
+                "SELECT t.inbound_key, p.payload, t.status FROM turn_attempts t \
                  JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
                  JOIN side_effect_payloads p ON p.idempotency_key = ?3 || t.inbound_key \
-                 WHERE t.status IN ('pending','running') AND i.transport = ?1 \
+                 WHERE i.transport = ?1 \
                  AND json_extract(i.payload, '$.params.conversation_id') = ?2 \
                  ORDER BY i.seq",
             )?;
             let rows = stmt.query_map(params![transport, conversation, prefix], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })?;
         rows.into_iter()
-            .map(|(key, raw)| Ok((key, serde_json::from_str(&raw)?)))
+            .map(|(key, raw, status)| {
+                let status = TurnStatus::parse(&status, &key)?;
+                Ok((key, serde_json::from_str(&raw)?, status))
+            })
             .collect()
     }
 
-    /// The turns of one conversation that aren't settled yet and whose message was journaled with
-    /// text at `path`, oldest first, each with that text.
-    pub fn unsettled_turns_noting(
+    /// The turns of one conversation whose message was journaled with text at `path`, oldest
+    /// first, each with that text and its status. A settled turn need not have reached its chat.
+    pub fn turns_noting(
         &self,
         transport: &str,
         conversation: &str,
         path: &str,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<(String, String, TurnStatus)>> {
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
-                "SELECT t.inbound_key, json_extract(i.payload, ?3) FROM turn_attempts t \
+                "SELECT t.inbound_key, json_extract(i.payload, ?3), t.status FROM turn_attempts t \
                  JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
-                 WHERE t.status IN ('pending','running') AND i.transport = ?1 \
+                 WHERE i.transport = ?1 \
                  AND json_extract(i.payload, '$.params.conversation_id') = ?2 \
                  AND json_type(i.payload, ?3) = 'text' ORDER BY i.seq",
             )?;
             let rows = stmt.query_map(params![transport, conversation, path], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+                let key: String = r.get(0)?;
+                let status: String = r.get(2)?;
+                Ok((key, r.get::<_, String>(1)?, status))
             })?;
-            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|(key, text, status)| {
+                    let status = TurnStatus::parse(&status, &key)?;
+                    Ok((key, text, status))
+                })
+                .collect()
+        })
+    }
+
+    /// Binds a tool send to the messages read before it. Retries keep the first scope, and an
+    /// older send with no scope cannot acquire one after it was attempted.
+    pub fn bind_reply_scope(&self, send_key: &str, turns: &[String]) -> Result<()> {
+        let body = serde_json::to_string(&json!({"turns": turns}))?;
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO side_effect_payloads (idempotency_key, payload) \
+                 SELECT 'reply_scope:' || ?1, ?2 WHERE NOT EXISTS \
+                 (SELECT 1 FROM side_effect_journal WHERE idempotency_key = ?1) \
+                 ON CONFLICT(idempotency_key) DO NOTHING",
+                params![send_key, body],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Whether a tool send scoped to this exact message has a confirmed outbound receipt.
+    pub fn tool_reply_landed(&self, turn_key: &str) -> Result<bool> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT EXISTS(SELECT 1 FROM side_effect_journal j \
+                 JOIN side_effect_payloads p ON p.idempotency_key = 'reply_scope:' || j.idempotency_key \
+                 JOIN json_each(p.payload, '$.turns') t \
+                 WHERE t.value = ?1 AND j.receipt IS NOT NULL)",
+                [turn_key],
+                |r| r.get(0),
+            )?)
         })
     }
 
