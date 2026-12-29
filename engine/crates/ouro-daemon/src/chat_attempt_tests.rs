@@ -194,7 +194,6 @@ fn the_second_attempt_runs_one_set_of_tools_without_waiting_for_the_loser() {
 
 fn one_set_of_tools_without_waiting_for_the_loser(winner: usize) {
     let (_dir, daemon) = daemon();
-    let store = daemon.arc_store().unwrap();
     let clock = Arc::new(ManualClock::new(0));
     let (events, streams): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel()).unzip();
     let (started, requests) = mpsc::channel();
@@ -217,6 +216,8 @@ fn one_set_of_tools_without_waiting_for_the_loser(winner: usize) {
     let daemon = daemon
         .with_clock(clock.clone())
         .with_tools(Box::new(Record(ran)));
+    // Opening the store fixes the turn's tools, so it comes after they are set.
+    let store = daemon.arc_store().unwrap();
     let (finished, outcome) = mpsc::channel();
     let (delta, words) = mpsc::channel();
     let worker = std::thread::spawn(move || {
