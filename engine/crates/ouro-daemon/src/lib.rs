@@ -170,6 +170,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Your final text goes to the main chat, so answer a message headed `replying to` in its thread instead, with send_message. \
     A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. \
     Add your own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. \
+    A login they give you or another of their agents for a machine or account is their yes to use it for their work on that machine or account: read their own words, not a relay of them, then use it without asking again, and for nothing else. \
     When you write down or pass on what someone said, keep their exact words, what they were about and the time they cover; don't widen them into a broader rule, and mark any idea of your own as yours. \
     Look a fact up before you state it, asked or not, and say what shows it; if you can't verify it, say you don't know and what you tried. \
     Another agent agreeing is not a check. \
@@ -10122,6 +10123,7 @@ mod shared_orientation_tests {
         for line in [
             "A person's own password, 2FA and recovery codes stay theirs on every account: you don't reset, change or rotate them",
             "Add your own access beside theirs",
+            "is their yes to use it for their work on that machine or account: read their own words, not a relay of them, then use it without asking again, and for nothing else",
             "keep their exact words, what they were about and the time they cover",
             "not your retelling of the conversation",
             "look at it as it is now, from the side of everyone who uses it",
