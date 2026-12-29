@@ -4192,7 +4192,13 @@ fn restart_in(
     out: &mut OutcomeBuilder,
     text: &mut String,
 ) {
-    let engine = dir.join(format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX));
+    let engine = match updater::current_main_binary() {
+        Ok(main) => dir.join(main),
+        Err(why) => {
+            text.push_str(&format!(". Agents were not restarted: {why}"));
+            return;
+        }
+    };
     let build = ouro_daemon::installation::Record::read(&engine).map(|r| r.commit);
     let Some(commit) = build.filter(|c| !c.is_empty()) else {
         return;
@@ -5031,7 +5037,17 @@ fn execute(
                     how: "verified archive SHA-256 against SHA256SUMS.txt and atomically swapped binaries".into(),
                 };
                 out.data = Some(ins.to_json());
-                let binary = ins.install_dir.join(target.main_binary_name());
+                let binary = match updater::current_main_binary() {
+                    Ok(name) => ins.install_dir.join(name),
+                    Err(problem) => {
+                        return Ok(refused(Box::new(failure(
+                            "update",
+                            "update_failed",
+                            problem,
+                            "check the running native executable".into(),
+                        ))));
+                    }
+                };
                 let invoke = if cfg!(windows) { "& " } else { "" };
                 out.next = vec![next_step(
                     format!(

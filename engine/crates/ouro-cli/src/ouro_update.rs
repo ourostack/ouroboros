@@ -61,12 +61,17 @@ enum Keeper {
     V1,
     /// There is no `ouro` here.
     NoOuro,
+    /// `ouro` is already the native v2 program, maintained by its own update pass.
+    Native,
 }
 
 fn keeper(home: &Path, agents: &[Agent], launchctl: launchd::Runner<'_>) -> Keeper {
     let ouro = home.join(".ouro-cli/bin/ouro");
     if !ouro.exists() {
         return Keeper::NoOuro;
+    }
+    if ouro_daemon::installation::Record::read(&ouro).is_some() {
+        return Keeper::Native;
     }
     let Some(bundles) = v2_bundles(&home.join("AgentBundles")) else {
         return Keeper::V1;
@@ -227,7 +232,7 @@ fn run_within(
             keep(home, &kept);
             return Some(kept.says);
         }
-        Keeper::V1 | Keeper::NoOuro => return None,
+        Keeper::V1 | Keeper::NoOuro | Keeper::Native => return None,
     };
     let mut cmd = Command::new(ouro);
     cmd.args(["self-update", "--unattended"])
@@ -311,7 +316,7 @@ pub(crate) fn line(home: &Path, launchctl: launchd::Runner<'_>) -> Option<Line> 
             SystemClock.now_ms(),
         )),
         Keeper::Held(agent) => Some(Line::green(AREA, held(&agent))),
-        Keeper::V1 | Keeper::NoOuro => None,
+        Keeper::V1 | Keeper::NoOuro | Keeper::Native => None,
     }
 }
 
@@ -477,6 +482,18 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             "a v1 job was written"
         );
         assert!(!home.red());
+    }
+
+    #[test]
+    fn either_native_ouro_is_not_sent_through_v1s_update_pass() {
+        let home = Home::new("echo wrong-pass > wrong-pass", &[v2(json!({}))]);
+        let sha = "1".repeat(40);
+        let record = format!("\x1eouro-v2-build:{sha}|{sha}|true|false|v2-2.0.1|{sha}|{sha}|\x1e");
+        std::fs::write(home.path().join(".ouro-cli/bin/ouro"), record).unwrap();
+        assert_eq!(keeper(home.path(), &[], &no_job), Keeper::Native);
+        assert_eq!(home.run(), None);
+        assert_eq!(line(home.path(), &no_job), None);
+        assert!(!home.path().join(".ouro-cli/wrong-pass").exists());
     }
 
     #[test]
