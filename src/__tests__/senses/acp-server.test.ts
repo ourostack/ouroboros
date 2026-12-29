@@ -608,7 +608,7 @@ describe("Ouro ACP server", () => {
       request.method === "permission.resolve" && request.params.requestId === "approval-2")
     expect(client.requests.at(-1)).toEqual({
       method: "permission.resolve",
-      params: { requestId: "approval-2", optionId: "cancelled" },
+      params: { requestId: "approval-2", optionId: "abandoned" },
     })
     client.emit({ event: "turn.completed", sessionKey: sessionId, turnId })
     await waitFor(messages, (message) => message.id === 2)

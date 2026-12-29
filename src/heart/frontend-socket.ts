@@ -298,7 +298,7 @@ export async function startFrontendSocketServer(options: {
 
     if (method === "turn.cancel") {
       const turnId = requiredString(params.turnId, "turnId")
-      client.writer.send(response(id, { cancelled: options.service.cancelTurn(turnId) }))
+      client.writer.send(response(id, { cancelled: options.service.cancelTurn(turnId, params.leaving === true ? "abandoned" : "cancelled") }))
       return
     }
 

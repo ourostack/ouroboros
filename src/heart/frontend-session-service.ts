@@ -11,6 +11,7 @@ import {
 import { emitNervesEvent } from "../nerves/runtime"
 import type { ShepherdSession, authorizedShepherdTargets } from "../senses/shepherd/surface"
 import type { FrontendJournalEvent } from "./frontend-journal"
+import { afterCutOff } from "./session-events"
 import { FrontendSessionConflictError, FrontendTurnConflictError } from "./frontend-turn-errors"
 export { FrontendSessionConflictError, FrontendTurnConflictError } from "./frontend-turn-errors"
 
@@ -336,7 +337,7 @@ export class FrontendSessionService {
         channel: normalized.channel,
         sessionKey: normalized.sessionKey,
         userMessage: cutOff.length
-          ? `[Ouro stopped while you were answering here, so you never finished answering this. You may already have done part of it: check before you do any of it again, and say what became of it.\n\n${cutOff.join("\n\n")}\n\nThe new message follows.]\n\n${normalized.message}`
+          ? afterCutOff(cutOff, normalized.message)
           : normalized.message,
         ...(normalized.shepherdSession ? { shepherdSession: normalized.shepherdSession } : {}),
         signal: controller.signal,
