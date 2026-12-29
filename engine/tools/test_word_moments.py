@@ -82,7 +82,7 @@ class WordMoments(unittest.TestCase):
         proposed = prepare("integrated", "4,7,17,18", wake, wake)
         for selection, arm, note in [
             ("filing", "omit:filing", " I fix repeat delays before retrying."),
-            ("protections", "omit:waiting", " I send a word before the first slow call, then updates."),
+            ("protections", "omit:waiting", " I send a word before slow work, then progress as I go."),
         ]:
             full = prepare("integrated", selection, wake, wake)
             control = prepare(arm, selection, wake, wake)
