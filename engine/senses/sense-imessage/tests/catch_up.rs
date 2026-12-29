@@ -385,6 +385,9 @@ fn refusal_partial_pages_and_duplicate_rows_hold_the_cursor_and_recover_after_re
     bb.refuse.store(true, Ordering::SeqCst);
     rig.catch_up.pass();
     rig.catch_up.pass();
+    let problem = rig.catch_up.problem().unwrap();
+    assert!(problem.contains("BlueBubbles could not return its messages"));
+    assert!(!problem.contains("cannot be reached"));
     assert_eq!(
         rig.logged("catch_up_failed"),
         1,
@@ -402,6 +405,7 @@ fn refusal_partial_pages_and_duplicate_rows_hold_the_cursor_and_recover_after_re
 
     host.down.store(true, Ordering::SeqCst);
     rig.catch_up.pass();
+    assert!(rig.catch_up.problem().is_none());
     let waiting = std::fs::read_to_string(&path).unwrap();
     rig.catch_up.pass();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), waiting);
