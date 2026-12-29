@@ -18,7 +18,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: promise-comparison-${{ github.ref }}
+  group: promise-comparison-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: false
 jobs:
   command-checks:
