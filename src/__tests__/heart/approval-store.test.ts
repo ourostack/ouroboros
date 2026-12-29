@@ -703,6 +703,15 @@ describe("approval store", () => {
     store.close()
   })
 
+  it("rejects an invalid decision without claiming or executing the proposal", () => {
+    const store = open()
+    const proposed = makeProposed(store)
+    expect(() => store.decide(decisionInput(proposed.decisionToken, { decision: "invalid" as never })))
+      .toThrowError(new ApprovalStoreError("invalid_decision"))
+    expect(store.read(UUID)?.state).toBe("proposed")
+    store.close()
+  })
+
   it("makes decide atomically expire a proposal at the time boundary", () => {
     const root = makeRoot()
     const setup = open(root)

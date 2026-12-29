@@ -849,7 +849,7 @@ export function openApprovalStore(options: ApprovalStoreOptions): ApprovalStore 
           return cas(previous, { ...previous, state: "denied", updatedAt: timestamp() })
         }
         if (input.decision === "abandon") {
-          return cas(previous, { ...previous, state: "abandoned_before_attempt", reason: "frontend connection ended", updatedAt: timestamp() })
+          return cas(previous, { ...previous, state: "abandoned_before_attempt", reason: "frontend approval interrupted", updatedAt: timestamp() })
         }
         if (input.decision !== "approve") fail("invalid_decision")
         if (!isNonEmpty(input.ownerId)) fail("invalid_owner")
