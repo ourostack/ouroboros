@@ -14,6 +14,23 @@ fn manager(dir: &Path) -> JobManager {
     )
 }
 
+fn fixture_sql(path: &Path, sql: &str) -> String {
+    // Keep the copied parent fixture independent of new Rust dependencies or store internals.
+    let result = Command::new("/usr/bin/sqlite3")
+        .args(["-batch", "-bail"])
+        .arg(path)
+        .arg(sql)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "fixture SQL failed: {}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr),
+    );
+    String::from_utf8(result.stdout).unwrap()
+}
+
 fn helper(dir: &Path, mode: &str, zone: &str, locale: &str) {
     let result = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -96,24 +113,22 @@ fn identity_fixture() {
                 .output()
                 .unwrap();
             let legacy = parse_ps(&String::from_utf8_lossy(&ps.stdout)).unwrap();
-            jobs.store()
-                .transaction(|tx| {
-                    // This fixture also compiles/runs against the unmodified parent baseline.
-                    let has_native: bool = tx.conn().query_row(
-                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='start_unix_us')",
-                        [],
-                        |r| r.get(0),
-                    )?;
-                    if has_native {
-                        tx.conn().execute("UPDATE jobs SET start_unix_us=NULL", [])?;
-                    }
-                    tx.conn().execute(
-                        "UPDATE jobs SET start_time_ns=?1",
-                        [legacy.start_token & i64::MAX as u64],
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
+            let has_native = fixture_sql(
+                jobs.store().path(),
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='start_unix_us')",
+            );
+            let native = match has_native.trim() {
+                "1" => "start_unix_us=NULL, ",
+                "0" => "",
+                other => panic!("unexpected fixture schema result: {other}"),
+            };
+            fixture_sql(
+                jobs.store().path(),
+                &format!(
+                    "UPDATE jobs SET {native}start_time_ns={}",
+                    legacy.start_token & i64::MAX as u64,
+                ),
+            );
         }
         std::fs::write(dir.join("job-id"), id).unwrap();
         wait_until(|| {
@@ -185,12 +200,10 @@ fn legacy_job_rejects_another_process_and_missing_process() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    jobs.store()
-        .transaction(|tx| {
-            tx.conn().execute("UPDATE jobs SET pid=?1", [other.id()])?;
-            Ok(())
-        })
-        .unwrap();
+    fixture_sql(
+        jobs.store().path(),
+        &format!("UPDATE jobs SET pid={}", other.id()),
+    );
     helper(dir.path(), "dead", "Asia/Tokyo", "fr_FR.UTF-8");
     assert!(
         other.try_wait().unwrap().is_none(),
