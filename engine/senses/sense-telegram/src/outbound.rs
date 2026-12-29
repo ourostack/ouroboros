@@ -661,7 +661,7 @@ impl SenseHandler for TelegramHandler {
         }
         let opens_new = matches!(p.kind, OutboundKind::Message | OutboundKind::StreamStart);
         if opens_new && self.paused.load(Ordering::SeqCst) {
-            return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+            return Err(RpcError::paused("sense is paused"));
         }
         match p.kind {
             OutboundKind::Message => self.send_message(&p),
