@@ -758,6 +758,11 @@ pub fn run_habit_now_on_daemon(
     let rec = arc
         .get_record(KIND_HABITS, habit_id)?
         .ok_or_else(|| DaemonError::InvalidActionInput(format!("habit `{habit_id}` not found")))?;
+    if extract_habit_status(&rec.body) == "cancelled" {
+        return Err(DaemonError::InvalidActionInput(format!(
+            "habit `{habit_id}` is cancelled and cannot be run; create a new habit instead"
+        )));
+    }
     let trust = resolve_habit_trust(&rec.body)
         .map_err(|e| DaemonError::InvalidActionInput(format!("habit `{habit_id}`: {e}")))?;
 

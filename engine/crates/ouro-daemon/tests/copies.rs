@@ -715,6 +715,76 @@ fn pausing_a_habit_on_one_copy_pauses_all_live_copies_before_their_next_run() {
 
 #[cfg(unix)]
 #[test]
+fn cancelling_a_habit_on_one_copy_cancels_all_live_copies() {
+    let w = World::new();
+    let first = w.start("mini");
+    let second = w.start("studio");
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+
+    w.clock.advance(60 * MINUTE);
+    second.copies.beat();
+    first.copies.beat();
+    let daemon = Arc::clone(&first.daemon);
+    let cancel = std::thread::spawn(move || {
+        tool_by(
+            &daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": "cancelled"}),
+        )
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while !cancel.is_finished() {
+        assert!(
+            std::time::Instant::now() < until,
+            "habit cancellation did not reach both copies"
+        );
+        first.copies.make_calls();
+        second.copies.make_calls();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let result = cancel.join().unwrap().unwrap();
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(result["also_on"], json!(["studio"]));
+    for copy in up {
+        let habit = copy
+            .store
+            .get_record(ouro_arc::KIND_HABITS, "pulse")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            extract_habit_status(&habit.body),
+            "cancelled",
+            "{}",
+            copy.machine
+        );
+    }
+
+    let resume = tool_by(
+        &first.daemon,
+        "tune_habit",
+        &json!({"id": "pulse", "status": "active"}),
+    )
+    .unwrap_err();
+    assert!(
+        resume.contains("cancelled and cannot be resumed"),
+        "{resume}"
+    );
+    let run = tool_by(&first.daemon, "run_habit_now", &json!({"id": "pulse"})).unwrap_err();
+    assert!(run.contains("cancelled and cannot be run"), "{run}");
+
+    w.pass(2 * 60 * MINUTE, &up);
+    for copy in up {
+        assert!(
+            copy.store.latest_habit_receipt("pulse").unwrap().is_none(),
+            "{} started the cancelled habit again",
+            copy.machine
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn concurrent_habit_status_changes_converge_on_both_copies() {
     let w = World::new();
     let first = w.start("mini");

@@ -997,8 +997,10 @@ impl ScheduleTools {
                         "`after_activity` `{v}` isn't a duration; use one like `10m` or `1h`"
                     ));
                 }
-                "status" if v != "active" && v != "paused" => {
-                    return Err(format!("`status` is `active` or `paused`, not `{v}`"));
+                "status" if v != "active" && v != "paused" && v != "cancelled" => {
+                    return Err(format!(
+                        "`status` is `active`, `paused` or `cancelled`, not `{v}`"
+                    ));
                 }
                 "machine" if !v.is_empty() => {
                     let known = self.machines();
@@ -1047,6 +1049,24 @@ impl ScheduleTools {
             .map(|(_, status)| status.clone());
         let mut status_revision_to_send = None;
         if requested_status.is_some() {
+            let synced = sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
+            if synced.inserted + synced.updated > 0
+                && let Some(hook) = &self.on_arc_write
+            {
+                hook();
+            }
+            let current_status = self
+                .store
+                .get_record(KIND_HABITS, id)
+                .map_err(|e| e.to_string())?
+                .as_ref()
+                .map(|rec| extract_habit_status(&rec.body).to_string())
+                .unwrap_or_else(|| "active".into());
+            if current_status == "cancelled" && requested_status.as_deref() != Some("cancelled") {
+                return Err(format!(
+                    "habit `{id}` is cancelled and cannot be resumed; create a new habit instead"
+                ));
+            }
             let current_revision = habit_status_revision(&text);
             if current_revision.is_some_and(|revision| status_revision_parts(revision).is_none()) {
                 return Err(format!(
@@ -1084,6 +1104,10 @@ impl ScheduleTools {
                         })?;
                     let due = self.store.habit_due(&rec, now_ms);
                     let next = match (extract_habit_status(&rec.body), due.next_ms) {
+                        ("cancelled", _) => {
+                            "cancelled: it will not run again; create a new habit to replace it"
+                                .into()
+                        }
                         ("paused", _) => {
                             "paused: it runs only with run_habit_now until you set status active"
                                 .into()
@@ -1131,6 +1155,9 @@ impl ScheduleTools {
         let due = self.store.habit_due(&rec, now_ms);
         let status = extract_habit_status(&rec.body);
         let next = match (extract_habit_status(&rec.body), due.next_ms) {
+            ("cancelled", _) => {
+                "cancelled: it will not run again; create a new habit to replace it".into()
+            }
             ("paused", _) => {
                 "paused: it runs only with run_habit_now until you set status active".into()
             }
@@ -1246,6 +1273,11 @@ impl ScheduleTools {
         {
             let habit_trust =
                 resolve_habit_trust(&rec.body).map_err(|e| format!("habit `{id}`: {e}"))?;
+            if extract_habit_status(&rec.body) == "cancelled" {
+                return Err(format!(
+                    "habit `{id}` is cancelled and cannot be run; create a new habit instead"
+                ));
+            }
             if habit_trust > ctx.trust {
                 return Err(format!(
                     "habit `{id}` runs with {} trust, more than this {}-trust turn has, so it can't \
@@ -1361,7 +1393,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause and resume it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. A status change also reaches every connected copy and names any copy that could not confirm it. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause or resume it, permanently cancel it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. A status change also reaches every connected copy and names any copy that could not confirm it. A cancelled habit cannot be resumed; create a new habit to replace it. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -1369,7 +1401,7 @@ impl ToolExecutor for ScheduleTools {
                         "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
                         "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). `none` drops it."},
                         "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you in a chat (`10m`; MCP and CLI sessions don't count), at most once per conversation. `none` drops it."},
-                        "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops it until you set `active` again."},
+                        "status": {"type": "string", "enum": ["active", "paused", "cancelled"], "description": "`paused` stops it until you set `active` again; `cancelled` permanently stops it."},
                         "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. `none` lets any copy run it."}
                     }
                 }),
