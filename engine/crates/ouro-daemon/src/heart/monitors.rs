@@ -471,6 +471,18 @@ pub(super) fn start_afresh(
         if let Some(wake) = watch.wake.as_mut() {
             wake.last = false;
         }
+        // One started since and never saved is the old copy, and what it printed is still to read.
+        let mut next = id_after(id, &watch.job_id);
+        while jobs
+            .store()
+            .get_job(&next)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            watch.job_id = next;
+            watch.offset = 0;
+            next = id_after(id, &watch.job_id);
+        }
         // The old script's losses say nothing about the new one.
         watch.relaunches = 0;
         watch.running_since_ms = None;

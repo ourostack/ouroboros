@@ -3002,7 +3002,14 @@ fn after_a_crash(w: World) -> World {
 #[cfg(unix)]
 #[test]
 fn a_command_started_by_a_daemon_that_ended_before_saving_so_is_the_only_copy() {
-    for next in ["watching", "asked", "expired", "paused", "cancelled"] {
+    for next in [
+        "watching",
+        "asked",
+        "restarted",
+        "expired",
+        "paused",
+        "cancelled",
+    ] {
         let w = world();
         let input = json!({"wake_on": "line", "match": "^READY", "max_wakes": 5});
         let id = w
@@ -3037,6 +3044,16 @@ fn a_command_started_by_a_daemon_that_ended_before_saving_so_is_the_only_copy() 
         let w = after_a_crash(w);
         match next {
             "paused" => drop(w.tune(&id, "paused")),
+            "restarted" => {
+                // It had ended by itself, still unsaved, when the agent asked for a fresh start.
+                let jobs = w.daemon.job_manager().unwrap();
+                let ended = jobs.kill(&started.job_id).unwrap();
+                w.arc()
+                    .set_job_status(&ended.job_id, ended.generation, JobStatus::Exited, Some(0))
+                    .unwrap();
+                let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+                assert!(!failed, "{reply}");
+            }
             "cancelled" => drop(w.call("cancel_scheduled_task", json!({"id": id}))),
             _ => {}
         }
@@ -3044,7 +3061,13 @@ fn a_command_started_by_a_daemon_that_ended_before_saving_so_is_the_only_copy() 
         w.scheduler.tick();
         let running = w.arc().list_jobs(Some(JobStatus::Running)).unwrap();
         let running: Vec<_> = running.iter().map(|job| &job.job_id).collect();
-        if matches!(next, "watching" | "asked") {
+        if next == "restarted" {
+            w.wait_output(&id, "started");
+            assert_eq!(running, [&w.record(&id).job_id]);
+            assert_ne!(w.record(&id).job_id, started.job_id);
+            w.call("cancel_scheduled_task", json!({"id": id}));
+            w.scheduler.tick();
+        } else if matches!(next, "watching" | "asked") {
             assert_eq!(running, [&started.job_id], "{next}");
             assert_eq!(w.record(&id).job_id, started.job_id, "{next}");
             assert_eq!(w.record(&id).relaunches, u32::from(next == "watching"));
@@ -3055,7 +3078,8 @@ fn a_command_started_by_a_daemon_that_ended_before_saving_so_is_the_only_copy() 
         }
         assert!(wait_for(|| !ouro_sandbox::is_alive(started.pid)), "{next}");
         let starts = std::fs::read_to_string(w.root.join("starts")).unwrap();
-        assert_eq!(starts, "up\nup\n", "{next}");
+        let runs = if next == "restarted" { 3 } else { 2 };
+        assert_eq!(starts, "up\n".repeat(runs), "{next}");
     }
 }
 
@@ -3096,6 +3120,14 @@ fn a_watch_paused_after_an_unsaved_start_runs_one_copy_when_resumed() {
 #[cfg(unix)]
 #[test]
 fn a_kill_the_daemon_did_not_live_to_finish_is_finished_by_the_next_one() {
+    // The next daemon finishes it as it starts, and so does a scan whose watch still wants it gone.
+    for restarted in [true, false] {
+        finishes_a_kill(restarted);
+    }
+}
+
+#[cfg(unix)]
+fn finishes_a_kill(restarted: bool) {
     let w = world();
     let id = w
         .monitor("echo started; sleep 60", json!({"wake_on": "exit"}))
@@ -3114,9 +3146,15 @@ fn a_kill_the_daemon_did_not_live_to_finish_is_finished_by_the_next_one() {
         .unwrap();
     assert!(ouro_sandbox::is_alive(old.pid));
 
-    let w = after_a_crash(w);
-    assert!(wait_for(|| !ouro_sandbox::is_alive(old.pid)));
+    let w = if restarted {
+        let w = after_a_crash(w);
+        assert!(wait_for(|| !ouro_sandbox::is_alive(old.pid)));
+        w
+    } else {
+        w
+    };
     w.scheduler.tick();
+    assert!(wait_for(|| !ouro_sandbox::is_alive(old.pid)));
     w.wait_output(&id, "started");
     assert_ne!(w.job(&id).pid, old.pid);
     w.call("cancel_scheduled_task", json!({"id": id}));
