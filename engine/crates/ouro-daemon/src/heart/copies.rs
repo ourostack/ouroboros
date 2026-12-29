@@ -390,12 +390,6 @@ impl Peer {
             && now - self.note.at_ms < FRESH_ABSENCE
     }
 
-    /// Whether it is on the work `key`, and that hasn't stood still for long.
-    fn is_on(&self, key: &str, now: u64) -> bool {
-        let trail = self.trails.get(key);
-        trail.is_some_and(|t| now.saturating_sub(t.grew_ms.max(t.until_ms)) < SILENT)
-    }
-
     /// How long the run it has under way in `chat` has stood still, if it has one.
     fn still(&self, chat: &str, now: u64) -> Option<u64> {
         let turns = self.note.turns.iter();
@@ -681,6 +675,7 @@ impl Place {
 }
 
 pub struct Copies {
+    started_ms: u64,
     place: Place,
     store: ArcStore,
     clock: Arc<dyn Clock>,
@@ -906,6 +901,7 @@ impl Copies {
             ..State::default()
         };
         Self {
+            started_ms: clock.now_ms(),
             place,
             store,
             clock,
@@ -2339,19 +2335,18 @@ impl OtherCopies for Copies {
         }
     }
 
-    fn line(&self, key: &str, ours: bool) -> Say {
+    fn line(&self, key: &str, handed_ms: u64) -> Say {
         let now = self.clock.now_ms();
         let state = lock(&self.state);
-        if state.any_says(key, |t| t.state == "done") {
+        if state.any_says(key, |t| t.state == "done" || t.went_out == Some(true)) {
             return Say::Done;
         }
-        // Only its own machine gives way to one still on it, or two could wait for each other.
-        let taken_over = ours
-            && state
-                .peers
-                .values()
-                .any(|p| p.alive(now) && p.is_on(key, now));
-        if !taken_over && !state.unsure(now) {
+        // Another copy takes a line only from a machine that stopped or went quiet.
+        let old = handed_ms < self.started_ms || now.saturating_sub(handed_ms) >= SILENT;
+        // A machine that was alone when it fell asleep may have company since.
+        let stale = now.saturating_sub(state.read_ms) >= SILENT
+            && (state.blind_since).is_none_or(|since| now.saturating_sub(since) < SETTLE);
+        if !old || now >= state.settle_until && !stale {
             return Say::Act;
         }
         drop(state);

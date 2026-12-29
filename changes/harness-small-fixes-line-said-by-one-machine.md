@@ -1,1 +1,1 @@
-- With one agent on two machines, a line that another conversation handed to a chat is sent once. Before, it could be sent twice: the first machine went quiet before it sent the line, the second sent it, and the first sent it again when it came back.
+- When one agent runs on two machines whose databases started as copies, a line that another conversation or a reminder handed to a chat no longer goes out from both. Before, if the first machine slept or was off for a few minutes, the second sent the line and the first sent it again when it came back.

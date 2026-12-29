@@ -5,6 +5,7 @@
 //! "One answer per message").
 
 use crate::copy_repos::{git, init_bundle, init_remote};
+use ouro_arc::ReminderRelay;
 #[cfg(unix)]
 use ouro_arc::extract_habit_status;
 use ouro_arc::{ArcStore, ScheduledTask};
@@ -4924,19 +4925,29 @@ fn a_chat_turn_cut_off_by_a_move_is_answered_on_the_machine_its_sense_moved_to()
     hangs.store(false, SeqCst);
 }
 
-/// The first machine is busy in Teams when another session hands that chat a line, `quiet` after
-/// its last note. Its database is then copied.
-fn copied_with_a_line_handed(quiet: u64) -> (World, Copy, Chatting, Arc<AtomicBool>) {
-    let (w, first, teams, hangs) = copied_with_teams_up(false);
-    w.clock.advance(quiet);
+fn hand_a_line(copy: &Copy) {
     let handed = Handed {
-        from: "cli:here",
+        from: "scheduled:trip on another machine",
         text: "Your train leaves at nine.",
         in_reply_to: None,
         key: "line-1",
     };
-    let relayed = first.host.relay("teams", "a:chat", &handed, Trust::Family);
+    let relayed = (copy.host).relay("teams", "a:chat", &handed, Trust::Family);
     assert_eq!(relayed, Ok(Relayed::Handed));
+}
+
+/// What `copy` tells the reminder's own machine of the line.
+fn told_of_the_line(copy: &Copy) -> Option<ReminderRelay> {
+    let handoffs = copy.store.reminder_handoffs("forwarded:line-1");
+    handoffs.unwrap().outcome
+}
+
+/// The first machine is busy in Teams when a reminder hands that chat a line, `quiet` after its
+/// last note. Its database is then copied.
+fn copied_with_a_line_handed(quiet: u64) -> (World, Copy, Chatting, Arc<AtomicBool>) {
+    let (w, first, teams, hangs) = copied_with_teams_up(false);
+    w.clock.advance(quiet);
+    hand_a_line(&first);
     w.copy_database();
     (w, first, teams, hangs)
 }
@@ -4960,6 +4971,7 @@ fn line_whose_machine_restarts(quiet: u64, away: u64) -> (usize, usize) {
     let first = w.start("mini");
     let back = w.teams_on(&first);
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!(told_of_the_line(&first), Some(ReminderRelay::Delivered));
     (lines(&back), lines(&there))
 }
 
@@ -4982,9 +4994,52 @@ fn a_handed_line_the_other_machine_sent_is_not_sent_again_when_its_own_wakes() {
     let there = w.teams_on(&second);
     w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
     assert_eq!(lines(&there), 1, "the other machine took it over");
+    // Its turn ends before it has heard of the other machine.
     hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(lines(&teams), 0);
     w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
     assert_eq!((lines(&teams), lines(&there)), (0, 1));
+}
+
+#[test]
+fn a_line_the_other_machine_left_out_is_not_sent_and_not_called_delivered() {
+    let (w, first, teams, _hangs) = copied_with_a_line_handed(0);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    drop(first);
+    let second = w.start("studio");
+    let turns = second.store.recent_turns(0, 10).unwrap();
+    let line = turns.iter().find(|t| t.key.ends_with("line-1")).unwrap();
+    second.store.complete_turn(&line.key).unwrap();
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    let first = w.start("mini");
+    let back = w.teams_on(&first);
+    w.pass_for_chats_while_busy(5 * MINUTE, &[&first, &second]);
+    assert_eq!(lines(&back), 0);
+    assert_eq!(told_of_the_line(&first), Some(ReminderRelay::Unconfirmed));
+}
+
+#[test]
+fn a_line_handed_over_just_after_a_restart_goes_out_at_once() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(5 * MINUTE, &[&first, &second]);
+    drop(first);
+    let first = w.start("mini");
+    let teams = w.teams_on(&first);
+    first.copies.beat();
+    let hangs = w.hang_next();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    hand_a_line(&first);
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(lines(&teams), 1);
 }
 
 #[test]

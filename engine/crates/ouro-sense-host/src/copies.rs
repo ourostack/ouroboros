@@ -66,10 +66,10 @@ pub trait Copies: Send + Sync {
     /// The work `key` waits here for a place, so any copy with room may do it. Called with the
     /// host's chats locked, so it must not call the host.
     fn let_go(&self, _key: &str) {}
-    /// Whether the line `key`, which another session handed to a chat, still goes out from here:
-    /// `Done` once another copy settled it, `Wait` while one may have and this one can't know yet.
-    /// A line that is `ours` came in here, so it also waits for a copy that took it over.
-    fn line(&self, _key: &str, _ours: bool) -> Say {
+    /// Whether the line `key`, which another session handed to a chat at `handed_ms`, still goes
+    /// out from here: `Done` once another copy settled it (sent, if [`Self::given`] says so too),
+    /// `Wait` while one may have and this one can't know yet.
+    fn line(&self, _key: &str, _handed_ms: u64) -> Say {
         Say::Act
     }
     /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
