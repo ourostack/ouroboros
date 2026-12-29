@@ -237,12 +237,14 @@ fn failure(error: &ModelError) -> &'static str {
         ModelError::QuotaExhausted(_) => "quota exhausted",
         ModelError::Refused(_) => "model refusal",
         ModelError::SignInRefused { .. } => "sign-in refused",
-        ModelError::SignInMissing { .. } => "sign-in missing",
         ModelError::InvalidRequest(_) => "invalid request",
         ModelError::UnsupportedModel(_) => "unsupported model",
         ModelError::ContextOverflow(_) => "context overflow",
         ModelError::Invalid(_) => "invalid response",
         ModelError::Cancelled => "cancelled",
+        // This also compiles against the older engine "before" plays, which has fewer variants.
+        #[allow(unreachable_patterns)]
+        _ => "other model error",
     }
 }
 
