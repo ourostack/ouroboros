@@ -1076,14 +1076,19 @@ pub(crate) struct InTurn<'a> {
     redactor: &'a SecretRedactor,
     key: (PathBuf, String),
     trust: Trust,
+    /// Whether it hears what the job whose session it runs in is told. A turn that has a message
+    /// of that job's back doesn't do the job, so those words stay for the turn that does.
+    does_job: bool,
 }
 
 impl<'a> InTurn<'a> {
+    /// `turn` is the key of the turn, when it has one.
     pub(crate) fn begin(
         arc: &'a ArcStore,
         redactor: &'a SecretRedactor,
         session: &str,
         trust: Trust,
+        turn: Option<&str>,
     ) -> Self {
         let key = turn_key(arc, session);
         running_turns().insert(key.clone(), trust);
@@ -1092,12 +1097,19 @@ impl<'a> InTurn<'a> {
             redactor,
             key,
             trust,
+            does_job: turn.and_then(crate::hands::held::task_of).is_none(),
         }
+    }
+
+    /// The job whose own turn this is.
+    fn job(&self) -> Option<&str> {
+        let own = self.key.1.strip_prefix("scheduled:");
+        own.filter(|_| self.does_job)
     }
 
     /// The news held for this turn that `history` doesn't show yet, to call at each step.
     pub(crate) fn news(&self, history: &[Message]) -> Vec<String> {
-        let news = news(self.arc, &self.key.1, self.trust, history);
+        let news = news(self.arc, &self.key.1, self.job(), self.trust, history);
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
@@ -1105,7 +1117,7 @@ impl<'a> InTurn<'a> {
     /// the rest is told by the next scan.
     pub(crate) fn end(self, history: &[Message], finished: bool) {
         if finished {
-            settle(self.arc, &self.key.1, self.trust, history);
+            settle(self.arc, &self.key.1, self.job(), self.trust, history);
         }
     }
 }
@@ -1117,10 +1129,16 @@ impl Drop for InTurn<'_> {
 }
 
 /// What a running turn in `session` hasn't read yet: the news of the jobs its chat handed off,
-/// the questions that wait for an answer from there, and what its own job has been told.
-fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec<String> {
+/// the questions that wait for an answer from there, and what `own`, its own job, has been told.
+fn news(
+    arc: &ArcStore,
+    session: &str,
+    own: Option<&str>,
+    trust: Trust,
+    history: &[Message],
+) -> Vec<String> {
     let mut news = Vec::new();
-    if let Some(id) = session.strip_prefix("scheduled:")
+    if let Some(id) = own
         && let Some(job) = of(arc, id)
     {
         let task = arc.get_scheduled_task(id).ok().flatten();
@@ -1158,9 +1176,9 @@ fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec
 }
 
 /// Marks what the model of a turn that finished in `session` answered after as told.
-fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
+fn settle(arc: &ArcStore, session: &str, own: Option<&str>, trust: Trust, history: &[Message]) {
     // Unsaved, it is told again: twice rather than never.
-    if let Some(id) = session.strip_prefix("scheduled:")
+    if let Some(id) = own
         && of(arc, id).is_some_and(|job| !job.said.is_empty())
     {
         let _ = update(arc, id, |job, _| {
