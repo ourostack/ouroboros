@@ -3,12 +3,12 @@
 //! model has answered a test request on each lane it moves.
 
 use crate::credentials::CredentialManager;
-use crate::providers::{self, ProviderOffer};
+use crate::providers::{self, ProviderOffer, Silence};
 use ouro_core::Clock;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_mind::{AgentConfig, Bundle, LaneName};
-use ouro_providers::{BuildContext, HttpTransport};
+use ouro_providers::{BuildContext, HttpTransport, Sleeper};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -187,7 +187,11 @@ pub enum SwitchError {
     /// The agent has no stored credential for the provider, so nothing was asked.
     NoCredential { provider: String },
     /// The new model didn't answer the test request for `lane`: the provider's error.
-    TestFailed { lane: LaneName, error: String },
+    TestFailed {
+        lane: LaneName,
+        error: String,
+        cause: Silence,
+    },
     /// `agent.json` changed while the test ran, so it was left as it is now.
     ChangedMeanwhile,
     /// Writing `agent.json`, or reading it back, failed.
@@ -208,7 +212,7 @@ impl std::fmt::Display for SwitchError {
             Self::NoCredential { provider } => {
                 write!(f, "the agent has no stored `{provider}` credential")
             }
-            Self::TestFailed { lane, error } => write!(
+            Self::TestFailed { lane, error, .. } => write!(
                 f,
                 "it didn't answer the `{}` lane's test request: {error}",
                 lane.as_str()
@@ -221,7 +225,7 @@ impl std::fmt::Display for SwitchError {
 
 /// Puts `switch.lanes` on the new model: refuses a model the provider's live listing doesn't
 /// have (a listing it can't read doesn't stop the test), asks the new model a test request with
-/// each lane's own effort and thinking, and only when every lane's request is answered writes
+/// each lane's own effort and thinking, waiting out a busy provider, and only when every lane's request is answered writes
 /// those lanes' `provider` and `model` into `agent.json`, leaving every other byte as it was.
 /// Nothing is written on any failure.
 #[allow(clippy::too_many_arguments)]
@@ -232,6 +236,7 @@ pub fn switch_lanes(
     creds: &Arc<CredentialManager>,
     transport: Arc<dyn HttpTransport>,
     clock: Arc<dyn Clock>,
+    sleeper: Arc<dyn Sleeper>,
     redactor: &SecretRedactor,
     sink: &dyn TelemetrySink,
 ) -> Result<Vec<Moved>, SwitchError> {
@@ -271,6 +276,7 @@ pub fn switch_lanes(
             &switch.model,
             creds,
             &ctx,
+            Arc::clone(&sleeper),
             redactor,
         )?;
         moved.push(Moved {

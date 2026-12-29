@@ -887,6 +887,15 @@ fn code_and_fix(error: &SwitchError, root: &Path, asked: &Switch) -> (&'static s
                 ),
             )
         }
+        SwitchError::TestFailed {
+            cause: Silence::Busy,
+            ..
+        } => (
+            "model_test_failed",
+            format!(
+                "wait a few minutes and run the same command again, or pick another from `{TOOL_NAME} models --bundle {bundle}`"
+            ),
+        ),
         SwitchError::TestFailed { .. } => (
             "model_test_failed",
             format!(
@@ -995,6 +1004,25 @@ mod tests {
             assert!(fix.contains(&format!("--provider {provider} --credential-stdin`")));
         }
         assert!(fix("openai").starts_with("pipe its credential into"));
+    }
+
+    #[test]
+    fn a_busy_provider_is_waited_for_and_any_other_error_is_mended() {
+        let fix = |cause| {
+            let asked = Switch {
+                lanes: LANES.to_vec(),
+                provider: "minimax".into(),
+                model: "m".into(),
+            };
+            let error = SwitchError::TestFailed {
+                lane: LaneName::Inner,
+                error: "x".into(),
+                cause,
+            };
+            code_and_fix(&error, Path::new("/x.ouro"), &asked).1
+        };
+        assert!(fix(Silence::Busy).starts_with("wait a few minutes"));
+        assert!(fix(Silence::Refused).contains("fix what it names"));
     }
 
     #[test]
