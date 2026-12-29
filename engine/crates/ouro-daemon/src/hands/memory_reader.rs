@@ -30,7 +30,11 @@ const REST: u32 = 5;
 /// whole.
 const MOST_TO_READ: usize = 120_000;
 
-const TASK: &str = "Reply with only a JSON array of the numbers you pick, best first.";
+/// Starts the line with the model's picks, so no other list in its answer is taken for them.
+const MARK: &str = "PICKS";
+
+const TASK: &str = "End your reply with one line that has the numbers you pick, best first, like \
+     this: PICKS [number, number]. If none matters, end it with PICKS [].";
 
 fn warns(hit: &MemoryHit) -> bool {
     hit.found_as == Some(FoundAs::Warning)
@@ -63,8 +67,9 @@ fn line(hit: &MemoryHit) -> String {
     line.replace('\n', " ").replace("</lines>", " ")
 }
 
-/// Which of `lines` the model reads, in their order: all that fit. When some don't, every warning
-/// is among those that do, then as many with every word as close ones.
+/// Which of `lines` the model reads, in their order: all that fit. When some don't, warnings have
+/// up to half the room, the rest goes to as many with every word as close ones, and warnings get
+/// what those leave.
 fn to_read(hits: &[MemoryHit], lines: &[String]) -> Vec<usize> {
     let of = |found_as| (0..hits.len()).filter(move |at| hits[*at].found_as == found_as);
     let (mut exact, mut close) = (of(None), of(Some(FoundAs::Close)));
@@ -72,14 +77,20 @@ fn to_read(hits: &[MemoryHit], lines: &[String]) -> Vec<usize> {
         let pair = [exact.next(), close.next()];
         pair.iter().any(Option::is_some).then_some(pair)
     });
-    let order = of(Some(FoundAs::Warning)).chain(turns.flatten().flatten());
-    let mut bytes = 0;
-    let mut read: Vec<usize> = order
-        .take_while(|at| {
+    let fitting = |order: &mut dyn Iterator<Item = usize>, room: usize| -> Vec<usize> {
+        let mut bytes = 0;
+        let fits = |at: &usize| {
             bytes += lines[*at].len();
-            bytes <= MOST_TO_READ
-        })
-        .collect();
+            bytes <= room
+        };
+        order.take_while(fits).collect()
+    };
+    let warnings: Vec<usize> = of(Some(FoundAs::Warning)).collect();
+    let first = fitting(&mut warnings.iter().copied(), MOST_TO_READ / 2).len();
+    let mut order = (warnings[..first].iter().copied())
+        .chain(turns.flatten().flatten())
+        .chain(warnings[first..].iter().copied());
+    let mut read = fitting(&mut order, MOST_TO_READ);
     read.sort_unstable();
     read
 }
@@ -110,11 +121,10 @@ fn prompt(asked: &str, hits: &[MemoryHit], most: usize, now_ms: u64) -> (String,
     (text, read)
 }
 
-/// The lines an answer names, best first and each once, or `None` when it names none that exist.
-/// Some models think aloud first or correct themselves, so its last list with a line to itself is
-/// the answer, even when that is empty. Without one it is the last list in a sentence, a longer
-/// one before a single number, which may be an aside. Numbers in no list count only when the
-/// answer is nothing else: in "1. line 45" or "the 3 dangers are" some aren't lines.
+/// The lines an answer picks, best first and each once, or `None` when it picks none that exist.
+/// Some models think aloud or correct themselves, so the picks are its last marked list, even when
+/// that is empty. An unmarked list counts only when the answer is nothing else: with words around
+/// it, it may be what the model left out.
 fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
     let numbers = |text: &str| -> Option<Vec<usize>> {
         let only = |c: char| c.is_ascii_digit() || c.is_whitespace() || ",\"'".contains(c);
@@ -124,28 +134,19 @@ fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
             .all(only)
             .then(|| digits.map(|n| n.parse().unwrap_or(0)).collect())
     };
-    let (mut alone, mut said) = (None, Vec::new());
-    for (at, _) in answer.match_indices('[') {
-        let (before, rest) = (&answer[..at], &answer[at + 1..]);
-        let Some((list, after)) = rest.split_once(']') else {
-            break;
-        };
-        let Some(list) = numbers(list) else {
-            continue;
-        };
-        let blank = |text: Option<&str>| text.is_none_or(|text| text.trim().is_empty());
-        if blank(before.rsplit('\n').next()) && blank(after.split('\n').next()) {
-            alone = Some(list);
-        } else if !list.is_empty() {
-            said.push(list);
+    let marked = answer.rmatch_indices(MARK).find_map(|(at, _)| {
+        let after = answer[at + MARK.len()..].trim_start_matches([' ', ':', '*', '`', '\n']);
+        numbers(after.strip_prefix('[')?.split_once(']')?.0)
+    });
+    let unmarked = || {
+        let all = answer.trim_matches(|c: char| c == '`' || c.is_whitespace());
+        let all = all.strip_prefix("json").unwrap_or(all).trim();
+        match all.strip_prefix('[').and_then(|all| all.strip_suffix(']')) {
+            Some(list) => numbers(list),
+            None => numbers(all).filter(|list| !list.is_empty()),
         }
-    }
-    let in_words = || {
-        let longer = said.iter().rfind(|list| list.len() > 1);
-        longer.or(said.last()).cloned()
     };
-    let bare = || numbers(answer).filter(|list| !list.is_empty());
-    let list = alone.or_else(in_words).or_else(bare)?;
+    let list = marked.or_else(unmarked)?;
     let mut picked = Vec::new();
     for at in &list {
         if (1..=count).contains(at) && !picked.contains(&(at - 1)) {
@@ -160,7 +161,8 @@ fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
 pub enum Chosen {
     /// The model, by reading.
     ByReading,
-    /// The model read them and said none matters, so they are in the word search's order.
+    /// The model read them and said none matters: the newest entry with every word comes first, then
+    /// warnings, then the rest in the word search's order.
     NoneMatters,
     /// Nobody: all that was found fits.
     AllFit,
@@ -168,11 +170,12 @@ pub enum Chosen {
     OnePlace,
 }
 
-/// The hits to show, and who chose them.
+/// The hits to show, who chose them, and whether warnings were found and none of them is shown.
 #[derive(Debug)]
 pub struct Picked {
     pub hits: Vec<MemoryHit>,
     pub chosen: Chosen,
+    pub warnings_left_out: bool,
 }
 
 /// The agent's own model, as a reader of memories.
@@ -213,7 +216,8 @@ impl MemoryReader {
 
     /// Asks the model which hits matter to `asked`, as many as `options` allows, waiting `limit` at
     /// most, or says why it couldn't. The newest entry that has every word asked for always keeps
-    /// a place. Places the model leaves empty go first to warnings, until they have the third the
+    /// a place, and a warning the model picked loses its own to it only when every pick is one.
+    /// Places the model leaves empty go first to warnings, until they have the third the
     /// word search gives them, then to the next hits in the order they came. No model is asked
     /// when that leaves it nothing to choose.
     pub fn pick(
@@ -225,16 +229,22 @@ impl MemoryReader {
         cancel: &CancelToken,
     ) -> Result<Picked, String> {
         let most = options.limit;
-        let Candidates { mut hits, newest } = found;
+        let Candidates {
+            mut hits, newest, ..
+        } = found;
+        let warned = hits.iter().any(warns);
+        let picked = |hits: Vec<MemoryHit>, chosen| Picked {
+            warnings_left_out: warned && !hits.iter().any(warns),
+            hits,
+            chosen,
+        };
         if hits.len() <= most {
-            let chosen = Chosen::AllFit;
-            return Ok(Picked { hits, chosen });
+            return Ok(picked(hits, Chosen::AllFit));
         }
         if let Some(newest) = newest.filter(|_| most <= 1) {
             hits.swap(0, newest);
             hits.truncate(most);
-            let chosen = Chosen::OnePlace;
-            return Ok(Picked { hits, chosen });
+            return Ok(picked(hits, Chosen::OnePlace));
         }
         let (text, read) = prompt(asked, &hits, most, options.now_ms);
         let named = self.read(text, read.len(), options.now_ms, limit, cancel)?;
@@ -246,7 +256,10 @@ impl MemoryReader {
         let mut order: Vec<usize> = named.into_iter().map(|n| read[n]).collect();
         order.truncate(most);
         if let Some(newest) = newest.filter(|at| !order.contains(at)) {
-            order.truncate(most.saturating_sub(1));
+            if order.len() >= most {
+                let spare = order.iter().rposition(|at| !warns(&hits[*at]));
+                order.remove(spare.unwrap_or(order.len() - 1));
+            }
             order.push(newest);
         }
         let warnings: Vec<usize> = (0..hits.len()).filter(|at| warns(&hits[*at])).collect();
@@ -267,22 +280,27 @@ impl MemoryReader {
             .into_iter()
             .filter_map(|at| hits.get_mut(at).and_then(Option::take))
             .collect();
-        Ok(Picked { hits, chosen })
+        Ok(picked(hits, chosen))
     }
 
-    /// Why the model is being left alone, if it is, after a wait that came to nothing.
-    pub fn resting(&self, now_ms: u64) -> Option<String> {
+    /// What went wrong a moment ago, if the model is being left alone for it.
+    pub fn resting(&self) -> Option<String> {
         let (model, executor) = (self.model.model(), self.model.executor());
         let resting = self.resting.lock().unwrap_or_else(PoisonError::into_inner);
         let rest = resting
             .as_ref()
             .filter(|rest| rest.holds(&model, executor.as_ref()))?;
+        Some(rest.why.clone())
+    }
+
+    /// Logs a reading that was needed and skipped because the model is resting, and says so.
+    pub fn skipped(&self, why: &str, now_ms: u64) -> String {
         self.sink.emit(
             TelemetryEvent::new("daemon", "memory_read", Level::Info, now_ms)
-                .attr("model", model.as_str())
-                .attr("skipped", rest.why.as_str()),
+                .attr("model", self.model.model().as_str())
+                .attr("skipped", why),
         );
-        Some(format!("not asked, since a moment ago: {}", rest.why))
+        format!("not asked, since a moment ago: {why}")
     }
 
     /// Which of the `lines` in `text` the model names, unless it is resting.
@@ -294,8 +312,8 @@ impl MemoryReader {
         limit: Duration,
         cancel: &CancelToken,
     ) -> Result<Vec<usize>, String> {
-        if let Some(why) = self.resting(now_ms) {
-            return Err(why);
+        if let Some(why) = self.resting() {
+            return Err(self.skipped(&why, now_ms));
         }
         let (model, executor) = (self.model.model(), self.model.executor());
         let mut request = ModelRequest::new(
@@ -447,6 +465,7 @@ mod tests {
         Candidates {
             hits: snippets.iter().map(hit).collect(),
             newest,
+            more: false,
         }
     }
 
@@ -541,33 +560,40 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_names_the_lines_in_its_last_list() {
+    fn an_answer_picks_the_lines_in_its_last_marked_list() {
         for answer in [
+            "PICKS [3, 1]",
+            "PICKS: [\"3\", \"1\"]",
+            "**PICKS**\n[3, 3, 90, 1]",
+            "Lines [2, 4] only repeat the word. PICKS [3, 1]",
+            "PICKS [5, 2]\n\nOn reflection:\nPICKS [3, 1]",
+            "PICKS [3, 1]\n\nLeft out:\n[]",
+            "I end with PICKS [number, number].\nPICKS [3, 1]\nNot [5].",
+            // Unmarked, but nothing else is said.
             "[3, 1]",
             "3 1",
             "3,\n1",
             "```json\n[3, 1]\n```",
-            "[3, 3, 90, 1]",
-            "[\"3\", \"1\"]",
-            "Line 5 is about [somebody] else, and 2 of 4 agree.\n\n[3, 1]\n\nI left out [5].",
-            "[5, 2]\n\nWait, let me finish cleanly.\n\n[3, 1]",
         ] {
             assert_eq!(named(answer, 5), Some(vec![2, 0]), "{answer}");
         }
+        for answer in ["PICKS []", "[]", "Lines [1, 2] are only words.\nPICKS []"] {
+            assert_eq!(named(answer, 5), Some(Vec::new()), "{answer}");
+        }
+        // Which of these were picked and which were left out is anybody's guess.
         for answer in [
+            "Lines [12, 40] only repeat the word. Answer: [7]",
+            "[5, 2]\n\nOn reflection: [3, 1]",
+            "[3, 1]\n\nLeft out:\n[]",
+            "I would leave out [5].",
             "1. 45\n2. 3",
             "The 3 dangers: 4",
-            "Line 4 [see 3] matters",
-            "[90210]",
+            "PICKS [90210]",
+            "PICKS [3, 1",
             "",
         ] {
             assert_eq!(named(answer, 50), None, "{answer}");
         }
-        // What it left out in words is not what it picked, before or after.
-        let one = "Lines [12, 40] only repeat the word, so I leave them out.\n\n[7]";
-        assert_eq!(named(one, 50), Some(vec![6]));
-        assert_eq!(named("My picks are [3, 1]. Not [5].", 5), Some(vec![2, 0]));
-        assert_eq!(named("None of these.\n\n[]", 50), Some(Vec::new()));
     }
 
     /// `exact` lines with every word, then `warnings`, then as many close ones.
@@ -594,7 +620,20 @@ mod tests {
     }
 
     #[test]
-    fn every_warning_is_read_however_long_the_lines_are() {
+    fn warnings_never_crowd_out_the_rest_of_what_is_read() {
+        let found = crowd(200, 100, &"\u{6c34}\u{306b}\u{6ce8}\u{610f} ".repeat(75));
+        let (text, read) = prompt("who", &found.hits, 10, 0);
+        assert!(read.len() < found.hits.len(), "some don't fit");
+        for what in ["exact", "danger", "close"] {
+            assert!(text.contains(&format!(" undated {what} 9 ")), "{what}");
+        }
+        // With nothing else to read, they have all the room.
+        let (_, alone) = prompt("who", &crowd(0, 100, &"word ".repeat(200)).hits, 10, 0);
+        assert_eq!(alone.len(), 100);
+    }
+
+    #[test]
+    fn warnings_are_read_however_long_the_lines_are() {
         for long in [
             "word ".repeat(100),
             "\u{5e9}\u{5dc}\u{5d5}\u{5dd} ".repeat(60),
@@ -602,7 +641,7 @@ mod tests {
             let found = crowd(400, 20, &long);
             let (text, read) = prompt("who", &found.hits, 10, 0);
             assert!(read.len() < found.hits.len(), "some don't fit");
-            assert_eq!(text.matches(" danger ").count(), 20);
+            assert_eq!(text.matches(" undated danger ").count(), 20);
             assert!(text.contains(" exact 9 ") && text.contains(" close 9 "));
             // Its numbers still stand for the lines it saw.
             for (n, at) in read.iter().enumerate() {
@@ -625,6 +664,23 @@ mod tests {
         // The one it picked counts, and one it had no room for doesn't push a pick out.
         assert_eq!(warned("[51, 9]", 10), 3);
         assert_eq!(warned("[7, 9, 10]", 4), 0);
+        // Nor does the newest entry push out one it picked.
+        assert_eq!(warned("[7, 9, 10, 51]", 4), 1);
+        assert_eq!(warned("[51, 52, 53, 54]", 4), 3);
+    }
+
+    #[test]
+    fn a_full_answer_without_the_warnings_says_so() {
+        let turn = CancelToken::new();
+        for (answer, left_out) in [("[7, 9, 10, 11]", true), ("[7, 51]", false), ("[]", false)] {
+            let (reader, ..) = reader(Some(answer));
+            let options = MemorySearchOptions {
+                limit: 4,
+                ..MemorySearchOptions::default()
+            };
+            let picked = reader.pick("who", crowd(50, 5, ""), &options, LONG, &turn);
+            assert_eq!(picked.unwrap().warnings_left_out, left_out, "{answer}");
+        }
     }
 
     #[test]

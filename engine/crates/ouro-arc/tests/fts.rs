@@ -410,6 +410,42 @@ fn recalled(day: &str, lines: &str, query: &str, also: &[&str]) -> Vec<ouro_arc:
 }
 
 #[test]
+fn a_search_says_when_it_left_something_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for day in 1..=6 {
+        write(
+            root,
+            &format!("desk/_record/diary/2026-05-0{day}.md"),
+            &format!("The dog came back.\nShe is allergic to food number {day}.\n"),
+        );
+    }
+    write(root, "desk/_record/diary/2026-04-01.md", "Album one.\n");
+    write(root, "desk/_record/diary/2026-04-02.md", "Album two.\n");
+    let now_ms = 1_781_006_400_000; // 2026-06-09T12:00:00Z
+    let store = ArcStore::open_bundle(root).unwrap();
+    store.sync_memory_index(Some(root), now_ms).unwrap();
+    let search = |query: &str, limit| {
+        let options = MemorySearchOptions {
+            kinds: Vec::new(),
+            limit,
+            now_ms,
+        };
+        store
+            .recall_closest(query, &[], &options, &|_| true)
+            .unwrap()
+    };
+    // Six days, and warnings take the places left over.
+    let ten = search("dog", 10);
+    assert_eq!((ten.hits.len(), ten.more), (10, true), "{:?}", ten.hits);
+    let all = search("dog", 12);
+    assert_eq!((all.hits.len(), all.more), (12, false), "{:?}", all.hits);
+    // The start of a word counts too.
+    assert!(search("alb", 1).more);
+    assert!(!search("alb", 2).more);
+}
+
+#[test]
 fn a_date_written_another_way_is_found() {
     for (day, line, query) in [
         ("2026-06-02", "Pip's exam is on the 14th.", "14 June"),

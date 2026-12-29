@@ -360,8 +360,10 @@ impl MemoryTools {
             limit,
             now_ms,
         };
-        let (read, unread) = match (query, &self.reader) {
-            (Some(query), Some(reader)) => {
+        // Before gathering a thousand memories nobody will read.
+        let resting = self.reader.as_ref().and_then(|reader| reader.resting());
+        let (read, mut unread) = match (query, &self.reader) {
+            (Some(query), Some(reader)) if resting.is_none() => {
                 match self.read_and_pick(reader, query, &also, &options, &keep, cancel)? {
                     Ok(picked) => (Some(picked), None),
                     Err(why) => (None, Some(why)),
@@ -369,16 +371,22 @@ impl MemoryTools {
             }
             _ => (None, None),
         };
-        let (hits, chosen) = match read {
-            Some(Picked { hits, chosen }) => (hits, Some(chosen)),
-            None => {
-                let hits = self
-                    .store
-                    .recall_memory_worded(query, &also, &options, &keep)
-                    .map_err(|e| e.to_string())?;
-                (hits, None)
+        let warnings_left_out = read.as_ref().is_some_and(|picked| picked.warnings_left_out);
+        let (hits, chosen, more) = match (read, query) {
+            (Some(picked), _) => (picked.hits, Some(picked.chosen), false),
+            (None, Some(query)) => {
+                let found = self.store.recall_closest(query, &also, &options, &keep);
+                let found = found.map_err(|e| e.to_string())?;
+                (found.hits, None, found.more)
+            }
+            (None, None) => {
+                let listed = self.store.recall_memory(None, &options, &keep);
+                (listed.map_err(|e| e.to_string())?, None, false)
             }
         };
+        if more && let (Some(reader), Some(why)) = (&self.reader, &resting) {
+            unread = Some(reader.skipped(why, now_ms));
+        }
 
         let mut filters = Map::new();
         if !kinds.is_empty() {
@@ -406,6 +414,8 @@ impl MemoryTools {
         }
         let order = if chosen == Some(Chosen::ByReading) {
             "what matters most first, picked by reading the closest memories"
+        } else if chosen == Some(Chosen::NoneMatters) {
+            "the newest entry where every word matches, if one does, then warnings, then the rest"
         } else if hits.iter().all(|hit| hit.found_as.is_none()) {
             "newest first"
         } else {
@@ -431,8 +441,15 @@ impl MemoryTools {
             ),
             _ => {}
         }
-        // With places to spare, all that was found is here.
-        if let Some(why) = unread.filter(|_| hits.len() >= limit) {
+        if warnings_left_out && chosen == Some(Chosen::ByReading) {
+            lesser.push(
+                "what was picked fills every place, and lines that may be warnings were left out; \
+                 a higher `limit` leaves room for them"
+                    .to_string(),
+            );
+        }
+        // A model would have had nothing to choose if all that matched is here.
+        if let Some(why) = unread.filter(|_| more) {
             lesser.push(format!(
                 "by matching words alone, since the model that reads the closest memories and \
                  picks what matters didn't answer ({}); what was written in other words may be \
@@ -468,10 +485,6 @@ impl MemoryTools {
         keep: &dyn Fn(&MemoryHit) -> bool,
         cancel: &CancelToken,
     ) -> Result<Result<Picked, String>, String> {
-        // Before gathering a thousand memories nobody will read.
-        if let Some(why) = reader.resting(options.now_ms) {
-            return Ok(Err(why));
-        }
         let mut found = self
             .store
             .recall_candidates(query, also, options, keep)
