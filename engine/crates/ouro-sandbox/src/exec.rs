@@ -198,13 +198,13 @@ pub fn run(
         foreground.left_running()
     };
     let output_open = || [&out, &err].into_iter().flatten().any(|r| !r.is_finished());
-    if let Err(e) = foreground.end(interrupted, output_open) {
-        if interrupted || output_open() {
-            // It still runs, so waiting for it or its output could take as long as it likes.
-            let pid = child.id();
-            std::thread::spawn(move || child.wait());
-            return Err(SandboxError::Cleanup(format!("process {pid}: {e}")));
-        }
+    if let Err(e) = foreground.end(interrupted, output_open)
+        && (interrupted || output_open())
+    {
+        // It still runs, so waiting for it or its output could take as long as it likes.
+        let pid = child.id();
+        std::thread::spawn(move || child.wait());
+        return Err(SandboxError::Cleanup(format!("process {pid}: {e}")));
     }
     #[cfg(unix)]
     let ended = foreground.keep_only_ended(ended);
