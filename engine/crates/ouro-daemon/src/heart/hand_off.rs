@@ -1252,8 +1252,8 @@ mod tests {
             told_with: Some((id.into(), 1)),
             ..with
         };
-        keep(&arc, "handoff-with", &with);
-        assert_eq!(told(&arc, "handoff-with", 0), None, "other news");
+        keep(&arc, "handoff-with-1", &with);
+        assert_eq!(told(&arc, "handoff-with-1", 0), None, "other news");
         // Handed to a busy chat at 60, and sent there at 90.
         let wake = format!("wake-{id}-1");
         let mut receipt =
