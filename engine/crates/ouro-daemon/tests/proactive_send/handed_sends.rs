@@ -1,11 +1,11 @@
 use super::{FAMILY_PHONE, GUEST_PHONE, HOLD, SeeingModel, WAIT, World, sent_by};
 use ouro_arc::QueryOptions;
 use ouro_core::message::sendable_messages;
-use ouro_core::policy::ApprovalAnswer;
+use ouro_core::policy::{ApprovalAnswer, ApprovalDisposition};
 use ouro_core::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_core::{
-    CancelToken, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason, Trust, Usage,
+    CancelToken, Clock, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StopReason, Trust, Usage,
 };
 use ouro_daemon::hands::outbound_record::SessionRecord;
 use ouro_daemon::recent_exchange::recent_exchange;
@@ -476,7 +476,10 @@ impl TelemetrySink for BeforeCleanStart {
 /// `drain` has somebody else put the chat's waiting sends into its history: the turn can still be
 /// refused, so this one keeps waiting.
 fn standing_still(drain: fn(&Arc<Daemon>)) -> World {
-    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    standing_still_until(Arc::new(ManualClock::new(1_700_000_000_000)), drain)
+}
+
+fn standing_still_until(clock: Arc<ManualClock>, drain: fn(&Arc<Daemon>)) -> World {
     let dir = tempfile::tempdir().unwrap();
     World::hosted(dir, clock, |daemon, model| {
         let mut config = host_config_from_daemon(&daemon, vec![]);
@@ -871,6 +874,61 @@ fn interrupted_approval_recovery_keeps_the_delivered_send() {
     assert!(store.list_session_approvals(CHAT).unwrap().is_empty());
     check_refused_send(&world);
     assert_eq!(waiting(&world), 0);
+}
+
+#[test]
+fn an_approval_that_stands_still_and_is_refused_lets_its_chat_record_sends_again() {
+    check_approval_that_stands_still(true);
+}
+
+#[test]
+fn an_approval_that_stands_still_and_is_answered_lets_its_chat_record_sends_again() {
+    check_approval_that_stands_still(false);
+}
+
+fn check_approval_that_stands_still(refused: bool) {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let world = standing_still_until(clock.clone(), a_note);
+    let host = world.daemon.sense_host().unwrap();
+    let script = ScriptedModel::new(Box::new(move |_, step| match step {
+        0 => Ok(vec![
+            ModelEvent::Block(ContentBlock::tool_use("reserve", "book", json!({}))),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]),
+        _ if refused => Err(ModelError::Refused("safety".into())),
+        _ => Ok(reply(0)),
+    }));
+    *world.model.after_hold.lock().unwrap() = Some(script);
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "PRIVATE reserve a seat"));
+    assert!(host.wait_idle(WAIT));
+    let store = world.daemon.arc_store().unwrap();
+    let card = store.list_session_approvals(CHAT).unwrap().remove(0).id;
+    assert!(!send(&world.daemon));
+    clock.advance(60_000);
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "1"));
+    assert!(host.wait_idle(WAIT));
+    let said = world.outbox.sent().last().unwrap().1.clone();
+    let asked = world.model.requests.lock().unwrap().clone();
+    assert_eq!(asked.last().unwrap().messages.len(), 1, "a clean start");
+    assert!(store.list_session_approvals(CHAT).unwrap().is_empty());
+    let came_of_it = store.approval_disposition(&card).unwrap();
+    assert_eq!(came_of_it, Some(ApprovalDisposition::Executed));
+    if refused {
+        assert_eq!(said, ouro_sense_host::runner::REFUSAL_REPLY);
+        check_refused_send(&world);
+    } else {
+        assert_eq!(said, "Noted.");
+    }
+    let sends = world.daemon.outbound_recorder("send_message");
+    let later = "The ferry is running.";
+    let sent = sends.send(&host, "imessage", "bridge", later, "ferry-1", Some("cli:w"));
+    assert_eq!(sent.unwrap().record, SessionRecord::Recorded);
+    assert_eq!(waiting(&world), 0);
+    let now = clock.now_ms();
+    let exchange = recent_exchange(&world.daemon, CHAT, Trust::Friend, now);
+    for line in [LINE, later] {
+        assert_eq!(exchange.matches(line).count(), 1, "{line}: {exchange}");
+    }
 }
 
 #[test]
