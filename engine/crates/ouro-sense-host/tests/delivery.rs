@@ -1681,3 +1681,101 @@ fn a_short_note_before_a_tool_call_is_shown_and_a_silent_one_is_not() {
         client.shutdown();
     }
 }
+
+/// Holds replies while it is told that sends are paused, as the iMessage sense does.
+struct HoldsWhilePaused {
+    paused: AtomicBool,
+    /// Runs at each refusal, given how many there have been.
+    refusing: Box<dyn Fn(usize) + Send + Sync>,
+    refused: Mutex<usize>,
+    sent: Mutex<Vec<String>>,
+}
+
+impl SenseHandler for HoldsWhilePaused {
+    fn pause(&self, paused: bool) {
+        self.paused.store(paused, Ordering::SeqCst);
+    }
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        if self.paused.load(Ordering::SeqCst) {
+            let mut refused = self.refused.lock().unwrap();
+            *refused += 1;
+            (self.refusing)(*refused);
+            return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+        }
+        self.sent.lock().unwrap().push(p.text);
+        Ok(DeliveryReceipt {
+            external_message_id: "ext-1".into(),
+            delivered_at: 1,
+            other_message_ids: vec![],
+        })
+    }
+}
+
+/// A resume lets a held reply go, and the daemon freezes. The pause that follows is saved beside
+/// the database, where no sense hears of it.
+#[test]
+fn a_pause_saved_beside_the_database_holds_a_reply_the_sense_was_told_to_let_go() {
+    let rig = rig_with(FnRunner::new(|_, _| TurnReply::Text(ANSWER.into())), |c| {
+        c.outbound_retry_ms = vec![0, 0, 0];
+    });
+    rig.store.set_flag("paused", true, 100).unwrap();
+    let (host, store, bundle) = (
+        rig.host.clone(),
+        rig.store.clone(),
+        rig.dir.path().to_path_buf(),
+    );
+    let resume = move |at_ms| {
+        store.set_flag("paused", false, at_ms).unwrap();
+        host.notify_pause(false);
+    };
+    let sense = Arc::new(HoldsWhilePaused {
+        paused: AtomicBool::new(false),
+        refusing: Box::new(move |refused| {
+            if refused == 1 {
+                resume(200);
+                ouro_arc::save_pause_beside_db(&bundle, true, 300).unwrap();
+            } else {
+                resume(400);
+            }
+        }),
+        refused: Mutex::new(0),
+        sent: Mutex::new(Vec::new()),
+    });
+    let client = connect_as(&rig, "chat", sense.clone());
+    client.send_inbound(&dm("t1", "tell me")).unwrap();
+    assert!(rig.host.wait_idle(T));
+
+    assert_eq!(
+        *sense.refused.lock().unwrap(),
+        2,
+        "the later pause held it too"
+    );
+    assert_eq!(
+        *sense.sent.lock().unwrap(),
+        [ANSWER],
+        "sent once, after the resume"
+    );
+    client.shutdown();
+}
+
+/// A pause or resume that reached no sense, such as one saved while the daemon was frozen, reaches
+/// it with its next heartbeat: with nothing being sent, nothing else would tell it.
+#[test]
+fn a_sense_hears_of_a_pause_or_resume_it_missed_at_its_next_heartbeat() {
+    let rig = rig_with(FnRunner::new(|_, _| TurnReply::Text(ANSWER.into())), |c| {
+        c.limits.heartbeat_interval_ms = 100;
+    });
+    let (client, sense) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    let told = || sense.paused.lock().unwrap().clone();
+    ouro_arc::save_pause_beside_db(rig.dir.path(), true, 100).unwrap();
+    wait_for("told of the pause", || told() == [true]);
+    ouro_arc::save_pause_beside_db(rig.dir.path(), false, 200).unwrap();
+    wait_for("told of the resume", || told() == [true, false]);
+
+    let send = || rig.host.send_proactive("chat", "conv-42", "ping", "pro-1");
+    send().unwrap();
+    assert_eq!(sense.texts(), ["ping"]);
+    assert_eq!(told(), [true, false], "told once each");
+    client.shutdown();
+}

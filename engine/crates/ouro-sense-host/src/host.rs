@@ -47,9 +47,8 @@ use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
     ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
-    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, PauseParams,
-    ReactionParams, RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle,
-    code, method,
+    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams,
+    RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -2245,6 +2244,7 @@ impl Host {
             nonce,
             out,
             closer,
+            paused,
         ));
         // Snapshot pre-existing crash recovery synchronously BEFORE answering handshake so
         // newly arriving inbound frames can never be double-enqueued by `recover_incomplete`.
@@ -2429,6 +2429,10 @@ impl Host {
                     drop(links);
                     // Tells the plugin this daemon still runs: a frozen one keeps its socket open.
                     let _ = link.notify(method::HEALTH, &SenseLink::blank_meta());
+                    self.catch_up_pause(link);
+                    if link.take_resumed() {
+                        self.replay_owed(&link.sense_id);
+                    }
                 }
                 method::ACTION_RESULT => {
                     if let Ok(result) = serde_json::from_value::<ActionResult>(params) {
@@ -4319,13 +4323,7 @@ impl Host {
         };
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
-            let _ = l.notify(
-                method::PAUSE,
-                &PauseParams {
-                    meta: SenseLink::blank_meta(),
-                    paused,
-                },
-            );
+            l.tell_pause(paused);
         }
         self.emit("control", Level::Info, &[("paused", json!(paused))]);
         self.deliver(
@@ -5320,6 +5318,7 @@ impl Host {
         let key = format!("stream:{}:{}", ctx.job.key, self.now());
         let params = self.outbound_params(ctx, &key, kind, stream_id, text, None);
         self.inner.runner.sending(&ctx.link.sense_id);
+        self.catch_up_pause(ctx.link);
         let v = ctx.link.request(method::OUTBOUND, &params, SEND_TIMEOUT)?;
         serde_json::from_value(v).map_err(|_| LinkError::Disconnected)
     }
@@ -5790,6 +5789,7 @@ impl Host {
         retry: Option<u32>,
     ) -> Result<(), LinkError> {
         self.inner.runner.sending(&link.sense_id);
+        self.catch_up_pause(link);
         // Past this check a send that fails may still have arrived.
         if !link.is_open() {
             let _ = self.inner.store.mark_unsent(key, self.now());
@@ -5916,17 +5916,18 @@ impl Host {
         left.map(|(_, note)| note + "\n").collect()
     }
 
+    /// Tells a sense of a pause or resume it hasn't heard of, such as one saved beside the database
+    /// while the daemon was frozen. A sense that refuses sends while paused must know before it is
+    /// handed one. Each heartbeat checks too, so none stays paused after a resume.
+    fn catch_up_pause(&self, link: &SenseLink) {
+        link.catch_up_pause(|| self.inner.notices.is_paused().ok());
+    }
+
     /// Broadcasts a pause/resume notification to all connected senses.
     pub fn notify_pause(&self, paused: bool) {
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in &links {
-            let _ = l.notify(
-                method::PAUSE,
-                &PauseParams {
-                    meta: SenseLink::blank_meta(),
-                    paused,
-                },
-            );
+            l.tell_pause(paused);
         }
         if !paused {
             // Owed messages held by the pause get their turn now.
@@ -6401,6 +6402,7 @@ impl Host {
             ],
         );
         self.inner.runner.sending(sense_id);
+        self.catch_up_pause(link);
         let patience = receipt_timeout(&params.transport, params.attachments.len());
         let result = if imessage {
             link.send_imessage(params, patience)
