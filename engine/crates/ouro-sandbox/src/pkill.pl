@@ -7,11 +7,15 @@ use Config;
 my ($name) = $0 =~ m{([^/]+)$};
 my $signals = join "|", split " ", $Config{sig_name};
 my (@signal, @options, @patterns);
+# First, a signal may be in any case, or empty, which is 0 and ends nothing.
+if ($name eq "pkill" && @ARGV && $ARGV[0] =~ /^-(?:\d*|(?:SIG)?(?:$signals))$/i) {
+    @signal = shift;
+}
 while (@ARGV) {
     my $arg = shift;
     if ($arg eq "--") {
         push @patterns, splice @ARGV;
-    } elsif ($name eq "pkill" && $arg =~ /^-(?:\d+|(?:SIG)?(?:$signals))$/i) {
+    } elsif ($name eq "pkill" && $arg =~ /^-(?:\d+|(?:SIG)?(?:$signals))$/) {
         @signal = $arg;
     } elsif ($arg =~ /^-./) {
         push @options, $arg;

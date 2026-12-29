@@ -83,10 +83,13 @@ fn options_after_a_pattern_still_narrow_it() -> std::io::Result<()> {
     };
     let group = named.id();
     let found = shell(format!("pgrep -f 'sleep 86399' -g {group}"))?;
-    let narrowed = String::from_utf8_lossy(&found.stdout) == format!("{group}\n");
-    // Only once the search is narrow: a wide pkill would end this machine's other work.
+    // Signal 0 ends nothing, so a pkill that finds too much is caught before it can.
+    let tried = shell(format!("pkill -0 -l -f 'sleep 86399' -g {group}"))?;
+    let text = |out: &std::process::Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    let narrowed =
+        text(&found) == format!("{group}\n") && text(&tried) == format!("kill -0 {group}\n");
     let killed = narrowed
-        .then(|| shell(format!("pkill -f 'sleep 86399' -g {group} -INT")))
+        .then(|| shell(format!("pkill -f 'sleep 86399' -g {group} -KILL")))
         .transpose()?;
     let still_running = other.try_wait()?.is_none();
     other.kill()?;
@@ -95,8 +98,8 @@ fn options_after_a_pattern_still_narrow_it() -> std::io::Result<()> {
         named.kill()?;
     }
     let ended_by = named.wait()?.signal();
-    assert!(narrowed, "{found:?}");
-    assert_eq!(ended_by, Some(2));
+    assert!(narrowed, "{found:?} {tried:?}");
+    assert_eq!(ended_by, Some(9));
     assert!(still_running, "it ended a process outside the group");
     Ok(())
 }
