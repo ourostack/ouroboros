@@ -374,7 +374,7 @@ impl ScheduleTools {
         let (schedule, next_run_ms, one_shot) = if let Some(ts) = run_at {
             let run_at_ms = match &zone {
                 Some((tz, _)) if parse_iso8601_utc_ms(ts).is_err() => {
-                    crate::local_time::local_run_at(tz, ts, now_ms)?
+                    crate::local_time::local_time_ms(tz, "run_at", ts, now_ms)?
                 }
                 _ => parse_iso8601_utc_ms(ts).map_err(|e| e.to_string())?,
             };

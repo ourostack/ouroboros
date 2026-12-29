@@ -243,14 +243,19 @@ fn tasks_are_scheduled_in_a_persons_time_and_run_at_3am_theirs() {
         "CRON_TZ=America/Los_Angeles 0 9 * * 1-5"
     );
     assert_eq!(daily["next_run_utc"], "2026-12-10T17:00:00Z");
-    let unknown = schedule(
-        &daemon,
-        &root,
-        &clock,
-        json!({"title": "x", "prompt": "x", "run_at": "9am", "time_zone": "Pat"}),
-    )
-    .unwrap_err();
-    assert!(unknown.contains("neither an IANA time zone"), "{unknown}");
+    // A handle or a first name isn't looked up: a guest could learn whose it is.
+    let handle = format!("imessage:{SAM_PHONE}");
+    for guess in ["Pat", "Sam", SAM_PHONE, &handle] {
+        let refused = schedule(
+            &daemon,
+            &root,
+            &clock,
+            json!({"title": "x", "prompt": "x", "run_at": "9am", "time_zone": guess}),
+        )
+        .unwrap_err();
+        assert!(refused.contains("neither an IANA time zone"), "{refused}");
+        assert!(!refused.contains("Rivera"), "{refused}");
+    }
 
     // 3am Sam's time, 11:00Z, to Sam's own chat: it runs at 3am, not a tick earlier or later.
     let three = schedule(
