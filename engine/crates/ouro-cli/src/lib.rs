@@ -4993,7 +4993,7 @@ fn execute(
                 }
             }
             Ok(updater::UpdateResult::InstalledUnpacked(ins)) => {
-                let binary = ins.install_dir.join(target.main_binary_name());
+                let binary = ins.install_dir.join(&ins.main);
                 let again = runnable_command(&update_command(p, None), &binary);
                 let mut text = format!(
                     "installed ouro-v2 {} in {} ({} programs), the release unpacked in {}. Whether a newer one is out couldn't be checked: {}. To check later, run `{again}`",
