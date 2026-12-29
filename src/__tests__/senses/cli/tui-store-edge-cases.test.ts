@@ -76,6 +76,24 @@ describe("TuiStore edge cases", () => {
       expect(completed.filter(m => m.role === "assistant")).toHaveLength(0)
     })
 
+    it("keeps a reply once its settle is accepted, and none of the ones turned down before it", () => {
+      const callbacks = createTuiCallbacks(store)
+      const settle = (text: string, accepted: boolean) => {
+        callbacks.onModelStart()
+        callbacks.onTextChunk(text)
+        callbacks.onToolStart("settle", { answer: text })
+        expect(store.live.streamingText).toBe(text)
+        callbacks.onToolEnd("settle", "", accepted)
+        if (!accepted) callbacks.onClearText!()
+      }
+      settle("Refused draft.", false)
+      settle("Accepted reply.", true)
+      callbacks.flushMarkdown()
+
+      expect(store.completedMessages.filter(m => m.role === "assistant").map(m => m.content)).toEqual(["Accepted reply."])
+      expect(store.live.streamingText).toBe("")
+    })
+
     it("handles rapid tool start/end cycles without losing text", () => {
       store.modelStart()
       store.appendText("Before tools.")

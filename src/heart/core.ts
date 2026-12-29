@@ -2157,7 +2157,7 @@ async function runCountedTurn(
   const isClosing = (assistant: OpenAI.ChatCompletionAssistantMessageParam): boolean =>
     closesTurn((assistant.tool_calls ?? []).map((call) => (call as OpenAI.ChatCompletionMessageFunctionToolCall).function))
   let lastReportsTurnedDown = 0
-  /** Ends the turn on a call that was turned down. No next step will clear what it streamed, so it is cleared here. */
+  /** Ends the turn on a call that was turned down or never ran. No next step will clear what it streamed, so it is cleared here. */
   const endTurnedDown = (why: string): Error => {
     callbacks.onClearText?.()
     return new Error(`provider iteration limit exhausted at response ${providerIterations}${why}`)
@@ -2705,7 +2705,7 @@ async function runCountedTurn(
         // The progress-report call is the last one: it must settle (or rest), or the turn errors.
         const settledReport = closesTurn(result.toolCalls)
         if (providerIterations > stepReportIteration || (result.toolCalls.length > 0 && !settledReport)) {
-          throw new Error(`provider iteration limit exhausted at response ${providerIterations} before the progress report settled`)
+          throw endTurnedDown(" before the progress report settled")
         }
       }
       const streamCallbackBuffer = turnCallbackBufferRef.current;
@@ -2810,7 +2810,7 @@ async function runCountedTurn(
       if (stepReportIteration === null && result.toolCalls.length > 0 && !settlingNow && budgetExhausted()) {
         const wrapUpTool = candidateToolNames.has("settle") ? "settle" : candidateToolNames.has("rest") ? "rest" : null
         if (!wrapUpTool) {
-          throw new Error(`provider iteration limit exhausted at response ${stepBudget} before tool execution`)
+          throw endTurnedDown(" before tool execution")
         }
         // Do not error into the reply: give the model one settle-only (or rest-only) call to report progress.
         streamCallbackBuffer?.discard()
