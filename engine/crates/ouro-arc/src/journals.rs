@@ -179,6 +179,15 @@ impl TurnAttempt {
     }
 }
 
+/// A turn that answered an approval ([`ArcStore::approval_answers`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalAnswerTurn {
+    pub key: String,
+    pub approved: bool,
+    /// Whether it is still at work, or waiting for another try.
+    pub in_progress: bool,
+}
+
 /// A turn as the agent's other copies see it ([`ArcStore::recent_turns`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecentTurn {
@@ -781,6 +790,32 @@ impl ArcStore {
                 [key],
                 |r| r.get(0),
             )?)
+        })
+    }
+
+    /// The turns that answered approval `checkpoint`, in the order they were recorded.
+    pub fn approval_answers(&self, checkpoint: &str) -> Result<Vec<ApprovalAnswerTurn>> {
+        self.read_transaction(|tx| {
+            let mut query = tx.conn().prepare(
+                "SELECT substr(p.idempotency_key, length('decisions:turn:') + 1),
+                        json_extract(p.payload, '$.approved'),
+                        COALESCE(t.status IN ('running', 'pending'), 0)
+                 FROM side_effect_payloads p
+                 LEFT JOIN turn_attempts t
+                   ON t.inbound_key = substr(p.idempotency_key, length('decisions:turn:') + 1)
+                 WHERE p.idempotency_key GLOB 'decisions:turn:*'
+                   AND json_extract(p.payload, '$.kind') = 'approval'
+                   AND json_extract(p.payload, '$.checkpoint_id') = ?1
+                 ORDER BY p.rowid",
+            )?;
+            let rows = query.query_map([checkpoint], |r| {
+                Ok(ApprovalAnswerTurn {
+                    key: r.get(0)?,
+                    approved: r.get(1)?,
+                    in_progress: r.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 

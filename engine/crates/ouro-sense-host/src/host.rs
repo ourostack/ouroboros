@@ -33,14 +33,14 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
-    ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, InboundEvent,
-    InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision, ReplayTurn,
-    SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
+    ApprovalAnswerTurn, ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS,
+    InboundEvent, InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision,
+    ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
     SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
-use ouro_core::policy::ApprovalStage;
+use ouro_core::policy::{ApprovalCheckpoint, ApprovalStage};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
@@ -740,6 +740,11 @@ pub struct HostParts {
     pub runner: Arc<dyn TurnRunner>,
     pub clock: Arc<dyn Clock>,
     pub telemetry: Arc<dyn TelemetrySink>,
+}
+
+/// An approval nobody will take further, and what the person answered, if they did.
+struct Spent {
+    answer: Option<bool>,
 }
 
 struct Inner {
@@ -2614,6 +2619,8 @@ impl Host {
     /// `first` is the job its turn record was opened with.
     fn drain(&self, ck: &str, first: Job) {
         let mut next = Some(first);
+        // One that expired unanswered would keep this turn from hearing of the chat's sends.
+        self.close_spent_approvals(None);
         while let Some(mut job) = next {
             self.gather(&mut job, ck);
             let key = job.key.clone();
@@ -2634,6 +2641,7 @@ impl Host {
                 }
                 false
             });
+            self.close_spent_approvals(None);
             let (absorbed, following) = self.finish_turn(ck);
             if !absorbed.is_empty() {
                 self.settle_absorbed(&key, settled, &absorbed);
@@ -3808,6 +3816,8 @@ impl Host {
         if abandoned {
             let why = format!("gave up after {} attempts", ctx.attempt);
             self.gave_up(&ctx.job.key, &why);
+        } else if finished {
+            self.close_spent_approvals(Some(&ctx.job.key));
         }
         let owner = self.inner.friends.owner();
         if !finished {
@@ -3836,49 +3846,109 @@ impl Host {
         finished
     }
 
-    /// Turn `key` gets no further attempt: says so, and lets go of the approval it answered.
+    /// Turn `key` gets no further attempt: says so, and closes the approval it answered.
     fn gave_up(&self, key: &str, why: &str) {
         self.alert("turn_abandoned", key, why);
-        if let Err(e) = self.let_go_of_approval(key) {
-            self.decision_store_failed("let_go", &e);
+        self.close_spent_approvals(Some(key));
+    }
+
+    /// Closes every approval that nobody will take further, with what came of it: while one is
+    /// open its chat records no send. Its step never runs again. `ending` is a turn that is over
+    /// although its record still says it runs.
+    fn close_spent_approvals(&self, ending: Option<&str>) {
+        if let Err(e) = self.try_close_spent_approvals(ending) {
+            self.decision_store_failed("close_spent", &e);
         }
     }
 
-    /// Retires the approval that turn `key` answered, with what came of it. Nothing else would,
-    /// and while it is open its chat records no send. Its step never runs again.
-    fn let_go_of_approval(&self, key: &str) -> ouro_arc::Result<()> {
-        let Some(Decided::Approval(answered)) = self.decisions().decided(key)? else {
-            return Ok(());
-        };
-        // Stopped because another owner took the approval over: that one settles it.
-        if self.decisions().refused_answer_stopped(key)? {
-            return Ok(());
-        }
-        let (store, id) = (&self.inner.store, answered.checkpoint_id.as_str());
-        // The attempt left behind still renews its hold, so the row can change in between.
-        while let Some(open) = store.get_approval_with_generation(id)? {
-            let stage = &open.checkpoint.stage;
-            let ours = lock(&self.inner.left_approvals).contains(id);
-            if !ours && ouro_core::turn::is_execution_owner_live_default(stage, self.now()) {
-                return Ok(());
+    fn try_close_spent_approvals(&self, ending: Option<&str>) -> ouro_arc::Result<()> {
+        let mut left = self.inner.store.list_approvals(None)?;
+        let mut kept: Vec<ApprovalCheckpoint> = Vec::new();
+        let follows =
+            |next: &ApprovalCheckpoint, id: &str| next.predecessor_id.as_deref() == Some(id);
+        // An approval goes after the one its step went on to ask for, whose answer ends both.
+        while !left.is_empty() {
+            let last = |cp: &ApprovalCheckpoint| !left.iter().any(|next| follows(next, &cp.id));
+            let at = left.iter().position(last).unwrap_or(0);
+            let cp = left.remove(at);
+            if kept.iter().any(|next| follows(next, &cp.id)) {
+                kept.push(cp);
+                continue;
             }
-            // The approval its step went on to ask for retires both.
-            let session = store.list_session_approvals(&open.checkpoint.session_id)?;
-            if (session.iter()).any(|cp| cp.predecessor_id.as_deref() == Some(id)) {
-                return Ok(());
-            }
-            let Some(came_of_it) =
-                ouro_core::turn::given_up_disposition(&open.checkpoint, answered.approved)
-            else {
-                return Ok(());
+            let closed = match self.spent(&cp, ending)? {
+                Some(Spent { answer }) => self.close_approval(&cp.id, answer)?,
+                None => false,
             };
+            if !closed {
+                kept.push(cp);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether nobody will take approval `cp` further.
+    fn spent(
+        &self,
+        cp: &ApprovalCheckpoint,
+        ending: Option<&str>,
+    ) -> ouro_arc::Result<Option<Spent>> {
+        let store = &self.inner.store;
+        let at_work = |turns: &[ApprovalAnswerTurn]| {
+            (turns.iter()).any(|turn| turn.in_progress && Some(turn.key.as_str()) != ending)
+        };
+        let answers = store.approval_answers(&cp.id)?;
+        if let Some(first) = answers.first() {
+            let answer = Some(first.approved);
+            return Ok((!at_work(&answers)).then_some(Spent { answer }));
+        }
+        let begun = matches!(
+            cp.stage,
+            ApprovalStage::Executing { .. } | ApprovalStage::Executed { .. }
+        );
+        // One that began was answered somewhere else, where it may still be finished.
+        let mut over = !begun && cp.expires_at_ms <= self.now();
+        if let Some(before) = &cp.predecessor_id {
+            // Asked for by a step whose turn ended before it could show the card.
+            let answers = store.approval_answers(before)?;
+            over |= !answers.is_empty() && !at_work(&answers);
+        }
+        // Read last, and in this order: a card opens before the turn that asked ends, and its
+        // answer is on record before it is let go.
+        let open = over
+            && (lock(&self.inner.approvals).values()).any(|card| {
+                card.prompt.checkpoint_id == cp.id && card.prompt.expires_at_ms > self.now()
+            });
+        let over = over && !open && store.approval_answers(&cp.id)?.is_empty();
+        Ok(over.then_some(Spent { answer: None }))
+    }
+
+    /// Closes approval `id` unless somebody still holds it. An attempt this host left behind
+    /// holds nothing any more, though it may still renew its claim. Says whether it is closed.
+    fn close_approval(&self, id: &str, answer: Option<bool>) -> ouro_arc::Result<bool> {
+        use ouro_core::turn::{approval_owner, is_owner_live, is_owner_this_process};
+        let store = &self.inner.store;
+        // That attempt can change the row between the read and the write.
+        while let Some(open) = store.get_approval_with_generation(id)? {
+            let cp = &open.checkpoint;
+            if let Some(owner) = approval_owner(cp) {
+                let left = {
+                    let left = lock(&self.inner.left_approvals);
+                    left.contains(id)
+                        || cp.predecessor_id.as_ref().is_some_and(|p| left.contains(p))
+                };
+                let left_behind = left && is_owner_this_process(&owner);
+                if !left_behind && is_owner_live(&owner, self.now()) {
+                    return Ok(false);
+                }
+            }
+            let came_of_it = ouro_core::turn::spent_disposition(cp, answer, self.now());
             let generation = open.generation;
             if store.retire_approval_if_generation_with_disposition(id, generation, came_of_it)? {
                 break;
             }
         }
         lock(&self.inner.left_approvals).remove(id);
-        Ok(())
+        Ok(true)
     }
 
     /// Whether the turn wrote to the chat it answers, with `send_message`, before it failed.
@@ -7236,6 +7306,7 @@ impl Host {
                 replays.extend(self.replay_job(sense_id, t));
             }
         }
+        self.close_spent_approvals(None);
         (retries, replays)
     }
 
