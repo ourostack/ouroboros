@@ -1123,12 +1123,12 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. If I've since sent them messages about it, `step` first shows me those and leaves it open; call again to finish it. `kept_by`, or `link` later, names a card or task. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
+                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask that outlasts this turn, give their exact `words` and its `steps`. Finish each `step` by its original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes a promise only with no steps left. After a card is done, tell them, then `close`. Unkept promises stay on the now board. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, finish a `step` of it, `link` it to the work that keeps it, or `close` it."},
+                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, finish a `step` of it, `link` it to the work that keeps it, or `close` it. If I've since sent them messages about a step, `step` first shows me those and leaves it open; call again to finish it."},
                         "friend": {"type": "string", "description": "For `open`: who the promise is to, as a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence; optional with `words`."},
                         "words": {"type": "string", "description": "For `open`: what the person asked, copied exactly from a message they sent me."},
