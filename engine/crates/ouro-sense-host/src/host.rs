@@ -218,6 +218,24 @@ impl IngressApprovalContext {
         }
     }
 
+    /// The cards still waiting, as the agent is told of them.
+    fn told(&self) -> Vec<String> {
+        if matches!(self, Self::Unrecorded) {
+            return vec!["a card in this chat".into()];
+        }
+        let waiting = self.cards().iter().filter(|card| !card.answered);
+        waiting
+            .map(|card| match card.delivered {
+                true => format!(
+                    "the card in this chat (reply {} or {})",
+                    card.first,
+                    card.first + 1
+                ),
+                false => "a card that may not have reached this chat yet".into(),
+            })
+            .collect()
+    }
+
     /// How the inbound journal keeps it: null for no card, the card itself when there is one, as
     /// before several could wait, and a list of several.
     fn journaled(&self) -> Value {
@@ -1218,7 +1236,7 @@ impl Host {
         ctx.refusal_settled
     }
 
-    fn decision_store_failed(&self, step: &str, e: &ouro_arc::ArcError) {
+    fn decision_store_failed(&self, step: &str, e: &dyn std::fmt::Display) {
         self.emit(
             "decision_store_failed",
             Level::Error,
@@ -2604,7 +2622,7 @@ impl Host {
     ) -> Result<Option<u64>, String> {
         let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
         // Read once, as it comes in, and journaled with it: a replay answers what was open then.
-        let mut ask = self.read_ask(sense_id, &p, bound_approval.as_ref());
+        let mut ask = self.read_ask(sense_id, &p, &bound_approval);
         let payload = json!({
             "sense_id": sense_id,
             "key": key,
@@ -2688,13 +2706,9 @@ impl Host {
         if !cards.iter().any(|p| p.delivered) {
             return IngressApprovalContext::NoneOpen;
         }
-        let answers = match self.decisions().in_progress(transport, conversation) {
-            Ok(answers) => answers,
-            Err(e) => {
-                // Which card a word means can't be told, so it answers none.
-                self.decision_store_failed("in_progress", &e);
-                return IngressApprovalContext::Unrecorded;
-            }
+        let Some(answered) = self.unheard_answers(transport, conversation) else {
+            // Which card a word means can't be told, so it answers none.
+            return IngressApprovalContext::Unrecorded;
         };
         let mut bound: Vec<_> = cards
             .into_iter()
@@ -2706,22 +2720,65 @@ impl Host {
                 answered: false,
             })
             .collect();
-        for (turn, answer) in answers {
-            let waits = bound
-                .iter()
-                .any(|b| b.checkpoint_id == answer.checkpoint_id);
-            // Once its reply is known to have reached the chat, the person has heard back.
-            if !waits && !self.reply_landed(&turn) {
-                bound.push(InboundApprovalBinding {
-                    checkpoint_id: answer.checkpoint_id,
-                    digest: answer.digest,
-                    first: decisions::first_reply(),
-                    delivered: true,
-                    answered: true,
-                });
+        for answer in answered {
+            let waits = |b: &InboundApprovalBinding| b.checkpoint_id == answer.checkpoint_id;
+            if !bound.iter().any(waits) {
+                bound.push(answer);
             }
         }
         IngressApprovalContext::new(bound)
+    }
+
+    /// The requests answered in a chat, a card's or a job's, whose answer's turn isn't over and
+    /// hasn't been heard: a bare "approve" may be the same answer sent again. `None` when that
+    /// can't be read.
+    fn unheard_answers(
+        &self,
+        transport: &str,
+        conversation: &str,
+    ) -> Option<Vec<InboundApprovalBinding>> {
+        let read = || -> Result<Vec<_>, String> {
+            let cards = self.decisions().in_progress(transport, conversation);
+            let cards = cards.map_err(|e| e.to_string())?;
+            let cards = cards
+                .into_iter()
+                .map(|(turn, card)| (turn, card.checkpoint_id, card.digest));
+            let mut answers: Vec<_> = cards.collect();
+            for (turn, id) in self.asks_in_progress(transport, conversation)? {
+                let digest = self.asked(&id)?.map(|ask| ask.digest).unwrap_or_default();
+                answers.push((turn, id, digest));
+            }
+            Ok(answers)
+        };
+        let answers = read()
+            .map_err(|e| self.decision_store_failed("in_progress", &e))
+            .ok()?;
+        // Once its reply is known to have reached the chat, the person has heard back.
+        let unheard = answers
+            .into_iter()
+            .filter(|(turn, ..)| !self.reply_landed(turn));
+        Some(
+            unheard
+                .map(|(_, checkpoint_id, digest)| InboundApprovalBinding {
+                    checkpoint_id,
+                    digest,
+                    first: decisions::first_reply(),
+                    delivered: true,
+                    answered: true,
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether a bare "approve" sent to a chat with no card known to have reached it may still be
+    /// about a card: one whose delivery isn't confirmed, or an answer sent again.
+    fn may_mean_another(&self, transport: &str, conversation: &str) -> bool {
+        let now = self.now();
+        let cards = self.waiting_cards(&conv_key(transport, conversation));
+        cards.iter().any(|p| !p.expired(now))
+            || self
+                .unheard_answers(transport, conversation)
+                .is_none_or(|answers| !answers.is_empty())
     }
 
     /// Admits a job to its conversation, unless the same job is already in flight.

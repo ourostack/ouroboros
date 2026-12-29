@@ -58,6 +58,31 @@ fn unsettled_turns_with_lists_only_that_chats_open_turns_that_saved_one() {
 }
 
 #[test]
+fn unsettled_turns_noting_lists_only_that_chats_open_turns_that_noted_text() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for (key, chat, ask) in [
+        ("a", "c1", json!({"answers": ["cp-a", {"approved": true}]})),
+        ("b", "c1", json!({"answers": null})),
+        ("c", "c1", json!(null)),
+        ("d", "c2", json!({"answers": ["cp-d", {"approved": true}]})),
+    ] {
+        let said = json!({"params": {"conversation_id": chat}, "ask": ask});
+        s.record_inbound(&inbound(key, &said), 1).unwrap();
+    }
+    let open = |chat| {
+        s.unsettled_turns_noting("test", chat, "$.ask.answers[0]")
+            .unwrap()
+    };
+    assert_eq!(open("c1"), [("a".to_string(), "cp-a".to_string())]);
+    assert_eq!(open("c2"), [("d".to_string(), "cp-d".to_string())]);
+    s.begin_turn("a", 3, 2).unwrap();
+    assert_eq!(open("c1").len(), 1);
+    s.complete_turn("a").unwrap();
+    assert!(open("c1").is_empty());
+}
+
+#[test]
 fn duplicate_inbound_burst_yields_exactly_one_fresh() {
     let b = bundle();
     let s = store_in(b.path());

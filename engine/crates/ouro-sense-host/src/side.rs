@@ -359,10 +359,12 @@ impl Host {
             .is_some_and(|link| link.capabilities.typing);
         let said = job.said();
         // A card can wait while they talk of other things, so only words that fit it answer it.
-        let answers_card = said.as_ref().is_some_and(|said| {
-            let cards = job.bound_approval.cards();
-            (cards.iter()).any(|card| card.may_mean(&said.text))
-        });
+        // What was read against a job's question is the agent's to answer, not a card's.
+        let answers_card = job.ask.is_none()
+            && said.as_ref().is_some_and(|said| {
+                let cards = job.bound_approval.cards();
+                (cards.iter()).any(|card| card.may_mean(&said.text))
+            });
         typed
             && (said.is_some() || !job.files.is_empty())
             && !(answers_card || job.is_handed() || owed::is_owed_replay(&job.key))

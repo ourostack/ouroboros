@@ -22,7 +22,7 @@ use ouro_core::turn::{
     TurnOutcome, resume_turn_durable, resume_turn_observed, run_turn_observed,
 };
 use ouro_sense_host::friends::StaticFriends;
-use ouro_sense_host::host::{Host, HostParts};
+use ouro_sense_host::host::{Host, HostParts, ask_send_key};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, ResumeReply, TurnReply, TurnRequest, TurnRunner,
 };
@@ -1116,6 +1116,194 @@ fn an_approve_sent_again_between_two_attempts_never_answers_the_other_request() 
     assert_eq!(rig.host.poll_outage_replays(), 1);
     assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
     assert_eq!(turn(&rig, "m3"), (TurnStatus::Completed, 2));
+    stop(rig, client);
+}
+
+/// A scheduled job's call `id`, which waits for a yes and was asked about in Alice's chat, as
+/// request 101 and up.
+fn job_asks(rig: &Rig, clock: &Arc<ManualClock>, id: &str) -> String {
+    let call = ToolCall {
+        id: "call-1".into(),
+        name: id.into(),
+        input: json!({}),
+    };
+    let (rng, job) = (SeqRng::default(), format!("scheduled:{id}"));
+    let ttl = 15 * 60 * 1000;
+    let mut cp =
+        ApprovalCheckpoint::new(&rng, "bundle", &job, &call, clock.now_ms(), ttl, 0, vec![]);
+    cp.id = format!("job-{id}");
+    ApprovalStore::put(&rig.store, &cp).unwrap();
+    let chat = dm("unused", "").conversation_id;
+    let ask = rig.host.put_question(&cp, id, "chat", &chat).unwrap();
+    (rig.host)
+        .send_proactive("chat", &chat, &ask.text, &ask_send_key(&cp.id))
+        .unwrap();
+    cp.id
+}
+
+fn job_approved(rig: &Rig, id: &str) -> Option<bool> {
+    let answer = rig.host.ask_answer(id).unwrap();
+    answer.map(|answer| answer.approved)
+}
+
+#[test]
+fn a_job_and_two_cards_waiting_in_one_chat_are_each_answered_by_their_own_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let (client, rec) = connected(&rig);
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        rec.texts().last().unwrap().clone()
+    };
+    said("m1", "/ask deploy");
+    said("m2", "/ask publish");
+    let job = job_asks(&rig, &clock, "book");
+
+    let told = said("m3", "approve");
+    for part in [
+        "approved and denied nothing",
+        "101 (Run `book`)",
+        "(reply 1 or 2)",
+        "(reply 3 or 4)",
+    ] {
+        assert!(told.contains(part), "{part} in {told}");
+    }
+    assert_eq!(job_approved(&rig, &job), None);
+    assert_eq!(said("m4", "3"), "cp-publish approved=true");
+    assert_eq!(job_approved(&rig, &job), None);
+    let told = said("m5", "deny 101");
+    assert!(told.contains("[This denied request 101"), "{told}");
+    assert_eq!(job_approved(&rig, &job), Some(false));
+    // With only the one card left, the word can only mean that.
+    assert_eq!(said("m6", "approve"), "cp-deploy approved=true");
+    stop(rig, client);
+}
+
+#[test]
+fn an_approve_sent_again_while_a_card_is_acted_on_never_answers_a_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let gate = Arc::new(Gate::default());
+    let mut runner = asking_runner(&clock);
+    let held = gate.clone();
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |d: &ApprovalDecision| {
+        held.pass();
+        TurnReply::Text(format!("{} approved={}", d.checkpoint_id, d.approved))
+    });
+    let rig = host_on(dir.path(), &clock, runner);
+    let (client, _rec) = connected(&rig);
+    client.send_inbound(&dm("m1", "/ask deploy")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    client.send_inbound(&dm("m2", "approve")).unwrap();
+    gate.wait_reached(1);
+    // No card waits any more, and the job's question is the only one open.
+    let job = job_asks(&rig, &clock, "book");
+    client.send_inbound(&dm("m3", "approve")).unwrap();
+    wait_for("the second word is in", || {
+        rig.store.turn_attempt(&turn_key("m3")).unwrap().is_some()
+    });
+    gate.release();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(job_approved(&rig, &job), None);
+
+    // Once the first is answered, the word can only mean the job.
+    client.send_inbound(&dm("m4", "approve")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(job_approved(&rig, &job), Some(true));
+    stop(rig, client);
+}
+
+/// A runner like [`asking_runner`] that holds each turn told that it approved a job's request.
+fn holding_job_answers(clock: &Arc<ManualClock>, gate: &Arc<Gate>) -> Arc<FnRunner> {
+    let (asks, held) = (asking_runner(clock), gate.clone());
+    let mut r = FnRunner::new(move |req, ctx| {
+        if req.text.contains("[This approved request") {
+            held.pass();
+        }
+        asks.run(req, ctx)
+    });
+    Arc::get_mut(&mut r).unwrap().resume = Box::new(|d: &ApprovalDecision| {
+        TurnReply::Text(format!("{} approved={}", d.checkpoint_id, d.approved))
+    });
+    r
+}
+
+#[test]
+fn an_approve_sent_again_after_a_jobs_answer_never_answers_a_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let gate = Arc::new(Gate::default());
+    let rig = host_on(dir.path(), &clock, holding_job_answers(&clock, &gate));
+    let (client, rec) = connected(&rig);
+    client.send_inbound(&dm("m1", "/ask deploy")).unwrap();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    let job = job_asks(&rig, &clock, "book");
+    client.send_inbound(&dm("m2", "approve 101")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&dm("m3", "approve")).unwrap();
+    wait_for("the second word is in", || {
+        rig.store.turn_attempt(&turn_key("m3")).unwrap().is_some()
+    });
+    gate.release();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(job_approved(&rig, &job), Some(true));
+    let texts = rec.texts();
+    assert!(
+        !texts.iter().any(|t| t.contains("cp-deploy approved")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .last()
+            .unwrap()
+            .ends_with("Still waiting:\n\n- Run `deploy`: reply 1 to approve or 2 to deny"),
+        "{texts:?}"
+    );
+    stop(rig, client);
+}
+
+#[test]
+fn an_approve_sent_again_after_a_jobs_answer_never_answers_the_next_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let gate = Arc::new(Gate::default());
+    let rig = host_on(dir.path(), &clock, holding_job_answers(&clock, &gate));
+    let (client, _rec) = connected(&rig);
+    let first = job_asks(&rig, &clock, "book");
+    client.send_inbound(&dm("m1", "approve")).unwrap();
+    gate.wait_reached(1);
+    let next = job_asks(&rig, &clock, "pay");
+    client.send_inbound(&dm("m2", "approve")).unwrap();
+    wait_for("the second word is in", || {
+        rig.store.turn_attempt(&turn_key("m2")).unwrap().is_some()
+    });
+    gate.release();
+    assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    assert_eq!(job_approved(&rig, &first), Some(true));
+    assert_eq!(job_approved(&rig, &next), None);
+    stop(rig, client);
+}
+
+#[test]
+fn a_word_never_answers_a_job_while_a_cards_delivery_is_unconfirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let rig = host_on(dir.path(), &clock, asking_runner(&clock));
+    let sense = FlakyApprovalCardSense::new(true);
+    let client = connect_custom(&rig.host, "chat", "tok-chat", text_caps(), sense.clone());
+    let said = |key: &str, text: &str| {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+    };
+    said("m1", "/ask deploy");
+    let job = job_asks(&rig, &clock, "book");
+    // The person may have seen the card, so the word could mean either.
+    said("m2", "approve");
+    assert_eq!(job_approved(&rig, &job), None);
+    said("m3", "approve 101");
+    assert_eq!(job_approved(&rig, &job), Some(true));
     stop(rig, client);
 }
 

@@ -1385,6 +1385,29 @@ impl ArcStore {
             .collect()
     }
 
+    /// The turns of one conversation that aren't settled yet and whose message was journaled with
+    /// text at `path`, oldest first, each with that text.
+    pub fn unsettled_turns_noting(
+        &self,
+        transport: &str,
+        conversation: &str,
+        path: &str,
+    ) -> Result<Vec<(String, String)>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT t.inbound_key, json_extract(i.payload, ?3) FROM turn_attempts t \
+                 JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
+                 WHERE t.status IN ('pending','running') AND i.transport = ?1 \
+                 AND json_extract(i.payload, '$.params.conversation_id') = ?2 \
+                 AND json_type(i.payload, ?3) = 'text' ORDER BY i.seq",
+            )?;
+            let rows = stmt.query_map(params![transport, conversation, path], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
     /// [`Self::recover_incomplete`] over only the turns `claim` accepts, decided before any
     /// state changes. A turn it declines (one still live, or another sense's) is left exactly
     /// as it is, so the worker running it can still settle it.

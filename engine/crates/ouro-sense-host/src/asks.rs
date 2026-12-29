@@ -4,7 +4,7 @@
 //! The question and its answer are write-once facts beside the host's other decisions
 //! (`decisions.rs`). The scheduler asks, and resumes the job on the answer or on silence.
 
-use super::{Host, InboundApprovalBinding, reply_target, unified_threads};
+use super::{Host, IngressApprovalContext, reply_target, unified_threads};
 use crate::identity;
 use crate::runner::ApprovalPrompt;
 use ouro_arc::SideEffectStatus;
@@ -13,7 +13,7 @@ use ouro_core::policy::ApprovalCheckpoint;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
 use serde::{Deserialize, Serialize};
 
-/// Questions are numbered from 101, so `1` and `2` stay a chat card's own Approve and Deny.
+/// Questions are numbered from 101, so low numbers stay the chat cards' own Approve and Deny.
 /// Chosen with this feature on 2026-12-29, to keep the two apart; nothing depends on the size.
 const NUMBERED_AFTER: u64 = 100;
 
@@ -214,12 +214,12 @@ impl Host {
     }
 
     /// What `p` does about the questions open in its chat. `None` for a message that has nothing
-    /// to do with one, and for an answer to the chat's own `card`.
+    /// to do with one, and for an answer to one of the chat's own `cards`.
     pub(super) fn read_ask(
         &self,
         sense: &str,
         p: &InboundParams,
-        card: Option<&InboundApprovalBinding>,
+        cards: &IngressApprovalContext,
     ) -> Option<AskReading> {
         let [ContentBlock::Text { text }] = p.content_blocks.as_slice() else {
             return None;
@@ -244,13 +244,18 @@ impl Host {
             open.iter()
                 .find(|(_, sent)| sent.as_deref() == Some(id.as_str()))
         });
+        let has_card = !matches!(cards, IngressApprovalContext::NoneOpen);
+        // Cards number upwards while any waits, so one can reach a question's number.
+        let picks_card = words.says.is_none() && cards.cards().iter().any(|c| c.may_mean(text));
         let chosen = match (words.number, words.says) {
+            (Some(_), _) if picks_card => None,
             (Some(n), _) => open.iter().find(|(ask, _)| ask.number == n),
             (None, Some(_)) if replied.is_some() => replied,
             // One they may never have seen needs its number.
-            (None, Some(_)) if words.outright && !replies && card.is_none() && open.len() == 1 => {
-                open.first().filter(|(_, sent)| sent.is_some())
-            }
+            (None, Some(_)) if words.outright && !replies && !has_card && open.len() == 1 => open
+                .first()
+                .filter(|(_, sent)| sent.is_some())
+                .filter(|_| !self.may_mean_another(&p.transport, &p.conversation_id)),
             _ => None,
         };
         if let Some((ask, _)) = chosen {
@@ -261,13 +266,14 @@ impl Host {
             .map(|(ask, _)| format!("{} ({})", ask.number, ask.summary))
             .collect();
         match words.number {
-            // `1` and `2` are the card's own.
-            Some(n) if n <= NUMBERED_AFTER && (card.is_some() || open.is_empty()) => return None,
+            // Low numbers are the cards' own.
+            Some(n) if n <= NUMBERED_AFTER && (has_card || open.is_empty()) => return None,
+            Some(n) if picks_card && open.iter().all(|(ask, _)| ask.number != n) => return None,
             // A number on its own may answer anything the two were talking about.
             Some(_) if words.says.is_none() && open.is_empty() => return None,
             Some(_) => {}
             None if open.is_empty() => return None,
-            None if card.is_some() && !words.outright => return None,
+            None if has_card && !words.outright => return None,
             None => {}
         }
         if waiting.is_empty() {
@@ -278,9 +284,7 @@ impl Host {
                     .into(),
             });
         }
-        if card.is_some() {
-            waiting.push("the card in this chat (reply 1 or 2)".into());
-        }
+        waiting.extend(cards.told());
         Some(AskReading {
             answers: None,
             note: format!(
@@ -295,6 +299,19 @@ impl Host {
                 },
             ),
         })
+    }
+
+    /// The questions answered in a chat by messages whose turns aren't settled, each with its
+    /// turn's key.
+    pub(super) fn asks_in_progress(
+        &self,
+        transport: &str,
+        conversation: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        // Where [`AskReading::answers`] is journaled.
+        (self.inner.store)
+            .unsettled_turns_noting(transport, conversation, "$.ask.answers[0]")
+            .map_err(|e| e.to_string())
     }
 
     fn answer_to(&self, sense: &str, p: &InboundParams, ask: &Ask, approved: bool) -> AskReading {
