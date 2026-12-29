@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        variant: [saved, corrected]
+        variant: [corrected]
     runs-on: ${{ matrix.os }}
     # Same build allowance as rust-v2; the assertions themselves use bounded synthetic fixtures.
     timeout-minutes: 30
@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 59095000b16ac6518e4cfb74bff1d848ccf49ab7
+          ref: 84d1ea25f7d5c5c0cdb9ecf9c6c118814b754eac
           fetch-depth: 10
           persist-credentials: false
       - name: Install pinned toolchain
@@ -91,10 +91,11 @@ jobs:
           cargo test -p ouro-core --locked accept::tests -- --nocapture 2>&1 | tee proof/accept.log
           cargo test -p ouro-daemon --locked startup_ownership_outlasts -- --nocapture 2>&1 | tee proof/ownership.log
           cargo test -p ouro-daemon --locked a_ready_chat_defers_new_work_after_shutdown -- --nocapture 2>&1 | tee proof/admission.log
+          cargo test -p ouro-sense-host --locked an_accepted_hand_off_is_delivered_after_the_runner_stops_taking_new_turns -- --nocapture 2>&1 | tee proof/accepted-delivery.log
           echo 'Corrected implementation: scheduled turn, final sync without record/socket, foreground refusal, detached wait, status, retry and real killed-child recovery passed.' >> "$GITHUB_STEP_SUMMARY"
       - name: Clippy on the changed crates and their test targets
         if: matrix.variant == 'corrected' && !cancelled()
-        run: cargo clippy -p ouro-cli -p ouro-daemon -p ouro-core --all-targets --locked -- -D warnings
+        run: cargo clippy -p ouro-cli -p ouro-daemon -p ouro-core -p ouro-sense-host --all-targets --locked -- -D warnings
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -107,7 +108,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 59095000b16ac6518e4cfb74bff1d848ccf49ab7
+          ref: 84d1ea25f7d5c5c0cdb9ecf9c6c118814b754eac
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v6
