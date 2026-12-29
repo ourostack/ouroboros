@@ -430,7 +430,9 @@ export function pruneOldVersions(
   // command rebuilds what it needs. A command writing there now can make this fail; the next prune gets it.
   if (deleted.length > 0) {
     try { rmSync(path.join(cliHome, "cache", "node-compile"), { recursive: true, force: true }) } catch { /* next prune */ }
-    clearChosenCompileCache({ readdirSync, rmSync })
+    for (const folder of chosenCompileCache(readdirSync)) {
+      try { rmSync(folder, { recursive: true, force: true }) } catch { /* next prune */ }
+    }
   }
 
   const kept = installed.filter((v) => !deleted.includes(v))
@@ -450,19 +452,16 @@ export function pruneOldVersions(
  * NODE_COMPILE_CACHE can name any folder, so only what Node made there goes: a folder named for a Node build, holding
  * nothing but cached code.
  */
-function clearChosenCompileCache(deps: Required<Pick<OuroVersionManagerDeps, "readdirSync" | "rmSync">>): void {
+function chosenCompileCache(readdirSync: NonNullable<OuroVersionManagerDeps["readdirSync"]>): string[] {
   const chosen = process.env.NODE_COMPILE_CACHE
-  if (!chosen) return
-  try {
-    for (const entry of deps.readdirSync(chosen, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !NODE_CACHE_FOLDER.test(entry.name)) continue
-      const folder = path.join(chosen, entry.name)
-      try {
-        const inside = deps.readdirSync(folder, { withFileTypes: true })
-        if (inside.every((file) => file.isFile() && NODE_CACHE_FILE.test(file.name))) deps.rmSync(folder, { recursive: true, force: true })
-      } catch { /* next prune */ }
-    }
-  } catch { /* Nothing cached yet. */ }
+  if (!chosen) return []
+  const list = (dir: string) => {
+    try { return readdirSync(dir, { withFileTypes: true }) } catch { return null } // Nothing cached yet, or unreadable.
+  }
+  return (list(chosen) ?? [])
+    .filter((entry) => entry.isDirectory() && NODE_CACHE_FOLDER.test(entry.name))
+    .map((entry) => path.join(chosen, entry.name))
+    .filter((folder) => list(folder)?.every((file) => file.isFile() && NODE_CACHE_FILE.test(file.name)))
 }
 const NODE_CACHE_FOLDER = /^v\d+\.\d+\.\d+(-[\w.]+)?-(arm|arm64|ia32|loong64|mips|mipsel|ppc|ppc64|riscv64|s390x|x64)-[0-9a-f]{8}(-\d+)?$/
 /** Some Node versions add `.cache`, and one being written ends in six random characters. */
@@ -492,7 +491,7 @@ function unusedDeskCopies(keptVersionDirs: string[], home: string, readdirSync: 
 
 /**
  * The disk that `pruneOldVersions` would free by removing the previous version too, in bytes: its folder, the compile
- * cache and the Desk copies only it runs. Versions share dependencies by hard link, and a shared file frees nothing
+ * caches on the same disk and the Desk copies only it runs. Versions share dependencies by hard link, and a shared file frees nothing
  * until its last link goes, so a file counts only when every link to it goes.
  */
 export function bytesFreedWithoutPrevious(homeDir: string, preserve: string[]): number {
@@ -502,8 +501,10 @@ export function bytesFreedWithoutPrevious(homeDir: string, preserve: string[]): 
   const installed = listInstalledVersions({ homeDir })
   if (!previous || previous === current || preserve.includes(previous) || !installed.includes(previous)) return 0
   const versionDir = (version: string) => path.join(cliHome, "versions", version)
+  const disk = fs.statSync(versionDir(previous)).dev
   const pending = [
     versionDir(previous),
+    ...chosenCompileCache((dir, options) => fs.readdirSync(dir, options)),
     path.join(cliHome, "cache", "node-compile"),
     ...unusedDeskCopies(installed.filter((version) => version !== previous).map(versionDir), path.dirname(cliHome), (dir, options) => fs.readdirSync(dir, options)),
   ]
@@ -512,7 +513,7 @@ export function bytesFreedWithoutPrevious(homeDir: string, preserve: string[]): 
   while (pending.length > 0) {
     const file = pending.pop()!
     const stat = fs.lstatSync(file, { throwIfNoEntry: false })
-    if (!stat) continue
+    if (!stat || stat.dev !== disk) continue
     if (stat.isDirectory()) {
       try {
         pending.push(...fs.readdirSync(file).map((name) => path.join(file, name)))

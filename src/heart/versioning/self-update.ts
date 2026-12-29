@@ -237,6 +237,10 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   const finish = async (outcome: SelfUpdateOutcome, fields: Partial<SelfUpdateState> & { summary: string }): Promise<SelfUpdateResult> => {
     const { summary, ...rest } = fields
     const failed = SELF_UPDATE_FAILURE_OUTCOMES.has(outcome)
+    // This can remove the previous version, so it comes before looking for a missing one.
+    if (rest.waitingInstalled && rest.latestVersion && rest.latestVersion !== currentVersion) {
+      deps.pruneWaiting?.(rest.latestVersion, preserve)
+    }
     const missingPrevious = deps.missingPrevious?.() ?? null
     if (missingPrevious) recordRemoved(missingPrevious.version)
     // A newly activated version has the one it replaced to go back to.
@@ -251,9 +255,6 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
       ...(removedPrevious ? { removedPrevious } : {}),
       ...rest,
       detail: rest.detail ?? summary,
-    }
-    if (state.waitingInstalled && state.latestVersion && state.latestVersion !== currentVersion) {
-      deps.pruneWaiting?.(state.latestVersion, preserve)
     }
     await trackWait(deps, previous, state, summary, now)
     deps.writeState(state)

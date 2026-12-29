@@ -454,6 +454,37 @@ describe("runSelfUpdate", () => {
     }
   })
 
+  it.each(["memory", "a version check"])("remembers the previous version when a release waiting for %s takes its place", async (waitsFor) => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-waiting-"))
+    try {
+      const cli = path.join(homeDir, ".ouro-cli")
+      const versions = path.join(cli, "versions")
+      const [previous, current, waiting] = ["804", "805", "896"].map(n => `0.1.0-alpha.${n}`)
+      for (const v of [previous, current, waiting]) fs.mkdirSync(path.join(versions, v), { recursive: true })
+      fs.symlinkSync(path.join(versions, current), path.join(cli, "CurrentVersion"))
+      fs.symlinkSync(path.join(versions, previous), path.join(cli, "previous"))
+      fs.writeFileSync(path.join(cli, "self-update.json"), JSON.stringify({ schemaVersion: 1, enabled: true, lean: true, keepVersions: 2, reserveMb: 0, minMemAvailableMb: 250 }))
+      const m = machine({ current, latest: waiting, daemonRunning: true, daemonVersion: current })
+      const { getCurrentVersion, activate, missingPrevious, pruneWaiting } = createDefaultSelfUpdateDeps({ homeDir })
+      Object.assign(m.deps, { getCurrentVersion, activate, missingPrevious, pruneWaiting, isInstalled: () => true, sleep: async () => {} })
+      if (waitsFor === "memory") m.deps.memory = () => ({ availableBytes: 0, floorBytes: 250 * 1024 * 1024 })
+      else vi.mocked(m.deps.smokeTest).mockResolvedValueOnce({ ok: false, timedOutAfterMs: 60_000 })
+
+      expect((await runSelfUpdate(m.deps)).outcome).toBe(waitsFor === "memory" ? "deferred" : "check-timed-out")
+      expect(fs.readdirSync(versions).sort()).toEqual([current, waiting])
+      expect(fs.readdirSync(cli)).not.toContain("previous")
+      expect(m.state?.removedPrevious).toBe(previous)
+
+      m.deps.memory = () => null
+      m.deps.restartDaemon = vi.fn(async () => ({ ok: false, detail: "no answer" }))
+      expect((await runSelfUpdate(m.deps)).outcome).toBe("rolled-back")
+      expect(getCurrentVersion()).toBe(current)
+      expect(m.state?.removedPrevious).toBe(previous)
+    } finally {
+      fs.rmSync(homeDir, { recursive: true, force: true })
+    }
+  })
+
   it("updates a machine with a stopped daemon and leaves the daemon stopped", async () => {
     const m = machine({ intent: { schemaVersion: 1, mode: "latest", targetVersion: "0.1.0-alpha.805" } })
 
