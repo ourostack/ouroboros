@@ -125,6 +125,19 @@ impl Installation {
                 .file_name()
                 .ok_or_else(|| invalid("the engine has no name"))?,
         );
+        let program = match std::fs::canonicalize(&program) {
+            Ok(path) => path,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => program,
+            Err(e) => return Err(io_err(&program, e)),
+        };
+        // The installer replaces ASCII engine names with their lowercase spelling.
+        #[cfg(windows)]
+        let program = program.with_file_name(
+            program
+                .file_name()
+                .ok_or_else(|| invalid("the engine has no name"))?
+                .to_ascii_lowercase(),
+        );
         let key = format!(
             "{:x}",
             Sha256::digest(program.as_os_str().as_encoded_bytes())
@@ -595,5 +608,43 @@ mod tests {
                 .unwrap();
             assert!(body.contains("keep this work"), "{body}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn compatibility_program_casing_does_not_create_a_different_installation_census() {
+        let (dir, installation) = setup();
+        let alias = installation.program.with_file_name("ENGINE");
+        std::fs::rename(&installation.program, &alias).unwrap();
+        let same = Installation::new(&alias, installation.registry.parent().unwrap()).unwrap();
+        assert_eq!(same.program, installation.program);
+        assert_eq!(same.registry, installation.registry);
+        let db = dir.path().join("ouro.db");
+        let store = ArcStore::open(&db).unwrap();
+        store
+            .put_record("cares", "synthetic", &json!({"text": "keep this work"}))
+            .unwrap();
+        drop(store);
+        drop(same.opening(&db).unwrap());
+        let next = SCHEMA_VERSION + 1;
+        let mut prepared = same.replacing(next).unwrap();
+        std::fs::rename(&alias, dir.path().join("kept-engine")).unwrap();
+        std::fs::write(
+            &installation.program,
+            format!("\x1eouro-v2-schema:{next:010}\x1e"),
+        )
+        .unwrap();
+        prepared.commit().unwrap();
+        drop(prepared);
+        let replacement = Installation::new(
+            &installation.program,
+            installation.registry.parent().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replacement.registry, installation.registry);
+        drop(replacement.opening_schema(&db, next).unwrap());
+        drop(replacement.replacing(SCHEMA_VERSION).unwrap());
+        assert_eq!(supported_schema(&replacement.program).unwrap(), Some(next));
+        sentinel(&db);
     }
 }
