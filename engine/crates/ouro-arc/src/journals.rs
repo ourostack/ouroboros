@@ -1131,8 +1131,18 @@ impl ArcStore {
                 (TurnStatus::Pending, TurnStatus::Pending)
             };
             set_turn(tx, inbound_key, kept, turn.attempts, None, Some(error))?;
+            // Its approval may have been refused while its clean start was still ending.
+            if kept == TurnStatus::Abandoned && flag_in(tx, &unsettled_refusal_flag(inbound_key))? {
+                end_as_refused(tx, inbound_key, error)?;
+            }
             Ok(next)
         })
+    }
+
+    /// Whether `inbound_key` answered an approval whose turn the model then refused: all that is
+    /// left of it is to say so.
+    pub fn only_refusal_left(&self, inbound_key: &str) -> Result<bool> {
+        self.read_transaction(|tx| approval_refused(tx, inbound_key))
     }
 
     /// Records why the attempt failed without moving the turn: a failure no retry fixes is
@@ -2141,18 +2151,12 @@ fn finish_deferred_stop(tx: &Tx<'_>, key: &str, attempt: u32) -> Result<bool> {
     Ok(true)
 }
 
-/// How many more times a turn whose approval the model refused tries to say so: about a day at
-/// the longest wait between tries, four minutes. A store that can't save it by then won't.
-///
-/// Chosen by the agent slugger-mini-ouroboros-4113 on 2026-12-29 for #4999, so a lasting fault
-/// doesn't try for ever. A guess, not measured.
-const REFUSAL_TRIES: u32 = 360;
-
 /// Whether a turn may not be tried again. One whose approval the model refused still may: all
-/// that is left is to say so, which asks the model nothing. A bound of none ends that too.
+/// that is left is to say so, which asks the model nothing. However long that can't be saved,
+/// giving up would leave the approval's answer owed, as a message on its own. A bound of none
+/// ends it all the same.
 fn out_of_attempts(tx: &Tx<'_>, key: &str, fruitless: u32, max_attempts: u32) -> Result<bool> {
-    let refusal_waits = max_attempts > 0 && fruitless < max_attempts.saturating_add(REFUSAL_TRIES);
-    Ok(fruitless >= max_attempts && !(refusal_waits && approval_refused(tx, key)?))
+    Ok(fruitless >= max_attempts && (max_attempts == 0 || !approval_refused(tx, key)?))
 }
 
 /// Whether the model refused after the step that turn `answer` approved.
@@ -2525,13 +2529,6 @@ mod tests {
         assert_eq!(fail(1), TurnStatus::Pending);
         // A bound of none still ends it, as for a message nobody waits for any more.
         assert_eq!(fail(0), TurnStatus::Abandoned);
-        // So does a fault that lasts.
-        for (tried, ends) in [(REFUSAL_TRIES, false), (REFUSAL_TRIES + 1, true)] {
-            store
-                .transaction(|tx| set_turn(tx, "refused", TurnStatus::Running, tried, None, None))
-                .unwrap();
-            assert_eq!(fail(1) == TurnStatus::Abandoned, ends, "{tried}");
-        }
     }
 
     /// The turn that asked was given up, and its clean start asked for the approval; or it
@@ -2541,7 +2538,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
         let replay = format!("{}build:owed", crate::OWED_REPLAY_PREFIX);
-        for (key, bound) in [("asked", 0), ("owed", 0), (&*replay, 3)] {
+        for (key, bound) in [("asked", 0), ("owed", 0), ("ending", 1), (&*replay, 3)] {
             let inbound = InboundEvent {
                 transport: "chat",
                 idempotency_key: key,
@@ -2549,13 +2546,15 @@ mod tests {
             };
             store.record_inbound(&inbound, 1).unwrap();
             store.begin_turn(key, 1, 2).unwrap();
-            if bound == 0 {
-                store.fail_turn(key, "down", bound).unwrap();
-            } else {
-                store.complete_turn(key).unwrap();
+            match bound {
+                0 => store.fail_turn(key, "down", 0).map(drop),
+                // Its clean start has asked, and is still ending.
+                1 => store.fail_turn_before_clean_start(key, "down", 1).map(drop),
+                _ => store.complete_turn(key),
             }
+            .unwrap();
         }
-        for (origin, step) in [("asked", "a"), (&*replay, "b")] {
+        for (origin, step) in [("asked", "a"), (&*replay, "b"), ("ending", "c")] {
             let decided = json!({
                 "kind": "approval", "checkpoint_id": step, "origin": {"key": origin}
             });
@@ -2564,14 +2563,15 @@ mod tests {
                 .unwrap();
         }
         let refused = |keys: &[&str]| store.refused_keys(keys).unwrap().len();
-        let all = ["asked", "owed", &*replay];
+        let all = ["asked", "owed", "ending", &*replay];
         assert_eq!(refused(&all), 0);
-        for step in ["a", "b"] {
+        for step in ["a", "b", "c"] {
             store
                 .transaction(|tx| hide_refused_approval(tx, step, "safety", 3))
                 .unwrap();
         }
-        assert_eq!(refused(&all), 3);
+        store.fail_turn("ending", "down", 0).unwrap();
+        assert_eq!(refused(&all), 4);
         // Settling still counts as the first time, once.
         let waits = || store.flag(&unsettled_refusal_flag("asked")).unwrap();
         assert!(waits());
@@ -2580,7 +2580,7 @@ mod tests {
             .refuse_turn("asked", "safety", None, &[], &notes, 4)
             .unwrap();
         assert!(!waits());
-        assert_eq!(refused(&all), 3);
+        assert_eq!(refused(&all), 4);
     }
 
     #[test]

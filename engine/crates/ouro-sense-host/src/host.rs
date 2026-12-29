@@ -1127,7 +1127,9 @@ impl Host {
         // A clean start is told what they wrote, which no attempt got as far as reading. An
         // earlier attempt leaves the files alone: reading one that isn't ready asks for it in a
         // follow-up message, which would then answer beside the next attempt.
-        if ctx.attempt >= self.inner.config.max_turn_attempts {
+        if ctx.attempt >= self.inner.config.max_turn_attempts
+            && !self.only_refusal_left(&ctx.job.key)
+        {
             self.read_files(ctx.job);
             ctx.asked = written(&ctx.job.params);
             for note in ctx.job.file_notes() {
@@ -1145,6 +1147,12 @@ impl Host {
         self.decision_store_failed("refusal_stop", e);
         self.book_replay(ctx.job, ctx.attempt);
         false
+    }
+
+    /// Whether all that is left of this turn is to say the model refused. While that can't be
+    /// read it is taken as so, and looked at again: the other way it would be given up.
+    fn only_refusal_left(&self, key: &str) -> bool {
+        self.inner.store.only_refusal_left(key).unwrap_or(true)
     }
 
     fn decision_store_failed(&self, step: &str, e: &ouro_arc::ArcError) {
@@ -7554,6 +7562,8 @@ impl Host {
                 .is_ok_and(|row| row.is_some_and(|r| r.receipt.is_some()))
             && !self.answered(&t.inbound_key)
             && !self.has_unresolved_approval_outbound(&t.inbound_key)
+            // However late, they hear that the model refused.
+            && !self.only_refusal_left(&t.inbound_key)
     }
 
     /// Whether some `out:<turn>:<n>` holds an answer the turn is over with ([`Self::deliver`]):
