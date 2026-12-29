@@ -523,6 +523,7 @@ mod tests {
                 "heal:sense:imessage_send_failing:imessage",
                 "heal:sense:imessage_push_retrying:imessage",
                 "heal:sense:daemon_not_running",
+                "heal:sense:daemon_not_answering",
                 "heal:sense:sense_paused",
                 "heal:sense:sense_disconnected",
                 "heal:sense:sense_reports_error",
