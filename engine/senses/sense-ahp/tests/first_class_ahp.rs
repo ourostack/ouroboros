@@ -530,6 +530,7 @@ fn a_resume_starts_the_next_queued_message_in_each_chat_with_no_turn_running() {
         .as_str()
         .unwrap()
         .to_string();
+    a.ok("subscribe", json!({"channel": busy}));
     let queue = |id: &str| {
         json!({"type": "chat/pendingMessageSet", "kind": "queued", "id": id,
             "message": {"text": format!("follow-up {id}"), "origin": {"kind": "user"}}})
