@@ -2826,6 +2826,8 @@ enum Act {
     Halfway(&'static str),
     /// Says nothing for [`QUIET`], then answers.
     Think(&'static str),
+    /// The provider is down for a moment.
+    Down,
 }
 
 /// Answers its requests in turn, and any more with the last.
@@ -2870,6 +2872,7 @@ impl ModelExecutor for Scene {
                 ModelEvent::Stop(StopReason::ToolUse),
             ],
             Act::Say(words) => said(words),
+            Act::Down => return Err(ModelError::Unavailable("down".into())),
             Act::Think(words) => {
                 std::thread::sleep(QUIET);
                 said(words)
@@ -3168,32 +3171,41 @@ fn a_reply_goes_out_though_every_second_look_at_it_stands_still() {
 
 #[test]
 fn an_approved_turns_reply_goes_out_though_every_second_look_at_it_stands_still() {
-    for notes in [false, true] {
-        approved_with_a_stuck_look(notes);
-    }
+    approved_with_a_stuck_look(false, None);
+    approved_with_a_stuck_look(true, None);
+    // Then the answer to the card opens a turn of its own to go on in.
+    approved_with_a_stuck_look(false, Some(Act::Down));
 }
 
-fn approved_with_a_stuck_look(notes: bool) {
+fn approved_with_a_stuck_look(notes: bool, first: Option<Act>) {
     let dir = tempfile::tempdir().unwrap();
     let root = chat_bundle(dir.path());
-    let scene = Scene::new(vec![
-        Act::Call("sign", json!({})),
-        Act::Say(REPLY),
-        Act::Say("What did you ask?"),
-    ]);
+    let mut acts = vec![Act::Call("sign", json!({}))];
+    let down = first.is_some();
+    acts.extend(first);
+    acts.extend([Act::Say(REPLY), Act::Say("What did you ask?")]);
+    let steps = acts.len() - 1;
+    let scene = Scene::new(acts);
     let brain = Arc::new(StuckLook(Arc::clone(&scene), notes)) as Arc<dyn ModelExecutor>;
     let noted = root.join("notes.txt");
     let hands = Arc::new(NoteTool(noted.clone(), Arc::new(Stuck(None))));
-    let (_daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    let (_daemon, host, sense, outbox, clock) =
+        connected_with(&root, hands, brain, NOON, Some(STALL));
     let sent = || outbox.0.lock().unwrap().len();
     say(&sense, "m1", "note it", NOON);
     until("a card", &root, || sent() == 1);
     assert!(host.wait_idle(PATIENCE));
     say(&sense, "m2", "approve", NOON);
+    if down {
+        until("the outage", &root, || scene.asked().len() == 2);
+        assert!(host.wait_idle(PATIENCE));
+        clock.advance(600_000);
+        host.poll_outage_replays();
+    }
     until("a reply", &root, || sent() == 2);
     assert!(host.wait_idle(PATIENCE));
     assert_eq!(outbox.0.lock().unwrap()[1], REPLY);
-    assert_eq!(scene.asked().len(), 2, "it was not written again");
+    assert_eq!(scene.asked().len(), steps, "it was not written again");
     let ran = std::fs::read_to_string(noted).unwrap().lines().count();
     assert_eq!(ran, 1 + usize::from(notes), "each call ran once");
     sense.shutdown();
