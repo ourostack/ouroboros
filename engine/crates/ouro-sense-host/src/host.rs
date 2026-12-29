@@ -6503,7 +6503,12 @@ impl Host {
                 let detail = failure_detail(&self.inner.config.redactor, &e.to_string());
                 let saved = if uncertain {
                     store.unconfirmed_send(idempotency_key, &detail, false, self.now())
-                } else if matches!(&e, LinkError::Rejected(_)) {
+                } else if matches!(&e, LinkError::Rejected(r) if
+                    r.code == code::TERMINAL
+                        || r.data.as_ref().is_some_and(|d|
+                            d["verdict"] == "refused" || d["may_have_arrived"] == false
+                                || d["nothing_sent"] == true))
+                {
                     store.record_refusal(idempotency_key, None, self.now())
                 } else {
                     store.quarantine_side_effect(idempotency_key, self.now())

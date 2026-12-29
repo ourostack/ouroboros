@@ -695,9 +695,7 @@ fn said_in(send: &Value, receipt: &Value) -> String {
         .or_else(|| send["attachments"].as_array())
         .map_or(0, Vec::len);
     let mut said: Vec<&str> = Some(text).filter(|t| !t.is_empty()).into_iter().collect();
-    if text_only {
-        said.push("[Only the text arrived; files were not delivered]");
-    } else {
+    if !text_only {
         said.extend(std::iter::repeat_n("[you sent a file here]", files));
     }
     said.join("\n")
@@ -6943,7 +6941,7 @@ impl Daemon {
                 let at = format_utc_iso8601(send.at_ms);
                 let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
                 let settled = send.kind != ouro_arc::MomentKind::Unconfirmed;
-                let status = match &send.message_id {
+                let mut status = match &send.message_id {
                     _ if send.kind == ouro_arc::MomentKind::NotSent => {
                         "not sent after all: it reached nobody".into()
                     }
@@ -6957,6 +6955,13 @@ impl Daemon {
                         }
                     ),
                 };
+                if send
+                    .message_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX))
+                {
+                    status.push_str("; only the text arrived; files were not delivered");
+                }
                 let clean =
                     |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
                 // A file's name, why a part failed and the sending session aren't a guest's.
