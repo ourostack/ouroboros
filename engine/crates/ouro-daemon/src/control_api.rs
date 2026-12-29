@@ -2266,6 +2266,7 @@ impl ModelExecutor for TurnModel {
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
         if !self.turn.step(cancel) {
+            cancel.skip_model_call();
             return Err(ModelError::Cancelled);
         }
         let told = self
@@ -4282,6 +4283,18 @@ mod tests {
         );
         drop(held);
         assert!(waiting.join().unwrap().is_err(), "it never ran");
+        let calls = daemon
+            .arc_store()
+            .unwrap()
+            .query_readonly(
+                "SELECT call_id FROM model_calls WHERE session = 'queue'",
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            calls.row_count, 0,
+            "the stopped turn never reached the model"
+        );
         let tasks = daemon.arc_store().unwrap().list_scheduled_tasks().unwrap();
         assert_eq!(tasks.len(), 1, "the agent hears once: {tasks:?}");
         let told = &tasks[0].prompt;

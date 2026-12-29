@@ -1262,7 +1262,8 @@ impl BackgroundScheduler {
         if !reclaimed && saved.is_none() {
             return Ok(false);
         }
-        let Some(relay) = arc.reminder_handoffs(&run)?.outcome else {
+        let handoffs = arc.reminder_handoffs(&run)?;
+        let Some(relay) = handoffs.outcome else {
             return Ok(false);
         };
         // Recovery can release an old sender after the hand-off receipt was saved.
@@ -1302,7 +1303,8 @@ impl BackgroundScheduler {
             receipt.outcome = "undelivered".into();
             receipt.summary = truncate_summary(&format!("Not delivered: {diagnostic}"));
         }
-        if !arc.finish_handed_reminder(claim, &receipt)? {
+        let delivered_for = handoffs.any_delivered.then_some(run.as_str());
+        if !arc.finish_handed_reminder(claim, &receipt, delivered_for)? {
             return Ok(true);
         }
         self.daemon.mark_snapshots_dirty();
@@ -2207,11 +2209,12 @@ impl HabitRunner for LiveHabitRunner {
             Some(files) => writing_for(Some(ouro_arc::HabitOrigin::SelfMade), files, tools),
             None => tools,
         };
+        let turn = format!("habit-manual:{habit_id}:{}", random_hex(&OsRng, 12));
         let rest = crate::rest::Rest::local(
             self.store.clone(),
             self.clock.clone(),
             self.redactor.clone(),
-            format!("habit-manual:{habit_id}:{}", random_hex(&OsRng, 12)),
+            turn.clone(),
         );
         let tools: Arc<dyn ToolExecutor> =
             Arc::new(ouro_hands::CompositeTools::new(vec![Arc::new(rest), tools]));
@@ -2316,7 +2319,19 @@ impl HabitRunner for LiveHabitRunner {
         }
 
         let rng = OsRng;
-        let cancel = CancelToken::new();
+        let calls = Arc::new(crate::nerves::model_calls::TurnCalls {
+            store: self.store.clone(),
+            clock: self.clock.clone(),
+            sink: self.sink.clone(),
+            redactor: self.redactor.clone(),
+            turn,
+            session: session.clone(),
+            requested_model: model_name.clone(),
+            account: lane_cfg.provider.clone(),
+            scheduled: Vec::new(),
+            inline: Mutex::default(),
+        });
+        let cancel = CancelToken::new().with_model_calls(calls.clone());
         let model = SessionMediaExecutor::new(
             model.as_ref(),
             bundle.root(),
@@ -2388,6 +2403,7 @@ impl HabitRunner for LiveHabitRunner {
         };
         let handed_off = InTurn::begin(&self.store, &self.redactor, &session, trust);
         let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
+        let own_jobs = own_jobs.recording(&calls.inline);
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
@@ -2404,9 +2420,13 @@ impl HabitRunner for LiveHabitRunner {
             &deps,
             &cfg,
             &mut history,
-            ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
+            crate::resume::mark(
+                ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
+                &calls.turn,
+            ),
             observer,
         );
+        calls.finish(&outcome);
         own_jobs.end(
             &history,
             outcome.as_ref().is_ok_and(crate::answered_or_waits),

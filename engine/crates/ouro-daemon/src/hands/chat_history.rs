@@ -269,6 +269,23 @@ impl ToolExecutor for ChatHistory {
             Err(text) => ToolOutcome::error(text),
         }
     }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &ouro_core::CancelToken,
+    ) -> ToolOutcome {
+        let before = ["remove", "restore"].into_iter().find_map(|key| {
+            let index = self.item(&call.input, key).ok()??;
+            Some((index, self.current(index)))
+        });
+        let out = self.execute(call, ctx);
+        if !out.is_error && before.is_some_and(|(index, mark)| self.current(index) != mark) {
+            cancel.acted();
+        }
+        out
+    }
 }
 
 #[cfg(test)]

@@ -494,6 +494,161 @@ fn a_turn_reports_the_prompt_cache_reads_and_writes_of_all_its_steps() {
 }
 
 #[test]
+fn arc_query_counts_each_monitor_wake_once_and_keeps_a_write_before_no_reply() {
+    struct Update;
+    impl ToolExecutor for Update {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("update_flag", "Update the flag.", json!({"type":"object"}))
+                    .with_effect(ouro_core::Effect::Write, false),
+            ]
+        }
+
+        fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+            ToolOutcome::ok("updated")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, clock) = daemon(&root);
+    let d = d.with_extra_tools(Arc::new(Update));
+    let model = Scripted::new(|n, _| match n {
+        0 => tool_call("write", "update_flag", usage(12, 3, 8, 2)),
+        1 => reply("NO_REPLY", usage(14, 1, 10, 0)),
+        2 => stream(vec![
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "show",
+                "chat_history",
+                json!({}),
+            ))),
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "noop",
+                "chat_history",
+                json!({"restore":1,"remove":0}),
+            ))),
+            Ok(ModelEvent::Usage(usage(5, 1, 0, 0))),
+            Ok(ModelEvent::Stop(StopReason::ToolUse)),
+        ]),
+        4 => stream(vec![
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "edit",
+                "chat_history",
+                json!({"remove":1,"restore":0}),
+            ))),
+            Ok(ModelEvent::Usage(usage(3, 1, 0, 0))),
+            Ok(ModelEvent::Stop(StopReason::ToolUse)),
+        ]),
+        _ => reply("NO_REPLY", usage(7, 2, 4, 0)),
+    });
+    let wake = |key| {
+        let mut req = turn("scheduled:watch", "check", key);
+        req.transport = Some("scheduler".into());
+        req.trust = Trust::Own;
+        req
+    };
+    let first = wake("scheduled:watch:1");
+    d.try_run_scheduled_turn_arc(&first, model.clone())
+        .unwrap()
+        .unwrap();
+    clock.advance(100);
+    d.try_run_scheduled_turn_arc(&wake("scheduled:watch:2"), model.clone())
+        .unwrap()
+        .unwrap();
+    clock.advance(100);
+    d.try_run_scheduled_turn_arc(&wake("scheduled:watch:3"), model.clone())
+        .unwrap()
+        .unwrap();
+    clock.advance(100);
+    d.try_run_scheduled_turn_arc(&wake("scheduled:watch:4"), model.clone())
+        .unwrap()
+        .unwrap();
+    drop(d);
+
+    let (d, _) = daemon(&root);
+    assert_eq!(
+        d.run_turn(&first, model.as_ref()).unwrap().status,
+        "duplicate"
+    );
+    let sql = format!(
+        "SELECT turn_id, outcome, count(DISTINCT call_id) AS calls, sum(input_tokens) AS tokens_in, \
+         sum(cached_input_tokens) AS cached, sum(cache_write_tokens) AS written, sum(output_tokens) AS tokens_out \
+         FROM model_calls WHERE habit_id = 'watch' GROUP BY turn_id, outcome \
+         HAVING min(started_ms) >= {NEW_YEAR_MS} AND min(started_ms) < {} ORDER BY turn_id",
+        NEW_YEAR_MS + 300
+    );
+    let mut ask = turn(
+        "lookup",
+        &format!("/tool arc_query {}", json!({"sql":sql})),
+        "query",
+    );
+    ask.trust = Trust::Own;
+    d.run_turn(&ask, &ouro_daemon::SyntheticModel).unwrap();
+    let history = saved_history(&root, "lookup");
+    let rows = history
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            ContentBlock::ToolResult {
+                content,
+                is_error: false,
+                ..
+            } => Some(serde_json::from_str::<Value>(content).unwrap()["rows"].clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        rows,
+        json!([
+            {"turn_id":"scheduled:watch:1","outcome":"acted","calls":2,"tokens_in":26,"cached":18,"written":2,"tokens_out":4},
+            {"turn_id":"scheduled:watch:2","outcome":"rested","calls":2,"tokens_in":12,"cached":4,"written":0,"tokens_out":3},
+            {"turn_id":"scheduled:watch:3","outcome":"acted","calls":2,"tokens_in":10,"cached":4,"written":0,"tokens_out":3}
+        ])
+    );
+}
+
+#[test]
+fn an_abandoned_stream_cannot_settle_the_new_attempts_usage() {
+    struct Late;
+    impl ModelExecutor for Late {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            let call = cancel.dispatch_model(&request.model, None, None);
+            let report = call.report();
+            report.response(Some("old"), None, Some(usage(4, 0, 0, 0)));
+            cancel.abandon();
+            report.response(Some("old"), None, Some(usage(4, 8, 0, 0)));
+            cancel.acted();
+            Ok(call.stream(reply("late", usage(4, 8, 0, 0))?))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    let req = turn("desk", "check", "abandoned");
+    let report = d
+        .run_turn_unjournaled(&req, &Late, CancelToken::new())
+        .unwrap();
+    assert_eq!(report.status, "cancelled");
+    let rows = d
+        .arc_store()
+        .unwrap()
+        .query_readonly(
+            "SELECT input_tokens, output_tokens, ended_ms, outcome FROM model_calls",
+            Default::default(),
+        )
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows,
+        [json!({"input_tokens":4,"output_tokens":0,"ended_ms":null,"outcome":null})]
+    );
+}
+
+#[test]
 fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
