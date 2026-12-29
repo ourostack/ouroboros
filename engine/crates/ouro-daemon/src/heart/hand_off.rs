@@ -202,6 +202,13 @@ pub(crate) fn is_of_one(id: &str) -> bool {
     id.strip_prefix("wake-").unwrap_or(id).starts_with(PREFIX)
 }
 
+/// Whether scheduled task `id` only tells the asker a job's news. It quotes the job, and does none
+/// of it.
+pub(crate) fn is_news_of_one(id: &str) -> bool {
+    id.strip_prefix("wake-")
+        .is_some_and(|job| job.starts_with(PREFIX))
+}
+
 /// Whether a turn with `trust` may see `task`: a handed-off job and its wake, only with the trust
 /// it was handed off with.
 pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
@@ -309,9 +316,10 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
             1 => made.clone(),
             _ => format!("{made}-{nth}"),
         };
+        // On lines of its own, since only a whole line names the promise step a job takes.
         let mut prompt = format!(
             "This job was handed to you from a conversation. Do it here, on your own, until it is \
-             done.\n\nThe job: {job}\nDone means: {done_when}\n"
+             done.\n\nThe job:\n{job}\nDone means: {done_when}\n"
         );
         if let Some(words) = words {
             prompt.push_str(&format!("What they asked, in their words:\n{words}\n"));
