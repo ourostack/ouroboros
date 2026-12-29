@@ -31,12 +31,18 @@ async function main() {
   await once(server, "listening")
   const origin = `http://127.0.0.1:${server.address().port}`
   const navigate = async (tab, route, expected) => {
-    await tab.page("Page.navigate", { url: origin + route })
+    const navigation = await tab.page("Page.navigate", { url: origin + route })
+    if (navigation.errorText) {
+      await screenshot(tab, "navigation-failed")
+      throw new Error(`stand-in navigation failed: ${navigation.errorText}`)
+    }
     for (let look = 0; look < 40; look++) {
       await edge.sleep(50)
       if (await tab.evaluate('document.querySelector("#state")?.textContent') === expected) return
     }
-    throw new Error(`stand-in page did not show ${expected}`)
+    await screenshot(tab, "navigation-failed")
+    const shown = await tab.evaluate('({ url: location.href, title: document.title, text: document.body?.innerText.slice(0, 500) })')
+    throw new Error(`stand-in page did not show ${expected}: ${JSON.stringify(shown)}`)
   }
   const screenshot = async (tab, name) => {
     const { data } = await tab.page("Page.captureScreenshot", { captureBeyondViewport: false })

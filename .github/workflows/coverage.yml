@@ -95,7 +95,7 @@ jobs:
           fi
           command -v google-chrome
           wrapper="$RUNNER_TEMP/profile-cleanup-browser"
-          printf '%s\n' '#!/bin/bash' 'exec google-chrome --headless=new --no-sandbox --no-proxy-server --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --host-resolver-rules="MAP * ~NOTFOUND" "$@"' > "$wrapper"
+          printf '%s\n' '#!/bin/bash' 'exec google-chrome --headless=new --no-sandbox --no-proxy-server --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --host-resolver-rules="EXCLUDE 127.0.0.1, MAP * ~NOTFOUND" "$@"' > "$wrapper"
           chmod +x "$wrapper"
           echo "ran=true" >> "$GITHUB_OUTPUT"
           node .github/scripts/profile-cleanup-proof.cjs "$wrapper" "$RUNNER_TEMP/evidence/profile-cleanup-5036"
