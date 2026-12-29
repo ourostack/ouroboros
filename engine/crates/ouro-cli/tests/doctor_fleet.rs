@@ -440,14 +440,12 @@ fn state_others_can_read_is_said_before_the_checks_that_can_run_out_of_time() {
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .find(|v| v["checking"] == "for updates")
             .unwrap();
-        let open = found["found"]["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|d| d["code"] == "state_permissions_loose");
-        assert!(
-            open.is_some_and(|d| d["message"].as_str().unwrap().contains("session-media")),
-            "{more:?}: {found}"
-        );
+        let said = found["found"]["diagnostics"].as_array().unwrap();
+        // `state` itself can be loose too, so look through every finding of this kind.
+        let linked = said.iter().any(|d| {
+            d["code"] == "state_permissions_loose"
+                && d["message"].as_str().unwrap().contains("session-media")
+        });
+        assert!(linked, "{more:?}: {found}");
     }
 }
