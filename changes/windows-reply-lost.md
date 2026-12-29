@@ -1,0 +1,1 @@
+On Windows, a reply from the agent's background service could be cut off, or its connection could stay open, when the service had started another program while answering. Now the reply arrives whole and the connection ends with it. (#5105)

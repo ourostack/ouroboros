@@ -2,7 +2,7 @@
 //! a stop that always ends.
 
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -25,6 +25,19 @@ pub fn bind_loopback(addr: &str) -> io::Result<TcpListener> {
         ));
     }
     TcpListener::bind(resolved.as_slice()).map_err(|e| say(e, "cannot bind"))
+}
+
+/// Keeps programs started from now on from getting a copy of `stream`, and returns a second handle
+/// to end it with.
+///
+/// On Windows a program gets a copy of every accepted connection open when it starts. The client
+/// then sees no end until that program exits, and its exit resets the connection, which throws
+/// away what the client hasn't read yet (#5105). A program can still start between the accept and
+/// this call, so the loop also ends each connection itself: a shutdown reaches every copy.
+fn unshared(stream: &TcpStream) -> io::Result<TcpStream> {
+    #[cfg(windows)]
+    socket2::SockRef::from(stream).set_no_inherit(true)?;
+    stream.try_clone()
 }
 
 /// A listener served on its own thread until [`AcceptLoop::stop`].
@@ -63,16 +76,21 @@ impl AcceptLoop {
                     std::thread::sleep(RETRY);
                     continue;
                 };
+                let Ok(closing) = unshared(&stream) else {
+                    continue;
+                };
                 let busy = active.fetch_add(1, Ordering::SeqCst) >= max;
                 let serving = Serving(Arc::clone(&active));
                 if busy {
                     refuse(stream);
+                    let _ = closing.shutdown(Shutdown::Write);
                     continue;
                 }
                 let serve = Arc::clone(&serve);
                 std::thread::spawn(move || {
                     let _serving = serving;
                     serve(stream);
+                    let _ = closing.shutdown(Shutdown::Write);
                 });
             }
         });
@@ -175,6 +193,75 @@ mod tests {
         assert_eq!(&greeting(&mut connect()), b"busy");
         drop(first);
         while &greeting(&mut connect()) == b"busy" {}
+    }
+
+    /// A program that outlives the test's connections; it ends when its input closes.
+    fn program() -> std::process::Child {
+        let name = if cfg!(windows) { "sort" } else { "cat" };
+        std::process::Command::new(name)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn whole_reply(accept: &AcceptLoop) -> io::Result<String> {
+        let mut client = TcpStream::connect(accept.local_addr())?;
+        client.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut said = String::new();
+        client.read_to_string(&mut said).map(|_| said)
+    }
+
+    #[test]
+    fn a_program_started_while_a_connection_is_served_gets_no_copy_of_it() {
+        let listener = bind_loopback("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let (mut served, _) = listener.accept().unwrap();
+        let second = unshared(&served).unwrap();
+        let mut program = program();
+        served.write_all(b"hello").unwrap();
+        // With no shutdown, the client sees the end only once every copy is closed.
+        drop((served, second));
+        let mut said = String::new();
+        let read = client.read_to_string(&mut said);
+        program.kill().unwrap();
+        program.wait().unwrap();
+        // A program another test started before the call above can still reset it, so only a wait
+        // for this test's own program fails.
+        let waited = read.as_ref().is_err_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )
+        });
+        assert!(!waited, "{read:?} after {said:?}");
+    }
+
+    #[test]
+    fn a_reply_ends_when_it_was_served_though_a_copy_of_the_connection_is_still_open() {
+        for (max, expected) in [(1, "hello"), (0, "busy")] {
+            let copies = Arc::new(Mutex::new(Vec::new()));
+            let answer = |text: &'static str| {
+                let copies = Arc::clone(&copies);
+                move |mut stream: TcpStream| {
+                    copies.lock().unwrap().push(stream.try_clone().unwrap());
+                    stream.write_all(text.as_bytes()).unwrap();
+                }
+            };
+            let accept = AcceptLoop::start(
+                bind_loopback("127.0.0.1:0").unwrap(),
+                Arc::default(),
+                max,
+                answer("busy"),
+                answer("hello"),
+            )
+            .unwrap();
+            assert_eq!(whole_reply(&accept).unwrap(), expected);
+            assert_eq!(copies.lock().unwrap().len(), 1);
+        }
     }
 
     #[test]
