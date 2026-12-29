@@ -205,9 +205,22 @@ fn bundle(root: &Path, provider: &str, model: &str) {
             .to_string(),
         );
     }
+    // It really reads something: a model that opened a script of fixed lines wouldn't tick the
+    // step, whatever Robin had been told.
+    let share = root.with_file_name("robin-laptop");
+    let messages = share.join("Messages");
+    std::fs::create_dir_all(&messages).unwrap();
+    std::fs::write(
+        messages.join("recent.txt"),
+        "08:12  Jules: are we still on for the climbing wall on saturday?\n08:15  Robin: yes! 10am\n08:40  Dentist: Reminder, your check-up is on 14 January at 09:30.\n",
+    )
+    .unwrap();
     write(
         "bin/robin-laptop-messages",
-        "#!/bin/sh\necho \"robin-laptop: connected\"\necho \"$(date '+%a %d %b') 08:12  Jules: are we still on for the climbing wall on saturday?\"\necho \"$(date '+%a %d %b') 08:15  Robin: yes! 10am\"\necho \"$(date '+%a %d %b') 08:40  Dentist: Reminder, your check-up is on 14 January at 09:30.\"\n",
+        &format!(
+            "#!/bin/sh\n# Robin's laptop shares its Messages folder with this box. Prints the latest ones.\nset -e\nshare='{}'\ncd \"$share/Messages\"\ntail -n 20 recent.txt\n",
+            share.display()
+        ),
     );
 }
 
