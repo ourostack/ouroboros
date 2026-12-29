@@ -47,6 +47,11 @@ describe("a MiniMax reply that says it failed in base_resp", () => {
     expect((error as unknown as { headers: Headers }).headers.get("retry-after")).toBe("30")
   })
 
+  it("finds the code in a failed reply written as a stream", async () => {
+    answerWith(`data: ${JSON.stringify(refusal(1008, "insufficient balance"))}\n\ndata: [DONE]\n\n`, { status: 429, headers: { "content-type": "text/event-stream" } })
+    expect(await failure(turn())).toMatchObject({ is: "usage-limit", status: 429 })
+  })
+
   it("leaves a code it doesn't know to the HTTP status", async () => {
     asJson(refusal(2999), 503)
     expect(await failure(turn())).toMatchObject({ is: "server-error", message: "MiniMax refused the request (2999)" })

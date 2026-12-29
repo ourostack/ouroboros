@@ -2645,8 +2645,8 @@ async function runCountedTurn(
             callbacks.onError(new Error("request too large, sending less history and retrying..."), "transient");
             return callProviderTurnWithOverflowRecovery()
           }
-          // A provider may refuse an oversized request with a bare 400 (Copilot does): at half the window or more, treat it as one.
-          const refusedLarge = isRejectedRequest(error) && estimateTokensForMessages(attemptMessages) * 2 >= getContextConfig(providerRuntime.model).maxTokens
+          // A provider may refuse an oversized request with a bare 400 (Copilot does): at half the window or more, treat it as one unless it says why.
+          const refusedLarge = isRejectedRequest(error) && providerRuntime.classifyError(error as Error) === "unknown" && estimateTokensForMessages(attemptMessages) * 2 >= getContextConfig(providerRuntime.model).maxTokens
           if ((isContextOverflow(error) || refusedLarge) && !overflowRetried) {
             overflowRetried = true;
             const protectedStart = currentUserMessage ? Math.max(0, attemptMessages.indexOf(currentUserMessage)) : 0
