@@ -1,6 +1,6 @@
 use super::super::carry::*;
 use super::super::mail::{MAIL, Mail};
-use super::super::voice::{TWILIO_ACCOUNT, VOICE};
+use super::super::voice::{Line, TWILIO_ACCOUNT, VOICE};
 use super::mail::Service;
 use super::voice::{ANSWER, Phones, both, line, number};
 use super::*;
@@ -206,6 +206,28 @@ fn a_phone_number_still_rings_the_agent() {
     assert_eq!(new.now(1)["voice_url"], "");
     assert_eq!(new.mac.kept(TWILIO_ACCOUNT), old.mac.kept(TWILIO_ACCOUNT));
     assert_eq!(new.mac.restarts.borrow().len(), 1);
+}
+
+#[test]
+fn a_phone_line_comes_with_the_speech_model_it_had() {
+    for model in ["tts-other", "none"] {
+        let old = Phones::new(vec![number(1, json!({}))]);
+        let listen = free();
+        let had = Line {
+            speech_model: Some(model),
+            ..line(&listen)
+        };
+        assert_eq!(old.connect(&both(), &had).0, "done");
+        let mut new = Phones::new(vec![number(1, json!({"voice_url": ANSWER}))]);
+        new.mac = new.mac.alone();
+        new.mac.needs_a_restart(2);
+        let (said, states) = new.mac.bring(&[&VOICE], &[old.mac.record(&VOICE)]);
+        assert_eq!(states, ["voice here"], "{said}");
+        let job = new.mac.job_of("voice");
+        let at = job.iter().position(|option| option == "--speech-model");
+        let has = at.map_or("none", |at| job[at + 1].as_str());
+        assert_eq!(has, model, "{job:?}");
+    }
 }
 
 #[test]
