@@ -73,18 +73,23 @@ fn installed_binary_name(executable: &Path, exe_suffix: &str) -> String {
     }
 }
 
+fn current_executable() -> Result<PathBuf, String> {
+    // Resolve compatibility links once; on Linux our inode follows self-replacement renames.
+    static EXECUTABLE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    EXECUTABLE
+        .get_or_init(|| {
+            let executable = std::env::current_exe()
+                .map_err(|e| format!("cannot locate the running native binary: {e}"))?;
+            executable
+                .canonicalize()
+                .map_err(|e| format!("cannot resolve the running native binary: {e}"))
+        })
+        .clone()
+}
+
 pub(crate) fn current_main_binary() -> Result<String, String> {
-    // On Linux current_exe follows our inode into the backup after self-replacement.
-    static MAIN: OnceLock<Result<String, String>> = OnceLock::new();
-    MAIN.get_or_init(|| {
-        let executable = std::env::current_exe()
-            .map_err(|e| format!("cannot locate the running native binary: {e}"))?;
-        Ok(installed_binary_name(
-            &executable,
-            std::env::consts::EXE_SUFFIX,
-        ))
-    })
-    .clone()
+    current_executable()
+        .map(|executable| installed_binary_name(&executable, std::env::consts::EXE_SUFFIX))
 }
 
 fn verify_native_destination(dir: &Path, main: &str) -> Result<(), String> {
@@ -1054,6 +1059,8 @@ pub struct UnpackedInstall {
     pub version: String,
     pub from: PathBuf,
     pub install_dir: PathBuf,
+    /// The main program's file name there.
+    pub main: String,
     pub installed_binaries: Vec<String>,
     /// Why GitHub couldn't be asked.
     pub lookup_problem: String,
@@ -1486,8 +1493,7 @@ pub fn install_binaries_atomically(
 }
 
 pub fn default_install_dir() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot locate current ouro-v2 binary: {e}"))?;
+    let exe = current_executable()?;
     exe.parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| "cannot determine install directory from current executable path".into())
@@ -1946,6 +1952,7 @@ fn install_unpacked(
         version,
         from: from.to_owned(),
         install_dir: install_dir.to_owned(),
+        main: main_destination.to_owned(),
         installed_binaries: install_binaries_atomically(install_dir, &staged, true)?,
         lookup_problem,
     }))
@@ -2209,9 +2216,14 @@ mod tests {
             let target = current_target().unwrap();
             let temporary = tempfile::tempdir().unwrap();
             let executable = std::env::current_exe().unwrap();
+            let native_dir = default_install_dir().unwrap();
+            assert_eq!(
+                native_dir,
+                executable.canonicalize().unwrap().parent().unwrap()
+            );
             let self_replacement = std::env::var_os(SELF).is_some();
             let dir = if self_replacement {
-                executable.parent().unwrap()
+                native_dir.as_path()
             } else {
                 temporary.path()
             };
@@ -2265,6 +2277,48 @@ mod tests {
                     (asset_url.into(), archive),
                 ]),
             };
+            // A first install from the unpacked release goes in under the running name too.
+            let unpacked = temporary.path().join("unpacked");
+            std::fs::create_dir(&unpacked).unwrap();
+            let sha = "1".repeat(40);
+            for name in ouro_core::build::release_binaries() {
+                let sense = match name {
+                    "ouro-v2" => String::new(),
+                    sense => format!("{sense}:"),
+                };
+                std::fs::write(
+                    unpacked.join(format!("{name}{}", target.exe_suffix)),
+                    format!(
+                        "\x1eouro-v2-build:{sense}{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e"
+                    ),
+                )
+                .unwrap();
+            }
+            let first = temporary.path().join("first");
+            let fresh = UpdateOptions {
+                current_version: tag.into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: false,
+                install_dir: Some(first.clone()),
+                target,
+            };
+            let refusing = RunsOut(std::cell::Cell::new(0));
+            let UpdateResult::InstalledUnpacked(done) =
+                run_update_beside(&fresh, &refusing, Some(&unpacked), None).unwrap()
+            else {
+                panic!("the unpacked release should be installed");
+            };
+            assert_eq!(done.main, expected);
+            assert_eq!(
+                std::fs::read(first.join(&expected)).unwrap(),
+                std::fs::read(unpacked.join(target.main_binary_name())).unwrap()
+            );
+            assert_eq!(
+                first.join(target.main_binary_name()).exists(),
+                expected == target.main_binary_name()
+            );
+
             let mut opts = UpdateOptions {
                 current_version: "v2-2.0.1".into(),
                 repo: DEFAULT_REPO.into(),
@@ -2296,6 +2350,7 @@ mod tests {
                 old
             );
             assert_eq!(current_main_binary().unwrap(), expected);
+            assert_eq!(default_install_dir().unwrap(), native_dir);
             if !self_replacement {
                 assert_eq!(
                     previous::kept(dir).unwrap().tag.as_deref(),
@@ -2385,9 +2440,13 @@ mod tests {
         #[cfg(unix)]
         {
             let dir = tempfile::tempdir().unwrap();
-            let executable = dir.path().join("ouro-v2");
+            let native = dir.path().join("native");
+            let links = dir.path().join("links");
+            std::fs::create_dir(&native).unwrap();
+            std::fs::create_dir(&links).unwrap();
+            let executable = native.join("ouro-v2");
             std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
-            let link = dir.path().join("ouro");
+            let link = links.join("ouro");
             std::os::unix::fs::symlink(&executable, &link).unwrap();
             let output = Command::new(&link)
                 .args([
@@ -2395,11 +2454,13 @@ mod tests {
                     "updater::tests::either_native_update_name_replaces_and_rolls_back_only_itself",
                 ])
                 .env(CHILD, "ouro-v2")
+                .env(SELF, "true")
                 .output()
                 .unwrap();
             assert!(
                 output.status.success(),
-                "{}",
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
             assert_eq!(std::fs::read_link(&link).unwrap(), executable);
