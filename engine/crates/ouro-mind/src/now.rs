@@ -247,6 +247,8 @@ pub struct NowBoard {
     pub cards_unknown: bool,
     pub work_unknown: bool,
     pub remote_unknown: bool,
+    /// Another copy may have made, changed or kept a promise that this one hasn't read.
+    pub promises_dated: bool,
     /// The standing watches that name no card, so may cover any in `work`.
     pub unnamed: Vec<String>,
     /// These explain a deliberate gap in coverage, even without an open card.
@@ -325,6 +327,16 @@ impl NowBoard {
             out.push(line);
         }
         out.extend(self.said());
+        let promises = (self.asked.iter().map(|a| Some(a.friend_id.as_str())))
+            .chain(self.untold.iter().map(|u| Some(u.friend_id.as_str())))
+            .chain(self.due.iter().map(|d| d.friend_id.as_deref()));
+        if self.promises_dated
+            && promises
+                .into_iter()
+                .any(|friend| self.may_read_promise(friend))
+        {
+            out.push(PROMISES_DATED.into());
+        }
         let mut show_steps = false;
         for a in self
             .asked
@@ -335,6 +347,8 @@ impl NowBoard {
             if !a.left.is_empty() {
                 show_steps |= self.all_family;
                 line.push_str(&format!("; {} done, {}", a.done, self.steps(a)));
+            } else if a.done > 0 {
+                line.push_str("; every step is done, so tell them, then `close` it with `told`");
             }
             if let Some(due) = &a.due {
                 line.push_str(&format!("; due {due}"));
@@ -671,6 +685,10 @@ impl Work {
         }
     }
 }
+
+/// Before the promises of a board with [`NowBoard::promises_dated`] set.
+const PROMISES_DATED: &str = "- these promises may be out of date: another copy of you may have \
+     changed or kept one that this one hasn't read about, so look before you act on or repeat one";
 
 /// Before the cards and tasks that have nothing live on them. It names what it can't see, so that
 /// a lane working elsewhere isn't started twice.
