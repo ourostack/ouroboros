@@ -2261,7 +2261,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "peek_session",
-                "Read a session newest first and see if a turn is running. `on` names the machine; `also_on` lists others. `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived. Name the chat to recheck unconfirmed iMessage and A2A sends up to 10 minutes old without resending. A2A checks the sense's saved peer acknowledgment; no acknowledgment stays unconfirmed. `not_sent` reached nobody; `received` came in, `by` whom; `rested` says why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no maximum; `older` gets the next page. To pass on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read a session newest first; see if a turn runs. `on`, `also_on`: machines. `kind`: `sent` is yours (`by`: session); `unconfirmed` may have arrived. Name a chat to check iMessage/A2A sends up to 10m old without resending; A2A reads saved peer acknowledgments, missing ones stay unconfirmed. `not_sent` reached nobody; `received` is inbound (`by`: sender); `rested` explains silence. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` are unbounded; `older` pages back. Verbatim: `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {

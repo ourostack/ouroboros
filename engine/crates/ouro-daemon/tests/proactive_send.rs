@@ -329,9 +329,11 @@ fn a_late_a2a_acknowledgment_is_unconfirmed_then_peek_confirms_without_resending
     struct Delayed {
         handler: A2AHandler,
         release: Mutex<mpsc::Receiver<()>>,
+        sent: Mutex<Vec<String>>,
     }
     impl SenseHandler for Delayed {
         fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.sent.lock().unwrap().push(p.text.clone());
             let result = self.handler.outbound(p);
             self.release
                 .lock()
@@ -395,9 +397,10 @@ fn a_late_a2a_acknowledgment_is_unconfirmed_then_peek_confirms_without_resending
     let delayed = Arc::new(Delayed {
         handler,
         release: Mutex::new(wait),
+        sent: Mutex::new(vec![]),
     });
     let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
-    let plugin = connect(&host, "a2a", &token, delayed);
+    let plugin = connect(&host, "a2a", &token, delayed.clone());
     let call = |id: &str, name: &str, input: Value| {
         let model = Arc::new(SeeingModel::default());
         let mut req = TurnRequest::new("synthetic-sender", &format!("/tool {name} {input}"));
@@ -435,6 +438,8 @@ fn a_late_a2a_acknowledgment_is_unconfirmed_then_peek_confirms_without_resending
     assert!(!result.contains("failed to deliver"), "{result}");
     let store = world.daemon.arc_store().unwrap();
     let first = store.checked_sends(&session).unwrap();
+    let sent = delayed.sent.lock().unwrap()[0].clone();
+    assert!(sent.starts_with("Synthetic dinner update."), "{sent}");
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].kind, MomentKind::Unconfirmed);
     let key = first[0].key.clone();
@@ -449,7 +454,7 @@ fn a_late_a2a_acknowledgment_is_unconfirmed_then_peek_confirms_without_resending
         let entries = peek["newest_first"].as_array().unwrap();
         assert_eq!(entries.len(), 1, "{peek}");
         assert_eq!(entries[0]["kind"], "sent", "{peek}");
-        assert_eq!(entries[0]["text"], "Synthetic dinner update.");
+        assert_eq!(entries[0]["text"].as_str(), Some(sent.as_str()));
         assert!(entries[0]["id"].as_str().unwrap().starts_with("direct:"));
         eprintln!("peek_session: {peek}");
     }
@@ -461,6 +466,7 @@ fn a_late_a2a_acknowledgment_is_unconfirmed_then_peek_confirms_without_resending
         SideEffectStatus::Receipt
     );
     assert_eq!(received.load(Ordering::SeqCst), 1);
+    assert_eq!(delayed.sent.lock().unwrap().len(), 1);
     eprintln!("send_message: {result}; synthetic peer received once");
     plugin.shutdown();
     stop.send(()).unwrap();
