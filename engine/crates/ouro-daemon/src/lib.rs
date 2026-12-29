@@ -845,16 +845,16 @@ impl BundleVersion {
     }
 }
 
-/// The evidence of earlier turns that this turn's model will be sent. A guest's turn gets no other
-/// trust's, a clean one gets no history and nobody gets a removed message, so what only those
-/// said has to be said again.
-fn evidence_sent<'h>(req: &TurnRequest, history: &'h [Message]) -> Vec<&'h str> {
-    let mine = format!("trust: {} (", format_trust(req.trust));
+/// The evidence of earlier turns that this turn's model will be sent, reading `history` at
+/// `viewer`'s trust. A guest gets no other trust's, a clean turn gets no history and nobody gets a
+/// removed message, so what only those said has to be said again.
+fn evidence_sent<'h>(req: &TurnRequest, viewer: Trust, history: &'h [Message]) -> Vec<&'h str> {
+    let mine = format!("trust: {} (", format_trust(viewer));
     history
         .iter()
         .filter(|m| !req.clean_context && m.removed.is_none())
         .filter_map(turn_context_of)
-        .filter(|block| !req.trust.is_guest() || block.lines().any(|line| line.starts_with(&mine)))
+        .filter(|block| !viewer.is_guest() || block.lines().any(|line| line.starts_with(&mine)))
         .collect()
 }
 
@@ -7044,6 +7044,11 @@ impl Daemon {
         } else {
             self.turn_evidence(req)
         };
+        // The trust the stored history is read at, for what the model is sent and what it was told.
+        let history_trust = self
+            .view(req, &shared.arc, &req.session)
+            .for_board(req)
+            .history_trust(req.trust);
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
         if req.session.starts_with("imessage:") {
@@ -7051,7 +7056,7 @@ impl Daemon {
                 Some(host) => host.check_imessage_sends(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
             };
-            let told = evidence_sent(req, &history);
+            let told = evidence_sent(req, history_trust, &history);
             for send in sends.iter().rev() {
                 let at = format_utc_iso8601(send.at_ms);
                 let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
@@ -7140,7 +7145,6 @@ impl Daemon {
             cut_off.as_ref().map(|(start, _)| *start),
             &mut evidence,
         ));
-        let history_trust = view.history_trust(req.trust);
         let chat_history = Arc::new(chat_history::ChatHistory::new(
             history.clone(),
             Arc::clone(&self.redactor),
@@ -7270,7 +7274,7 @@ impl Daemon {
         let with_evidence = |history: &[Message]| {
             let mut evidence = evidence.clone();
             if !private_notice {
-                let told = evidence_sent(req, history);
+                let told = evidence_sent(req, history_trust, history);
                 push_line(&mut evidence, &self.versions.latest().late_skills(&told));
             }
             attach_turn_context(&user_message, &evidence)
@@ -8449,11 +8453,13 @@ mod approval_durability_tests {
         let history = [said(Trust::Family), said(Trust::Acquaintance), removed];
         let mut req = TurnRequest::new("s", "hi");
         req.trust = Trust::Family;
-        assert_eq!(evidence_sent(&req, &history).len(), 2);
-        req.trust = Trust::Acquaintance;
-        assert_eq!(evidence_sent(&req, &history).len(), 1);
+        let sent = |req: &TurnRequest, viewer| evidence_sent(req, viewer, &history).len();
+        assert_eq!(sent(&req, Trust::Family), 2);
+        assert_eq!(sent(&req, Trust::Acquaintance), 1);
+        // A Family sender in a group with someone unknown in it reads the history as a friend.
+        assert_eq!(sent(&req, Trust::Friend), 0);
         req.clean_context = true;
-        assert!(evidence_sent(&req, &history).is_empty());
+        assert_eq!(sent(&req, Trust::Family), 0);
     }
 
     #[test]

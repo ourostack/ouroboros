@@ -159,6 +159,31 @@ fn every_turn_is_told_its_skills_and_when_each_is_for() {
     assert!(!model.system().contains("expenses"));
 }
 
+/// A Family sender's turn in a group with someone unknown in it is sent its earlier Family turns
+/// without their context, so what only those said has to be said again.
+#[test]
+fn a_family_turn_in_a_group_with_an_unknown_member_is_told_again_of_a_late_skill() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let model = Capturing::default();
+    let told = |text: &str| {
+        let mut req = TurnRequest::new("chat:orchard-group", text);
+        req.trust = Trust::Family;
+        req.group = Some(Default::default());
+        d.run_turn(&req, &model).unwrap();
+        let sent = model.seen.lock().unwrap().last().unwrap().clone();
+        let sent: Vec<&str> = sent.messages.iter().filter_map(turn_context_of).collect();
+        sent.concat()
+            .matches("\n- expenses: Files receipts.")
+            .count()
+    };
+    assert_eq!(told("hello"), 0);
+    let skill = "---\nname: expenses\ndescription: Files receipts.\n---\nAttach each one.\n";
+    write(&root, "skills/expenses/SKILL.md", skill);
+    assert_eq!([told("hello again"), told("and again")], [1, 1]);
+}
+
 /// Loads the skill `expenses` when a habit's prompt asks it to, and keeps what the habit was sent.
 #[derive(Default)]
 struct LoadsExpenses(Mutex<String>);
