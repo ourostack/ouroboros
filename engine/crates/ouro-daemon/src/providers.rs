@@ -5,7 +5,7 @@
 //! is strictly forbidden.
 
 use crate::credentials::{self, CredentialLookup, CredentialManager, SECOND_COPILOT};
-use crate::models::SwitchError;
+use crate::models::{SwitchError, TestFailure};
 use crate::signed_in::SignedIn;
 use crate::synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 use crate::{DaemonError, Result};
@@ -864,9 +864,15 @@ fn ask_once(
     Ok(clock.now_ms().saturating_sub(began))
 }
 
+/// The most time moving to a new model may lose to a provider that is busy or failing: its failed
+/// tries and the waits between them, over every lane together.
+// 60 s: Claude 12-29, a per-minute rate limit resets within it, and `hatch` run from an agent's shell has the rest of that tool's 120 s for the answers; guess, not measured
+const TEST_PATIENCE_MS: u64 = 60_000;
+
 /// Asks `provider`'s `model` one short question with `lane`'s effort and thinking settings, on
-/// the agent's stored credential and with no fallback, so only that model can answer. It waits out
-/// a busy provider as [`probe_lane_models`] does. How long it took, or the exact error.
+/// the agent's stored credential and with no fallback, so only that model can answer. A provider
+/// that is busy or failing is asked again while `lost_ms` stays within [`TEST_PATIENCE_MS`]; one
+/// that can't be reached is not. How long the answer itself took, or the exact error.
 #[allow(clippy::too_many_arguments)]
 pub fn test_model(
     agent: &AgentConfig,
@@ -875,7 +881,8 @@ pub fn test_model(
     model: &str,
     creds: &Arc<CredentialManager>,
     ctx: &BuildContext,
-    sleeper: Arc<dyn Sleeper>,
+    sleeper: &dyn Sleeper,
+    lost_ms: &mut u64,
     redactor: &ouro_core::redact::SecretRedactor,
 ) -> std::result::Result<u64, SwitchError> {
     let failed = |e: String, cause| SwitchError::TestFailed {
@@ -886,18 +893,33 @@ pub fn test_model(
     let executor =
         build_one(provider, creds, &CredentialLookup::default(), ctx).map_err(|e| match e {
             DaemonError::CredentialRequired { provider } => SwitchError::NoCredential { provider },
-            e => failed(e.to_string(), Silence::NotBuilt),
+            e => failed(e.to_string(), TestFailure::Refused),
         })?;
-    let executor = waiting(
-        executor,
-        Arc::clone(&ctx.clock),
-        sleeper,
-        Arc::clone(&ctx.sink),
-    )
-    .for_probe();
     let request = test_request(agent, lane, model);
-    ask_once(&executor, &request, ctx.clock.as_ref())
-        .map_err(|e| failed(e.to_string(), Silence::from(&e)))
+    let policy = RetryPolicy {
+        max_wait_ms: TEST_PATIENCE_MS,
+        ..RetryPolicy::default()
+    };
+    let clock = ctx.clock.as_ref();
+    let mut retries = 0;
+    loop {
+        let began = clock.now_ms();
+        let error = match ask_once(executor.as_ref(), &request, clock) {
+            Ok(answered_ms) => return Ok(answered_ms),
+            Err(error) => error,
+        };
+        *lost_ms += clock.now_ms().saturating_sub(began);
+        let cause = TestFailure::from(&error);
+        let wait = policy
+            .wait_ms(&error, retries, *lost_ms, 0)
+            .filter(|_| cause != TestFailure::Unreachable);
+        let Some(wait) = wait else {
+            return Err(failed(error.to_string(), cause));
+        };
+        sleeper.sleep(wait, &CancelToken::new());
+        *lost_ms += wait;
+        retries += 1;
+    }
 }
 
 /// One short question to `model`, with `lane`'s effort and thinking settings.

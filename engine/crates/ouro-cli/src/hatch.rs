@@ -11,14 +11,16 @@ use crate::{
     sense_connect, user_home_dir,
 };
 use ouro_daemon::credentials::CredentialLookup;
-use ouro_daemon::models::{Switch, SwitchError};
-use ouro_daemon::providers::{OURO_PROVIDERS, Silence};
+use ouro_daemon::models::{Switch, SwitchError, TestFailure};
+use ouro_daemon::providers::OURO_PROVIDERS;
 use ouro_daemon::{CredentialError, Daemon, SYNTHETIC_PROVIDER};
 use ouro_mind::LaneName;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
+
+const NOT_ACCEPTED: &str = "check that the credential in the answers file is current and its account can pay, or add a `model` that account has";
 
 /// Every answer there is, with what it says.
 const ANSWERS: &[&str] = &[
@@ -686,15 +688,22 @@ fn move_in(
         .and_then(|()| {
             (hands.answers)(&daemon, &switch).map_err(|e| {
                 let fix = match &e {
-                    SwitchError::TestFailed { cause: Silence::Busy, .. } => {
-                        "nothing in the answers needs changing: wait a few minutes"
+                    SwitchError::TestFailed { cause, .. } => match cause {
+                        TestFailure::RateLimited { retry_after_ms } => {
+                            TestFailure::leave_it(*retry_after_ms)
+                        }
+                        TestFailure::Unavailable => "wait a few minutes; if it says the same again, check any `baseUrl` in the answers file and whether the provider has an outage".into(),
+                        TestFailure::Unreachable => "check this computer's network connection and any `baseUrl` in the answers file".into(),
+                        TestFailure::Refused => NOT_ACCEPTED.to_string(),
+                    },
+                    SwitchError::Write(_) | SwitchError::ChangedMeanwhile => {
+                        "check that this computer's disk has room and its AgentBundles folder can be written to".into()
                     }
-                    SwitchError::TestFailed { cause: Silence::Unreachable, .. } => {
-                        "check this computer's network connection"
+                    SwitchError::NotOffered { .. } | SwitchError::NoCredential { .. } => {
+                        NOT_ACCEPTED.to_string()
                     }
-                    _ => "check that the credential in the answers file is current and its account can pay, or add a `model` that account has",
                 };
-                no_model(format!("{model} on `{provider}`: {e}"), fix)
+                no_model(format!("{model} on `{provider}`: {e}"), &fix)
             })
         })
         .and_then(|()| std::fs::rename(staging, root).map_err(|e| not_made(agent, e)));
