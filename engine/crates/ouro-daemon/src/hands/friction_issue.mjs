@@ -148,7 +148,6 @@ async function report({ check, returned, product, title, body, previous }) {
   if (previous != null && !prior) return local("Check the invalid issue link on this offer before retrying.")
   await signIn(repo)
   if (prior) {
-    if (prior.repo !== repo) return local("This report already links to a different repository. Check its fingerprint.")
     const issue = await read(prior.route).catch(() => null)
     if (issue?.state === "open") {
       return { result: "known", url: previous, note: "Already linked. No new text sent." }
@@ -158,7 +157,7 @@ async function report({ check, returned, product, title, body, previous }) {
   let open
   try {
     open = prior && await covering(prior)
-    if (open && target(open)?.repo !== repo) return local(`The linked issue was closed as a duplicate of ${open}. Read it, and comment there if yours adds something.`)
+    if (open && !target(open)) return local(`The linked issue was closed as a duplicate of ${open}. Read it, and comment there if yours adds something.`)
     open ??= await openWithTitle(repo, tool, title)
   } catch {
     return local(`Could not read the open issues in ${repo}. Check that gh is signed in, then try again.`)

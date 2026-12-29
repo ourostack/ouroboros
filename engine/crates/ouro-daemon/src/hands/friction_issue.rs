@@ -71,17 +71,26 @@ pub(super) fn check(home: Option<&Path>, url: &str) -> Value {
         .unwrap_or_else(|why| json!({"url":url,"claim":"unknown","note":format!("{why} Check the issue for a claim.")}))
 }
 
-/// A problem came back after its record closed. Links the issue it was handed to if that, or the
-/// issue it was closed as a duplicate of, is still open.
+/// A problem was reported again. Keeps it linked to the issue it was handed to only if that, or
+/// the issue it was closed as a duplicate of, is still open.
 pub(super) fn returned(bundle: &Path, recorded: &mut Value, home: Option<&Path>) -> Option<Value> {
-    let earlier = recorded.as_object_mut()?.remove("linked_issue")?;
+    let earlier = recorded
+        .as_object_mut()?
+        .remove("linked_issue")
+        .unwrap_or_else(|| recorded["issue_url"].clone());
     let url = earlier.as_str()?;
     let mut issue = home
         .and_then(desk::pinned_root)
         .and_then(|root| run(&root, json!({"returned":url})).ok())
         .unwrap_or_else(|| json!({"claim":"unknown"}));
     match issue["claim"].as_str() {
-        Some("closed") => return None,
+        Some("closed") => {
+            recorded.as_object_mut()?.remove("issue_url");
+            let why = friction::unlink_issue(bundle, recorded, url).err()?;
+            return Some(
+                json!({"note":format!("{url} is closed, but its link could not be removed: {why}.")}),
+            );
+        }
         Some("claimed" | "unclaimed") => {}
         _ => {
             return Some(json!({"claim":"unknown", "note":format!(
