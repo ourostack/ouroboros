@@ -8007,7 +8007,7 @@ impl Daemon {
         }
         let refused = match (&resume.result, original_key.as_deref()) {
             (Err(TurnError::Model(ModelError::Refused(reason))), Some(key))
-                if resume.checkpoint_retired =>
+                if resume.checkpoint_retired && !cancel.is_abandoned() =>
             {
                 let result = if listing.is_some() {
                     self.settle_refusal(req, key, reason, &history, listing.as_mut(), true)
