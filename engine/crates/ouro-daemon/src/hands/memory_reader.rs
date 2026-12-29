@@ -123,7 +123,7 @@ fn prompt(asked: &str, hits: &[MemoryHit], most: usize, now_ms: u64) -> (String,
 
 /// The lines an answer picks, best first and each once, or `None` when it picks none that exist.
 /// Some models think aloud or correct themselves, so the picks are its last marked list, even when
-/// that is empty. An unmarked list counts only when the answer is nothing else: with words around
+/// that is empty, and none when that can't be read. An unmarked list counts only when the answer is nothing else: with words around
 /// it, it may be what the model left out.
 fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
     let numbers = |text: &str| -> Option<Vec<usize>> {
@@ -134,10 +134,14 @@ fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
             .all(only)
             .then(|| digits.map(|n| n.parse().unwrap_or(0)).collect())
     };
+    // A last list that can't be read replaced the ones before it, so those aren't the answer.
     let marked = answer.rmatch_indices(MARK).find_map(|(at, _)| {
         let after = answer[at + MARK.len()..].trim_start_matches([' ', ':', '*', '`', '\n']);
-        numbers(after.strip_prefix('[')?.split_once(']')?.0)
+        after
+            .starts_with(|c: char| c == '[' || c.is_ascii_digit())
+            .then_some(after)
     });
+    let in_marked = |after: &str| numbers(after.strip_prefix('[')?.split_once(']')?.0);
     let unmarked = || {
         let all = answer.trim_matches(|c: char| c == '`' || c.is_whitespace());
         let all = all.strip_prefix("json").unwrap_or(all).trim();
@@ -146,7 +150,10 @@ fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
             None => numbers(all).filter(|list| !list.is_empty()),
         }
     };
-    let list = marked.or_else(unmarked)?;
+    let list = match marked {
+        Some(after) => in_marked(after)?,
+        None => unmarked()?,
+    };
     let mut picked = Vec::new();
     for at in &list {
         if (1..=count).contains(at) && !picked.contains(&(at - 1)) {
@@ -216,7 +223,7 @@ impl MemoryReader {
 
     /// Asks the model which hits matter to `asked`, as many as `options` allows, waiting `limit` at
     /// most, or says why it couldn't. The newest entry that has every word asked for always keeps
-    /// a place, and a warning the model picked loses its own to it only when every pick is one.
+    /// a place, and to make room, the last pick that isn't a warning goes, but never the first pick.
     /// Places the model leaves empty go first to warnings, until they have the third the
     /// word search gives them, then to the next hits in the order they came. No model is asked
     /// when that leaves it nothing to choose.
@@ -258,6 +265,7 @@ impl MemoryReader {
         if let Some(newest) = newest.filter(|at| !order.contains(at)) {
             if order.len() >= most {
                 let spare = order.iter().rposition(|at| !warns(&hits[*at]));
+                let spare = spare.filter(|at| *at > 0);
                 order.remove(spare.unwrap_or(order.len() - 1));
             }
             order.push(newest);
@@ -568,6 +576,7 @@ mod tests {
             "Lines [2, 4] only repeat the word. PICKS [3, 1]",
             "PICKS [5, 2]\n\nOn reflection:\nPICKS [3, 1]",
             "PICKS [3, 1]\n\nLeft out:\n[]",
+            "PICKS [3, 1]\n\nThose PICKS cover both days.",
             "I end with PICKS [number, number].\nPICKS [3, 1]\nNot [5].",
             // Unmarked, but nothing else is said.
             "[3, 1]",
@@ -590,6 +599,8 @@ mod tests {
             "The 3 dangers: 4",
             "PICKS [90210]",
             "PICKS [3, 1",
+            "PICKS [5, 2]\n\nOn reflection:\nPICKS [3, 1",
+            "PICKS [5, 2]\n\nOn reflection:\nPICKS 3, 1",
             "",
         ] {
             assert_eq!(named(answer, 50), None, "{answer}");
@@ -667,6 +678,14 @@ mod tests {
         // Nor does the newest entry push out one it picked.
         assert_eq!(warned("[7, 9, 10, 51]", 4), 1);
         assert_eq!(warned("[51, 52, 53, 54]", 4), 3);
+    }
+
+    #[test]
+    fn the_models_first_pick_is_always_shown() {
+        let turn = CancelToken::new();
+        let (reader, ..) = reader(Some("PICKS [7, 51, 52]"));
+        let shown = pick(&reader, crowd(50, 5, ""), 3, LONG, &turn).unwrap();
+        assert_eq!(shown, ["exact 6 ", "danger 0 ", "exact 0 "]);
     }
 
     #[test]
