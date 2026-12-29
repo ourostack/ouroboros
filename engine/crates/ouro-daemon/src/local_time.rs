@@ -4,7 +4,7 @@
 //!
 //! A person's zone comes from their rhythm, `friends/_rhythms/<friend id>.json`, which the friends
 //! layer keeps as it observes them (`timeZone` in IANA form). The owner's zone falls back to this
-//! machine's, which is theirs; anyone else's is shown as not known rather than guessed.
+//! machine's as an explicit assumption; anyone else's is shown as not known rather than guessed.
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -45,6 +45,11 @@ pub(crate) fn owner_calendar(bundle_root: &Path) -> Calendar {
     let zone = owner.and_then(|owner| rhythm(bundle_root, &owner.id).time_zone);
     let zone = zone.and_then(|zone| TimeZone::get(&zone).ok());
     Calendar::new(zone.unwrap_or_else(TimeZone::system))
+}
+
+fn unidentified_owner() -> &'static str {
+    "no single recognised owner; memory uses this machine's days. set_time_zone records a person's \
+     zone but does not choose an owner"
 }
 
 /// Makes a bundle whose owner is in `zone`.
@@ -138,11 +143,24 @@ pub(crate) fn set_zone(
     std::fs::write(&tmp, format!("{file:#}\n")).map_err(|e| format!("cannot write: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("cannot replace the rhythm file: {e}"))?;
     let r = rhythm(bundle_root, friend_id);
+    let owner = BundleFriends::new(bundle_root).owner();
+    let memory_calendar = match owner {
+        Some(owner) => match rhythm(bundle_root, &owner.id).time_zone {
+            Some(zone) => format!("{}'s days ({zone})", owner.name),
+            None => format!(
+                "this machine's days, assumed because {}'s time zone isn't known yet; \
+                 set_time_zone with friend_id \"{}\" to record it",
+                owner.name, owner.id
+            ),
+        },
+        None => unidentified_owner().to_string(),
+    };
     Ok(serde_json::json!({
         "friend": name,
         "time_zone": file["timeZone"],
         "basis": file["timeZoneBasis"],
         "their_time_now": clock(now_ms, &r, false).map(|c| c.line(&format!("{name}'s"))),
+        "memory_calendar": memory_calendar,
     }))
 }
 
@@ -294,26 +312,36 @@ pub struct PersonClock {
     pub part: &'static str,
     /// The IANA zone, or `this machine's zone` when it came from the machine.
     pub zone: String,
+    /// The machine's zone is a fallback, not an observation of this person.
+    pub assumed: bool,
 }
 
 impl PersonClock {
     /// `Sat 20 Dec 11:30pm, night (America/Los_Angeles, Pat's time)`.
     pub fn line(&self, whose: &str) -> String {
-        format!("{}, {} ({}, {whose} time)", self.when, self.part, self.zone)
+        let basis = if self.assumed {
+            "; assumed from this machine; set_time_zone to record their zone"
+        } else {
+            ""
+        };
+        format!(
+            "{}, {} ({}, {whose} time{basis})",
+            self.when, self.part, self.zone
+        )
     }
 }
 
 /// `at_ms` as a person with `rhythm` lives it. `machine_fallback` uses this machine's zone when
 /// the rhythm has none (for the owner); otherwise an unknown zone gives `None`.
 pub fn clock(at_ms: u64, rhythm: &Rhythm, machine_fallback: bool) -> Option<PersonClock> {
-    let (tz, zone) = match rhythm.time_zone.as_deref().map(TimeZone::get) {
-        Some(Ok(tz)) => (tz, rhythm.time_zone.clone().unwrap_or_default()),
+    let (tz, zone, assumed) = match rhythm.time_zone.as_deref().map(TimeZone::get) {
+        Some(Ok(tz)) => (tz, rhythm.time_zone.clone().unwrap_or_default(), false),
         _ if machine_fallback => {
             let tz = TimeZone::system();
             let name = tz
                 .iana_name()
                 .map_or_else(|| "this machine's zone".to_string(), str::to_string);
-            (tz, name)
+            (tz, name, true)
         }
         _ => return None,
     };
@@ -334,6 +362,7 @@ pub fn clock(at_ms: u64, rhythm: &Rhythm, machine_fallback: bool) -> Option<Pers
         ),
         part: part_of_day(hour),
         zone,
+        assumed,
     })
 }
 
@@ -353,18 +382,38 @@ pub(crate) fn sender_lines(
     let (person, is_owner) = match (&sender, &owner) {
         (Some(s), Some(o)) => (Some(s), s.id == o.id),
         (Some(s), None) => (Some(s), false),
-        (None, o) => (o.as_ref(), true),
+        (None, o) if friend_id.is_none() => (o.as_ref(), o.is_some()),
+        (None, _) => (None, false),
     };
-    let name = person.map_or_else(|| "your owner".to_string(), |p| p.name.clone());
+    let name = person.map_or_else(|| "the sender".to_string(), |p| p.name.clone());
     let whose = format!("{name}'s");
-    let rhythm = person
+    let sender_rhythm = person
         .map(|p| rhythm(bundle_root, &p.id))
         .unwrap_or_default();
-    let mut lines = vec![match clock(now_ms, &rhythm, is_owner) {
+    let owner_time = || {
+        if let Some(owner) = &owner {
+            clock(now_ms, &rhythm(bundle_root, &owner.id), true)
+                .map(|c| c.line(&format!("{}'s", owner.name)))
+        } else {
+            clock(now_ms, &Rhythm::default(), true).map(|c| {
+                format!(
+                    "{}, {} ({}, this machine's time); {}",
+                    c.when,
+                    c.part,
+                    c.zone,
+                    unidentified_owner()
+                )
+            })
+        }
+    };
+    let mut lines = vec![match clock(now_ms, &sender_rhythm, is_owner) {
         Some(c) => format!("local_time: {}", c.line(&whose)),
+        None if friend_id.is_none() => {
+            format!("local_time: {}", owner_time().unwrap_or_default())
+        }
         None => {
-            let mine = clock(now_ms, &Rhythm::default(), true)
-                .map(|c| format!("; it's {}", c.line("your owner's")))
+            let mine = owner_time()
+                .map(|line| format!("; it's {line}"))
                 .unwrap_or_default();
             format!(
                 "local_time: {whose} time zone isn't known yet (set it with set_time_zone once \
@@ -372,6 +421,9 @@ pub(crate) fn sender_lines(
             )
         }
     }];
+    if owner.is_none() && sender_rhythm.time_zone.is_some() {
+        lines.push(format!("memory_calendar: {}", unidentified_owner()));
+    }
     if let (Some(arc), Some(p)) = (arc, &sender)
         && let Ok(Some(at)) = last_wrote(arc, p, inbound_key)
     {
