@@ -29,6 +29,8 @@ const LOST_TOUCH: &str = "lost_touch";
 const BREAKS: &str = "breaks";
 /// Takes its first order and exits before answering, then is too busy for the second try.
 const BUSY: &str = "busy";
+/// Takes its first order and turns the second down.
+const SECOND_DECLINED: &str = "second_declined";
 /// Turns every order down.
 const DECLINES: &str = "declines";
 
@@ -78,7 +80,8 @@ fn mock_shop() {
                         let orders = orders(&dir);
                         orders.iter().position(|o| o["idempotency_key"] == number)
                     });
-                    if mode != DECLINES && known.is_none() {
+                    let declined = mode == DECLINES || (mode == SECOND_DECLINED && before == 1);
+                    if !declined && known.is_none() {
                         add(&dir.join("orders"), args);
                     }
                     match mode.as_str() {
@@ -89,7 +92,7 @@ fn mock_shop() {
                         }
                         LOST_TOUCH if first => text("till: connection reset by peer".into(), true),
                         BUSY if before == 1 => text("too many requests".into(), true),
-                        DECLINES => text("card declined".into(), true),
+                        _ if declined => text("card declined".into(), true),
                         _ => {
                             let nth = known.map_or(orders(&dir).len(), |at| at + 1);
                             text(format!("ordered #{nth}"), false)
@@ -688,6 +691,110 @@ fn a_turn_that_starts_afresh_is_shown_what_the_failed_one_ordered() {
     let afresh = turn(Answering::afresh("m1", "f1".into()));
     says(&order(&shop, &afresh, "m1-1"), true, &["never answered"]);
     assert_eq!(numbers(dir.path()).len(), 1);
+}
+
+fn on(answering: Answering) -> CancelToken {
+    let turn = CancelToken::new();
+    turn.answers(Arc::new(answering));
+    turn
+}
+
+/// Orders `item` in `session`.
+fn orders_in(
+    shop: &McpClientTools,
+    turn: &CancelToken,
+    session: &str,
+    key: &str,
+    item: &str,
+) -> ToolOutcome {
+    let item = json!({"item": item});
+    in_session(shop, session, key, "place_order", item, turn)
+}
+
+fn completes(turn: CancelToken) {
+    turn.message().unwrap().finish();
+}
+
+#[test]
+fn an_order_of_a_failed_turn_is_shown_until_a_turn_on_its_message_completes() {
+    let lost = "may not have seen the answer";
+    let chat = "cli:shop";
+    // The turn that was shown it is turned down, and fails too.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), SECOND_DECLINED, "looks");
+    let made = orders_in(&shop, &on(Answering::new("m1")), chat, "k1", "lamp");
+    assert_eq!(made.content, "ordered #1");
+    let second = on(Answering::afresh("m2", "f2".into()));
+    let shown = orders_in(&shop, &second, chat, "k2", "lamp");
+    says(&shown, true, &[lost, "order #1"]);
+    let declined = orders_in(&shop, &second, chat, "k2", "lamp");
+    assert_eq!(declined.content, "card declined");
+    drop(second);
+    let third = on(Answering::afresh("m3", "f3".into()));
+    let shown = orders_in(&shop, &third, chat, "k3", "lamp");
+    says(&shown, true, &[lost, "order #1"]);
+    let made = orders_in(&shop, &third, chat, "k3", "lamp");
+    assert_eq!(made.content, "ordered #2");
+    drop(third);
+    // Both are shown to the next one. It buys another and completes, but it was on another message.
+    let fourth = on(Answering::afresh("m4", "f4".into()));
+    let shown = orders_in(&shop, &fourth, chat, "k4", "lamp");
+    says(&shown, true, &["order #1", "order #2"]);
+    let made = orders_in(&shop, &fourth, chat, "k4", "lamp");
+    assert_eq!(made.content, "ordered #3");
+    completes(fourth);
+    let again = on(Answering::afresh("m1", "f5".into()));
+    let shown = orders_in(&shop, &again, chat, "k1", "lamp");
+    says(&shown, true, &[lost, "order #1"]);
+    assert!(!shown.content.contains("order #3"), "{}", shown.content);
+    // That one completes the message it was for without another, so nobody is held up by it now.
+    completes(again);
+    let last = on(Answering::afresh("m1", "f6".into()));
+    let shown = orders_in(&shop, &last, chat, "k6", "desk");
+    says(&shown, true, &["order #2"]);
+    assert!(!shown.content.contains("order #1"), "{}", shown.content);
+}
+
+#[test]
+fn a_turn_asked_to_answer_an_earlier_message_too_is_shown_what_that_one_ordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    orders_in(&shop, &on(Answering::new("m1")), "chat#a", "k1", "lamp");
+    // Another thread, and a message of its own.
+    let other = on(Answering::new("m9"));
+    let made = orders_in(&shop, &other, "chat#c", "k9", "lamp");
+    assert_eq!(made.content, "ordered #2");
+    completes(other);
+    let both = on(Answering::new("m2").along_with(&["m1".into()]));
+    let shown = orders_in(&shop, &both, "chat#b", "k2", "lamp");
+    says(&shown, true, &["order #1"]);
+    completes(both);
+    let next = on(Answering::afresh("m1", "f1".into()));
+    let made = orders_in(&shop, &next, "chat#a", "k3", "lamp");
+    assert_eq!(made.content, "ordered #3");
+}
+
+#[test]
+fn a_chat_and_its_side_turns_are_shown_what_the_other_ordered_and_did_not_finish() {
+    let (chat, side) = ("cli:shop", "cli:shop#side");
+    for (from, to) in [(side, chat), (chat, side)] {
+        let dir = tempfile::tempdir().unwrap();
+        let shop = agent(dir.path(), "", "looks");
+        orders_in(&shop, &on(Answering::new("m2")), from, "k1", "lamp");
+        let other = on(Answering::new("m1"));
+        let shown = orders_in(&shop, &other, to, "k2", "lamp");
+        says(&shown, true, &["order #1"]);
+        let made = orders_in(&shop, &other, to, "k2", "lamp");
+        assert_eq!(made.content, "ordered #2");
+    }
+    // One that completed holds nobody up.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let beside = on(Answering::afresh("m2", "f1".into()));
+    orders_in(&shop, &beside, side, "k1", "lamp");
+    completes(beside);
+    let made = orders_in(&shop, &on(Answering::new("m2")), chat, "k2", "lamp");
+    assert_eq!(made.content, "ordered #2");
 }
 
 #[test]

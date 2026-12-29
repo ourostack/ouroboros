@@ -604,6 +604,56 @@ fn messages_a_failed_turn_took_in_stay_owed_with_it() {
     stop(d, client);
 }
 
+/// Whatever such a turn's own key is, an order is looked up by the message it was placed for.
+#[test]
+fn a_turn_that_answers_owed_messages_says_which() {
+    let (runner, seen) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "first"));
+    send(&d, &client, &in_group("e2", "juno-ext", "second"));
+    let answers = |seen: &Seen| {
+        let mut turns = Vec::new();
+        for req in seen.lock().unwrap().iter() {
+            let mut answers = req.answers.clone();
+            answers[1..].sort();
+            turns.push((req.clean_context, answers));
+        }
+        turns
+    };
+    let keys: Vec<_> = d.rig.store.owed_inbound(0).unwrap()[0]
+        .messages
+        .iter()
+        .map(|m| m.inbound_key.clone())
+        .collect();
+    let (one, two) = (
+        vec![keys[0].clone()],
+        vec![keys[1].clone(), keys[0].clone()],
+    );
+    let told = [
+        (false, one.clone()),
+        (true, one),
+        (false, two.clone()),
+        (true, two.clone()),
+    ];
+    assert_eq!(answers(&seen), told);
+    let dir = stop(d, client);
+
+    let (runner, seen) = poisoned_build();
+    let d = start(Some(dir), "v2", runner, T15 + HOUR);
+    let (client, _) = connected(&d);
+    wait_for("the owed turn", || seen.lock().unwrap().len() == 2);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(answers(&seen), [(false, two.clone()), (true, two)]);
+    let turns = seen.lock().unwrap().clone();
+    assert!(
+        turns
+            .iter()
+            .all(|r| r.inbound_key.as_ref().unwrap().starts_with("owed:"))
+    );
+    stop(d, client);
+}
+
 #[test]
 fn the_owner_is_oriented_about_a_chat_owed_for_more_than_ten_minutes() {
     let (runner, _) = poisoned_build();

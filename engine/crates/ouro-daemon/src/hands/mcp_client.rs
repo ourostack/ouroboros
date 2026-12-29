@@ -3392,6 +3392,7 @@ impl McpClientTools {
                 .filter(|m| m.is_afresh() || (!u.answered() && earlier.alike.contains(u)))
                 .map(|m| m.reader()),
             reply: sending.cancel.reply(),
+            turn: message.as_ref(),
         };
         // Safe to repeat means as the same order, so under the same number where it takes one.
         let repeats = |u: &Unanswered| {

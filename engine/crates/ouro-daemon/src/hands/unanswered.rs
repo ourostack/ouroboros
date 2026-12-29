@@ -10,6 +10,7 @@
 //! followed by one that may not have the answer.
 
 use ouro_core::exec::{Answering, Ending, within};
+use ouro_core::waiting::BESIDE;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -187,6 +188,7 @@ pub(super) struct Reader<'a> {
     pub message: Option<&'a str>,
     /// The model reply that made the call.
     pub reply: Option<u64>,
+    pub turn: Option<&'a Arc<Answering>>,
 }
 
 /// A call sent once or more that nobody has an answer to.
@@ -223,6 +225,9 @@ pub(super) struct Unanswered {
     /// one that is the same reader.
     #[serde(default)]
     kept: Option<String>,
+    /// That turn completed, but the sub-agent that placed it never reported.
+    #[serde(default)]
+    over: bool,
     /// Somebody is still waiting for its answer.
     #[serde(skip)]
     pub under_way: bool,
@@ -246,19 +251,31 @@ impl Unanswered {
         same_conversation(&self.placed, session)
     }
 
-    /// A turn that answers `message` got its answer. One in `session` that starts afresh knows
-    /// nothing of the conversation, so there it counts whichever message that turn answered.
+    /// A turn on one of the messages `message` is on got its answer. One in `session` that starts
+    /// afresh knows nothing of the conversation, and a chat's side turns and its own don't read
+    /// each other, so there it counts whichever message that turn answered.
     fn heard_for(&self, message: &Answering, session: &str) -> bool {
         self.heard.as_ref().is_some_and(|by| {
-            by.message.as_deref() == Some(message.key())
-                || (message.is_afresh() && same_conversation(&by.session, session))
+            let apart = message.is_afresh() || is_side(&by.session) != is_side(session);
+            (by.message.as_deref()).is_some_and(|key| message.is_on(key))
+                || (apart && same_conversation(&by.session, session))
         })
     }
 }
 
-/// Whether `a` and `b` are one conversation, or sub-agents of it.
+/// The session a sub-agent in `session` works for in the end, or `session` itself.
+fn top(session: &str) -> &str {
+    session.split("/sub-").next().unwrap_or(session)
+}
+
+fn is_side(session: &str) -> bool {
+    top(session).ends_with(BESIDE)
+}
+
+/// Whether `a` and `b` are one conversation, or sub-agents or side turns of it.
 fn same_conversation(a: &str, b: &str) -> bool {
-    a.split("/sub-").next() == b.split("/sub-").next()
+    let chat = |s: &str| top(s).trim_end_matches(BESIDE).to_owned();
+    chat(a) == chat(b)
 }
 
 /// The arguments without the number, so two tries of one thing are the same.
@@ -360,11 +377,21 @@ struct Heard {
     ending: Ending,
 }
 
+/// An answered call shown to a turn on the message it was placed for, which settles it when that
+/// turn completes.
+struct Seen {
+    path: PathBuf,
+    session: String,
+    turn: Weak<Answering>,
+    ending: Ending,
+}
+
 /// The bundle's `state/mcp/unanswered/`, a file for each call.
 pub(super) struct Book {
     dir: PathBuf,
     told: Mutex<Vec<Told>>,
     heard: Mutex<Vec<Heard>>,
+    seen: Mutex<Vec<Seen>>,
 }
 
 impl Book {
@@ -373,6 +400,7 @@ impl Book {
             dir: bundle_root.join("state").join("mcp").join("unanswered"),
             told: Mutex::default(),
             heard: Mutex::default(),
+            seen: Mutex::default(),
         }
     }
 
@@ -389,6 +417,10 @@ impl Book {
 
     fn heard(&self) -> std::sync::MutexGuard<'_, Vec<Heard>> {
         self.heard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, Vec<Seen>> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Lets go of the answered calls whose turns completed. One whose turn ended any other way
@@ -409,6 +441,10 @@ impl Book {
             };
             // One of a sub-agent that never reported is still to be told.
             if (call.heard.as_ref()).is_some_and(|by| !ending.told("", &by.session)) {
+                if ending.completed() {
+                    call.over = true;
+                    let _ = write(&call);
+                }
                 continue;
             }
             if ending.completed() {
@@ -417,6 +453,20 @@ impl Book {
                 call.kept = Some(reader);
             }
             self.keep_answered(&call);
+        }
+        let mut settled = Vec::new();
+        self.seen().retain(|seen| {
+            let going = seen.turn.strong_count() > 0;
+            if !going && seen.ending.completed() && seen.ending.told("", &seen.session) {
+                settled.push(seen.path.clone());
+            }
+            going
+        });
+        for path in settled {
+            if let Some(mut call) = read(&path).filter(Unanswered::answered) {
+                call.heard = None;
+                self.keep_answered(&call);
+            }
         }
     }
 
@@ -532,6 +582,15 @@ impl Book {
             }
         }
         let saved = write(&now).is_ok();
+        let placed_for = now.heard.as_ref().and_then(|by| by.message.as_deref());
+        if let Some(turn) = (to.turn).filter(|t| placed_for.is_some_and(|key| t.is_on(key))) {
+            self.seen().push(Seen {
+                path: call.path.clone(),
+                session: session.into(),
+                turn: Arc::downgrade(turn),
+                ending: turn.ending(),
+            });
+        }
         let mut told = self.told();
         told.retain(|t| t.path != call.path || t.to.session != session);
         told.push(Told {
@@ -578,12 +637,11 @@ impl Book {
         if !all.iter().all(known) {
             return Err(Overtaken);
         }
-        // This conversation knows of these now.
+        // This conversation knows of these now. One whose turn didn't complete stays for the next
+        // turn that may not: this call can be turned down, and this turn can fail too.
         for mut answered in all.into_iter().filter(Unanswered::answered) {
             answered.saw.retain(|s| s != new.session);
-            if (new.message).is_some_and(|m| answered.heard_for(m, new.session))
-                || self.lost_on(&answered, new.session, new.message)
-            {
+            if answered.over && self.lost_on(&answered, new.session, new.message) {
                 answered.heard = None;
             }
             self.keep_answered(&answered);
@@ -603,6 +661,7 @@ impl Book {
             saw: Vec::new(),
             heard: None,
             kept: None,
+            over: false,
             under_way: false,
             path: self.dir.join(format!("{name}.json")),
         };
@@ -634,6 +693,8 @@ impl Book {
             message: Some(message.key().into()),
         });
         now.kept = None;
+        now.over = false;
+        self.seen().retain(|s| s.path != now.path);
         if let Some(turn) = turn {
             self.heard().push(Heard {
                 path: now.path.clone(),
@@ -871,6 +932,7 @@ mod tests {
             session,
             message: None,
             reply,
+            turn: None,
         }
     }
 
