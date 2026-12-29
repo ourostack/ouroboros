@@ -6824,9 +6824,7 @@ impl Daemon {
         }
         let _takeover = self
             .copies()
-            .map(|copies| copies.taking_over(canonical.to_mut()))
-            .transpose()?
-            .flatten();
+            .and_then(|copies| copies.taking_over(canonical.to_mut()));
         let req: &TurnRequest = &canonical;
         self.adopt_turn_executor(req.lane, &model);
         let m_ref = Arc::clone(&model);
@@ -7160,7 +7158,9 @@ impl Daemon {
         }
         let user_message = match cut_off {
             Some((_, mut ask)) => {
-                if let Some(notice) = self.copies().and_then(|c| c.takeover_notice(&req.session)) {
+                let notice = self.copies().and_then(|c| c.takeover_notice(&req.session));
+                // An `ask` that repeats the message has it already.
+                if let Some(notice) = notice.filter(|notice| !ask.contains(notice)) {
                     ask.insert_str(0, &notice);
                 }
                 Message::user_text(ask)
