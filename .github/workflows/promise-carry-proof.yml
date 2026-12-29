@@ -4,6 +4,9 @@ on:
     branches: [lane/promise-hosted-4112]
 permissions:
   contents: read
+concurrency:
+  group: promise-carry-proof-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   regression:
     runs-on: ubuntu-latest

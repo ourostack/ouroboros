@@ -781,7 +781,7 @@ mod tests {
                 KIND_SCHEDULED_TASKS,
                 &guest.id,
                 rec.generation,
-                &serde_json::to_value(guest).unwrap(),
+                &serde_json::to_value(&guest).unwrap(),
             )
             .unwrap();
         w.arc
