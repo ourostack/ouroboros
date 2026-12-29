@@ -506,10 +506,10 @@ describe("github owner browser, shared sign-in", () => {
 
 describe("github owner browser, copilot-token", () => {
   const TOKEN = "github_pat_madeUpForThisTest"
-  type Site = { repoSecrets?: Record<string, string[]>; orgSecrets?: string[]; tokens?: string[][]; grants?: string; shows?: boolean; type?: string; offered?: number[]; saves?: (repo: string) => { ok: boolean; keeps: boolean; error?: string }; orgSays?: string; copilot?: number }
+  type Site = { repoSecrets?: Record<string, string[]>; orgSecrets?: string[]; tokens?: string[][]; grants?: string; shows?: boolean; type?: string; offered?: number[]; saves?: (repo: string) => { ok: boolean; keeps: boolean; error?: string }; orgSays?: string; copilot?: number; scriptAfter?: number; appears?: "before the token" | "after it"; unread?: string; stumbles?: boolean }
 
   // GitHub's own pages, cut down to the markup the command acts on (read on 2026-12-29), and gh, both on one made-up account.
-  function site({ repoSecrets = {}, orgSecrets = [], tokens = [["old-one"], ["older-one"]], grants = "1 account permission: Copilot Requests Read-only", shows = true, type = "Organization", offered = [11, 12, 13], saves = () => ({ ok: true, keeps: true }), orgSays = "", copilot = 200 }: Site = {}) {
+  function site({ repoSecrets = {}, orgSecrets = [], tokens = [["old-one"], ["older-one"]], grants = "1 account permission: Copilot Requests Read-only", shows = true, type = "Organization", offered = [11, 12, 13], saves = () => ({ ok: true, keeps: true }), orgSays = "", copilot = 200, scriptAfter = 0, appears, unread = "", stumbles = false }: Site = {}) {
     const dom = new JSDOM("", { url: "https://github.com/login", runScripts: "outside-only" })
     const { document, HTMLElement } = dom.window
     const hidden = (e: Element) => !!e.closest("[hidden]")
@@ -536,9 +536,14 @@ describe("github owner browser, copilot-token", () => {
           <button type="button" class="js-integrations-install-form-submit">Generate token</button>
           <dialog id="fgpat-confirmation-dialog"><p>Your new personal access token ${name} will be ready for use immediately. It will expire on Wednesday, December 29, 2027. </p>
           <p>${name} grants you ${grants}</p><button type="button">Cancel</button><button type="submit">Generate token</button></dialog>`
-        on(".js-integrations-install-form-submit", () => document.querySelector("dialog")!.setAttribute("open", ""))
+        on(".js-integrations-install-form-submit", () => {
+          if (scriptAfter-- > 0) return
+          if (appears === "before the token") repoSecrets["made-up/one"] = ["COPILOT_KEY"]
+          document.querySelector("dialog")!.setAttribute("open", "")
+        })
         on("dialog button[type=submit]", () => {
           seen.made.push(address)
+          if (appears === "after it") repoSecrets["made-up/one"] = ["COPILOT_KEY"]
           document.body.innerHTML = shows ? `<input id="new-access-token" value="${TOKEN}"><p>${TOKEN}</p>` : "<p>Something went wrong</p>"
         })
       } else if (url.pathname.endsWith("/secrets/actions")) {
@@ -570,6 +575,7 @@ describe("github owner browser, copilot-token", () => {
       if (method === "WebAuthn.addVirtualAuthenticator") return { authenticatorId: "key" }
       if (method === "WebAuthn.getCredentials") return { credentials: [] }
       if (method === "Page.navigate") go(params.url)
+      if (stumbles && seen.made.length && method === "Runtime.evaluate") { stumbles = false; throw new Error("Cannot find context with specified id") }
       return method === "Runtime.evaluate" ? { result: { value: dom.window.eval(params.expression) } } : {}
     }
     const runGh = async (args: string[], input = "") => {
@@ -584,6 +590,7 @@ describe("github owner browser, copilot-token", () => {
       const asked = args.find((arg) => arg.startsWith("repos/"))!
       const [, account, repo, , kind] = asked.split("/")
       const full = `${account}/${repo}`
+      if (kind && full === unread && seen.made.length) return { ok: false, out: "", error: "HTTP 502" }
       if (kind === "secrets") return ok((repoSecrets[full] ?? []).join("\n"))
       if (kind === "organization-secrets") return ok((seen.orgChose.length || !seen.launches ? orgSecrets : []).join("\n"))
       return ids[full] ? ok(JSON.stringify({ id: ids[full], full_name: full, admin: true, owner: account, type })) : { ok: false, out: "", error: "HTTP 404: Not Found" }
@@ -659,6 +666,27 @@ describe("github owner browser, copilot-token", () => {
 
   it("believes the repository's own list over a save that said it failed", async () => {
     expect(await site({ saves: () => ({ ok: false, keeps: true, error: "timed out" }) }).run("my-ci", "COPILOT_KEY", "made-up/one")).toContain("made-up/one lists it")
+  })
+
+  it("leaves alone a secret someone else saves while it signs in or makes the token", async () => {
+    const before = site({ appears: "before the token" })
+    expect(await failed(before.run("my-ci", "COPILOT_KEY", "made-up/one"))).toMatch(/^Nothing was made: made-up\/one already has the secret COPILOT_KEY/)
+    expect(before.seen.made).toEqual([])
+    const after = site({ appears: "after it" })
+    expect(await failed(after.run("my-ci", "COPILOT_KEY", "made-up/one", "made-up/two"))).toMatch(/NOT saved as COPILOT_KEY in made-up\/one\. It is saved in made-up\/two\. Why: someone else saved the secret/)
+    expect(after.seen.saved).toEqual({ "made-up/two": TOKEN })
+  })
+
+  it("waits for the script behind the first button, and for a page that is changing", async () => {
+    const { seen, run } = site({ scriptAfter: 3, stumbles: true })
+    expect(await run("my-ci", "COPILOT_KEY", "made-up/one")).toContain("made-up/one lists it")
+    expect(seen.made).toHaveLength(1)
+  })
+
+  it("says to look at the organization's secret when a repository can't be read", async () => {
+    const said = await failed(site({ unread: "made-up/two" }).run("my-ci", "COPILOT_KEY", "made-up/one", "made-up/two", "--org"))
+    expect(said).toMatch(/in made-up\/two could not be read\. It is saved in made-up\/one\..*look at its repositories at https:\/\/github\.com\/organizations\/made-up\/settings\/secrets\/actions/)
+    expect(said).not.toContain("run this again")
   })
 
   it("still says what it saved when only closing the sign-in failed", async () => {

@@ -419,6 +419,9 @@ const TOKEN_DAYS = 365
 // 90 looks a second apart: Copilot 2026-12-29, a token took over 8 seconds to show on a busy Mac; guess with room to spare
 const PAGE_LOOKS = 90
 
+// 20 looks 3 seconds apart: Copilot 2026-12-29, for a secret GitHub took and doesn't list yet; guess, not measured
+const SAVED_LOOKS = 20
+
 /** Runs gh, handing it `input`: { ok, out, error }. Never rejects. */
 const runGh = (args, input = "") => new Promise((resolve) => {
   const child = execFile("gh", args, { timeout: 120_000 }, (error, out, err) => resolve({ ok: !error, out, error: (err.trim() || error?.message || "").replace(/\s+/g, " ") }))
@@ -441,14 +444,12 @@ const tokenFormIsRight = (name, username) => `(() => {
 })()`
 
 // The page and its dialog each have a "Generate token". Only the dialog's makes the token, and it says what the token can do.
-const OPEN_TOKEN_DIALOG = `(() => {
-  const button = document.querySelector("button.js-integrations-install-form-submit")
-  if (button) button.click()
-  return !!button
-})()`
+// The page's own only opens the dialog, and does nothing until its script has loaded, so it is pressed until the dialog is open.
 const TOKEN_DIALOG = `(() => {
   const dialog = document.querySelector("dialog#fgpat-confirmation-dialog")
-  return dialog && dialog.open ? dialog.innerText.replace(/\\s+/g, " ").trim() : ""
+  if (dialog && dialog.open) return dialog.innerText.replace(/\\s+/g, " ").trim()
+  document.querySelector("button.js-integrations-install-form-submit")?.click()
+  return ""
 })()`
 const MAKE_TOKEN = `(() => {
   const button = [...document.querySelectorAll("dialog#fgpat-confirmation-dialog button[type=submit]")].find((e) => !e.disabled && e.innerText.trim() === "Generate token")
@@ -470,11 +471,11 @@ const inOrgSecretForm = (ids, body) => `(() => {
   ${body}
 })()`
 
-/** Asks the page for `expression` until it gives something, and returns that, or its last answer. */
+/** Asks the page for `expression` until it gives something, and returns that, or its last answer. A page that is changing can fail to answer. */
 async function until(tab, expression, { wait = edge.sleep, enough = Boolean } = {}) {
   let answer
   for (let look = 0; look < PAGE_LOOKS; look++) {
-    answer = await tab.evaluate(expression)
+    answer = await tab.evaluate(expression).catch(() => answer)
     if (enough(answer)) return answer
     await wait(1000)
   }
@@ -550,9 +551,18 @@ async function copilotToken(args, { gh = runGh, fetch = globalThis.fetch, launch
     return listed.out.split("\n").filter(Boolean)
   }
 
+  const saved = async (repo) => ((await names(repo, "secrets")).includes(secret) ? "secret" : (await names(repo, "organization-secrets")).includes(secret) ? "organization secret" : "")
+  const refuseSaved = async () => {
+    for (const repo of all) {
+      const kind = await saved(repo)
+      if (kind) throw new Error(`${repo} already has the ${kind} ${secret}, and this never replaces one. Give this one another secret name; to renew that one, delete it first`)
+    }
+  }
+
   const nothing = (error) => { error.message = `Nothing was made: ${error.message}`; throw error }
   let owner
   let targets
+  let all
   try {
     targets = await Promise.all(repos.map(async (repo) => {
       const read = await gh(["api", `repos/${repo}`, "--jq", "{id, full_name, admin: .permissions.admin, owner: .owner.login, type: .owner.type}"])
@@ -564,13 +574,10 @@ async function copilotToken(args, { gh = runGh, fetch = globalThis.fetch, launch
     targets = targets.filter((target, i) => targets.findIndex((other) => other.id === target.id) === i)
     owner = targets[0].owner
     if (org && !targets.every((t) => t.type === "Organization" && t.owner === owner)) throw new Error("--org makes one secret for repositories of one organization, and these aren't")
-    for (const { full_name } of targets) {
-      const kind = (await names(full_name, "secrets")).includes(secret) ? "" : (await names(full_name, "organization-secrets")).includes(secret) ? "organization " : null
-      if (kind !== null) throw new Error(`${full_name} already has the ${kind}secret ${secret}, and this never replaces one`)
-    }
+    all = targets.map((target) => target.full_name)
+    await refuseSaved()
   } catch (error) { nothing(error) }
 
-  const all = targets.map((target) => target.full_name)
   const ids = targets.map((target) => target.id)
   let token = ""
   let pressed = false
@@ -592,9 +599,10 @@ async function copilotToken(args, { gh = runGh, fetch = globalThis.fetch, launch
         await openSettings(tab, `${TOKENS}/new?${form}`, (s) => s.inputs.includes("user_programmatic_access[name]"), how)
         const right = await until(tab, tokenFormIsRight(name, who.username), { wait, enough: (answer) => answer === true })
         if (right !== true) throw new Error(`GitHub's form for a new token isn't as asked: ${right}`)
-        await tab.evaluate(OPEN_TOKEN_DIALOG)
-        const dialog = await until(tab, TOKEN_DIALOG, how)
-        if (!dialog.endsWith(` ${name} grants you 1 account permission: Copilot Requests Read-only Cancel Generate token`)) throw new Error(`GitHub's dialog doesn't say the token can only use Copilot. It says: ${dialog || "nothing"}`)
+        const onlyCopilot = (text) => !!text?.endsWith(` ${name} grants you 1 account permission: Copilot Requests Read-only Cancel Generate token`)
+        const dialog = await until(tab, TOKEN_DIALOG, { wait, enough: onlyCopilot })
+        if (!onlyCopilot(dialog)) throw new Error(`GitHub's dialog doesn't say the token can only use Copilot. It says: ${dialog || "nothing"}`)
+        await refuseSaved() // again: signing in can take minutes, and another agent may have saved one meanwhile
         pressed = true
         if (!await tab.evaluate(MAKE_TOKEN)) {
           pressed = false
@@ -611,15 +619,24 @@ async function copilotToken(args, { gh = runGh, fetch = globalThis.fetch, launch
         if (!answer.ok) throw new Error(`Copilot didn't take the token (${answer.status})`)
 
         const why = []
+        const taken = []
         if (org) await addOrgSecret(tab, owner, secret, token, ids, how).catch((error) => why.push(error.message))
         else for (const repo of all) {
-          const saved = await gh(["secret", "set", secret, "--repo", repo], token)
-          if (!saved.ok) why.push(`${repo}: ${saved.error}`)
+          // GitHub has no "only if it is new", so this looks once more right before it saves.
+          const there = await saved(repo).catch((error) => error.message)
+          if (there) {
+            taken.push(repo)
+            why.push(/secret$/.test(there) ? `someone else saved the ${there} ${secret} in ${repo} meanwhile, and it was left alone` : there)
+            continue
+          }
+          const set = await gh(["secret", "set", secret, "--repo", repo], token)
+          if (!set.ok) why.push(`${repo}: ${set.error}`)
         }
         // What each repository lists decides, not what the save answered: one that said it failed may have landed.
-        let missing = all
+        let missing = all.filter((repo) => !taken.includes(repo))
+        const looks = why.length ? 5 : SAVED_LOOKS
         const unread = new Set()
-        for (let tries = 0; tries < 5 && missing.length; tries++) {
+        for (let tries = 0; tries < looks && missing.length; tries++) {
           if (tries) await wait(3000)
           const left = []
           for (const repo of missing) {
@@ -629,17 +646,20 @@ async function copilotToken(args, { gh = runGh, fetch = globalThis.fetch, launch
           }
           missing = left
         }
+        missing = [...taken, ...missing]
         const ends = /It will expire on (.+?)\. /.exec(dialog)?.[1]
         const made = `Made the token "${name}", which can only use Copilot${ends ? ` and ends on ${ends}` : ""}.`
         if (missing.length) {
-          const saved = all.filter((repo) => !missing.includes(repo))
+          const has = all.filter((repo) => !missing.includes(repo))
           const absent = missing.filter((repo) => !unread.has(repo))
           throw Object.assign(new Error([made,
             absent.length && `It is NOT saved as ${secret} in ${and(absent)}.`,
             unread.size && `Whether it is saved as ${secret} in ${and([...unread])} could not be read.`,
-            saved.length && `It is saved in ${and(saved)}.`,
+            has.length && `It is saved in ${and(has)}.`,
             why.length && `Why: ${[...new Set(why)].join("; ")}.`,
-            "The token can't be read again. For what is missing, run this again with another token name" + (saved.length || unread.size ? "." : `, and delete "${name}" at ${TOKENS}.`),
+            org && (has.length || unread.size || !why.length)
+              ? `The organization secret may be there all the same: look at its repositories at https://github.com${orgSecretsPath(owner)} before anything else.`
+              : "The token can't be read again. For what is missing, run this again with another token name" + (has.length || unread.size ? "." : `, and delete "${name}" at ${TOKENS}.`),
           ].filter(Boolean).join(" ")), { told: true })
         }
         result = `${made} It is saved as ${org ? `${owner}'s organization secret` : "the secret"} ${secret}, and ${and(all)} ${all.length > 1 ? "list" : "lists"} it.`
