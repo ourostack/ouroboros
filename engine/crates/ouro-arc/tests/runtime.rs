@@ -671,6 +671,7 @@ fn a_background_job_keeps_its_place_on_this_machine_only() {
         "main . Runtime_Blobs",
         "[main].[runtime_blobs]",
         "`main`.'runtime_blobs'",
+        "\u{feff}main.\u{feff}runtime_blobs",
         "'é' AS n, * FROM main/* it's */.-- \"\n runtime_blobs",
     ] {
         let from = match table.contains(" FROM ") {
@@ -681,6 +682,12 @@ fn a_background_job_keeps_its_place_on_this_machine_only() {
         let named = format!("WITH found AS ({from} {keys}) SELECT * FROM found");
         assert!(ask(&named).is_empty(), "{table}");
     }
+    // It reads the table and not itself, and nothing that SQLite refuses is made to work.
+    let own = "WITH runtime_blobs AS (SELECT * FROM\"main\".runtime_blobs) \
+               SELECT * FROM runtime_blobs WHERE key GLOB 'job_source:*'";
+    assert!(ask(own).is_empty());
+    let twice = "SELECT * FROM main.main.runtime_blobs";
+    assert!(s.query_readonly(twice, Default::default()).is_err());
     let quoted = "SELECT 'main.runtime_blobs' AS said FROM runtime_blobs LIMIT 1";
     assert!(ask(quoted).is_empty());
     s.set_machine("mini").unwrap();
