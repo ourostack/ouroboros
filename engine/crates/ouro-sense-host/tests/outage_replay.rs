@@ -369,6 +369,47 @@ fn a_turn_whose_sense_is_away_is_replayed_by_its_reconnect_instead() {
 }
 
 #[test]
+fn a_reconnect_that_cannot_list_turns_retries_without_another_reconnect() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |c| {
+        c.outage_replay.tick = Some(Duration::from_millis(5));
+    });
+    let (client, _rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    client.shutdown();
+    wait_for("the sense to go", || !rig.host.is_connected("chat"));
+    provider.set_down(false);
+    clock.advance(15_000);
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+
+    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
+    db.execute_batch(
+        "ALTER TABLE turn_attempts RENAME TO turn_attempts_hidden; \
+         CREATE VIEW turn_attempts AS SELECT * FROM missing_recovery_table;",
+    )
+    .unwrap();
+    let (client, rec) = connected(&rig, text_caps());
+    wait_for("the reconnect's failed recovery read", || {
+        host_events(&rig, "alert")
+            .iter()
+            .any(|event| event.attrs["kind"] == "turn_recovery_failed")
+    });
+    db.execute_batch(
+        "DROP VIEW turn_attempts; ALTER TABLE turn_attempts_hidden RENAME TO turn_attempts;",
+    )
+    .unwrap();
+    clock.advance(15_000);
+    wait_for("the retried recovery answer", || {
+        turn(&rig, KEY).0 == TurnStatus::Completed
+    });
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts().last().unwrap(), "answer: are you there?");
+    assert_eq!(provider.runs(), 2);
+    assert_eq!(host_events(&rig, "connected").len(), 2);
+    client.shutdown();
+}
+
+#[test]
 fn a_turn_another_machine_took_in_before_the_database_was_copied_is_left_to_it() {
     let provider = Arc::new(Provider::default());
     let (rig, clock) = rig(provider.runner(), |_| {});

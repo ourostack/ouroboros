@@ -777,6 +777,8 @@ struct Inner {
     alerts: Mutex<Vec<Alert>>,
     /// Turns the model could not answer, waiting to be replayed.
     replays: Replays,
+    /// Senses whose reconnect recovery could not read the turn journal.
+    recovery_retries: Mutex<HashMap<String, (u32, u64)>>,
     /// Answers that never reached their conversation, by `{transport}:{conversation_id}`: the
     /// agent reads them at the top of its next turn there.
     undelivered: Mutex<HashMap<String, Vec<(String, String)>>>,
@@ -1048,6 +1050,7 @@ impl Host {
                 action_seq: AtomicU64::new(1),
                 alerts: Mutex::new(Vec::new()),
                 replays: Replays::new(),
+                recovery_retries: Mutex::default(),
                 undelivered: Mutex::new(HashMap::new()),
             }),
         };
@@ -4362,7 +4365,10 @@ impl Host {
                 .map(|inner| {
                     let host = Host { inner };
                     host.sweep_stuck_outbound();
-                    host.poll_outage_replays()
+                    host.poll_outage_replays();
+                    if !lock(&host.inner.recovery_retries).is_empty() {
+                        host.inner.replays.request_sweep();
+                    }
                 })
                 .is_some()
         });
@@ -4374,6 +4380,61 @@ impl Host {
                 &[("error", json!(e.to_string()))],
             );
         }
+    }
+
+    fn book_recovery_retry(&self, sense_id: &str) {
+        let now = self.now();
+        let (attempt, due_ms) = {
+            let mut retries = lock(&self.inner.recovery_retries);
+            let attempt = retries
+                .get(sense_id)
+                .map_or(1, |(attempt, _)| attempt.saturating_add(1));
+            // Fallback chosen 2026-12-29 to match the default first outage wait and avoid
+            // hot-looping when store recovery is enabled but outage replay is disabled.
+            let wait_ms = self
+                .inner
+                .config
+                .outage_replay
+                .wait_after(attempt)
+                .unwrap_or(15_000);
+            let due_ms = now.saturating_add(wait_ms);
+            retries.insert(sense_id.to_string(), (attempt, due_ms));
+            (attempt, due_ms)
+        };
+        self.emit(
+            "turn_recovery_retry_booked",
+            Level::Info,
+            &[
+                ("sense_id", json!(sense_id)),
+                ("attempt", json!(attempt)),
+                ("wait_ms", json!(due_ms.saturating_sub(now))),
+            ],
+        );
+        self.inner.replays.request_sweep();
+        self.start_replay_thread();
+    }
+
+    fn poll_recovery_retries(&self) -> usize {
+        let due = {
+            let mut retries = lock(&self.inner.recovery_retries);
+            let due: Vec<_> = retries
+                .iter()
+                .filter(|(_, (_, due_ms))| *due_ms <= self.now())
+                .map(|(sense_id, _)| sense_id.clone())
+                .collect();
+            for sense_id in &due {
+                retries.remove(sense_id);
+            }
+            due
+        };
+        let mut retried = 0;
+        for sense_id in due {
+            if let Ok(link) = self.link_for(&sense_id) {
+                self.recover_for(&link);
+                retried += 1;
+            }
+        }
+        retried
     }
 
     /// Whether the person already heard, on an earlier attempt of this turn, that it failed:
@@ -7194,34 +7255,40 @@ impl Host {
                     && t.payload.get("sense_id").and_then(Value::as_str) == Some(sense_id)
             })
         };
-        if let Ok(turns) = turns.inspect_err(|e| {
-            self.alert("turn_recovery_failed", sense_id, &e.to_string());
-        }) {
-            for key in turns.abandoned {
-                self.gave_up(&key, "too many failed attempts");
+        match turns {
+            Ok(turns) => {
+                lock(&self.inner.recovery_retries).remove(sense_id);
+                for key in turns.abandoned {
+                    self.gave_up(&key, "too many failed attempts");
+                }
+                let stale_before = self
+                    .now()
+                    .saturating_sub(self.inner.config.turn_replay_window_ms);
+                for t in turns.replay {
+                    // It waits for the others' word ([`Self::judge`]), when there is any to be had.
+                    // What a session handed over here has no other sender, so it is settled here.
+                    let handed = relay::is_relay(&t.payload["params"]["transport_meta"]);
+                    if !handed
+                        && self.inner.copies.get().is_none()
+                        && store.elsewhere()(t.machine_id.as_deref())
+                        && !ouro_arc::HEARD_BY_EVERY_COPY.contains(&sense_id)
+                    {
+                        let _ =
+                            store.fail_turn(&t.inbound_key, "another machine is answering it", 0);
+                        continue;
+                    }
+                    // However late, a handed line is sent or told about, never dropped unsaid.
+                    if !handed && self.is_stale_unanswered(&t, stale_before) {
+                        let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
+                        self.gave_up(&t.inbound_key, STALE_TURN_REASON);
+                        continue;
+                    }
+                    replays.extend(self.replay_job(sense_id, t));
+                }
             }
-            let stale_before = self
-                .now()
-                .saturating_sub(self.inner.config.turn_replay_window_ms);
-            for t in turns.replay {
-                // It waits for the others' word ([`Self::judge`]), when there is any to be had.
-                // What a session handed over here has no other sender, so it is settled here.
-                let handed = relay::is_relay(&t.payload["params"]["transport_meta"]);
-                if !handed
-                    && self.inner.copies.get().is_none()
-                    && store.elsewhere()(t.machine_id.as_deref())
-                    && !ouro_arc::HEARD_BY_EVERY_COPY.contains(&sense_id)
-                {
-                    let _ = store.fail_turn(&t.inbound_key, "another machine is answering it", 0);
-                    continue;
-                }
-                // However late, a handed line is sent or told about, never dropped unsaid.
-                if !handed && self.is_stale_unanswered(&t, stale_before) {
-                    let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
-                    self.gave_up(&t.inbound_key, STALE_TURN_REASON);
-                    continue;
-                }
-                replays.extend(self.replay_job(sense_id, t));
+            Err(error) => {
+                self.alert("turn_recovery_failed", sense_id, &error.to_string());
+                self.book_recovery_retry(sense_id);
             }
         }
         self.close_spent_approvals(None);
@@ -7454,6 +7521,7 @@ impl Host {
     /// queued is left to its worker, and one whose answer already landed is completed rather
     /// than run again.
     pub fn poll_outage_replays(&self) -> usize {
+        self.poll_recovery_retries();
         let now = self.now();
         let due = self.inner.replays.due(now);
         if due.is_empty() {
