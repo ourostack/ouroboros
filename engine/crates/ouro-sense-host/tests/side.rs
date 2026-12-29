@@ -169,6 +169,10 @@ fn a_word_from_the_busy_turn_stops_the_clock() {
     chat.nora("k2", "what time's the van?");
     chat.pass(30);
     let asked = chat.side(1);
+    assert!(
+        asked.contains("was asked: \"can you make the album?\""),
+        "{asked}"
+    );
     assert!(asked.contains("what time's the van?"), "{asked}");
     wait_for("the side's words", || chat.rec.texts() == [said, "side: 1"]);
     chat.end(&gate);
@@ -687,9 +691,19 @@ fn the_side_strand_takes_only_what_the_busy_turn_has_not_read() {
     chat.pass(30);
     let asked = chat.side(2);
     assert!(!asked.contains("start nothing"), "{asked}");
-    assert!(asked.contains("was asked: \"make the album\""), "{asked}");
+    assert!(
+        wrote(&asked).contains("and turn the porch light on"),
+        "{asked}"
+    );
     let both = ["side: 1", "side: 2"];
     wait_for("the side's words", || chat.rec.texts() == both);
+    // The album request opened in the main chat. It belongs only in a brief for that chat.
+    let in_main = chat.rec.outbound.lock().unwrap()[1].in_reply_to.is_none();
+    assert_eq!(
+        asked.contains("was asked: \"make the album\""),
+        in_main,
+        "{asked}"
+    );
     // The busy turn reads the message only now, and that it was taken.
     gate.release();
     gate.wait_reached(2);
