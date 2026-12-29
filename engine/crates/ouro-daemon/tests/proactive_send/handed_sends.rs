@@ -759,7 +759,10 @@ fn check_cut_turn(cut: usize, tokens: u64, overflow: bool) {
     };
     assert_eq!(copies(), (true, false));
 
-    let (notes, now) = (CancelToken::new().steer_notes(), clock.now_ms());
+    let (notes, now) = (
+        CancelToken::new().steer_notes(),
+        world.daemon.clock().now_ms(),
+    );
     let refused = store.refuse_turn(key, "safety", None, &[], &notes, now);
     refused.unwrap();
     DaemonTurnRunner::new(world.daemon.clone(), world.model.clone(), LaneName::Outward)
