@@ -4,15 +4,19 @@ use crate::{Daemon, push_line, resume};
 use ouro_arc::ArcStore;
 use ouro_core::build;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_core::{ContentBlock, Message};
+use ouro_core::{CancelToken, ContentBlock, Message};
 use ouro_mind::now::gist;
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
 use serde::Deserialize;
 use std::fs::{File, TryLockError};
 use std::io;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+/// The lock of this daemon's latest claim, and the turn that holds it.
+pub(super) type Holder = Mutex<Option<(Weak<File>, CancelToken)>>;
 
 pub(super) struct Claim {
-    _lock: File,
+    _lock: Arc<File>,
     build: String,
     /// The notice as the turn's evidence has it, with the line break before it.
     told: String,
@@ -44,9 +48,14 @@ impl Claim {
 impl Daemon {
     /// Keep the claim until the first saved assistant step. Other sessions go on without
     /// waiting; dropping the file (including on process exit) releases an uncommitted claim.
-    pub(super) fn version_notice(&self, arc: &ArcStore, evidence: &mut String) -> Option<Claim> {
+    pub(super) fn version_notice(
+        &self,
+        arc: &ArcStore,
+        evidence: &mut String,
+        turn: &CancelToken,
+    ) -> Option<Claim> {
         let build = build::identity();
-        let (lock, previous) = match claim(arc, &build) {
+        let (lock, previous) = match claim(arc, &build, &self.version_holder, turn) {
             Ok(change) => change?,
             Err(error) => {
                 self.sink.emit(
@@ -72,7 +81,12 @@ impl Daemon {
     }
 }
 
-fn claim(arc: &ArcStore, build: &str) -> io::Result<Option<(File, String)>> {
+fn claim(
+    arc: &ArcStore,
+    build: &str,
+    holder: &Holder,
+    turn: &CancelToken,
+) -> io::Result<Option<(Arc<File>, String)>> {
     let pending = || {
         arc.told_runtime_version()
             .map(|v| v.filter(|v| v != build))
@@ -86,8 +100,19 @@ fn claim(arc: &ArcStore, build: &str) -> io::Result<Option<(File, String)>> {
         .truncate(false)
         .write(true)
         .open(arc.path().with_file_name("runtime-version.lock"))?;
+    let mut holder = holder.lock().unwrap_or_else(PoisonError::into_inner);
+    // A turn left behind for dead may never return to let go of its claim, so it holds none.
+    if let Some((held, _)) = holder.take_if(|(_, turn)| turn.is_abandoned())
+        && let Some(held) = held.upgrade()
+    {
+        held.unlock()?;
+    }
     match lock.try_lock() {
-        Ok(()) => Ok(pending()?.map(|previous| (lock, previous))),
+        Ok(()) => Ok(pending()?.map(|previous| {
+            let lock = Arc::new(lock);
+            *holder = Some((Arc::downgrade(&lock), turn.clone()));
+            (lock, previous)
+        })),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(e)) => Err(e),
     }

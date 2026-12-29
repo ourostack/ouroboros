@@ -395,3 +395,38 @@ fn migrating_from_v1_is_not_a_rollback() {
     let expected = format!("Ouroboros changed from 0.1.0-alpha.1814 to {}.", identity());
     assert_eq!(notice(&model.requests()[0]), Some(expected.as_str()));
 }
+
+/// A turn left behind for dead never returns to let go of the notice it hadn't told yet.
+#[test]
+fn a_turn_left_behind_for_dead_leaves_the_notice_to_the_next() {
+    let dir = bundle(Some("v2-alpha.9"));
+    let daemon = Daemon::open(&dir.path().join("reader.ouro")).unwrap();
+    let (asked, hung) = std::sync::mpsc::channel();
+    let (let_go, stay) = std::sync::mpsc::channel::<()>();
+    let (asked, stay) = (Mutex::new(asked), Mutex::new(stay));
+    let stuck = ScriptedModel::new(Box::new(move |_, _| {
+        asked.lock().unwrap().send(()).unwrap();
+        let _ = stay.lock().unwrap().recv();
+        Ok(answer())
+    }));
+    let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
+    let cancel = CancelToken::new();
+    std::thread::scope(|scope| {
+        let dead =
+            scope.spawn(|| daemon.run_turn_unjournaled(&turn("dead"), &stuck, cancel.clone()));
+        hung.recv().unwrap();
+        daemon.run_turn(&turn("beside"), &model).unwrap();
+        cancel.abandon();
+        daemon.run_turn(&turn("next"), &model).unwrap();
+        daemon.run_turn(&turn("after"), &model).unwrap();
+        drop(let_go);
+        dead.join().unwrap().unwrap();
+    });
+    daemon.run_turn(&turn("last"), &model).unwrap();
+    let heard: Vec<bool> = model
+        .requests()
+        .iter()
+        .map(|r| notice(r).is_some())
+        .collect();
+    assert_eq!(heard, [false, true, false, false]);
+}

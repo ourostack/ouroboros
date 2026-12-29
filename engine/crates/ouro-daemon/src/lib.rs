@@ -1065,6 +1065,7 @@ pub struct Daemon {
     sense_host: Arc<Mutex<Option<Host>>>,
     /// Per-session serialization locks across CLI, Control API, Sense Host, MCP, ACP, and Scheduler.
     session_locks: SessionLocks,
+    version_holder: version_notice::Holder,
     /// The turns running now, and how to steer one: [`Daemon::steer_turn`] and the
     /// `steer_session` tool share it.
     steering: Arc<Steering>,
@@ -2473,6 +2474,7 @@ impl Daemon {
             state_init: Mutex::new(()),
             sense_host: Arc::clone(&sense_host),
             session_locks: Arc::new(Mutex::new(HashMap::new())),
+            version_holder: version_notice::Holder::default(),
             steering: Arc::new(Steering::new(sense_host, sink)),
             lanes,
             lane_lookup: Mutex::new(None),
@@ -5102,7 +5104,7 @@ impl Daemon {
         // It loses to a step the old turn saves meanwhile, which then counts as its last.
         let shut_out = || {
             let saved = self.load_history_with_generation(&session)?;
-            self.save_history_cas(&session, &saved.messages, saved.generation)
+            self.save_history_cas(&session, &saved.messages, saved.generation, None)
         };
         let shut = shut_out().or_else(|_| shut_out()).or_else(|_| shut_out());
         if let Err(error) = shut {
@@ -7188,7 +7190,7 @@ impl Daemon {
             }
         }
         let mut version_claim = if !private_notice && req.hears_release_news() {
-            self.version_notice(&shared.arc, &mut evidence)
+            self.version_notice(&shared.arc, &mut evidence, &cancel)
         } else {
             None
         };
