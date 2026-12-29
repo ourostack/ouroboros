@@ -45,10 +45,13 @@ function throwIfRefused(reply: unknown, response?: Response): void {
 const fetchReply: typeof fetch = async (input, init) => {
   const response = await fetch(input, init)
   if (response.ok && String(response.headers.get("content-type")).includes("text/event-stream")) return response
-  let reply: unknown
   const text = await response.clone().text()
-  try { reply = JSON.parse(text) } catch { return response }
-  try { throwIfRefused(reply, response) } catch (refusal) { throw new RefusedReply(refusal as MinimaxRefusal) }
+  // A failed reply can still be written as a stream, one `data:` line for each piece.
+  for (const piece of [text, ...text.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5))]) {
+    let reply: unknown
+    try { reply = JSON.parse(piece) } catch { continue }
+    try { throwIfRefused(reply, response) } catch (refusal) { throw new RefusedReply(refusal as MinimaxRefusal) }
+  }
   return response
 }
 

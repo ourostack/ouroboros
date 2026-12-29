@@ -353,6 +353,19 @@ describe("automatic provider fallback within a turn", () => {
     expect(notices[0].text).toContain("rejecting its key")
   })
 
+  it("doesn't trim a long chat when MiniMax says its credit is spent with a 400", async () => {
+    minimaxFirst([OPUS])
+    mockOpenAICreate.mockRejectedValue(Object.assign(httpError("insufficient balance (1008)", 400), { refusalCode: 1008 }))
+    mockAnthropicCreate.mockResolvedValue(anthropicStream("answered by the backup"))
+
+    const { runAgent } = await import("../../heart/core")
+    const callbacks = makeCallbacks()
+    await runAgent([{ role: "system", content: "sys" }, { role: "user", content: "a long chat ".repeat(60_000) }], callbacks)
+    expect(callbacks.text.join("")).toContain("answered by the backup")
+    expect(mockOpenAICreate).toHaveBeenCalledTimes(1)
+    expect(callbacks.errors.map((error) => error.message)).not.toContain("context trimmed, retrying...")
+  })
+
   it("answers on Claude when MiniMax keeps sending nothing, and says so when there is no backup", async () => {
     vi.useFakeTimers()
     minimaxFirst([OPUS])
