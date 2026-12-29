@@ -206,7 +206,7 @@ describe("shell tool", () => {
     it.each([false, true])("surfaces unavailable explicit-owner configuration without a foreground effect: explicit=%s", async (explicit) => {
       const error = new Error("configuration unavailable")
       vi.mocked(loadAgentConfig).mockImplementation(() => { throw error })
-      mockShellOutput("legacy foreground")
+      spawnPrinting(() => "legacy foreground")
       if (explicit) {
         await expect(execTool("shell", { command: "pwd" }, { ...SHELL_OWNER, signin: async () => undefined })).rejects.toBe(error)
         expect(exec).not.toHaveBeenCalled()
@@ -218,7 +218,7 @@ describe("shell tool", () => {
     })
 
     it("keeps legacy root-only context while naming its ambient owner explicitly", async () => {
-      mockShellOutput("legacy foreground")
+      spawnPrinting(() => "legacy foreground")
       await execTool("shell", { command: "pwd" }, { signin: async () => undefined, agentRoot: "/legacy/root" })
       expect(loadAgentConfig).toHaveBeenCalledWith({ agentName: "testagent", agentRoot: "/legacy/root" })
     })
