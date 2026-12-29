@@ -77,6 +77,11 @@ const DOCUMENTS: &[&str] = &["body", "payload", "receipt"];
 const SESSION: &str = "coalesce(payload->>'$.session', transport || ':' || \
      (payload->>'$.params.conversation_id') || CASE WHEN transport = 'imessage' \
      THEN '' ELSE coalesce('#' || (payload->>'$.params.thread_id'), '') END)";
+/// What the agent answered a message with, where no sense sent it (`ArcStore::list_answer`).
+const ANSWER: &str = "(SELECT given.body->>'$.text' FROM main.runtime_blobs AS given \
+     WHERE given.key = 'answer:' || idempotency_key AND NOT EXISTS (\
+     SELECT 1 FROM main.control_flags AS flag \
+     WHERE flag.name = 'turn-refused:' || idempotency_key AND flag.value = 1))";
 /// Where a `turn_attempts` row's message is.
 const MESSAGE: &str = "main.inbound_journal WHERE idempotency_key = inbound_key";
 /// Where what a `side_effect_journal` row sent is.
@@ -101,6 +106,7 @@ const OTHER_NAMES: &[(&str, &[&str], &str, &str)] = &[
     ("inbound_journal", &["text"], "coalesce(payload->>'$.message', \
         (SELECT group_concat(value->>'$.text', char(10)) \
          FROM json_each(payload, '$.params.content_blocks')))", ""),
+    ("inbound_journal", &["answer"], ANSWER, ""),
     ("turn_attempts", &["id", "key", "idempotency_key"], "inbound_key", ""),
     ("turn_attempts", &["error"], "last_error", ""),
     ("turn_attempts", &["started_at_ms"], "last_started_ms", ""),

@@ -666,6 +666,23 @@ mod tests {
         list("May I? Done.", 8_000);
         list("May I?", 9_000);
         assert_eq!(listed(), answered("May I? Done.", 7_000));
+        // A query of what was written to the agent can ask for its answer too.
+        let read = || {
+            let sql = "SELECT text, answer FROM inbound_journal";
+            let read = crate::query_readonly_sql(store.path(), sql, Default::default());
+            read.unwrap().rows
+        };
+        let row = |answer| serde_json::json!([{"text": "what now?", "answer": answer}]);
+        assert_eq!(serde_json::json!(read()), row(Some("May I? Done.")));
+        let refused = "INSERT INTO control_flags VALUES ('turn-refused:cli:sam:1', ?1, 9000)
+                       ON CONFLICT (name) DO UPDATE SET value = ?1";
+        let refuse = |on: bool| {
+            let db = rusqlite::Connection::open(store.path()).unwrap();
+            db.execute(refused, [on]).unwrap();
+        };
+        refuse(true);
+        assert_eq!(serde_json::json!(read()), row(None));
+        refuse(false);
         let own = Span {
             own: true,
             ..Span::default()
