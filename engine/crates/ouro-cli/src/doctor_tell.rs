@@ -1572,7 +1572,8 @@ mod tests {
         let login_key = key("slugger", &red[0].1[2]);
         let end_key = key("slugger", &red[0].1[3]);
         let at = now_ms() - 3_600_000;
-        let backup = json!({"says": format!("slugger custody: {says}"), "at_ms": at, "probe": true});
+        let backup =
+            json!({"says": format!("slugger custody: {says}"), "at_ms": at, "probe": true});
         let login = json!({"says": "slugger custody: login keychain needs checking", "at_ms": at, "probe": true});
         let end = json!({"says": "slugger copilot: the sign-in ends", "at_ms": at, "probe": true, "ends_ms": 10_000, "quiet": null});
         std::fs::write(
