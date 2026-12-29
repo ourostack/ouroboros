@@ -830,7 +830,12 @@ fn a_closed_asks_go_is_history_not_current_scope_in_lookup_and_details() {
         let mut body = record.body;
         body["ask"] = json!({"unreadable":true});
         store
-            .cas_update("obligations", id.as_str().unwrap(), record.generation, &body)
+            .cas_update(
+                "obligations",
+                id.as_str().unwrap(),
+                record.generation,
+                &body,
+            )
             .unwrap();
         let unreadable = c.track(json!({"action":"ask","id":id})).unwrap();
         assert_eq!(unreadable["state"], "closed");
