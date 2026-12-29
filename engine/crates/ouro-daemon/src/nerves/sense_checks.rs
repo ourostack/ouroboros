@@ -140,7 +140,9 @@ fn running_says(read: bool, progress: Option<TurnProgress>) -> String {
             "the turn running in its chat {} and hasn't read it",
             p.why_not_at_work()
         ),
-        None if !read => "the turn in its chat isn't at work and hasn't read it".into(),
+        None if !read => {
+            "the turn in its chat is starting or has stopped, and hasn't read it".into()
+        }
         _ => "its turn is still running".into(),
     }
 }
@@ -1094,7 +1096,7 @@ mod tests {
         let unanswered = &run(&b, &db, Some(&l))[0];
         assert_eq!(
             unanswered.says,
-            "the latest message came in 11 min ago and has no reply; the turn in its chat isn't at work and hasn't read it"
+            "the latest message came in 11 min ago and has no reply; the turn in its chat is starting or has stopped, and hasn't read it"
         );
         assert!(!unanswered.ok());
 

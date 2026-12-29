@@ -422,7 +422,11 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String
     // An area that couldn't be read in full may still hold what was red in it.
     for area in lines.iter().filter(|l| l["unread"] == true) {
         let area = format!("{}:", area["area"].as_str().unwrap_or_default());
-        red.extend(known.iter().filter(|k| k.starts_with(&area)).cloned());
+        // What was read of a line says whether it still mends itself.
+        let read = |k: &String| (k.strip_suffix(MENDS_ITSELF)).is_some_and(|k| red.contains(k));
+        let kept = known.iter().filter(|k| k.starts_with(&area) && !read(k));
+        let kept: Vec<String> = kept.cloned().collect();
+        red.extend(kept);
     }
     seen.red = red;
     fresh
@@ -1147,6 +1151,17 @@ mod tests {
         assert_eq!(fresh(NOT_READ_YET), 0);
         assert_eq!(fresh("its turn failed and was given up on"), 1);
         assert_eq!(fresh("its turn is still waiting to run"), 0);
+
+        // Nor is it said at every read while its area can't be read in full.
+        let mut seen = Doctor::default();
+        let mut fresh = |turn: &str| {
+            let mut line = line(turn);
+            line["unread"] = json!(true);
+            turned_red(&mut seen, &[line], 1).len()
+        };
+        let stopped = "its turn failed and was given up on";
+        let said = [NOT_READ_YET, stopped, stopped, stopped].map(&mut fresh);
+        assert_eq!(said, [1, 1, 0, 0]);
     }
 
     #[test]
