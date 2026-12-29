@@ -5702,6 +5702,7 @@ mod only_one_has {
     use super::*;
     use ouro_sense_sdk::{ActionName, ActionRequest, ActionResult};
     use std::io::BufRead;
+    use std::sync::atomic::AtomicUsize;
 
     /// A Find My: what it was asked, and what it answers.
     #[derive(Clone)]
@@ -6151,6 +6152,61 @@ mod only_one_has {
         );
         assert_eq!(*methods.lock().unwrap(), ["chats.list", "messages.history"]);
         assert_eq!(left_of_calls(&w), "");
+    }
+
+    #[test]
+    fn a_machine_without_the_chat_reads_once_while_another_still_reads() {
+        let w = World::new();
+        w.bundle("attic");
+        let (held, attic_read) = (Arc::new(Mutex::new(())), Arc::new(AtomicUsize::new(0)));
+        for (machine, name) in [("attic", "Book club"), ("mini", "Ski trip")] {
+            let folder = w.home(machine).join(".ouro-cli/imsg");
+            std::fs::create_dir_all(&folder).unwrap();
+            let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+            let (hold, reads) = (Arc::clone(&held), Arc::clone(&attic_read));
+            std::thread::spawn(move || {
+                for stream in imsg.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    if machine == "attic" {
+                        reads.fetch_add(1, SeqCst);
+                    } else {
+                        drop(hold.lock().unwrap());
+                    }
+                    let chat = json!({"id": 7, "display_name": name, "participants": ["Pat"]});
+                    let sent = json!({"created_at": "T1", "sender": "Pat", "text": "at six"});
+                    let answer = json!({"result": {"chats": [chat], "messages": [sent]}});
+                    writeln!(stream, "{answer}").unwrap();
+                }
+            });
+        }
+        let (attic, mini, studio) = (w.start("attic"), w.start("mini"), w.start("studio"));
+        let up = [&attic, &mini, &studio];
+        w.pass(MINUTE, &up);
+        let input = json!({"chat": "ski trip"});
+        let holding = held.lock().unwrap();
+        let said = until_sent(&w, &up, asks(&studio, "read_chat", input.clone())).unwrap();
+        assert!(
+            said.as_str().unwrap().starts_with("Still reading"),
+            "{said}"
+        );
+        // Long enough for several rounds of asking.
+        for _ in 0..40 {
+            w.pass(15 * SECOND, &up);
+            attic.copies.make_calls();
+            mini.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(holding);
+        let asked = asks(&studio, "read_chat", input.clone());
+        let said = until_read((&w, &up), &studio, &input, asked).unwrap();
+        let said = said.as_str().unwrap();
+        assert!(
+            said.starts_with("Read on mini") && said.ends_with("Pat: at six"),
+            "{said}"
+        );
+        assert_eq!(attic_read.load(SeqCst), 1);
     }
 
     #[test]
