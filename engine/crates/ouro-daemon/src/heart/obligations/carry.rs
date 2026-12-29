@@ -433,6 +433,9 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
         }
     }
     for ask in &asks {
+        if remember_closures(&arc, ask)? {
+            daemon.mark_snapshots_dirty();
+        }
         if report_needed(&ask.body) && remember_report(&arc, ask, &begun)? {
             daemon.mark_snapshots_dirty();
         }
@@ -464,7 +467,7 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
     let mut carry_part = |ask: &ouro_arc::Record, step, trust, sessions: &BTreeSet<String>| {
         let result = (|| {
             if awaiting_approval(daemon, &arc, ask, step, sessions, now)?
-                || (step > 0 && covered(daemon, &arc, &tasks, &format!("{}#{step}", ask.id), now)?)
+                || covered(daemon, &arc, &tasks, ask, step, now)?
             {
                 return Ok(0);
             }
@@ -537,7 +540,7 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
             'trust', json_extract(i.payload, '$.trust'),
             'message', json_extract(i.payload, '$.message')))
          FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
-         WHERE t.status NOT IN ('pending', 'running')
+         WHERE t.status != 'pending'
            AND json_extract(i.payload, '$.stepped') > 0
            AND (instr(json_extract(i.payload, '$.session'), ':') = 0
              OR json_extract(i.payload, '$.session') GLOB 'scheduled:*')
@@ -622,6 +625,43 @@ fn remember(
     })
 }
 
+fn remember_closures(arc: &ArcStore, ask: &ouro_arc::Record) -> ouro_arc::Result<bool> {
+    arc.transaction(|tx| {
+        let Some(current) = tx.get_record(KIND_OBLIGATIONS, &ask.id)? else {
+            return Ok(false);
+        };
+        if current.generation != ask.generation {
+            return Ok(false);
+        }
+        let mut ended: Vec<_> = ask.body["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, step)| ask.body["status"] != ASKED || !step["done"].is_null())
+            .map(|(i, _)| i + 1)
+            .collect();
+        if report_ended(&ask.body) {
+            ended.push(0);
+        }
+        let mut changed = false;
+        for step in ended {
+            let id = stem(&ask.id, step);
+            if tx.get_record(KIND, &id)?.is_none() {
+                let state = Carry {
+                    ask: ask.id.clone(),
+                    step,
+                    closed: true,
+                    ..Default::default()
+                };
+                save(tx, &id, None, &state)?;
+                changed = true;
+            }
+        }
+        Ok(changed)
+    })
+}
+
 fn remember_report(
     arc: &ArcStore,
     ask: &ouro_arc::Record,
@@ -689,29 +729,56 @@ fn covered(
     daemon: &Daemon,
     arc: &ArcStore,
     tasks: &[ScheduledTask],
-    key: &str,
+    ask: &ouro_arc::Record,
+    step: usize,
     now: u64,
 ) -> ouro_arc::Result<bool> {
-    if daemon
-        .steering
-        .own()
-        .values()
-        .any(|t| t.promise_steps.iter().any(|s| s == key))
+    let keys: BTreeSet<_> = if step == 0 {
+        ask.body["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, _)| format!("{}#{}", ask.id, i + 1))
+            .collect()
+    } else {
+        BTreeSet::from([format!("{}#{step}", ask.id)])
+    };
+    let mut sessions = arc
+        .get_record(KIND, &stem(&ask.id, step))?
+        .map(|record| serde_json::from_value::<Carry>(record.body))
+        .transpose()?
+        .map(|state| state.proof.sessions)
+        .unwrap_or_default();
+    if step == 0
+        && let Some(origin) = ask.body["origin"]["key"].as_str()
     {
+        sessions.insert(origin.into());
+    }
+    if daemon.steering.own().iter().any(|(session, turn)| {
+        sessions.contains(session) || turn.promise_steps.iter().any(|key| keys.contains(key))
+    }) || daemon.copies().is_some_and(|copies| {
+        sessions
+            .iter()
+            .any(|session| copies.session_running(session))
+    }) {
         return Ok(true);
     }
     if daemon.copies().is_some_and(|c| {
         c.watching().iter().any(|(_, w)| {
-            !w.held
-                && !w.paused
-                && w.expires_at_ms.is_none_or(|at| now < at)
-                && w.steps.iter().any(|s| s == key)
+            !w.paused
+                && ((!w.held
+                    && w.expires_at_ms.is_none_or(|at| now < at)
+                    && w.steps.iter().any(|key| keys.contains(key)))
+                    || w.resolving_steps.iter().any(|key| keys.contains(key)))
         })
     }) {
         return Ok(true);
     }
     for task in tasks {
-        if task.id.starts_with(PREFIX) || !monitors::assigned_steps(task).any(|s| s == key) {
+        if task.id.starts_with(PREFIX)
+            || !monitors::assigned_steps(task).any(|key| keys.contains(key))
+        {
             continue;
         }
         if task_live(arc, task, now, false)? {
@@ -745,10 +812,15 @@ fn task_live(
     {
         return Ok(false);
     }
-    Ok(monitors::live_on_board(task, watch.as_ref(), false)
-        && watch
-            .as_ref()
-            .is_none_or(|w| !w.done && monitors::deadline(w).is_none_or(|at| now < at)))
+    let resolving = watch
+        .as_ref()
+        .is_some_and(|monitor| monitors::resolving_expiry(task, monitor));
+    Ok(
+        (resolving || monitors::live_on_board(task, watch.as_ref(), false))
+            && watch
+                .as_ref()
+                .is_none_or(|w| !w.done && monitors::deadline(w).is_none_or(|at| now < at)),
+    )
 }
 
 fn stem(ask: &str, step: usize) -> String {
@@ -1246,15 +1318,14 @@ pub(crate) fn ready(daemon: &Daemon, task: &ScheduledTask, now: u64) -> crate::R
     if !open || awaiting_approval(daemon, &arc, &ask, state.step, &state.proof.sessions, now)? {
         return Ok(false);
     }
-    if state.step > 0
-        && covered(
-            daemon,
-            &arc,
-            &arc.list_scheduled_tasks()?,
-            &format!("{}#{}", state.ask, state.step),
-            now,
-        )?
-    {
+    if covered(
+        daemon,
+        &arc,
+        &arc.list_scheduled_tasks()?,
+        &ask,
+        state.step,
+        now,
+    )? {
         return Ok(false);
     }
     Ok(true)
@@ -1700,6 +1771,98 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_that_never_learned_a_carry_still_publishes_its_closure() {
+        for close_ask in [false, true] {
+            let w = World::new();
+            w.began("helper", Trust::Own);
+            scan(&w.daemon).unwrap();
+            let other = World::new();
+            assert!(other.arc.list(KIND).unwrap().is_empty());
+            let ask = other
+                .arc
+                .get_record(KIND_OBLIGATIONS, "proof")
+                .unwrap()
+                .unwrap();
+            let mut body = ask.body;
+            if close_ask {
+                body["status"] = json!("moot");
+            } else {
+                body["steps"][0]["done"] = json!("Finished synthetic work.");
+            }
+            other
+                .arc
+                .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+                .unwrap();
+            scan(&other.daemon).unwrap();
+            w.take_from(&other);
+            drop(other);
+            w.end_wake();
+            let restarted = Daemon::open(w.dir.path())
+                .unwrap()
+                .with_clock(w.clock.clone() as Arc<dyn Clock>);
+            scan(&restarted).unwrap();
+            assert_eq!(w.wakes().len(), 1);
+            assert!(w.wakes().iter().all(|task| !task.enabled));
+            let state = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
+            assert_eq!(state.body["closed"], true);
+            assert_eq!(
+                w.arc
+                    .get_record(KIND_OBLIGATIONS, "proof")
+                    .unwrap()
+                    .unwrap()
+                    .body["status"],
+                ASKED
+            );
+        }
+    }
+
+    #[test]
+    fn a_running_helper_shares_only_a_verified_begun_assignment() {
+        let w = World::new();
+        let payload = json!({
+            "session":"helper", "trust":"own",
+            "message":"Private synthetic brief.\nPromise-Step: proof#1"
+        });
+        w.arc
+            .record_inbound(
+                &InboundEvent {
+                    transport: "cli",
+                    idempotency_key: "helper",
+                    payload: &payload,
+                },
+                NOW,
+            )
+            .unwrap();
+        w.arc.begin_turn("helper", 3, NOW).unwrap();
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        assert!(w.arc.list(KIND).unwrap().is_empty());
+        w.arc.note_turn_step("helper").unwrap();
+        w.daemon.steering.own().insert(
+            "helper".into(),
+            crate::OwnTurn {
+                token: ouro_core::CancelToken::new(),
+                transport: "cli".into(),
+                attempt: None,
+                started_ms: NOW,
+                promise_steps: vec!["proof#1".into()],
+            },
+        );
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        assert!(w.wakes().is_empty());
+        assert!(
+            !serde_json::to_string(&share(&w.arc).unwrap())
+                .unwrap()
+                .contains("Private synthetic brief")
+        );
+        let other = World::new();
+        other.take_from(&w);
+        drop(w);
+        assert_eq!(scan(&other.daemon).unwrap(), 1);
+        assert_eq!(other.wakes().len(), 1);
+        assert_eq!(scan(&other.daemon).unwrap(), 0);
+    }
+
+    #[test]
     fn a_stale_open_ask_preserves_shared_tell_only_work_and_its_result() {
         let w = World::new();
         let ask = w
@@ -1936,6 +2099,34 @@ mod tests {
         w.task("resolver", "active", Some(NOW));
         assert_eq!(scan(&w.daemon).unwrap(), 0);
         assert!(w.wakes().is_empty());
+    }
+
+    #[test]
+    fn an_expired_watch_gets_its_existing_resolver_before_a_carry() {
+        for already_queued in [false, true] {
+            let w = World::new();
+            w.began("helper", Trust::Own);
+            if already_queued {
+                scan(&w.daemon).unwrap();
+            }
+            w.task("expired", "watching", None);
+            w.arc.put_record(ouro_arc::KIND_JOB_MONITORS, "expired", &json!({
+                "job_id":"synthetic-job", "command":"synthetic", "cwd":".", "wake_on":"exit",
+                "expires_at_ms":NOW-1, "max_wakes":1, "ended":{"reason":"expired"}
+            })).unwrap();
+            let scheduler = crate::heart::scheduler::BackgroundScheduler::new(
+                Arc::new(w.daemon),
+                Arc::new(crate::SyntheticModel),
+                crate::heart::scheduler::SchedulerConfig {
+                    max_runs_per_tick: 1,
+                    ..Default::default()
+                },
+            );
+            let report = scheduler.tick();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.tasks_ran, vec!["expired"]);
+            assert_eq!(report.monitors_fired, vec!["expired"]);
+        }
     }
 
     #[test]
@@ -2301,6 +2492,48 @@ mod tests {
         assert!(w.wakes().is_empty());
         let state = w.arc.get_record(KIND, &stem("proof", 0)).unwrap().unwrap();
         assert!(!state.body["approvals"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_live_notifying_helper_holds_new_and_already_queued_tell_only_turns() {
+        for already_queued in [false, true] {
+            let w = World::new();
+            w.began("helper", Trust::Own);
+            let ask = w
+                .arc
+                .get_record(KIND_OBLIGATIONS, "proof")
+                .unwrap()
+                .unwrap();
+            let mut body = ask.body;
+            body["status"] = json!("kept");
+            body["told"] = json!(false);
+            body["steps"][0]["done"] = json!("Finished synthetic work.");
+            w.arc
+                .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+                .unwrap();
+            if already_queued {
+                scan(&w.daemon).unwrap();
+            }
+            w.daemon.steering.own().insert(
+                "helper".into(),
+                crate::OwnTurn {
+                    token: ouro_core::CancelToken::new(),
+                    transport: "cli".into(),
+                    attempt: None,
+                    started_ms: NOW,
+                    promise_steps: vec!["proof#1".into()],
+                },
+            );
+            assert_eq!(scan(&w.daemon).unwrap(), 0);
+            assert_eq!(w.wakes().len(), usize::from(already_queued));
+            if already_queued {
+                assert!(!ready(&w.daemon, &w.wakes()[0], NOW).unwrap());
+            }
+            w.daemon.steering.own().remove("helper");
+            scan(&w.daemon).unwrap();
+            assert_eq!(w.wakes().len(), 1);
+            assert!(ready(&w.daemon, &w.wakes()[0], NOW).unwrap());
+        }
     }
 
     #[test]

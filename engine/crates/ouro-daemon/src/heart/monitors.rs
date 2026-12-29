@@ -854,6 +854,16 @@ pub(crate) fn live_on_board(
     m.ended.is_none() && m.wakes < m.max_wakes
 }
 
+pub(crate) fn resolving_expiry(task: &ScheduledTask, monitor: &JobMonitor) -> bool {
+    task.enabled
+        && matches!(task.status.as_str(), "active" | "running")
+        && !monitor.done
+        && monitor
+            .wake
+            .as_ref()
+            .is_some_and(|wake| wake.reason == "expired")
+}
+
 /// Only the prompt of a task that can still do the work can speak for a step.
 pub(crate) fn assigned_steps(task: &ScheduledTask) -> impl Iterator<Item = &str> {
     let live = !crate::heart::scheduler::will_run_as_guest(task)
@@ -875,6 +885,9 @@ pub(crate) struct Watched {
     /// Older copies report card activity only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<String>,
+    /// The wait ended, but its original resolver is still queued or running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolving_steps: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
     /// It can wake more than once.
@@ -915,6 +928,10 @@ pub(crate) fn watched(
             cards,
             steps: assigned_steps(t)
                 .filter(|_| live)
+                .map(str::to_owned)
+                .collect(),
+            resolving_steps: assigned_steps(t)
+                .filter(|_| resolving_expiry(t, &monitor))
                 .map(str::to_owned)
                 .collect(),
             held: !live,

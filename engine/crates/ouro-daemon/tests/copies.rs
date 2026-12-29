@@ -657,7 +657,7 @@ fn copies_started_together_run_each_habit_and_task_once() {
 
 #[test]
 fn two_copies_start_one_follow_up() {
-    for source_disappears in [false, true] {
+    for (source_disappears, helper_running) in [(false, false), (true, false), (true, true)] {
         let w = World::new();
         let (a, b) = (w.start("mini"), w.start("studio"));
         w.pass(3 * MINUTE, &[&a, &b]);
@@ -691,7 +691,8 @@ fn two_copies_start_one_follow_up() {
             copy.store.create_scheduled_task(&task).unwrap();
             if i == 0 {
                 let payload = json!({
-                    "session":"scheduled:old-helper", "message":task.prompt, "trust":"own"
+                    "session": if helper_running { "helper" } else { "scheduled:old-helper" },
+                    "message":task.prompt, "trust":"own"
                 });
                 copy.store
                     .record_inbound(
@@ -705,7 +706,9 @@ fn two_copies_start_one_follow_up() {
                     .unwrap();
                 copy.store.begin_turn("old-helper-began", 3, T0).unwrap();
                 copy.store.note_turn_step("old-helper-began").unwrap();
-                copy.store.complete_turn("old-helper-began").unwrap();
+                if !helper_running {
+                    copy.store.complete_turn("old-helper-began").unwrap();
+                }
             }
             copy.store
                 .record_habit_receipt(&ouro_arc::HabitReceipt::new(
@@ -768,6 +771,88 @@ fn two_copies_start_one_follow_up() {
             );
         }
     }
+}
+
+#[test]
+fn two_copies_start_one_follow_up_only_after_a_remote_expiry_resolver_is_lost() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    for copy in [&a, &b] {
+        copy.store
+            .put_record(
+                ouro_arc::KIND_OBLIGATIONS,
+                "proof",
+                &json!({
+                    "status":"asked", "words":"Bring the synthetic proofs.",
+                    "steps":[{"step":"bring the proofs", "done":null}]
+                }),
+            )
+            .unwrap();
+    }
+    a.store.record_inbound(&ouro_arc::InboundEvent {
+        transport:"cli", idempotency_key:"begun",
+        payload:&json!({"session":"helper", "message":"Promise-Step: proof#1", "trust":"own"}),
+    }, T0).unwrap();
+    a.store.begin_turn("begun", 3, T0).unwrap();
+    a.store.note_turn_step("begun").unwrap();
+    a.store.complete_turn("begun").unwrap();
+    let task = a.store.wake_task(
+        "expiry-resolver".into(),
+        "expiry-resolver".into(),
+        "Promise-Step: proof#1".into(),
+        "own",
+        w.clock.now_ms(),
+    );
+    a.store.create_scheduled_task(&task).unwrap();
+    a.store
+        .put_record(
+            ouro_arc::KIND_JOB_MONITORS,
+            &task.id,
+            &json!({
+                "job_id":"synthetic-job", "command":"synthetic", "cwd":".", "wake_on":"exit",
+                "expires_at_ms":T0, "max_wakes":1,
+                "wake":{"reason":"expired", "last":true, "at_ms":T0}
+            }),
+        )
+        .unwrap();
+    let mut turn = TurnRequest::new("carry-check", "Check previously begun work.");
+    turn.trust = Trust::Own;
+    a.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    for _ in 0..4 {
+        w.clock.advance(15 * SECOND);
+        a.copies.beat();
+        b.copies.beat();
+    }
+    b.copies.take_in_tasks().unwrap();
+    assert!(b.store.get_scheduled_task(&task.id).unwrap().is_none());
+    assert!(!b.store.list("promise_carries").unwrap().is_empty());
+    b.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    w.pass(MINUTE, &[&b]);
+    assert!(
+        b.store
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .all(|task| { !task.id.starts_with("promise-carry-") })
+    );
+    assert_eq!(
+        b.asked("The helper for this previously begun part ended"),
+        0
+    );
+    *w.tool.lock().unwrap() = Some((
+        "track_promise",
+        json!({
+            "action":"step", "id":"proof", "step_number":1,
+            "note":"Delivered the synthetic proofs.", "told":"not needed"
+        }),
+    ));
+    drop(a);
+    w.pass(5 * MINUTE, &[&b]);
+    assert_eq!(
+        b.asked("The helper for this previously begun part ended"),
+        1
+    );
 }
 
 #[test]

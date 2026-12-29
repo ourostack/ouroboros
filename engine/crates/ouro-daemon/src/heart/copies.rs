@@ -1366,6 +1366,18 @@ impl Copies {
         up.flat_map(on).collect()
     }
 
+    pub(crate) fn session_running(&self, session: &str) -> bool {
+        let now = self.clock.now_ms();
+        lock(&self.state).peers.values().any(|peer| {
+            peer.alive(now)
+                && peer
+                    .note
+                    .turns
+                    .iter()
+                    .any(|turn| turn.chat == session && turn.state == "running")
+        })
+    }
+
     /// Whether this copy read the others' notes lately and knows what they are doing.
     pub fn observing(&self) -> bool {
         let now = self.clock.now_ms();

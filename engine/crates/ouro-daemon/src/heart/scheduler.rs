@@ -879,6 +879,8 @@ impl BackgroundScheduler {
         self.sweep_state();
         let now_ms = self.daemon.clock().now_ms();
         let monitors = crate::heart::monitors::scan(&self.daemon, now_ms);
+        // Let existing watch resolvers wake first; retry carry scans held while copies settle.
+        self.daemon.carry_promises();
         let mut report = TickReport {
             monitors_fired: monitors.fired,
             errors: monitors.errors,
@@ -942,8 +944,6 @@ impl BackgroundScheduler {
                     .check_updates(hourly, turn, || daemon.active_turns(None).is_empty());
             });
         }
-        // A scan held while copies settle must resume without waiting for hourly upkeep.
-        self.daemon.carry_promises();
         if !hourly {
             return;
         }
