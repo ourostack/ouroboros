@@ -923,7 +923,8 @@ describe("context-loss Sentinel core", () => {
     await refreshContextLossSentinel("slugger", agentRoot, { trigger: "daemon_health", providerVisibility: providerVisibility(), daemonHealthResults: okHealth() })
 
     expect(fs.readFileSync(index).equals(before)).toBe(true)
-    git("status")
+    // Some machines set GIT_OPTIONAL_LOCKS=0, which would stop this plain status writing too.
+    execFileSync("git", ["status"], { cwd: agentRoot, stdio: "pipe", env: { ...process.env, GIT_OPTIONAL_LOCKS: "1" } })
     expect(fs.readFileSync(index).equals(before)).toBe(false)
   })
 
