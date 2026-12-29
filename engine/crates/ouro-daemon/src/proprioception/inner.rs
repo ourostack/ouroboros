@@ -579,11 +579,11 @@ mod tests {
         use crate::proprioception::steering::Steering;
 
         let hour = 3_600_000;
-        for (zone, day, hours) in [
-            ("America/Los_Angeles", "2026-06-09", 24),
-            ("Asia/Tokyo", "2026-06-09", 24),
-            ("America/Los_Angeles", "2026-03-08", 23),
-            ("America/Los_Angeles", "2026-11-01", 25),
+        for (zone, day, hours, cutoff_utc) in [
+            ("America/Los_Angeles", "2026-06-09", 24, "2026-06-10T07:00:00Z"),
+            ("Asia/Tokyo", "2026-06-09", 24, "2026-06-09T15:00:00Z"),
+            ("America/Los_Angeles", "2026-03-08", 23, "2026-03-09T07:00:00Z"),
+            ("America/Los_Angeles", "2026-11-01", 25, "2026-11-02T08:00:00Z"),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -592,6 +592,7 @@ mod tests {
             let start = calendar.start(day).unwrap();
             let cutoff = calendar.end(day).unwrap() + 1;
             assert_eq!(cutoff - start, hours * hour);
+            assert_eq!(cutoff, ouro_arc::parse_iso8601_utc_ms(cutoff_utc).unwrap());
             let arc = Arc::new(ArcStore::open_bundle(root).unwrap());
             let mut ids = Vec::new();
             for explicit in [false, true] {
@@ -688,7 +689,7 @@ mod tests {
             let root = dir.path();
             crate::local_time::owner_in(root, zone);
             let created = ouro_arc::parse_iso8601_utc_ms("2026-03-01T20:00:00.789Z").unwrap();
-            let at = created + crate::heart::obligations::DEFAULT_DUE_MS;
+            let at = created + 336 * HOUR_MS;
             let arc = Arc::new(ArcStore::open_bundle(root).unwrap());
             let opened = memory_tool(root, &arc, created, "track_promise",
                 json!({"action":"open","friend":"friend-robin","promise":"synthetic default"}));
@@ -709,12 +710,14 @@ mod tests {
                 if body["status"].is_null() { body["status"] = "pending".into(); }
                 arc.put_record(KIND_OBLIGATIONS, id, &body).unwrap();
             }
-            arc.put_record("intentions", "old-inner", &json!({
-                "status":"pending","content":"synthetic inner","dueAt":"2026-03-15"
-            })).unwrap();
-            arc.put_record("commitments", "old-commitment", &json!({
-                "status":"pending","content":"synthetic commitment","dueAt":"2026-03-15"
-            })).unwrap();
+            let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(root)).unwrap();
+            for (table, id) in [("intentions", "old-inner"), ("commitments", "old-commitment")] {
+                db.execute(
+                    &format!("INSERT INTO {table} (id, body, generation) VALUES (?1, ?2, 1)"),
+                    [id, &json!({"status":"pending","content":"synthetic inner","dueAt":"2026-03-15"}).to_string()],
+                ).unwrap();
+            }
+            drop(db);
             arc.fold_old_promises().unwrap();
             assert!(!arc.list(KIND_OBLIGATIONS_INNER).unwrap().is_empty());
             drop(arc);
