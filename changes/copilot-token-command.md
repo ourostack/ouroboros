@@ -1,0 +1,3 @@
+`node scripts/github-owner-browser.cjs copilot-token <token name> <SECRET_NAME> <owner>/<repo>...` makes a GitHub token on the owner's account that can only use Copilot, for a year, and saves it as an Actions secret in each repository; `--org` makes it one organization secret that only those repositories can use. It reads the secret back by name and says where it is. It stops when the token's name or the secret is already there, never changes or deletes one, and never prints the token or writes it to a file. It needs no window, and works with Chrome when Edge isn't installed.
+
+The GitHub owner browser's commands now ask the vault again for up to two minutes when it can't be reached, before anything is pressed.
