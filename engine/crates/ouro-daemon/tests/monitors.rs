@@ -377,14 +377,12 @@ fn process_identity_watch_fixture() {
                 .output()
                 .unwrap();
             let legacy = ouro_sandbox::parse_ps(&String::from_utf8_lossy(&ps.stdout)).unwrap();
-            w.arc()
-                .transaction(|tx| {
-                    tx.conn().execute(
-                        "UPDATE jobs SET start_time_ns=?1, start_unix_us=NULL",
-                        [legacy.start_token & i64::MAX as u64],
-                    )?;
-                    Ok(())
-                })
+            rusqlite::Connection::open(w.arc().path())
+                .unwrap()
+                .execute(
+                    "UPDATE jobs SET start_time_ns=?1, start_unix_us=NULL",
+                    [legacy.start_token & i64::MAX as u64],
+                )
                 .unwrap();
         }
         std::fs::write(root.join("watch-id"), id).unwrap();
