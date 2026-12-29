@@ -586,6 +586,7 @@ impl ScheduleTools {
                 "machine": machine,
                 "last_receipt": last_receipt,
                 "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
+                "wrote": hand_off::wrote(&self.store, &task.id),
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
                     if let Some((_, runs, _)) = theirs {
@@ -1188,7 +1189,12 @@ impl ScheduleTools {
         let shown = hide_link_keys_in(&payload);
         if shown != payload {
             payload = shown;
-            payload["hidden"] = json!(WHOLE_HABIT);
+            payload["hidden"] = json!(match ctx.trust.is_guest() {
+                true =>
+                    "A link's key lets anyone in, so it reads [REDACTED:link-key] here. Only a \
+                         Family turn can read it whole.",
+                false => WHOLE_HABIT,
+            });
         }
         Ok(self.scrub(&payload))
     }
@@ -1233,7 +1239,7 @@ impl ToolExecutor for ScheduleTools {
                         "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
                         "by": {"type": "string", "description": "With job: when they want it, if they said."},
                         "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
-                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on."},
+                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on, and `wrote` the last thing it wrote."},
                         "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},
                         "ask": {"type": "string", "description": "From inside a job: the one question it needs answered, with the choices if there are any. End your turn after it."}
                     }

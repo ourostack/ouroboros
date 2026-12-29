@@ -134,6 +134,14 @@ impl World {
         (text, result["is_error"].as_bool().unwrap_or(false))
     }
 
+    /// What job `id` wrote last, as the chat looks it up.
+    fn wrote(&self, id: &str) -> String {
+        let (text, _) = self.tool(Trust::Family, "list_scheduled_tasks", &json!({"id": id}));
+        let found: Value = serde_json::from_str(&text).unwrap();
+        let wrote = found["scheduled_tasks"][0]["wrote"].as_str();
+        wrote.unwrap_or_else(|| panic!("{text}")).to_string()
+    }
+
     /// Hands `input` off and returns the jobs' ids.
     fn hand_off(&self, input: &Value) -> Vec<String> {
         let (text, is_error) = self.hand_off_as(Trust::Family, input);
@@ -348,12 +356,14 @@ fn a_quiet_jobs_own_notes_show_no_links_key_and_its_result_does() {
         Ok(say(&format!("The plan: {LINK}")))
     }));
     let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock)));
-    w.hand_off(&comparison());
+    let id = w.hand_off(&comparison()).remove(0);
     w.settle();
     let sent = w.sent();
+    assert_eq!(w.wrote(&id), format!("The plan: {LINK}"));
     let quiet = sent.iter().find(|t| t.contains("gone quiet")).unwrap();
     let shown = "Found https://plans.example/s/[REDACTED:link-key] so far.";
     assert!(quiet.contains(shown) && !quiet.contains(LINK), "{quiet}");
+    assert!(quiet.contains("whole in `wrote`"), "{quiet}");
     let result = format!("The plan: {LINK}");
     assert!(sent.iter().any(|t| t.contains(&result)), "{sent:#?}");
 }
@@ -642,6 +652,7 @@ fn one_that_stops_early_says_why_and_can_go_on() {
     for part in ["It stopped early", "the tram site is down", "B is next"] {
         assert!(sent[0].contains(part), "{part}: {}", sent[0]);
     }
+    assert!(!sent[0].contains("link-key"), "{}", sent[0]);
     w.say(&id, "The site is back");
     w.settle();
     let sent = w.sent();
@@ -663,7 +674,7 @@ fn what_a_job_wrote_before_it_stopped_early_shows_no_links_key() {
         }));
         let mut input = comparison();
         input["tries"] = json!(tries);
-        w.hand_off(&input);
+        let ids = w.hand_off(&input);
         for _ in 0..4 {
             w.settle();
             w.clock.advance(6 * MINUTE);
@@ -673,6 +684,10 @@ fn what_a_job_wrote_before_it_stopped_early_shows_no_links_key() {
         let shown = "Found https://plans.example/s/[REDACTED:link-key] so far.";
         assert_eq!(sent[0].matches(shown).count(), tries, "{}", sent[0]);
         assert!(!sent[0].contains(LINK), "{}", sent[0]);
+        assert_eq!(sent[0].matches("whole in `wrote`").count(), tries);
+        for id in ids {
+            assert_eq!(w.wrote(&id), format!("Found {LINK} so far."));
+        }
     }
 }
 
