@@ -3065,6 +3065,13 @@ impl ToolExecutor for McpClientTools {
     ) -> ToolOutcome {
         self.run(call, ctx, cancel, None)
     }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        let why = self.never_started(tool)?;
+        Some(self.redactor.redact(&format!(
+            "`{tool}` did not run, because its MCP server hasn't started. {why}"
+        )))
+    }
 }
 
 impl McpClientTools {
@@ -3092,13 +3099,10 @@ impl McpClientTools {
             })
         };
         let Some((route, server, revival)) = found else {
-            if let Some(why) = self.never_started(&call.name) {
-                return self.failure(&format!(
-                    "`{}` did not run, because its MCP server hasn't started. {why}",
-                    call.name
-                ));
-            }
-            return ToolOutcome::error(format!("unknown or disconnected MCP tool `{}`", call.name));
+            return ToolOutcome::error(
+                self.why_missing(&call.name)
+                    .unwrap_or_else(|| format!("unknown or disconnected MCP tool `{}`", call.name)),
+            );
         };
         let args = if call.input.is_null() {
             json!({})

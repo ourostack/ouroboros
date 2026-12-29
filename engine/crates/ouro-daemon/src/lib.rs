@@ -850,6 +850,10 @@ impl ToolExecutor for LiveSkills {
         let out = self.tools.execute_cancellable(call, ctx, cancel);
         self.with_plugins(&call.name, ctx, out)
     }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.tools.why_missing(tool)
+    }
 }
 
 /// The sense a turn came in on, as its turn context and its hooks name it.

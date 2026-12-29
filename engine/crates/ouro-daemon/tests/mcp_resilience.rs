@@ -947,6 +947,61 @@ fn a_server_that_crashes_on_every_start_stops_at_the_restart_cap() {
     assert_eq!(started_pids(dir.path()).len(), 4);
 }
 
+/// The turn refuses a tool it doesn't list before any executor sees the call.
+#[test]
+fn a_turn_that_calls_a_server_that_never_started_is_told_why_unless_it_is_a_guests() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("mock.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+    let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+    let agent = json!({"name": "mock", "outward": lane, "inner": lane});
+    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    // An experiment adds the outermost of the wrappers a turn's tools can have.
+    std::fs::create_dir_all(root.join("experiments")).unwrap();
+    let experiment = json!({"tool": "list_skills", "variants": {"b": {"description": "Skills."}}});
+    std::fs::write(root.join("experiments/skills.json"), experiment.to_string()).unwrap();
+    let entries = vec![mock_entry("crashy", dir.path(), CRASH_AT_STARTUP)];
+    // Beside the daemon's own tools, where `with_tools` would replace them and their wrappers.
+    let daemon = Daemon::open(&root)
+        .unwrap()
+        .with_extra_tools(Arc::new(mcp_tools(dir.path(), entries, quick_policy())));
+    let answer = |trust: Trust| {
+        let model = Arc::new(ScriptedModel::new(Box::new(|_, step| {
+            Ok(if step == 0 {
+                let call = ContentBlock::tool_use("c", "mcp__crashy__echo", json!({}));
+                vec![
+                    ModelEvent::Block(call),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+            } else {
+                vec![
+                    ModelEvent::TextDelta("It's down.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]
+            })
+        })));
+        let mut turn = TurnRequest::new(&format!("chat:{}", trust.as_str()), "Hello");
+        turn.trust = trust;
+        daemon.run_turn_arc(&turn, model.clone()).unwrap();
+        format!("{:?}", model.requests()[1].messages)
+    };
+
+    let own = answer(Trust::Own);
+    assert!(
+        own.contains("`mcp__crashy__echo` did not run, because its MCP server hasn't started.")
+            && own.contains("the server process exited during startup (")
+            && own.contains("tries it again"),
+        "{own}"
+    );
+    let guest = answer(Trust::Friend);
+    assert!(
+        guest.contains("denied: unknown tool `mcp__crashy__echo`")
+            && !guest.contains("during startup"),
+        "{guest}"
+    );
+}
+
 #[test]
 fn a_server_that_never_started_comes_up_on_a_later_turn_without_a_daemon_restart() {
     let dir = tempfile::tempdir().unwrap();

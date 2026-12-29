@@ -260,4 +260,8 @@ impl ToolExecutor for ExperimentTools {
             self.inner.execute_cancellable(c, ctx, cancel)
         })
     }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.inner.why_missing(tool)
+    }
 }

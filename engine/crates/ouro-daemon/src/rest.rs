@@ -164,6 +164,10 @@ impl ToolExecutor for WatchSends {
         }
         outcome
     }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.tools.why_missing(tool)
+    }
 }
 
 impl Rest {

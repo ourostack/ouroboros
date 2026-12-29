@@ -50,6 +50,10 @@ impl ToolExecutor for CompositeTools {
         }
         ToolOutcome::error(format!("unknown tool `{}`", call.name))
     }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.members.iter().find_map(|m| m.why_missing(tool))
+    }
 }
 
 /// Filesystem and shell tools for one workspace.
