@@ -982,7 +982,10 @@ fn check_filtered_picture_repair(private_results: bool) {
             )
         } else {
             assert_eq!(handles.len(), 2, "the later good picture was lost");
-            assert!(handles.contains(&later.as_str()), "the later pixels changed");
+            assert!(
+                handles.contains(&later.as_str()),
+                "the later pixels changed"
+            );
             (
                 ContentBlock::text("Both good pictures arrived."),
                 StopReason::EndTurn,
