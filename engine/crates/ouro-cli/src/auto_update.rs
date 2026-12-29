@@ -115,6 +115,9 @@ pub(crate) struct Failure {
     pub why: String,
     pub rolled_back: bool,
     pub agents: Vec<String>,
+    /// The failed release's commit; empty when a build before this field wrote it.
+    #[serde(default)]
+    pub commit: String,
 }
 
 /// What the job keeps between runs, in `~/.ouro-cli/auto-update.json`.
@@ -148,17 +151,17 @@ pub(crate) trait Host {
     fn live(&self, agent: &Agent) -> Live;
     /// The newest release, when it is newer than what is installed.
     fn newer(&self) -> Result<Option<String>, String>;
-    /// The commit whose change qualifies for priority. Unknown metadata keeps the ordinary
-    /// lull and daily fallback, and says why.
-    fn priority(&self, _tag: &str) -> Result<Option<String>, String> {
+    /// `tag`'s commit, when a change it adds after the commit `base` is a priority fix. Unknown
+    /// metadata keeps the ordinary lull and daily fallback, and says why.
+    fn priority(&self, _base: &str, _tag: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
     /// The installed build: its release tag (or its commit) and its commit.
     fn installed(&self) -> Option<(String, String)>;
     /// Why updates wait, when someone went back to an older build.
     fn on_hold(&self) -> Option<Hold>;
-    /// Installs the candidate through the verified automatic path only while it is still newest
-    /// and newer than the installed build. The replaced build is kept for [`Host::put_back`].
+    /// Installs the newest release, when it is newer than the installed build. With a
+    /// `priority_commit` it installs only `tag`, built from that commit. The replaced build is kept for [`Host::put_back`].
     fn install(&self, tag: &str, priority_commit: Option<&str>) -> Result<Option<String>, String>;
     fn put_back(&self) -> Result<(), String>;
     /// Restarts `agent`'s daemon and senses, and returns once a new daemon answers.
@@ -471,7 +474,19 @@ fn update(host: &dyn Host) -> Done {
         state.candidate = Some(tag.clone());
         host.save(&state);
     }
-    let priority = host.priority(&tag);
+    let priority = match host.installed() {
+        // What it was put back from had these fixes, so only later ones are a reason to hurry.
+        Some((installed, _)) if state.failed.as_ref().is_some_and(|f| f.from == installed) => {
+            let failed = state.failed.as_ref().map_or("", |f| f.commit.as_str());
+            if failed.is_empty() {
+                Err("which commit the failed update was built from is not known".into())
+            } else {
+                host.priority(failed, &tag)
+            }
+        }
+        Some((_, commit)) => host.priority(&commit, &tag),
+        None => Err("the installed build could not be read".into()),
+    };
     let priority_commit = priority.as_ref().ok().and_then(|commit| commit.as_deref());
     let urgent = priority_commit.is_some();
     let mut look = 0;
@@ -656,6 +671,7 @@ fn update(host: &dyn Host) -> Done {
             .chain(&late)
             .map(|a| a.name.clone())
             .collect(),
+        commit: build.map_or_else(String::new, |(_, commit)| commit),
     };
     state = State {
         seen_ms: state.seen_ms,
@@ -793,7 +809,7 @@ impl Mac {
     fn update(
         &self,
         check_only: bool,
-        candidate: Option<(&str, Option<&str>)>,
+        pinned: Option<(&str, &str)>,
     ) -> Result<updater::UpdateResult, String> {
         let options = updater::UpdateOptions {
             current_version: crate::cli_version().to_string(),
@@ -804,7 +820,7 @@ impl Mac {
             target: self.target,
         };
         let transport = updater::HttpsReleaseTransport::new(crate::cli_version());
-        updater::run_update_for_candidate(&options, &transport, candidate)
+        updater::run_pinned_update(&options, &transport, pinned)
     }
 }
 
@@ -883,11 +899,8 @@ impl Host for Mac {
         }
     }
 
-    fn priority(&self, tag: &str) -> Result<Option<String>, String> {
-        let (_, commit) = self
-            .installed()
-            .ok_or("the installed build could not be read")?;
-        updater::priority::released(&commit, tag)
+    fn priority(&self, base: &str, tag: &str) -> Result<Option<String>, String> {
+        updater::priority::released(base, tag)
     }
 
     fn installed(&self) -> Option<(String, String)> {
@@ -901,7 +914,7 @@ impl Host for Mac {
     }
 
     fn install(&self, tag: &str, priority_commit: Option<&str>) -> Result<Option<String>, String> {
-        match self.update(false, Some((tag, priority_commit)))? {
+        match self.update(false, priority_commit.map(|commit| (tag, commit)))? {
             updater::UpdateResult::Installed(rep) => {
                 // Where builds before this one kept the replaced build.
                 let _ = std::fs::remove_dir_all(self.state.join("auto-update-previous"));
@@ -1157,6 +1170,8 @@ mod tests {
         last_inbound: Cell<Option<u64>>,
         release: Option<&'static str>,
         priority: Result<bool, String>,
+        /// The build that already has that priority fix.
+        fixed_in: Option<&'static str>,
         installed: RefCell<&'static str>,
         /// A build someone installs by hand at the job's first pause.
         by_hand: Cell<Option<&'static str>>,
@@ -1211,6 +1226,7 @@ mod tests {
                 last_inbound: Cell::new(None),
                 release: Some(NEW),
                 priority: Ok(false),
+                fixed_in: None,
                 installed: RefCell::new(OLD),
                 by_hand: Cell::new(None),
                 good,
@@ -1317,7 +1333,13 @@ mod tests {
         fn newer(&self) -> Result<Option<String>, String> {
             Ok(self.release.map(str::to_string))
         }
-        fn priority(&self, _: &str) -> Result<Option<String>, String> {
+        fn priority(&self, base: &str, _: &str) -> Result<Option<String>, String> {
+            if self
+                .fixed_in
+                .is_some_and(|build| base == format!("commit-of-{build}"))
+            {
+                return Ok(None);
+            }
             self.priority
                 .clone()
                 .map(|urgent| urgent.then(|| format!("commit-of-{}", self.release.unwrap())))
@@ -1821,6 +1843,35 @@ mod tests {
             world.may_cut = true;
             assert_eq!(run(&world), onto(NEW));
         }
+    }
+
+    #[test]
+    fn a_priority_release_that_was_put_back_does_not_hurry_the_releases_after_it() {
+        let mut world = never_idle(false, 0);
+        world.priority = Ok(true);
+        world.may_cut = true;
+        assert!(matches!(run(&world), Done::RolledBack { .. }));
+        world.steps.borrow_mut().clear();
+
+        world.release = Some(NEWER);
+        world.good = true;
+        world.fixed_in = Some(NEW);
+        let done = run(&world);
+        assert!(matches!(done, Done::Waiting(_)), "{done:?}");
+        assert!(world.steps.borrow().is_empty());
+
+        // A build before this one didn't keep the failed release's commit.
+        let kept = world.state();
+        let mut old = serde_json::to_value(&kept).unwrap();
+        old["failed"].as_object_mut().unwrap().remove("commit");
+        world.save(&serde_json::from_value(old).unwrap());
+        let done = run(&world);
+        assert!(matches!(done, Done::Waiting(_)), "{done:?}");
+
+        // One with a priority fix of its own still hurries.
+        world.save(&kept);
+        world.fixed_in = None;
+        assert_eq!(run(&world), onto(NEWER));
     }
 
     #[test]
@@ -2527,7 +2578,7 @@ mod tests {
         fn newer(&self) -> Result<Option<String>, String> {
             Ok((!self.applied.get()).then(|| "v2-alpha.999".into()))
         }
-        fn priority(&self, _: &str) -> Result<Option<String>, String> {
+        fn priority(&self, _: &str, _: &str) -> Result<Option<String>, String> {
             Ok(self
                 .priority
                 .get()
