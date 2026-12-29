@@ -1,0 +1,122 @@
+name: shutdown exclusion proof
+
+on:
+  push:
+    branches: [probe/shutdown-reconcile-4292-attempt-1]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        variant: [saved, corrected]
+    runs-on: ${{ matrix.os }}
+    # Same build allowance as rust-v2; the assertions themselves use bounded synthetic fixtures.
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: engine
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 59095000b16ac6518e4cfb74bff1d848ccf49ab7
+          fetch-depth: 10
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-${{ matrix.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}${{ matrix.os == 'windows-latest' && '-rest' || '' }}
+          restore-keys: rust-v2-${{ matrix.os }}-
+      - name: Copy only the deterministic startup fixture to the saved implementation
+        if: matrix.variant == 'saved'
+        run: |
+          git checkout --detach d13b99d51d75678e71356a47a7670eab398a5e8b
+          python - <<'PY'
+          import pathlib, subprocess
+          path = pathlib.Path("crates/ouro-cli/tests/run_turn_waits.rs")
+          new = subprocess.check_output(["git", "show", "59095000b16ac6518e4cfb74bff1d848ccf49ab7:engine/crates/ouro-cli/tests/run_turn_waits.rs"], text=True)
+          old = path.read_text()
+          start = "#[test]\nfn up_checks_again_under_the_startup_lock_if_another_daemon_got_there_first()"
+          end = "\n#[test]\nfn up_cannot_replace_a_daemon_finishing_a_scheduled_turn_after_down()"
+          path.write_text(old[:old.index(start)] + new[new.index(start):new.index(end)] + old[old.index(end):])
+          PY
+      - name: Check formatting and retain any formatter correction
+        if: matrix.variant == 'corrected'
+        run: |
+          mkdir -p proof
+          if ! cargo fmt --all --check; then
+            cargo fmt --all
+            git diff --binary > proof/format.patch
+            exit 1
+          fi
+      - name: Build the real CLI acceptance tests
+        if: always()
+        run: cargo test -p ouro-cli --test ouro-cli --locked --no-run
+      - name: Demonstrate both faults on the saved implementation
+        if: matrix.variant == 'saved' && success()
+        run: |
+          mkdir -p proof
+          set +e
+          cargo test -p ouro-cli --test ouro-cli --locked up_checks_again_under_the_startup_lock_if_another_daemon_got_there_first -- --nocapture > proof/startup.log 2>&1
+          startup=$?
+          cargo test -p ouro-cli --test ouro-cli --locked up_refuses_until_the_old_daemon_finishes_sync_even_without_its_record -- --nocapture > proof/final-sync.log 2>&1
+          sync=$?
+          set -e
+          cat proof/startup.log proof/final-sync.log
+          test "$startup" -ne 0
+          grep -q daemon_not_answering proof/startup.log
+          test "$sync" -ne 0
+          grep -q 'answered while .* was still syncing' proof/final-sync.log
+          echo 'Saved implementation: deterministic startup race and unchanged c00959 final-sync test both caught their faults.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify the corrected scheduled turn, final sync, status and stale recovery
+        if: matrix.variant == 'corrected' && !cancelled()
+        run: |
+          mkdir -p proof
+          cargo test -p ouro-cli --test ouro-cli --locked run_turn_waits:: -- --nocapture 2>&1 | tee proof/startup-and-turn.log
+          cargo test -p ouro-cli --test ouro-cli --locked stop_ends_commands:: -- --nocapture 2>&1 | tee proof/stop-and-sync.log
+          cargo test -p ouro-cli --test ouro-cli --locked cli::status_ -- --nocapture 2>&1 | tee proof/status.log
+          cargo test -p ouro-core --locked accept::tests -- --nocapture 2>&1 | tee proof/accept.log
+          cargo test -p ouro-daemon --locked startup_ownership_outlasts -- --nocapture 2>&1 | tee proof/ownership.log
+          cargo test -p ouro-daemon --locked a_ready_chat_defers_new_work_after_shutdown -- --nocapture 2>&1 | tee proof/admission.log
+          echo 'Corrected implementation: scheduled turn, final sync without record/socket, foreground refusal, detached wait, status, retry and real killed-child recovery passed.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Clippy on the changed crates and their test targets
+        if: matrix.variant == 'corrected' && !cancelled()
+        run: cargo clippy -p ouro-cli -p ouro-daemon -p ouro-core --all-targets --locked -- -D warnings
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shutdown-proof-${{ matrix.os }}-${{ matrix.variant }}
+          path: engine/proof
+
+  node-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 59095000b16ac6518e4cfb74bff1d848ccf49ab7
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run release:preflight
+      - run: npm run check:cards
+      - run: npx tsc --noEmit
+      - run: npm run lint
+      - run: npm test
