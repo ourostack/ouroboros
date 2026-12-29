@@ -346,7 +346,7 @@ describe("ouro status", () => {
     v2Agent("ada", "live")
     v2Agent("bea", "stopped")
     v2Agent("cy", "cloned")
-    const { deps } = cli({ "status ada": ok("agent ada: ready (daemon up)\nlanes: red; `ouro-v2 doctor --agent ada` says how to repair it\n"), "status bea": ok("agent bea: ready\nlanes: fine\n") })
+    const { deps } = cli({ "status ada": ok("agent ada: ready (daemon up)\nlanes: red; `ouro-v2 doctor --agent ada` says how to repair it\n"), "status bea": ok("agent bea: stopped\n  start it: `ouro-v2 up --agent bea`\nlanes: fine\n") })
     const text = await runOuroCli(["status"], deps)
     expect(text).toContain([
       "agent ada: ready (daemon up)",
