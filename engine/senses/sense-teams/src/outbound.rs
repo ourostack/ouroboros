@@ -346,7 +346,7 @@ impl TeamsHandler {
         let stream = match self.known_stream(sid, p, conv) {
             Some(stream) => stream,
             None if self.hub.is_paused() => {
-                return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+                return Err(RpcError::paused("sense is paused"));
             }
             None => self.add_stream(sid, p, conv, None),
         };
@@ -802,7 +802,7 @@ impl SenseHandler for TeamsHandler {
             )
         })?;
         if p.kind == OutboundKind::Message && self.hub.is_paused() {
-            return Err(RpcError::new(code::RETRYABLE, "sense is paused"));
+            return Err(RpcError::paused("sense is paused"));
         }
         match p.kind {
             OutboundKind::Message => self.send_message(&p, &conv),

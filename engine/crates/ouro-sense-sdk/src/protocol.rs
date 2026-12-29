@@ -88,6 +88,23 @@ impl RpcError {
         self.code == code::RETRYABLE || self.code == code::BACKPRESSURE
     }
 
+    /// The sense is paused, and nothing of this message ever left it.
+    pub fn paused(message: impl Into<String>) -> Self {
+        Self {
+            code: code::RETRYABLE,
+            message: message.into(),
+            data: Some(json!({"reason": "paused"})),
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.code == code::RETRYABLE
+            && self
+                .data
+                .as_ref()
+                .is_some_and(|data| data["reason"] == "paused")
+    }
+
     /// Voice knows the call ended and no attempt at this reply was ever spoken.
     pub fn call_ended() -> Self {
         Self {

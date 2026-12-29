@@ -1,0 +1,1 @@
+- A reply that was waiting for a resume, and met a second pause as it went out, is now sent once at the next resume. Before, it was never sent.
