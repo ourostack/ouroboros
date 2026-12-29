@@ -94,6 +94,35 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     expect(pids.filter(alive)).toEqual([])
   }, 30_000)
 
+  it("a background command is followed after its shell has ended, until what it left running ends", async () => {
+    const { shell, endCommands, endCommandsOnTerm } = await fresh()
+    const listeners = process.listenerCount("SIGTERM")
+    endCommandsOnTerm()
+    await shell({ command: "sleep 1 > brief.txt 2>&1 &", background: true })
+    expect(process.listenerCount("SIGTERM")).toBe(listeners + 1)
+    await vi.waitFor(() => expect(process.listenerCount("SIGTERM")).toBe(listeners), { timeout: 10_000 })
+
+    const { pids } = await run(shell, "server", { background: true, command: `"${process.execPath}" server.cjs > log.txt 2>&1 &` })
+    const { listShellSessions } = await import("../../repertoire/shell-sessions")
+    await vi.waitFor(() => expect(listShellSessions({ agentName: "butler", agentRoot: home }).map(({ status }) => status)).toEqual(["exited", "exited"]), { timeout: 10_000 })
+    expect(pids.every(alive)).toBe(true)
+    await endCommands()
+    expect(pids.filter(alive)).toEqual([])
+  }, 40_000)
+
+  it("a habit's command that is left alone isn't stopped with the habits either", async () => {
+    const { shell, endCommands, startOf } = await fresh()
+    const { habitCommandStarted, stopHabitCommands } = await import("../../repertoire/habit-commands")
+    const { pids } = await run(shell, "update", {}, WITH_CHILD)
+    const stop = vi.fn()
+    habitCommandStarted("butler", "daily", pids[0], stop)
+    fs.mkdirSync(folder, { recursive: true })
+    fs.writeFileSync(path.join(folder, String(pids[1])), startOf(pids[1])!)
+    await endCommands()
+    await stopHabitCommands("butler")
+    expect(stop).not.toHaveBeenCalled()
+  }, 30_000)
+
   it("are not spared by an ouro that has gone, whose file is cleared", async () => {
     const { shell, endCommands } = await fresh()
     const { pids } = await run(shell, "plain")
@@ -142,13 +171,13 @@ describe.skipIf(process.platform === "win32")("the commands a stopping process r
     endCommandsOnTerm()
     expect(process.listenerCount("SIGTERM")).toBe(listeners)
     const over = commandStarted(41, vi.fn())
-    const onTerm = process.listeners("SIGTERM").at(-1) as () => void
-    onTerm()
-    onTerm()
+    const closed = process.listeners("SIGHUP").at(-1) as (signal: string) => void
+    closed("SIGHUP")
+    closed("SIGHUP")
     expect(commandsHaveEnded()).toBe(true)
     expect(kill).not.toHaveBeenCalled()
     over()
-    await vi.waitFor(() => expect(kill.mock.calls).toEqual([[process.pid, "SIGTERM"]]))
+    await vi.waitFor(() => expect(kill.mock.calls).toEqual([[process.pid, "SIGHUP"]]))
     expect(process.listenerCount("SIGTERM")).toBe(listeners)
   })
 })

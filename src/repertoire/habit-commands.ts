@@ -4,7 +4,7 @@ import * as path from "path"
 import { probeHabitBootIdentity } from "../heart/habits/habit-lifecycle"
 import { getOuroCliHome } from "../heart/versioning/ouro-version-manager"
 import { emitNervesEvent } from "../nerves/runtime"
-import { commandStarted, markReplacingOuro, startOf } from "./running-commands"
+import { commandIsKept, commandStarted, markReplacingOuro, startOf } from "./running-commands"
 import { groupRemains, listProcesses, processTree, stopProcessTree } from "./stop-process-tree"
 
 /**
@@ -101,7 +101,7 @@ export function habitCommandStarted(agent: string, habit: string, pid: number, s
 /** Stops the commands `agent`'s habits are running here, except one that is replacing the daemon. */
 export async function stopHabitCommands(agent: string): Promise<void> {
   await Promise.all([...running].filter(([, command]) => command.agent === agent).map(([pid, command]) => {
-    if (isKeptNow(pid)) return undefined
+    if (isKeptNow(pid) || commandIsKept(pid)) return undefined
     command.stop()
     return command.over
   }))

@@ -86,7 +86,7 @@ function spawnDetachedDaemonProcess(
   return { pid: child.pid ?? null }
 }
 
-/** The new daemon may stop a stuck old one, which must then leave the command that runs us alone. */
+/** The daemon we stop, or that the one we start stops, must leave the command that runs us alone. */
 async function markReplacing(): Promise<void> {
   const { markReplacingOuro } = await import("../../repertoire/running-commands")
   markReplacingOuro()
@@ -145,7 +145,10 @@ function defaultLinuxService(socketPath: string): NonNullable<OuroCliDeps["linux
       const installed = installLinuxService(deps, options(homeDir, request.supervision), request)
       return { path: installed.record.path, content: installed.content, written: true }
     },
-    uninstall: () => uninstallLinuxService(linuxServiceDeps(), getOuroCliHome(os.homedir())),
+    uninstall: async () => {
+      await markReplacing()
+      return uninstallLinuxService(linuxServiceDeps(), getOuroCliHome(os.homedir()))
+    },
   }
 }
 /* v8 ignore stop */
