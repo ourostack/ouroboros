@@ -2157,10 +2157,15 @@ async function runCountedTurn(
   const isClosing = (assistant: OpenAI.ChatCompletionAssistantMessageParam): boolean =>
     closesTurn((assistant.tool_calls ?? []).map((call) => (call as OpenAI.ChatCompletionMessageFunctionToolCall).function))
   let lastReportsTurnedDown = 0
+  /** Ends the turn on a call that was turned down. No next step will clear what it streamed, so it is cleared here. */
+  const endTurnedDown = (why: string): Error => {
+    callbacks.onClearText?.()
+    return new Error(`provider iteration limit exhausted at response ${providerIterations}${why}`)
+  }
   /** Closes every tool but the one that reports, from the next step on. */
   const startLastReport = (): void => {
     const tool = budgetNoteToolNames.has("settle") ? "settle" : budgetNoteToolNames.has("rest") ? "rest" : null
-    if (!tool) throw new Error(`provider iteration limit exhausted at response ${providerIterations} with no way to report`)
+    if (!tool) throw endTurnedDown(" with no way to report")
     stepReportIteration = providerIterations + 1
     stepReportTool = tool
     stepBudgetExhaustedWithProgress = stoppedWhileProgressing()
@@ -2178,7 +2183,7 @@ async function runCountedTurn(
     } else {
       if (providerIterations < stepReportIteration) return null
       lastReportsTurnedDown += 1
-      if (lastReportsTurnedDown >= LAST_REPORT_TRIES) throw new Error(`provider iteration limit exhausted at response ${providerIterations}: the progress report was turned down ${lastReportsTurnedDown} times`)
+      if (lastReportsTurnedDown >= LAST_REPORT_TRIES) throw endTurnedDown(`: the progress report was turned down ${lastReportsTurnedDown} times`)
       stepReportIteration = providerIterations + 1
     }
     return lastReportAgain(stepReportTool)
