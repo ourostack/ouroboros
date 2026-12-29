@@ -1,0 +1,39 @@
+name: windows starts it at sign-in
+on: { push: { branches: ["probe/4134-windows-sign-in"] } }
+permissions: { contents: read }
+env: { CARGO_INCREMENTAL: "0", RUSTFLAGS: "-C debuginfo=0" }
+jobs:
+  see:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - uses: actions/checkout@v6
+      - name: Lint and test the startup list
+        working-directory: engine
+        run: |
+          rustup show active-toolchain; if (!$?) { rustup toolchain install }
+          cargo test --locked -p ouro-cli --lib startup; if ($LASTEXITCODE) { exit 1 }
+          cargo clippy --locked -p ouro-cli --lib --tests -- -D warnings; if ($LASTEXITCODE) { exit 1 }
+          cargo build --locked -p ouro-cli
+      - name: Up, stop, and have Windows run its startup list
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $o = (Get-ChildItem engine/target/debug/ouro-v2.exe).FullName
+          $b = "$env:USERPROFILE\AgentBundles\Ada B.ouro"; mkdir "$b\psyche" | Out-Null
+          '{"name":"Ada B","desk":false,"outward":{"provider":"anthropic","model":"m"},"inner":{"provider":"anthropic","model":"m"}}' | Set-Content -NoNewline "$b\agent.json"
+          '{"engine":"rust-v2"}' | Set-Content -NoNewline "$b\bundle-meta.json"; 'x' | Set-Content "$b\psyche\SOUL.md"
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          function Up { $j = & $o status --bundle $b --json | ConvertFrom-Json; [bool]$j.data.daemon_running }
+          "before:"; Get-ItemProperty $run
+          "== up"; & $o up --bundle $b; "exit $LASTEXITCODE"
+          "in the list:"; $v = (Get-ItemProperty $run).'ouro-v2.Ada B'; $v; if (!$v) { exit 1 }
+          "== up again"; & $o up --bundle $b; "exit $LASTEXITCODE"; "running: $(Up)"
+          "== down"; & $o down --bundle $b; "running: $(Up)"; if (Up) { exit 1 }
+          "== Windows runs its startup list"
+          Start-Process "$env:SystemRoot\System32\runonce.exe" '/AlternateShellStartup'
+          foreach ($i in 1..45) { Start-Sleep 2; if (Up) { break } }
+          $byList = Up; "running after Windows ran the list: $byList, $($i * 2) s"
+          if (!$byList) { "== the command itself"; cmd /c $v; foreach ($i in 1..30) { Start-Sleep 2; if (Up) { break } }; "running after the command: $(Up)" }
+          & $o down --bundle $b; Remove-ItemProperty $run 'ouro-v2.Ada B'
+          if (!$byList) { exit 1 }
