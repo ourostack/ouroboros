@@ -199,7 +199,7 @@ impl ShellTools {
                 &cwd,
             ) {
                 Ok(mut body) => {
-                    body["sandbox"] = json!(self.sandbox_of(&id)?);
+                    body["sandbox"] = json!(self.sandbox_now(&id));
                     Ok(ToolOutcome::ok(body.to_string()))
                 }
                 Err(e) => {
@@ -221,7 +221,7 @@ impl ShellTools {
             return Ok(ToolOutcome::ok(
                 json!({
                     "job_id": id,
-                    "sandbox": self.sandbox_of(&id)?,
+                    "sandbox": self.sandbox_now(&id),
                     "note": "running in the background; check it with job_status, stop it with job_kill, or start it with wake_on to be woken instead"
                 })
                 .to_string(),
@@ -320,9 +320,13 @@ impl ShellTools {
         ))
     }
 
-    fn sandbox_of(&self, id: &str) -> Result<String, String> {
-        let job = self.jobs.status(id).map_err(|e| e.to_string())?;
-        Ok(mode(&job.sandbox_profile))
+    /// The sandbox a job just started in. The job runs even when this can't be read, so its id is
+    /// always given: a caller told only of an error starts it twice.
+    fn sandbox_now(&self, id: &str) -> String {
+        match self.jobs.status(id) {
+            Ok(job) => mode(&job.sandbox_profile),
+            Err(why) => format!("unknown: {why}"),
+        }
     }
 
     fn show_job(&self, job: &JobRecord, guest: bool, tail_bytes: usize) -> ToolOutcome {
