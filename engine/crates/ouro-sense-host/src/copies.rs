@@ -40,8 +40,8 @@ pub trait Copies: Send + Sync {
     fn alone_for(&self, _sense: &str) -> bool {
         self.alone()
     }
-    /// Whether another copy did the work `key`.
-    fn done(&self, key: &str) -> bool;
+    /// Whether another copy settled the message `key` of `sense`.
+    fn done(&self, key: &str, sense: &str) -> bool;
     /// Whether another copy gave an answer to the message `key`: `Done` when it did, `Wait` while
     /// its note can't be known yet, else `Act`.
     fn given(&self, key: &str) -> Say;
@@ -161,7 +161,7 @@ impl Host {
             .owed_in_chat(&p.transport, &p.conversation_id, since);
         if let Ok(mut owed) = owed {
             owed.retain(|m| {
-                let done = copies.done(&m.inbound_key);
+                let done = copies.done(&m.inbound_key, &job.sense_id);
                 if done {
                     let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
                 }
@@ -277,11 +277,10 @@ impl Host {
         sense: &str,
         conversation: &str,
     ) -> bool {
-        let beside = lock(&self.inner.convs).values().find_map(|conv| {
-            let jobs = conv.unheard.beside(token)?;
-            let first = jobs.first()?;
+        let beside = lock(&self.inner.besides).iter().find_map(|(stop, jobs)| {
+            let first = jobs.first().filter(|_| stop.shares_mailbox(token))?;
             let here = first.sense_id == sense && first.params.conversation_id == conversation;
-            here.then(|| jobs.to_vec())
+            here.then(|| jobs.clone())
         });
         if let Some(jobs) = beside {
             return self.answered_beside(&jobs);
@@ -368,7 +367,7 @@ impl Host {
         let after = p.sent_at.max(own.ok().flatten().unwrap_or(0));
         let began = self.now();
         loop {
-            if copies.done(&job.key) {
+            if copies.done(&job.key, &job.sense_id) {
                 self.emit(
                     "answered_by_another_copy",
                     Level::Info,

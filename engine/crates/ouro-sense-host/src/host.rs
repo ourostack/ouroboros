@@ -765,6 +765,8 @@ struct Inner {
     silent: Mutex<HashMap<String, Sender<()>>>,
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<HashMap<String, Conv>>,
+    /// What each side turn that runs is on, and what stops it. One can outlast its chat's `convs`.
+    besides: Mutex<Vec<(CancelToken, Vec<Job>)>>,
     active_keys: Mutex<HashSet<String>>,
     queued: AtomicUsize,
     /// The agent's other copies, when it may have any.
@@ -1042,6 +1044,7 @@ impl Host {
                 silent: Mutex::new(HashMap::new()),
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::new(HashMap::new()),
+                besides: Mutex::default(),
                 active_keys: Mutex::new(HashSet::new()),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),

@@ -35,7 +35,7 @@ use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ouro_arc::{
     ArcStore, HEARD_BY_EVERY_COPY, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask,
-    answered_in, answers, format_iso8601_utc, message_of,
+    answered_in, answers, format_iso8601_utc, message_of, settled_in,
 };
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
@@ -399,6 +399,16 @@ impl State {
             let mut turns = p.note.turns.iter();
             turns.any(|t| answers(&t.key) == answers(key) && what(t))
         })
+    }
+
+    /// Whether another copy's note settles the message `key` of `sense`, by `what` of its turns.
+    /// Of a message that reaches every copy, each says so for itself.
+    fn any_settled(&self, key: &str, sense: &str, what: impl Fn(&RecentTurn) -> bool) -> bool {
+        if HEARD_BY_EVERY_COPY.contains(&sense) {
+            return self.any_says(key, what);
+        }
+        let mut peers = self.peers.values();
+        peers.any(|p| settled_in(&p.note.turns, key, &what))
     }
 
     /// Whether another copy has had any of the messages `keys`.
@@ -1616,7 +1626,10 @@ impl Copies {
         }) {
             return Say::Wait;
         }
-        if state.any_says(key, over) {
+        if sense.map_or_else(
+            || state.any_says(key, over),
+            |sense| state.any_settled(key, sense, over),
+        ) {
             return Say::Done;
         }
         let now = self.clock.now_ms();
@@ -1995,8 +2008,8 @@ impl OtherCopies for Copies {
         state.alone(now) && !state.absences.contains_key(sense)
     }
 
-    fn done(&self, key: &str) -> bool {
-        lock(&self.state).any_says(key, |t| t.state == "done")
+    fn done(&self, key: &str, sense: &str) -> bool {
+        lock(&self.state).any_settled(key, sense, |t| t.state == "done")
     }
 
     fn given(&self, key: &str) -> Say {

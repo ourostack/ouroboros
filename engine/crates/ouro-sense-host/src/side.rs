@@ -116,8 +116,6 @@ pub(super) struct Unheard {
     followed: Vec<Followed>,
     /// The first message of the side turn that is following up now, and what stops it.
     following: Option<(String, CancelToken)>,
-    /// What the side turn that runs now is on, and what stops it.
-    beside: Option<(CancelToken, Vec<Job>)>,
     /// Whether the turn is writing something nobody sees yet.
     writing: bool,
     /// When the turn last started, or last waited for a model that is out.
@@ -144,12 +142,6 @@ impl Unheard {
             sides: job.side_turn.iter().cloned().collect(),
             job,
         });
-    }
-
-    /// What the side turn that `token` belongs to is on, if it runs in this chat.
-    pub(super) fn beside(&self, token: &CancelToken) -> Option<&[Job]> {
-        let (stop, jobs) = self.beside.as_ref()?;
-        stop.shares_mailbox(token).then_some(jobs)
     }
 
     /// Keeps the messages that are `still` waiting for a turn.
@@ -306,7 +298,6 @@ impl Conv {
             }
             key += &format!("@{now_ms}");
         }
-        self.unheard.beside = Some((stop.clone(), jobs.clone()));
         let busy = self.snapshot(now_ms);
         let opening = &self.turn.opening;
         let asked = (jobs.iter().all(|job| job.key != opening.key))
@@ -462,7 +453,10 @@ impl Host {
         }
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let errand = self.on_conv(ck, |conv| conv.errand(ck, now)).flatten();
-        errand.iter().for_each(|errand| self.keep_back(errand));
+        for errand in &errand {
+            lock(&self.inner.besides).push((errand.stop.clone(), errand.jobs.clone()));
+            self.keep_back(errand);
+        }
         let (host, ck) = (self.clone(), ck.to_string());
         std::thread::spawn(move || {
             if let Some(errand) = errand {
@@ -636,6 +630,7 @@ impl Host {
     fn end_beside(&self, ck: &str, errand: &Errand, ended: &str) {
         let (now, p) = (self.now(), &errand.jobs[0].params);
         let side = &errand.key;
+        lock(&self.inner.besides).retain(|(stop, _)| !stop.shares_mailbox(&errand.stop));
         for job in &errand.jobs[..errand.taken] {
             self.give_again(job, side);
         }
@@ -652,7 +647,6 @@ impl Host {
             .collect();
         self.on_conv(ck, |conv| {
             conv.unheard.following = None;
-            conv.unheard.beside = None;
             // One that gave way said nothing since they wrote, so they don't wait any longer.
             for (came, _) in conv.unheard.waiting.iter_mut().filter(|_| !gave_way) {
                 *came = (*came).max(now + 1);

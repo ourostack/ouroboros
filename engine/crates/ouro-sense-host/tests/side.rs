@@ -515,7 +515,7 @@ impl Copies for SlowNotes {
     fn alone(&self) -> bool {
         false
     }
-    fn done(&self, _: &str) -> bool {
+    fn done(&self, _: &str, _: &str) -> bool {
         false
     }
     fn given(&self, _: &str) -> Say {

@@ -94,13 +94,20 @@ pub fn message_of(key: &str) -> &str {
 /// Whether one machine's `turns` say that it gave the message `key` its answer. An answer that
 /// never left it is still to give, and so is one to what its side turn handed back.
 pub fn answered_in(turns: &[RecentTurn], key: &str) -> bool {
+    settled_in(turns, key, |t| {
+        t.state == "done" && t.went_out != Some(false)
+    })
+}
+
+/// Whether one machine's `turns` settle the message `key`, each judged by `gave`. What its side
+/// turn handed back decides alone: the turn that only read the message is done before that is.
+pub fn settled_in(turns: &[RecentTurn], key: &str, gave: impl Fn(&RecentTurn) -> bool) -> bool {
     let message = message_of(key);
     let mut of_it = turns.iter().filter(|t| message_of(&t.key) == message);
-    let gave = |t: &RecentTurn| t.state == "done" && t.went_out != Some(false);
     let back = of_it
         .clone()
         .find(|t| t.key.starts_with(HANDED_BACK_PREFIX));
-    back.map_or_else(|| of_it.any(gave), gave)
+    back.map_or_else(|| of_it.any(&gave), &gave)
 }
 
 /// A chat's owed messages, oldest first.
@@ -396,8 +403,6 @@ mod tests {
         stmt.get_status(StatementStatus::VmStep)
     }
 
-    /// Each held message asks this again every two seconds, and it once took seconds, all of them
-    /// spent on flags of other messages (ouroboros#3530).
     /// The turn that a side turn's message joined counts as done, whatever is left of the message.
     #[test]
     fn a_message_handed_back_is_answered_only_once_that_is_done() {
@@ -420,6 +425,8 @@ mod tests {
         assert!(!answered_in(&over, "teams:three"));
     }
 
+    /// Each held message asks this again every two seconds, and it once took seconds, all of them
+    /// spent on flags of other messages (ouroboros#3530).
     #[test]
     fn looking_for_owed_messages_costs_no_more_when_many_messages_joined_turns() {
         assert_eq!(steps(0), steps(500));
