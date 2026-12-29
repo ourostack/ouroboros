@@ -40,11 +40,18 @@ jobs:
         with:
           name: startup-preparation-format
           path: .lane/startup-4819-attempt-1/format.patch
+      - name: Verify the unheld fixture on the old implementation
+        run: |
+          git fetch --quiet origin 071fe884f04168ebc9fa074e5807d03e50722995
+          git worktree add --detach ../.lane/startup-4819-attempt-1/baseline-unheld 071fe884f04168ebc9fa074e5807d03e50722995
+          cp crates/ouro-daemon/tests/live_steer_and_continuity.rs ../.lane/startup-4819-attempt-1/baseline-unheld/engine/crates/ouro-daemon/tests/live_steer_and_continuity.rs
+          cargo test --locked --manifest-path ../.lane/startup-4819-attempt-1/baseline-unheld/engine/Cargo.toml -p ouro-daemon a_side_turn_without_a_held_startup_hook -- --nocapture
       - name: Prove preparation does not block a newer message
         run: |
           cargo test --locked -p ouro-daemon preparation_names -- --nocapture
           cargo test --locked -p ouro-daemon preparation_persists -- --nocapture
           cargo test --locked -p ouro-daemon a_preparing_side_turn -- --nocapture
+          cargo test --locked -p ouro-daemon a_side_turn_without_a_held_startup_hook -- --nocapture
           cargo test --locked -p ouro-core preparing_work
           cargo test --locked -p ouro-sense-host a_preparing_side
       - name: Related hook, side-turn and diagnostic controls

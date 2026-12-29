@@ -1327,12 +1327,20 @@ fn what_a_side_turn_finished_is_not_done_again() {
 #[test]
 fn a_preparing_side_turn_does_not_hold_up_a_newer_same_person_message() {
     for phase in ["sessionStart", "turnStart"] {
-        preparing_side_turn(phase);
+        preparing_side_turn(phase, true);
     }
 }
 
 #[cfg(unix)]
-fn preparing_side_turn(phase: &str) {
+#[test]
+fn a_side_turn_without_a_held_startup_hook_answers_the_newer_message() {
+    for phase in ["sessionStart", "turnStart"] {
+        preparing_side_turn(phase, false);
+    }
+}
+
+#[cfg(unix)]
+fn preparing_side_turn(phase: &str, hold: bool) {
     let clock = Arc::new(ManualClock::new(NOW));
     let model = ScriptedModel::new(Box::new(|req, call| {
         if call == 0 {
@@ -1361,7 +1369,7 @@ fn preparing_side_turn(phase: &str) {
         Ok(says(if side && newer {
             "Latest answer."
         } else if side {
-            "Obsolete answer."
+            "NO_REPLY"
         } else if words.contains("routing control") {
             "Routing control."
         } else {
@@ -1379,20 +1387,28 @@ fn preparing_side_turn(phase: &str) {
             "matcher": if phase == "sessionStart" { format!("{SAM_SESSION}#side") } else { "imessage".into() },
             "timeout_ms": 15_000,
             "action": {"command": "python3", "args": ["-c",
-                "import json,pathlib,sys,time\np=json.load(sys.stdin)\nif p['session_id'].endswith('#side'):\n d=pathlib.Path(sys.argv[1])\n try: d.mkdir()\n except FileExistsError: pass\n else:\n  (d/'ready').write_text('')\n  while not (d/'release').exists(): time.sleep(0.02)",
-                held.to_str().unwrap()]}
+                "import json,pathlib,sys,time\np=json.load(sys.stdin)\nif p['session_id'].endswith('#side'):\n d=pathlib.Path(sys.argv[1])\n try: d.mkdir()\n except FileExistsError: pass\n else:\n  (d/'ready').write_text('')\n  while sys.argv[2]=='held' and not (d/'release').exists(): time.sleep(0.02)",
+                held.to_str().unwrap(), if hold { "held" } else { "unheld" }]}
         }]}).to_string(),
     );
     w.sam_writes("old", "old question");
     w.gate.wait_reached(1);
     clock.advance(46_000);
     wait_for("the side's startup hook", || held.join("ready").is_file());
+    if !hold {
+        wait_for("the unheld side's end", || {
+            events(&w.daemon, "sense_host", "side_turn").len() == 1
+        });
+    }
     w.send_to("another-chat", "route", "routing control", Vec::new());
     assert_eq!(
         w.outbox.wait_for(1),
         [("another-chat".into(), "Routing control.".into())]
     );
-    assert!(events(&w.daemon, "sense_host", "side_turn").is_empty());
+    assert_eq!(
+        events(&w.daemon, "sense_host", "side_turn").len(),
+        usize::from(!hold)
+    );
     let began = Instant::now();
     w.sam_writes("new", "new question");
     w.sam_writes("newer", "keep this order");
@@ -1427,7 +1443,7 @@ fn preparing_side_turn(phase: &str) {
     }
     let before_release = w.outbox.sent();
     println!(
-        "preparation proof: phase={phase}, newer answered before hook release={}, elapsed_ms={}",
+        "preparation proof: phase={phase}, held={hold}, newer answered before hook release={}, elapsed_ms={}",
         before_release
             .iter()
             .any(|(_, text)| text == "Latest answer."),
@@ -1441,6 +1457,21 @@ fn preparing_side_turn(phase: &str) {
         (SAM_CHAT.into(), "Latest answer.".into()),
     ];
     assert_eq!(before_release, expected);
+    let side_calls = w
+        .model
+        .requests()
+        .into_iter()
+        .filter(|req| {
+            req.messages
+                .iter()
+                .any(|m| own_words(m).contains(ouro_sense_host::host::BRIEF))
+        })
+        .count();
+    assert_eq!(
+        side_calls,
+        if hold { 1 } else { 2 },
+        "a cancelled preparation reached the model"
+    );
     assert_eq!(
         w.outbox.sent(),
         expected,
