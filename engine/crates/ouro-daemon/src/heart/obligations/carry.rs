@@ -200,7 +200,7 @@ pub(crate) fn read_shared(value: &Value) -> ouro_arc::Result<Shared> {
             && state
                 .report
                 .as_ref()
-                .is_none_or(|report| report["status"] != "kept" || report["told"] != false))
+                .is_none_or(|report| !report_needed(report)))
         || (state.stop_reason.is_some() && state.task.is_some())
         || state.task.as_ref().is_some_and(|id| {
             Some(id) != expected.as_ref() || shared.task.as_ref().is_none_or(|task| task.id != *id)
@@ -253,9 +253,10 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
         return Ok(0);
     }
     let tasks = arc.list_scheduled_tasks()?;
-    let begun = if asks.iter().any(|a| {
-        a.body["status"] == ASKED || (a.body["status"] == "kept" && a.body["told"] == false)
-    }) {
+    let begun = if asks
+        .iter()
+        .any(|a| a.body["status"] == ASKED || report_needed(&a.body))
+    {
         begun(&arc)?
     } else {
         BTreeMap::new()
@@ -274,10 +275,7 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
         }
     }
     for ask in &asks {
-        if ask.body["status"] == "kept"
-            && ask.body["told"] == false
-            && remember_report(&arc, ask, &begun)?
-        {
+        if report_needed(&ask.body) && remember_report(&arc, ask, &begun)? {
             daemon.mark_snapshots_dirty();
         }
     }
@@ -305,7 +303,7 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
         }
     };
     for ask in asks {
-        if ask.body["status"] == "kept" && ask.body["told"] == false {
+        if report_needed(&ask.body) {
             changed += carry_part(&ask, 0, Trust::Own, &BTreeSet::new())?;
             continue;
         }
@@ -582,6 +580,17 @@ fn stem(ask: &str, step: usize) -> String {
         "{PREFIX}{:x}",
         Sha256::digest(format!("{ask}#{step}").as_bytes())
     )
+}
+
+fn report_needed(body: &Value) -> bool {
+    body["status"] == "kept" && body["told"] == false
+}
+
+fn report_ended(body: &Value) -> bool {
+    body["status"]
+        .as_str()
+        .is_some_and(|status| super::OUTCOMES.contains(&status))
+        && !report_needed(body)
 }
 
 fn stop_detail(ask: &str) -> String {
@@ -1034,9 +1043,7 @@ pub(crate) fn ready(daemon: &Daemon, task: &ScheduledTask, now: u64) -> crate::R
         return Ok(false);
     }
     let open = if state.step == 0 {
-        state.report.is_some()
-            && ask.body["status"] != "moot"
-            && !(ask.body["status"] == "kept" && ask.body["told"] == true)
+        state.report.is_some() && !report_ended(&ask.body)
     } else {
         ask.body["status"] == ASKED
             && ask.body["steps"]
@@ -1061,8 +1068,7 @@ fn tidy(
             || asks.iter().any(|ask| {
                 ask.id == state.ask
                     && if state.step == 0 {
-                        ask.body["status"] == "moot"
-                            || (ask.body["status"] == "kept" && ask.body["told"] == true)
+                        report_ended(&ask.body)
                     } else {
                         ask.body["status"] != ASKED
                             || ask.body["steps"]
@@ -1471,7 +1477,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut body = ask.body;
-        body["told"] = json!(true);
+        body["told"] = json!("synthetic-message");
         w.arc
             .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
             .unwrap();
@@ -1479,6 +1485,62 @@ mod tests {
         other.take_from(&w);
         scan(&other.daemon).unwrap();
         assert!(other.wakes().iter().all(|task| !task.enabled));
+    }
+
+    #[test]
+    fn canonical_report_closure_stops_queued_notifications_and_stale_peer_replays() {
+        for (status, told) in [
+            ("kept", json!("synthetic-message")),
+            ("kept", json!("not needed")),
+            ("not_kept", Value::Null),
+            ("unknown", Value::Null),
+            ("moot", Value::Null),
+        ] {
+            let w = World::new();
+            let ask = w
+                .arc
+                .get_record(KIND_OBLIGATIONS, "proof")
+                .unwrap()
+                .unwrap();
+            let mut body = ask.body;
+            body["status"] = json!("kept");
+            body["told"] = json!(false);
+            w.arc
+                .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+                .unwrap();
+            scan(&w.daemon).unwrap();
+            let other = World::new();
+            other.take_from(&w);
+            let stale = share(&w.arc).unwrap().pop().unwrap();
+            let queued = w.wakes().into_iter().find(|task| task.enabled).unwrap();
+            let ask = w
+                .arc
+                .get_record(KIND_OBLIGATIONS, "proof")
+                .unwrap()
+                .unwrap();
+            let mut body = ask.body;
+            body["status"] = json!(status);
+            body["told"] = told;
+            w.arc
+                .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+                .unwrap();
+            assert!(!ready(&w.daemon, &queued, NOW).unwrap(), "{status}");
+            scan(&w.daemon).unwrap();
+            other.take_from(&w);
+            learn(&other.arc, &read_shared(&stale).unwrap()).unwrap();
+            scan(&other.daemon).unwrap();
+            assert!(other.wakes().iter().all(|task| !task.enabled), "{status}");
+            assert_eq!(
+                other
+                    .arc
+                    .get_record(KIND, &stem("proof", 0))
+                    .unwrap()
+                    .unwrap()
+                    .body["closed"],
+                true,
+                "{status}"
+            );
+        }
     }
 
     #[test]
