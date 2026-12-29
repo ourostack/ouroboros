@@ -370,10 +370,30 @@ impl Connect<'_> {
                         None
                     }
                     Err((400 | 401 | 403 | 404, why)) => {
+                        let problem = format!(
+                            "OpenAI won't have {model} read the replies with this key: {why}; nothing was changed"
+                        );
+                        // Bringing every channel takes no options for one of them.
+                        if self.bringing.is_some() {
+                            let without = Line {
+                                speech_model: Some("none"),
+                                ..*line
+                            };
+                            let without = Connect {
+                                asked: without.flags(),
+                                ..*self
+                            };
+                            return Err((
+                                problem,
+                                format!(
+                                    "let the key's project use that model on platform.openai.com, then run `{}` again; or, to have {MODEL} read them, {}",
+                                    carry::command(self.bundle),
+                                    without.give_again()
+                                ),
+                            ));
+                        }
                         return Err((
-                            format!(
-                                "OpenAI won't have {model} read the replies with this key: {why}; nothing was changed"
-                            ),
+                            problem,
                             format!(
                                 "let the key's project use that model on platform.openai.com, name another model with `--speech-model` or another voice with `--voice`, or add `--speech-model none` to have {MODEL} read them, then run this again"
                             ),
