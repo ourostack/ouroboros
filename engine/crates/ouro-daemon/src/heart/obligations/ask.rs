@@ -153,9 +153,9 @@ impl Ask {
                         .flatten()
                         .any(|s| !s["done"].is_null()) =>
             {
-                "still talking: wait before doing more".to_string()
+                "still talking: no current go for more work".to_string()
             }
-            State::Talking => "still talking: nothing's been started".to_string(),
+            State::Talking => "still talking: proposal only; no go to start work".to_string(),
             State::Later => "later: wait for a new go".to_string(),
             State::Stopped => "stopped: don't resume on a result".to_string(),
             State::Go if covers.is_empty() && !finished.is_empty() => {
@@ -167,7 +167,7 @@ impl Ask {
             }
             State::Go if covers.is_empty() => {
                 state = State::Talking;
-                "still talking: waiting for the other owners".to_string()
+                "still talking: no complete go; waiting for the other owners".to_string()
             }
             State::Go => "go".to_string(),
         };

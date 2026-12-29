@@ -101,7 +101,8 @@ fn an_idea_being_talked_through_says_so_to_the_next_strand() {
     delivered(&c.daemon, "result", "elsewhere", "The catalogue is ready");
     let board = c.next_turn();
     assert!(
-        board.contains("still talking: nothing's been started") && board.contains("shorter queues"),
+        board.contains("still talking: proposal only; no go to start work")
+            && board.contains("shorter queues"),
         "{board}"
     );
     assert!(
@@ -123,7 +124,12 @@ fn an_idea_being_talked_through_says_so_to_the_next_strand() {
     );
     let saved = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
     assert_eq!(saved["state"], "talking");
+    assert_eq!(saved["covers"], json!([]));
     assert_eq!(saved["record"]["status"], "asked");
+    let lookup = c.track(json!({"action":"ask","id":id})).unwrap();
+    assert_eq!(lookup["state"], saved["state"]);
+    assert_eq!(lookup["covers"], saved["covers"]);
+    assert_eq!(lookup["decision"], saved["decision"]);
     c.nora("next", "Check the prices.");
     c.track(json!({"action":"open","friend":"Nora","words":"Check the prices.",
         "state":"go","owners":["Nora"],"steps":["prices"],"covers":["prices"],"kept_by":"shop/catalogue"})).unwrap();
