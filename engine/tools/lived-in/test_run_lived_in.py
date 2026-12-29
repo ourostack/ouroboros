@@ -764,6 +764,22 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.scorecard_text(card), [])
         self.assertEqual(li.scorecard_text({**card, "note": "Alex asked about trains"}),
                          [("note", "Alex asked about trains")])
+        # Only a Mac's scorecard has Apple push's state, so no Linux run of the gate sees it.
+        rust = (Path(__file__).parents[2]
+                / "crates/ouro-daemon/src/nerves/imessage_health.rs").read_text(encoding="utf-8")
+        # The whole enum, attributes too: a rename or a new kind of variant changes what it says.
+        *named, unknown = (word.capitalize() for word in li.APPLE_PUSH_WORDS)
+        self.assertIn("\n".join(['#[serde(rename_all = "snake_case")]', "pub enum ApplePush {",
+                                 *(f"    {name}," for name in named),
+                                 "    #[serde(other)]", f"    {unknown},", "}"]), rust)
+        for word in li.APPLE_PUSH_WORDS:
+            with self.subTest(apple_push=word):
+                self.assertEqual(
+                    li.scorecard_text({**card, "imessage_probe": {"apple_push": word}}), [])
+        for path, text in (("apple_push", "Alex asked about trains"), ("note", "quiet")):
+            with self.subTest(path=path):
+                self.assertEqual(li.scorecard_text({**card, "imessage_probe": {path: text}}),
+                                 [(f"imessage_probe.{path}", text)])
         counts = li.scorecard_counts(card)
         self.assertEqual((counts["incomplete_turns"], counts["turns_from_senses"],
                           counts["rejected_webhooks"], counts["breaches"]),

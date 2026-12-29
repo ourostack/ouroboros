@@ -119,8 +119,11 @@ TURN_CONTEXT_OPEN = '<turn_context source="harness" scope="current_turn"'
 TURN_CONTEXT_CLOSE = "</turn_context>"
 # `ouro-v2 doctor --json`'s counts-only runtime scorecard (`data.self_healing`).
 SELF_HEALING_SCHEMA = "ouro.self_healing.v1"
-# Its only text: its schema, its state-db word and its breach codes. Everything else is a count.
+# Its only text: its schema, its state-db word, its breach codes and, on a Mac, one of the words for
+# Apple's push connection (`ApplePush` in ouro-daemon's imessage_health.rs). Everything else is a count.
 SELF_HEALING_LABELS = ("schema", "state_db")
+APPLE_PUSH_PATH = "imessage_probe.apple_push"
+APPLE_PUSH_WORDS = ("receiving", "quiet", "connecting", "retrying", "unavailable")
 # What doctor says of each enabled sense while the agent's daemon is stopped.
 STOPPED_CODE = "daemon_not_running"
 # How long one `ouro-v2` command the owner runs gets before the harness gives up on it.
@@ -2613,9 +2616,10 @@ def text_values(value: Any, path: str = "") -> List[Tuple[str, str]]:
 
 def scorecard_text(card: Dict[str, Any]) -> List[Tuple[str, str]]:
     """The strings in a self-healing scorecard beyond its own labels (schema, state-db word,
-    breach codes and each sense's finding code): a counts-only scorecard has none."""
+    breach codes, each sense's finding code and Apple push's state): a counts-only scorecard has none."""
     return [(path, text) for path, text in text_values(card)
             if path not in SELF_HEALING_LABELS and not path.startswith("breaches[")
+            and not (path == APPLE_PUSH_PATH and text in APPLE_PUSH_WORDS)
             and not (path.startswith("senses.") and path.endswith(".code"))]
 
 
