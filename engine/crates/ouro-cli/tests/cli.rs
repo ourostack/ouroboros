@@ -2021,6 +2021,9 @@ fn move_database(db: &Path, kept: &Path) {
             // seconds: a guess by butler-sanctuary on 2026-12-29 (#5025), far above what one takes.
             let until = Instant::now() + Duration::from_secs(10);
             while let Err(e) = std::fs::rename(entry.path(), kept.join(&name)) {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    break; // SQLite removes its `-wal` and `-shm` as it closes.
+                }
                 assert!(cfg!(windows) && Instant::now() < until, "{name}: {e}");
                 std::thread::sleep(Duration::from_millis(50));
             }
