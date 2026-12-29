@@ -19,6 +19,8 @@
 
 use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
 use crate::doctor_report::{self, Line};
+pub(crate) use ouro_daemon::senses::doctor_owners::{Owner, fleet_path};
+use ouro_daemon::senses::doctor_owners::{Red, is_reference, listed_in, owners_of, take};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -104,151 +106,15 @@ impl Member {
     }
 }
 
-/// The local fleet maintainer's confirmation, never a claim about a live tracker.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct Owner {
-    #[serde(rename = "ref", skip_serializing_if = "String::is_empty")]
-    reference: String,
-    status: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    until: Option<String>,
-}
-
-impl Owner {
-    fn unclear() -> Self {
-        Self {
-            reference: String::new(),
-            status: "invalid",
-            until: None,
-        }
-    }
-
-    pub(crate) fn open(&self) -> bool {
-        self.status == "open"
-    }
-
-    pub(crate) fn note(&self) -> String {
-        if self.reference.is_empty() {
-            return ". Owner unclear: check doctor_owners in fleet.json".into();
-        }
-        let until = self
-            .until
-            .as_ref()
-            .map_or_else(String::new, |at| format!(" until {at}"));
-        format!(
-            ". Owner: {} (fleet: {}{until})",
-            self.reference, self.status
-        )
-    }
-
-    fn read(entry: &Value, now: u64) -> Self {
-        // Only task slugs and issue references go into a message, never arbitrary fleet text.
-        let plain = |s: &str| {
-            s.starts_with(|c: char| c.is_ascii_alphanumeric())
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-        };
-        let reference = entry["ref"].as_str().filter(|r| {
-            let Some((org, item)) = r.split_once('/') else {
-                return false;
-            };
-            plain(org)
-                && match item.split_once('#') {
-                    Some((repo, number)) => {
-                        plain(repo)
-                            && number.bytes().all(|b| b.is_ascii_digit())
-                            && number.parse::<u64>().is_ok_and(|n| n > 0)
-                    }
-                    None => plain(item),
-                }
-        });
-        let Some(reference) = reference else {
-            return Self::unclear();
-        };
-        let until = entry["until"]
-            .as_str()
-            .filter(|s| s.is_ascii())
-            .and_then(|s| ouro_arc::parse_iso8601_utc_ms(s).ok());
-        let status = match (entry["status"].as_str(), until) {
-            (Some("closed"), _) => "closed",
-            (Some("open"), Some(_)) if now == 0 => "unconfirmed",
-            (Some("open"), Some(end)) if end > now => "open",
-            (Some("open"), Some(_)) => "expired",
-            _ => "unconfirmed",
-        };
-        Self {
-            reference: reference.into(),
-            status,
-            until: until
-                .filter(|_| status == "open")
-                .map(ouro_arc::format_iso8601_utc),
-        }
-    }
-}
-
-/// A notice key drops whole words containing digits. Ownership needs a closer match: keep
-/// hosts, model names and error codes, masking only the ages and counts doctor prints.
-fn owner_words(text: &str) -> Vec<&str> {
-    let mut words: Vec<_> = text.split_whitespace().collect();
-    for i in 0..words.len().saturating_sub(1) {
-        if words[i].is_empty() || !words[i].bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let previous = i.checked_sub(1).map(|j| words[j]);
-        let next = words[i + 1].trim_end_matches([',', ';', '.', ':']);
-        let ago = words
-            .get(i + 2)
-            .is_some_and(|word| word.trim_end_matches([',', ';', '.', ':', ')']) == "ago");
-        if matches!(next, "s" | "min" | "h" | "d")
-            && (ago || matches!(previous, Some("for" | "run")))
-        {
-            words[i] = "";
-            words[i + 1] = "";
-        } else if previous.is_none_or(|word| {
-            word.ends_with([',', ';', ':']) || matches!(word, "with" | "and" | "after")
-        }) && matches!(
-            next,
-            "turn(s)" | "turns" | "attempt(s)" | "failures" | "errors" | "messages" | "replies"
-        ) {
-            words[i] = "";
-        }
-    }
-    words
-}
-
-/// A declaration must name just one red line and that line must have just one declaration.
+/// Gives each red line the owner this machine's fleet file declares for it.
 pub(crate) fn mark_owners(lines: &mut [Line], entries: &Value, now: u64) {
-    let Some(entries) = entries.as_array() else {
-        return;
+    let red: Vec<usize> = (0..lines.len()).filter(|&i| !lines[i].ok).collect();
+    let owners = {
+        let reds: Vec<Red<'_>> = red.iter().map(|&i| lines[i].as_red()).collect();
+        owners_of(&reds, entries, now)
     };
-    for entry in entries {
-        let (Some(area), Some(problem)) = (entry["area"].as_str(), entry["problem"].as_str())
-        else {
-            continue;
-        };
-        let words = owner_words(problem);
-        let matches: Vec<_> = lines
-            .iter_mut()
-            .filter(|l| {
-                !l.ok
-                    && l.area == area
-                    && match &l.problem {
-                        Some(id) => !id.trim().is_empty() && id == problem,
-                        None => {
-                            words.iter().any(|word| !word.is_empty())
-                                && words == owner_words(&l.says)
-                        }
-                    }
-            })
-            .collect();
-        let unique = matches.len() == 1;
-        for line in matches {
-            line.owner = Some(if unique && line.owner.is_none() {
-                Owner::read(entry, now)
-            } else {
-                Owner::unclear()
-            });
-        }
+    for (i, owner) in red.into_iter().zip(owners) {
+        lines[i].owner = owner;
     }
 }
 
@@ -261,11 +127,6 @@ pub(crate) fn read_infra(path: &Path) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Where the fleet list lives.
-pub(crate) fn fleet_path(home: &Path) -> PathBuf {
-    home.join(".ouro-cli").join("fleet.json")
-}
-
 /// The fleet list, or why it can't be read. A name or host that isn't plain
 /// (`[A-Za-z0-9._-]`) is refused, so nothing from the file reaches a shell unquoted.
 pub(crate) fn read_fleet(path: &Path) -> Result<Vec<Member>, String> {
@@ -273,11 +134,6 @@ pub(crate) fn read_fleet(path: &Path) -> Result<Vec<Member>, String> {
         std::fs::read_to_string(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
     let v: Value =
         serde_json::from_str(&text).map_err(|e| format!("{} isn't JSON: {e}", path.display()))?;
-    let plain = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
-    };
     let mut out = Vec::new();
     for m in v["agents"].as_array().ok_or_else(|| {
         format!(
@@ -285,31 +141,41 @@ pub(crate) fn read_fleet(path: &Path) -> Result<Vec<Member>, String> {
             path.display()
         )
     })? {
-        let agent = m["agent"].as_str().unwrap_or_default().to_string();
-        if !plain(&agent) {
-            return Err(format!(
-                "{}: agent {:?} isn't a plain name",
-                path.display(),
-                m["agent"]
-            ));
-        }
-        let ssh = m["ssh"].as_str().map(str::to_string);
-        if ssh.as_deref().is_some_and(|h| !plain(h)) {
-            return Err(format!(
-                "{}: ssh host for {agent} isn't plain",
-                path.display()
-            ));
-        }
-        out.push(Member {
-            agent,
-            ssh,
-            bundle: m["bundle"].as_str().map(str::to_string),
-            binary: m["ouro_v2"].as_str().map(str::to_string),
-            v1: m["engine"] == "v1",
-            owners: m["doctor_owners"].clone(),
-        });
+        out.push(member_of(m, path)?);
     }
     Ok(out)
+}
+
+/// One entry of the fleet list at `path`.
+fn member_of(m: &Value, path: &Path) -> Result<Member, String> {
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+    };
+    let agent = m["agent"].as_str().unwrap_or_default().to_string();
+    if !plain(&agent) {
+        return Err(format!(
+            "{}: agent {:?} isn't a plain name",
+            path.display(),
+            m["agent"]
+        ));
+    }
+    let ssh = m["ssh"].as_str().map(str::to_string);
+    if ssh.as_deref().is_some_and(|h| !plain(h)) {
+        return Err(format!(
+            "{}: ssh host for {agent} isn't plain",
+            path.display()
+        ));
+    }
+    Ok(Member {
+        agent,
+        ssh,
+        bundle: m["bundle"].as_str().map(str::to_string),
+        binary: m["ouro_v2"].as_str().map(str::to_string),
+        v1: m["engine"] == "v1",
+        owners: m["doctor_owners"].clone(),
+    })
 }
 
 /// A path for a remote shell: `~/` stays bare so the remote shell expands it, the rest is quoted.
@@ -670,6 +536,129 @@ pub(crate) fn check_all(
     })
 }
 
+/// `doctor --agent <name> --in-hand <area>`: what is asked for.
+pub(crate) struct InHand<'a> {
+    pub agent: &'a str,
+    pub on: Option<&'a str>,
+    pub what: &'a str,
+    pub owner: &'a str,
+    pub until: &'a str,
+}
+
+/// Reads the agent's doctor and writes in the fleet file at `path` that this red line is in hand
+/// until then ([`take`]), so reminders of it wait. The line stays red.
+pub(crate) fn in_hand(
+    path: &Path,
+    home: Option<&Path>,
+    ask: &InHand<'_>,
+) -> Result<(OutcomeBuilder, String), crate::Usage> {
+    let (agent, what) = (ask.agent, ask.what);
+    let refuse = |thing: &str, problem: String, fix: String| crate::Usage {
+        thing: thing.into(),
+        problem,
+        fix,
+        valid: Vec::new(),
+    };
+    if !is_reference(ask.owner) {
+        return Err(refuse(
+            "--owner",
+            format!("{:?} doesn't name a task or an issue", ask.owner),
+            "give the work that has it, as `track/task` or `org/repo#123`".into(),
+        ));
+    }
+    let now = crate::doctor_tell::now_ms();
+    let Some(until_ms) = ouro_arc::parse_iso8601_utc_ms(ask.until)
+        .ok()
+        .filter(|at| *at > now)
+    else {
+        return Err(refuse(
+            "--until",
+            format!("{:?} isn't a time still to come", ask.until),
+            "give when to look again, like `2099-01-31T18:00Z`".into(),
+        ));
+    };
+    let unlisted = |why| {
+        refuse(
+            "--agent",
+            why,
+            "add `--on <machine>`, or repair that file".into(),
+        )
+    };
+    let (fleet, at, new) = listed_in(path, agent, ask.on).map_err(unlisted)?;
+    let member = member_of(&fleet["agents"][at], path).map_err(unlisted)?;
+    let mode = Mode {
+        apart: true,
+        ..Mode::default()
+    };
+    // As that machine says it: the peer watch reads the same words.
+    let lines = read_member(&member, home, mode);
+    let red: Vec<&Line> = lines.iter().filter(|l| !l.ok).collect();
+    let name = |l: &Line| format!("{}: {}", l.area, l.problem.as_deref().unwrap_or(&l.says));
+    let asked = |l: &&&Line| {
+        l.area == what
+            || what
+                .split_once(": ")
+                .is_some_and(|(area, problem)| l.as_red().is(area, problem))
+    };
+    let found: Vec<&&Line> = red.iter().filter(asked).collect();
+    let [line] = found[..] else {
+        let list = if found.is_empty() {
+            red.iter().map(|l| name(l)).collect::<Vec<_>>()
+        } else {
+            found.iter().map(|l| name(l)).collect()
+        };
+        let (problem, fix) = if red.is_empty() {
+            (
+                format!("{agent} has no red line now"),
+                "nothing to do: nothing is left to be reminded of".into(),
+            )
+        } else {
+            let list = list.join("`, `");
+            let many = if found.is_empty() {
+                format!("{agent} has no red line {what:?}")
+            } else {
+                format!("{agent} has {} red lines {what:?}", found.len())
+            };
+            (many, format!("give one of these whole: `{list}`"))
+        };
+        return Err(refuse("--in-hand", problem, fix));
+    };
+    let until = ouro_arc::format_iso8601_utc(until_ms);
+    take(path, fleet, at, line.as_red(), ask.owner, until_ms).map_err(|why| {
+        refuse(
+            "--in-hand",
+            why,
+            "repair that file, then run this again".into(),
+        )
+    })?;
+    let mut summary = format!(
+        "{agent}'s {} line is in hand with {} until {until}: no reminders of it before then. It stays red, and another problem is still told",
+        line.area, ask.owner
+    );
+    if new {
+        summary += &format!(
+            ". {} lists {agent} now, so `doctor --all` checks it too",
+            path.display()
+        );
+    }
+    let mut out = OutcomeBuilder::done("doctor", &summary);
+    out.target = Some(AxRef {
+        kind: "agent".into(),
+        id: agent.into(),
+        name: None,
+    });
+    out.postcondition = Postcondition {
+        checked: true,
+        holds: Some(true),
+        how: "read the agent's doctor, found the line red, and wrote who has it in fleet.json"
+            .into(),
+    };
+    out.data = Some(json!({"agent": agent, "area": line.area,
+        "problem": line.problem.as_deref().unwrap_or(&line.says), "says": line.says,
+        "owner": {"ref": ask.owner, "status": "open", "until": until}, "listed": new}));
+    Ok((out, summary))
+}
+
 /// The outcome for `doctor --all`, or `doctor --agent <name>` for one fleet member.
 /// With `tell`, that agent hears what is red and wasn't told lately
 /// ([`crate::doctor_tell`]); `data.told` says what was sent.
@@ -921,8 +910,8 @@ mod tests {
         assert!(!owned("box1 v3: HTTP 503 with 3 failures 2 h ago"));
         assert!(!owned("box1 v2: HTTP 404 with 3 failures 2 h ago"));
         assert_ne!(
-            owner_words("HTTP 503 errors"),
-            owner_words("HTTP 404 errors")
+            ouro_daemon::senses::doctor_owners::owner_words("HTTP 503 errors"),
+            ouro_daemon::senses::doctor_owners::owner_words("HTTP 404 errors")
         );
     }
 

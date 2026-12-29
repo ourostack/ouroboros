@@ -131,6 +131,53 @@ fn a_fleet_owner_is_visible_without_hiding_the_finding_or_changing_its_fix() {
     assert_eq!(line["actor"], "agent-runnable");
 }
 
+#[test]
+fn a_red_line_is_put_in_hand_by_its_area_and_stays_red() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let fleet = h.join(".ouro-cli/fleet.json");
+    let listed = json!({"agents":[{"agent":"old","ssh":"box","engine":"v1"}]}).to_string();
+    write(&fleet, &listed);
+    let put = |area: &str, until: &str| {
+        doctor(
+            h,
+            &[
+                "--agent",
+                "old",
+                "--in-hand",
+                area,
+                "--owner",
+                "ops/move-old",
+                "--until",
+                until,
+            ],
+        )
+    };
+    // Nothing is written for a line that isn't red, a day gone by, or an ask cut short.
+    let (code, text) = put("mail", "2099-01-01T00:00Z");
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("senses: old runs v1 on box"), "{text}");
+    assert_eq!(put("senses", "2020-01-01T00:00Z").0, 2);
+    let (code, text) = doctor(h, &["--agent", "old", "--in-hand", "senses"]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("needs `--owner`"), "{text}");
+    assert_eq!(std::fs::read_to_string(&fleet).unwrap(), listed);
+
+    let (code, text) = put("senses", "2099-01-01T00:00Z");
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("in hand with ops/move-old until 2099-01-01"),
+        "{text}"
+    );
+    let (code, text) = doctor(h, &["--agent", "old"]);
+    assert_eq!(code, 3, "{text}");
+    assert!(text.contains("senses  red"), "{text}");
+    assert!(
+        text.contains("Owner: ops/move-old (fleet: open until 2099-01-01"),
+        "{text}"
+    );
+}
+
 /// The scheduled run: `--tell` names who hears the red lines, and with no daemon to hear them
 /// nothing is recorded as told, so the next run tries again.
 #[test]
