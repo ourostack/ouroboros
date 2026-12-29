@@ -1,0 +1,42 @@
+name: probe see 4980
+on:
+  push:
+    branches: [probe/see-4980]
+permissions:
+  contents: read
+jobs:
+  see:
+    name: ${{ matrix.part }} on ${{ matrix.version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        version: [v2-2.0.41, v2-2.0.42, v2-2.0.43, v2-2.0.45]
+        part: [card told history mcp promise places private early, reminder]
+        include:
+          - { os: macos-latest, version: v2-2.0.43, part: reminder early }
+          - { os: macos-latest, version: v2-2.0.45, part: reminder early }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p /tmp/rel && cd /tmp/rel
+          case "$(uname -s)-$(uname -m)" in
+            Linux-*) t=x86_64-unknown-linux-gnu ;;
+            Darwin-arm64) t=aarch64-apple-darwin ;;
+            *) t=x86_64-apple-darwin ;;
+          esac
+          gh release download ${{ matrix.version }} -R ourostack/ouroboros -p "*$t.tar.gz" -p SHA256SUMS.txt
+          shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+          tar xzf *.tar.gz --strip-components=1
+          ./ouro-v2 --version
+      - run: python3 probe/see.py /tmp/rel ${{ matrix.part }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: out-${{ matrix.version }}-${{ matrix.os }}-${{ strategy.job-index }}
+          path: /tmp/see-out
