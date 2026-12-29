@@ -766,10 +766,10 @@ fn an_order_of_a_failed_turn_is_shown_until_a_turn_on_its_message_completes() {
     says(&shown, true, &[lost, "order #2"]);
 }
 
-/// Whoever completes after being shown an order passes it on, however the turn that placed it
-/// ended, so it doesn't hold up every later turn.
+/// However the turn that placed an order ended, once a turn that saw it completes it holds up only
+/// the same thing: that turn may have been about something else and told nobody.
 #[test]
-fn an_order_is_shown_only_until_a_turn_of_its_chat_that_saw_it_completes() {
+fn an_order_that_a_completed_turn_saw_holds_up_only_the_same_thing() {
     let chat = "cli:shop";
     let afresh = |nth: &str| on(Answering::afresh(nth, format!("fresh {nth}")));
     let passes = |dir: &Path, shop: &McpClientTools, how: &str| {
@@ -779,9 +779,12 @@ fn an_order_is_shown_only_until_a_turn_of_its_chat_that_saw_it_completes() {
         completes(shop, next);
         for (shop, id) in [(shop, "m3"), (&agent(dir, "", "looks"), "m4")] {
             let later = afresh(id);
-            let made = orders_in(shop, &later, chat, id, "lamp");
+            let made = orders_in(shop, &later, chat, id, "chair");
             assert!(!made.is_error, "{how}: {}", made.content);
             completes(shop, later);
+            let same = afresh(&format!("{id} again"));
+            let shown = orders_in(shop, &same, chat, "k5", "lamp");
+            says(&shown, true, &["order #1"]);
         }
     };
 
@@ -796,7 +799,7 @@ fn an_order_is_shown_only_until_a_turn_of_its_chat_that_saw_it_completes() {
             let text = std::fs::read_to_string(file.path()).unwrap();
             let mut call: Value = serde_json::from_str(&text).unwrap();
             let fields = call.as_object_mut().unwrap();
-            for new in ["with", "heard_for", "seen", "over", "passed_on"] {
+            for new in ["with", "heard_for", "seen", "passed_in"] {
                 assert!(fields.remove(new).is_some(), "{new}");
             }
             std::fs::write(file.path(), call.to_string()).unwrap();
@@ -829,7 +832,7 @@ fn an_order_is_shown_only_until_a_turn_of_its_chat_that_saw_it_completes() {
 }
 
 #[test]
-fn an_order_of_a_lost_sub_agent_is_shown_until_a_turn_that_saw_it_completes() {
+fn an_order_of_a_lost_sub_agent_is_still_shown_after_the_next_try_is_declined() {
     let dir = tempfile::tempdir().unwrap();
     let shop = agent(dir.path(), SECOND_DECLINED, "looks");
     let first = on(Answering::new("m1"));
@@ -847,7 +850,7 @@ fn an_order_of_a_lost_sub_agent_is_shown_until_a_turn_that_saw_it_completes() {
     says(&shown, true, &["sub-agent", "order #1"]);
     completes(&shop, again);
     let next = on(Answering::afresh("m3", "f3".into()));
-    let made = orders_in(&shop, &next, "s", "k4", "lamp");
+    let made = orders_in(&shop, &next, "s", "k4", "desk");
     assert_eq!(made.content, "ordered #2");
 }
 
@@ -911,6 +914,39 @@ fn a_chat_and_its_side_turns_are_shown_what_the_other_ordered_and_did_not_finish
     completes(&shop, beside);
     let made = orders_in(&shop, &on(Answering::new("m2")), "cli:shop", "k2", "lamp");
     assert_eq!(made.content, "ordered #2");
+}
+
+/// A chat can't read what a side turn was shown.
+#[test]
+fn a_chat_is_shown_an_order_that_only_a_side_turn_was_shown() {
+    let (chat, side) = ("cli:shop", "cli:shop#side");
+    let beside = |key: &str| on(Answering::afresh(key, format!("fresh {key}")).beside(chat.into()));
+    for placed in ["lost", "lost, then approved", "beside"] {
+        for wants in ["lamp", "a lamp"] {
+            let dir = tempfile::tempdir().unwrap();
+            let shop = agent(dir.path(), "", "looks");
+            if placed == "beside" {
+                orders_in(&shop, &beside("m1"), side, "k1", "lamp");
+            } else {
+                let first = on(Answering::new("m1"));
+                orders_in(&shop, &first, "cli:shop/sub-1", "k1", "lamp");
+                first.message().unwrap().lost("cli:shop/sub-1");
+                let first = match placed {
+                    "lost" => first,
+                    _ => goes_on(&shop, first),
+                };
+                completes(&shop, first);
+            }
+            let second = beside("m2");
+            let shown = orders_in(&shop, &second, side, "k2", "desk");
+            says(&shown, true, &["order #1"]);
+            completes(&shop, second);
+            let third = on(Answering::new("m3"));
+            let shown = orders_in(&shop, &third, chat, "k3", wants);
+            says(&shown, true, &["order #1"]);
+            assert_eq!(orders(dir.path()).len(), 1, "{placed}, {wants}");
+        }
+    }
 }
 
 #[test]
