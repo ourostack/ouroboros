@@ -283,7 +283,7 @@ export function shellCommandOnlyReads(command: string): boolean {
 // shellCommandOnlyReads, which also decides what a turn may do, so nothing here may be used for permission.
 
 /** Programs that only look, besides the plain readers. */
-const SHELL_LOOKUP_PROGRAMS = new Set(["ps", "pgrep", "lsof", "df", "du", "uptime", "date", "test", "[", "[[", ":", "which", "type", "whoami", "hostname", "uname", "id", "printenv", "awk", "seq", "comm", "paste", "netstat", "vm_stat", "sw_vers", "dig", "ping", "mdfind", "exit", "wait", "break", "continue", "for", "done", "fi", "{", "}"])
+const SHELL_LOOKUP_PROGRAMS = new Set(["ps", "pgrep", "lsof", "df", "du", "uptime", "date", "test", "[", "[[", ":", "which", "type", "whoami", "hostname", "uname", "id", "printenv", "seq", "comm", "paste", "netstat", "vm_stat", "sw_vers", "dig", "ping", "mdfind", "exit", "wait", "break", "continue", "for", "done", "fi", "}"])
 /** Programs whose first words say whether they look: `gh pr checks`, `npm view`. */
 const SHELL_LOOKUP_VERBS: Record<string, ReadonlySet<string>> = {
   gh: new Set(["view", "list", "checks", "status", "diff", "watch", "search"]),
@@ -297,9 +297,9 @@ const SHELL_LOOKUP_VERBS: Record<string, ReadonlySet<string>> = {
   "ouro-v2": new Set(["status", "doctor", "logs"]),
 }
 const SHELL_VALUE_FLAGS = new Set(["-R", "--repo", "-C", "-c", "-n", "--namespace", "--agent"])
-const SHELL_CONTROL_WORDS = new Set(["do", "then", "else", "if", "elif", "while", "until", "!", "time"])
+const SHELL_CONTROL_WORDS = new Set(["do", "then", "else", "if", "elif", "while", "until", "!", "time", "{"])
 const GH_API_SENDS = /^(?:-f|-F|--field|--raw-field|--input)/
-const CURL_SENDS_OR_SAVES = /^(?:-(?!X)[a-zA-Z]*[dFTOoc]|--(?:data|form|upload-file|output|remote-name|json|cookie-jar))/
+const CURL_SENDS_OR_SAVES = /^(?:-[a-zA-WYZ]*[dFTOoc]|--(?:data|form|upload-file|output|remote-name|json|cookie-jar))/
 
 /** The command with everything quoted turned to plain letters, character for character, so its operators and comments stand out. */
 function shellQuotesMasked(command: string): string {
@@ -335,7 +335,7 @@ export function shellWithoutComments(command: string): string {
 
 /** Whether curl or `gh api` is asked for anything but a plain fetch. */
 function shellRequestChanges(words: string[]): boolean {
-  const method = words.flatMap((word, index) => /^(?:-X|--request|--method)$/.test(word) ? [words[index + 1] ?? ""] : /^(?:-X|--request=|--method=)(.+)$/.exec(word)?.[1] ?? [])
+  const method = words.flatMap((word, index) => /^(?:-[a-zA-WYZ]*X|--request|--method)$/.test(word) ? [words[index + 1] ?? ""] : /^(?:-[a-zA-WYZ]*X|--request=|--method=)(.+)$/.exec(word)?.[1] ?? [])
   return method.some((name) => !/^["']?(?:GET|HEAD)["']?$/i.test(name))
 }
 
@@ -347,10 +347,11 @@ function shellSegmentLooksUp(segment: string): boolean {
   if (!words.length) return true
   const program = words[0]!.split("/").pop()!
   if (SHELL_LOOKUP_PROGRAMS.has(program)) return true
+  if (program === "awk") return !segment.includes("system")
   if (program === "curl") return !words.some((word) => CURL_SENDS_OR_SAVES.test(word)) && !shellRequestChanges(words)
   const plain = words.filter((word, index) => index > 0 && !word.startsWith("-") && !SHELL_VALUE_FLAGS.has(words[index - 1]!))
   if (program === "gh" && plain[0] === "api") {
-    if (plain[1] === "graphql") return !/mutation(?![a-z])|--input/i.test(segment)
+    if (plain[1] === "graphql") return !/mutation(?![a-z])|--input|query=@/i.test(segment)
     return !shellRequestChanges(words) && (!words.some((word) => GH_API_SENDS.test(word)) || /(?:-X|--method)[\s=]*GET\b/i.test(segment))
   }
   const verbs = Object.hasOwn(SHELL_LOOKUP_VERBS, program) ? SHELL_LOOKUP_VERBS[program]! : undefined

@@ -2581,8 +2581,8 @@ describe("runAgent tool loop guard", () => {
     }
 
     it.each([
-      ["rewording a message to another agent that has nothing new to say", "a2a_send_message", (n: number) => ({ friend_id: "robin", message: `any news? (${n})` }), (n: number, args: Record<string, string>) => agentTask(n, args.message!, "still working on it"), 20],
-      ["rewording what it tells a coding session", "coding_send_input", (n: number) => ({ sessionId: "coding-1", input: `keep going ${n}` }), () => "input sent to coding-1", 20],
+      ["rewording a message to another agent that has nothing new to say", "a2a_send_message", (n: number) => ({ friend_id: "robin", message: `any news? (${n})` }), (n: number, args: Record<string, string>) => agentTask(n, args.message!, "still working on it"), LOOKUP_LIMIT],
+      ["rewording what it tells a coding session", "coding_send_input", (n: number) => ({ sessionId: "coding-1", input: `keep going ${n}` }), () => "input sent to coding-1", LOOKUP_LIMIT],
       ["looking at the same checks behind a new comment", "shell", (n: number) => ({ command: `gh pr checks 12 # look ${n}` }), () => "build pending", 20],
       ["looking at the same checks behind a new heading", "shell", (n: number) => ({ command: `echo "look ${n}"; gh pr checks 12 | tail -3` }), (n: number) => `look ${n}\nbuild pending`, LOOKUP_LIMIT],
       ["looking for a run that isn't there", "shell", (n: number) => ({ command: `gh run list --branch b${n} --json name --jq '.[] | .name'` }), () => "", LOOKUP_LIMIT],
@@ -2600,7 +2600,7 @@ describe("runAgent tool loop guard", () => {
       const { makeMcpView, shutdownMcpFixtures } = await import("../repertoire/mcp-fixture")
       const view = makeMcpView([{ ...group, tools: group.tools.map((tool) => ({ description: "Guests", inputSchema: { type: "object", properties: { query: { type: "string" } } }, ...tool })) } as any])
       try {
-        const calls = await keepCalling(name, (n) => ({ query: `word ${n}` }), () => "no guests", 100, { mcpManager: view })
+        const calls = await keepCalling(name, (n) => ({ query: `word ${n}` }), (n) => `no guests found for "word ${n}"`, 100, { mcpManager: view })
         expect(calls).toBeGreaterThan(20)
         expect(calls).toBeLessThan(LOOKUP_LIMIT)
       } finally {
@@ -2610,10 +2610,11 @@ describe("runAgent tool loop guard", () => {
 
     it.each([
       ["an exchange with another agent that keeps answering something new", "a2a_send_message", (n: number) => ({ friend_id: "robin", message: `and table ${n}?` }), (n: number, args: Record<string, string>) => agentTask(n, args.message!, `table ${n} seats ${n + 2}`)],
+      ["checks of 45 different tables with another agent that only says yes or no", "a2a_send_message", (n: number) => ({ friend_id: "robin", message: `is table ${n} free?` }), (n: number, args: Record<string, string>) => agentTask(n, args.message!, n % 2 ? "yes" : "no"), 45],
       ["real changes that all answer the same", "shell", (n: number) => ({ command: `gh issue close ${n}` }), () => "closed"],
       ["checks that keep moving along", "shell", () => ({ command: "date; gh pr checks 12" }), (n: number) => `Fri Jan  1 00:00:${n} UTC 2027\n${n} of 90 passed`],
-    ] as const)("lets a turn run on through %s", async (_what, name, args, answer) => {
-      expect(await keepCalling(name, args, answer, 90)).toBe(90)
+    ] as const)("lets a turn run on through %s", async (_what, name, args, answer, calls = 90) => {
+      expect(await keepCalling(name, args, answer, calls)).toBe(calls)
     })
 
     it("delivers a sole settle at the budget boundary instead of treating it as exhausted", async () => {
