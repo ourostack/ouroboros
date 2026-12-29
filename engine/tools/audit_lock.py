@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -38,19 +39,22 @@ def vulnerable(report):
 
 
 def split(head, base):
-    """The advisories in `head` that the change brought, and those the base has, each with its versions.
+    """The advisories in `head` in three parts, each with its versions: new ones, ones that only took the place of
+    another vulnerable version, and ones the base has.
 
-    A vulnerable version that takes another's place brings nothing, so an update that fixes only some can land.
+    The second kind passes, so an update that fixes only some can land.
     """
-    new, known = {}, {}
+    new, swapped, known = {}, {}, {}
     for name, entry in head.items():
         before = base[name]["versions"] if name in base else set()
         more, gone = entry["versions"] - before, before - entry["versions"]
-        brought = more if len(more) > len(gone) else set()
-        for found, versions in ((new, brought), (known, entry["versions"] - brought)):
+        for found, versions in (
+            (new if len(more) > len(gone) else swapped, more),
+            (known, entry["versions"] & before),
+        ):
             if versions:
                 found[name] = {**entry, "versions": versions}
-    return new, known
+    return new, swapped, known
 
 
 def describe(advisories):
@@ -61,39 +65,56 @@ def describe(advisories):
     )
 
 
-def audit(engine, scratch, fetched=None):
-    """cargo-audit's report on a folder's Cargo.lock by its .cargo/audit.toml, and the advisory database it used.
+class Unfinished(Exception):
+    """Why an audit gave no report."""
 
-    Given a database, it fetches nothing.
 
-    cargo-audit has no limit on a whole fetch, so one that hangs is tried again.
+def cargo_audit(engine, *options):
+    """What cargo-audit printed and what it said on stderr, for a folder's Cargo.lock by its .cargo/audit.toml.
+
+    It has no limit on a whole fetch, so one that hangs is stopped here.
     """
-    options = ["--no-fetch", "--no-yanked"] if fetched else []
+    ran = subprocess.run(
+        ["cargo-audit", "audit", *options], cwd=engine, capture_output=True, text=True, timeout=AUDIT_SECONDS
+    )
+    return ran.stdout, ran.stderr.strip()
+
+
+def audit(engine, scratch, fetched=None):
+    """cargo-audit's report on a folder, and the advisory database it used. Given a database, it fetches nothing."""
     for attempt in range(1, TRIES + 1):
         # Each try gets its own database: one cut off partway can leave a lock behind.
         database = fetched or Path(tempfile.mkdtemp(dir=scratch)) / "db"
-        command = ["cargo-audit", "audit", "--json", "--db", str(database), *options]
+        options = ["--json", "--no-yanked", "--db", str(database), *(["--no-fetch"] if fetched else [])]
         try:
-            ran = subprocess.run(command, cwd=engine, capture_output=True, text=True, timeout=AUDIT_SECONDS)
-            said, output = ran.stderr, ran.stdout
+            printed, said = cargo_audit(engine, *options)
         except subprocess.TimeoutExpired:
-            said, output = f"It was stopped after {AUDIT_SECONDS} seconds.", ""
-        try:
-            report = json.loads(output)
-        except json.JSONDecodeError:
-            print(f"::warning::Audit try {attempt} gave no report.\n{said.strip()}", flush=True)
+            said = f"It was stopped after {AUDIT_SECONDS} seconds."
         else:
-            # It reads crates.io for yanked crates, and only says here when it can't.
-            for line in said.splitlines():
-                if "warning" in line or "error" in line:
-                    print(f"::warning::{line.strip()}")
-            return report, database
-        # Past the database, only crates.io can hold it up, and yanked crates are just warnings.
-        if (database / "crates").is_dir() and not options:
-            options = ["--no-yanked"]
-            print("::warning::crates.io is slow, so this audit skips the check for yanked crates.", flush=True)
-    print(f"::error::The audit couldn't fetch what it needs in {TRIES} tries. Run this job again.")
-    sys.exit(1)
+            try:
+                return json.loads(printed), database
+            except json.JSONDecodeError:
+                if "couldn't fetch advisory database" not in said:
+                    raise Unfinished(f"cargo-audit couldn't check Cargo.lock by .cargo/audit.toml.\n{said}") from None
+        print(f"::warning::Audit try {attempt} gave no report.\n{said}", flush=True)
+    raise Unfinished(f"The audit didn't finish in {TRIES} tries. Run this job again.")
+
+
+def warn_of_yanked(engine, database):
+    """Names the yanked crates, and says so when that check didn't finish.
+
+    Only cargo-audit's plain text tells whether it could read crates.io, so this is a run of its own.
+    """
+    try:
+        printed, said = cargo_audit(engine, "--color", "never", "--db", str(database))
+    except subprocess.TimeoutExpired:
+        printed, said = "", f"It was stopped after {AUDIT_SECONDS} seconds."
+    for crate, version in re.findall(r"^Crate: +(\S+)\nVersion: +(\S+)\nWarning: +yanked$", printed, re.MULTILINE):
+        print(f"::warning::{crate} {version} is yanked")
+    failed = [line for line in said.splitlines() if "couldn't" in line]
+    if failed or "Scanning" not in said:
+        why = "\n".join(failed) or said
+        print(f"::warning::The check for yanked crates didn't finish, so some may go unnamed here.\n{why}")
 
 
 def file_at(commit, path):
@@ -138,25 +159,38 @@ def main(argv=None):
     parser.add_argument("--base", default="", help="the commit this change is on top of")
     commit = parser.parse_args(argv).base
     with tempfile.TemporaryDirectory() as scratch:
-        report, database = audit(ENGINE, scratch)
+        try:
+            report, database = audit(ENGINE, scratch)
+        except Unfinished as why:
+            print(f"::error::{why}")
+            return 1
         head = vulnerable(report)
         base_engine = engine_at(commit, scratch) if head and commit else None
-        base = vulnerable(audit(base_engine, scratch, database)[0]) if base_engine else {}
+        base = {}
+        if base_engine:
+            try:
+                base = vulnerable(audit(base_engine, scratch, database)[0])
+            except Unfinished as why:
+                print(f"::warning::Couldn't audit the base, so every advisory counts.\n{why}")
+                base_engine = None
+        warn_of_yanked(ENGINE, database)
     for kind, items in report["warnings"].items():
         for item in items:
             advisory = item.get("advisory")
             about = f": {advisory['title']} (https://rustsec.org/advisories/{advisory['id']})" if advisory else ""
             print(f"::warning::{item['package']['name']} {item['package']['version']} is {kind}{about}")
-    new, known = split(head, base)
+    new, swapped, known = split(head, base)
     if known:
         print(f"Already on the base branch, and fixed there by its own pull request:\n{describe(known)}")
+    if swapped:
+        print(f"In place of another vulnerable version on the base branch, so let through:\n{describe(swapped)}")
     if new:
         what = "This change adds these RustSec advisories, or stops ignoring them."
         if not base_engine:
             what = "engine/Cargo.lock has RustSec advisories."
         print(f"::error::{what}\n{describe(new)}")
         return 1
-    print(f"RustSec audit passed: {'this change adds no advisory' if known else 'no advisories'}.")
+    print(f"RustSec audit passed: {'this change adds no advisory' if head else 'no advisories'}.")
     return 0
 
 
