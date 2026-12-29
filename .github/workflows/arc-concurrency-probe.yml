@@ -1,0 +1,56 @@
+name: arc concurrency probe
+
+on:
+  push:
+    branches: [probe/arc-concurrency-2756]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned toolchain
+        run: rustup toolchain install --no-self-update
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: arc-concurrency-probe-${{ matrix.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-${{ matrix.os }}-
+      - name: Original regression and bounded probe
+        run: |
+          set -o pipefail
+          git rev-parse HEAD | tee concurrency-revision.txt
+          set +e
+          cargo test -p ouro-arc --locked concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --nocapture 2>&1 | tee concurrency-regression.log
+          regression_status=${PIPESTATUS[0]}
+          cargo run -p ouro-arc --example concurrency_probe --locked 2>&1 | tee concurrency-probe.log
+          probe_status=${PIPESTATUS[0]}
+          set -e
+          printf 'regression_status=%s\nprobe_status=%s\n' "$regression_status" "$probe_status" | tee concurrency-status.txt
+          exit $((regression_status != 0 || probe_status != 0))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: concurrency-${{ matrix.os }}
+          path: |
+            engine/concurrency-revision.txt
+            engine/concurrency-regression.log
+            engine/concurrency-probe.log
+            engine/concurrency-status.txt
+            engine/concurrency-failure.db*
