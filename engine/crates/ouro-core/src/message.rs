@@ -486,6 +486,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     group_all_family: None,
                     pending_trim: None,
                     cut_from: None,
+                    left_out: false,
                     wait: None,
                     proactive_outbound: m.proactive_outbound,
                     removed: None,
@@ -634,6 +635,10 @@ pub struct Message {
     /// here. Never sent to a provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut_from: Option<String>,
+    /// A trim left this out of requests, but it stays saved because its turn may still go on.
+    /// Later turns leave it out too. Never sent to a provider.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub left_out: bool,
     /// Saved with a turn that failed, for the next one to tell. Never sent on provider wires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_trim: Option<PendingTrim>,
@@ -662,6 +667,7 @@ impl Message {
             group_all_family: None,
             pending_trim: None,
             cut_from: None,
+            left_out: false,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -677,6 +683,7 @@ impl Message {
             group_all_family: None,
             pending_trim: None,
             cut_from: None,
+            left_out: false,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -692,6 +699,7 @@ impl Message {
             group_all_family: None,
             pending_trim: None,
             cut_from: None,
+            left_out: false,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -707,6 +715,7 @@ impl Message {
             group_all_family: None,
             pending_trim: None,
             cut_from: None,
+            left_out: false,
             wait: None,
             proactive_outbound: false,
             removed: None,

@@ -5939,6 +5939,7 @@ fn drive(
             message.read_notes.clear();
             message.group_all_family = None;
             message.cut_from = None;
+            message.left_out = false;
             message.pending_trim = None;
             message.wait = None;
         }
