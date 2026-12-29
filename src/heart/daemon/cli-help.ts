@@ -509,7 +509,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   "connect-messages": {
     category: "System",
     description: "Let ouro-v2 agents on this Mac read its iMessage and SMS chats",
-    usage: "ouro connect-messages [--json]",
+    usage: "ouro connect-messages [--for <login>] [--json]",
     example: "ouro connect-messages",
   },
   gateway: {

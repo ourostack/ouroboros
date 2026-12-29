@@ -437,8 +437,17 @@ impl Copies {
         // Only the one that lists it, when one does.
         let keeps = |p: &Peer| input["id"].as_str().is_some_and(|id| p.keeps(id));
         let kept = state.peers.values().filter(recent).any(keeps);
+        // Only the one `read_chat` was told to read from.
+        let from = input["from"]
+            .as_str()
+            .map(|from| from.trim().to_lowercase());
+        let from = from.filter(|from| tool == For::ReadChat && !from.is_empty());
+        let meant = |p: &Peer| {
+            let name = p.note.name.to_lowercase();
+            (from.as_ref()).is_none_or(|f| *f == name || f.ends_with(&format!(" on {name}")))
+        };
         let peers = state.peers.values().filter(recent);
-        for p in peers.filter(|p| !kept || keeps(p)) {
+        for p in peers.filter(|p| (!kept || keeps(p)) && meant(p)) {
             let name = &p.note.name;
             let has = p.note.answers.as_ref();
             if has.is_some_and(|tools| !tools.iter().any(|t| t == tool.tool())) {

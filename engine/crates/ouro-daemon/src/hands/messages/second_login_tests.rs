@@ -1,0 +1,436 @@
+//! Two logins on one Mac: the agent's, and a person's that lets it read.
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use super::*;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Mutex;
+
+struct Now;
+impl Clock for Now {
+    fn now_ms(&self) -> u64 {
+        parse_iso8601_utc_ms("2026-12-22T20:16:16Z").unwrap()
+    }
+}
+
+#[derive(Debug)]
+struct Deaf;
+impl Transcriber for Deaf {
+    fn transcribe(&self, _: &Path) -> Result<String, String> {
+        Err("not in this test".into())
+    }
+}
+
+/// A folder of homes: `agent`'s and `pat`'s.
+struct Homes {
+    dir: tempfile::TempDir,
+    me: u32,
+}
+
+impl Homes {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for login in ["agent", "pat"] {
+            std::fs::create_dir_all(folder(&dir.path().join(login))).unwrap();
+        }
+        let me = dir.path().metadata().unwrap().uid();
+        Self { dir, me }
+    }
+
+    fn home(&self, login: &str) -> PathBuf {
+        self.dir.path().join(login)
+    }
+
+    /// Where pat's login puts its door. Both logins are one user here, as a test can't make two.
+    fn door(&self) -> PathBuf {
+        let name = format!("ouro-messages-{}", self.me);
+        self.dir.path().join("Shared").join(name)
+    }
+
+    /// What `imsg` in `login` is asked, which `answers` by method.
+    fn imsg(&self, login: &str, answers: Value) -> Arc<Mutex<Vec<Value>>> {
+        let listener = UnixListener::bind(socket(&self.home(login))).unwrap();
+        let asked = Arc::<Mutex<Vec<Value>>>::default();
+        let log = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let answer = &answers[request["method"].as_str().unwrap()];
+                log.lock().unwrap().push(request);
+                let _ = writeln!(stream, "{answer}");
+            }
+        });
+        asked
+    }
+
+    /// Opens pat's door to `uid`.
+    fn open_door(&self, uid: u32) {
+        let door = self.door();
+        std::fs::create_dir_all(&door).unwrap();
+        std::fs::set_permissions(&door, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(door.join("for"), self.me.to_string()).unwrap();
+        let listener = UnixListener::bind(door.join("sock")).unwrap();
+        let pat = self.home("pat");
+        std::thread::spawn(move || {
+            let id = |_: &str, _: &[&str]| Ok(format!("{uid}\n"));
+            let named = named(uid);
+            for stream in listener.incoming().flatten() {
+                let _ = door::serve(&id, &pat, &named, &stream);
+            }
+        });
+    }
+
+    /// `read_chat` for the agent.
+    fn tools(&self) -> MessagesTools {
+        MessagesTools {
+            home: self.home("agent"),
+            kvm: || None,
+            clock: Arc::new(Now),
+            copies: CopiesSlot::default(),
+            ear: Arc::new(Deaf),
+        }
+    }
+
+    fn read(&self, input: Value) -> Result<String, String> {
+        let (call, ctx) = asking(input);
+        self.tools().read(&call, &ctx, &CancelToken::new())
+    }
+}
+
+fn asking(input: Value) -> (ToolCall, ToolContext) {
+    let call = ToolCall {
+        id: "1".into(),
+        name: "read_chat".into(),
+        input,
+    };
+    let ctx = ToolContext {
+        bundle_id: "agent".into(),
+        session_id: "s".into(),
+        trust: Trust::Family,
+        approved: false,
+        subagent_depth: 0,
+        action_key: None,
+    };
+    (call, ctx)
+}
+
+fn named(uid: u32) -> door::Named {
+    door::Named {
+        login: "agent".into(),
+        uid,
+    }
+}
+
+fn chats(name: &str) -> Value {
+    json!({
+        "chats.list": {"result": {"chats": [
+            {"id": 3, "display_name": name, "participants": ["+15550142"], "last_message_at": "2026-12-22T09:16:16Z"}]}},
+        "messages.history": {"result": {"messages": [
+            {"created_at": "2026-12-22T09:16:16Z", "is_from_me": true, "text": "see you there",
+             "attachments": [{"transfer_name": "a.heic", "original_path": "/pat/a.heic"}]}]}},
+    })
+}
+
+/// What the door in pat's login answers `line`, when it is for `named` and `id` tells logins.
+fn at_door(homes: &Homes, named: &door::Named, id: Runner<'_>, line: &str) -> Value {
+    let at = homes.dir.path().join("asks");
+    let _ = std::fs::remove_file(&at);
+    let listener = UnixListener::bind(&at).unwrap();
+    let mut ours = UnixStream::connect(&at).unwrap();
+    let (theirs, _) = listener.accept().unwrap();
+    writeln!(ours, "{line}").unwrap();
+    let _ = door::serve(id, &homes.home("pat"), named, &theirs);
+    drop(theirs);
+    let mut said = String::new();
+    BufReader::new(ours).read_line(&mut said).unwrap();
+    serde_json::from_str(&said).unwrap()
+}
+
+#[test]
+fn the_named_login_can_read_and_nothing_else_reaches_imsg() {
+    let homes = Homes::new();
+    let asked = homes.imsg("pat", chats("Ski trip"));
+    let me = homes.me;
+    let id = move |_: &str, _: &[&str]| Ok(me.to_string());
+    let ask = |line: &str| at_door(&homes, &named(me), &id, line);
+
+    let long = format!(
+        r#"{{"method": "chats.list", "params": {{"limit": 5}}{}}}"#,
+        " ".repeat(5000)
+    );
+    for never in [
+        r#"{"id": 1, "method": "send", "params": {"to": "+15550142", "text": "hi"}}"#,
+        r#"{"id": 1, "method": "chats.delete", "params": {"chat_id": 3}}"#,
+        r#"{"id": 1, "method": "watch.subscribe", "params": {"chat_id": 3}}"#,
+        r#"{"id": 1, "method": "chats.list", "method": "send", "params": {"limit": 5}}"#,
+        r#"[{"id": 1, "method": "chats.list", "params": {"limit": 5}}]"#,
+        r#"{"id": 1, "method": "chats.list", "params": {"limit": 5, "send": "hi"}}"#,
+        r#"{"id": 1, "method": "chats.list"}"#,
+        r#"{"id": 1, "method": "messages.history", "params": {"chat_id": "3; send", "limit": 5, "attachments": true}}"#,
+        "send",
+        &long,
+    ] {
+        assert_eq!(ask(never)["error"]["code"], door::REFUSED, "{never}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
+
+    // Said twice, or with more around it, the read is still all that `imsg` is asked.
+    let list = ask(
+        r#"{"id": 9, "extra": "send", "method": "send", "method": "chats.list", "params": {"limit": 5}}"#,
+    );
+    assert_eq!(list["result"]["chats"][0]["id"], 3);
+    ask(
+        r#"{"method": "messages.history", "params": {"chat_id": 3, "limit": 5, "attachments": true, "end": "T"}}"#,
+    );
+    let request = |method: &str, params: Value| json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            request("chats.list", json!({"limit": 5})),
+            request(
+                "messages.history",
+                json!({"chat_id": 3, "limit": 5, "attachments": true, "end": "T"})
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_login_that_was_not_named_or_cannot_be_proved_is_refused() {
+    let homes = Homes::new();
+    let asked = homes.imsg("pat", chats("Ski trip"));
+    let me = homes.me;
+    let read = r#"{"method": "chats.list", "params": {"limit": 5}}"#;
+    let refused = |uid: u32, id: Runner<'_>| {
+        let said = at_door(&homes, &named(uid), id, read);
+        assert_eq!(said["error"]["code"], door::REFUSED, "{said}");
+    };
+    // The door is for somebody else.
+    refused(me + 1, &move |_, _| Ok((me + 1).to_string()));
+    // The name now belongs to another number, or to nobody.
+    refused(me, &move |_, _| Ok((me + 1).to_string()));
+    refused(me, &|_, _| Err("no such user".into()));
+    refused(me, &|_, _| Ok(String::new()));
+    assert!(asked.lock().unwrap().is_empty());
+
+    // The agent hears why, and what would let it in.
+    homes.open_door(me + 1);
+    let why = homes.read(json!({})).unwrap_err();
+    assert!(why.contains("only the login its person named"), "{why}");
+    assert!(why.contains("connect-messages --for "), "{why}");
+}
+
+#[test]
+fn a_person_with_their_own_login_is_read_from_it_and_named() {
+    let homes = Homes::new();
+    homes.imsg("pat", chats("Ski trip"));
+    homes.open_door(homes.me);
+    let said = homes.read(json!({"chat": "ski trip"})).unwrap();
+    let login = &offered(&homes.home("agent"), || None, 0, false)[0].login;
+    assert!(
+        said.contains(&format!("Messages of the login `{login}` on this Mac.")),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("2026-12-22T09:16:16Z {login}: see you there")),
+        "{said}"
+    );
+    assert!(said.contains("you can't open them"), "{said}");
+    // It ran out before what was asked for, and there is nowhere else.
+    assert!(said.starts_with("This may not be all"), "{said}");
+    assert!(
+        said.contains("goes back only to 2026-12-22T09:16:16Z"),
+        "{said}"
+    );
+    let files = homes.read(json!({"chat": "ski trip", "files": "all"}));
+    assert!(files.unwrap_err().contains("files stay in"));
+    let listed = homes.read(json!({"limit": 1})).unwrap();
+    assert!(
+        listed.contains(&format!("`from` \"{login} on this Mac\"")),
+        "{listed}"
+    );
+    let from = homes.read(json!({"chat": 3, "from": format!("{login} on this Mac"), "limit": 1}));
+    assert!(from.unwrap().contains("see you there"));
+}
+
+#[test]
+fn a_reader_that_cannot_answer_or_is_slow_is_passed_by_with_its_reason() {
+    let homes = Homes::new();
+    let broken = json!({"error": {"code": -1, "message": "made-up trouble"}});
+    homes.imsg("agent", json!({ "chats.list": broken }));
+    // Nobody answers at the door yet.
+    homes.open_door(homes.me);
+    let both = homes.read(json!({"chat": "ski trip"})).unwrap_err();
+    assert!(both.contains("this Mac: `imsg` refused"), "{both}");
+    assert!(both.contains(" on this Mac: the reader in"), "{both}");
+
+    homes.imsg("pat", chats("Ski trip"));
+    let next = homes.read(json!({"chat": "ski trip", "limit": 1})).unwrap();
+    assert!(next.contains("see you there"), "{next}");
+    // A number is one of the first place's own, so no other place is read by it.
+    let number = homes.read(json!({"chat": 3})).unwrap_err();
+    assert!(number.contains("made-up trouble"), "{number}");
+
+    // One that keeps sending a little never keeps the read past its time.
+    let slow = homes.dir.path().join("slow");
+    let listener = UnixListener::bind(&slow).unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            while stream.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    let tools = homes.tools();
+    let read = |input: Value, more: bool| {
+        let mut readers = tools.readers();
+        (readers[0].socket, readers[0].wait) = (slow.clone(), Duration::from_millis(300));
+        readers.truncate(if more { 2 } else { 1 });
+        let (call, ctx) = asking(input);
+        tools.read_places(readers, &call, &ctx, &CancelToken::new())
+    };
+    let why = read(json!({"chat": "ski trip"}), false).unwrap_err();
+    assert!(why.contains("it took longer than"), "{why}");
+    let next = read(json!({"chat": "ski trip", "limit": 1}), true).unwrap();
+    assert!(next.contains("see you there"), "{next}");
+}
+
+#[test]
+fn a_door_only_counts_when_its_own_login_made_it() {
+    let homes = Homes::new();
+    homes.open_door(homes.me);
+    let agent = homes.home("agent");
+    let found = || door::doors(&agent).len();
+    assert_eq!(found(), 1);
+    let door = homes.door();
+    let mode = |mode| std::fs::set_permissions(&door, std::fs::Permissions::from_mode(mode));
+    mode(0o777).unwrap();
+    assert_eq!(found(), 0, "anyone can write in it");
+    mode(0o755).unwrap();
+    std::fs::write(door.join("for"), (homes.me + 1).to_string()).unwrap();
+    assert_eq!(found(), 0, "it is for another login");
+    std::fs::write(door.join("for"), homes.me.to_string()).unwrap();
+    let as_other = door.with_file_name(format!("ouro-messages-{}", homes.me + 1));
+    std::fs::rename(&door, &as_other).unwrap();
+    assert_eq!(found(), 0, "it says it is another login's");
+    std::os::unix::fs::symlink(&as_other, &door).unwrap();
+    assert_eq!(found(), 0, "it only points at a folder");
+}
+
+#[test]
+fn letting_a_login_in_adds_a_door_beside_the_private_socket_and_leaving_it_out_removes_it() {
+    let homes = Homes::new();
+    let pat = homes.home("pat");
+    let shared = homes.dir.path().join("Shared");
+    std::fs::create_dir(&shared).unwrap();
+    let program = homes.dir.path().join("ouro-v2");
+    std::fs::write(&program, "the program").unwrap();
+    let (ran, loaded) = (Mutex::new(0), Mutex::new(Vec::<String>::new()));
+    let run = |program: &str, args: &[&str]| {
+        *ran.lock().unwrap() += 1;
+        let label = |target: &str| target.rsplit('/').next().unwrap_or_default().to_string();
+        let mut loaded = loaded.lock().unwrap();
+        match (program, args[0]) {
+            ("plutil", "-convert") => drop(std::fs::copy(args[4], args[3]).unwrap()),
+            ("launchctl", "bootstrap") => loaded.push(label(args[2]).replace(".plist", "")),
+            ("launchctl", "bootout") => loaded.retain(|l| *l != label(args[1])),
+            ("launchctl", "print")
+                if args[1].contains("bot.ouro") && !loaded.contains(&label(args[1])) =>
+            {
+                return Err("not loaded".to_string());
+            }
+            _ => {}
+        }
+        Ok("501".to_string())
+    };
+    let job = |label: &str| -> Value {
+        let plist = pat.join(format!("Library/LaunchAgents/{label}.plist"));
+        serde_json::from_slice(&std::fs::read(plist).unwrap()).unwrap()
+    };
+
+    // With nobody named, nothing is run or made.
+    assert_eq!(let_in(&run, &pat, None, &program).unwrap(), "");
+    assert_eq!(*ran.lock().unwrap(), 0);
+    assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
+
+    start(&run, &pat).unwrap();
+    let own = job(LABEL);
+    let login = named(777);
+    let_in(&run, &pat, Some(&login), &program).unwrap();
+    assert_eq!(job(LABEL), own, "the private socket stays as it was");
+    assert_eq!(own["Sockets"]["Listener"]["SockPathMode"], 0o600);
+    let door = job(door::LABEL);
+    let copy = folder(&pat).join("door");
+    assert_eq!(
+        door["ProgramArguments"],
+        json!([copy, "messages-door", "--login", "agent", "--uid", "777"])
+    );
+    let listener = &door["Sockets"]["Listener"];
+    assert_eq!(listener["SockPathMode"], 0o666);
+    assert_eq!(listener["SockPathName"], json!(homes.door().join("sock")));
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "the program");
+    let mode = |path: &Path| path.metadata().unwrap().mode() & 0o777;
+    assert_eq!((mode(&copy), mode(&homes.door())), (0o700, 0o755));
+    let made_for = std::fs::read_to_string(homes.door().join("for"));
+    assert_eq!(made_for.unwrap(), "777");
+    // Again, as an update does.
+    let_in(&run, &pat, Some(&login), &program).unwrap();
+
+    let said = let_in(&run, &pat, None, &program).unwrap();
+    assert!(said.contains("no longer can"), "{said}");
+    assert!(!homes.door().exists());
+    assert_eq!(*loaded.lock().unwrap(), [LABEL]);
+
+    // Someone else's folder in its place is never used.
+    std::fs::write(homes.door(), "").unwrap();
+    let why = let_in(&run, &pat, Some(&login), &program).unwrap_err();
+    assert!(why.contains("is in the way"), "{why}");
+}
+
+#[test]
+fn only_another_ordinary_login_can_be_named() {
+    let homes = Homes::new();
+    let me = homes.me;
+    let find = |login: &str, uid: u32| {
+        let run = move |_: &str, _: &[&str]| Ok(uid.to_string());
+        door::Named::find(&run, &homes.home("pat"), login)
+    };
+    assert_eq!(find("agent", me + 1).unwrap().uid, me + 1);
+    for never in ["", "-F", "501", "a b", "../x", "$(id)"] {
+        let why = find(never, me + 1).unwrap_err();
+        assert!(why.contains("isn't the short name"), "{why}");
+    }
+    assert!(
+        find("pat", me)
+            .unwrap_err()
+            .contains("the login you are in")
+    );
+    if me != 0 {
+        assert!(find("root", 0).unwrap_err().contains("administrator"));
+    }
+}
+
+#[test]
+fn a_login_whose_access_is_missing_says_where_to_give_it() {
+    let homes = Homes::new();
+    let closed = json!({"error": {"code": NO_DATABASE}});
+    homes.imsg("pat", json!({ "chats.list": closed }));
+    homes.open_door(homes.me);
+    let why = homes.read(json!({})).unwrap_err();
+    assert!(
+        needs_access(&why) && why.contains("'s login, says how"),
+        "{why}"
+    );
+    let several = Homes::new();
+    let twice = json!({"id": 4, "display_name": "Ski lodge", "participants": ["+15550143"]});
+    let mut answers = chats("Ski trip");
+    let list = &mut answers["chats.list"]["result"]["chats"];
+    list.as_array_mut().unwrap().push(twice);
+    several.imsg("pat", answers);
+    several.open_door(several.me);
+    let which = several.read(json!({"chat": "ski"})).unwrap_err();
+    assert!(which.contains("Give that number and `from`"), "{which}");
+}

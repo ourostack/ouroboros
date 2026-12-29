@@ -11,6 +11,11 @@ fn main() {
     }
     ouro_core::panics::end_process_on_panic();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // launchd starts this, not a person, so no command list has it.
+    #[cfg(unix)]
+    if let Some(("messages-door", rest)) = args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
+        std::process::exit(ouro_cli::messages_door(rest));
+    }
     let stdout: Box<dyn std::io::Write + Send> = Box::new(std::io::stdout());
     let out = ouro_cli::run_with(
         &args,
