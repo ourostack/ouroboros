@@ -912,7 +912,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "memory search",
         aliases: &[],
-        summary: "Search what the agent remembers as its recall_memory tool does: newest first, older entries marked, cited, secrets redacted",
+        summary: "Search what the agent remembers as its recall_memory tool does: every word newest first, then warnings and close matches, cited, secrets redacted",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -935,7 +935,7 @@ const COMMANDS: &[Command] = &[
                 "limit",
                 1,
                 ouro_arc::MAX_MEMORY_LIMIT as u64,
-                "Most memories to show, 1 to 25 (default: 10)",
+                "Most memories to show, 1 to 30 (default: 10)",
             ),
         ],
         refusals: &["agent_not_found", "bundle_unreadable", "arc_store_error"],
@@ -970,7 +970,7 @@ const COMMANDS: &[Command] = &[
                 "limit",
                 1,
                 ouro_arc::MAX_MEMORY_LIMIT as u64,
-                "Most promises to show, 1 to 25 (default: 25)",
+                "Most promises to show, 1 to 30 (default: 30)",
             ),
         ],
         refusals: &[

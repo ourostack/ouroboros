@@ -529,6 +529,7 @@ mod tests {
             friend_ids: Vec::new(),
             people: Vec::new(),
             newer_entry: None,
+            found_as: None,
         };
         assert_eq!(cite(&hit), "[obligation:o-1 status=waiting_for_merge]");
         let note = MemoryHit {

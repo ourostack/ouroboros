@@ -8,4 +8,5 @@ mod online_backup;
 #[cfg(unix)]
 mod retention;
 mod runtime;
+mod search_pile;
 mod store;
