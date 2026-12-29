@@ -401,11 +401,14 @@ describe("ouro CLI parsing", () => {
     expect(parseOuroCommand(["auth"])).toEqual({
       kind: "auth.run",
     })
-    expect(() => parseOuroCommand(["auth", "--agent", "slugger", "--provider", "not-real"])).toThrow("Unknown provider not-real")
+    expect(() => parseOuroCommand(["auth", "--agent", "slugger", "--provider", "not-real"])).toThrow("Unknown provider `not-real`")
     expect(() => parseOuroCommand(["auth", "--provider", "not-real"])).toThrow("openai-compatible-gemini")
     expect(() => parseOuroCommand(["auth", "nosuch"])).toThrow("Unknown argument `nosuch`")
     expect(() => parseOuroCommand(["auth", "--agent", "slugger", "nosuch"])).toThrow("ouro auth --help")
     expect(() => parseOuroCommand(["auth", "verify", "nosuch"])).toThrow("Unknown argument `nosuch`")
+    expect(() => parseOuroCommand(["auth", "openai-codex"])).toThrow("Use `ouro auth --provider openai-codex`.")
+    expect(() => parseOuroCommand(["auth", "verify", "minimax"])).toThrow("Use `ouro auth verify --provider minimax`.")
+    expect(() => parseOuroCommand(["auth", "--provider"])).toThrow("--provider needs a name. Use --provider azure|")
   })
 
   it("parses anthropic API-key mode auth flags and rejects them elsewhere", () => {

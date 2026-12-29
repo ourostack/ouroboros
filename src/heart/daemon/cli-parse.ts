@@ -302,8 +302,23 @@ function extractLaneFlag(args: string[]): { lane?: ProviderLane; rest: string[] 
   return { lane: value, rest }
 }
 
+const AGENT_PROVIDERS: readonly AgentProvider[] = ["azure", "anthropic", "minimax", "openai-codex", "github-copilot", "openai-compatible", "openai-compatible-gemini"]
+
 export function isAgentProvider(value: unknown): value is AgentProvider {
-  return value === "azure" || value === "anthropic" || value === "minimax" || value === "openai-codex" || value === "github-copilot" || value === "openai-compatible" || value === "openai-compatible-gemini"
+  return (AGENT_PROVIDERS as readonly unknown[]).includes(value)
+}
+
+function authProvider(value: string | undefined): AgentProvider {
+  if (isAgentProvider(value)) return value
+  const wrong = value === undefined ? "--provider needs a name." : `Unknown provider \`${value}\`.`
+  throw new Error(`${wrong} Use --provider ${AGENT_PROVIDERS.join("|")}.`)
+}
+
+function unknownAuthArgument(command: "ouro auth" | "ouro auth verify", word: string): Error {
+  const instead = isAgentProvider(word)
+    ? `Use \`${command} --provider ${word}\`.`
+    : `Use \`ouro auth --provider <name>\` to sign in, \`ouro auth verify\` to check a sign-in, or \`ouro auth --help\` for the rest.`
+  return new Error(`Unknown argument \`${word}\`. ${instead}`)
 }
 
 export function usage(): string {
@@ -1041,13 +1056,11 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
     /* v8 ignore start -- provider flag parsing: branches tested via CLI parsing tests @preserve */
     for (let i = 0; i < rest.length; i += 1) {
       if (rest[i] === "--provider") {
-        const value = rest[i + 1]
-        if (!isAgentProvider(value)) throw new Error(`Unknown provider ${value ?? "(missing)"}. Use --provider azure|anthropic|minimax|openai-codex|github-copilot|openai-compatible|openai-compatible-gemini.`)
-        provider = value
+        provider = authProvider(rest[i + 1])
         i += 1
         continue
       }
-      throw new Error(`Unknown argument \`${rest[i]}\`. Use \`ouro auth verify --help\` to see what can be typed.`)
+      throw unknownAuthArgument("ouro auth verify", rest[i])
     }
     /* v8 ignore stop */
     return {
@@ -1062,9 +1075,7 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
   let baseUrl: string | undefined
   for (let i = 0; i < rest.length; i += 1) {
     if (rest[i] === "--provider") {
-      const value = rest[i + 1]
-      if (!isAgentProvider(value)) throw new Error(`Unknown provider ${value ?? "(missing)"}. Use --provider azure|anthropic|minimax|openai-codex|github-copilot|openai-compatible|openai-compatible-gemini.`)
-      provider = value
+      provider = authProvider(rest[i + 1])
       i += 1
       continue
     }
@@ -1078,7 +1089,7 @@ function parseAuthCommand(args: string[]): OuroCliCommand {
       i += 1
       continue
     }
-    throw new Error(`Unknown argument \`${rest[i]}\`. Use \`ouro auth --help\` to see what can be typed, or \`ouro auth verify\` to check a sign-in.`)
+    throw unknownAuthArgument("ouro auth", rest[i])
   }
   if (baseUrl && provider !== "anthropic") throw new Error("--base-url is only for --provider anthropic (API-key mode).")
   if (apiKeyFile && !provider) throw new Error("--api-key-file needs --provider, which says whose key it is.")
