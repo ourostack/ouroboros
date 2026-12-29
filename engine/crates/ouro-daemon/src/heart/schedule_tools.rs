@@ -790,10 +790,16 @@ impl ScheduleTools {
     fn tune_watch(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_friend("tune_watch")?;
         let id = text(input, "id").ok_or("pass a watch `id` from list_scheduled_tasks")?;
-        let pause = match text(input, "status") {
-            Some(TASK_PAUSED) => true,
-            Some(TASK_WATCHING) => false,
-            _ => return Err("set `status` to `paused` or `watching` to resume".into()),
+        let (pause, restart) = match text(input, "status") {
+            Some(TASK_PAUSED) => (true, false),
+            Some(TASK_WATCHING) => (false, false),
+            Some("restart") => (false, true),
+            _ => {
+                return Err(
+                    "set `status` to `restart` to load a changed script, `paused`, or `watching` to resume"
+                        .into(),
+                );
+            }
         };
         let _scanning = monitors::scanning();
         let elsewhere = |on: &str| format!("Watch `{id}` belongs to {on}. Run tune_watch there.");
@@ -851,11 +857,14 @@ impl ScheduleTools {
             .jobs
             .as_deref()
             .ok_or("Run tune_watch in the daemon that keeps this watch.")?;
-        if pause != paused {
+        if restart || pause != paused {
             if pause {
                 monitors::pause(jobs, &mut task, &mut watch)?;
-            } else {
+            } else if paused {
                 monitors::resume(&mut task, &mut watch, self.clock.now_ms())?;
+            }
+            if restart {
+                monitors::restart(jobs, id, &mut watch, self.clock.now_ms())?;
             }
             monitors::save(
                 &self.store,
@@ -871,7 +880,10 @@ impl ScheduleTools {
                 hook();
             }
         }
-        let note = if pause {
+        let note = if restart {
+            monitors::stop_old_job(jobs, &watch);
+            "The command starts again by itself from the top, with the script as it is now, usually within seconds. You need no other turn or call. If the old copy printed matching lines you haven't had, they wake you first, after any wake turn running now, and the command starts after that, unless they use the last wake. The id, expiry, wakes used and prompt stay the same."
+        } else if pause {
             monitors::stop_paused_job(jobs, &watch)
                 .map_err(|e| format!("Pause saved, but the job may still be running: {e}. Retry tune_watch with status `paused`."))?;
             "No wakes until you set status `watching`. The expiry stays the same."
@@ -884,7 +896,7 @@ impl ScheduleTools {
         };
         Ok(self.scrub(&json!({
             "id": id, "status": if pause { TASK_PAUSED } else { TASK_WATCHING },
-            "changed": pause != paused, "expires": format_iso8601_utc(watch.expires_at_ms),
+            "changed": restart || pause != paused, "expires": format_iso8601_utc(watch.expires_at_ms),
             "note": note,
         })))
     }
@@ -1360,13 +1372,13 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "tune_watch",
-                "Pause or resume one watch on its own machine. Pausing stops its job and holds wakes across restarts. Resume keeps the watch's place and expiry, starting the command afresh if needed. Use list_scheduled_tasks for the id and machine.",
+                "Restart, pause or resume one watch on its own machine. After you change the script a watch runs, `restart` loads it in one call, also from the turn the watch woke: same id, expiry, wakes used and prompt, so don't set a new watch. Pausing stops its job and holds wakes across restarts. Resume keeps the watch's place and expiry, starting the command afresh if needed. Use list_scheduled_tasks for the id and machine.",
                 json!({
                     "type": "object",
                     "required": ["id", "status"],
                     "properties": {
                         "id": {"type": "string", "description": "Watch id, not the job id."},
-                        "status": {"type": "string", "enum": ["paused", "watching"], "description": "`paused` holds the watch; `watching` resumes it."}
+                        "status": {"type": "string", "enum": ["restart", "paused", "watching"], "description": "`restart` stops the watch's command and runs the same command again from the top, so it loads a changed script; lines already printed aren't lost. `paused` holds the watch; `watching` resumes it."}
                     }
                 }),
             )

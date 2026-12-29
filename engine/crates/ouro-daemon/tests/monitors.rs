@@ -2750,3 +2750,87 @@ fn pausing_a_watch_from_its_own_wake_turn_says_how_to_load_a_changed_script() {
     });
     w.call("cancel_scheduled_task", json!({"id": id}));
 }
+
+/// The daemon can stop between saving the request and stopping the old copy.
+#[test]
+fn a_restart_that_was_only_saved_still_stops_the_old_copy_and_starts_the_new_one() {
+    let w = world();
+    let Some(id) = watch_of_a_script(&w, "sleep 60") else {
+        return;
+    };
+    assert_eq!(w.next_wake(&id).0, ["READY one"]);
+    let old_job = w.job(&id).job_id;
+    w.fix_the_script();
+    let saved = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    let mut body = saved.body;
+    body["resume_job"] = json!(true);
+    body["start_again"] = json!(true);
+    w.arc()
+        .cas_update(KIND_JOB_MONITORS, &id, saved.generation, &body)
+        .unwrap();
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    let jobs = w.daemon.job_manager().unwrap();
+    assert_eq!(jobs.status(&old_job).unwrap().status, JobStatus::Killed);
+    w.wait_output(&id, "end");
+    assert_eq!(w.next_wake(&id).0, ["READY three"]);
+    // Asked for once, done once.
+    w.scheduler.tick();
+    assert_eq!(w.starts(), "old\nfixed\n");
+    w.call("cancel_scheduled_task", json!({"id": id}));
+}
+
+#[test]
+fn a_paused_watch_can_be_started_again_in_one_call() {
+    let w = world();
+    let Some(id) = watch_of_a_script(&w, "sleep 60") else {
+        return;
+    };
+    assert_eq!(w.next_wake(&id).0, ["READY one"]);
+    w.tune(&id, "paused");
+    w.fix_the_script();
+    let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+    assert!(!failed && reply["status"] == "watching", "{reply}");
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    w.wait_output(&id, "end");
+    assert_eq!(w.next_wake(&id).0, ["READY three"]);
+    assert_eq!(w.starts(), "old\nfixed\n");
+    w.call("cancel_scheduled_task", json!({"id": id}));
+}
+
+/// Each refusal says what to do, and leaves the watch as it was.
+#[test]
+fn a_watch_with_nothing_to_start_again_says_why() {
+    let w = Arc::new(world());
+    let refused = |id: &str, why: &str| {
+        let before = w.record(id);
+        let (reply, failed) = w.call("tune_watch", json!({"id": id, "status": "restart"}));
+        assert!(failed && reply.to_string().contains(why), "{reply}");
+        assert_eq!(w.record(id), before);
+    };
+    let event = json!({"title": "Build", "prompt": "Check site/build", "on_event": "^build"});
+    let (reply, failed) = w.call("schedule_task", event);
+    assert!(!failed, "{reply}");
+    refused(reply["watch_id"].as_str().unwrap(), "runs no command");
+
+    let once = json!({"wake_on": "line", "match": "^READY"});
+    let Some(last) = w.monitor("echo READY; sleep 60", once) else {
+        return;
+    };
+    w.wait_output(&last, "READY");
+    tune_in_its_own_wake(&w, &last, "restart", |_, step, sent| {
+        assert!(
+            step == 1 || sent.contains("this wake is its last"),
+            "{sent}"
+        );
+    });
+
+    let ended = w.monitor("exit 4", json!({"wake_on": "exit"})).unwrap();
+    assert!(wait_for(|| w.job(&ended).status == JobStatus::Exited));
+    refused(&ended, "the command has ended");
+
+    let short = json!({"wake_on": "exit", "expires_in_minutes": 1});
+    let expired = w.monitor("sleep 60", short).unwrap();
+    w.clock.advance(60_000);
+    refused(&expired, "it has expired");
+    w.call("cancel_scheduled_task", json!({"id": expired}));
+}
