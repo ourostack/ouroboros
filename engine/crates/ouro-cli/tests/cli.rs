@@ -2177,7 +2177,11 @@ mod first_up {
               daemon-reload) echo reload >> "$HOME/changes";;
               is-enabled) test -f "$HOME/$3.enabled";;
               is-active) test ! -f "$HOME/no-manager"; test -f "$HOME/$3.active";;
-              show) if [ "$3" = --property=LoadState ]; then echo not-found; exit; fi
+              show) test ! -f "$HOME/no-manager" || exit 1
+                if [ "$3" = --property=LoadState ]; then echo not-found; exit; fi
+                if [ "$3" = --property=ActiveState ]; then
+                  if [ -f "$HOME/state" ]; then /bin/cat "$HOME/state"
+                  elif [ -f "$HOME/$5.active" ]; then echo active; else echo inactive; fi; exit; fi
                 unit="$HOME/.config/systemd/user/$5"; test -f "$unit"; echo "$unit";;
               enable) name=${4:-$3}; echo "$name" >> "$HOME/changes"; : > "$HOME/$name.enabled"
                 if [ "$3" = --now ]; then : > "$HOME/$name.active"; fi;;
@@ -2367,6 +2371,36 @@ mod first_up {
         std::fs::rename(m.root.join("state/daemon.json"), h.join("old")).unwrap();
         assert!(m.cli("down")["data"]["systemd_unit"].is_null());
         assert!(!h.join("stopped").exists());
+    }
+
+    /// #5059: after a failure systemd waits before it starts the service again, and `down` left that
+    /// wait alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn down_ends_a_service_that_systemd_is_about_to_start_again() {
+        let m = Machine::new();
+        let h = m.home.path();
+        write(h, "offline", "");
+        m.cli("up");
+        std::fs::rename(m.root.join("state/daemon.json"), h.join("old")).unwrap();
+        for (state, ended) in [
+            ("activating", true),
+            ("deactivating", true),
+            ("failed", false),
+            ("inactive", false),
+        ] {
+            write(h, "state", state);
+            write(h, "stopped", "");
+            let down = m.cli("down");
+            let unit = &down["data"]["systemd_unit"];
+            assert_eq!(
+                unit == "ouro-v2-daemon-Ada.service",
+                ended,
+                "{state}: {down}"
+            );
+            let stopped = std::fs::read_to_string(h.join("stopped")).unwrap();
+            assert_eq!(stopped.trim(), "ouro-v2-daemon-Ada.service", "{state}");
+        }
     }
 
     #[cfg(target_os = "macos")]
