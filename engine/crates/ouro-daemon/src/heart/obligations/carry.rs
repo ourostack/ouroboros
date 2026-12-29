@@ -501,7 +501,6 @@ fn tidy(
     }
     for record in arc.list(KIND)? {
         let state: Carry = serde_json::from_value(record.body)?;
-        let Some(id) = &state.task else { continue };
         let finished = asks.iter().any(|ask| {
             ask.id == state.ask
                 && if state.step == 0 {
@@ -511,11 +510,14 @@ fn tidy(
                 }
         });
         if finished {
-            if arc.get_scheduled_task(id)?.is_some_and(|t| t.body.enabled) {
+            if let Some(id) = &state.task
+                && arc.get_scheduled_task(id)?.is_some_and(|t| t.body.enabled)
+            {
                 arc.cancel_scheduled_task(id)?;
                 changed += 1;
             }
             arc.delete_record(KIND, &record.id, record.generation)?;
+            changed += 1;
         }
     }
     Ok(changed)
@@ -535,7 +537,7 @@ impl Daemon {
                         Level::Info,
                         self.clock.now_ms(),
                     )
-                    .attr("tasks_changed", count as u64),
+                    .attr("changes", count as u64),
                 );
             }
 
@@ -830,6 +832,29 @@ mod tests {
         scan(&w.daemon).unwrap();
         let state = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
         assert_eq!(state.body["unchanged"], 0);
+    }
+
+    #[test]
+    fn closing_work_that_never_needed_a_continuation_removes_its_shared_proof() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        w.task("review-wake", "active", Some(NOW + 1_000));
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        assert!(w.arc.get_record(KIND, &stem("proof", 1)).unwrap().is_some());
+        w.arc.cancel_scheduled_task("review-wake").unwrap();
+        let ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        let mut body = ask.body;
+        body["status"] = json!("moot");
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+            .unwrap();
+        assert_eq!(scan(&w.daemon).unwrap(), 1);
+        assert!(w.arc.list(KIND).unwrap().is_empty());
+        assert!(w.wakes().is_empty());
     }
 
     #[test]
