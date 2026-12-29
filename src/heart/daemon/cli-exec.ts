@@ -3229,23 +3229,22 @@ async function executeVaultCreate(
   const progress = createHumanCommandProgress(deps, "vault create")
   let store: ReturnType<typeof storeVaultUnlockSecret> | undefined
   try {
-    const result = await runCommandProgressPhase(
+    await runCommandProgressPhase(
       progress,
       "creating vault account",
-      () => createVaultAccount("Ouro credential vault", serverUrl, email, unlockSecret),
-      (created) => created.success ? "created" : "failed",
+      async () => {
+        const result = await createVaultAccount("Ouro credential vault", serverUrl, email, unlockSecret)
+        if (!result.success) {
+          throw new Error([
+            `vault create failed for ${command.agent}: ${result.error}`,
+            "",
+            "If this vault account already exists, run:",
+            `  ouro vault unlock --agent ${command.agent}`,
+          ].join("\n"))
+        }
+      },
+      () => "created",
     )
-    if (!result.success) {
-      const message = [
-        `vault create failed for ${command.agent}: ${result.error}`,
-        "",
-        "If this vault account already exists, run:",
-        `  ouro vault unlock --agent ${command.agent}`,
-      ].join("\n")
-      progress.end()
-      deps.writeStdout(message)
-      return message
-    }
     store = await runCommandProgressPhase(
       progress,
       "saving local unlock",
