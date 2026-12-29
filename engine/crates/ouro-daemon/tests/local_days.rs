@@ -1,0 +1,219 @@
+//! Memory's days are the owner's days: what is written on Tuesday evening in Los Angeles is filed,
+//! shown and found under Tuesday, though it is Wednesday in UTC.
+
+use ouro_core::{Clock, ManualClock, Trust};
+use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+const HOUR: u64 = 3_600_000;
+/// Wednesday 10 June 2026, 01:00 in UTC: Tuesday 6pm in Los Angeles, Wednesday 10am in Tokyo.
+const TUESDAY_EVENING: u64 = 1_781_053_200_000;
+
+struct Home {
+    root: PathBuf,
+    clock: Arc<ManualClock>,
+    daemon: Daemon,
+    _dir: tempfile::TempDir,
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+impl Home {
+    /// An agent whose owner is in `zone`, at `now_ms`.
+    fn new(zone: &str, now_ms: u64) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("days-agent.ouro");
+        let agent = json!({
+            "name": "days-agent",
+            "outward": {"provider": "synthetic", "model": "synthetic-1"},
+            "inner": {"provider": "synthetic", "model": "synthetic-1"},
+        });
+        write(&root, "agent.json", &agent.to_string());
+        write(&root, "psyche/SOUL.md", "Remember.");
+        let owner = json!({"id": "friend-robin", "name": "Robin", "relationship": "creator", "trustLevel": "family"});
+        write(&root, "friends/friend-robin.json", &owner.to_string());
+        let clock = Arc::new(ManualClock::new(now_ms));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        let home = Self {
+            root,
+            clock,
+            daemon,
+            _dir: dir,
+        };
+        home.moves_to(zone);
+        home
+    }
+
+    fn moves_to(&self, zone: &str) {
+        let rhythm = json!({"schemaVersion": 1, "friendId": "friend-robin", "timeZone": zone});
+        let file = "friends/_rhythms/friend-robin.json";
+        write(&self.root, file, &rhythm.to_string());
+    }
+
+    fn tool(&self, name: &str, input: &Value) -> Value {
+        self.clock.advance(1_000);
+        let mut turn = TurnRequest::new("cli:owner", &format!("/tool {name} {input}"));
+        turn.trust = Trust::Own;
+        self.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        let sessions = self.root.join("state/sessions");
+        let saved = std::fs::read_dir(sessions).unwrap().flatten();
+        let saved = saved.map(|e| e.path()).find(|p| p.is_file()).unwrap();
+        let messages: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(saved).unwrap()).unwrap();
+        let blocks = messages.iter().flat_map(|m| m["content"].as_array());
+        let result = blocks.flatten().rfind(|b| b["type"] == "tool_result");
+        let result = result.unwrap();
+        assert_ne!(result["is_error"], true, "{result}");
+        let text = result["content"].as_str().unwrap();
+        serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+    }
+
+    fn diary(&self, day: &str) -> Option<String> {
+        let file = format!("desk/_record/diary/{day}.md");
+        std::fs::read_to_string(self.root.join(file)).ok()
+    }
+
+    /// Writes a line in the diary, and dates the file by this home's clock, as a real one is.
+    fn notes(&self, day: &str, line: &str) {
+        self.tool("desk_record_write", &json!({"text": line}));
+        let text = self.diary(day);
+        assert!(text.is_some_and(|t| t.contains(line)), "{line}: {day}");
+        let file = self.root.join(format!("desk/_record/diary/{day}.md"));
+        let now = UNIX_EPOCH + Duration::from_millis(self.clock.now_ms());
+        let file = std::fs::File::options().append(true).open(file).unwrap();
+        file.set_modified(now).unwrap();
+    }
+
+    /// The day and text of what a search finds, in its order.
+    fn finds(&self, search: &Value) -> Vec<(String, String)> {
+        let found = self.tool("recall_memory", search);
+        let hits = found["hits"].as_array().unwrap().iter();
+        let hits = hits.filter(|hit| hit["kind"] == "diary" || hit["kind"] == "notes");
+        hits.map(|hit| {
+            let said = |key: &str| hit[key].as_str().unwrap_or_default().to_string();
+            assert!(said("cite").contains(&said("when")), "{hit}");
+            (said("when"), said("snippet"))
+        })
+        .collect()
+    }
+}
+
+fn day_and(day: &str, line: &str) -> (String, String) {
+    (day.into(), line.into())
+}
+
+#[test]
+fn an_evening_line_belongs_to_that_evening() {
+    let home = Home::new("America/Los_Angeles", TUESDAY_EVENING);
+    write(
+        &home.root,
+        "desk/_record/diary/2026-05-01.md",
+        "The dentist is on 10 June.\n",
+    );
+    let line = "Pip's exam is tomorrow.";
+    home.notes("2026-06-09", line);
+    assert_eq!(home.diary("2026-06-10"), None);
+
+    // "Tomorrow" in it is Wednesday, and so is the "tomorrow" somebody asks about that evening.
+    let on = |query: &str| home.finds(&json!({"query": query, "also": ["x"]}));
+    assert!(on("10 June").contains(&day_and("2026-06-09", line)));
+    let asked = on("what is on tomorrow");
+    let dentist = day_and("2026-05-01", "The dentist is on 10 June.");
+    assert!(asked.contains(&dentist), "{asked:?}");
+
+    // Days in filters are the same days, and so is the day the other search shows.
+    let between = |since: &str, until: &str| {
+        home.finds(&json!({"query": "exam", "since": since, "until": until}))
+    };
+    assert_eq!(between("2026-06-09", "2026-06-09").len(), 1);
+    assert!(between("2026-06-10", "2026-06-10").is_empty());
+    let found = home.tool("desk_search", &json!({"query": "exam"}));
+    assert_eq!(found["matches"][0]["date"], "2026-06-09", "{found}");
+}
+
+#[test]
+fn a_note_carries_the_day_it_was_written() {
+    let home = Home::new("America/Los_Angeles", TUESDAY_EVENING);
+    let note = json!({"friend": "friend-robin", "text": "Robin plays the oboe."});
+    home.tool("friend_note_write", &note);
+    let line = day_and("2026-06-09", "- 2026-06-09: Robin plays the oboe.");
+    let oboe = json!({"query": "oboe"});
+    assert!(home.finds(&oboe).contains(&line), "{:?}", home.finds(&oboe));
+    // A day written in the note is that day, wherever its owner is now.
+    home.moves_to("Pacific/Auckland");
+    assert!(home.finds(&oboe).contains(&line), "{:?}", home.finds(&oboe));
+}
+
+#[test]
+fn an_early_line_east_of_utc_belongs_to_that_morning() {
+    // Wednesday 7am in Tokyo and 10am in Auckland, where UTC still has Tuesday.
+    for zone in ["Asia/Tokyo", "Pacific/Auckland"] {
+        let home = Home::new(zone, TUESDAY_EVENING - 3 * HOUR);
+        home.notes("2026-06-10", "Fed the hens.");
+        assert_eq!(home.diary("2026-06-09"), None);
+        let found = home.finds(&json!({"query": "hens"}));
+        assert_eq!(found, [day_and("2026-06-10", "Fed the hens.")]);
+        // Copied to another machine, a file is dated by its name.
+        let copied = "desk/_record/diary/2026-06-03.md";
+        write(&home.root, copied, "Counted the hens.\n");
+        let found = home.finds(&json!({"query": "counted hens"}));
+        assert_eq!(found[0], day_and("2026-06-03", "Counted the hens."));
+    }
+}
+
+#[test]
+fn what_was_filed_under_the_utc_day_stays_there_and_is_found() {
+    let home = Home::new("America/Los_Angeles", TUESDAY_EVENING);
+    let old = "- Lent Odile the ladder.\n";
+    let file = "desk/_record/diary/2026-06-10.md";
+    write(&home.root, file, old);
+    home.notes("2026-06-09", "Odile rang.");
+    assert_eq!(home.diary("2026-06-10").as_deref(), Some(old));
+    let found = home.finds(&json!({"query": "Odile"}));
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.contains(&day_and("2026-06-10", "- Lent Odile the ladder.")));
+    assert!(found.contains(&day_and("2026-06-09", "Odile rang.")));
+    // Wednesday's own lines go after it, in the same file.
+    home.clock.advance(12 * HOUR);
+    home.notes("2026-06-10", "Odile brought it back.");
+    assert!(home.diary("2026-06-10").unwrap().starts_with(old));
+}
+
+#[test]
+fn an_owner_who_travels_leaves_every_day_where_it_was() {
+    // Wednesday morning in Tokyo, Tuesday evening in Los Angeles, then Wednesday there.
+    let home = Home::new("Asia/Tokyo", TUESDAY_EVENING);
+    home.notes("2026-06-10", "Packed the kite in Tokyo.");
+    home.clock.advance(HOUR);
+    home.moves_to("America/Los_Angeles");
+    home.notes("2026-06-09", "Landed with the kite.");
+    home.clock.advance(14 * HOUR);
+    home.notes("2026-06-10", "Flew the kite.");
+    let wednesday = home.diary("2026-06-10").unwrap();
+    let at = |line: &str| wednesday.find(line).unwrap();
+    assert!(at("Packed the kite in Tokyo.") < at("Flew the kite."));
+
+    let days = |home: &Home| {
+        let found = home.finds(&json!({"query": "kite"}));
+        let mut days: Vec<_> = found.into_iter().filter(|(_, s)| s.contains("kite")).collect();
+        days.sort();
+        days
+    };
+    let there = days(&home);
+    assert_eq!(there.len(), 3, "{there:?}");
+    assert_eq!(there[0], day_and("2026-06-09", "Landed with the kite."));
+    assert!(there[1..].iter().all(|(day, _)| day == "2026-06-10"));
+    for zone in ["Pacific/Auckland", "Europe/London", "Asia/Tokyo"] {
+        home.moves_to(zone);
+        assert_eq!(days(&home), there, "{zone}");
+    }
+}
