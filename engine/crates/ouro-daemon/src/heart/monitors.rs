@@ -997,6 +997,7 @@ pub(crate) fn watch_look(
         paused_from: None,
         resume_job: false,
         done: false,
+        running_since_ms: None,
     };
     carry_on::wakes(job, format!("scheduled:{id}"));
     let keep = || {
