@@ -14,6 +14,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_i
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -579,12 +580,12 @@ fn shown(table: &str) -> String {
 /// The tables with rows that [`shown`] leaves out. A query gets a view of each.
 const PARTLY_SHOWN: [&str; 2] = ["arc_records", "runtime_blobs"];
 
-/// `sql` with `main.arc_records` as plain `arc_records`, and so for each of [`PARTLY_SHOWN`],
-/// however its names are quoted, spaced or commented.
-fn unqualified(sql: &str) -> String {
-    let mut plain = String::with_capacity(sql.len());
+/// `sql` with `main.arc_records` as `temp.arc_records`, its view, and so for each of
+/// [`PARTLY_SHOWN`], however its names are quoted, spaced or commented.
+fn read_views(sql: &str) -> String {
+    let mut read = String::with_capacity(sql.len());
     let mut copied = 0;
-    let mut before: [(usize, String); 2] = Default::default();
+    let mut before: [(Range<usize>, String); 2] = Default::default();
     let mut at = 0;
     while let Some(first) = sql[at..].chars().next() {
         let rest = &sql[at..];
@@ -593,32 +594,45 @@ fn unqualified(sql: &str) -> String {
             found.map_or(rest.len(), |found| from + found + end.len())
         };
         let start = at;
+        // SQLite takes a byte order mark that starts a word for a space.
+        let gap = first.is_whitespace() || first == '\u{feff}';
+        let comment = rest.starts_with("--") || rest.starts_with("/*");
         at += match first {
-            _ if rest.starts_with("--") => until("\n", 2),
-            _ if rest.starts_with("/*") => until("*/", 2),
-            '\'' | '"' | '`' => until(first.encode_utf8(&mut [0; 4]), 1),
+            _ if gap => first.len_utf8(),
+            '-' if comment => until("\n", 2),
+            '/' if comment => until("*/", 2),
+            '\'' | '"' | '`' => {
+                let quote = first.encode_utf8(&mut [0; 4]).to_owned();
+                let mut end = until(&quote, 1);
+                // A quote written twice is part of the word.
+                while rest[end..].starts_with(&quote) {
+                    end = until(&quote, end + 1);
+                }
+                end
+            }
             '[' => until("]", 1),
             _ if in_name(first) => rest.find(|c| !in_name(c)).unwrap_or(rest.len()),
             _ => first.len_utf8(),
         };
-        if first.is_whitespace() || rest.starts_with("--") || rest.starts_with("/*") {
+        if gap || comment {
             continue;
         }
         let word = sql[start..at].trim_matches(|c| "'\"`[]".contains(c));
         let word = word.to_ascii_lowercase();
         let [(main, schema), (_, dot)] = &before;
         if schema == "main" && dot == "." && PARTLY_SHOWN.contains(&&*word) {
-            plain.push_str(&sql[copied..*main]);
-            copied = start;
+            read.push_str(&sql[copied..main.start]);
+            read.push_str("\"temp\"");
+            copied = main.end;
         }
         before.rotate_left(1);
-        before[1] = (start, word);
+        before[1] = (start..at, word);
     }
-    plain + &sql[copied..]
+    read + &sql[copied..]
 }
 
 fn in_name(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '$') || !c.is_ascii()
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '$') || !c.is_ascii()
 }
 
 /// For one query: each table, as the query writes it, with the names it was given and their SQL.
@@ -643,7 +657,7 @@ fn execute_by_name(
         .collect();
     let mut given = Given::new();
     let mut read_as = BTreeMap::new();
-    let unqualified = unqualified(sql);
+    let read_views = read_views(sql);
     let mut sql = sql;
     let pragma = |sql: &str| {
         sql.get(..6)
@@ -653,7 +667,7 @@ fn execute_by_name(
         for table in PARTLY_SHOWN.into_iter().filter(|t| words.contains(*t)) {
             tables.insert(table.into(), table);
             given.insert(table.into(), BTreeMap::new());
-            sql = &unqualified;
+            sql = &read_views;
         }
         name_tables(conn, &given, &tables)?;
     }
