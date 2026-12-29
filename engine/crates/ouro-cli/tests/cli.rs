@@ -198,16 +198,56 @@ fn status_process(root: &Path, json: bool) -> (i32, String) {
     if json {
         cmd.arg("--json");
     }
-    let start = std::time::Instant::now();
-    let out = cmd.output().unwrap();
-    let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-    // Allow a slow CI process launch, but never one SQLite busy timeout (5 s).
+    status_process_samples(|| {
+        let start = Instant::now();
+        let out = cmd.output().unwrap();
+        let elapsed = start.elapsed();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        (elapsed, (out.status.code().unwrap(), text))
+    })
+}
+
+fn status_process_samples(mut launch: impl FnMut() -> (Duration, (i32, String))) -> (i32, String) {
+    let (mut fastest, reply) = launch();
+    // #5119, 2026-12-29: at most three launches filter a measured 4.47 s
+    // scheduling outlier; a repeatable SQLite busy timeout (5 s) must still fail.
+    for _ in 1..3 {
+        if fastest.as_secs() < 4 {
+            break;
+        }
+        fastest = fastest.min(launch().0);
+    }
+    assert!(fastest.as_secs() < 4, "{fastest:?}: {}", reply.1);
+    reply
+}
+
+#[test]
+fn status_launch_jitter_does_not_hide_the_first_reply_or_a_sqlite_wait() {
+    let mut calls = 0;
+    let reply = status_process_samples(|| {
+        calls += 1;
+        if calls == 1 {
+            (
+                Duration::from_millis(4470),
+                (EXIT_REFUSED, "original response".into()),
+            )
+        } else {
+            let elapsed = if calls == 2 {
+                Duration::from_millis(4470)
+            } else {
+                Duration::from_secs(3)
+            };
+            (elapsed, (EXIT_DONE, "later response".into()))
+        }
+    });
+    assert_eq!(calls, 3);
+    assert_eq!(reply, (EXIT_REFUSED, "original response".into()));
     assert!(
-        start.elapsed().as_secs() < 4,
-        "{:?}: {text}",
-        start.elapsed()
+        std::panic::catch_unwind(|| {
+            status_process_samples(|| (Duration::from_secs(5), (EXIT_DONE, "locked".into())))
+        })
+        .is_err()
     );
-    (out.status.code().unwrap(), text)
 }
 
 #[test]
@@ -271,7 +311,21 @@ fn status_is_starting_while_preparing_the_desk() {
 }
 
 #[test]
+#[ignore = "subprocess fixture holding the real startup lock until its parent closes stdin"]
+fn status_startup_lock_fixture() {
+    use std::io::BufRead;
+
+    let mut input = std::io::stdin().lock();
+    let mut root = String::new();
+    input.read_line(&mut root).unwrap();
+    let _starting = ouro_daemon::control_api::Startup::begin(Path::new(root.trim_end())).unwrap();
+    input.read_line(&mut String::new()).unwrap();
+}
+
+#[test]
 fn status_during_startup_uses_the_live_startup_lock_not_a_leftover_file() {
+    use std::io::Write;
+
     struct Startup(std::process::Child);
     impl Drop for Startup {
         fn drop(&mut self) {
@@ -297,23 +351,35 @@ fn status_during_startup_uses_the_live_startup_lock_not_a_leftover_file() {
                 "token": "test", "agent": "synthetic", "started_at_ms": 1})
         .to_string(),
     );
-    // Hold a real synthetic startup before the control API can answer.
+    // Hold the real startup guard without a separate SQLite-open budget expiring underneath it.
     let mut startup = Startup(
-        Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
-            .args(["up", "--foreground", "--synthetic", "--bundle"])
-            .arg(&root)
-            .env("HOME", dir.path())
-            .env("USERPROFILE", dir.path())
-            .stdin(Stdio::null())
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::status_startup_lock_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdin(Stdio::piped())
             .spawn()
             .unwrap(),
     );
+    writeln!(startup.0.stdin.as_mut().unwrap(), "{}", root.display()).unwrap();
     let start = std::time::Instant::now();
     while !root.join("state/daemon.starting.owner").exists() {
         assert!(startup.0.try_wait().unwrap().is_none());
-        assert!(start.elapsed().as_secs() < 4);
+        // #5119: healthy process startup gets ten seconds, not the status lock-wait guard.
+        assert!(start.elapsed().as_secs() < 10);
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let owner = std::fs::read(root.join("state/daemon.starting.owner")).unwrap();
+    // #5119: exceed the accepted 4.47 s + 4.47 s + 3 s sampling case without expiring startup.
+    std::thread::sleep(Duration::from_secs(12));
+    assert!(startup.0.try_wait().unwrap().is_none());
+    assert_eq!(
+        std::fs::read(root.join("state/daemon.starting.owner")).unwrap(),
+        owner
+    );
     let (exit, text) = status_process(&root, false);
     assert_eq!(exit, EXIT_DONE, "{text}");
     assert!(text.contains("daemon is starting"), "{text}");
