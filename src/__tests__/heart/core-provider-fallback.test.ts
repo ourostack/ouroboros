@@ -480,6 +480,39 @@ describe("automatic provider fallback within a turn", () => {
     expect(mockOpenAICreate).not.toHaveBeenCalled()
   })
 
+  const minimaxFirst = (providerFallback?: Array<typeof OPUS>) => vi.mocked(identity.loadAgentConfig).mockReturnValue({
+    name: "testagent", humanFacing: MINIMAX, agentFacing: MINIMAX, ...(providerFallback ? { providerFallback } : {}),
+  } as any)
+  const minimaxSends = (...chunks: unknown[]) => mockOpenAICreate.mockImplementation(async () => (async function* () { yield* chunks })())
+
+  it("answers on Claude when MiniMax says in base_resp that its balance is spent", async () => {
+    minimaxFirst([OPUS])
+    minimaxSends({ base_resp: { status_code: 1008, status_msg: "insufficient balance" } })
+    mockAnthropicCreate.mockResolvedValue(anthropicStream("answered by the backup"))
+
+    const { result, callbacks } = await runTurn()
+    expect(result.outcome).not.toBe("errored")
+    expect(callbacks.text.join("")).toContain("answered by the backup")
+    expect(mockOpenAICreate).toHaveBeenCalledTimes(1)
+    expect(notices).toHaveLength(1)
+    expect(notices[0].text).toContain("out of credit")
+  })
+
+  it("answers on Claude when MiniMax keeps sending nothing, and says so when there is no backup", async () => {
+    vi.useFakeTimers()
+    minimaxFirst([OPUS])
+    minimaxSends()
+    mockAnthropicCreate.mockResolvedValue(anthropicStream("answered by the backup"))
+    expect((await runTurnWithTimers()).callbacks.text.join("")).toContain("answered by the backup")
+
+    const core = await import("../../heart/core")
+    core.resetProviderRuntime()
+    minimaxFirst()
+    const alone = await runTurnWithTimers()
+    expect(alone.result.outcome).toBe("errored")
+    expect(alone.callbacks.errors.at(-1)).toEqual({ message: "the model's reply had nothing in it", severity: "terminal" })
+  })
+
   it("starts on the backup while the primary cools down, and moves back by itself when it recovers", async () => {
     vi.useFakeTimers({ toFake: ["Date"] })
     vi.setSystemTime(new Date("2026-11-15T12:00:00.000Z"))
