@@ -1190,10 +1190,11 @@ impl ToolExecutor for ScheduleTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "hand_off",
-                "Move a long job out of this chat so you can keep answering here. It runs on its own with your tools and this turn's trust, and survives a restart. You are woken once each when it ends, asks something or goes quiet, with the person's words and where to answer, so never wait for it. For a part you need before you reply, use a sub-agent instead. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on; `ask` is for inside a job that can't go on without an answer. `cancel_scheduled_task` stops one.",
+                "Move a job out of this chat so you can keep answering here. It runs on its own with your tools and this turn's trust, and survives a restart. You are woken once each when it ends, asks something or goes quiet, with the person's words and where to answer, so never wait for it. For a part you need before you reply, use a sub-agent instead if you have one. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on; `ask` is for inside a job that can't go on without an answer. `cancel_scheduled_task` stops one.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1209,7 +1210,8 @@ impl ToolExecutor for ScheduleTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
                 "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
@@ -1234,7 +1236,8 @@ impl ToolExecutor for ScheduleTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "cancel_scheduled_task",
                 "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
@@ -1246,7 +1249,8 @@ impl ToolExecutor for ScheduleTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "tune_habit",
                 "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause and resume it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
@@ -1262,7 +1266,8 @@ impl ToolExecutor for ScheduleTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "run_habit_now",
                 "Run one habit (the stem of `habits/<id>.md`) now as its own turn, record a receipt in `habit_receipts` and return it.",
@@ -1274,7 +1279,8 @@ impl ToolExecutor for ScheduleTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
         ]
     }
 

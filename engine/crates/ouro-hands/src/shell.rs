@@ -426,7 +426,8 @@ impl ToolExecutor for ShellTools {
                 "Stop a background shell job and its process group. Returns the job and its recent log tail.",
                 id,
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .in_chat(),
         ]
     }
 
