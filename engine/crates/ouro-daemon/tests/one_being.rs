@@ -1077,6 +1077,27 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
     );
     assert!(!seen.contains("- on trips/boat"), "{seen}");
 
+    // Once somebody stops its job, the row says that its watch isn't looking.
+    let job = ouro_arc::NewJob {
+        job_id: "crew-job".into(),
+        pid: 1,
+        pgid: None,
+        start_time_ns: 1,
+        command: "wait".into(),
+        sandbox_profile: String::new(),
+        log_path: String::new(),
+    };
+    arc.register_job(&job).unwrap();
+    arc.set_job_status("crew-job", 1, ouro_arc::JobStatus::Killed, None)
+        .unwrap();
+    let seen = board();
+    assert!(
+        seen.lines()
+            .any(|line| line.contains("trips/boat#tell: pending")
+                && line.contains("watch crew (not looking)")),
+        "{seen}"
+    );
+
     // A step on another card goes by that card, whichever of the two is paused.
     let table = "## Steps\n| Step | Depends on | Repo | State | Evidence |\n\
                  |---|---|---|---|---|\n| hire | - | - | pending | - |\n";
@@ -1124,6 +1145,56 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
     let seen = board();
     assert!(seen.contains("paused; nobody linked: #1 hire;"), "{seen}");
     assert!(seen.contains("0 done, paused: #1 hire;"), "{seen}");
+}
+
+#[test]
+fn a_standing_watch_for_a_paused_card_is_not_said_to_name_none() {
+    for (prompt, names_one) in [
+        ("Call Sam\nPromise-Step: boat#1", true),
+        ("Call Sam about trips/boat", true),
+        ("Call Sam", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let clock = Arc::new(ManualClock::new(T1430));
+        let d = Daemon::open(&root).unwrap().with_clock(clock);
+        let arc = d.arc_store().unwrap();
+        for (card, status) in [("boat", "paused"), ("ferry", "processing")] {
+            write(
+                &root,
+                &format!("desk/trips/{card}/task.md"),
+                &format!(
+                    "---\nstatus: {status}\n---\n## Steps\n\
+                     | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+                     | tell | - | - | pending | - |\n"
+                ),
+            );
+        }
+        let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
+            "words":"tell Sam", "keptBy":"trips/boat", "steps":[{"step":"tell"}]});
+        arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
+            .unwrap();
+        let watch = json!({"id":"crew", "title":"Crew", "prompt":prompt, "schedule":"once",
+            "status":ouro_arc::TASK_WATCHING, "enabled":true, "one_shot":true});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &watch)
+            .unwrap();
+        let monitor = json!({"job_id":"", "command":"", "cwd":"/", "wake_on":"event",
+            "pattern":"^crew", "expires_at_ms":T1430 + 60 * MIN, "max_wakes":3});
+        arc.put_record(ouro_arc::KIND_JOB_MONITORS, "crew", &monitor)
+            .unwrap();
+        let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+        assert!(seen.contains("trips/ferry"), "{prompt}: {seen}");
+        assert_eq!(
+            seen.contains("name no card and may cover some"),
+            !names_one,
+            "{prompt}: {seen}"
+        );
+        assert_eq!(
+            seen.contains("- watch \"Call Sam"),
+            names_one,
+            "{prompt}: {seen}"
+        );
+    }
 }
 
 /// On 2026-12-27, 13 of one agent's 30 open promises had a part whose wait was already over. Each
@@ -1642,7 +1713,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
     );
     assert!(seen.contains(&line), "{seen}");
 
-    // The script is watched, and the pictures still wait on nobody.
+    // The next scan starts the script's lost job again. The pictures still wait on nobody.
     watch(
         "w-1",
         "The script session ended. Read card site/film.",
@@ -1657,7 +1728,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
     );
     let seen = board(Trust::Family);
     for line in [
-        "- on site/film (\"The script session ended. Read card site/film.\" wakes me; ended, and no watch or task names them: look 2h ago, without a word)",
+        "- on site/film (\"The script session ended. Read card site/film.\": not looking: job gone, which the next scan deals with; no scan recorded; ended, and no watch or task names them: look 2h ago, without a word)",
         "- on site/launch (\"Ring the venue\" wakes me in 3h; ended, and no watch or task names them: posters 2h ago, without a word)",
     ] {
         assert!(seen.contains(line), "{seen}");
@@ -1803,7 +1874,7 @@ fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
         "enabled": true, "one_shot": true, "status": ouro_arc::TASK_WATCHING});
     arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "back", &watch)
         .unwrap();
-    let monitor = json!({"job_id": "print", "command": "wait", "cwd": "/", "wake_on": "exit",
+    let monitor = json!({"job_id": "", "command": "", "cwd": "/", "wake_on": "event",
         "expires_at_ms": T1430 + MIN, "max_wakes": 1});
     arc.put_record(ouro_arc::KIND_JOB_MONITORS, "back", &monitor)
         .unwrap();

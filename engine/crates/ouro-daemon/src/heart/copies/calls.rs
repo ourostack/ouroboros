@@ -196,6 +196,7 @@ pub struct Watch {
     home: String,
     /// That machine's build is known to read a cancel left in the notes.
     reads_cancels: bool,
+    pub(crate) observation: monitors::Observation,
     /// Whether the watch is known to be that machine's.
     known: bool,
     /// It is up, but its build takes no call to end a watch.
@@ -228,6 +229,10 @@ impl Watch {
             waking: up && watched.is_none_or(|w| w.expires_at_ms.is_none()),
             home: peer.note.machine.clone(),
             reads_cancels: peer.note.takes_cancels,
+            observation: watched
+                .filter(|_| up)
+                .map(|w| w.observation)
+                .unwrap_or_default(),
             known: true,
             too_old: up && !takes,
             machine: (up && takes).then(|| peer.note.machine.clone()),
@@ -842,6 +847,7 @@ impl Copies {
                 waking: false,
                 home: machine.into(),
                 reads_cancels: false,
+                observation: Default::default(),
                 known: true,
                 too_old: false,
                 machine: None,
