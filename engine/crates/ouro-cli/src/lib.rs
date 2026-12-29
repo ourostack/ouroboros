@@ -5519,7 +5519,7 @@ fn execute_for_bundle(
                 Ok((surfaces, since, dropped)) => {
                     let unused = surfaces.iter().filter(|u| u.calls == 0).count();
                     let failing = surfaces.iter().filter(|u| u.errors > 0).count();
-                    let text = format!(
+                    let mut text = format!(
                         "ax usage {agent}: {} surface(s) over {days} day(s), counted since {}; {unused} unused, {failing} with errors",
                         surfaces.len(),
                         since.as_deref().unwrap_or("never")
@@ -5535,6 +5535,22 @@ fn execute_for_bundle(
                         holds: Some(true),
                         how: "read the usage ledger in state/ouro.db and joined it with the declared tools and commands".into(),
                     };
+                    for used in &dropped {
+                        text.push_str(&format!(
+                            "\ndropped requests to {}: {} input, {} output, {} cache read and {} cache write tokens",
+                            used.model,
+                            used.input_tokens,
+                            used.output_tokens,
+                            used.cache_read_tokens,
+                            used.cache_write_tokens
+                        ));
+                        if used.requests_not_fully_counted > 0 {
+                            text.push_str(&format!(
+                                "; {} not fully counted",
+                                used.requests_not_fully_counted
+                            ));
+                        }
+                    }
                     out.data = Some(json!({
                         "days": days,
                         "since": since,

@@ -1,14 +1,15 @@
 //! A chat's request that hears nothing back is asked once more beside itself, and the first of
-//! the two to answer is the answer. The first request goes as it would alone, its retries
-//! included: a second one can only bring the answer sooner.
+//! the two to answer is the answer: from its first words on, the other is dropped. The first
+//! request goes as it would alone, its retries included. If it ends before either has answered, the
+//! turn gets what it came to, unless it failed for good while the second was still at work.
 
-use crate::retry::{RetryingExecutor, Tries, is_retryable};
+use crate::retry::{RetryingExecutor, Tries};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelRequest, ModelStream, Usage,
 };
 use std::sync::{Arc, mpsc};
-use std::thread::{Scope, ScopedJoinHandle};
+use std::thread::{Builder, Scope, ScopedJoinHandle};
 use std::time::Duration;
 
 // 30 s: Ari chose it in #4823 (2026-12-28), so that a chat needn't wait out a silent request's
@@ -21,21 +22,21 @@ const LOOK_EVERY: Duration = Duration::from_millis(10);
 type Reply = (usize, Option<Result<ModelEvent, ModelError>>);
 type Out = mpsc::Sender<Result<ModelEvent, ModelError>>;
 
-/// What a request left when it ended.
-struct Spent {
-    usage: Usage,
-    /// Whether `usage` is all it used.
-    complete: bool,
+/// How a request ended.
+#[derive(Default)]
+struct Ended {
     failed: bool,
+    /// Whether the response said all it used and came to its end.
+    complete: bool,
 }
 
 struct Asked<'scope> {
     cancel: CancelToken,
     tries: Arc<Tries>,
-    worker: ScopedJoinHandle<'scope, Spent>,
+    worker: ScopedJoinHandle<'scope, Ended>,
     /// What came before any of the answer did, such as thinking.
     held: Vec<ModelEvent>,
-    /// How it ended when it did so without an answer.
+    /// How it ended when it did so before it was picked.
     ended: Option<Result<(), ModelError>>,
 }
 
@@ -44,42 +45,65 @@ struct Race {
     request: ModelRequest,
     session: String,
     cancel: CancelToken,
+    threads: Threads,
 }
+
+/// Makes the thread for the race, or for one of its requests.
+type Threads = fn(name: &str) -> Builder;
 
 pub(crate) fn start(
     model: &RetryingExecutor,
     request: &ModelRequest,
     cancel: &CancelToken,
 ) -> Result<ModelStream, ModelError> {
+    start_on(model, request, cancel, |name| {
+        Builder::new().name(name.into())
+    })
+}
+
+fn start_on(
+    model: &RetryingExecutor,
+    request: &ModelRequest,
+    cancel: &CancelToken,
+    threads: Threads,
+) -> Result<ModelStream, ModelError> {
     let mut request = request.clone();
     let session = request.silent_chat.take().unwrap_or_default();
-    let cancel = cancel.child();
-    let race = Race {
+    let race = Arc::new(Race {
         model: model.clone(),
         request,
         session,
-        cancel: cancel.clone(),
-    };
+        cancel: cancel.child(),
+        threads,
+    });
     let (out, received) = mpsc::channel();
+    let running = Arc::clone(&race);
     // It outlives the turn while a dropped request's read is still blocked.
-    std::thread::Builder::new()
-        .name("ouro-chat-race".into())
-        .spawn(move || race.run(out))
-        .map_err(|error| {
-            ModelError::Unavailable(format!("could not start chat request: {error}"))
-        })?;
-    Ok(Box::new(Answer {
-        received,
-        cancel,
-        ended: false,
-    }))
+    match threads("ouro-chat-race").spawn(move || running.run(out)) {
+        Ok(_) => Ok(Box::new(Answer {
+            received,
+            cancel: race.cancel.clone(),
+            ended: false,
+        })),
+        Err(error) => {
+            race.no_thread(&error);
+            race.model.stream(&race.request, cancel, Arc::default())
+        }
+    }
 }
 
 impl Race {
-    fn run(self, out: Out) {
+    fn run(&self, out: Out) {
         std::thread::scope(|scope| {
             let (replies, incoming) = mpsc::channel();
-            let mut asked = Vec::new();
+            let first = match self.ask(scope, 0, &replies) {
+                Ok(first) => first,
+                Err(error) => {
+                    self.no_thread(&error);
+                    return self.alone(&out);
+                }
+            };
+            let mut asked = vec![first];
             let winner = self.first_answer(scope, &replies, &incoming, &mut asked, &out);
             if let Some(winner) = winner {
                 for (id, request) in asked.iter().enumerate() {
@@ -96,17 +120,34 @@ impl Race {
             }
             let twice = asked.len() > 1;
             for (id, request) in asked.into_iter().enumerate() {
-                let Ok(spent) = request.worker.join() else {
+                let Ok(ended) = request.worker.join() else {
                     continue;
                 };
-                let known = spent.usage != Usage::default();
-                if twice
-                    && winner != Some(id)
-                    && (known || !spent.failed || request.tries.out_since().is_some())
-                {
-                    self.dropped(id, &spent);
+                if twice && winner != Some(id) {
+                    self.dropped(id, &request.cancel, &ended);
                 }
             }
+        });
+    }
+
+    /// The request on this thread, when it can't have one of its own.
+    fn alone(&self, out: &Out) {
+        match self
+            .model
+            .stream(&self.request, &self.cancel, Arc::default())
+        {
+            Ok(stream) => stream.for_each(|event| {
+                let _ = out.send(event);
+            }),
+            Err(error) => {
+                let _ = out.send(Err(error));
+            }
+        }
+    }
+
+    fn no_thread(&self, error: &std::io::Error) {
+        self.report("silent_chat_attempt_error", Level::Error, |event| {
+            event.attr("error", format!("no thread: {error}"))
         });
     }
 
@@ -115,17 +156,13 @@ impl Race {
         scope: &'scope Scope<'scope, 'env>,
         id: usize,
         replies: &mpsc::Sender<Reply>,
-    ) -> Asked<'scope> {
+    ) -> std::io::Result<Asked<'scope>> {
         let cancel = self.cancel.child();
         let tries = Arc::new(Tries::default());
         let worker = {
             let (cancel, tries, replies) = (cancel.clone(), Arc::clone(&tries), replies.clone());
-            scope.spawn(move || {
-                let mut spent = Spent {
-                    usage: Usage::default(),
-                    complete: false,
-                    failed: false,
-                };
+            let work = move || {
+                let mut ended = Ended::default();
                 let ran = ouro_core::panics::catch(|| {
                     let stream = match self.model.stream(&self.request, &cancel, tries) {
                         Ok(stream) => stream,
@@ -135,22 +172,24 @@ impl Race {
                     for event in stream {
                         match &event {
                             Ok(ModelEvent::Usage(usage)) => {
-                                spent.usage.add(usage);
+                                cancel.model_worked(*usage);
                                 reported = true;
                             }
-                            Ok(ModelEvent::Stop(_)) => stopped = true,
-                            Ok(_) => {}
-                            Err(_) => spent.failed = true,
+                            Ok(event) => {
+                                cancel.model_worked(Usage::default());
+                                stopped |= matches!(event, ModelEvent::Stop(_));
+                            }
+                            Err(_) => ended.failed = true,
                         }
                         let _ = replies.send((id, Some(event)));
-                        if spent.failed {
+                        if ended.failed {
                             break;
                         }
                     }
-                    spent.complete = reported && stopped && !spent.failed;
+                    ended.complete = reported && stopped && !ended.failed;
                 });
                 if let Err(error) = ran {
-                    spent.failed = true;
+                    ended.failed = true;
                     self.report("silent_chat_attempt_error", Level::Error, |event| {
                         event.attr("error", error)
                     });
@@ -158,20 +197,21 @@ impl Race {
                     let _ = replies.send((id, Some(Err(error))));
                 }
                 let _ = replies.send((id, None));
-                spent
-            })
+                ended
+            };
+            (self.threads)("ouro-chat-request").spawn_scoped(scope, work)?
         };
-        Asked {
+        Ok(Asked {
             cancel,
             tries,
             worker,
             held: Vec::new(),
             ended: None,
-        }
+        })
     }
 
-    /// Asks, asks a second time after a silence, and waits for one of the two to answer. When
-    /// neither does, the turn gets what the first came to. `None` once the turn is cancelled.
+    /// Which request's response the turn gets, asking a second time after a silence. `None` once
+    /// the turn is cancelled.
     fn first_answer<'scope, 'env>(
         &'env self,
         scope: &'scope Scope<'scope, 'env>,
@@ -182,7 +222,7 @@ impl Race {
     ) -> Option<usize> {
         let mut beats = self.cancel.beats();
         let mut heard = 0;
-        asked.push(self.ask(scope, 0, replies));
+        let mut again = true;
         loop {
             if self.cancel.is_cancelled() {
                 let _ = out.send(Err(ModelError::Cancelled));
@@ -191,7 +231,8 @@ impl Race {
             let now = self.model.now_ms();
             let reply = incoming.recv_timeout(LOOK_EVERY);
             let beaten = self.cancel.beats();
-            if reply.is_ok() || beaten != beats {
+            // A request's end says nothing about the other one.
+            if matches!(reply, Ok((_, Some(Ok(_))))) || beaten != beats {
                 (beats, heard) = (beaten, now);
             }
             if let Ok((id, event)) = reply {
@@ -210,29 +251,26 @@ impl Race {
                     }
                 }
             }
-            // One that waits to try again is not silent: the provider answered it.
-            let silent = asked[0]
-                .tries
-                .out_since()
-                .is_some_and(|since| now.saturating_sub(since.max(heard)) >= SILENT_MS);
-            let over = match &asked[0].ended {
-                None => {
-                    if silent && asked.len() == 1 {
-                        self.report("silent_chat_second_attempt", Level::Info, |event| event);
-                        asked.push(self.ask(scope, 1, replies));
-                    }
-                    false
-                }
-                // Asking again doesn't fix it, so the turn deals with it, as it does alone.
-                Some(Err(error)) if !is_retryable(error) => true,
-                // The second may still answer, but a silent one isn't waited for.
-                Some(_) => {
-                    asked.iter().all(|request| request.ended.is_some())
-                        || now.saturating_sub(heard) >= SILENT_MS
-                }
+            let silent_since = |request: &Asked<'_>| {
+                (request.tries.out_since()).filter(|_| request.ended.is_none())
             };
-            if over {
-                return Some(0);
+            let is_silent = |since: u64| now.saturating_sub(since.max(heard)) >= SILENT_MS;
+            if let Some(ended) = &asked[0].ended {
+                let second = asked.get(1).and_then(silent_since);
+                if !(is_lost(ended) && second.is_some_and(|since| !is_silent(since))) {
+                    return Some(0);
+                }
+            }
+            // One that waits to try again is not silent: it already knows to ask again.
+            if again && silent_since(&asked[0]).is_some_and(is_silent) {
+                again = false;
+                match self.ask(scope, 1, replies) {
+                    Ok(second) => {
+                        self.report("silent_chat_second_attempt", Level::Info, |event| event);
+                        asked.push(second);
+                    }
+                    Err(error) => self.no_thread(&error),
+                }
             }
         }
     }
@@ -282,17 +320,31 @@ impl Race {
         self.model.emit(with(event));
     }
 
-    fn dropped(&self, id: usize, spent: &Spent) {
-        self.report("silent_chat_discarded_usage", Level::Warn, |event| {
-            event
-                .attr("attempt", id + 1)
-                .attr("input_tokens", spent.usage.input_tokens)
-                .attr("output_tokens", spent.usage.output_tokens)
-                .attr("cache_read_tokens", spent.usage.cache_read_tokens)
-                .attr("cache_write_tokens", spent.usage.cache_write_tokens)
-                .attr("usage_complete", spent.complete)
-        });
+    /// Records what each model used for a request nobody took the answer of. More than one did
+    /// only when a fallback took over from it.
+    fn dropped(&self, id: usize, request: &CancelToken, ended: &Ended) {
+        let work = request.model_work();
+        let last = work.len().saturating_sub(1);
+        for (nth, work) in work.iter().enumerate() {
+            let complete = ended.complete && nth == last && !work.broke_off;
+            self.report("silent_chat_discarded_usage", Level::Warn, |event| {
+                event
+                    .attr("model", work.model.as_str())
+                    .attr("attempt", id + 1)
+                    .attr("input_tokens", work.usage.input_tokens)
+                    .attr("output_tokens", work.usage.output_tokens)
+                    .attr("cache_read_tokens", work.usage.cache_read_tokens)
+                    .attr("cache_write_tokens", work.usage.cache_write_tokens)
+                    .attr("usage_complete", complete)
+            });
+        }
     }
+}
+
+/// Whether a request failed in a way that asking again as things are, or changing the request or the
+/// sign-in, won't mend. The turn does the rest itself, so it hears of those at once.
+fn is_lost(ended: &Result<(), ModelError>) -> bool {
+    matches!(ended, Err(error) if error.is_outage() || matches!(error, ModelError::Invalid(_)))
 }
 
 /// Whether `event` is part of an answer: words or a tool call, not thinking or a bare ending.
@@ -333,5 +385,103 @@ impl Iterator for Answer {
 impl Drop for Answer {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod no_thread_tests {
+    use super::*;
+    use crate::{RecordingSleeper, RetryPolicy};
+    use ouro_core::telemetry::MemorySink;
+    use ouro_core::{ManualClock, ModelExecutor, SeqRng, StopReason, collect_response};
+
+    /// Answers once its test lets it.
+    struct Slow(std::sync::Mutex<mpsc::Receiver<()>>);
+
+    impl ModelExecutor for Slow {
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            let answer = self.0.lock().map(|answer| answer.recv());
+            assert!(matches!(answer, Ok(Ok(()))));
+            let events = [
+                ModelEvent::TextDelta("one answer".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ];
+            Ok(Box::new(events.into_iter().map(Ok)))
+        }
+    }
+
+    /// No system has this much memory for a stack, so the thread can't start.
+    fn unstartable() -> Builder {
+        Builder::new().stack_size(1 << 62)
+    }
+
+    fn no_race(_: &str) -> Builder {
+        unstartable()
+    }
+
+    fn no_request(name: &str) -> Builder {
+        if name == "ouro-chat-race" {
+            Builder::new()
+        } else {
+            unstartable()
+        }
+    }
+
+    fn no_second(name: &str) -> Builder {
+        thread_local!(static ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        // Both requests are started by the race's own thread.
+        if name == "ouro-chat-request" && ASKED.replace(true) {
+            unstartable()
+        } else {
+            Builder::new()
+        }
+    }
+
+    #[test]
+    fn a_chat_still_gets_its_answer_when_a_thread_cannot_start() {
+        for (threads, waits) in [
+            (no_race as Threads, false),
+            (no_request, false),
+            (no_second, true),
+        ] {
+            let (answer, ready) = mpsc::channel();
+            let clock = Arc::new(ManualClock::new(0));
+            let sink = Arc::new(MemorySink::default());
+            let model = RetryingExecutor::new(
+                Arc::new(Slow(std::sync::Mutex::new(ready))),
+                RetryPolicy::default(),
+                clock.clone(),
+                Arc::new(SeqRng::default()),
+                Arc::new(RecordingSleeper::new()),
+                sink.clone(),
+            );
+            let mut request = ModelRequest::new("outward", "synthetic", vec![]);
+            request.silent_chat = Some("synthetic-chat".into());
+            let told = |sink: &MemorySink| {
+                let names = sink.names();
+                names
+                    .iter()
+                    .filter(|n| *n == "silent_chat_attempt_error")
+                    .count()
+            };
+            if !waits {
+                assert!(answer.send(()).is_ok());
+            }
+            let stream = start_on(&model, &request, &CancelToken::new(), threads);
+            if waits {
+                // The first try is asked at 0 once its thread runs; only then is it silent.
+                for _ in 0..500 {
+                    clock.advance(SILENT_MS);
+                    if told(&sink) > 0 {
+                        break;
+                    }
+                    std::thread::sleep(LOOK_EVERY);
+                }
+                assert!(answer.send(()).is_ok());
+            }
+            let answered = stream.and_then(collect_response);
+            assert_eq!(answered.map(|a| a.text()), Ok("one answer".into()));
+            assert_eq!(told(&sink), 1);
+        }
     }
 }

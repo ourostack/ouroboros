@@ -361,6 +361,30 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
         ledger.record(now, &shell, "s1", false);
         ledger.record(now + 1, &shell, "s1", true);
     }
+    let plain = call(&["ax", "usage", "--bundle", b]);
+    assert_eq!(plain.stdout.trim_end().lines().count(), 1);
+    {
+        let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let base = format!("model-use:{}:synthetic-1", ouro_arc::day_from_ms(now));
+        for (metric, by) in [
+            ("discarded_input_tokens", 11),
+            ("discarded_output_tokens", 7),
+            ("incomplete_discarded_usage", 1),
+        ] {
+            store.incr_counter(&format!("{base}:{metric}"), by).unwrap();
+        }
+    }
+    let plain = call(&["ax", "usage", "--bundle", b]);
+    assert_eq!(
+        plain.stdout.trim_end().lines().nth(1),
+        Some(
+            "dropped requests to synthetic-1: 11 input, 7 output, 0 cache read and 0 cache write tokens; 1 not fully counted"
+        )
+    );
     let usage = call(&["ax", "usage", "--bundle", b, "--days", "7", "--json"]);
     assert_eq!(usage.exit, EXIT_DONE);
     let v = assert_valid_ax_outcome(&usage);

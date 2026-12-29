@@ -206,6 +206,7 @@ impl FailoverStream {
             let entry = &self.state.entries[next_idx];
             let mut req = continuation_request(&self.original_request, &self.emitted_text);
             req.model.clone_from(&entry.model);
+            self.cancel.asks_model(&entry.model);
             let asked = Some(self.state.clock.now_ms());
             // How long this one is silent counts from here.
             self.cancel.beat();
@@ -301,6 +302,7 @@ impl ModelExecutor for FailoverChain {
         for (i, entry) in self.state.entries.iter().enumerate() {
             let mut req = request.clone();
             req.model = entry.model.clone();
+            cancel.asks_model(&entry.model);
             let asked = Some(self.state.clock.now_ms());
             if i > 0 {
                 // How long this one is silent counts from here.

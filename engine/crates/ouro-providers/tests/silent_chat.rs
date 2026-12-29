@@ -134,8 +134,16 @@ impl ModelExecutor for Controlled {
         if let Some(header) = header {
             header.recv_timeout(WATCHDOG).unwrap();
         }
+        let cancel = cancel.clone();
+        let mut stopped = false;
         Ok(Box::new(std::iter::from_fn(move || {
-            incoming.recv_timeout(WATCHDOG).unwrap()
+            let event = incoming.recv_timeout(WATCHDOG).unwrap();
+            stopped |= matches!(event, Some(Ok(ModelEvent::Stop(_))));
+            // A real response that ends early, or was dropped, counts its own broken-off work.
+            if matches!(event, Some(Err(ModelError::Cancelled))) || (event.is_none() && !stopped) {
+                cancel.model_broke_off(Usage::default());
+            }
+            event
         })))
     }
 }
@@ -222,34 +230,35 @@ impl Rig {
 }
 
 #[test]
-fn an_answerless_preface_cannot_displace_the_other_answer() {
-    for empty in [1, 2] {
-        for preface in [
-            ModelEvent::TextDelta(String::new()),
-            ModelEvent::TextDelta(" \n".into()),
-            ModelEvent::ThinkingDelta("still thinking".into()),
-        ] {
-            let rig = Rig::new(None);
-            let stream = rig.stream(true);
-            rig.start();
-            rig.clock.set(30_000);
-            rig.start();
-            rig.send(empty, preface);
-            rig.usage(empty);
-            rig.end(empty);
-            let winner = 3 - empty;
-            rig.send(winner, ModelEvent::TextDelta("valid answer".into()));
-            rig.usage(winner);
-            rig.end(winner);
-            let response = collect_response(stream).unwrap();
-            assert_eq!(response.text(), "valid answer");
-            assert_eq!(response.usage.output_tokens, 7);
-            assert_eq!(
-                rig.discarded.recv_timeout(WATCHDOG).unwrap().attrs["output_tokens"],
-                7
-            );
-            assert!(rig.started.try_recv().is_err());
+fn an_answerless_second_response_cannot_displace_the_firsts_answer() {
+    for preface in [
+        None,
+        Some(ModelEvent::TextDelta(String::new())),
+        Some(ModelEvent::TextDelta(" \n".into())),
+        Some(ModelEvent::ThinkingDelta("still thinking".into())),
+    ] {
+        let rig = Rig::new(None);
+        let stream = rig.stream(true);
+        rig.start();
+        rig.clock.set(30_000);
+        rig.start();
+        if let Some(preface) = preface {
+            rig.send(2, preface);
         }
+        rig.usage(2);
+        rig.end(2);
+        rig.clock.settle();
+        rig.send(1, ModelEvent::TextDelta("valid answer".into()));
+        rig.usage(1);
+        rig.end(1);
+        let response = collect_response(stream).unwrap();
+        assert_eq!(response.text(), "valid answer");
+        assert_eq!(response.usage.output_tokens, 7);
+        assert_eq!(
+            rig.discarded.recv_timeout(WATCHDOG).unwrap().attrs["output_tokens"],
+            7
+        );
+        assert!(rig.started.try_recv().is_err());
     }
 }
 
@@ -301,31 +310,6 @@ fn a_failure_before_any_output_is_what_the_request_returns() {
             events.send(Some(Err(refused.clone()))).unwrap();
         }
         assert_eq!(worker.join().unwrap(), Err(refused));
-    }
-}
-
-#[test]
-fn an_empty_terminal_response_cannot_displace_the_other_answer() {
-    for empty in [1, 2] {
-        let rig = Rig::new(None);
-        let stream = rig.stream(true);
-        rig.start();
-        rig.clock.set(30_000);
-        rig.start();
-        rig.usage(empty);
-        rig.end(empty);
-        let winner = 3 - empty;
-        rig.send(winner, ModelEvent::TextDelta("valid answer".into()));
-        rig.usage(winner);
-        rig.end(winner);
-        let response = collect_response(stream).unwrap();
-        assert_eq!(response.text(), "valid answer");
-        assert_eq!(response.usage.output_tokens, 7);
-        assert_eq!(
-            rig.discarded.recv_timeout(WATCHDOG).unwrap().attrs["output_tokens"],
-            7
-        );
-        assert!(rig.started.try_recv().is_err());
     }
 }
 
@@ -517,9 +501,10 @@ fn simultaneous_answers_commit_only_one_stream() {
                         }),
                         ModelEvent::Stop(StopReason::EndTurn),
                     ] {
-                        events.send(Some(Ok(event))).unwrap();
+                        // The one that loses may be stopped before it has said everything.
+                        let _ = events.send(Some(Ok(event)));
                     }
-                    events.send(None).unwrap();
+                    let _ = events.send(None);
                 })
             })
             .collect();
@@ -530,32 +515,28 @@ fn simultaneous_answers_commit_only_one_stream() {
         for worker in workers {
             worker.join().unwrap();
         }
-        assert_eq!(
-            rig.discarded.recv_timeout(WATCHDOG).unwrap().attrs["output_tokens"],
-            7
-        );
+        let dropped = rig.discarded.recv_timeout(WATCHDOG).unwrap();
+        assert!(dropped.attrs["output_tokens"] == 7 || dropped.attrs["usage_complete"] == false);
         assert!(rig.started.try_recv().is_err());
     }
 }
 
 #[test]
-fn empty_eof_does_not_cancel_the_other_answer_and_no_usage_is_unknown() {
-    for empty in [1, 2] {
-        let rig = Rig::new(None);
-        let stream = rig.stream(true);
-        rig.start();
-        rig.clock.set(30_000);
-        rig.start();
-        rig.events[empty - 1].send(None).unwrap();
-        let winner = 3 - empty;
-        rig.send(winner, ModelEvent::TextDelta("surviving answer".into()));
-        rig.end(winner);
-        assert_eq!(collect_response(stream).unwrap().text(), "surviving answer");
-        assert_eq!(
-            rig.discarded.recv_timeout(WATCHDOG).unwrap().attrs["usage_complete"],
-            false
-        );
-    }
+fn a_second_that_ends_with_nothing_leaves_the_first_alone_and_no_usage_is_unknown() {
+    let rig = Rig::new(None);
+    let stream = rig.stream(true);
+    rig.start();
+    rig.clock.set(30_000);
+    rig.start();
+    rig.events[1].send(None).unwrap();
+    rig.clock.settle();
+    rig.send(1, ModelEvent::TextDelta("surviving answer".into()));
+    rig.end(1);
+    assert_eq!(collect_response(stream).unwrap().text(), "surviving answer");
+    assert_eq!(
+        rig.discarded.recv_timeout(WATCHDOG).unwrap().attrs["usage_complete"],
+        false
+    );
     let rig = Rig::new(None);
     let stream = rig.stream(true);
     rig.start();
@@ -619,7 +600,8 @@ fn outage() -> ModelError {
 
 #[test]
 fn the_first_requests_final_error_is_returned_at_once_and_the_seconds_is_not() {
-    let refused = |who: &str| ModelError::Invalid(format!("{who} refused"));
+    // One the turn mends itself, by asking for less.
+    let refused = |who: &str| ModelError::ContextOverflow(format!("{who} refused"));
     let rig = Rig::new(None);
     let stream = rig.stream(true);
     rig.start();
@@ -645,6 +627,42 @@ fn the_first_requests_final_error_is_returned_at_once_and_the_seconds_is_not() {
     assert!(rig.started.try_recv().is_err());
 }
 
+/// The second is at work when the first fails for good.
+#[test]
+fn a_second_still_at_work_can_answer_after_the_first_gave_up() {
+    let busy = || ModelError::RateLimited {
+        // Longer than a request waits.
+        retry_after_ms: Some(600_000),
+    };
+    for ending in ["answers", "fails", "goes silent"] {
+        let rig = Rig::new(None);
+        let stream = rig.stream(true);
+        rig.start();
+        rig.clock.set(30_000);
+        rig.start();
+        rig.send(2, ModelEvent::ThinkingDelta("hm".into()));
+        rig.clock.settle();
+        rig.events[0].send(Some(Err(busy()))).unwrap();
+        rig.clock.settle();
+        rig.clock.set(50_000);
+        rig.send(2, ModelEvent::ThinkingDelta("nearly".into()));
+        rig.clock.settle();
+        rig.clock.set(75_000);
+        match ending {
+            "answers" => {
+                rig.send(2, ModelEvent::TextDelta("the second".into()));
+                rig.end(2);
+                assert_eq!(collect_response(stream).unwrap().text(), "the second");
+                continue;
+            }
+            "fails" => rig.events[1].send(Some(Err(busy()))).unwrap(),
+            // It isn't waited for past the 30 s that count as silence.
+            _ => rig.clock.now.store(80_000, Ordering::SeqCst),
+        }
+        assert_eq!(collect_response(stream), Err(busy()), "{ending}");
+    }
+}
+
 #[test]
 fn a_first_request_that_fails_is_retried_while_the_second_stays_silent() {
     let rig = Rig::new(None);
@@ -662,49 +680,38 @@ fn a_first_request_that_fails_is_retried_while_the_second_stays_silent() {
 
 /// What a turn does about a response without an answer depends on how it ended.
 #[test]
-fn two_requests_without_an_answer_come_to_what_the_first_one_did() {
+fn a_first_response_without_an_answer_is_what_the_turn_gets_at_once() {
     for ending in [StopReason::EndTurn, StopReason::MaxTokens] {
-        for first_to_end in [1, 2] {
+        for second_ends_first in [true, false] {
             let rig = Rig::new(None);
             let stream = rig.stream(true);
             rig.start();
             rig.clock.set(30_000);
-            rig.start();
-            for id in [first_to_end, 3 - first_to_end] {
+            let (_, second) = rig.start();
+            let say_nothing = |id: usize| {
                 rig.send(id, ModelEvent::ThinkingDelta("hm".into()));
                 rig.usage(id);
                 rig.send(id, ModelEvent::Stop(ending.clone()));
+                let _ = rig.events[id - 1].send(None);
+            };
+            if second_ends_first {
+                say_nothing(2);
                 rig.clock.settle();
             }
+            say_nothing(1);
             let response = collect_response(stream).unwrap();
             assert_eq!(response.text(), "");
             assert_eq!(response.stop, ending);
             assert_eq!(response.usage.output_tokens, 7);
-            assert_eq!(
-                rig.discarded.recv_timeout(WATCHDOG).unwrap().attrs["attempt"],
-                2
-            );
+            if !second_ends_first {
+                assert!(second.is_cancelled());
+                say_nothing(2);
+            }
+            let dropped = rig.discarded.recv_timeout(WATCHDOG).unwrap();
+            assert_eq!(dropped.attrs["attempt"], 2);
+            assert_eq!(dropped.attrs["output_tokens"], 7);
         }
     }
-}
-
-#[test]
-fn a_blank_first_response_waits_for_the_second_only_until_that_is_silent_too() {
-    let rig = Rig::new(None);
-    let stream = rig.stream(true);
-    rig.start();
-    rig.clock.set(30_000);
-    rig.start();
-    rig.clock.set(35_000);
-    rig.end(1);
-    rig.clock.settle();
-    let consumer = std::thread::spawn(move || collect_response(stream).unwrap());
-    rig.clock.set(64_999);
-    assert!(!consumer.is_finished());
-    rig.clock.now.store(65_000, Ordering::SeqCst);
-    let response = consumer.join().unwrap();
-    assert_eq!(response.text(), "");
-    assert_eq!(response.stop, StopReason::EndTurn);
 }
 
 #[test]
@@ -800,7 +807,21 @@ impl ModelExecutor for Wire {
     }
 }
 
+/// Waits to try again until the request is dropped.
+struct WaitsUntilDropped;
+
+impl ouro_providers::Sleeper for WaitsUntilDropped {
+    fn sleep(&self, _: u64, cancel: &CancelToken) -> bool {
+        while !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        false
+    }
+}
+
 struct WireRig {
+    sink: Arc<Sink>,
+    discarded: mpsc::Receiver<TelemetryEvent>,
     chunks: Vec<mpsc::Sender<String>>,
     reads: Vec<mpsc::Receiver<()>>,
     started: mpsc::Receiver<()>,
@@ -814,6 +835,11 @@ impl WireRig {
         let (reading, reads): (Vec<_>, Vec<_>) = (0..2).map(|_| mpsc::channel()).unzip();
         let (started, requests) = mpsc::channel();
         let clock = Arc::new(TestClock::default());
+        let (discarded, usage) = mpsc::channel();
+        let sink = Arc::new(Sink {
+            memory: MemorySink::default(),
+            discarded,
+        });
         let model = RetryingExecutor::new(
             Arc::new(Wire {
                 readers: Mutex::new(
@@ -829,8 +855,8 @@ impl WireRig {
             RetryPolicy::default(),
             clock.clone(),
             Arc::new(SeqRng::default()),
-            Arc::new(RecordingSleeper::new()),
-            Arc::new(MemorySink::default()),
+            Arc::new(WaitsUntilDropped),
+            sink.clone(),
         );
         let mut request = ModelRequest::new("outward", "synthetic", vec![]);
         request.silent_chat = Some("synthetic-chat".into());
@@ -838,6 +864,8 @@ impl WireRig {
         requests.recv_timeout(WATCHDOG).unwrap();
         reads[0].recv_timeout(WATCHDOG).unwrap();
         Self {
+            sink,
+            discarded: usage,
             chunks,
             reads,
             started: requests,
@@ -853,7 +881,7 @@ impl WireRig {
         self.clock.settle();
     }
 
-    fn second_answers(self) -> String {
+    fn second_answers(&mut self) -> String {
         for event in [
             serde_json::json!({"type":"content_block_delta","index":0,
                 "delta":{"type":"text_delta","text":"second"}}),
@@ -863,7 +891,8 @@ impl WireRig {
         ] {
             self.chunks[1].send(format!("data: {event}\n\n")).unwrap();
         }
-        collect_response(self.stream).unwrap().text()
+        let stream = std::mem::replace(&mut self.stream, Box::new(std::iter::empty()));
+        collect_response(stream).unwrap().text()
     }
 }
 
@@ -891,7 +920,7 @@ fn a_request_that_goes_silent_after_its_first_bytes_is_asked_again_too() {
             serde_json::json!({"type":"response.reasoning_summary_text.delta","delta":"hm"}),
         ),
     ] {
-        let rig = WireRig::new(responses_api);
+        let mut rig = WireRig::new(responses_api);
         rig.clock.set(1_000);
         rig.first_sends(&first);
         rig.clock.set(30_999);
@@ -921,4 +950,285 @@ fn a_request_that_keeps_sending_is_never_doubled() {
         rig.first_sends(event);
         assert!(rig.started.try_recv().is_err());
     }
+}
+
+fn overloaded() -> String {
+    let error = serde_json::json!({"type":"error",
+        "error":{"type":"overloaded_error","message":"synthetic"}});
+    format!("data: {error}\n\n")
+}
+
+#[test]
+fn a_dropped_request_that_had_broken_off_still_counts() {
+    // It breaks with an error, or the connection just ends.
+    for error in [Some(overloaded()), None] {
+        let mut rig = WireRig::new(false);
+        rig.first_sends(&opened());
+        rig.clock.set(30_000);
+        rig.started.recv_timeout(WATCHDOG).unwrap();
+        match error {
+            Some(error) => rig.chunks[0].send(error).unwrap(),
+            None => rig.chunks[0] = mpsc::channel().0,
+        }
+        rig.clock.settle();
+        assert_eq!(rig.second_answers(), "second");
+        rig.sink = Arc::new(Sink {
+            memory: MemorySink::default(),
+            discarded: mpsc::channel().0,
+        });
+        let dropped = rig.discarded.recv_timeout(WATCHDOG).unwrap();
+        assert_eq!(dropped.attrs["attempt"], 1);
+        assert_eq!(dropped.attrs["input_tokens"], 11);
+        assert_eq!(dropped.attrs["usage_complete"], false);
+        assert_eq!(
+            rig.discarded.recv_timeout(WATCHDOG),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+}
+
+#[test]
+fn a_dropped_request_that_was_only_refused_counts_for_nothing() {
+    let mut rig = WireRig::new(false);
+    rig.clock.set(30_000);
+    rig.started.recv_timeout(WATCHDOG).unwrap();
+    rig.chunks[0].send(overloaded()).unwrap();
+    // Refused for sure before it is dropped.
+    let started = std::time::Instant::now();
+    while !(rig.sink.memory.names().iter()).any(|name| name == "provider_retry") {
+        assert!(started.elapsed() < WATCHDOG, "never refused");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(rig.second_answers(), "second");
+    // The race has ended once nothing can report any more.
+    rig.sink = Arc::new(Sink {
+        memory: MemorySink::default(),
+        discarded: mpsc::channel().0,
+    });
+    assert_eq!(
+        rig.discarded.recv_timeout(WATCHDOG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+struct Down;
+
+impl ModelExecutor for Down {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        Err(outage())
+    }
+}
+
+#[test]
+fn a_dropped_requests_usage_goes_to_the_fallback_that_worked_on_it() {
+    let rig = Rig::new(None);
+    let entry = |model: &str, executor: Arc<dyn ModelExecutor>| {
+        ouro_providers::FailoverEntry::new("outward", "synthetic", model, executor)
+    };
+    let chain = ouro_providers::FailoverChain::new(
+        "outward",
+        vec![
+            entry("synthetic", Arc::new(Down)),
+            entry("fallback", rig.model.clone()),
+        ],
+        Arc::new(MemorySink::default()),
+        rig.clock.clone(),
+    )
+    .unwrap();
+    let model = RetryingExecutor::new(
+        Arc::new(chain),
+        RetryPolicy::default(),
+        rig.clock.clone(),
+        Arc::new(SeqRng::default()),
+        Arc::new(RecordingSleeper::new()),
+        rig.sink.clone(),
+    );
+    let mut request = ModelRequest::new("outward", "synthetic", vec![]);
+    request.silent_chat = Some("synthetic-chat".into());
+    let stream = ask(&model, request, &rig.cancel);
+    rig.start();
+    rig.clock.set(30_000);
+    rig.start();
+    rig.send(2, ModelEvent::TextDelta("answer".into()));
+    rig.end(2);
+    assert_eq!(collect_response(stream).unwrap().text(), "answer");
+    rig.usage(1);
+    rig.end(1);
+    let dropped = rig.discarded.recv_timeout(WATCHDOG).unwrap();
+    assert_eq!(dropped.attrs["model"], "fallback");
+    assert_eq!(dropped.attrs["output_tokens"], 7);
+    assert_eq!(dropped.attrs["usage_complete"], true);
+}
+
+/// Says what it used and breaks off.
+struct BreaksOff;
+
+impl ModelExecutor for BreaksOff {
+    fn complete(&self, _: &ModelRequest, cancel: &CancelToken) -> Result<ModelStream, ModelError> {
+        let usage = ModelEvent::Usage(Usage {
+            output_tokens: 5,
+            ..Usage::default()
+        });
+        let cancel = cancel.clone();
+        let breaks = std::iter::once_with(move || {
+            cancel.model_broke_off(Usage::default());
+            Err(outage())
+        });
+        Ok(Box::new(std::iter::once(Ok(usage)).chain(breaks)))
+    }
+}
+
+#[test]
+fn a_dropped_request_that_moved_to_the_fallback_partway_counts_for_both_models() {
+    let rig = Rig::new(None);
+    let entry = |model: &str, executor: Arc<dyn ModelExecutor>| {
+        ouro_providers::FailoverEntry::new("outward", "synthetic", model, executor)
+    };
+    let chain = ouro_providers::FailoverChain::new(
+        "outward",
+        vec![
+            entry("synthetic", Arc::new(BreaksOff)),
+            entry("fallback", rig.model.clone()),
+        ],
+        Arc::new(MemorySink::default()),
+        rig.clock.clone(),
+    )
+    .unwrap();
+    let model = RetryingExecutor::new(
+        Arc::new(chain),
+        RetryPolicy::default(),
+        rig.clock.clone(),
+        Arc::new(SeqRng::default()),
+        Arc::new(RecordingSleeper::new()),
+        rig.sink.clone(),
+    );
+    let mut request = ModelRequest::new("outward", "synthetic", vec![]);
+    request.silent_chat = Some("synthetic-chat".into());
+    let stream = ask(&model, request, &rig.cancel);
+    rig.start();
+    rig.clock.settle();
+    rig.clock.set(30_000);
+    rig.start();
+    rig.send(2, ModelEvent::TextDelta("answer".into()));
+    rig.end(2);
+    assert_eq!(collect_response(stream).unwrap().text(), "answer");
+    rig.usage(1);
+    rig.end(1);
+    for (model, tokens, complete) in [("synthetic", 5, false), ("fallback", 7, true)] {
+        let dropped = rig.discarded.recv_timeout(WATCHDOG).unwrap();
+        assert_eq!(dropped.attrs["model"], model);
+        assert_eq!(dropped.attrs["output_tokens"], tokens);
+        assert_eq!(dropped.attrs["usage_complete"], complete);
+    }
+}
+
+/// Its first request is dropped before it is sent, as one still getting its sign-in is.
+struct NotSentYet {
+    asked: AtomicBool,
+    started: mpsc::Sender<()>,
+}
+
+impl ModelExecutor for NotSentYet {
+    fn complete(&self, _: &ModelRequest, cancel: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.started.send(()).unwrap();
+        if self.asked.swap(true, Ordering::SeqCst) {
+            return Ok(Box::new(
+                [
+                    ModelEvent::TextDelta("second".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]
+                .into_iter()
+                .map(Ok),
+            ));
+        }
+        while !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(ModelError::Cancelled)
+    }
+}
+
+/// Fails to connect a few times, each after a wait, and then waits for good.
+struct Unreached {
+    clock: Arc<TestClock>,
+    tries: AtomicU64,
+    started: mpsc::Sender<()>,
+}
+
+impl ModelExecutor for Unreached {
+    fn complete(&self, _: &ModelRequest, cancel: &CancelToken) -> Result<ModelStream, ModelError> {
+        if self.tries.fetch_add(1, Ordering::SeqCst) < 2 {
+            self.clock.now.fetch_add(10_000, Ordering::SeqCst);
+            return Err(ModelError::Unreachable("synthetic".into()));
+        }
+        self.started.send(()).unwrap();
+        while !cancel.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err(ModelError::Cancelled)
+    }
+}
+
+fn ask_by(
+    rig: &Rig,
+    model: impl ModelExecutor + 'static,
+    sink: &Arc<Sink>,
+    cancel: &CancelToken,
+) -> ModelStream {
+    let model = RetryingExecutor::new(
+        Arc::new(model),
+        RetryPolicy::default(),
+        rig.clock.clone(),
+        Arc::new(SeqRng::default()),
+        Arc::new(RecordingSleeper::new()),
+        sink.clone(),
+    );
+    let mut request = ModelRequest::new("outward", "synthetic", vec![]);
+    request.silent_chat = Some("synthetic-chat".into());
+    ask(&model, request, cancel)
+}
+
+#[test]
+fn a_dropped_request_that_was_never_sent_counts_for_nothing() {
+    let rig = Rig::new(None);
+    let (started, requests) = mpsc::channel();
+    let (discarded, usage) = mpsc::channel();
+    let sink = Arc::new(Sink {
+        memory: MemorySink::default(),
+        discarded,
+    });
+    let model = NotSentYet {
+        asked: AtomicBool::new(false),
+        started,
+    };
+    let stream = ask_by(&rig, model, &sink, &rig.cancel);
+    drop(sink);
+    requests.recv_timeout(WATCHDOG).unwrap();
+    rig.clock.set(30_000);
+    assert_eq!(collect_response(stream).unwrap().text(), "second");
+    // The race has ended once nothing can report any more.
+    assert_eq!(
+        usage.recv_timeout(WATCHDOG),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn thirty_seconds_spent_failing_to_connect_are_silence_too() {
+    let rig = Rig::new(None);
+    let (started, requests) = mpsc::channel();
+    let model = Unreached {
+        clock: rig.clock.clone(),
+        tries: AtomicU64::new(0),
+        started,
+    };
+    let _stream = ask_by(&rig, model, &rig.sink, &rig.cancel);
+    requests.recv_timeout(WATCHDOG).unwrap();
+    rig.clock.set(29_999);
+    assert!(requests.try_recv().is_err());
+    rig.clock.set(30_000);
+    requests
+        .recv_timeout(WATCHDOG)
+        .expect("not asked again after 30 s");
+    rig.cancel.cancel();
 }

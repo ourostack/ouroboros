@@ -266,23 +266,25 @@ impl ModelExecutor for RetryingExecutor {
 pub(crate) struct Tries {
     asked_ms: AtomicU64,
     out: AtomicBool,
+    /// Whether the last try never reached the provider, so its silence goes on into the next.
+    unreached: AtomicBool,
 }
 
 impl Tries {
     fn asked(&self, now_ms: u64) {
-        self.asked_ms.store(now_ms, Ordering::SeqCst);
+        if !self.unreached.swap(false, Ordering::SeqCst) {
+            self.asked_ms.store(now_ms, Ordering::SeqCst);
+        }
         self.out.store(true, Ordering::SeqCst);
     }
 
-    /// A try dropped while it was out stays out, because the provider may still have worked on
-    /// it, unless it never got there.
-    fn failed(&self, error: &ModelError, cancel: &CancelToken) {
-        if !cancel.is_cancelled() || matches!(error, ModelError::Unreachable(_)) {
-            self.out.store(false, Ordering::SeqCst);
-        }
+    fn failed(&self, error: &ModelError) {
+        let unreached = matches!(error, ModelError::Unreachable(_));
+        self.unreached.store(unreached, Ordering::SeqCst);
+        self.out.store(false, Ordering::SeqCst);
     }
 
-    /// When the try that is out was asked.
+    /// Since when the try that is out, and those before it that never got through, have waited.
     pub(crate) fn out_since(&self) -> Option<u64> {
         self.out
             .load(Ordering::SeqCst)
@@ -345,6 +347,7 @@ impl RetryingStream {
                 return Err(ModelError::Cancelled);
             }
             let request = continuation.as_ref().unwrap_or(&self.request);
+            self.cancel.asks_model(&request.model);
             self.tries.asked(self.executor.clock.now_ms());
             match self
                 .executor
@@ -363,7 +366,7 @@ impl RetryingStream {
 
     fn wait(&mut self, error: ModelError) -> Result<(), ModelError> {
         let exec = &self.executor;
-        self.tries.failed(&error, &self.cancel);
+        self.tries.failed(&error);
         if !is_retryable(&error)
             || (!exec.retry_connections && matches!(error, ModelError::Unreachable(_)))
         {

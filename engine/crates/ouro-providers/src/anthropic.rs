@@ -8,7 +8,7 @@ use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
     DecodedStream, Decoder, ThinkingShape, anthropic_effort, anthropic_effort_levels,
     anthropic_effort_needs_beta, anthropic_thinking_shape, call_input, effort_for, join_url,
-    map_stream_error, parse_json, send_checked,
+    map_stream_error, parse_json, send_to_model,
 };
 use ouro_core::exec::{
     CancelToken, Clock, Effort, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -142,7 +142,7 @@ fn attempt(
         add_beta(&mut h, EFFORT_BETA);
     }
     h.push(("accept".into(), "text/event-stream".into()));
-    let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
+    let resp = send_to_model(transport, HttpRequest::post_json(url, h, &body), cancel)?;
     Ok(DecodedStream::boxed(
         resp.body,
         AnthropicDecoder::default(),
@@ -731,8 +731,7 @@ impl Decoder for AnthropicDecoder {
         self.done
     }
 
-    fn interrupted_usage(&mut self) -> Option<Usage> {
-        let usage = std::mem::take(&mut self.usage);
-        (usage != Usage::default()).then_some(usage)
+    fn interrupted_usage(&mut self) -> Usage {
+        std::mem::take(&mut self.usage)
     }
 }

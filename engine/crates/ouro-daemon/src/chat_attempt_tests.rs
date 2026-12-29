@@ -320,3 +320,87 @@ fn one_set_of_tools_without_waiting_for_the_loser(winner: usize) {
     let said: String = words.try_iter().collect();
     assert_eq!(said, "one answer");
 }
+
+/// Asks for approval first, and answers once that is given.
+struct AsksFirst(Mutex<Vec<Option<String>>>);
+
+impl ModelExecutor for AsksFirst {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        _: &CancelToken,
+    ) -> std::result::Result<ModelStream, ModelError> {
+        let mut asked = self.0.lock().unwrap();
+        asked.push(request.silent_chat.clone());
+        let events = if asked.len() == 1 {
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use("one", "book", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            vec![
+                ModelEvent::TextDelta("booked".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+struct Book;
+
+impl ToolExecutor for Book {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        vec![
+            ToolDescriptor::new("book", "Book the table", json!({"type":"object"}))
+                .with_effect(Effect::Consequential, true)
+                .in_chat(),
+        ]
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        ToolOutcome::ok("booked")
+    }
+}
+
+#[test]
+fn a_chat_that_goes_on_after_a_yes_is_still_asked_twice() {
+    for (session, sense, twice) in [
+        ("teams:synthetic", "teams", true),
+        ("mail:synthetic", "mail", true),
+        ("a2a:synthetic", "a2a", true),
+        ("synthetic", "cli", false),
+        ("mcp:synthetic", "mcp", false),
+        ("habit:synthetic", "cli", false),
+        ("scheduled:synthetic", "cli", false),
+    ] {
+        for said_in_chat in [true, false] {
+            let (_dir, daemon) = daemon();
+            let daemon = daemon.with_tools(Box::new(Book));
+            let model = AsksFirst(Mutex::default());
+            let mut request = TurnRequest::new(session, "book a table");
+            request.transport = Some(sense.into());
+            request.trust = Trust::Family;
+            let approval = daemon.run_turn(&request, &model).unwrap().approval.unwrap();
+            let answer = ApprovalAnswer {
+                checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+                digest: approval["digest"].as_str().unwrap().into(),
+                approved: true,
+                actor_trust: Trust::Family,
+            };
+            let report = if said_in_chat {
+                daemon.resume(&request, &answer, &model)
+            } else {
+                daemon.decide_approval(&answer, None, LaneName::Outward, &model)
+            };
+            assert_eq!(report.unwrap().text, "booked");
+            let asked = model.0.into_inner().unwrap();
+            let expected = twice.then(|| session.to_string());
+            assert_eq!(
+                asked,
+                [expected.clone(), expected],
+                "{session} {said_in_chat}"
+            );
+        }
+    }
+}

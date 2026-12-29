@@ -41,9 +41,11 @@ fn interrupted_chat_keeps_known_usage_without_double_counting_completion() {
         Some(Ok(ModelEvent::TextDelta("partial".into())))
     );
     cancel.cancel();
-    assert_eq!(stream.next(), Some(Ok(ModelEvent::Usage(expected))));
     assert_eq!(stream.next(), Some(Err(ModelError::Cancelled)));
     assert_eq!(stream.next(), None);
+    let work = cancel.model_work();
+    assert_eq!(work.len(), 1);
+    assert_eq!((work[0].usage, work[0].broke_off), (expected, true));
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(&format!(
         "{prefix}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"

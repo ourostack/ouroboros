@@ -231,6 +231,8 @@ impl std::fmt::Debug for ApprovalStop {
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
+    /// Cancelled while the turn itself went on. Cancelling the turn later doesn't undo it.
+    dropped: AtomicBool,
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
     steering: Mutex<Steering>,
@@ -242,7 +244,39 @@ struct TurnSignals {
     open: Mutex<Vec<Open>>,
     opened: AtomicU64,
     waiting: AtomicU64,
+    model: Mutex<ModelCalls>,
     parent: Option<Arc<TurnSignals>>,
+}
+
+/// What the request to the model under this token made each model do.
+#[derive(Debug, Default)]
+struct ModelCalls {
+    /// The model being asked now.
+    asking: String,
+    worked: Vec<ModelWork>,
+}
+
+impl ModelCalls {
+    fn worked(&mut self) -> &mut ModelWork {
+        let at = self.worked.iter().position(|w| w.model == self.asking);
+        let at = at.unwrap_or_else(|| {
+            self.worked.push(ModelWork {
+                model: self.asking.clone(),
+                ..ModelWork::default()
+            });
+            self.worked.len() - 1
+        });
+        &mut self.worked[at]
+    }
+}
+
+/// What one model used for a request ([`CancelToken::model_work`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelWork {
+    pub model: String,
+    pub usage: Usage,
+    /// Whether a response broke off, so `usage` may be too little.
+    pub broke_off: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -317,9 +351,16 @@ impl TurnSignals {
         false
     }
 
-    /// Whether this part of the turn was cancelled while the turn itself goes on.
+    /// Whether this part of the turn was cancelled while the turn itself went on.
     fn dropped(&self) -> bool {
-        self.is_cancelled() && !self.root().is_cancelled()
+        let mut cur = Some(self);
+        while let Some(part) = cur {
+            if part.dropped.load(Ordering::SeqCst) {
+                return true;
+            }
+            cur = part.parent.as_deref();
+        }
+        false
     }
 
     fn root(&self) -> &TurnSignals {
@@ -418,6 +459,9 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
+        if self.0.parent.is_some() && !self.0.is_cancelled() {
+            self.0.dropped.store(true, Ordering::SeqCst);
+        }
         self.0.cancelled.store(true, Ordering::SeqCst);
     }
 
@@ -443,6 +487,33 @@ impl CancelToken {
         if !self.0.dropped() {
             self.0.root().beat();
         }
+    }
+
+    /// Says that a request under this token now asks `model`.
+    pub fn asks_model(&self, model: &str) {
+        let mut calls = lock_model(&self.0);
+        if calls.asking != model {
+            calls.asking = model.into();
+        }
+    }
+
+    /// Says that the model being asked worked on the request, and used `usage` for it. One that
+    /// only refused it, or never got it, did not.
+    pub fn model_worked(&self, usage: Usage) {
+        lock_model(&self.0).worked().usage.add(&usage);
+    }
+
+    /// The same of a response that broke off, with what it had said it used by then.
+    pub fn model_broke_off(&self, usage: Usage) {
+        let mut calls = lock_model(&self.0);
+        let work = calls.worked();
+        work.usage.add(&usage);
+        work.broke_off = true;
+    }
+
+    /// Each model that worked on the request, the first to do so first.
+    pub fn model_work(&self) -> Vec<ModelWork> {
+        lock_model(&self.0).worked.clone()
     }
 
     /// How many times the turn has beaten. A count that stands still is a turn that does too.
@@ -741,6 +812,10 @@ fn lock_limits(root: &TurnSignals) -> MutexGuard<'_, Vec<Limit>> {
     root.limits.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn lock_model(part: &TurnSignals) -> MutexGuard<'_, ModelCalls> {
+    part.model.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn lock_open(root: &TurnSignals) -> MutexGuard<'_, Vec<Open>> {
     root.open.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -801,6 +876,27 @@ mod cancelled_model_tests {
         drop(open);
         assert_eq!(turn.beats(), 0);
         assert_eq!(*turn.0.beat_at.0.lock().unwrap(), began);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_request_dropped_before_its_turn_was_cancelled_stays_dropped() {
+        let turn = CancelToken::new();
+        let race = turn.child();
+        let (lost, kept) = (race.child(), race.child());
+        let lost_open = lost.alive_while(Alive::ModelOpen);
+        let kept_open = kept.alive_while(Alive::ModelOpen);
+        lost.cancel();
+        turn.cancel();
+        kept.cancel();
+        assert_eq!(turn.alive_inside(), Alive::ModelOpen);
+        drop(kept_open);
+        assert_eq!(turn.alive_inside(), Alive::Nothing);
+        let ended = *turn.0.beat_at.0.lock().unwrap();
+        lost.beat();
+        drop(lost_open);
+        assert_eq!(turn.beats(), 0);
+        assert_eq!(*turn.0.beat_at.0.lock().unwrap(), ended);
     }
 
     #[test]

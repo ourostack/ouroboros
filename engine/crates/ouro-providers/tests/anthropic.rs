@@ -3,7 +3,9 @@ use ouro_core::exec::{
     CancelToken, Effort, ModelError, ModelEvent, StopReason, SystemBlock, ThinkingConfig, Usage,
 };
 use ouro_core::message::{CacheControl, ContentBlock, Message, ToolDescriptor};
-use ouro_providers::{AnthropicConfig, AnthropicProvider, FakeResponse, FakeTransport};
+use ouro_providers::{
+    AnthropicConfig, AnthropicProvider, FakeResponse, FakeTransport, TransportError,
+};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -11,6 +13,53 @@ const STREAM: &str = include_str!("fixtures/anthropic_thinking_tool.sse");
 
 fn provider(t: &Arc<FakeTransport>) -> AnthropicProvider {
     AnthropicProvider::new(AnthropicConfig::new("test-key"), t.clone())
+}
+
+fn broke_off(usage: Usage) -> ouro_core::exec::ModelWork {
+    ouro_core::exec::ModelWork {
+        usage,
+        broke_off: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn only_a_request_the_model_may_have_worked_on_counts_as_work() {
+    let error = |kind: &str| {
+        FakeResponse::sse(&format!(
+            "data: {{\"type\":\"error\",\"error\":{{\"type\":\"{kind}\",\"message\":\"synthetic\"}}}}\n\n"
+        ))
+    };
+    for (answer, worked) in [
+        (Err(TransportError::Connect("synthetic".into())), false),
+        (Err(TransportError::Timeout("synthetic".into())), true),
+        (Err(TransportError::Io("synthetic".into())), true),
+        (Ok(FakeResponse::new(429, "{}")), false),
+        (Ok(FakeResponse::new(401, "{}")), false),
+        (Ok(FakeResponse::new(503, "{}")), false),
+        (Ok(FakeResponse::new(408, "{}")), true),
+        (Ok(FakeResponse::new(504, "{}")), true),
+        (Ok(error("overloaded_error")), false),
+        (Ok(error("timeout_error")), true),
+        (Ok(FakeResponse::sse("")), true),
+    ] {
+        let t = Arc::new(FakeTransport::new());
+        match answer {
+            Ok(response) => t.push(response),
+            Err(error) => t.push_error(error),
+        };
+        let cancel = CancelToken::new();
+        let answered = provider(&t)
+            .complete(&req("m"), &cancel)
+            .and_then(ouro_core::collect_response);
+        assert!(answered.is_err());
+        let expected = if worked {
+            vec![broke_off(Usage::default())]
+        } else {
+            vec![]
+        };
+        assert_eq!(cancel.model_work(), expected, "{answered:?}");
+    }
 }
 
 #[test]
@@ -40,16 +89,12 @@ fn a_cancelled_stream_keeps_usage_already_received_without_double_counting_compl
         if cancelled {
             cancel.cancel();
         }
-        // A broken-off response is asked for again, and that one brings its own count.
-        if cancelled {
-            assert_eq!(stream.next(), Some(Ok(ModelEvent::Usage(expected))));
-            assert_eq!(stream.next(), Some(Err(ModelError::Cancelled)));
-        } else {
-            assert!(matches!(
-                stream.next(),
-                Some(Err(ModelError::Unavailable(_)))
-            ));
-        }
+        assert!(match stream.next() {
+            Some(Err(ModelError::Cancelled)) => cancelled,
+            Some(Err(ModelError::Unavailable(_))) => !cancelled,
+            _ => false,
+        });
+        assert_eq!(cancel.model_work(), [broke_off(expected)]);
         assert_eq!(stream.next(), None);
     }
     let t = Arc::new(FakeTransport::new());
