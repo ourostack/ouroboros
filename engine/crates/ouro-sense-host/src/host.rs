@@ -711,6 +711,7 @@ impl Conv {
                 .map_or(now_ms.saturating_sub(t.started_ms), |m| {
                     m.token.since_beat().as_millis() as u64
                 }),
+            waits: t.mailbox.as_ref().is_some_and(|m| m.token.waits()),
             queued_count: self.queue.len(),
             steerable: t.mailbox.as_ref().is_some_and(|m| !m.token.is_cancelled()),
         }

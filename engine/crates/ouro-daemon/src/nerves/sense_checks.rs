@@ -108,6 +108,41 @@ pub struct SenseActivity {
 struct TurnProgress {
     since_ms: u64,
     stuck: bool,
+    /// It only waits for something outside it.
+    waits: bool,
+}
+
+impl TurnProgress {
+    fn at_work(self) -> bool {
+        !self.stuck && !self.waits
+    }
+
+    fn why_not_at_work(self) -> String {
+        if self.waits {
+            return "only waits for something outside it, such as a sign-in".into();
+        }
+        format!("has made no progress for {}", age(self.since_ms))
+    }
+}
+
+/// Said of a late message that the turn at work in its chat has yet to read. Nothing needs mending
+/// then, unlike with any other unanswered one.
+pub const NOT_READ_YET: &str = "the turn running in its chat hasn't read it";
+
+/// The state of the turn a late message waits for, `read` by it or not.
+fn running_says(read: bool, progress: Option<TurnProgress>) -> String {
+    match progress {
+        Some(p) if p.at_work() && !read => NOT_READ_YET.into(),
+        Some(p) if !p.at_work() && read => {
+            format!("its turn is still running but {}", p.why_not_at_work())
+        }
+        Some(p) if !read => format!(
+            "the turn running in its chat {} and hasn't read it",
+            p.why_not_at_work()
+        ),
+        None if !read => "the turn in its chat isn't at work and hasn't read it".into(),
+        _ => "its turn is still running".into(),
+    }
 }
 
 /// The turn whose model loop runs in the latest message's conversation, if `turns` (the status's
@@ -120,9 +155,12 @@ fn turn_progress(turns: &Value, activity: &SenseActivity) -> Option<TurnProgress
             && t["steerable"] == true
     })?;
     let limit = SelfHealingThresholds::default().stuck_turn_after_ms;
+    let still = turn["still_ms"].as_u64()?;
     Some(TurnProgress {
-        since_ms: turn["since_progress_ms"].as_u64()?,
-        stuck: turn["still_ms"].as_u64()? >= limit,
+        // A daemon from before this field says only how long it has stood still.
+        since_ms: turn["since_progress_ms"].as_u64().unwrap_or(still),
+        stuck: still >= limit,
+        waits: turn["waits"] == true,
     })
 }
 
@@ -380,32 +418,28 @@ fn verdict(
     let turn = match (activity.latest_turn.as_deref(), progress) {
         (Some("completed" | "refused"), _) => None,
         (Some("failed"), _) => Some("its turn failed (the `work` line has the error)".into()),
-        (Some("running"), _) if !read => Some("the turn running in its chat hasn't read it".into()),
-        (Some("running"), Some(p)) if p.stuck => Some(format!(
-            "its turn is still running but has made no progress for {}",
-            age(p.since_ms)
-        )),
-        (Some("running"), _) => Some("its turn is still running".into()),
+        (Some("running"), progress) => Some(running_says(read, progress)),
         (Some("pending"), _) => Some("its turn is still waiting to run".into()),
         (Some("abandoned"), _) => Some("its turn failed and was given up on".to_string()),
         _ => Some("no turn started for it".into()),
     };
     let late =
         waited.filter(|&w| w >= UNANSWERED_AFTER_MS && turn.is_some() && CHAT_SENSES.contains(&id));
-    let working = progress.filter(|p| read && !p.stuck);
+    let working = progress.filter(|p| read && p.at_work());
     if let Some(turn) = turn
         && let Some(late) = late
         && working.is_none()
     {
+        let running = progress.filter(|_| activity.latest_turn.as_deref() == Some("running"));
         return red(
             format!(
                 "the latest message came in {} ago and has no reply; {turn}",
                 age(late)
             ),
             codes::SENSE_MESSAGE_UNANSWERED,
-            if activity.latest_turn.as_deref() == Some("running")
-                && progress.is_some_and(|p| !p.stuck)
-            {
+            if running.is_some_and(|p| p.waits) {
+                "`ouro-v2 status` shows what the turn waits for. It goes on by itself once that works again, so put that right; if the person can't wait, answer them with `send_message`".into()
+            } else if running.is_some_and(TurnProgress::at_work) {
                 "nothing has stopped: the running turn, or the one after it, takes the message. `ouro-v2 status` shows what's running; if the person can't wait, answer them with `send_message`".into()
             } else {
                 "read the turn in the daemon's log (`ouro-v2 status` shows what's running), fix what stopped it, and answer the person".into()
@@ -522,7 +556,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
     // `transport` need not be the id (sense-voice says `voice_pstn`). A `send_message` key names
     // the session that called it: one the latest message's own chat sent to itself answers it. So does
     // one from the turn that runs beside a busy one there, and that turn's own words
-    // (`side:<id>:...`).
+    // (`side:<id>:...`, or `side:back:<id>:...@<ms>` once a message it took has come back).
     let call_over = match id {
         "voice" => now_ms.saturating_sub(CALL_OVER_AFTER_MS),
         _ => 0,
@@ -574,7 +608,9 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
            SELECT MAX(wrote.at) AS at FROM wrote, latest \
            WHERE instr(sent, 'tool:send_message:' || tr || ':' || conv || ':') = 1 \
              OR instr(sent, 'tool:send_message:' || tr || ':' || conv || '{BESIDE}:') = 1 \
-             OR instr(sent, 'side:{id}:') = 1 \
+             OR instr(sent, 'side:{id}:') = 1 OR instr(sent, 'side:back:{id}:') = 1 \
+         ), own AS ( \
+           SELECT k AS key FROM latest UNION ALL SELECT 'back:' || k FROM latest \
          ), missed AS ( \
            SELECT status, attempted_at_ms AS at, resolved_at_ms AS settled FROM side_effect_journal \
            WHERE {ours} AND status <> 'receipt' AND attempted_at_ms > COALESCE((SELECT at FROM reply), 0) \
@@ -597,14 +633,17 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
                   AS latest_turn, \
                 (SELECT tr FROM latest) AS transport, (SELECT conv FROM latest) AS conversation, \
                 (SELECT MAX(at) FROM wrote) AS last_wrote_there_ms, \
-                EXISTS (SELECT 1 FROM turn_attempts r, latest WHERE r.status = 'running' \
-                  AND (r.inbound_key = k OR EXISTS (SELECT 1 FROM control_flags f WHERE f.value = 1 \
-                    AND f.name IN ('joined:' || k || char(10) || r.inbound_key, \
-                                   'waited:' || k || char(10) || r.inbound_key)))) \
+                EXISTS (SELECT 1 FROM turn_attempts r, own WHERE r.status = 'running' \
+                  AND (r.inbound_key = key OR EXISTS (SELECT 1 FROM control_flags f WHERE f.value = 1 \
+                    AND f.name IN ('joined:' || key || char(10) || r.inbound_key, \
+                                   'waited:' || key || char(10) || r.inbound_key)))) \
                   AS turn_read_it, \
                 EXISTS (SELECT 1 FROM side_effect_journal, latest WHERE idempotency_key IN ( \
                   'rest:side:' || k, 'rest:' || (SELECT json_extract(payload, '$.side_turn') \
-                    FROM inbound_journal WHERE idempotency_key = 'back:' || k))) AS side_rested, \
+                    FROM inbound_journal WHERE idempotency_key = 'back:' || k))) \
+                OR EXISTS (SELECT 1 FROM side_effect_journal, own \
+                  WHERE idempotency_key > 'rest:side:' || key || '@' \
+                    AND idempotency_key < 'rest:side:' || key || 'A') AS side_rested, \
                 (SELECT COUNT(*) FROM missed WHERE at > {call_over} \
                   AND ((status = 'unknown' AND settled >= {day_ago}) OR (status = 'attempted' AND at <= {cutoff}))) \
                   AS unconfirmed_sends, \
@@ -1055,7 +1094,7 @@ mod tests {
         let unanswered = &run(&b, &db, Some(&l))[0];
         assert_eq!(
             unanswered.says,
-            "the latest message came in 11 min ago and has no reply; the turn running in its chat hasn't read it"
+            "the latest message came in 11 min ago and has no reply; the turn in its chat isn't at work and hasn't read it"
         );
         assert!(!unanswered.ok());
 
@@ -1089,6 +1128,24 @@ mod tests {
         send("imessage:any;-;ari#side", chat, NOW - 8 * MIN);
         let answered = &run(&b, &db, Some(&l))[0];
         assert!(answered.ok(), "{}", answered.says);
+
+        // One that follows up on a message a side turn gave back has a key of its own.
+        came("5", NOW - 11 * MIN);
+        let back = |key: &str, to: &str, received: bool| {
+            let key = format!("side:back:imessage:imessage:{key}@7");
+            arc.save_side_effect_payload(&key, &json!({"conversation_id": to}))
+                .unwrap();
+            reply(&arc, &key, NOW - 7 * MIN, received);
+        };
+        // The earlier replies are newer than this message, so look at the last of them only.
+        let last = |a: &SenseActivity| a.last_reply_ms;
+        let before = last(&run(&b, &db, Some(&l))[0].activity);
+        back("3", "any;-;jordan", true);
+        back("4", chat, false);
+        assert_eq!(last(&run(&b, &db, Some(&l))[0].activity), before);
+        back("5", chat, true);
+        let answered = last(&run(&b, &db, Some(&l))[0].activity);
+        assert_eq!(answered, Some(NOW - 7 * MIN));
     }
 
     /// 2026-12-27: three emoji a long turn had already read turned the chat red, and the fix said
@@ -1132,6 +1189,12 @@ mod tests {
         assert!(!unread.ok());
         let fix = unread.problem.unwrap().fix;
         assert!(fix.starts_with("nothing has stopped"), "{fix}");
+        let stopped = check(&turn(chat, 16 * MIN, 16 * MIN, true));
+        assert_eq!(
+            stopped.says,
+            "the latest message came in 19 min ago and has no reply; the turn running in its chat has made no progress for 16 min and hasn't read it"
+        );
+        assert!(stopped.problem.unwrap().fix.contains("fix what stopped it"));
 
         // Nor has it when a side turn took the message, until that one says what it made of it.
         let taken = json!({"side_turn": "side:imessage:imessage:0"});
@@ -1174,6 +1237,7 @@ mod tests {
         let progress = TurnProgress {
             since_ms: 12_000,
             stuck: false,
+            waits: false,
         };
         let says = working_says(&quiet, 19 * MIN, progress, NOW);
         assert!(
@@ -1184,6 +1248,23 @@ mod tests {
         let long_call = check(&turn(chat, 0, 17 * MIN, true));
         assert!(long_call.ok(), "{}", long_call.says);
         assert!(long_call.says.contains("last progress 17 min ago"));
+
+        // One that only waits for a sign-in beats all the while, and gets nowhere.
+        let mut signed_out = moving.clone();
+        signed_out[0]["waits"] = json!(true);
+        let waits = check(&signed_out);
+        assert_eq!(
+            waits.says,
+            "the latest message came in 19 min ago and has no reply; its turn is still running but only waits for something outside it, such as a sign-in"
+        );
+        assert!(waits.problem.unwrap().fix.contains("put that right"));
+        // A daemon from before `since_progress_ms` still says that it is at work.
+        let mut older = moving.clone();
+        older[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("since_progress_ms");
+        assert!(check(&older).ok());
 
         // It read it, and stopped getting anywhere.
         let stopped = check(&turn(chat, 16 * MIN, 16 * MIN, true));
@@ -1214,6 +1295,33 @@ mod tests {
         let handed = check(&moving);
         assert!(handed.ok(), "{}", handed.says);
         assert_eq!(handed.activity.last_inbound_ms, Some(NOW - 19 * MIN));
+    }
+
+    /// A side turn took a message and failed. What came back is that message, whoever reads it.
+    #[test]
+    fn a_message_a_side_turn_gave_back_is_read_when_the_one_that_came_back_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        let (opening, latest) = ("imessage:imessage:1", "imessage:imessage:2");
+        for (key, ago) in [(opening, 40), (latest, 19)] {
+            inbound(&arc, "imessage", key, "text", NOW - ago * MIN);
+        }
+        arc.begin_turn(opening, 3, NOW - 40 * MIN).unwrap();
+        let read = || {
+            let found = read_activity(&db, "imessage", NOW);
+            (found.turn_read_it, found.side_rested)
+        };
+        assert_eq!(read(), (false, false));
+        arc.record_rest("side:imessage:imessage:20@7", &json!({}), NOW)
+            .unwrap();
+        assert_eq!(read(), (false, false), "that one was on another message");
+        arc.record_rest("side:back:imessage:imessage:2@7", &json!({}), NOW)
+            .unwrap();
+        assert_eq!(read(), (false, true));
+        arc.join_turn(opening, "back:imessage:imessage:2", NOW)
+            .unwrap();
+        assert_eq!(read(), (true, true));
     }
 
     #[test]
