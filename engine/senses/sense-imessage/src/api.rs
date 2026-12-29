@@ -1172,16 +1172,17 @@ fn response_error(
         let linked_chat = data["chats"]
             .as_array()
             .is_some_and(|chats| !chats.is_empty() && chats.iter().all(|c| c["guid"] == chat));
+        let compatible_chats = data["chats"].is_null()
+            || data["chats"]
+                .as_array()
+                .is_some_and(|chats| chats.is_empty() || linked_chat);
         let ours = path == "api/v1/message/text"
             && status == 500
             && data["guid"].as_str().is_some_and(|s| !s.trim().is_empty())
             && data["isFromMe"] == true
             && (data["tempGuid"].is_null() || data["tempGuid"] == temp)
             && (data["chatGuid"].is_null() || data["chatGuid"] == chat)
-            && (data["chats"].is_null()
-                || data["chats"].as_array().is_some_and(|chats| {
-                    chats.is_empty() || chats.iter().all(|c| c["guid"] == chat)
-                }))
+            && compatible_chats
             && (data["tempGuid"] == temp || linked_chat || data["chatGuid"] == chat)
             && text.is_some_and(|text| data["text"] == text);
         let rejected = matches!(verdict_of(data), Some(Err(_)));
@@ -1196,7 +1197,9 @@ fn response_error(
             && (ours && rejected
                 || legacy_ours
                     && (path != "api/v1/message/text" && rejected
-                        || invalid_format && text.is_some_and(|text| data["text"] == text)))
+                        || invalid_format
+                            && compatible_chats
+                            && text.is_some_and(|text| data["text"] == text)))
         {
             error.data = Some(json!({"not_sent": true}));
         }
@@ -1434,6 +1437,20 @@ mod tests {
                 &body,
                 "",
                 Some((chat, temp, None)),
+            )
+            .data,
+            None
+        );
+        let body = json!({"status": 400, "data": {"guid": "message-1", "text": "hello",
+            "chatGuid": chat, "tempGuid": temp, "isFromMe": true, "isSent": false,
+            "chats": [{"guid": "another-chat"}]}});
+        assert_eq!(
+            response_error(
+                "api/v1/message/text",
+                400,
+                &body,
+                "",
+                Some((chat, temp, Some("hello"))),
             )
             .data,
             None
