@@ -765,6 +765,48 @@ fn an_owed_turn_is_shown_what_the_agent_already_sent_the_chat_since() {
     stop(d, client);
 }
 
+/// A turn that starts afresh knows only its brief, so that says what a reply that may not have
+/// arrived said: it may have said something was bought.
+#[test]
+fn a_recovery_turn_is_told_what_a_reply_that_may_not_have_arrived_said() {
+    let failed = || TurnReply::Failed {
+        retryable: false,
+        outage: false,
+        detail: POISONED.into(),
+    };
+    let (runner, _) = model(|_| TurnReply::Text("Ordered the lamp, #1.".into()));
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.senses[0].idempotent_outbound = false;
+    });
+    let (client, rec) = connected(&d);
+    *rec.refusal.lock().unwrap() = Some(RpcError::new(code::INTERNAL_ERROR, "closed"));
+    send(&d, &client, &in_group("e1", "juno-ext", "A lamp, please"));
+    let dir = stop(d, client);
+
+    // The turn that wakes for it fails, so another one starts afresh.
+    let (runner, seen) = model(move |req| {
+        if req.clean_context {
+            return TurnReply::Silent;
+        }
+        failed()
+    });
+    let d = start(Some(dir), "v2", runner, T15 + HOUR);
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    let briefs: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.text.clone())
+        .collect();
+    assert!(!briefs.is_empty());
+    for brief in briefs {
+        let told = "> A lamp, please\n  Your reply was:\n  > Ordered the lamp, #1.\n";
+        assert!(brief.contains(told), "{brief}");
+    }
+    stop(d, client);
+}
+
 /// The agent is asked once whether to repeat a reply that may not have arrived. Resting means it
 /// judged the reply did, so no later build asks again.
 #[test]

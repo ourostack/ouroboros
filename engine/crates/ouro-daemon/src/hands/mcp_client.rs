@@ -3254,7 +3254,11 @@ impl McpClientTools {
             // Counted from the start again after a restart, it can be an earlier call's key.
             key = key.filter(|key| !same.iter().any(|u| u.key == *key));
             let given = route.contract.number_in(&args);
-            let open = || same.iter().rev().filter(|u| !u.answered() && !u.withheld);
+            // What somebody else asked for is another order, unless this turn is on their message.
+            let open = || {
+                let open = same.iter().rev().filter(|u| !u.answered());
+                open.filter(|u| !u.withheld || u.carried)
+            };
             let named = open().find(|u| given.as_ref() == Some(&u.number));
             earlier.same = named.or_else(|| open().next()).cloned();
             earlier.alike = same;
@@ -3358,7 +3362,7 @@ impl McpClientTools {
             }
         };
         let (mut out, unknown) = self.send(&sending, first, contract.clone());
-        if unknown {
+        if unknown && !same.is_some_and(|same| same.withheld) {
             let how = self.how_to_look(&sending, &contract, &earlier.number);
             out.content.push(' ');
             out.content.push_str(&self.redactor.redact(&how));
@@ -3370,6 +3374,7 @@ impl McpClientTools {
                 (false, false) => self.unanswered.settle(&kept, message.as_ref()),
             }
         }
+        let same = same.filter(|same| !same.withheld);
         if let Some(same) = same.filter(|_| !unknown && !out.is_error) {
             let number = self.redactor.redact(&same.number);
             out.content.push_str(&format!(
@@ -3439,7 +3444,7 @@ impl McpClientTools {
             };
             if earlier_call.withheld {
                 return format!(
-                    "A call of this tool that somebody else asked for, in a message you are answering too, was sent at {} and {left}. Its details are theirs, so they aren't shown here. The owner can check.",
+                    "Another call of this tool, which somebody else in this conversation may have asked for, was sent at {} and {left}. Its details may be theirs, so they aren't shown here. If it could be the one you are about to make, ask here before you make it again; the owner can check.",
                     when(earlier_call.first_sent_ms)
                 );
             }
@@ -3462,6 +3467,9 @@ impl McpClientTools {
         }
         let number = match (&earlier.same, &contract.number_field) {
             (None, _) => "it goes out as a new one".to_string(),
+            (Some(same), Some(_)) if same.withheld => {
+                "it goes out under the same number, so a service that keeps these numbers won't do it twice".to_string()
+            }
             (Some(same), Some(field)) => format!(
                 "with `{field}` left out it goes out under the same number, `{}`, so a service that keeps these numbers won't do it twice. To have another one besides it, give `{field}` a number of your own",
                 same.number

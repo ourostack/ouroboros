@@ -241,22 +241,25 @@ pub(super) struct Unanswered {
     /// Somebody is still waiting for its answer.
     #[serde(skip)]
     pub under_way: bool,
-    /// Somebody else asked for it, so its details aren't for this guest.
+    /// Somebody else may have asked for it, so its details aren't for this guest.
     #[serde(skip)]
     pub withheld: bool,
+    /// This guest's turn answers a message that asked for it.
+    #[serde(skip)]
+    pub carried: bool,
     #[serde(skip)]
     path: PathBuf,
 }
 
 impl Unanswered {
-    /// It as a guest's turn in `session` on `message` may know it: whole if they asked for it, that
-    /// there is one if the turn answers the message that asked for it, and otherwise not at all.
+    /// It as a guest's turn in `session` on `message` may know it: whole if they asked for it, only
+    /// that there is one if somebody else in the conversation did, and otherwise not at all.
     fn for_guest(mut self, session: &str, message: Option<&Arc<Answering>>) -> Option<Self> {
         self.withheld = self.asker.as_deref() != message.and_then(|m| m.asker());
         let asked =
             |m: &Arc<Answering>| self.was_for(m) || self.asked_in.iter().any(|key| m.is_on(key));
-        let knows = !self.withheld || message.is_some_and(asked);
-        (knows && self.placed_for(session, message)).then_some(self)
+        self.carried = message.is_some_and(asked);
+        self.placed_for(session, message).then_some(self)
     }
 
     /// It was answered, in another conversation or before a restart.
@@ -413,6 +416,14 @@ struct Told {
     turn: Option<Weak<Answering>>,
     /// It was answered by then.
     answered: bool,
+}
+
+impl Told {
+    /// Only this says it. What a turn that is gone was shown may never have been saved with it, so
+    /// that doesn't count.
+    fn is_unsaved(&self) -> bool {
+        !self.saved && (self.turn.as_ref()).is_none_or(|turn| turn.strong_count() > 0)
+    }
 }
 
 /// An answered call and the turn of this process that got the answer.
@@ -635,9 +646,7 @@ impl Book {
         if told.is_some_and(|t| to.reply.is_some() && t.reply == to.reply) {
             return false;
         }
-        // What a turn that is gone was shown may never have been saved.
-        let there = |t: &&Told| t.turn.as_ref().is_none_or(|turn| turn.strong_count() > 0);
-        let unsaved = told.filter(|t| !t.saved).filter(there).map(|t| &t.to);
+        let unsaved = told.filter(|t| t.is_unsaved()).map(|t| &t.to);
         let mut shown = call.shown.iter().chain(unsaved);
         shown.any(|s| {
             s.session == to.session && (to.message.is_none() || s.message.as_deref() == to.message)
@@ -692,7 +701,9 @@ impl Book {
         let _turn = self.turn();
         let shown: Vec<_> = {
             let told = self.told();
-            let unsaved = told.iter().filter(|t| t.path == call.path && !t.saved);
+            let unsaved = told
+                .iter()
+                .filter(|t| t.path == call.path && t.is_unsaved());
             unsaved.map(|t| t.to.clone()).collect()
         };
         self.forget_told(&call.path);
@@ -761,6 +772,7 @@ impl Book {
             kept: None,
             under_way: false,
             withheld: false,
+            carried: false,
             path: self.dir.join(format!("{name}.json")),
         };
         Ok(sending(call, new.session, Vec::new()))
