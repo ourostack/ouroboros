@@ -1053,8 +1053,9 @@ pub struct Daemon {
     /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
     /// last looked, each with its session. `None` until it first does.
     in_doubt: Mutex<Option<BTreeMap<String, Value>>>,
-    /// Held while the one task that wakes the agent for failed messages is made or settled.
-    unanswered_wake: Mutex<()>,
+    /// Held while the one task that wakes the agent for failed messages is made, listed or settled.
+    /// Holds the keys its latest run lists.
+    unanswered_wake: Mutex<Vec<String>>,
     #[cfg(windows)]
     foreground_exits: ouro_sandbox::ForegroundExits,
     #[cfg(windows)]
