@@ -1988,3 +1988,69 @@ fn a_refused_stored_item_is_named_removed_by_the_recovery_turn_and_the_next_turn
     assert_completed(&next);
     assert_eq!(next.text, "All set.");
 }
+
+/// Where the result of the call about `row` is in `messages`.
+fn result_for(messages: &[Message], row: u64) -> usize {
+    let asks = |m: &Message| {
+        (m.content.iter())
+            .any(|b| matches!(b, ContentBlock::ToolUse { input, .. } if input["row"] == row))
+    };
+    messages.iter().position(asks).expect("the call is there") + 1
+}
+
+/// A provider that sends no call ids has the same one stored for every step, so once output has
+/// left, results differ only in where they are.
+#[test]
+fn a_trimmed_chat_removes_and_names_the_right_result_when_every_call_has_one_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(
+        dir.path(),
+        json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
+    );
+    let stored: Vec<_> = (0..20)
+        .flat_map(|row| {
+            let call = ContentBlock::tool_use("call_0", "fetch_report", json!({"row": row}));
+            let found = format!("Row {row} matched. ").repeat(100);
+            [
+                Message::user_text(format!("What is in row {row}?")),
+                Message::assistant(vec![call]),
+                Message::user(vec![ContentBlock::tool_result("call_0", found, false)]),
+                Message::assistant_text("Progress. ".repeat(440)),
+            ]
+        })
+        .collect();
+    seed_history(&root, "ledger", &stored);
+    let (d, _) = daemon(&root);
+    let remove = result_for(&stored, 10);
+    let model = Scripted::new(move |n, request| {
+        if n == 0 {
+            return stream(vec![
+                Ok(ModelEvent::Block(ContentBlock::tool_use(
+                    "call_0",
+                    "chat_history",
+                    json!({"remove": remove}),
+                ))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]);
+        }
+        let refused = result_for(&request.sendable().messages, 12);
+        Err(ModelError::InvalidRequest(format!(
+            "HTTP 400: messages.{refused}.content.0: this block is refused"
+        )))
+    });
+
+    let failed = d
+        .run_turn(&turn("ledger", "And row 20?", "k1"), model.as_ref())
+        .unwrap_err()
+        .to_string();
+
+    let trimmed = events(&d, "context_trimmed");
+    assert!(attr(&trimmed[0], "messages_dropped").as_u64().unwrap() > 0);
+    let saved = saved_history(&root, "ledger");
+    let marked: Vec<_> = (0..saved.len())
+        .filter(|&i| saved[i].removed.is_some())
+        .collect();
+    assert_eq!(marked, [result_for(&saved, 10)]);
+    let named = format!("[stored history item {}]", result_for(&saved, 12));
+    assert!(failed.contains(&named), "{failed}");
+}

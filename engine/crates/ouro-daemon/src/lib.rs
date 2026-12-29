@@ -2160,6 +2160,11 @@ impl<'a> TrimmingExecutor<'a> {
         kept
     }
 
+    /// How many of the loop's messages its steps have dropped.
+    fn dropped(&self) -> usize {
+        self.state().dropped
+    }
+
     /// The prompt tokens the provider measured for the turn's last request, if it reported any
     /// and the request held the whole history.
     fn measured_prompt_tokens(&self) -> Option<u64> {
@@ -6875,10 +6880,11 @@ impl Daemon {
         };
         // Where the turn's own messages start: at its first step when it goes on from one.
         let own = cut_off.as_ref().map_or(history.len(), |(start, _)| *start);
-        let stored = |turn: Cow<'_, [Message]>| -> Vec<Message> {
+        // `dropped` is how many stored items `turn` no longer holds.
+        let stored = |turn: Cow<'_, [Message]>, dropped: usize| -> Vec<Message> {
             let mut saved: Vec<Message> =
                 kept.iter().cloned().chain(turn.iter().cloned()).collect();
-            chat_history.apply(&mut saved);
+            chat_history.apply(&mut saved, dropped);
             saved
         };
         let hooks = Arc::new(self.hooks()?);
@@ -7070,11 +7076,15 @@ impl Daemon {
             self.steering.note_ran(&req.session, tools);
         };
         note_ran(&history);
+        // How many of the items stored before the turn the saved history no longer holds.
+        let gone = Cell::new(0);
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
-            let mut saved = stored(looped.saved(history));
+            let dropped = trim.messages_dropped + looped.dropped();
+            let mut saved = stored(looped.saved(history), dropped);
             looped.keep_untold(history, &mut saved, key);
             if self.checkpoint_history(&req.session, &saved, &history_gen) {
+                gone.set(dropped);
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
                 if since.iter().any(|m| m.role == Role::Assistant)
@@ -7151,9 +7161,10 @@ impl Daemon {
             return Ok(report(key, "in_progress", ""));
         }
         let before = kept.len() + trim.messages_dropped;
-        let outcome =
-            outcome.map_err(|e| self.name_refused_item(&req.session, e, &looped, before))?;
-        let mut saved = stored(looped.saved(&history));
+        let outcome = outcome
+            .map_err(|e| self.name_refused_item(&req.session, e, &looped, before, gone.get()))?;
+        let dropped = trim.messages_dropped + looped.dropped();
+        let mut saved = stored(looped.saved(&history), dropped);
         looped.keep_untold(&history, &mut saved, key);
         let new_gen = self
             .save_history_cas(&req.session, &saved, history_gen.get())
@@ -7183,13 +7194,15 @@ impl Daemon {
 
     /// `error` naming the stored history item a provider refused the request for, when it
     /// pointed at one (`messages.N`), so a recovery turn can remove it (`chat_history`).
-    /// `before` is how many stored items come before the loop's history.
+    /// `before` is how many stored items came before the loop's history, and `gone` how many of
+    /// them the saved history no longer holds.
     fn name_refused_item(
         &self,
         session: &str,
         error: TurnError,
         looped: &TrimmingExecutor<'_>,
         before: usize,
+        gone: usize,
     ) -> TurnError {
         let TurnError::Model(ModelError::InvalidRequest(detail)) = &error else {
             return error;
@@ -7198,7 +7211,7 @@ impl Daemon {
         else {
             return error;
         };
-        match chat_history::locate(&history, &message, before + at) {
+        match chat_history::locate(&history, &message, (before + at).saturating_sub(gone)) {
             Some(item) => TurnError::Model(ModelError::InvalidRequest(
                 ouro_core::message::with_stored_item(detail, item),
             )),

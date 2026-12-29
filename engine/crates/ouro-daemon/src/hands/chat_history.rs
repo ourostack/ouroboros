@@ -67,12 +67,15 @@ impl ChatHistory {
         &self.shown
     }
 
-    /// Marks in `history`, the history about to be saved, each item this turn removed or put
-    /// back. An item is found where it was stored, or else (an earlier trim moved it) as the
-    /// same message nearest there; one trimmed away since needs nothing.
-    pub fn apply(&self, history: &mut [Message]) {
+    /// Marks in `history`, the history about to be saved without the first `dropped` stored
+    /// items, each item this turn removed or put back. One trimmed away since needs nothing.
+    pub fn apply(&self, history: &mut [Message], dropped: usize) {
         for (&item, mark) in self.edits().iter() {
-            if let Some(at) = locate(history, &self.stored[item], item) {
+            // Where it is now: results whose output left can look the same everywhere else.
+            let Some(near) = item.checked_sub(dropped) else {
+                continue;
+            };
+            if let Some(at) = locate(history, &self.stored[item], near) {
                 history[at].removed = mark.clone();
             }
         }
@@ -403,6 +406,20 @@ mod tests {
         )])]);
         let said = t.run(&json!({})).unwrap();
         assert!(said.contains("0 user: [unknown block \"later\"]"), "{said}");
+    }
+
+    /// With one id for every call, results whose output has left differ only in where they are.
+    #[test]
+    fn an_edit_marks_its_own_item_after_a_trim_moved_it() {
+        let step = |said: &str| Message::user(vec![ContentBlock::tool_result("c", said, false)]);
+        let tool = tool(["hay", "oats", "barn", "shed", "loft"].map(step).to_vec());
+        for item in [0, 2] {
+            tool.run(&json!({"remove": item})).unwrap();
+        }
+        let mut saved = vec![step(OUTPUT_LEFT); 4];
+        tool.apply(&mut saved, 1);
+        let marked: Vec<_> = saved.iter().map(|m| m.removed.is_some()).collect();
+        assert_eq!(marked, [false, true, false, false]);
     }
 
     /// A provider can use a call's id again, so only output that has left matches any other.
