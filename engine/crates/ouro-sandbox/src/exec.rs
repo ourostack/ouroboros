@@ -323,15 +323,11 @@ mod tests {
         !crate::is_alive(pid)
     }
 
-    /// Prints the last background pid once it runs `sleep`: until then it has the shell's name.
-    const STARTED: &str =
-        "p=$!; until ps -o comm= -p $p | grep -q sleep; do sleep 0.01; done; echo $p";
-
     #[test]
     fn what_a_command_left_running_is_named_and_ended() {
         let turn = CancelToken::new();
         let out = worker(
-            &format!("(sleep 30 >/dev/null 2>&1 & {STARTED}); exit 3"),
+            "(sleep 30 >/dev/null 2>&1 & echo $!); exit 3",
             &turn,
             20_000,
         );
