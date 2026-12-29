@@ -12,7 +12,8 @@ vi.mock("child_process", async (importOriginal) => {
 
 import { getAgentRoot } from "../../heart/identity"
 import { loadProduct, PRODUCT_SEAM_VERSION } from "../../heart/product/active"
-import { registerGlobalLogSink } from "../../nerves"
+import { registerGlobalLogSink, type LogEvent } from "../../nerves"
+import { validateSchemaAndRedaction } from "../../nerves/coverage/audit"
 import type { ProductHiddenValue } from "../../heart/product/types"
 import { RESULT_WITHHELD, valueHider } from "../../repertoire/hidden-values"
 import { getShellSession, resetShellSessions, spawnBackgroundShell, tailShellSession } from "../../repertoire/shell-sessions"
@@ -57,6 +58,18 @@ describe("the values a product hides", () => {
 
   const authorizationHidden = "[hidden: authorization header]"
   const fabricatedHeader = (username: string) => `Basic ${Buffer.from(`${username}:fixture-password-only`).toString("base64")}`
+  const overlappingValue = { name: "fixture key", value: "Zml4dHVyZS11c2Vy" }
+  const schemeValue = { name: "scheme fixture", value: "Basic Zml4dHVyZS11c2VyOm9sZHB3" }
+  const slashCredential = Buffer.from("rr:???fixture-password").toString("base64")
+  const renderedHeaders = [
+    JSON.stringify({ Authorization: fabricatedHeader("json-reader"), status: "connection refused" }),
+    JSON.stringify({ output: `Authorization:\tBasic\t${slashCredential}\nconnection refused` }),
+    JSON.stringify({ Authorization: `Basic ${slashCredential}`, status: "connection refused" }).replaceAll("/", "\\u002f"),
+    JSON.stringify({ output: `Authorization: Basic ${Buffer.from("abcfixture-user:fixture-password").toString("base64")}\nconnection refused` }),
+    JSON.stringify({ Authorization: `Basic ${slashCredential}`, status: "connection refused" }).replace(slashCredential, `\\u0063${slashCredential.slice(1)}`),
+    JSON.stringify({ Authorization: `Basic ${slashCredential}`, status: "connection refused" }).replace("Basic ", "Basic\\u0020"),
+    JSON.stringify({ Authorization: "Basic Zml4dHVyZS11c2VyOm9sZHB3LW5ldy1zZWNyZXQ=", status: "connection refused" }),
+  ].map((output) => output.replaceAll("/", "\\/"))
   const mockCommand = (stdout: string, stderr = "", error: Error | null = null) => {
     vi.mocked(exec).mockImplementationOnce(((_command: string, _options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
       queueMicrotask(() => callback(error, stdout, stderr))
@@ -82,6 +95,22 @@ describe("the values a product hides", () => {
     expect(await shell(command)).toBe(`connected\nAuthorization: Basic ${authorizationHidden}\nport: 8989\n`)
   })
 
+  it.each(renderedHeaders)("hide JSON-rendered sign-in values without breaking their surrounding structure (%s)", (output) => {
+    const shown = hide(output, overlappingValue.value, schemeValue.value)
+    expect(shown).toContain(authorizationHidden)
+    expect(shown).not.toContain("Zml4dHVyZS1wYXNzd29yZA==")
+    expect(shown).not.toContain("OmZpeHR1cmUtcGFzc3dvcmQ=")
+    expect(shown).not.toContain("LW5ldy1zZWNyZXQ=")
+    expect(JSON.stringify(JSON.parse(shown))).toContain("connection refused")
+    expect(hide(shown)).toBe(shown)
+  })
+
+  it("preserve saved-value masking when a malformed sign-in header contains a saved value", () => {
+    const savedValue = "abcd_SECRET-1234567890"
+    expect(hide(`Authorization: Basic ${savedValue}\nconnection refused`, savedValue))
+      .toBe("Authorization: Basic ***\nconnection refused")
+  })
+
   it("hold sign-in headers back when the saved-value reader fails", () => {
     saved = () => { throw new Error("fixture reader unavailable") }
     const hider = valueHider(ctx)
@@ -99,24 +128,66 @@ describe("the values a product hides", () => {
   })
 
   it.each([3, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"])("hide sign-in headers in failed command streams and errors (%s)", async (code) => {
-    const auth = fabricatedHeader("failed-reader")
-    mockCommand(`output\nAuthorization: ${auth}\n${KEY}\n`, `warning\n> Proxy-Authorization: ${auth}\nconnection refused\n`, Object.assign(new Error(), { code }))
-    const outcome = await executeTool("shell", { command: "fixture-command --fail" }, ctx)
-    const error = (outcome as { error: Error & { stdout: string; stderr: string } }).error
-    for (const text of [outcome.text, error.message, error.stack!, error.stdout, error.stderr]) expect(text).not.toContain(auth)
-    expect(error.stdout).toContain(`Authorization: Basic ${authorizationHidden}`)
-    expect(error.stdout).toContain(HIDDEN)
-    expect(error.stderr).toContain("connection refused")
-    expect(error.stderr).toContain(`Proxy-Authorization: Basic ${authorizationHidden}`)
-    expect(outcome.text).toContain(code === 3 ? "exited with code 3" : "exceeded the output buffer")
+    const logged: LogEvent[] = []
+    const stop = registerGlobalLogSink((entry) => { if (entry.event === "tool.error") logged.push(entry) })
+    try {
+      const auth = fabricatedHeader("failed-reader")
+      mockCommand(`output\nAuthorization: ${auth}\n${KEY}\n`, `warning\n> Proxy-Authorization: ${auth}\nconnection refused\n`, Object.assign(new Error(), { code }))
+      const outcome = await executeTool("shell", { command: "fixture-command --fail" }, ctx)
+      const error = (outcome as { error: Error & { stdout: string; stderr: string } }).error
+      for (const text of [outcome.text, error.message, error.stack!, error.stdout, error.stderr]) expect(text).not.toContain(auth)
+      expect(error.stdout).toContain(`Authorization: Basic ${authorizationHidden}`)
+      expect(error.stdout).toContain(HIDDEN)
+      expect(error.stderr).toContain("connection refused")
+      expect(error.stderr).toContain(`Proxy-Authorization: Basic ${authorizationHidden}`)
+      expect(outcome.text).toContain(code === 3 ? "exited with code 3" : "exceeded the output buffer")
+      expect(logged).toHaveLength(1)
+      expect(validateSchemaAndRedaction(logged)).toEqual([])
+      expect(logged[0]!.message).toContain("connection refused")
+      expect(logged[0]!.message).toContain("[REDACTED:basic_authorization]")
+      expect(logged[0]!.message).not.toContain(auth)
+    } finally { stop() }
   })
 
   it("hide sign-in headers in a thrown diagnostic and its stack", async () => {
-    const auth = fabricatedHeader("error-reader")
-    const error = new Error(`request failed\n> Authorization: ${auth}\nconnection refused`)
-    const outcome = await executeTool("read_file", { path: "unused-fixture" }, ctx, async () => { throw error })
-    expect(outcome.text).toBe(`request failed\n> Authorization: Basic ${authorizationHidden}\nconnection refused`)
-    expect(error.stack).not.toContain(auth)
+    const logged: LogEvent[] = []
+    const stop = registerGlobalLogSink((entry) => { if (entry.event === "tool.error") logged.push(entry) })
+    try {
+      const auth = fabricatedHeader("error-reader")
+      const error = new Error(`request failed\n> Authorization: ${auth}\nconnection refused`)
+      const outcome = await executeTool("read_file", { path: "unused-fixture" }, ctx, async () => { throw error })
+      expect(outcome.text).toBe(`request failed\n> Authorization: Basic ${authorizationHidden}\nconnection refused`)
+      expect(error.stack).not.toContain(auth)
+      expect(logged).toHaveLength(1)
+      expect(validateSchemaAndRedaction(logged)).toEqual([])
+      expect(logged[0]!.message).toContain("request failed")
+      expect(logged[0]!.message).toContain("connection refused")
+    } finally { stop() }
+  })
+
+  it.each(renderedHeaders)("hide JSON-rendered sign-in values in ordinary and exceptional output and saved copies (%s)", async (output) => {
+    saved = () => [overlappingValue, schemeValue]
+    mockCommand(output)
+    const shown = await shell("fixture-command")
+    expect(shown).toBe(valueHider(ctx).hide(output))
+    mockCommand(output, output, Object.assign(new Error(), { code: 3 }))
+    const outcome = await executeTool("shell", { command: "fixture-command --fail" }, ctx)
+    const error = (outcome as { error: Error & { stdout: string; stderr: string } }).error
+    for (const text of [outcome.text, error.message, error.stack!, error.stdout, error.stderr]) {
+      expect(text).toContain(authorizationHidden)
+      expect(text).not.toContain("Zml4dHVyZS1wYXNzd29yZA==")
+      expect(text).not.toContain("OmZpeHR1cmUtcGFzc3dvcmQ=")
+      expect(text).not.toContain("LW5ldy1zZWNyZXQ=")
+    }
+    mockCommand(`${output}\n${"diagnostic line\n".repeat(2100)}finished\n`)
+    expect(await shell("fixture-command --long-output")).toContain("output cut")
+    const [file] = fs.readdirSync(path.join(home, "state", "tool-output"))
+    const copy = fs.readFileSync(path.join(home, "state", "tool-output", file!), "utf8")
+    expect(copy).toContain(authorizationHidden)
+    expect(copy).not.toContain("Zml4dHVyZS1wYXNzd29yZA==")
+    expect(copy).not.toContain("OmZpeHR1cmUtcGFzc3dvcmQ=")
+    expect(copy).not.toContain("LW5ldy1zZWNyZXQ=")
+    expect(copy).toContain("finished")
   })
 
   it("hide sign-in headers before foreground output is cut and saved", async () => {
@@ -156,6 +227,25 @@ describe("the values a product hides", () => {
     expect(shown).not.toContain("Z".repeat(10))
     expect(shown).not.toContain("R".repeat(10))
     expect(shown).toContain(`Authorization: Basic ${authorizationHidden}`)
+  })
+
+  it.each(renderedHeaders)("hide JSON-rendered sign-in values across background chunks (%s)", async (output) => {
+    saved = () => [overlappingValue, schemeValue]
+    const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), stdin: null, pid: 7, kill: vi.fn() })
+    vi.mocked(spawn).mockReturnValueOnce(proc as never)
+    const { id } = spawnBackgroundShell("fixture-command", { agentName: "helper", agentRoot: home })
+    const split = output.indexOf("Basic") + "Basic".length + 6
+    proc.stdout.emit("data", Buffer.from(output.slice(0, split)))
+    expect(await execTool("shell_tail", { id }, ctx)).toContain(authorizationHidden)
+    proc.stdout.emit("data", Buffer.from(`${output.slice(split)}\nfinished\n`))
+    for (const shown of [await execTool("shell_tail", { id }, ctx), await execTool("shell_status", { id }, ctx)]) {
+      expect(shown).toContain(authorizationHidden)
+      expect(shown).not.toContain("Zml4dHVyZS1wYXNzd29yZA==")
+      expect(shown).not.toContain("OmZpeHR1cmUtcGFzc3dvcmQ=")
+      expect(shown).not.toContain("LW5ldy1zZWNyZXQ=")
+      expect(shown).toContain("connection refused")
+      expect(shown).toContain("finished")
+    }
   })
 
   it("are replaced in what a command prints, while the command gets the real one", async () => {

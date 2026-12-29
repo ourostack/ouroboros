@@ -95,6 +95,32 @@ describe("nerves/redact", () => {
       expect(result).toBe("Authorization: [REDACTED:bearer_token]")
     })
 
+    it("redacts whole Basic headers, including already-hidden values, without losing neighboring diagnostics", () => {
+      const credential = Buffer.from("rr:???fixture-password").toString("base64")
+      const diagnostic = "authorization failed; missing authorization header\nconnection refused"
+      for (const header of [
+        `Authorization: Basic ${credential}`,
+        "> pRoXy-AuThOrIzAtIoN:\tBasic [hidden: authorization header]",
+        `Authorization: Basic ${credential.replaceAll("/", "\\/")}`,
+        `Authorization: Basic ${credential.replaceAll("/", "\\u002f")}`,
+        `Authorization: Basic \\u0063${credential.slice(1)}`,
+        `Authorization: Basic\\u0020${credential}`,
+        JSON.stringify(JSON.stringify({ output: `Authorization:\tBasic\t${credential}` })),
+        "Authorization: Basic YWJj[hidden: fixture key; read it into a variable]OmZpeHR1cmUtcGFzc3dvcmQ=",
+        `"Authorization":"Basic ${credential}"`,
+      ]) {
+        const shown = redactString(`${diagnostic}\n${header}\nport: 8989`)
+        expect(shown).toContain(diagnostic)
+        expect(shown).toContain("[REDACTED:basic_authorization]")
+        expect(shown).toContain("port: 8989")
+        expect(shown).not.toContain(credential)
+        expect(shown).not.toContain("OmZpeHR1cmUtcGFzc3dvcmQ=")
+        expect(shown).not.toContain("Zml4dHVyZS1wYXNzd29yZA==")
+        expect(shown).not.toMatch(/\bauthorization\b["']?\s*[:=]/i)
+        expect(redactString(shown)).toBe(shown)
+      }
+    })
+
     it("redacts generic API key assignments", () => {
       const input = "api_key=abc123def"
       const result = redactString(input)
