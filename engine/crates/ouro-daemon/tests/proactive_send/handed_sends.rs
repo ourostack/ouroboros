@@ -1200,11 +1200,12 @@ fn a_cut_is_made_once_whatever_becomes_of_the_turns_around_it() {
 #[test]
 fn a_refused_turn_leaves_the_chat_as_small_as_it_was() {
     let (world, _) = World::at_send_time();
-    for tokens in [1_000, 400_000] {
-        // The second time the refused turn also cuts the chat.
+    // The refused turn cuts the chat the second time, and its own message is long the third.
+    for (tokens, long) in [(1_000, 0), (400_000, 0), (1_000, 100_000)] {
+        let ask = format!("Read this: {}", "harbour ".repeat(long));
         let model = ScriptedModel::new(Box::new(move |_, _| Ok(reply(tokens))));
         turn(&world, "Anything new?", Trust::Family, &model);
-        let mut request = TurnRequest::new(CHAT, "Read the long one");
+        let mut request = TurnRequest::new(CHAT, ask);
         request.inbound_key = Some(world.next_key("turn"));
         request.trust = Trust::Family;
         let refusing = ScriptedModel::new(Box::new(|_, step| match step {
@@ -1215,8 +1216,40 @@ fn a_refused_turn_leaves_the_chat_as_small_as_it_was() {
         assert_eq!(refused.status, "refused");
         let model = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
         let next = turn(&world, "And now?", Trust::Family, &model);
-        assert_eq!(next.trimmed_messages, 0, "{tokens}");
+        assert_eq!(next.trimmed_messages, 0, "{tokens} {long}");
     }
+}
+
+#[test]
+fn a_turn_refused_after_its_approval_leaves_the_chat_as_small_as_it_was() {
+    let (world, _) = World::at_send_time();
+    let model = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+    turn(&world, "Anything new?", Trust::Family, &model);
+    let mut request = TurnRequest::new(CHAT, "Get us a table");
+    request.inbound_key = Some(world.next_key("table"));
+    request.trust = Trust::Family;
+    let asking = ScriptedModel::new(Box::new(|_, _| {
+        let mut step = reply(300_000);
+        step[0] = ModelEvent::Block(ContentBlock::tool_use("book", "book", json!({})));
+        step[2] = ModelEvent::Stop(StopReason::ToolUse);
+        Ok(step)
+    }));
+    let card = world.daemon.run_turn(&request, &asking).unwrap();
+    let card = card.approval.unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let refusing = ScriptedModel::new(Box::new(|_, _| Err(ModelError::Refused("safety".into()))));
+    let refused = world
+        .daemon
+        .decide_approval(&answer, None, LaneName::Outward, &refusing)
+        .unwrap();
+    assert_eq!(refused.status, "refused");
+    let next = turn(&world, "And now?", Trust::Family, &model);
+    assert_eq!(next.trimmed_messages, 0);
 }
 
 #[test]
