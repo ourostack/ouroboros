@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows_spawn::{Child, Job};
 
+// Copilot, 2026-12-28: reuse the shutdown grace below as an estimated budget for discovery
+// and again for exit and pipe closure after a kill.
+#[cfg(unix)]
+pub(crate) const GRACE: Duration = Duration::from_millis(250);
+
 /// The foreground commands running now. Held while one starts, so none is missed.
 static RUNNING: Mutex<Vec<Arc<Running>>> = Mutex::new(Vec::new());
 
@@ -213,8 +218,12 @@ impl Foreground {
                 // 250 ms: Copilot, 2026-12-22, the grace the MCP client gives a server it stops,
                 // enough for a short handler without making a cancelled turn wait (an estimate).
                 // Tests give a busy runner longer.
-                let grace = if cfg!(test) { 2_000 } else { 250 };
-                let deadline = Instant::now() + Duration::from_millis(grace);
+                let grace = if cfg!(test) {
+                    Duration::from_secs(2)
+                } else {
+                    GRACE
+                };
+                let deadline = Instant::now() + grace;
                 while (interrupted || output_open()) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
