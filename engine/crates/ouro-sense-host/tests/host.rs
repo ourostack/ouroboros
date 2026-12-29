@@ -2704,7 +2704,9 @@ fn a_hung_chat_answers_again_without_an_operator() {
     let (jobs, restart) = channel();
     let clock = Arc::new(ouro_core::exec::ManualClock::new(1));
     let rig = rig_on(clock.clone(), Arc::new(Jobs(jobs)), |c| {
-        c.limits.heartbeat_interval_ms = 100;
+        // The host drops a sense after four missed beats of real time, the replacement too. One
+        // second leaves a stalled CI runner four seconds before that costs it the answer.
+        c.limits.heartbeat_interval_ms = 1_000;
         c.settle_ms = 0;
     });
     let (plugin, host_end) = duplex();
