@@ -1,0 +1,1 @@
+On a Mac whose keychain is locked, `ouro a2a identity` answers from its sealed copy straight away, and macOS no longer asks for the keychain password. Where there is no copy, macOS asks once: a daemon that keeps retrying no longer brings the dialog back.

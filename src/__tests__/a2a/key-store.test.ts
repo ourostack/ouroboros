@@ -104,7 +104,7 @@ describe("a2aKeySlot", () => {
     let missing = false
     const waits: unknown[] = []
     const spawnSync = ((_command: string, args: string[], options: { timeout?: number }) => {
-      waits.push([args[0], options.timeout])
+      if (args[0] !== "-l") waits.push([args[0], options.timeout])
       if (missing) return { status: 44, stdout: "", stderr: "" }
       if (args[0] === "default-keychain" || answers) return { status: 0, stdout: "", stderr: "" }
       return { status: null, stdout: "", stderr: "", error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }) }
@@ -133,6 +133,31 @@ describe("a2aKeySlot", () => {
       ["find-generic-password", 5_000], ["find-generic-password", 30_000],
       ["default-keychain", 5_000], ["-i", 5_000],
     ])
+  })
+
+  it("doesn't ask anyone to unlock a keychain when there is a copy, and asks only once when there is none", () => {
+    let locked = true
+    const { calls, spawnSync } = tool((args) => {
+      if (args[0] === "-l") return { status: 0, stdout: locked ? "locked\n" : "open\n" }
+      if (args[0] === "default-keychain" || !locked) return { status: 0, stdout: args[0] === "find-generic-password" ? SEED : "" }
+      return { status: null, error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }) }
+    })
+    const ran = (work: () => unknown) => {
+      calls.length = 0
+      let said: unknown
+      try { said = work() } catch (error) { said = error }
+      return { said, asked: calls.some(({ args }) => args[0] === "find-generic-password" || args[0] === "-i") }
+    }
+    const refused = { asked: false, said: expect.objectContaining({ code: "keychain-refused", message: expect.stringContaining("macOS Keychain: the keychain is locked. Blocked by macOS: it needs its password first. Fix: unlock it in Keychain Access, then try again.") as string }) as unknown }
+    const slot = a2aKeySlot("default", { platform: "darwin", spawnSync })
+    expect(ran(() => slot.read({ haveCopy: true }))).toEqual(refused)
+    expect(ran(() => slot.add(SEED, { haveCopy: true }))).toEqual(refused)
+    // Nothing else has the key, so somebody gets the chance to unlock it, once.
+    expect(ran(() => slot.read())).toMatchObject({ asked: true, said: { message: expect.stringContaining("did not respond") as string } })
+    expect(ran(() => slot.read())).toEqual(refused)
+    expect(ran(() => slot.add(SEED))).toEqual(refused)
+    locked = false
+    expect(ran(() => slot.read({ haveCopy: true }))).toEqual({ asked: true, said: SEED })
   })
 
   it("uses a Linux Secret Service that answers, with the key on standard input", () => {
