@@ -225,6 +225,37 @@ fn a_silent_model_is_asked_again_and_the_first_answer_is_used() {
 }
 
 #[test]
+fn a_cancelled_loser_cannot_keep_the_winning_turn_alive() {
+    let rig = Rig::new(None);
+    let mut stream = rig.stream(true);
+    let (_, initial) = rig.start();
+    let initial_open = initial.alive_while(Alive::ModelOpen);
+    assert_eq!(rig.cancel.alive_inside(), Alive::ModelOpen);
+    rig.clock.set(30_000);
+    let (_, extra) = rig.start();
+    let extra_open = extra.alive_while(Alive::ModelOpen);
+    rig.send(2, ModelEvent::TextDelta("answer".into()));
+    drop(extra_open);
+    assert_eq!(
+        stream.next(),
+        Some(Ok(ModelEvent::TextDelta("answer".into())))
+    );
+    assert!(initial.is_cancelled());
+    assert_eq!(rig.cancel.alive_inside(), Alive::Nothing);
+    let beats = rig.cancel.beats();
+    initial.beat();
+    drop(initial_open);
+    assert_eq!(rig.cancel.beats(), beats);
+    rig.usage(1);
+    rig.end(1);
+    rig.end(2);
+    collect_response(stream).unwrap();
+    let discarded = rig.discarded.recv_timeout(WATCHDOG).unwrap();
+    assert_eq!(discarded.attrs["usage_complete"], true);
+    assert_eq!(discarded.attrs["output_tokens"], 7);
+}
+
+#[test]
 fn an_accepted_request_with_no_headers_is_also_asked_again() {
     let (release, header) = mpsc::channel();
     let rig = Rig::new(Some(header));

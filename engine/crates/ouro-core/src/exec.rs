@@ -5,7 +5,7 @@ use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
@@ -239,7 +239,7 @@ struct TurnSignals {
     /// Each tool call under way that can say nothing for long.
     limits: Mutex<Vec<Limit>>,
     /// What else the turn has open, by number, for as long as that takes.
-    open: Mutex<Vec<(u64, Alive)>>,
+    open: Mutex<Vec<Open>>,
     opened: AtomicU64,
     waiting: AtomicU64,
     parent: Option<Arc<TurnSignals>>,
@@ -269,6 +269,13 @@ struct Limit {
     limit: Duration,
     what: Alive,
     began: Instant,
+}
+
+#[derive(Debug)]
+struct Open {
+    id: u64,
+    what: Alive,
+    owner: Weak<TurnSignals>,
 }
 
 /// When a turn last beat, or began.
@@ -426,8 +433,11 @@ impl CancelToken {
 
     /// Marks progress: the turn loop beats as each tool call starts and ends, and whatever sees
     /// a long call get on (a shell's output, a sub-agent's steps, the model's stream) beats too.
+    /// Cancelled work cannot advance the surviving turn.
     pub fn beat(&self) {
-        self.0.root().beat();
+        if !self.is_cancelled() {
+            self.0.root().beat();
+        }
     }
 
     /// How many times the turn has beaten. A count that stands still is a turn that does too.
@@ -454,10 +464,15 @@ impl CancelToken {
 
     /// Says that `what` is alive in the turn, however long it says nothing, until the returned
     /// value is dropped. For what something else ends, such as a request with its own timeout.
+    /// A locally cancelled owner no longer keeps the shared turn alive.
     pub fn alive_while(&self, what: Alive) -> AliveWhile {
         let root = self.0.root();
         let id = root.opened.fetch_add(1, Ordering::SeqCst);
-        lock_open(root).push((id, what));
+        lock_open(root).push(Open {
+            id,
+            what,
+            owner: Arc::downgrade(&self.0),
+        });
         AliveWhile(self.clone(), id)
     }
 
@@ -469,8 +484,12 @@ impl CancelToken {
         if let Some(call) = call {
             return call.what;
         }
-        if let Some((_, what)) = lock_open(root).last() {
-            return *what;
+        if let Some(open) = lock_open(root).iter().rev().find(|open| {
+            open.owner
+                .upgrade()
+                .is_some_and(|owner| !owner.is_cancelled())
+        }) {
+            return open.what;
         }
         if self.waits() {
             return Alive::WaitingFor("something outside the turn");
@@ -717,7 +736,7 @@ fn lock_limits(root: &TurnSignals) -> MutexGuard<'_, Vec<Limit>> {
     root.limits.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn lock_open(root: &TurnSignals) -> MutexGuard<'_, Vec<(u64, Alive)>> {
+fn lock_open(root: &TurnSignals) -> MutexGuard<'_, Vec<Open>> {
     root.open.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -752,8 +771,31 @@ pub struct AliveWhile(CancelToken, u64);
 impl Drop for AliveWhile {
     fn drop(&mut self) {
         let root = self.0.0.root();
-        root.touch();
-        lock_open(root).retain(|(id, _)| *id != self.1);
+        if !self.0.is_cancelled() {
+            root.touch();
+        }
+        lock_open(root).retain(|open| open.id != self.1);
+    }
+}
+
+#[cfg(test)]
+mod cancelled_model_tests {
+    use super::{Alive, CancelToken};
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_cancelled_model_cannot_restart_the_surviving_turns_stillness_clock() {
+        let turn = CancelToken::new();
+        let model = turn.child();
+        let open = model.alive_while(Alive::ModelOpen);
+        let began = *turn.0.beat_at.0.lock().unwrap();
+        assert_eq!(turn.alive_inside(), Alive::ModelOpen);
+        model.cancel();
+        assert_eq!(turn.alive_inside(), Alive::Nothing);
+        model.beat();
+        drop(open);
+        assert_eq!(turn.beats(), 0);
+        assert_eq!(*turn.0.beat_at.0.lock().unwrap(), began);
     }
 }
 
