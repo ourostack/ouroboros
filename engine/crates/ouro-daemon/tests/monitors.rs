@@ -1406,6 +1406,19 @@ fn cancelling_a_watch_gives_the_matched_lines_no_turn_has_had() {
     let lines = cancel(&burst)["unsent_lines"].clone();
     assert_eq!(lines.as_array().unwrap().len(), 30, "{lines}");
 
+    // One longer than a single read (8 MiB) and than 1,000 lines gives the latest 1,000.
+    let flood = "i=0; while [ $i -lt 1200 ]; do echo READY $i; i=$((i+1)); done; \
+                 yes 'nothing of note' | head -c 9000000; echo; echo READY 1200; sleep 60";
+    let flood = watch(flood).unwrap();
+    w.wait_output(&flood, "READY 1200");
+    let latest: Vec<String> = (201..=1200).map(|i| format!("READY {i}")).collect();
+    let lines = cancel(&flood)["unsent_lines"].clone();
+    assert!(
+        lines == json!(latest),
+        "{} lines",
+        lines.as_array().unwrap().len()
+    );
+
     // A wake still queued, with more printed since it. The answer may be lost, so asking again
     // gives the lines again, also after a scan.
     let queued =
@@ -1444,30 +1457,38 @@ fn cancelling_an_event_watch_gives_its_unread_events_to_a_turn_with_its_trust() 
     let (made, failed) = w.call("schedule_task", made);
     assert!(!failed, "{made}");
     let id = made["watch_id"].as_str().unwrap();
-    let events = ["noise".to_string(), "build one".to_string()];
-    ouro_daemon::senses::events::append(&w.root, &events).unwrap();
+    let append = |lines: &[&str]| {
+        let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        ouro_daemon::senses::events::append(&w.root, &lines).unwrap();
+    };
+    append(&["noise", "build one"]);
+    // The first is in a wake still queued, and the second hasn't been read.
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
+    append(&["build two"]);
     let cancel = |trust| {
         w.call_as(trust, "cancel_scheduled_task", json!({"id": id}))
             .0
     };
-    let withheld = cancel(Trust::Friend);
-    let said = withheld["unsent_lines"].as_str().unwrap();
-    assert!(
-        said.starts_with("1 matched") && !said.contains("build"),
-        "{said}"
-    );
-    // Nor does listing the task show them to that turn.
     let listed = |trust| {
         let (listed, _) = w.call_as(trust, "list_scheduled_tasks", json!({"id": id}));
         listed["scheduled_tasks"][0]["watch"].clone()
     };
-    let shown = listed(Trust::Friend);
-    assert!(
-        shown.is_object() && !shown.to_string().contains("build one"),
-        "{shown}"
-    );
-    assert_eq!(listed(Trust::Own)["matched"], json!(["build one"]));
-    assert_eq!(cancel(Trust::Own)["unsent_lines"], json!(["build one"]));
+    // Neither listing the task nor cancelling it shows them to a turn with less trust.
+    let hidden = || {
+        let shown = listed(Trust::Friend);
+        assert!(shown.is_object(), "{shown}");
+        assert!(!shown.to_string().contains("build one"), "{shown}");
+    };
+    assert_eq!(listed(Trust::Own)["wake"]["lines"], json!(["build one"]));
+    hidden();
+    let withheld = cancel(Trust::Friend);
+    let said = withheld["unsent_lines"].as_str().unwrap();
+    assert!(said.starts_with("2 matched"), "{said}");
+    assert!(!withheld.to_string().contains("build one"), "{withheld}");
+    let both = json!(["build one", "build two"]);
+    assert_eq!(listed(Trust::Own)["matched"], both);
+    hidden();
+    assert_eq!(cancel(Trust::Own)["unsent_lines"], both);
 }
 
 /// Starts a watch whose line matches while its turn runs, then cancels it: at once, or after a
