@@ -148,15 +148,15 @@ struct Skipped {
 
 /// What one look at the bundle found.
 #[derive(Default)]
-struct Scan {
+pub(crate) struct Scan {
     /// Findings the bundle loader does not report itself, for doctor's `diagnostics`.
-    diagnostics: Vec<Diagnostic>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
     repairs: Vec<Repair>,
     skipped: Vec<Skipped>,
 }
 
 impl Scan {
-    fn of(root: &Path) -> Self {
+    pub(crate) fn of(root: &Path) -> Self {
         let mut scan = Self::default();
         for rel in PRIVATE_DIRS {
             scan.private_dir(root, rel);
@@ -668,10 +668,9 @@ fn write_then_rename(
     fs::rename(temp, path)
 }
 
-/// Adds the hygiene findings the bundle loader does not report to a doctor report and recounts
-/// its summary. Returns how many repairs `--fix` would make.
-pub(crate) fn extend_doctor(daemon: &Daemon, report: &mut Value) -> usize {
-    let scan = Scan::of(daemon.bundle().root());
+/// Adds the hygiene findings of `scan`, which the bundle loader does not report, and recounts
+/// the report's summary. Returns how many repairs `--fix` would make.
+pub(crate) fn extend_doctor(scan: &Scan, report: &mut Value) -> usize {
     add_findings(report, &scan.diagnostics);
     scan.repairs.len()
 }
@@ -844,6 +843,7 @@ fn left_note(skipped: &[Value]) -> String {
 }
 
 fn doctor_report(daemon: &Daemon, scan: &Scan, agent: &str, probe: bool) -> Value {
+    crate::doctor_progress::scanned(&scan.diagnostics);
     let mut data = crate::doctor_report::report(daemon, agent, probe);
     add_findings(&mut data, &scan.diagnostics);
     data

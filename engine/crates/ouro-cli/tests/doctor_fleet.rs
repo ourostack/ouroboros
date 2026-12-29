@@ -425,3 +425,38 @@ fn progress_says_each_check_with_what_was_found_before_it() {
     let last = said.last().unwrap();
     assert_eq!(last["found"]["lanes"]["inner"]["model"], "m1", "{last}");
 }
+
+#[cfg(unix)]
+#[test]
+fn state_others_can_read_is_said_before_the_checks_that_can_run_out_of_time() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("AgentBundles/here.ouro");
+    let lane = json!({"provider": "synthetic", "model": "m1"});
+    let agent = json!({"name": "here", "outward": lane, "inner": lane});
+    write(&root.join("agent.json"), &agent.to_string());
+    // A linked folder is never repaired, so `--fix` has it to say too.
+    let shared = home.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::os::unix::fs::symlink(&shared, root.join("state/session-media")).unwrap();
+    for more in [&["--progress"][..], &["--progress", "--fix"]] {
+        let args = [&["--bundle", root.to_str().unwrap()], more].concat();
+        let text = doctor(home.path(), &args).1;
+        let found = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["checking"] == "for updates")
+            .unwrap();
+        let open = found["found"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == "state_permissions_loose");
+        assert!(
+            open.is_some_and(|d| d["message"].as_str().unwrap().contains("session-media")),
+            "{more:?}: {found}"
+        );
+    }
+}
