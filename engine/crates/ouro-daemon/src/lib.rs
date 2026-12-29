@@ -2065,6 +2065,8 @@ struct TrimState {
     opened: Option<usize>,
     /// About how long the turn's own steps are that a request leaves out.
     own_tokens: usize,
+    /// Whether any of those is a step this turn took, and not another turn's between its attempts.
+    own_steps_out: bool,
     overflow_retries: u32,
     /// What this turn tells of cuts, including any made before the loop started.
     notice: Option<TrimNotice>,
@@ -2341,7 +2343,7 @@ impl<'a> TrimmingExecutor<'a> {
                         && request.tools.iter().any(|tool| tool.name == "peek_session");
                     notice.attach(&mut messages, can_peek);
                 }
-                if state.own_tokens > 0 {
+                if state.own_steps_out {
                     tell(&mut messages, OWN_STEPS_LEFT_OUT);
                 }
                 apply_conversation_cache_checkpoint(&mut messages, 1);
@@ -2456,6 +2458,9 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             let (dropped, kept) = guarded.split_at(state.dropped);
             state.opened = self.opening(dropped);
             state.own_tokens = left_out_tokens(dropped, self.keep_from, state.opened);
+            state.own_steps_out = self
+                .turn
+                .is_some_and(|turn| last_own_step(dropped, turn).is_some());
             let unsettled = &self.unsettled_sends;
             let mut left = outbound_record::left_by_cut(dropped, kept, state.opened, unsettled);
             // The question goes on as the viewer may hear it.
@@ -10286,6 +10291,9 @@ mod long_turn_tests {
         let after_a_turn = [&first[..], &[opens("x"), step()]].concat();
         assert_eq!(last_own_step(&after_a_turn, "k"), Some(2));
         assert_eq!(last_own_step(&after_a_turn, "new"), None);
+        // Another turn's steps between two attempts are not this one's.
+        let between = [opens("k"), opens("x"), step(), opens("k")];
+        assert_eq!(last_own_step(&between, "k"), None);
     }
 
     #[test]
