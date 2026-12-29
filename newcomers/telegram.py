@@ -21,6 +21,11 @@ _real, _look = {h: socket.getaddrinfo(h, 443, socket.AF_INET, socket.SOCK_STREAM
 socket.getaddrinfo = lambda host, *a, **k: _real.get(host) or _look(host, *a, **k)
 def github_token(kind="gho_"): return kind + "".join(random.choices(string.ascii_letters + string.digits, k=36 if kind == "gho_" else 82))
 def new_token(): return "7104428193:AA" + "".join(random.choices(string.ascii_letters + string.digits, k=33))
+def fault(e):
+    """What went wrong and where. Never the message: a refused header quotes the token."""
+    import traceback
+    why = getattr(e, "reason", None)
+    return type(e).__name__ + (f" ({type(why).__name__})" if isinstance(why, BaseException) else "") + " at " + " < ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(traceback.extract_tb(e.__traceback__)[-6:]))
 class Telegram:
     token, person_id, username = new_token(), 512204417, "newcomer_agent_bot"
     def __init__(self, bin_dir, say, anthropic, github):
@@ -109,7 +114,7 @@ class Telegram:
             do_GET = do_PUT = do_PATCH = do_DELETE = do_POST
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 443 if WINDOWS else 8443), Handler); tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); tls.load_cert_chain("c.pem", "k.pem")
         server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False); threading.Thread(target=server.serve_forever, daemon=True).start()
-        server.handle_error = lambda *a: say("   (a program hung up on the stand-in sites)")
+        server.handle_error = lambda *a: say("   (a program hung up on the stand-in sites)" if isinstance(sys.exc_info()[1], (ConnectionError, ssl.SSLError)) and "urlopen" not in fault(sys.exc_info()[1]) and "bearer" not in fault(sys.exc_info()[1]) else "   (THE RELAY ITSELF FAILED: " + fault(sys.exc_info()[1]) + ")")
         self.forward = None if WINDOWS else subprocess.Popen(["sudo", "python3", "-c", FORWARD]); time.sleep(2)
         if not WINDOWS: say("pretend Telegram:", subprocess.run(["/usr/bin/curl", "-sS", f"https://api.telegram.org/bot{self.token}/getMe"], capture_output=True, text=True))
     def write(self, name, text):

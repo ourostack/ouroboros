@@ -795,6 +795,32 @@ pub fn default_sense_socket_path(bundle_root: &Path) -> PathBuf {
     bundle_root.join("state").join("sense.sock")
 }
 
+/// The longest path, in bytes, this system gives a Unix domain socket.
+#[cfg(unix)]
+fn longest_socket_path() -> usize {
+    let fits =
+        |len: &usize| std::os::unix::net::SocketAddr::from_pathname("s".repeat(*len)).is_ok();
+    (1..).take_while(fits).last().unwrap_or(0)
+}
+
+/// Windows keeps the path and a closing zero in `sockaddr_un.sun_path`, which is 108 bytes.
+#[cfg(not(unix))]
+fn longest_socket_path() -> usize {
+    107
+}
+
+/// By how much `path` is too long for a Unix domain socket here; `None` when it fits.
+pub fn socket_path_too_long(path: &Path) -> Option<String> {
+    let len = path.as_os_str().as_encoded_bytes().len();
+    let longest = longest_socket_path();
+    (len > longest).then(|| {
+        format!(
+            "its path is {len} bytes and this system allows {longest}, so it is {} too long",
+            len - longest
+        )
+    })
+}
+
 /// Validates a sense identifier and returns its auto-minted token path under
 /// `<bundle>/state/sense-tokens/<sense>.token`.
 pub fn sense_token_path(bundle_root: &Path, sense_id: &str) -> std::io::Result<PathBuf> {

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
@@ -229,6 +230,8 @@ fn status_does_not_mistake_a_foreign_lock_for_a_daemon() {
         .unwrap();
     assert!(!up.status.success());
     assert!(String::from_utf8_lossy(&up.stderr).contains("startup lock"));
+    let left = std::fs::read_to_string(root.join("state/daemon.start-failed.json")).unwrap();
+    assert!(left.contains("startup lock"), "{left}");
     assert!(!ouro_arc::bundle_db_path(&root).exists());
 }
 
@@ -1882,6 +1885,84 @@ fn background_up_forwards_credential_stdin_and_rejects_oversized_stdin() {
 }
 
 #[test]
+fn up_says_why_a_daemon_ended_while_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "anthropic");
+    let b = root.to_str().unwrap();
+    let taken = dir.path().join("somebody-elses-file");
+    std::fs::write(&taken, "kept").unwrap();
+    let asked = Instant::now();
+    let up = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["up", "--bundle", b, "--synthetic", "--json"])
+        .args(["--sense-socket", taken.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let took = asked.elapsed();
+    assert!(!up.status.success());
+    let v: Value = serde_json::from_slice(&up.stdout).unwrap();
+    println!("took {took:?}: {}", v["error"]["problem"]);
+    let problem = v["error"]["problem"].as_str().unwrap();
+    assert!(
+        problem.starts_with("the daemon stopped while starting: cannot bind sense socket")
+            && problem.contains("refusing to replace"),
+        "{v}"
+    );
+    assert!(
+        v["error"]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("--sense-socket")
+    );
+    // Half the minute it used to wait, so a busy runner's slow process start doesn't fail this.
+    assert!(took < Duration::from_secs(30), "took {took:?}");
+    assert_eq!(std::fs::read_to_string(&taken).unwrap(), "kept");
+}
+
+#[test]
+fn a_daemon_that_cannot_open_its_bundle_leaves_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(root.join("agent.json"), "{").unwrap();
+    let b = root.to_str().unwrap();
+    let left = root.join("state/daemon.start-failed.json");
+    json_of(&call(&["up", "--check", "--bundle", b, "--json"]));
+    assert!(!left.exists(), "a check starts nothing");
+    let v = json_of(&call(&["up", "--foreground", "--bundle", b, "--json"]));
+    let kept: Value = serde_json::from_slice(&std::fs::read(&left).unwrap()).unwrap();
+    assert_eq!(kept["error"]["problem"], v["error"]["problem"]);
+}
+
+#[test]
+fn up_refuses_a_path_too_long_for_its_socket_before_it_starts_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let deep = dir.path().join("a".repeat(120));
+    std::fs::create_dir(&deep).unwrap();
+    let root = bundle(&deep, "synthetic");
+    let b = root.to_str().unwrap();
+    let len = root.join("state").join("sense.sock").as_os_str().len();
+    let longest = if cfg!(target_os = "macos") { 103 } else { 107 };
+    for args in [
+        &["up", "--bundle", b, "--json"][..],
+        &["up", "--check", "--bundle", b, "--json"],
+    ] {
+        let asked = Instant::now();
+        let v = json_of(&call(args));
+        println!("took {:?}: {}", asked.elapsed(), v["error"]["problem"]);
+        let problem = v["error"]["problem"].as_str().unwrap();
+        assert!(
+            problem.ends_with(&format!(
+                "its path is {len} bytes and this system allows {longest}, so it is {} too long",
+                len - longest
+            )),
+            "{v}"
+        );
+    }
+    assert!(!root.join("state/daemon.starting").exists());
+}
+
+#[test]
 fn up_check_says_whether_the_daemon_would_start_and_starts_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let check = |provider: &str, extra: &[&str]| {
@@ -2063,7 +2144,10 @@ mod first_up {
               enable) name=${4:-$3}; echo "$name" >> "$HOME/changes"; : > "$HOME/$name.enabled"
                 if [ "$3" = --now ]; then : > "$HOME/$name.active"; fi;;
               start) : > "$HOME/$3.active"; echo start >> "$HOME/changes"
-                if [ "$3" = ouro-v2-daemon-Ada.service ]; then /bin/cp "$HOME/descriptor" "$B/state/daemon.json"; fi;;
+                if [ -f "$HOME/reason" ]; then
+                  at=$(/bin/date +%s)999; why=$(/bin/cat "$HOME/reason")
+                  echo "{\"pid\":1,\"at_ms\":$at,\"error\":$why}" > "$B/state/daemon.start-failed.json"
+                elif [ "$3" = ouro-v2-daemon-Ada.service ]; then /bin/cp "$HOME/descriptor" "$B/state/daemon.json"; fi;;
               stop) echo "$3" > "$HOME/stopped";;
               *) exit 1;;
             esac"#,
@@ -2072,7 +2156,7 @@ mod first_up {
                 "loginctl",
                 r#"case "$*" in
               show-user*) if [ -f "$HOME/linger" ]; then echo yes; else echo no; fi;;
-              *enable-linger*) : > "$HOME/linger";;
+              *enable-linger*) if [ -f "$HOME/reason" ]; then /bin/sleep 1.1; fi; : > "$HOME/linger";;
               *) exit 1;;
             esac"#,
             );
@@ -2114,8 +2198,14 @@ mod first_up {
         }
 
         fn cli(&self, verb: &str) -> Value {
+            let out = self.run(verb);
+            assert!(out.status.success(), "{out:?}");
+            serde_json::from_slice(&out.stdout).unwrap()
+        }
+
+        fn run(&self, verb: &str) -> std::process::Output {
             let h = self.home.path();
-            let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
                 .env_clear()
                 .env("HOME", h)
                 .env("PATH", h.join("bin"))
@@ -2127,9 +2217,7 @@ mod first_up {
                 .arg("--json")
                 .stdin(Stdio::null())
                 .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-            serde_json::from_slice(&out.stdout).unwrap()
+                .unwrap()
         }
 
         fn changes(&self) -> String {
@@ -2206,6 +2294,22 @@ mod first_up {
         m.cli("up");
         assert!(loaded.exists(), "finished loading the minder");
         assert_eq!(m.changes().lines().filter(|l| *l == "push").count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reason_left_while_systemd_is_still_being_set_up_is_heard() {
+        let m = Machine::new();
+        let reason = json!({"code":"made_up","exit":1,"thing":"up","problem":"made up"});
+        write(m.home.path(), "reason", &reason.to_string());
+        let out = m.run("up");
+        assert!(!out.status.success());
+        let up: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let problem = up["error"]["problem"].as_str().unwrap();
+        assert!(
+            problem.starts_with("the daemon stopped while starting: made up"),
+            "{up}"
+        );
     }
 
     #[cfg(target_os = "linux")]

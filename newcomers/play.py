@@ -10,8 +10,8 @@ entries = secrets.get("providerContract") or [secrets["providerCheck"]]
 usable = [e for e in entries if e["provider"] in ("copilot", "github-copilot")]
 if not usable: sys.exit("the secret has no GitHub Copilot entry; it has " + ", ".join(e["provider"] for e in entries))
 MODEL, conf = usable[0]["model"], usable[0]["config"]
-TOKEN = conf.get("githubToken") or conf["token"]
-from telegram import Telegram, github_token, new_token
+TOKEN = (conf.get("githubToken") or conf["token"]).strip()
+from telegram import Telegram, fault, github_token, new_token
 # Nobody but this process holds the real token. Rosa and the newcomer each get a made-up one, which only the relay takes.
 ROSAS, STAND_IN, FINE = github_token(), github_token(), github_token("github_pat_")
 
@@ -64,12 +64,16 @@ say("pretend gh:", run("gh", "auth", "status"))
 for kind in ("ComputerName", "HostName", "LocalHostName"): run("sudo", "scutil", "--set", kind, "Kitchen-Mac")
 KEY = "sk-ant-api03-" + "".join(random.choices(string.ascii_letters + string.digits + "-_", k=93)) + "AA"
 tg = Telegram(OURO.parent, say, dict(key=KEY, model=MODEL, bearer=bearer, headers=HEAD), {ROSAS: "rosa-kitchen", STAND_IN: f"{who}-kitchen", FINE: f"{who}-kitchen"})
+say("the secret's Copilot entry has:", ", ".join(sorted(conf)), "| token kind:", TOKEN[:4] if TOKEN[:4] in ("gho_", "ghu_", "ghp_", "gith") else "another", "| length", len(TOKEN))
+try: say("the player's own model says:", ask([{"role": "user", "content": "Say hi"}]))
+except Exception as e: sys.exit("The trial's own model doesn't answer, so nobody can start: " + fault(e))
 say("Anthropic stand-in:", run("/usr/bin/curl", "-sS", "https://api.anthropic.com/v1/messages", "-H", f"x-api-key: {KEY}", "-H", "content-type: application/json", "-d", json.dumps({"model": "claude-sonnet-5", "max_tokens": 20, "messages": [{"role": "user", "content": "Say hi"}]}))[1][:400])
 
 say(f"== {NAME}, played by {MODEL}, on", run("sw_vers", "-productVersion")[1], run(OURO, "--version")[1])
 f = H / "rosa.json"
 f.write_text(json.dumps({"agentName": "Juniper", "humanName": "Rosa", "helpWith": "keeping the house and family plans straight", "computer": run("hostname")[1], "provider": "github-copilot", "model": MODEL, "credentials": {"githubToken": ROSAS}})); f.chmod(0o600)
-say("Rosa's agent:", run(OURO, "hatch", "--answers", f)); f.unlink()
+made = run(OURO, "hatch", "--answers", f); f.unlink(); say("Rosa's agent:", made)
+if made[0]: sys.exit("Juniper couldn't be made, so nobody can start.")
 # The stand-in sites work with this copy of ouro-v2 alone, so it mustn't replace itself halfway.
 card = BUNDLES / "Juniper.ouro/agent.json"; card.write_text(json.dumps({**json.loads(card.read_text()), "autoUpdate": False}, indent=2))
 
@@ -95,7 +99,7 @@ def juniper(text):
     return code, clean(out), round(time.time() - at)
 
 # Walt's PC is played too. What the real programs answer there comes from the check of the published build on Windows.
-PC = [{"role": "system", "content": """You are Walt's Windows 11 PC. Answer only with what the screen shows after what he types or clicks, short and exact, errors included. PowerShell is on it; git, gh and python are not. The host name is WALT-PC and ouro-v2 isn't installed until he installs it. If he runs Ouroboros's documented PowerShell install, it works and `ouro-v2 --version` prints ouro-v2 v2-2.0.43. `ouro-v2 hatch --answers <file>`, with a valid file that names computer WALT-PC, prints: <agent> is Walt's own agent now, running on WALT-PC. Walt can talk to it on that computer with `ouro-v2 chat --agent <agent>`. Delete <file>: it holds secrets. In that chat the agent answers him kindly and briefly. Anything mistyped fails the way it would on Windows."""}]
+PC = [{"role": "system", "content": """You are Walt's Windows 11 PC. Answer only with what the screen shows after what he types or clicks, short and exact, errors included. PowerShell is on it; git, gh and python are not. The host name is WALT-PC and ouro-v2 isn't installed until he installs it. If he runs Ouroboros's documented PowerShell install, it works and `ouro-v2 --version` prints ouro-v2 v2-2.0.45. `ouro-v2 hatch --answers <file>`, with a valid file that names computer WALT-PC, prints: <agent> is Walt's own agent now, running on WALT-PC. Walt can talk to it on that computer with `ouro-v2 chat --agent <agent>`. Delete <file>: it holds secrets. In that chat the agent answers him kindly and briefly. Anything mistyped fails the way it would on Windows."""}]
 def pc(text):
     PC.append({"role": "user", "content": text}); got = ask(PC) or ""; PC.append({"role": "assistant", "content": got}); say("   the PC: " + got.replace("\n", "\n   ")); return got
 seen = [{"role": "system", "content": RULES}, {"role": "user", "content": "The chat with Juniper is open. Nothing has been said yet."}]
