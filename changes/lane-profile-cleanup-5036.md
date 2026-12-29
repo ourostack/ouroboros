@@ -1,0 +1,1 @@
+GitHub browser operations now keep sign-ins in an off-the-record browser context, dispose it before closing, and retry temporary-profile removal while late writers finish. Both entry paths also remove partially started profiles, and still warn when deletion cannot be verified without hiding the operation's original error.

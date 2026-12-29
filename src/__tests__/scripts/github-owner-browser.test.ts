@@ -3,9 +3,12 @@ import * as os from "os"
 import * as path from "path"
 
 import { JSDOM } from "jsdom"
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
 const gh = require(path.resolve(__dirname, "../../../scripts/github-owner-browser.cjs"))
+const devtools = require(path.resolve(__dirname, "../../../scripts/edge-devtools.cjs"))
+
+beforeEach(() => { vi.spyOn(devtools, "sleep").mockResolvedValue(undefined) })
 
 type Page = { url?: string; user?: string; passwordForm?: boolean; sudo?: boolean; mobileDigits?: string; deviceVerification?: boolean; buttons?: string[]; inputs?: string[]; trouble?: string; text?: string; pressable?: string[]; webauthn?: { onPage: boolean; defined: boolean } }
 
@@ -20,6 +23,7 @@ function fakeEdge(pages: Page[], { made = [{ rpId: "github.com", credentialId: "
   let credential: unknown = undefined
   let closed = 0
   const send = async (method: string, params: Record<string, unknown> = {}) => {
+    if (method === "Target.createBrowserContext") return { browserContextId: "disposable" }
     if (method === "Target.createTarget") return { targetId: "target" }
     if (method === "Target.attachToTarget") return { sessionId: "session" }
     if (method === "WebAuthn.addVirtualAuthenticator") return { authenticatorId: "key" }
@@ -39,7 +43,7 @@ function fakeEdge(pages: Page[], { made = [{ rpId: "github.com", credentialId: "
     return {}
   }
   return {
-    launch: async ({ profile }: { profile: string }) => { profiles.push(profile); return { send, close: async () => { closed++; if (closeThrows) throw new Error("socket already gone") } } },
+    launch: async ({ profile, beforeClose }: { profile: string; beforeClose?: (send: unknown) => Promise<void> }) => { profiles.push(profile); return { send, close: async () => { closed++; await beforeClose?.(send).catch(() => {}); if (closeThrows) throw new Error("socket already gone") } } },
     actions, input, navigations, profiles,
     credential: () => credential,
     closed: () => closed,
@@ -367,21 +371,156 @@ describe("github owner browser, shared sign-in", () => {
     expect(fs.existsSync(edge.profiles[0])).toBe(false) // the temp profile is removed even though close threw
   })
 
-  it("asks rmSync to retry, and prints the path (without throwing) when the delete still fails", () => {
-    const calls: Array<Record<string, unknown>> = []
+  it("keeps warning when deletion permanently fails or absence cannot be verified", async () => {
+    const profile = fs.mkdtempSync(path.join(os.tmpdir(), "cleanup-failure-"))
+    const neighbor = fs.mkdtempSync(path.join(os.tmpdir(), "cleanup-neighbor-"))
     const said: string[] = []
-    const rm = vi.fn((_p: string, opts: Record<string, unknown>) => { calls.push(opts); throw new Error("ENOTEMPTY: directory not empty") })
-    // A persistent delete failure never throws out of removeProfile -- cleanup must not mask the caller's error.
-    expect(() => gh.removeProfile("/tmp/github-shared-abc", (l: string) => said.push(l), rm)).not.toThrow()
-    expect(calls[0]).toMatchObject({ recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) // retry is requested
-    expect(said.some((l) => l.includes("delete it by hand") && l.includes("/tmp/github-shared-abc"))).toBe(true)
+    const rm = vi.fn(async (p: string) => { expect(p).toBe(profile); throw new Error("ENOTEMPTY: directory not empty") })
+    try {
+      await gh.removeProfile(profile, (l: string) => said.push(l), { rm, wait: async () => {} })
+      expect(rm.mock.calls.length).toBeGreaterThan(5)
+      expect(said).toEqual([expect.stringContaining(`at ${profile}; it may hold a signed-in GitHub session -- delete it by hand`)])
+      expect(fs.existsSync(neighbor)).toBe(true)
+      said.length = 0
+      await gh.removeProfile(profile, (l: string) => said.push(l), { rm: async () => {}, stat: async () => { throw Object.assign(new Error("denied"), { code: "EACCES" }) }, wait: async () => {} })
+      expect(said).toEqual([expect.stringContaining("denied")])
+      await expect(gh.removeProfile(profile, () => { throw new Error("output gone") }, { rm, wait: async () => {} })).resolves.toBeUndefined()
+    } finally {
+      fs.rmSync(profile, { recursive: true, force: true })
+      fs.rmSync(neighbor, { recursive: true, force: true })
+    }
   })
 
-  it("deletes the profile with one rm call on the happy path", () => {
-    const rm = vi.fn()
-    gh.removeProfile("/tmp/github-shared-xyz", () => {}, rm)
-    expect(rm).toHaveBeenCalledTimes(1)
-    expect(rm).toHaveBeenCalledWith("/tmp/github-shared-xyz", expect.objectContaining({ maxRetries: 5 }))
+  it("removes a profile recreated by a late writer and verifies absence instead of trusting rm", async () => {
+    const profile = fs.mkdtempSync(path.join(os.tmpdir(), "cleanup-delayed-"))
+    const said: string[] = []
+    let removes = 0
+    let elapsed = 0
+    const writes = [500, 11000]
+    await gh.removeProfile(profile, (l: string) => said.push(l), {
+      rm: async (p: string, options: fs.RmOptions) => { removes++; await fs.promises.rm(p, options) },
+      wait: async (milliseconds: number) => {
+        elapsed += milliseconds
+        if (writes.length && elapsed >= writes[0]) {
+          writes.shift()
+          fs.mkdirSync(profile, { recursive: true })
+          fs.writeFileSync(path.join(profile, "fictional-helper-note.txt"), "not authentication")
+        }
+      },
+    })
+    expect(removes).toBeGreaterThanOrEqual(2)
+    expect(writes).toEqual([])
+    expect(fs.existsSync(profile)).toBe(false)
+    expect(said).toEqual([])
+  })
+
+  it.each(["owner", "shared"])("cleans up %s profiles after partial launch and tab initialization failures", async (entry) => {
+    const profilePaths: string[] = []
+    const invoke = (launch: unknown) => entry === "owner"
+      ? gh.withOwnerTab(async () => "unused", { owner: owner(), launch })
+      : gh.withSharedTab(async () => "unused", { sharedPasskey: sharedResolver(), launch })
+    await expect(invoke(async ({ profile }: { profile: string }) => {
+      profilePaths.push(profile)
+      fs.writeFileSync(path.join(profile, "partial-startup.txt"), "fictional")
+      throw new Error("launch failed")
+    })).rejects.toThrow("launch failed")
+    let closed = false
+    await expect(invoke(async ({ profile }: { profile: string }) => {
+      profilePaths.push(profile)
+      return { send: async (method: string) => {
+        if (method === "Target.createBrowserContext") return { browserContextId: "disposable" }
+        throw new Error("tab failed")
+      }, close: async () => { closed = true } }
+    })).rejects.toThrow("tab failed")
+    expect(closed).toBe(true)
+    expect(profilePaths.every((p) => !fs.existsSync(p))).toBe(true)
+  })
+
+  it.each(["owner", "shared"])("refuses a %s browser that cannot create an off-the-record context", async (entry) => {
+    let profilePath = ""
+    let closed = false
+    const run = vi.fn()
+    const launch = async ({ profile }: { profile: string }) => {
+      profilePath = profile
+      return { send: async () => ({}), close: async () => { closed = true } }
+    }
+    const options = { owner: owner(), sharedPasskey: sharedResolver(), launch }
+    const result = entry === "owner" ? gh.withOwnerTab(run, options) : gh.withSharedTab(run, options)
+    await expect(result).rejects.toThrow("Edge did not create a disposable browser context")
+    expect(run).not.toHaveBeenCalled()
+    expect(closed).toBe(true)
+    expect(fs.existsSync(profilePath)).toBe(false)
+  })
+
+  it.each(["owner", "shared"])("forgets the %s sign-in before close, even after a failed operation with undeletable data", async (entry) => {
+    for (const fails of [false, true]) {
+      const said: string[] = []
+      const calls: string[] = []
+      const cookies = [
+        { name: "fictional_login", domain: ".github.com", path: "/" },
+        { name: "fictional_subdomain", domain: "api.github.com", path: "/" },
+        { name: "unrelated", domain: "notgithub.com", path: "/" },
+      ]
+      let profilePath = ""
+      const fake = fakeEdge([])
+      const launch = async ({ profile, beforeClose }: { profile: string; beforeClose: (send: unknown) => Promise<void> }) => {
+        profilePath = profile
+        const browser = await fake.launch({ profile })
+        return { ...browser, close: async () => {
+          await beforeClose(async (method: string, params?: { browserContextId: string }) => {
+            calls.push(method)
+            expect(method).toBe("Target.disposeBrowserContext")
+            expect(params).toEqual({ browserContextId: "disposable" })
+            cookies.length = 0
+            return {}
+          })
+          calls.push("closed")
+        } }
+      }
+      const cleanup = (profile: string, say: (line: string) => void) => gh.removeProfile(profile, say, {
+        rm: async () => { throw new Error("fixture deletion refused") }, wait: async () => {},
+      })
+      const options = { owner: owner(), sharedPasskey: sharedResolver(), launch, cleanup, say: (line: string) => said.push(line) }
+      const run = async () => { if (fails) throw new Error("flow failed"); return "worked" }
+      try {
+        const result = entry === "owner" ? gh.withOwnerTab(run, options) : gh.withSharedTab(run, options)
+        if (fails) await expect(result).rejects.toThrow("flow failed")
+        else await expect(result).resolves.toBe("worked")
+        expect(calls).toEqual(["Target.disposeBrowserContext", "closed"])
+        expect(cookies).toEqual([])
+        expect(fs.existsSync(profilePath)).toBe(true)
+        expect(said).toEqual([expect.stringContaining("delete it by hand")])
+      } finally {
+        fs.rmSync(profilePath, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it.each(["owner", "shared"])("preserves the %s operation error and warning when forgetting and deletion both fail", async (entry) => {
+    let profilePath = ""
+    const said: string[] = []
+    const fake = fakeEdge([])
+    const launch = async ({ profile, beforeClose }: { profile: string; beforeClose: (send: unknown) => Promise<void> }) => {
+      profilePath = profile
+      const browser = await fake.launch({ profile })
+      return { ...browser, close: async () => {
+        await beforeClose(async () => { throw new Error("DevTools unavailable") }).catch(() => {})
+        throw new Error("browser already gone")
+      } }
+    }
+    const cleanup = (profile: string, say: (line: string) => void) => gh.removeProfile(profile, say, {
+      rm: async () => { throw new Error("fictional deletion failure") }, wait: async () => {},
+    })
+
+    const options = { owner: owner(), sharedPasskey: sharedResolver(), launch, cleanup, say: (line: string) => said.push(line) }
+    const run = async () => { throw new Error("original operation error") }
+    try {
+      const result = entry === "owner" ? gh.withOwnerTab(run, options) : gh.withSharedTab(run, options)
+      await expect(result).rejects.toThrow("original operation error")
+      expect(said).toEqual([expect.stringContaining("may hold a signed-in GitHub session -- delete it by hand")])
+    } finally {
+      fs.rmSync(profilePath, { recursive: true, force: true })
+    }
   })
 
   it("does not press the passkey, and still cleans up, when the shared count won't save", async () => {
@@ -421,6 +560,7 @@ describe("github owner browser, shared sign-in", () => {
       document.body.append(host)
     }
     const send = async (method: string, params: Record<string, any> = {}) => {
+      if (method === "Target.createBrowserContext") return { browserContextId: "disposable" }
       if (method === "Target.createTarget") return { targetId: "target" }
       if (method === "Target.attachToTarget") return { sessionId: "session" }
       if (method === "WebAuthn.addVirtualAuthenticator") return { authenticatorId: "key" }
