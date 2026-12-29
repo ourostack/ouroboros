@@ -339,8 +339,9 @@ mod tests {
 
     #[test]
     fn cancelling_a_session_lets_its_worker_clean_up_and_leaves_a_sibling_alone() {
-        // This unrelated child of the test runner exits on EOF, even if the test fails.
-        let mut sibling = Command::new("/bin/cat")
+        // This unrelated child of the test runner exits on a line, or on EOF if the test fails.
+        let mut sibling = Command::new("/usr/bin/head")
+            .arg("-n1")
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -360,6 +361,8 @@ mod tests {
         cancel.cancel();
         let out = thread.join().unwrap();
         assert!(sibling.try_wait().unwrap().is_none());
+        // Closing its input may not end it: on macOS another test's process can hold the pipe open.
+        std::io::Write::write_all(&mut sibling.stdin.take().unwrap(), b"\n").unwrap();
         assert!(sibling.wait().unwrap().success());
         assert!(out.cancelled, "{out:?}");
         let mut lines = out.stdout.lines();
