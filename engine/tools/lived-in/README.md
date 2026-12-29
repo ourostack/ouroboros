@@ -80,6 +80,7 @@ Then `ouro-v2` downloads Desk from GitHub once, in up to three tries of 60s, and
 | AC | Alex announces good news, then asks a question in a thread. The model streams private thinking, answers and reacts. | The model sees both message IDs and the thread address. Alex gets a thank-you, an inline answer on the question and a heart on the original news. The model sees the send receipt and the daemon records delivery of the heart. No other write, even an edit, sends private thinking or tool output to the chat. |
 | AD | While the model's first request is still open, Alex corrects the day of a show and sends a time constraint. | The next model request includes the show times read from a file, then both corrections once each in order. One answer settles all three messages. |
 | AE | The friend asks for work that takes long, and the agent hands it off. While the job's command runs, they ask something the agent's notes answer. Then the command ends. | The chat's turns are offered `hand_off` and no `shell`. The second message is answered within 15 seconds by a turn of its own while the command still runs. The friend sees the word that it is on it, that answer and the job's result, each once, and nothing else. |
+| AF | A model keeps reading an unchanged report; then it reads 60 successive revisions of another report in the same daemon. | The model sees the third-call repetition warning; the unchanged turn stops for no progress after 51 model calls, not through the stand-in's fallback. All 60 changed results reach the model in order and that turn completes, with no step cap. Both turns have deadlines and the scripted fallback bounds a broken build. |
 
 ## What a rewrite must keep
 
@@ -100,10 +101,22 @@ Each row tracks a [promise](https://github.com/ourostack/ouroboros/issues/3800).
 | Participate in a group without answering everyone. | AA checks the roster and deliberate silence. | `boot::sense_bridge_renders_group_chat`. A scripted model can prove the choice works, not that a live model will choose well. |
 | Preserve exact words, including character files. Apply edits next turn. | J checks prompt reuse, L a live edit. | `ouro-mind`: `psyche_is_verbatim_in_fixed_order`; `daemon_cache_and_context::context_trim_oldest` checks retained words and absence of summaries. |
 | Share recent work across strands, keep separate threads apart, trim long chats. | E and N check specific cross-session updates. C deliberately keeps iMessage inline replies in one chat. | `one_being::a_running_turn_sees_what_another_session_sent`, `one_being::peek_reads_numbered_ids_and_keeps_a_threads_session_apart` (Telegram), `boot::long_sessions_drop_their_oldest_turns`. |
-| Warn about a repeating tool call, then stop a strand that makes no progress. | No loop scenario. | `ouro-core`: `a_repeated_call_runs_and_is_told_how_often_until_fifty_got_nowhere`. |
-| No default turn, message or spending caps, and no quiet hours. | No general limits scenario. | `ouro-core`: `a_turn_that_keeps_getting_somewhere_has_no_step_limit`, `a_sub_agent_has_only_the_limits_its_parent_sets`; `scheduler::no_number_of_turns_in_a_day`, `tasks_run_on_time::tasks_an_older_build_held_for_quiet_hours`. These do not establish the absence of message or spending caps. |
+| Warn about a repeating tool call, then stop a strand that makes no progress. | AF checks the model's warning, the terminal stop and a useful-work control. | `ouro-core`: `a_repeated_call_runs_and_is_told_how_often_until_fifty_got_nowhere`. Removal evidence is recorded below. |
+| No default turn, message or spending caps, and no quiet hours. | AF checks 60 useful tool steps without a cap; no general limits scenario. | `ouro-core`: `a_turn_that_keeps_getting_somewhere_has_no_step_limit`, `a_sub_agent_has_only_the_limits_its_parent_sets`; `scheduler::no_number_of_turns_in_a_day`, `tasks_run_on_time::tasks_an_older_build_held_for_quiet_hours`. These do not establish the absence of message or spending caps. |
 
 For a new scenario, run it in strict mode on the unchanged binaries, then on an isolated build with just the promised behavior removed. The named check must fail for that reason, not because startup failed. The Python self-tests check the harness; they do not exercise the daemon or measure changed-line Rust coverage.
+
+### AF removal evidence
+
+Recorded on 2026-12-29 against production source `faaac04e3b9b5ff7992f0ba3ab395fa966c92cb1`, using the real daemon and the loopback stand-in model. The original control passed all three checks: 51 unchanged calls, the third-call warning in the actual next model prompt, a `done` report with `status: loop_broken` and the no-progress reason, then 60 changing tool results and normal completion in the same daemon. A completed turn-journal row means the terminal report was recorded; it is the report's status, not that row, that distinguishes the loop stop from a normal completion.
+
+| Isolated build | Intended result | Observed |
+| --- | --- | --- |
+| Remove only `note_repeat`'s warning annotation in `ouro-core/src/turn.rs`. | `model_sees_repeated_call_warning` fails. | That check alone failed; the unchanged turn still stopped after 51 calls and useful work completed. |
+| Restore the annotation; remove only `note_repeat`'s returned stop reason. | `unchanged_work_stops_without_fallback` fails. | That check alone failed; the warning remained, the stand-in reached its fallback after 71 calls and completed normally, and useful work completed. |
+| Restore the original production file, confirm no source diff, rebuild. | All AE checks pass. | All three passed: 51 unchanged model calls and 61 useful model calls carrying 60 changing results. |
+
+The final removal runs completed in 6.5 s and 7.0 s, and the restored control in 6.0 s. An earlier restored control took 25.9 s, so AF allows 120 s per turn and cancels on expiry. These are test bounds, not product limits. Both removals were confined to a throwaway source copy; none ships. The full release gate and Rust changed-line coverage remain separate from these focused results, and the rest of #3800's inventory and removal proofs remain open. The scenario was called AE in those runs; it is AF here because main already has an AE.
 
 ## Reading the scorecard
 
