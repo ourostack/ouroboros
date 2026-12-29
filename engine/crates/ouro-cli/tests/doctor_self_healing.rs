@@ -366,13 +366,24 @@ fn a_fresh_bundle_reads_as_healthy_with_every_counter_at_zero() {
 
     let s = json_of(&call(&["status", "--bundle", b, "--json"]));
     assert_eq!(s["data"]["self_healing"]["healthy"], true);
+    assert_eq!(s["data"]["status"], "stopped");
+    let bundle = shown(Path::new(b));
+    let next: Vec<&Value> = s["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| &step["command"])
+        .collect();
     assert_eq!(
-        s["next"][0]["command"],
-        format!(
-            "ouro-v2 run-turn --bundle {} --message <text> --json",
-            shown(Path::new(b))
-        ),
-        "a healthy, ready agent is pointed at its work"
+        next[..2],
+        [
+            &json!(format!("ouro-v2 up --bundle {bundle} --json")),
+            &json!(format!(
+                "ouro-v2 run-turn --bundle {bundle} --message <text> --json"
+            )),
+        ],
+        "a healthy, stopped agent is started, or given its work: {}",
+        s["next"]
     );
 }
 
