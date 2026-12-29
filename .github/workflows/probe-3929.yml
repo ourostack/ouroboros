@@ -11,8 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: arimendelow-foreground-deadlines
-          fetch-depth: 4
+          ref: main
+          fetch-depth: 100
           persist-credentials: false
       - uses: actions/setup-node@v6
         with:
@@ -20,9 +20,14 @@ jobs:
       - name: Verify the reviewed branch and release metadata
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = bdc38aec7b77a1192e5e684607b7958dd9f3290b
-          git fetch --no-tags --depth=100 origin refs/heads/main:refs/remotes/origin/main
+          git switch --detach a5a8cfcfece4ddc58746b159c65687b3153734c3
+          git merge-base --is-ancestor aec54c3c61c9588079ca1e617fccea8c38db7bb4 HEAD
+          git fetch --no-tags --depth=3 origin refs/heads/arimendelow-foreground-deadlines
+          test "$(git rev-parse FETCH_HEAD)" = bdc38aec7b77a1192e5e684607b7958dd9f3290b
+          git -c user.name=preflight -c user.email=preflight@localhost cherry-pick 58c85731800efd15e3cc3996def91751aaef1bcd bdc38aec7b77a1192e5e684607b7958dd9f3290b
+          git rev-parse HEAD^{tree}
+          test "$(git rev-parse HEAD^{tree})" = b5434dda44ff6ddf43e7d3da13c0d23597536f01
           git log -2 --format='%H %s'
           npm run worktree:bootstrap
-          npm run release:preflight
+          npm run release:preflight -- --base-ref a5a8cfcfece4ddc58746b159c65687b3153734c3
           npm run check:cards
