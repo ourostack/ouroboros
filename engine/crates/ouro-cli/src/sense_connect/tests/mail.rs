@@ -122,6 +122,10 @@ fn an_agent_gets_a_mailbox_it_alone_can_open() {
     assert_eq!(state, "done", "{said}");
     assert!(said.contains("ada@ouro.bot"), "{said}");
     assert!(said.contains("writes to nobody;"), "{said}");
+    assert!(
+        said.contains("Mail from an address not yet screened normally waits in Screener, even if it belongs to a linked friend. Someone in the family can tell `ada` to let the address in."),
+        "{said}"
+    );
     assert_eq!(mac.kept(&service.account()).as_deref(), Some(SERVICE_TOKEN));
     let key = mac.kept("senses/mail-key/mail_k1");
     assert_eq!(key.as_deref(), Some(ON_ONE_LINE));
