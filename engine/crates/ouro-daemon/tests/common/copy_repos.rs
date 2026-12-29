@@ -2,12 +2,13 @@ use std::path::Path;
 use std::process::Command;
 
 pub(super) fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
+    let mut command = Command::new("git");
+    if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+        command.arg("--git-dir").arg(dir);
+    } else {
+        command.arg("-C").arg(dir);
+    }
+    let out = command.args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {out:?}");
 }
 

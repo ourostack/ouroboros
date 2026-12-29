@@ -655,6 +655,258 @@ fn copies_started_together_run_each_habit_and_task_once() {
     assert_eq!(total(&[&a, &b], "Take the pulse"), 2);
 }
 
+fn wait_for_takeover_call(copy: &Copy, words: &str) {
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while copy.asked(words) == 0 {
+        assert!(
+            std::time::Instant::now() < until,
+            "no call on {} for {words}",
+            copy.machine
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn takeover_words(copy: &Copy) -> String {
+    copy.model
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|call| call.last.as_ref())
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ouro_core::ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+struct HeldModels(Vec<Arc<AtomicBool>>);
+
+impl Drop for HeldModels {
+    fn drop(&mut self) {
+        for held in &self.0 {
+            held.store(false, SeqCst);
+        }
+    }
+}
+
+#[test]
+fn a_silent_started_task_is_named_and_its_return_reaches_the_takeover_turn() {
+    started_work_takeover("task");
+}
+
+#[test]
+fn a_silent_started_habit_is_named_and_its_return_reaches_the_takeover_turn() {
+    started_work_takeover("habit");
+}
+
+#[test]
+fn a_silent_started_watch_wake_is_named_and_its_return_reaches_the_takeover_turn() {
+    started_work_takeover("watch");
+}
+
+fn started_work_takeover(kind: &str) {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let began = w.clock.now_ms();
+    let destination = "iMessage;-;+15550199";
+    let sent = json!({"sense": "imessage", "conversation_id": destination, "text": "Which result did you find?"});
+    let mut prior = TurnRequest::new(
+        "synthetic-prior-work",
+        &format!("/tool send_message {sent}"),
+    );
+    prior.trust = Trust::Family;
+    let prior = a
+        .daemon
+        .run_turn_arc(&prior, Arc::new(SyntheticModel))
+        .unwrap();
+    assert_eq!(prior.delivered.len(), 1);
+    assert_eq!(a.sent(), 1);
+    let words = if kind == "habit" {
+        let origin = json!({"kind": "requested", "by": "Pat", "chat": "cli:made-up", "at_ms": T0});
+        let text = format!(
+            "---\ntitle: Takeover\ninterval: 1h\nmachine: mini\nhabit_origin: '{origin}'\n---\nCheck synthetic habit results.\n"
+        );
+        for copy in [&a, &b] {
+            std::fs::write(w.root(copy.machine).join("habits/takeover.md"), &text).unwrap();
+        }
+        "Check synthetic habit results"
+    } else {
+        a.remind("takeover", began);
+        let record = a.store.get_scheduled_task("takeover").unwrap().unwrap();
+        let mut task = record.body.clone();
+        let source = ouro_arc::Source::session("cli:made-up", Some(T0));
+        a.store
+            .learn_task_source(&task, &serde_json::to_value(&source).unwrap())
+            .unwrap();
+        if kind == "watch" {
+            task.machine_id = None;
+            a.store
+                .cas_update(
+                    ouro_arc::KIND_SCHEDULED_TASKS,
+                    "takeover",
+                    record.generation,
+                    &serde_json::to_value(&task).unwrap(),
+                )
+                .unwrap();
+            b.store.create_scheduled_task(&task).unwrap();
+            b.store
+                .learn_task_source(&task, &serde_json::to_value(&source).unwrap())
+                .unwrap();
+            let monitor: ouro_arc::JobMonitor = serde_json::from_value(json!({
+                "job_id": "synthetic-ended-job", "command": "synthetic", "cwd": ".",
+                "wake_on": "exit", "expires_at_ms": began, "max_wakes": 1, "wakes": 1,
+                "done": true, "wake": {"reason": "exited", "last": true, "at_ms": began}
+            }))
+            .unwrap();
+            for copy in [&a, &b] {
+                copy.store
+                    .put_record(
+                        ouro_arc::KIND_JOB_MONITORS,
+                        "takeover",
+                        &serde_json::to_value(&monitor).unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+        "remember takeover"
+    };
+    let held_first = w.hang_next();
+    let mut held_models = HeldModels(vec![held_first.clone()]);
+    let scheduler = a.scheduler.clone();
+    let first = std::thread::spawn(move || scheduler.tick());
+    wait_for_takeover_call(&a, words);
+    w.clock.advance(1);
+    a.copies.beat();
+    b.copies.beat();
+    b.copies.take_in_tasks().unwrap();
+    let held_second = w.hang_next();
+    held_models.0.push(held_second.clone());
+    for _ in 0..12 {
+        w.clock.advance(15 * SECOND);
+        b.copies.beat();
+    }
+    let scheduler = b.scheduler.clone();
+    let second = std::thread::spawn(move || scheduler.tick());
+    wait_for_takeover_call(&b, words);
+    let opening = takeover_words(&b);
+    // The first visible fault: the second model otherwise sees a fresh instruction to repeat.
+    assert!(
+        opening.contains("[Taking over work already started"),
+        "{opening}"
+    );
+    assert!(opening.contains("mini"), "{opening}");
+    assert!(
+        opening.contains(&ouro_arc::format_iso8601_utc(began)),
+        "{opening}"
+    );
+    assert!(opening.contains("before repeating any step"), "{opening}");
+    assert!(
+        opening.contains("may be done or still running"),
+        "{opening}"
+    );
+    assert!(
+        opening.contains("Recorded") && opening.contains("cli:made-up"),
+        "{opening}"
+    );
+    if kind == "watch" {
+        assert!(
+            opening.contains("Watch: background job") && opening.contains("it exited"),
+            "{opening}"
+        );
+    }
+
+    // The peer is alive again, but its first model call is still held.
+    w.clock.advance(1);
+    a.copies.beat();
+    b.copies.beat();
+    *w.tool.lock().unwrap() = Some(("sense_status", json!({})));
+    held_second.store(false, SeqCst);
+    let result = second.join().unwrap();
+    assert!(result.errors.is_empty(), "{result:?}");
+    let returned = takeover_words(&b);
+    assert!(
+        returned.contains("was heard again") && returned.contains("mini"),
+        "{returned}"
+    );
+    assert!(
+        returned.contains("leave the work to that copy"),
+        "{returned}"
+    );
+    assert_eq!(
+        b.sent(),
+        0,
+        "the takeover must not repeat the prior synthetic send"
+    );
+    held_first.store(false, SeqCst);
+    let result = first.join().unwrap();
+    assert!(result.errors.is_empty(), "{result:?}");
+}
+
+#[test]
+fn genuine_loss_takes_over_at_the_same_time_but_unstarted_work_has_no_takeover_notice() {
+    for started in [false, true] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        w.pass(2 * MINUTE, &[&a, &b]);
+        let began = w.clock.now_ms();
+        a.remind("lost-copy", began);
+        if started {
+            let key = format!("scheduled:lost-copy:{began}");
+            let payload =
+                json!({"session": "scheduled:lost-copy", "message": "remember lost-copy"});
+            a.store
+                .record_inbound(
+                    &ouro_arc::InboundEvent {
+                        transport: "scheduler",
+                        idempotency_key: &key,
+                        payload: &payload,
+                    },
+                    began,
+                )
+                .unwrap();
+            a.store.begin_turn(&key, 5, began).unwrap();
+        }
+        w.clock.advance(1);
+        a.copies.beat();
+        b.copies.beat();
+        b.copies.take_in_tasks().unwrap();
+        drop(a);
+        for _ in 0..11 {
+            w.clock.advance(15 * SECOND);
+            b.copies.beat();
+        }
+        w.clock.advance(15 * SECOND - 1);
+        b.copies.beat();
+        assert!(b.scheduler.tick().tasks_ran.is_empty());
+        w.clock.advance(1);
+        b.copies.beat();
+        let result = b.scheduler.tick();
+        assert!(result.errors.is_empty(), "{result:?}");
+        assert_eq!(
+            result.tasks_ran,
+            ["lost-copy"],
+            "started={started}; {result:?}; task={:?}; peers={:?}",
+            b.store.get_scheduled_task("lost-copy").unwrap(),
+            b.copies
+                .others()
+                .iter()
+                .map(|p| (&p.machine, p.quiet_ms))
+                .collect::<Vec<_>>()
+        );
+        let words = takeover_words(&b);
+        assert_eq!(
+            words.contains("[Taking over work already started"),
+            started,
+            "{words}"
+        );
+    }
+}
+
 #[test]
 fn one_live_copy_is_first_to_do_what_all_of_them_share() {
     let w = World::new();

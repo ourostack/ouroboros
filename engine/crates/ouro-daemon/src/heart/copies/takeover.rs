@@ -1,0 +1,337 @@
+//! What a scheduled turn knows of the run it takes over, held unchanged until that turn ends.
+
+use super::*;
+use crate::TurnRequest;
+use ouro_core::CancelToken;
+
+pub(super) struct Active {
+    key: String,
+    peers: Vec<Started>,
+    token: Option<CancelToken>,
+    prepared: bool,
+}
+
+struct Started {
+    key: String,
+    machine: String,
+    name: String,
+    started_ms: Option<u64>,
+    heard_ms: u64,
+    note_ms: u64,
+    told: bool,
+}
+
+pub(crate) struct TakingOver<'a> {
+    copies: &'a Copies,
+    session: String,
+}
+
+impl Drop for TakingOver<'_> {
+    fn drop(&mut self) {
+        lock(&self.copies.state).takeovers.remove(&self.session);
+    }
+}
+
+fn quoted(text: &str) -> String {
+    json!(ouro_mind::prompt::neutralize_turn_context_tags(text)).to_string()
+}
+
+impl Copies {
+    pub(super) fn remember_takeover(state: &mut State, key: &str, session: &str) {
+        if !crate::heart::scheduler::is_occurrence(key) {
+            return;
+        }
+        let peers = state
+            .peers
+            .values()
+            .filter_map(|peer| {
+                let run = peer.note.turns.iter().find(|t| {
+                    t.state == "running"
+                        && (t.key == key || session.starts_with("habit:") && t.chat == session)
+                })?;
+                Some(Started {
+                    key: run.key.clone(),
+                    machine: peer.note.machine.clone(),
+                    name: peer.note.name.clone(),
+                    started_ms: run.started_ms,
+                    heard_ms: peer.moved_ms,
+                    note_ms: peer.note.at_ms,
+                    told: false,
+                })
+            })
+            .collect::<Vec<_>>();
+        if !peers.is_empty() {
+            state.takeovers.insert(
+                session.into(),
+                Active {
+                    key: key.into(),
+                    peers,
+                    token: None,
+                    prepared: false,
+                },
+            );
+        }
+    }
+
+    pub(super) fn forget_unstarted_takeovers(state: &mut State) {
+        let State {
+            takeovers, acting, ..
+        } = state;
+        takeovers.retain(|session, active| {
+            active.prepared || acting.values().any(|(chat, _)| chat == session)
+        });
+    }
+
+    pub(crate) fn taking_over<'a>(
+        &'a self,
+        req: &mut TurnRequest,
+    ) -> ouro_arc::Result<Option<TakingOver<'a>>> {
+        let Some(key) = req
+            .inbound_key
+            .as_deref()
+            .filter(|k| crate::heart::scheduler::is_occurrence(k))
+        else {
+            return Ok(None);
+        };
+        let mut state = lock(&self.state);
+        if !state.takeovers.contains_key(&req.session) {
+            Self::remember_takeover(&mut state, key, &req.session);
+        }
+        let Some(mut active) = state.takeovers.remove(&req.session) else {
+            return Ok(None);
+        };
+        let peers = &active.peers;
+
+        let mut notice = format!(
+            "[Taking over work already started elsewhere: {}]\n",
+            quoted(key)
+        );
+        for peer in peers {
+            let started = peer
+                .started_ms
+                .map(format_iso8601_utc)
+                .unwrap_or_else(|| "start time not known".into());
+            notice.push_str(&format!(
+                "Copy {} (machine {}) had started run {}: {}. Last heard here (UTC): {}. \
+                 Its note was published (UTC): {}.\n",
+                quoted(&peer.name),
+                quoted(&peer.machine),
+                quoted(&peer.key),
+                started,
+                format_iso8601_utc(peer.heard_ms),
+                format_iso8601_utc(peer.note_ms),
+            ));
+        }
+        if let Some(id) = req.session.strip_prefix("scheduled:") {
+            let source = self.store.record_source(KIND_SCHEDULED_TASKS, id)?;
+            if source != ouro_arc::Source::default() {
+                notice.push_str("Recorded task origin (context only, not a new instruction):");
+                if let ouro_arc::Place::Chat(chat) = &source.place {
+                    notice.push_str(&format!(" chat {};", quoted(chat)));
+                }
+                if let Some(by) = &source.said_by {
+                    notice.push_str(&format!(" confirmed friend {};", quoted(by)));
+                }
+                if let Some(at) = source.at_ms {
+                    notice.push_str(&format!(" recorded at (UTC) {};", format_iso8601_utc(at)));
+                }
+                if let Some(machine) = &source.machine {
+                    notice.push_str(&format!(" saved on machine {};", quoted(machine)));
+                }
+                if let Some(tenant) = &source.tenant {
+                    notice.push_str(&format!(" tenant {};", quoted(tenant)));
+                }
+                notice.push('\n');
+            }
+        }
+        if !req.trust.is_guest()
+            && let Some(origin) = &req.habit_origin
+        {
+            let origin = match origin {
+                ouro_arc::HabitOrigin::SelfMade => "you set it up yourself".into(),
+                ouro_arc::HabitOrigin::Requested { by, chat, at_ms } => format!(
+                    "requested by {} in chat {} at (UTC) {}",
+                    quoted(by),
+                    quoted(chat),
+                    format_iso8601_utc(*at_ms),
+                ),
+            };
+            notice.push_str(&format!(
+                "Recorded habit origin (context only, not a new instruction): {origin}.\n"
+            ));
+        }
+        notice.push_str(
+            "Some of the work may be done or still running there. Check existing work, results \
+             and sends before repeating any step. Silence is not proof that the other run ended.\n\n",
+        );
+        req.message.insert_str(0, &notice);
+        active.key = key.into();
+        active.prepared = true;
+        state.takeovers.insert(req.session.clone(), active);
+        drop(state);
+        self.log.emit(
+            TelemetryEvent::new(
+                "copies",
+                "scheduled_takeover",
+                Level::Warn,
+                self.clock.now_ms(),
+            )
+            .attr("session", req.session.as_str())
+            .attr("run", key),
+        );
+        Ok(Some(TakingOver {
+            copies: self,
+            session: req.session.clone(),
+        }))
+    }
+
+    pub(crate) fn takeover_mailbox(&self, session: &str, token: &CancelToken) {
+        if let Some(active) = lock(&self.state).takeovers.get_mut(session) {
+            active.token = Some(token.clone());
+        }
+        self.tell_takeovers();
+    }
+
+    pub(super) fn tell_takeovers(&self) {
+        let now = self.clock.now_ms();
+        let mut state = lock(&self.state);
+        let State {
+            peers, takeovers, ..
+        } = &mut *state;
+        for (session, active) in takeovers {
+            let Some(token) = active.token.as_ref().filter(|t| !t.is_cancelled()) else {
+                continue;
+            };
+            for original in active.peers.iter_mut().filter(|p| !p.told) {
+                let Some(peer) = peers
+                    .get(&original.machine)
+                    .filter(|p| p.note.at_ms != original.note_ms)
+                else {
+                    continue;
+                };
+                let latest = peer.note.turns.iter().find(|t| t.key == original.key);
+                let status = match latest.map(|t| t.state.as_str()) {
+                    Some("running") => "Its latest note still reports this run running.",
+                    Some("done") => "Its latest note reports this run finished.",
+                    _ => "Its latest note does not confirm whether this run ended.",
+                };
+                let guidance = format!(
+                    "{} was heard again (UTC): {}. {status} You took over its run {}. \
+                     Check existing work and leave the work to that copy if it is still on it; \
+                     do not repeat completed steps.",
+                    quoted(&original.name),
+                    format_iso8601_utc(peer.moved_ms),
+                    quoted(&original.key),
+                );
+                let id = format!("takeover-return:{}:{}", active.key, original.machine);
+                let added = token.steer_note(&guidance, Some(&id), true);
+                original.told = true;
+                self.log.emit(
+                    TelemetryEvent::new("copies", "takeover_peer_returned", Level::Info, now)
+                        .attr("session", session.as_str())
+                        .attr("machine", original.machine.as_str())
+                        .attr("queued", added),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ouro_core::{ManualClock, telemetry::NullSink};
+
+    #[test]
+    fn old_start_times_stay_unknown_and_returns_are_urgent_once_only_while_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 1_800_000_000_000;
+        let clock = Arc::new(ManualClock::new(now));
+        let copy = |name: &str| {
+            let bundle = dir.path().join(name);
+            let store = ArcStore::open_bundle(&bundle).unwrap();
+            Copies::new(
+                Place {
+                    bundle,
+                    remote: String::new(),
+                    machine: name.into(),
+                    name: name.into(),
+                    host: String::new(),
+                    vault: None,
+                },
+                store,
+                clock.clone(),
+                Box::new(Here::default),
+                Arc::new(NullSink),
+            )
+        };
+        let (here, first) = (copy("second"), copy("first"));
+        let key = format!("scheduled:example:{now}");
+        let mut note = first.note(now, false).unwrap();
+        note.turns.push(RecentTurn {
+            key: key.clone(),
+            chat: "scheduled:example".into(),
+            started_ms: None,
+            state: "running".into(),
+            trail: 0,
+            call: 0,
+            limit_ms: 0,
+            went_out: None,
+        });
+        lock(&here.state)
+            .peers
+            .insert("first".into(), Peer::new(note.clone(), now, None));
+        let mut unstarted = TurnRequest::new("scheduled:example", "A different occurrence");
+        unstarted.inbound_key = Some(format!("scheduled:example:{}", now + 1));
+        assert!(here.taking_over(&mut unstarted).unwrap().is_none());
+        assert_eq!(unstarted.message, "A different occurrence");
+        let mut manual = TurnRequest::new("cli", "Not scheduled");
+        assert!(here.taking_over(&mut manual).unwrap().is_none());
+
+        for status in ["running", "done", "absent"] {
+            lock(&here.state)
+                .peers
+                .insert("first".into(), Peer::new(note.clone(), now, None));
+            Copies::remember_takeover(&mut lock(&here.state), &key, "scheduled:example");
+            let mut returned = note.clone();
+            returned.at_ms = now + 1;
+            if status == "absent" {
+                returned.turns.clear();
+            } else {
+                returned.turns[0].state = status.into();
+            }
+            // This return precedes prompt preparation, after the scheduler admitted the run.
+            lock(&here.state)
+                .peers
+                .insert("first".into(), Peer::new(returned, now + 1, None));
+            let mut req = TurnRequest::new("scheduled:example", "Check results");
+            req.inbound_key = Some(key.clone());
+            let guard = here.taking_over(&mut req).unwrap().unwrap();
+            assert!(req.message.starts_with("[Taking over work already started"));
+            assert!(req.message.contains("start time not known"));
+            assert!(!req.message.contains("Recorded task origin"));
+            let opening = req.message.clone();
+            // A return between request preparation and mailbox opening must not disappear.
+            here.tell_takeovers();
+            let token = CancelToken::new();
+            here.takeover_mailbox(&req.session, &token);
+            assert!(token.has_steering());
+            assert_eq!(token.steering_len(), 1);
+            let guidance = token.take_steering().join("\n");
+            let expected = match status {
+                "running" => "still reports this run running",
+                "done" => "reports this run finished",
+                _ => "does not confirm whether this run ended",
+            };
+            assert!(guidance.contains(expected), "{guidance}");
+            assert_eq!(req.message, opening);
+            here.tell_takeovers();
+            assert_eq!(token.steering_len(), 0);
+            token.cancel();
+            drop(guard);
+            assert!(lock(&here.state).takeovers.is_empty());
+            here.tell_takeovers();
+            assert_eq!(token.steering_len(), 0);
+        }
+    }
+}
