@@ -2061,7 +2061,7 @@ fn follow(fix: &str, start: &str) -> bool {
     let args = command
         .split(' ')
         .skip(1)
-        .map(|word| word.trim_matches('\''));
+        .map(|word| word.trim_matches(['\'', '"']));
     let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
         .args(args)
         .stdin(Stdio::null())
