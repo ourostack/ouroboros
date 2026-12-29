@@ -161,6 +161,27 @@ fn a_red_line_is_put_in_hand_by_its_area_and_stays_red() {
     let (code, text) = doctor(h, &["--agent", "old", "--in-hand", "senses"]);
     assert_eq!(code, 2, "{text}");
     assert!(text.contains("needs `--owner`"), "{text}");
+    // A peer that didn't answer has no line to put in hand, whatever is asked for.
+    let (code, text) = doctor(
+        h,
+        &[
+            "--agent",
+            "pip",
+            "--on",
+            "nowhere.invalid",
+            "--in-hand",
+            "doctor",
+            "--owner",
+            "ops/pip",
+            "--until",
+            "2099-01-01T00:00Z",
+        ],
+    );
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.contains("nothing was written: couldn't reach pip"),
+        "{text}"
+    );
     assert_eq!(std::fs::read_to_string(&fleet).unwrap(), listed);
 
     let (code, text) = put("senses", "2099-01-01T00:00Z");

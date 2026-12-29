@@ -175,8 +175,9 @@ pub fn owners_of(lines: &[Red<'_>], entries: &Value, now: u64) -> Vec<Option<Own
     owners
 }
 
-/// The place in the fleet's `agents` of `agent` on `host`: its only entry, whatever name ssh
-/// reaches it by, or of several the one on that machine.
+/// The place in the fleet's `agents` of `agent` on `host`: the only entry that is on another
+/// machine, whatever name ssh reaches it by, or of several the one on that machine. Without a
+/// `host`, its only entry, or of several the one here.
 fn place(fleet: &Value, agent: &str, host: Option<&str>) -> Option<usize> {
     let agents = fleet["agents"].as_array()?;
     let mut named: Vec<usize> = (0..agents.len())
@@ -186,12 +187,21 @@ fn place(fleet: &Value, agent: &str, host: Option<&str>) -> Option<usize> {
                 .is_some_and(|a| a.eq_ignore_ascii_case(agent))
         })
         .collect();
+    let ssh = |i: usize| agents[i]["ssh"].as_str();
+    if host.is_some() {
+        named.retain(|&i| ssh(i).is_some());
+    }
     if named.len() > 1 {
-        let host = host.and_then(machine_name)?;
-        named.retain(|&i| {
-            let ssh = agents[i]["ssh"].as_str().unwrap_or_default();
-            machine_name(ssh.rsplit('@').next().unwrap_or(ssh)).as_ref() == Some(&host)
-        });
+        match host {
+            None => named.retain(|&i| ssh(i).is_none()),
+            Some(host) => {
+                let host = machine_name(host)?;
+                named.retain(|&i| {
+                    let at = ssh(i).unwrap_or_default();
+                    machine_name(at.rsplit('@').next().unwrap_or(at)).as_ref() == Some(&host)
+                });
+            }
+        }
     }
     match named[..] {
         [only] => Some(only),
@@ -208,46 +218,68 @@ pub fn declared(path: &Path, agent: &str, host: &str) -> Value {
         .map_or(Value::Null, |i| fleet["agents"][i]["doctor_owners"].clone())
 }
 
+/// Why the fleet file can't say where an agent is, and what mends that.
+#[derive(Debug)]
+pub struct Unlisted {
+    pub why: String,
+    pub fix: String,
+}
+
 /// The fleet in the file at `path` with a place for `agent`, that place, and whether it was just
 /// made: one that isn't listed is listed where it lives, on `host`. Writes nothing.
 pub fn listed_in(
     path: &Path,
     agent: &str,
     host: Option<&str>,
-) -> Result<(Value, usize, bool), String> {
+) -> Result<(Value, usize, bool), Unlisted> {
+    let broken = |why: String| Unlisted {
+        why,
+        fix: format!("repair {}, then run this again", path.display()),
+    };
     let mut fleet = match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text)
-            .map_err(|e| format!("{} isn't JSON: {e}", path.display()))?,
+            .map_err(|e| broken(format!("{} isn't JSON: {e}", path.display())))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"agents": []}),
-        Err(e) => return Err(format!("can't read {}: {e}", path.display())),
+        Err(e) => return Err(broken(format!("can't read {}: {e}", path.display()))),
     };
     if let Some(at) = place(&fleet, agent, host) {
         return Ok((fleet, at, false));
     }
     let Some(host) = host else {
-        return Err(format!(
-            "{} doesn't say which machine {agent} is on",
-            path.display()
-        ));
+        return Err(Unlisted {
+            why: format!("{} doesn't say which machine {agent} is on", path.display()),
+            fix: "run this again with `--on <machine>`, as ssh names it".into(),
+        });
     };
     let Some(agents) = fleet["agents"].as_array_mut() else {
-        return Err(format!("{} has no `agents` list", path.display()));
+        return Err(broken(format!("{} has no `agents` list", path.display())));
     };
     agents.push(json!({"agent": agent, "ssh": host}));
     let at = agents.len() - 1;
     Ok((fleet, at, true))
 }
 
-/// Writes in the fleet file at `path` that `reference` has this red line of the agent at `at` in
-/// `fleet` ([`listed_in`]) until `until_ms`, in place of what it said about the same problem.
+/// Writes in the fleet file at `path` that `reference` has this red line of `agent` on `host`
+/// until `until_ms`, in place of what it said about the same problem. Gives whether the agent was
+/// listed for it. The file is read again under a lock, so of two at once neither is lost.
 pub fn take(
     path: &Path,
-    mut fleet: Value,
-    at: usize,
+    agent: &str,
+    host: Option<&str>,
     line: Red<'_>,
     reference: &str,
     until_ms: u64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    // A link to the file stays a link.
+    let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+    }
+    let beside = file.with_extension("json.lock");
+    let lock = std::fs::File::create(&beside)
+        .and_then(|lock| lock.lock().map(|()| lock))
+        .map_err(|e| format!("can't lock {}: {e}", beside.display()))?;
+    let (mut fleet, at, new) = listed_in(&file, agent, host).map_err(|e| e.why)?;
     let member = &mut fleet["agents"][at];
     if member["doctor_owners"].is_null() {
         member["doctor_owners"] = json!([]);
@@ -269,12 +301,9 @@ pub fn take(
         "status": "open", "until": ouro_arc::format_iso8601_utc(until_ms),
     }));
     let text = serde_json::to_string_pretty(&fleet).map_err(|e| e.to_string())?;
-    // A link to the file stays a link.
-    let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
-    }
-    crate::models::write_atomically(&file, &(text + "\n"))
+    crate::models::write_atomically(&file, &(text + "\n"))?;
+    drop(lock);
+    Ok(new)
 }
 
 #[cfg(test)]
@@ -292,30 +321,50 @@ mod tests {
             says: "one copy",
         };
         assert!(listed_in(&path, "pip", None).is_err());
-        let (fleet, at, new) = listed_in(&path, "pip", Some("box"))?;
-        assert!(new && !path.exists());
-        take(&path, fleet, at, copies("few"), "ops/one", 1_000)?;
+        assert!(take(
+            &path,
+            "pip",
+            Some("box"),
+            copies("few"),
+            "ops/one",
+            1_000
+        )?);
 
         let mut kept: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
         kept["infra"] = json!([{"name": "site"}]);
         std::fs::write(&path, kept.to_string()).map_err(|e| e.to_string())?;
-        let again = |problem, by, until| {
-            let (fleet, at, new) = listed_in(&path, "Pip", Some("box"))?;
-            assert!(!new);
-            take(&path, fleet, at, copies(problem), by, until)
-        };
-        again("few", "ops/two", 2_000)?;
-        again("one_machine", "ops/three", 3_000)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+        }
+        let again = |problem, by| take(&path, "Pip", Some("box"), copies(problem), by, 2_000);
+        assert!(!again("few", "ops/two")?);
+        // Two at once, as an agent with two lines in one wake runs them.
+        let both = std::thread::scope(|s| {
+            let one = s.spawn(|| again("one_machine", "ops/three"));
+            let other = s.spawn(|| again("too_old", "ops/four"));
+            [one.join(), other.join()]
+        });
+        assert!(both.iter().all(|b| matches!(b, Ok(Ok(false)))), "{both:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+            assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+        }
         let said = declared(&path, "pip", "box");
-        let refs: Vec<_> = said
+        let mut refs: Vec<_> = said
             .as_array()
             .into_iter()
             .flatten()
-            .map(|o| &o["ref"])
+            .filter_map(|o| o["ref"].as_str())
             .collect();
-        assert_eq!(refs, ["ops/two", "ops/three"]);
+        refs.sort_unstable();
+        assert_eq!(refs, ["ops/four", "ops/three", "ops/two"]);
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
         assert!(text.contains("site"), "{text}");
         assert!(declared(&path, "someone-else", "box").is_null());
@@ -332,5 +381,12 @@ mod tests {
         assert_eq!(place(&fleet, "pip", None), None);
         let alias = json!({"agents": [{"agent": "pip", "ssh": "short-name"}]});
         assert_eq!(place(&alias, "pip", Some("box")), Some(0));
+        // This machine's own copy is never the one on another machine.
+        let here = json!({"agents": [{"agent": "pip"}]});
+        assert_eq!(place(&here, "pip", Some("box")), None);
+        assert_eq!(place(&here, "pip", None), Some(0));
+        let both = json!({"agents": [{"agent": "pip"}, {"agent": "pip", "ssh": "box"}]});
+        assert_eq!(place(&both, "pip", Some("box")), Some(1));
+        assert_eq!(place(&both, "pip", None), Some(0));
     }
 }

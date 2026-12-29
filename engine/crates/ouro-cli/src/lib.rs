@@ -2140,7 +2140,7 @@ fn live_status(client: &ControlClient) -> Result<Value, String> {
 /// `doctor --agent <name> --in-hand <area> --owner <ref> --until <time>`. `asked` is one of those
 /// flags that was given.
 fn doctor_in_hand(p: &Parsed, asked: &str) -> std::result::Result<ExecResult, Usage> {
-    let shape = "doctor --agent <name> --in-hand <area> --owner <track/task> --until <time>";
+    let shape = "doctor --agent <name> --on <its machine> --in-hand <area> --owner <track/task> --until <time>";
     let refuse = |thing: String, problem: String| Usage {
         thing,
         problem,

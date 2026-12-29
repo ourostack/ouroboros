@@ -319,7 +319,7 @@ fn run_with_limit(program: &str, args: &[String], limit: Duration) -> Result<Str
 /// One member's lines, with every command in them naming the member: the lines of several agents
 /// are read together, and one for another machine says which.
 fn check_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
-    let mut lines = read_member(m, home, mode);
+    let mut lines = read_member(m, home, mode).unwrap_or_else(|unread| vec![unread]);
     name_member(m, home, &mut lines);
     lines
 }
@@ -362,20 +362,33 @@ fn runs_on_host(text: &str, host: &str) -> bool {
         })
 }
 
+/// [`lines_of_outcome`], or its one line when the doctor couldn't check the agent.
+fn reported(m: &Member, outcome: &Value) -> Result<Vec<Line>, Line> {
+    let mut lines = lines_of_outcome(m, outcome);
+    match lines.pop() {
+        Some(why) if !outcome["data"].is_object() => Err(why),
+        last => {
+            lines.extend(last);
+            Ok(lines)
+        }
+    }
+}
+
 /// One member's lines: read in this process when it lives here, or from its own
 /// `ouro-v2 doctor --json` over ssh. `--fix` here runs this binary's own doctor on the bundle,
-/// as it would run there, so a local and a remote agent get the same repairs.
-fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
+/// as it would run there, so a local and a remote agent get the same repairs. When its doctor gave
+/// no report, the line that says why.
+fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Result<Vec<Line>, Line> {
     if m.v1 {
         let host = m.ssh.as_deref().unwrap_or("this machine");
-        return vec![red(
+        return Ok(vec![red(
             "senses",
             format!(
                 "{} runs v1 on {host}, so its senses aren't checked",
                 m.agent
             ),
             format!("check the migration plan before moving {} to v2", m.agent),
-        )];
+        )]);
     }
     let Some(host) = &m.ssh else {
         let root = m.local_root(home);
@@ -389,28 +402,28 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
                 .and_then(|out| {
                     serde_json::from_str::<Value>(out.trim()).map_err(|e| e.to_string())
                 }) {
-                Ok(outcome) => lines_of_outcome(m, &outcome),
-                Err(why) => vec![red(
+                Ok(outcome) => reported(m, &outcome),
+                Err(why) => Err(red(
                     "doctor",
                     format!("doctor couldn't run for {}: {why}", m.agent),
                     format!(
                         "run `ouro-v2 doctor --bundle {} --fix` and read what it prints",
                         root.display()
                     ),
-                )],
+                )),
             };
         }
         return match ouro_daemon::Daemon::open(&root) {
             Ok(daemon) => {
                 let daemon = daemon.with_desk(home.map(Path::to_path_buf));
                 let data = doctor_report::report_in(home, &daemon, &m.agent, mode.probe);
-                lines_of_outcome(m, &json!({"data": data}))
+                reported(m, &json!({"data": data}))
             }
-            Err(e) => vec![red(
+            Err(e) => Err(red(
                 "bundle",
                 format!("can't open {}: {e}", root.display()),
                 "fix the bundle path in ~/.ouro-cli/fleet.json, or the bundle".into(),
-            )],
+            )),
         };
     };
     let args = vec![
@@ -423,24 +436,24 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
     ];
     match run_with_limit("ssh", &args, time_to_answer(mode)) {
         Ok(out) => match serde_json::from_str::<Value>(out.trim()) {
-            Ok(outcome) => lines_of_outcome(m, &outcome),
-            Err(e) => vec![red(
+            Ok(outcome) => reported(m, &outcome),
+            Err(e) => Err(red(
                 "doctor",
                 format!("{host} answered with something that isn't doctor's JSON: {e}"),
                 format!(
                     "run `ssh {host} {}` and read what it prints",
                     remote_command(m, mode)
                 ),
-            )],
+            )),
         },
-        Err(why) => vec![red(
+        Err(why) => Err(red(
             "doctor",
             format!("couldn't reach {} on {host}: {why}", m.agent),
             format!(
                 "check that `ssh {host}` works without a prompt and that {} is there",
                 m.binary.as_deref().unwrap_or(DEFAULT_REMOTE_BINARY)
             ),
-        )],
+        )),
     }
 }
 
@@ -577,21 +590,33 @@ pub(crate) fn in_hand(
             "give when to look again, like `2099-01-31T18:00Z`".into(),
         ));
     };
-    let unlisted = |why| {
-        refuse(
-            "--agent",
-            why,
-            "add `--on <machine>`, or repair that file".into(),
-        )
-    };
-    let (fleet, at, new) = listed_in(path, agent, ask.on).map_err(unlisted)?;
-    let member = member_of(&fleet["agents"][at], path).map_err(unlisted)?;
+    if let Some(on) = ask.on {
+        member_of(&json!({"agent": agent, "ssh": on}), path).map_err(|_| {
+            refuse(
+                "--on",
+                format!("{agent:?} on {on:?} isn't an agent and a machine"),
+                "give the agent's name, and the machine as ssh names it".into(),
+            )
+        })?;
+    }
+    let (fleet, at, _) =
+        listed_in(path, agent, ask.on).map_err(|e| refuse("--agent", e.why, e.fix))?;
+    let member = member_of(&fleet["agents"][at], path).map_err(|why| {
+        let fix = format!("repair {}, then run this again", path.display());
+        refuse("--agent", why, fix)
+    })?;
     let mode = Mode {
         apart: true,
         ..Mode::default()
     };
     // As that machine says it: the peer watch reads the same words.
-    let lines = read_member(&member, home, mode);
+    let lines = read_member(&member, home, mode).map_err(|unread| {
+        refuse(
+            "--agent",
+            format!("nothing was written: {}", unread.says),
+            format!("{}, then run this again", unread.fix.unwrap_or_default()),
+        )
+    })?;
     let red: Vec<&Line> = lines.iter().filter(|l| !l.ok).collect();
     let name = |l: &Line| format!("{}: {}", l.area, l.problem.as_deref().unwrap_or(&l.says));
     let asked = |l: &&&Line| {
@@ -624,7 +649,7 @@ pub(crate) fn in_hand(
         return Err(refuse("--in-hand", problem, fix));
     };
     let until = ouro_arc::format_iso8601_utc(until_ms);
-    take(path, fleet, at, line.as_red(), ask.owner, until_ms).map_err(|why| {
+    let new = take(path, agent, ask.on, line.as_red(), ask.owner, until_ms).map_err(|why| {
         refuse(
             "--in-hand",
             why,
@@ -632,8 +657,10 @@ pub(crate) fn in_hand(
         )
     })?;
     let mut summary = format!(
-        "{agent}'s {} line is in hand with {} until {until}: no reminders of it before then. It stays red, and another problem is still told",
-        line.area, ask.owner
+        "{agent}'s {} line on {} is in hand with {} until {until}: no reminders of it before then. It stays red, and another problem is still told",
+        line.area,
+        member.ssh.as_deref().unwrap_or("this machine"),
+        ask.owner
     );
     if new {
         summary += &format!(

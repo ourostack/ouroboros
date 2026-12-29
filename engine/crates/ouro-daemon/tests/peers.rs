@@ -1196,7 +1196,7 @@ fn a_peers_red_doctor_line_wakes_the_agent_once_and_doctor_says_when_it_was_read
 /// The wake names the command; what it writes in this machine's fleet file stops the reminders.
 #[test]
 fn a_peers_red_line_in_hand_here_wakes_nobody_until_its_day() {
-    use ouro_daemon::senses::doctor_owners::{Red, fleet_path, listed_in, take};
+    use ouro_daemon::senses::doctor_owners::{Red, fleet_path, take};
     let dir = tempfile::tempdir().unwrap();
     let start = parse_iso8601_utc_ms("2026-12-29T08:00:00Z").unwrap();
     let clock = Arc::new(ManualClock::new(start));
@@ -1225,14 +1225,14 @@ fn a_peers_red_line_in_hand_here_wakes_nobody_until_its_day() {
     let says = "--agent ouroboros --on aris-mac-mini --in-hand <area> --owner";
     assert!(woken[0].prompt.contains(says), "{}", woken[0].prompt);
 
-    let (listed, at, _) = listed_in(&fleet, "ouroboros", Some("aris-mac-mini")).unwrap();
     let line = Red {
         area: "copies",
         problem: Some("copies_too_few"),
         says: "",
     };
     let day = start + 24 * 60 * 60 * 1000;
-    take(&fleet, listed, at, line, "ops/second-machine", day).unwrap();
+    let on = Some("aris-mac-mini");
+    take(&fleet, "ouroboros", on, line, "ops/second-machine", day).unwrap();
     assert_eq!(hours(22).len(), 1);
     assert_eq!(hours(1).len(), 2, "its day came and it is still red");
 }
