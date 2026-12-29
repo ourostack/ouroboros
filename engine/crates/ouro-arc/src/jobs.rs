@@ -329,7 +329,8 @@ impl ArcStore {
     pub fn mark_orphans_dead(&self, is_alive: &dyn Fn(&JobRecord) -> bool) -> Result<Vec<String>> {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(&format!(
-                "SELECT {JOB_COLS} FROM jobs WHERE status = 'running' ORDER BY job_id"
+                "SELECT {} FROM jobs WHERE status = 'running' ORDER BY job_id",
+                job_columns(tx.conn())?,
             ))?;
             let rows = stmt
                 .query_map([], read_job)?

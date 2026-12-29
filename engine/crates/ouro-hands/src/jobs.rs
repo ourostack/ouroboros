@@ -493,6 +493,9 @@ impl JobManager {
 
     fn status_with(&self, id: &str, inspect: impl Fn(u32) -> Look) -> Result<JobRecord, JobError> {
         let mut job = self.recorded(id)?;
+        if self.store.elsewhere()(job.machine_id.as_deref()) {
+            return Ok(job);
+        }
         let alive = self.alive(inspect);
         if job.status == JobStatus::Running && self.finalize(&job)? {
             return self.recorded(id);
