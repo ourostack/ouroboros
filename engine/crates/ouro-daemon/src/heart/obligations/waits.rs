@@ -25,11 +25,14 @@ const FILE: &str = "state/waits.json";
 const WAIT: &str = r"(?:(?:https://github\.com/[\w-]+/[\w.-]+/(?:pull|issues)/\d+|[\w-]+/[\w.-]+(?:#\d+|@[0-9a-f]{7,40}))(?: to (?:close|merge|land|be (?:closed|merged)|be released(?: in [\w./-]*[\w*])?))?|\d{4}-\d\d-\d\d)";
 const FOR: &str = r"(?:wait(?:s|ing)? (?:for|on|until|till)|await(?:s|ing)?)";
 /// Anything that says it waits, whether or not this can check it.
-static SAYS: LazyLock<Regex> =
-    LazyLock::new(|| pattern(&format!(r"(?i)\b(?:{FOR}|waits|waiting|blocked)\b")));
+static SAYS: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(&format!(
+        r"(?i)\b(?:{FOR}|waits|waiting|blocked|on hold|pending|not before)\b"
+    ))
+});
 /// What says that something else is waited for too, in the words around a wait: `Needs Sam's ok.`
 static NEEDS: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(r"(?i)\b(?:needs?|requires?|depends?|pending|not before|until|till)\b")
+    pattern(r"(?i)\b(?:needs?|requires?|depends?|has to|have to|must|first|until|till)\b")
 });
 /// What may turn a denied wait into a live one: `no longer waits for a/b#1 but for a/b#2`.
 static TURNS: LazyLock<Regex> =
@@ -139,7 +142,13 @@ fn waits(evidence: &str) -> Says {
     for at in SAYS.find_iter(&evidence).map(|m| m.start()) {
         let (before, from) = evidence.split_at(at);
         if NOT.is_match(before) {
-            if TURNS.is_match(from) {
+            // A later wait speaks for itself.
+            let mut own = from;
+            if SAYS.find_iter(from).nth(1).is_some() {
+                own = own.split("; ").next().unwrap_or(own);
+                own = own.split(". ").next().unwrap_or(own);
+            }
+            if TURNS.is_match(own) {
                 return Says::Words;
             }
             continue;
@@ -831,7 +840,22 @@ mod tests {
                 "was waiting for a/tool#3 and still is",
                 Some(RowWait::Words),
             ),
+            (
+                "was waiting for a/tool#3; now waits for a/tool#1",
+                left("a/tool#1 to close"),
+            ),
+            (
+                "Sam still has to approve. Waits for a/tool#3",
+                Some(RowWait::Words),
+            ),
+            (
+                "Sam's answer first; then waits for a/tool#3",
+                Some(RowWait::Words),
+            ),
             // It waits, in words nothing here can check.
+            ("On hold until 2027-01-04", Some(RowWait::Words)),
+            ("Pending Sam's ok", Some(RowWait::Words)),
+            ("Not before 2027-01-04", Some(RowWait::Words)),
             ("waits only for a/tool#3", Some(RowWait::Words)),
             ("waiting to hear from Sam", Some(RowWait::Words)),
             ("waits to be released", Some(RowWait::Words)),
