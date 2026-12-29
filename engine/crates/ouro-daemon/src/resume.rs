@@ -20,7 +20,7 @@ const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn 
      it may or may not have finished. If it changes anything, check whether it did before you call \
      it again.";
 
-const MARK: &str = "turn:";
+const MARK: &str = ouro_core::effort::TURN_MARK;
 const NOTE_MARK: &str = "note:";
 pub(crate) const REFUSED: &str = "model refused the turn";
 
@@ -331,6 +331,10 @@ pub(crate) fn find(
             };
             results.push(match receipt {
                 Some(receipt) => ContentBlock::tool_result(id, receipt, false),
+                None if name == ouro_core::effort::SET_EFFORT => {
+                    let why = "interrupted: your effort didn't change. Call it again if you still want it to.";
+                    ContentBlock::tool_result(id, why, true)
+                }
                 None => {
                     let why = cut_off_call(input).unwrap_or_else(|| OUTCOME_UNKNOWN.into());
                     ContentBlock::tool_result(id, why, true)
@@ -692,6 +696,26 @@ mod tests {
                 true
             )]
         );
+    }
+
+    #[test]
+    fn a_choice_of_effort_that_was_cut_off_says_it_did_not_take() {
+        let (_dir, store) = store();
+        let mut history = vec![
+            opening("book it", "k"),
+            call(
+                "call_0",
+                ouro_core::effort::SET_EFFORT,
+                json!({"effort": "high", "for": "turn"}),
+            ),
+        ];
+        assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
+        assert!(matches!(
+            &history[2].content[0],
+            ContentBlock::ToolResult { content, is_error: true, .. }
+                if content.contains("your effort didn't change")
+        ));
+        assert_eq!(ouro_core::effort::chosen_effort(&history, 0), None);
     }
 
     #[test]
