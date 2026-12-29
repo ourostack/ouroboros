@@ -539,6 +539,24 @@ mod tests {
         no_longer_waits("job-waited");
         assert_eq!(jobs.status("job-waited").unwrap().status, JobStatus::Dead);
 
+        // A kill that lands as the job ends leaves that thread the time to say how it ended.
+        register("job-ending");
+        waited().get_or_insert_default().insert("job-ending".into());
+        let ended = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                store
+                    .set_job_status("job-ending", 1, JobStatus::Exited, Some(3))
+                    .unwrap();
+                no_longer_waits("job-ending");
+            });
+            jobs.kill_with("job-ending", |_| Ok(None)).unwrap()
+        });
+        assert_eq!(
+            (ended.status, ended.exit_code),
+            (JobStatus::Exited, Some(3))
+        );
+
         let looks: [(&str, &dyn Fn(u32) -> Look); 3] = [
             ("job-gone", &|_| Ok(None)),
             ("job-zombie", &|_| process(42, true)),
