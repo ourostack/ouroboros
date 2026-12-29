@@ -74,10 +74,7 @@ fn bundle(dir: &Path) -> PathBuf {
             "id": "friend-ari",
             "name": "Ari",
             "trustLevel": "family",
-            "externalIds": [
-                {"provider": "imessage", "externalId": FAMILY_PHONE},
-                {"provider": "telegram", "externalId": "7"},
-            ],
+            "externalIds": [{"provider": "imessage", "externalId": FAMILY_PHONE}],
         })
         .to_string(),
     );
@@ -2465,6 +2462,14 @@ fn a_job_that_ends_its_own_runs_still_finishes_this_one() {
 #[test]
 fn a_yes_that_replies_to_the_very_question_approves_it() {
     let (world, clock) = World::at_send_time();
+    let ari = json!({
+        "id": "friend-ari", "name": "Ari", "trustLevel": "family",
+        "externalIds": [
+            {"provider": "imessage", "externalId": FAMILY_PHONE},
+            {"provider": "telegram", "externalId": "7"},
+        ],
+    });
+    write_file(&world.root, "friends/friend-ari.json", &ari.to_string());
     let host = world.daemon.sense_host().unwrap();
     let (_, token) = ensure_sense_token(&world.root, "telegram").unwrap();
     let plugin = connect(&host, "telegram", &token, Arc::clone(&world.outbox));
