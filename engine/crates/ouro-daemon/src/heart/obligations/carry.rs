@@ -28,11 +28,13 @@ struct Carry {
     unchanged: u32,
     evidence: BTreeSet<String>,
     task: Option<String>,
+    #[serde(default)]
+    proof: Begun,
     /// No issue or live wait is confirmed. This is a failure, never a successful escalation.
     stop_reason: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Begun {
     trust: Option<Trust>,
     sessions: BTreeSet<String>,
@@ -100,6 +102,9 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
                 continue;
             };
             let Some(trust) = work.trust else { continue };
+            if remember(&arc, &ask, i + 1, work)? {
+                daemon.mark_snapshots_dirty();
+            }
             if covered(daemon, &arc, &tasks, &key, now)? {
                 continue;
             }
@@ -118,6 +123,17 @@ pub(crate) fn scan(daemon: &Daemon) -> crate::Result<usize> {
 
 fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
     let mut begun = BTreeMap::<String, Begun>::new();
+    // Journals stay on their machine. Share only the verified assignment, not its private brief.
+    for record in arc.list(KIND)? {
+        let state: Carry = serde_json::from_value(record.body)?;
+        if state.step > 0
+            && stem(&state.ask, state.step) == record.id
+            && matches!(state.proof.trust, Some(Trust::Own | Trust::Family))
+            && !state.proof.sessions.is_empty()
+        {
+            begun.insert(format!("{}#{}", state.ask, state.step), state.proof);
+        }
+    }
     // The executed request, not today's editable task prompt, proves what the helper took on.
     let past = arc.find_payload(
         "SELECT json_group_array(json_object(
@@ -154,6 +170,57 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
         }
     }
     Ok(begun)
+}
+
+fn save(
+    tx: &ouro_arc::Tx<'_>,
+    id: &str,
+    generation: Option<u64>,
+    state: &Carry,
+) -> ouro_arc::Result<()> {
+    let body = serde_json::to_value(state)?;
+    if let Some(generation) = generation {
+        tx.cas_update(KIND, id, generation, &body)?;
+    } else {
+        tx.put_record(KIND, id, &body)?;
+    }
+    Ok(())
+}
+
+fn remember(
+    arc: &ArcStore,
+    ask: &ouro_arc::Record,
+    step: usize,
+    proof: &Begun,
+) -> ouro_arc::Result<bool> {
+    let id = stem(&ask.id, step);
+    arc.transaction(|tx| {
+        let Some(current) = tx.get_record(KIND_OBLIGATIONS, &ask.id)? else {
+            return Ok(false);
+        };
+        if current.generation != ask.generation {
+            return Ok(false);
+        }
+        let previous = tx.get_record(KIND, &id)?;
+        let generation = previous.as_ref().map(|r| r.generation);
+        let mut state: Carry = previous
+            .map(|r| serde_json::from_value(r.body))
+            .transpose()?
+            .unwrap_or_default();
+        let before = state.proof.clone();
+        if let Some(trust) = proof.trust {
+            for session in &proof.sessions {
+                state.proof.add(trust, session.clone());
+            }
+        }
+        if state.proof == before {
+            return Ok(false);
+        }
+        state.ask.clone_from(&ask.id);
+        state.step = step;
+        save(tx, &id, generation, &state)?;
+        Ok(true)
+    })
 }
 
 fn covered(
@@ -299,6 +366,7 @@ fn carry(
             return Ok(0);
         }
         let previous = tx.get_record(KIND, &stem)?;
+        let generation = previous.as_ref().map(|r| r.generation);
         let mut state: Carry = previous.map(|r| serde_json::from_value(r.body)).transpose()?.unwrap_or_default();
         state.ask.clone_from(&ask.id);
         state.step = step;
@@ -327,7 +395,7 @@ fn carry(
                  issue, or report its exact failure and unblocker. Do not retry the work.",
                 ask.id
             ));
-            tx.put_record(KIND, &stem, &serde_json::to_value(state)?)?;
+            save(tx, &stem, generation, &state)?;
             return Ok(1);
         }
         let job = if step == 0 {
@@ -374,7 +442,7 @@ fn carry(
         }
         state.task = Some(id);
         state.round += 1;
-        tx.put_record(KIND, &stem, &serde_json::to_value(state)?)?;
+        save(tx, &stem, generation, &state)?;
         Ok(1)
     })?;
     if let Some(record) = arc.get_record(KIND, &stem)?
@@ -762,6 +830,50 @@ mod tests {
         scan(&w.daemon).unwrap();
         let state = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
         assert_eq!(state.body["unchanged"], 0);
+    }
+
+    #[test]
+    fn another_copy_recovers_from_shared_proof_without_the_private_execution_journal() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        w.task("review-wake", "active", Some(NOW + 1_000));
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        ouro_arc::export_snapshots(&w.arc, w.dir.path()).unwrap();
+
+        let other = World::new();
+        ouro_arc::rebuild_from_snapshots(w.dir.path(), &other.arc).unwrap();
+        assert_eq!(
+            other
+                .arc
+                .find_payload("SELECT CAST(count(*) AS TEXT) FROM inbound_journal", &[])
+                .unwrap(),
+            Some(json!(0))
+        );
+        other.arc.cancel_scheduled_task("review-wake").unwrap();
+        assert_eq!(scan(&other.daemon).unwrap(), 1);
+        assert_eq!(other.wakes().len(), 1);
+    }
+
+    #[test]
+    fn another_copy_keeps_the_existing_round_and_unchanged_budget() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        scan(&w.daemon).unwrap();
+        w.end_wake();
+        scan(&w.daemon).unwrap();
+        ouro_arc::export_snapshots(&w.arc, w.dir.path()).unwrap();
+
+        let other = World::new();
+        ouro_arc::rebuild_from_snapshots(w.dir.path(), &other.arc).unwrap();
+        other.end_wake();
+        assert_eq!(scan(&other.daemon).unwrap(), 1);
+        let state = other
+            .arc
+            .get_record(KIND, &stem("proof", 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.body["unchanged"], 2);
+        assert_eq!(other.wakes().len(), 3);
     }
 
     #[test]

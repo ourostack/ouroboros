@@ -660,7 +660,7 @@ fn two_copies_start_one_follow_up() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
     w.pass(3 * MINUTE, &[&a, &b]);
-    for copy in [&a, &b] {
+    for (i, copy) in [&a, &b].into_iter().enumerate() {
         copy.store
             .put_record(
                 ouro_arc::KIND_OBLIGATIONS,
@@ -684,22 +684,24 @@ fn two_copies_start_one_follow_up() {
         task.enabled = false;
         task.next_run_ms = None;
         copy.store.create_scheduled_task(&task).unwrap();
-        let payload = json!({
-            "session":"scheduled:old-helper", "message":task.prompt, "trust":"own"
-        });
-        copy.store
-            .record_inbound(
-                &ouro_arc::InboundEvent {
-                    transport: "scheduler",
-                    idempotency_key: "old-helper-began",
-                    payload: &payload,
-                },
-                T0,
-            )
-            .unwrap();
-        copy.store.begin_turn("old-helper-began", 3, T0).unwrap();
-        copy.store.note_turn_step("old-helper-began").unwrap();
-        copy.store.complete_turn("old-helper-began").unwrap();
+        if i == 0 {
+            let payload = json!({
+                "session":"scheduled:old-helper", "message":task.prompt, "trust":"own"
+            });
+            copy.store
+                .record_inbound(
+                    &ouro_arc::InboundEvent {
+                        transport: "scheduler",
+                        idempotency_key: "old-helper-began",
+                        payload: &payload,
+                    },
+                    T0,
+                )
+                .unwrap();
+            copy.store.begin_turn("old-helper-began", 3, T0).unwrap();
+            copy.store.note_turn_step("old-helper-began").unwrap();
+            copy.store.complete_turn("old-helper-began").unwrap();
+        }
         copy.store
             .record_habit_receipt(&ouro_arc::HabitReceipt::new(
                 "old-helper-result",
