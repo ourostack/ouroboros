@@ -1763,7 +1763,7 @@ fn a_pause_saved_beside_the_database_holds_a_reply_the_sense_was_told_to_let_go(
 #[test]
 fn a_sense_hears_of_a_pause_or_resume_it_missed_at_its_next_heartbeat() {
     let rig = rig_with(FnRunner::new(|_, _| TurnReply::Text(ANSWER.into())), |c| {
-        c.limits.heartbeat_interval_ms = 100;
+        c.limits.heartbeat_interval_ms = 250;
     });
     let (client, sense) = connect(&rig.host, "chat", "tok-chat", text_caps());
     assert!(client.wait_connected(T));
@@ -1777,5 +1777,32 @@ fn a_sense_hears_of_a_pause_or_resume_it_missed_at_its_next_heartbeat() {
     send().unwrap();
     assert_eq!(sense.texts(), ["ping"]);
     assert_eq!(told(), [true, false], "told once each");
+    client.shutdown();
+}
+
+/// A reply given up on during a pause goes out after a resume that only a heartbeat notices.
+#[test]
+fn a_resume_noticed_at_a_heartbeat_lets_a_held_reply_go() {
+    let rig = rig_with(FnRunner::new(|_, _| TurnReply::Text(ANSWER.into())), |c| {
+        c.outbound_retry_ms = vec![];
+        c.limits.heartbeat_interval_ms = 250;
+    });
+    rig.store.set_flag("paused", true, 100).unwrap();
+    let sense = Arc::new(HoldsWhilePaused {
+        paused: AtomicBool::new(false),
+        refusing: Box::new(|_| {}),
+        refused: Mutex::new(0),
+        sent: Mutex::new(Vec::new()),
+    });
+    let client = connect_as(&rig, "chat", sense.clone());
+    client.send_inbound(&dm("t1", "tell me")).unwrap();
+    wait_for("the pause held it", || *sense.refused.lock().unwrap() == 1);
+    assert!(rig.host.wait_idle(T));
+    assert!(sense.sent.lock().unwrap().is_empty());
+
+    ouro_arc::save_pause_beside_db(rig.dir.path(), false, 200).unwrap();
+    wait_for("the reply went out", || {
+        *sense.sent.lock().unwrap() == [ANSWER]
+    });
     client.shutdown();
 }
