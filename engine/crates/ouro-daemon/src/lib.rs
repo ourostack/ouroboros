@@ -5239,17 +5239,6 @@ impl Daemon {
         Ok(self.load_history_with_generation(session)?.messages)
     }
 
-    fn load_turn_history(&self, arc: &ArcStore, session: &str) -> Result<LoadedHistory> {
-        let mut loaded = self.load_history_with_generation(session)?;
-        outbound_record::restore_held_sends(
-            self.bundle().root(),
-            arc,
-            session,
-            &mut loaded.messages,
-        )?;
-        Ok(loaded)
-    }
-
     fn save_history_cas(
         &self,
         session: &str,
@@ -6765,9 +6754,15 @@ impl Daemon {
         let model: &dyn ModelExecutor = &waits;
         let child_model = self.child_waits(child_model, model_name, req.lane);
         self.drain_outbound_records(&req.session);
-        let loaded = self.load_turn_history(&shared.arc, &req.session)?;
+        let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
+        outbound_record::restore_held_sends(
+            self.bundle().root(),
+            &shared.arc,
+            &req.session,
+            &mut history,
+        )?;
         // All callers (including scheduled and sense turns) have claimed this turn
         // before reaching here. Do not save an invented unknown result while the
         // actual attempt is still being reconciled.
@@ -7651,12 +7646,20 @@ impl Daemon {
             session_lock = self.session_lock(&req.session);
         };
         drop(on_hold);
-        let loaded = match self.load_turn_history(&shared.arc, &req.session) {
+        let loaded = match self.load_history_with_generation(&req.session) {
             Ok(loaded) => loaded,
             Err(err) => return early_err(err),
         };
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
+        if let Err(err) = outbound_record::restore_held_sends(
+            self.bundle().root(),
+            &shared.arc,
+            &req.session,
+            &mut history,
+        ) {
+            return early_err(err);
+        }
         if history.is_empty() {
             return early_err(DaemonError::NoPendingApproval(req.session.clone()));
         }
