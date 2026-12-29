@@ -2867,9 +2867,12 @@ fn a_failed_turn_that_read_several_messages_names_each_of_them() {
 }
 
 /// Stands in for the three minutes a chat turn may stand still with nothing alive in it.
-const STALL: Duration = Duration::from_secs(2);
+///
+/// 10 s: Claude 12-29, ouroboros#5098. Healthy turns stood still for up to 6 s on Windows with 16
+/// tests at once, measured in ten runs. At 2 s they were taken for dead.
+const STALL: Duration = Duration::from_secs(10);
 /// Long past it.
-const QUIET: Duration = Duration::from_secs(7);
+const QUIET: Duration = Duration::from_secs(15);
 
 /// What a [`Scene`] answers a request with.
 #[derive(Clone)]
