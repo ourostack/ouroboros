@@ -1,0 +1,19 @@
+name: try-4357
+on: push
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        include:
+          - {tag: v2-2.0.30, kind: before}
+          - {tag: v2-2.0.37, kind: fixed}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          curl -fsSL "https://github.com/ourostack/ouroboros/releases/download/${{ matrix.tag }}/ouro-v2-${{ matrix.tag }}-x86_64-unknown-linux-gnu.tar.gz" | tar xz
+          python3 guest.py "$(find "$PWD" -name ouro-v2 -type f | head -1)" ${{ matrix.kind }} 2>&1 | tee out.txt || true
+          { echo '```'; grep -E "fixed|Verdict|ouro" out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
