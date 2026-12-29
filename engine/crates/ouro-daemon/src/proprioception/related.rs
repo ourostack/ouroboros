@@ -11,7 +11,7 @@
 //! it, so a person isn't left with a plan that was dropped.
 
 use crate::proprioception::lessons;
-use crate::proprioception::now_board::{View, names};
+use crate::proprioception::now_board::View;
 use crate::proprioception::peer_board::{Row, boards, is_agent};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Message, Role, Trust};
@@ -21,7 +21,7 @@ use ouro_mind::now::ago;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -207,42 +207,6 @@ pub(super) fn cards_in(bundle_root: &Path) -> BTreeMap<String, PathBuf> {
         folders.insert(id, dir);
     });
     folders
-}
-
-/// The cards `text` names, whatever their state and archived or not. Only the tracks it mentions
-/// are listed, since most text names no card.
-pub(crate) fn cards_named(bundle_root: &Path, text: &str) -> BTreeSet<String> {
-    let mut found = BTreeSet::new();
-    if !text.contains('/') {
-        return found;
-    }
-    // An archived card's path has a folder that its id leaves out.
-    let text = text.replace("/_archive/", "/");
-    let folders = |dir: &Path| {
-        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
-        let names = entries.map(|entry| entry.file_name().to_string_lossy().into_owned());
-        names
-            .filter(|name| !name.starts_with(['_', '.']))
-            .collect::<Vec<_>>()
-    };
-    for (_, root) in ouro_mind::bundle::desk_roots(bundle_root) {
-        for desk in [root.join("_archive"), root] {
-            for track in folders(&desk) {
-                if !text.contains(&format!("{track}/")) {
-                    continue;
-                }
-                let track_dir = desk.join(&track);
-                for dir in [track_dir.join("_archive"), track_dir] {
-                    let slugs = folders(&dir).into_iter();
-                    found.extend(slugs.filter_map(|slug| {
-                        let id = format!("{track}/{slug}");
-                        (names(&text, &id) && dir.join(slug).join("task.md").exists()).then_some(id)
-                    }));
-                }
-            }
-        }
-    }
-    found
 }
 
 /// Visit candidates in desk order, returning whether the listing was incomplete.
@@ -857,7 +821,7 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenCards, Page, cards_named, prose};
+    use super::{OpenCards, Page, prose};
     use serde_json::json;
     use std::fs;
 
@@ -894,45 +858,6 @@ mod tests {
         assert!(open.partial);
         assert_eq!(folders["site/paused"], root.join("desk/site/paused"));
         assert_eq!(folders["site/fallback"], root.join("other/site/fallback"));
-    }
-
-    #[test]
-    fn text_names_each_card_that_exists_however_it_is_spelled() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let config = json!({"desks": {"other": root.join("other")}});
-        fs::write(root.join("agent.json"), config.to_string()).unwrap();
-        for card in [
-            "desk/trips/boat",
-            "desk/trips/boat-hire",
-            "desk/trips/v2.1",
-            "desk/trips/café",
-            "desk/trips/_archive/ferry",
-            "desk/_archive/old/train",
-            "desk/_archive/old/_archive/tram",
-            "other/home/garden",
-        ] {
-            fs::create_dir_all(root.join(card)).unwrap();
-            fs::write(root.join(card).join("task.md"), "---\nstatus: done\n---\n").unwrap();
-        }
-        fs::create_dir_all(root.join("desk/trips/photos")).unwrap();
-        for (text, cards) in [
-            ("Call Sam about trips/boat.", &["trips/boat"][..]),
-            ("Read desk/trips/boat/task.md", &["trips/boat"]),
-            ("`trips/boat-hire`", &["trips/boat-hire"]),
-            ("(trips/v2.1)", &["trips/v2.1"]),
-            ("trips/café, then rest", &["trips/café"]),
-            ("trips/ferry", &["trips/ferry"]),
-            ("cat desk/trips/_archive/ferry/task.md", &["trips/ferry"]),
-            ("old/train and old/tram", &["old/train", "old/tram"]),
-            ("home/garden or trips/boat", &["home/garden", "trips/boat"]),
-            ("trips/photos, trips/boats, daytrips/boat", &[]),
-            ("ls src/main.rs /tmp", &[]),
-            ("Call Sam about the boat", &[]),
-        ] {
-            let found: Vec<_> = cards_named(root, text).into_iter().collect();
-            assert_eq!(found, cards, "{text}");
-        }
     }
 
     #[test]

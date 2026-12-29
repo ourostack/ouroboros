@@ -30,7 +30,7 @@
 
 use crate::Daemon;
 use crate::heart::obligations;
-use crate::proprioception::related::cards_named;
+use crate::proprioception::card_words::CardDesks;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
     ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd,
@@ -1003,6 +1003,26 @@ pub(crate) struct Watched {
     pub restart: Value,
 }
 
+impl Watched {
+    /// The words its machine told that can name a card.
+    pub(crate) fn words(&self) -> String {
+        let input = &self.restart["input"];
+        if input.is_null() {
+            return self.what.clone();
+        }
+        ["title", "prompt", "command"]
+            .map(|field| input[field].as_str().unwrap_or_default())
+            .join("\n")
+    }
+}
+
+/// The words of a task that can name a card or a session.
+pub(crate) fn words(task: &ScheduledTask, monitor: Option<&JobMonitor>) -> String {
+    let command = monitor.map_or("", |m| &m.command);
+    let by = task.created_by_session.as_deref().unwrap_or_default();
+    [&task.id, &task.title, &task.prompt, command, by].join("\n")
+}
+
 /// Instructions, never a call: the old working directory and the condition both
 /// need checking on the replacement machine. Don't include log output or a PID.
 pub(super) fn restart(task: &ScheduledTask, monitor: &JobMonitor) -> Value {
@@ -1046,14 +1066,18 @@ pub(crate) fn watched(
     let kept = kept_here(arc, tasks);
     let kept = tasks.iter().filter(|t| kept.contains(&t.id));
     let redactor = SecretRedactor::new();
+    let desks = CardDesks::read(root);
     kept.filter_map(|t| {
         let monitor = of(arc, &t.id)?;
         let live = live_on_board(t, Some(&monitor), paused);
-        let words = format!("{} {}", t.prompt, monitor.command);
         Some(Watched {
             id: t.id.clone(),
             what: ouro_mind::now::gist(&t.prompt),
-            cards: cards_named(root, &words).into_iter().collect(),
+            cards: desks
+                .words(&words(t, Some(&monitor)))
+                .cards()
+                .into_iter()
+                .collect(),
             steps: assigned_steps(t)
                 .filter(|_| live)
                 .map(str::to_owned)

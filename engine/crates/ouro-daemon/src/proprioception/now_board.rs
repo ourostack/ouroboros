@@ -18,7 +18,8 @@ use crate::heart::obligations::{
 };
 use crate::local_time;
 use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
-use crate::proprioception::related::{Desk, OpenCards, about, cards_named};
+use crate::proprioception::card_words::CardDesks;
+use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_OBLIGATIONS, Mark, Moment, MomentKind,
@@ -450,12 +451,7 @@ impl View<'_> {
         tasks.sort_by_key(|t| t.next_run_ms.unwrap_or(u64::MAX));
         let live: Vec<(&ScheduledTask, String)> = tasks
             .iter()
-            .map(|t| {
-                let command = watches.get(&t.id).map_or("", |m| &m.command);
-                let by = t.created_by_session.as_deref().unwrap_or_default();
-                let words = [&t.id, &t.title, &t.prompt, command, by].join("\n");
-                (t, words)
-            })
+            .map(|t| (t, monitors::words(t, watches.get(&t.id))))
             .collect();
         let mut sessions = self.sessions(&targets, active, running, &live)?;
         {
@@ -469,15 +465,25 @@ impl View<'_> {
                 }
             }
         }
+        let desks = CardDesks::read(self.bundle_root);
         for (on, watch) in &mut there {
             for key in &watch.steps {
                 if let Some(id) = mark(key, format!("watch {} on {on}", watch.id)) {
                     watch.cards.push(id.clone());
                 }
             }
+            // Its machine may lack the card, or be on a build that misses some names.
+            let words = watch.words();
+            let words = desks.words(&words);
+            let named = open.updated.keys().filter(|id| words.name(id));
+            watch.cards.extend(named.cloned());
+            if watch.standing && watch.cards.is_empty() {
+                watch.cards.extend(words.cards());
+            }
         }
+        let card_words: Vec<_> = live.iter().map(|(_, words)| desks.words(words)).collect();
         let mut assigned = HashSet::new();
-        for (task, words) in &live {
+        for ((task, _), words) in live.iter().zip(&card_words) {
             let watch = watches.get(&task.id);
             let who = match (watch, task.status.as_str()) {
                 _ if crate::heart::hand_off::is_job(&task.id) => "job",
@@ -495,8 +501,8 @@ impl View<'_> {
             }
             if !named_card
                 && watch.is_some_and(|m| m.max_wakes > 1)
-                && !open.updated.keys().any(|id| names(words, id))
-                && cards_named(self.bundle_root, words).is_empty()
+                && !open.updated.keys().any(|id| words.name(id))
+                && words.cards().is_empty()
             {
                 board.unnamed.push(task.prompt.clone());
             }
@@ -520,9 +526,14 @@ impl View<'_> {
                         .and_then(|at| now_ms.checked_sub(at)),
                     ..Work::default()
                 };
-                for (task, words) in &live {
+                for ((task, words), cards) in live.iter().zip(&card_words) {
+                    let named = if id.contains('/') {
+                        cards.name(id)
+                    } else {
+                        names(words, id)
+                    };
                     if !assigned.contains(&(&task.id, id))
-                        && !names(words, id)
+                        && !named
                         && !on.iter().any(|s| names(words, &s.id))
                     {
                         continue;
@@ -795,7 +806,7 @@ fn id_part(c: char) -> bool {
 }
 
 /// Whether `text` names `id`, not only a longer id that it is part of.
-pub(super) fn names(text: &str, id: &str) -> bool {
+fn names(text: &str, id: &str) -> bool {
     text.match_indices(id).any(|(at, _)| {
         !text[..at].ends_with(id_part) && !text[at + id.len()..].starts_with(id_part)
     })

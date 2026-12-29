@@ -1134,7 +1134,9 @@ fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
         ("Call Sam about trips/done.", true),
         ("Call Sam about trips/archived", true),
         ("Call Sam\nPromise-Step: boat#1", true),
+        ("Read desk/trips/_archive/open/task.md", true),
         ("Call Sam about trips/photos", false),
+        ("Run sh /work/trips/open.sh", false),
         ("Call Sam", false),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -1170,6 +1172,11 @@ fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
         assert_eq!(
             seen.contains("name no card and may cover some"),
             !names_one,
+            "{prompt}: {seen}"
+        );
+        assert_eq!(
+            seen.contains("- on trips/open"),
+            names_one && prompt.contains("open"),
             "{prompt}: {seen}"
         );
     }
