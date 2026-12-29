@@ -316,16 +316,20 @@ impl Connect<'_> {
         self.start_job(&options).map_err(half)?;
 
         let writes = self.writes_to(&policy);
+        let waits = format!(
+            "Mail from a new address waits, yours and your friends' included, until `{0}` lets it in: ask for that in `ouro chat {0}`.",
+            self.agent
+        );
         let data = json!({"sense": "mail", "address": address, "server": server,
             "may_write": Allowed::of(&policy).names(), "listen": listen});
         if self.taken(&ready).map_err(half)? {
-            let rest = format!(" Its address is {address}. {writes}");
+            let rest = format!(" Its address is {address}. {writes} {waits}");
             return Ok(self.queued("Mail", &rest, data));
         }
         self.listens()?;
         let text = format!(
-            "`{}` has mail: {address}. To try it, send an email there. {writes} Mail from a new address waits, even a friend's, until `{}` lets it in. Someone in the family can ask for that.",
-            self.agent, self.agent
+            "`{}` has mail: {address}. To try it, send an email there. {writes} {waits}",
+            self.agent
         );
         Ok(self.outcome(OutcomeState::Done, data, text))
     }
