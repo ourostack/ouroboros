@@ -260,7 +260,14 @@ pub(crate) fn record(
         let status = existing.get("status").and_then(Value::as_str);
         let reopened = status.is_some_and(|s| CLOSED_STATUSES.contains(&s));
         if reopened {
-            existing.remove("offer");
+            // Work handed to an issue closes here while the issue stays open. If the problem comes
+            // back it belongs on that issue, not on a second one.
+            if let Some(url) = existing
+                .remove("offer")
+                .and_then(|o| o.get("issue_url").cloned())
+            {
+                existing.insert("linked_issue".into(), url);
+            }
             let previous = json!({
                 "status": existing.remove("status"),
                 "resolution": existing.remove("resolution"),
@@ -295,6 +302,9 @@ pub(crate) fn record(
     {
         entry["offer"] =
             json!({"id": random_hex(&OsRng, 8), "title": board.title, "machine":board.machine});
+        if let Some(url) = entry.as_object_mut().and_then(|e| e.remove("linked_issue")) {
+            entry["offer"]["issue_url"] = url;
+        }
     }
     write_entry(&dir, &file_name, &entry)?;
     let mut out = receipt(&entry, report.board.as_ref().map(|b| b.machine.as_str()));
@@ -687,10 +697,16 @@ mod tests {
 
         close(root, &[fp.into()], "drained", "tracked by an issue", 4).unwrap();
         assert!(respond(root, "here", id, Some("late"), 5).is_err());
+        let mut unoffered = job();
+        unoffered.board = None;
+        record(root, unoffered, "reporter", 5).unwrap();
         let reopened = record(root, job(), "reporter", 6).unwrap();
         assert_eq!(reopened["ownership"], "unclaimed");
         assert!(link_issue(root, &first, "https://github.com/test/harness/issues/18").is_err());
-        assert!(read(root, fp)["offer"]["issue_url"].is_null());
+        assert_eq!(
+            read(root, fp)["offer"]["issue_url"],
+            "https://github.com/test/harness/issues/17"
+        );
         assert_ne!(reopened["offer"], id);
         assert!(respond(root, "here", id, Some("late"), 7).is_err());
         assert_eq!(

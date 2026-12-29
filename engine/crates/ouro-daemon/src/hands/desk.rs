@@ -472,7 +472,9 @@ mod tests {
         .unwrap();
         fs::write(
             factory.join("kaizen-file.js"),
-            "export const isGeneric = s => !s.includes('/home/')",
+            "export const isGeneric = s => !s.includes('/home/')
+            export const normalizeTitle = s => s.toLowerCase()
+            export const rewritePrivate = s => ({text: s.replace('/Volumes/', '<path>')})",
         )
         .unwrap();
         fs::write(
@@ -480,6 +482,7 @@ mod tests {
             r#"
             import { appendFileSync } from "node:fs"
             export const OWNED_TOOLS = { ouroboros: "test/harness", desk: "test/cards" }
+            export const toolIssueFingerprint = (tool, title) => tool + title
             export const ownedToolFor = name => Object.hasOwn(OWNED_TOOLS, name) ? name : null
             export async function fileToolIssue(env, {tool, title, body}) {
                 appendFileSync("writes", JSON.stringify({tool, title, body}) + "\n")
@@ -493,6 +496,7 @@ mod tests {
             import { readFileSync } from "node:fs"
             export const ghRunner = () => async args => {
                 const route = args.find(a => a.startsWith("repos/"))
+                if (route.includes("/issues?")) return {code:0, stdout:""}
                 const status = readFileSync("status", "utf8")
                 if (status === "crash") process.exit(1)
                 if (route.includes("/pulls?")) return {code:0, stdout:JSON.stringify([[{
@@ -510,11 +514,11 @@ mod tests {
         let state = daemon.ensure_state().unwrap();
         state.arc.set_machine("here").unwrap();
         daemon.steering.look(("cli:kit", true), &[], (0, 1), true);
-        let call = |input| {
+        let call_tool = |name: &str, input| {
             let out = state.base_tools.execute(
                 &ToolCall {
                     id: "test".into(),
-                    name: "report_friction".into(),
+                    name: name.into(),
                     input,
                 },
                 &ToolContext {
@@ -529,6 +533,7 @@ mod tests {
             assert!(!out.is_error, "{}", out.content);
             serde_json::from_str::<Value>(&out.content).unwrap()
         };
+        let call = |input| call_tool("report_friction", input);
         let report = json!({"component":"sense:reviews","severity":"high","symptom":"private chat",
             "check":null,"accept":" ",
             "evidence":"private path","board_title":"private label","suggested_fix":"private fix",
@@ -541,6 +546,7 @@ mod tests {
             ("component", json!("habit:mine")),
             ("component", json!("mcp:outside")),
             ("public_body", json!("/home/kit/file")),
+            ("public_body", json!("/Volumes/Kit Backup/file")),
             ("public_title", json!("Bearer exampleExample123")),
         ] {
             let mut partial = report.clone();
@@ -590,6 +596,19 @@ mod tests {
             repeat["occurrences"],
             first["occurrences"].as_u64().unwrap() + 1
         );
+        call_tool(
+            "resolve_friction",
+            json!({"fingerprints":[first["fingerprint"]],"status":"drained","resolution":"handed to the issue"}),
+        );
+        let mut back = report.clone();
+        back["public_title"] = json!("Reviews never resume");
+        let back = call(back);
+        assert_eq!(back["reopened"], true);
+        assert_eq!(back["issue"]["result"], "known", "{back}");
+        assert_eq!(back["issue"]["url"], url);
+        let offer = back["offer"].as_str().unwrap();
+        let check =
+            || call(json!({"check":offer,"accept":"","public_title":null,"public_body":" "}));
         let release = json!({"body":"<!-- ouro-claim-release: queue-worker -->"});
         fs::write(desk.join("comments"), json!([claim, release]).to_string()).unwrap();
         assert_eq!(check()["issue"]["claim"], "unclaimed");

@@ -2,8 +2,8 @@
 import { readFileSync } from "node:fs"
 import { withoutFences } from "./mcp/src/desk/card-text.js"
 import { ghRunner } from "./mcp/src/factory/flush.js"
-import { isGeneric } from "./mcp/src/factory/kaizen-file.js"
-import { fileToolIssue, ownedToolFor, OWNED_TOOLS } from "./mcp/src/factory/tool-issue-file.js"
+import { isGeneric, normalizeTitle, rewritePrivate } from "./mcp/src/factory/kaizen-file.js"
+import { fileToolIssue, ownedToolFor, OWNED_TOOLS, toolIssueFingerprint } from "./mcp/src/factory/tool-issue-file.js"
 
 const gh = ghRunner()
 const runner = (args, options) => gh(args[0] === "api" ? [...args, "--hostname", "github.com"] : args, options)
@@ -75,6 +75,32 @@ async function claim({ repo, number, route }) {
   }
 }
 
+const holdsPrivate = text => !isGeneric(text) || rewritePrivate(text).text !== text
+
+// Desk's own look finds only issues it labelled, and GitHub drops the label when the account
+// can't push to the repository. A person's issue never had one.
+async function openWithTitle(repo, tool, title) {
+  const marker = `<!-- desk-tool-issue: ${toolIssueFingerprint(tool, title)} -->`
+  const fields = `.[] | select(.pull_request | not) | {number, title, url: .html_url, marked: ((.body // "") | contains("${marker}")), labelled: any(.labels[]; .name == "tool-friction")}`
+  const response = await runner(["api", `repos/${repo}/issues?state=open&per_page=100`, "--paginate", "--jq", fields])
+  if (response.code !== 0) throw new Error("GitHub read failed")
+  const same = response.stdout.split("\n").filter(Boolean).map(line => JSON.parse(line))
+    .filter(issue => issue.marked || normalizeTitle(issue.title) === normalizeTitle(title))
+  // Desk finds this one itself and adds the new evidence to it.
+  if (same.some(issue => issue.marked && issue.labelled)) return undefined
+  return same.sort((a, b) => a.number - b.number)[0]?.url
+}
+
+// The open issue that a closed duplicate points to.
+async function covering({ repo, number }) {
+  const [owner, name] = repo.split("/")
+  const query = `{repository(owner:"${owner}",name:"${name}"){issue(number:${number}){duplicateOf{state url}}}}`
+  const response = await runner(["api", "graphql", "-f", `query=${query}`])
+  if (response.code !== 0) throw new Error("GitHub read failed")
+  const issue = JSON.parse(response.stdout).data.repository.issue.duplicateOf
+  return issue?.state === "OPEN" ? issue.url : undefined
+}
+
 async function report({ check, product, title, body, previous }) {
   if (check !== undefined) {
     const issue = target(check)
@@ -82,7 +108,7 @@ async function report({ check, product, title, body, previous }) {
   }
   const tool = ownedToolFor(product)
   if (!tool) return local("No owned queue for this component. Keep it on your desk.")
-  if (!isGeneric(title) || !isGeneric(body)) return local("Remove private paths, email addresses and credentials from the public text.")
+  if (holdsPrivate(title) || holdsPrivate(body)) return local("Remove private paths, email addresses and credentials from the public text.")
   const repo = OWNED_TOOLS[tool]
   const prior = target(previous)
   if (previous != null && !prior) return local("Check the invalid issue link on this offer before retrying.")
@@ -93,6 +119,17 @@ async function report({ check, product, title, body, previous }) {
       return { result: "known", url: previous, note: "Already linked. No new text sent." }
     }
     if (issue?.state !== "closed") return { result: "unknown", url: previous, ...unknown, note: "Could not check the linked issue. No new text sent." }
+  }
+  let open
+  try {
+    open = prior && await covering(prior)
+    if (open && target(open)?.repo !== repo) return local(`The linked issue was closed as a duplicate of ${open}. Read it, and comment there if yours adds something.`)
+    open ??= await openWithTitle(repo, tool, title)
+  } catch {
+    return local(`Could not read the open issues in ${repo}. Check that gh is signed in, then try again.`)
+  }
+  if (open) {
+    return { result: "known", url: open, note: "This issue is already open. No new text sent. Read it, and comment there if yours adds something." }
   }
   // Desk can follow a closed duplicate to another repository. Keep the public text
   // in the queue selected for this component, before a comment can be posted.
@@ -112,7 +149,12 @@ async function report({ check, product, title, body, previous }) {
   }
   const issue = target(filed.url)
   if (issue?.repo !== repo || !["filed", "known"].includes(filed.result)) throw new Error("Invalid filing receipt")
-  return { result: filed.result, url: filed.url }
+  const receipt = { result: filed.result, url: filed.url }
+  if (filed.closest) {
+    receipt.closest_issues = filed.closest
+    receipt.closest_next = `One of these open issues may already cover it, so read any that looks close. If one is the same problem, comment there with what yours adds, then close yours: gh issue close ${filed.url} --duplicate-of <that issue's link>. If none is, leave yours open.`
+  }
+  return receipt
 }
 
 const input = JSON.parse(readFileSync(0, "utf8"))
