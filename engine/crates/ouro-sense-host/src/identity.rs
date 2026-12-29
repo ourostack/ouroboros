@@ -80,21 +80,26 @@ pub fn bind_inbound(
     let mut sender = bind_in_tenant(binding, directory, &p.transport, from, tenant)?;
     let known = |f: crate::friends::FriendRecord| f.trust_level > Trust::Stranger && !f.revoked();
     let says = |key: &str| p.transport_meta.get(key) == Some(&true.into());
-    // Two files can have the number, one for each channel: then both have to be known friends.
-    let caller_known = || {
-        let mut on = (["voice", "imessage"].iter())
-            .filter_map(|t| directory.lookup(t, from))
-            .peekable();
-        on.peek().is_some() && on.all(known)
-    };
+    // Several files can have a caller's number, for calls or for texts: the lowest access counts.
+    let numbers: Vec<_> = (["voice", "imessage"].iter())
+        .filter(|_| p.transport == "voice_pstn")
+        .filter_map(|t| directory.lookup(t, from))
+        .collect();
+    for f in &numbers {
+        let gives = if f.revoked() {
+            Trust::Stranger
+        } else {
+            f.trust_level
+        };
+        sender.friend_trust = sender.friend_trust.min(gives);
+    }
+    sender.effective = effective_trust(sender.friend_trust, sender.ceiling);
+    let caller_known = !numbers.is_empty() && numbers.into_iter().all(known);
     if sender.friend_trust == Trust::Stranger
         && !directory
             .lookup_in_tenant(&p.transport, from, tenant)
             .is_some_and(|f| f.revoked())
-        && (says("admitted")
-            || says("peer")
-            || (p.transport == "voice_pstn" && caller_known())
-            || vouched())
+        && (says("admitted") || says("peer") || caller_known || vouched())
     {
         sender.friend_trust = Trust::Acquaintance;
         sender.effective = effective_trust(sender.friend_trust, sender.ceiling);

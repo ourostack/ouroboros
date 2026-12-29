@@ -3494,12 +3494,12 @@ impl Daemon {
                 }
                 let kinds = kinds.into_iter().collect::<Vec<_>>().join(" and ");
                 // People share phones: with the same access, it changes only whose name is used.
-                let same =
-                    friend.trust_level == other.trust_level && friend.revoked() == other.revoked();
+                let same = friend.revoked() == other.revoked()
+                    && (friend.revoked() || friend.trust_level == other.trust_level);
                 diagnostics.push(Diagnostic::new(
                     if same { Severity::Warning } else { Severity::Error },
                     "friends_share_a_sender",
-                    format!("friends/{file} and friends/{other_file} both have the same {kinds} id, so whoever writes from it gets the lower access of the two, and none if either is revoked"),
+                    format!("friends/{file} and friends/{other_file} both have the same {kinds} id, so whoever writes or calls from it gets the lower access of the two, and none if either is revoked"),
                     RepairActor::AgentRunnable,
                     "find out whose it is from both files and their git history, then take it out of the other one; if that doesn't settle it, ask your owner and leave both as they are. If both files are one person, keep one file with the lower access",
                 ));
