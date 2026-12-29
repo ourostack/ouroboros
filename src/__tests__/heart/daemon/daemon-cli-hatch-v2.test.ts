@@ -266,6 +266,72 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
   })
 })
 
+describe("ouro hatch with a file of answers only ouro-v2 understands", () => {
+  const FULL = { ...ANSWERS, helpWith: "school emails", manner: "short", computer: "sams-mac", talk: { on: "telegram", token: "t-1", id: "5" } }
+
+  it("hands ouro-v2 the whole file, sets this machine up, and opens no chat", async () => {
+    const file = answersFile(FULL)
+    const { done, deps, setExitCode, out } = run(["hatch", "--answers", file], { canAskPerson: () => true, installOuroCommand: vi.fn(() => ({ installed: true, scriptPath: null, pathReady: true, shellProfileUpdated: null })) as unknown as OuroCliDeps["installOuroCommand"] })
+    expect(await done).toBe("")
+    expect((deps.runV2Command as ReturnType<typeof vi.fn>).mock.calls).toEqual([["hatch", ["hatch", "--answers", file], { aboutAgent: "Ada" }]])
+    expect(deps.installOuroCommand).toHaveBeenCalled()
+    expect(deps.startV2Chat).not.toHaveBeenCalled()
+    expect(fs.readdirSync(bundlesRoot)).toEqual([])
+    expect(setExitCode).not.toHaveBeenCalled()
+    expect(out.join("\n")).not.toContain("sk-ant-api-1")
+  })
+
+  it.each(["helpWith", "manner", "computer", "model", "talk"])("does so for %s alone, even beside an agent on v1", async (key) => {
+    agentHere("bob", {})
+    const { done, deps } = run(["hatch", "--answers", answersFile({ humanName: "Sam", [key]: "x" }), "--no-chat"])
+    await done
+    expect(deps.runV2Command).toHaveBeenCalledWith("hatch", expect.anything(), { aboutAgent: "" })
+  })
+
+  it("passes on how ouro-v2 ended, and sets nothing up when it made no agent", async () => {
+    const installOuroCommand = vi.fn()
+    const { done, setExitCode } = run(["hatch", "--answers", answersFile(FULL)], { runV2Command: async () => 2, installOuroCommand })
+    await done
+    expect(setExitCode).toHaveBeenCalledWith(2)
+    expect(installOuroCommand).not.toHaveBeenCalled()
+  })
+
+  it("says what to install where ouro-v2 is missing", async () => {
+    const { done } = run(["hatch", "--answers", answersFile(FULL)], { runV2Command: async () => null })
+    await expect(done).rejects.toMatchObject({ code: "v2-missing", message: expect.stringContaining("no agent was made. Nothing was changed.") })
+    expect(fs.readdirSync(bundlesRoot)).toEqual([])
+  })
+
+  it("refuses flags that would be dropped, and says where each goes", async () => {
+    const file = answersFile(FULL)
+    const named = run(["hatch", "--answers", file, "--agent", "Bo", "--human", "Al", "--provider", "minimax", "--api-key", "sk-9"])
+    await expect(named.done).rejects.toMatchObject({ code: "usage", message: expect.stringContaining("so --agent, --human, --provider, a credential can't go beside it. Nothing was changed.") })
+    const vault = run(["hatch", "--answers", file, "--secret-file", "s", "--migration-path", "m"])
+    await expect(vault.done).rejects.toMatchObject({ code: "usage", message: expect.stringMatching(/--secret-file, --migration-path can't.*ouro vault create --agent <name> --secret-file <path>/) })
+    for (const { deps } of [named, vault]) expect(deps.runV2Command).not.toHaveBeenCalled()
+    await expect(named.done).rejects.toThrow(expect.not.stringContaining("sk-9"))
+  })
+
+  it.skipIf(process.platform === "win32")("sends what it read where ouro-v2 can't open the file again", async () => {
+    const fd = fs.openSync(answersFile(FULL), "r")
+    try {
+      const { done, deps } = run(["hatch", "--answers", `/dev/fd/${fd}`])
+      await done
+      expect(deps.runV2Command).toHaveBeenCalledWith("hatch", ["hatch", "--answers", "/dev/stdin"], { input: JSON.stringify(FULL), aboutAgent: "Ada" })
+    } finally {
+      fs.closeSync(fd)
+    }
+  })
+
+  it("reads a file Windows PowerShell saved", async () => {
+    const file = path.join(home, "hatch.json")
+    fs.writeFileSync(file, Buffer.from(`\ufeff${JSON.stringify(FULL)}\r\n`, "utf16le"))
+    const { done, deps } = run(["hatch", "--answers", file])
+    await done
+    expect(deps.runV2Command).toHaveBeenCalledWith("hatch", ["hatch", "--answers", file], { aboutAgent: "Ada" })
+  })
+})
+
 describe("which engine a new agent gets", () => {
   const onV1 = async (over: Partial<OuroCliDeps>) => {
     const hatched = vi.fn(async () => { throw new Error("stop here") })

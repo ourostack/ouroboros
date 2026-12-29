@@ -2528,9 +2528,14 @@ interface HatchAnswers {
   humanName?: string
   provider?: string
   credentials?: HatchCredentialsInput
+  /** The file as it was read, when it holds an answer only `ouro-v2 hatch` understands. */
+  forOuroV2?: string
 }
 
-/** An answers file for an unattended hatch: JSON with agentName, humanName, provider and credentials. */
+/** The answers only `ouro-v2 hatch` understands: ANSWERS in engine/crates/ouro-cli/src/hatch.rs, less the four both read. */
+const OURO_V2_ANSWERS = ["helpWith", "manner", "computer", "model", "talk"]
+
+/** An answers file for an unattended hatch: JSON with agentName, humanName, provider and credentials, or everything `ouro-v2 hatch` asks. */
 function readHatchAnswers(filePath: string): HatchAnswers {
   const raw = readSecretValueFile("--answers", filePath)
   let parsed: unknown
@@ -2545,11 +2550,11 @@ function readHatchAnswers(filePath: string): HatchAnswers {
   const credentials = answers.credentials && typeof answers.credentials === "object" && !Array.isArray(answers.credentials)
     ? answers.credentials as HatchCredentialsInput
     : undefined
-  return { agentName: text("agentName"), humanName: text("humanName"), provider: text("provider"), credentials }
+  const forOuroV2 = OURO_V2_ANSWERS.some((key) => key in answers) ? raw : undefined
+  return { agentName: text("agentName"), humanName: text("humanName"), provider: text("provider"), credentials, forOuroV2 }
 }
 
-async function resolveHatchInput(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, deps: OuroCliDeps): Promise<import("../hatch/hatch-flow").HatchFlowInput> {
-  const answers = command.answersFile ? readHatchAnswers(command.answersFile) : {}
+async function resolveHatchInput(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, answers: HatchAnswers, deps: OuroCliDeps): Promise<import("../hatch/hatch-flow").HatchFlowInput> {
   // An unattended hatch never prompts: whatever the answers and flags leave out is a usage error.
   const prompt = command.answersFile ? undefined : deps.promptInput
   const agentName = command.agentName ?? answers.agentName ?? (prompt ? await prompt("Hatchling name: ") : "")
@@ -2623,10 +2628,32 @@ function hatchUsage(message: string): Error {
 /** The example is one line a person or a script can copy. */
 const hatchAnswersHelp = (deps: OuroCliDeps): string => `${ouroCommand(deps)} hatch --answers <path>, where the file holds {"agentName": "Ada", "humanName": "Sam", "provider": "anthropic", "credentials": {"apiKey": "..."}}`
 
+/**
+ * Hands a file with answers only ouro-v2 understands to `ouro-v2 hatch`, whichever engine the other agents here run on.
+ * ouro-v2 checks the answers, makes the agent, starts it and says how it went.
+ */
+async function handHatchToOuroV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, answers: HatchAnswers, deps: OuroCliDeps): Promise<string> {
+  const file = command.answersFile!
+  const beside = ([["--agent", command.agentName], ["--human", command.humanName], ["--provider", command.provider], ["a credential", command.credentials], ["--secret-file", command.secretFile], ["--migration-path", command.migrationPath]] as const)
+    .filter(([, given]) => given !== undefined).map(([flag]) => flag)
+  if (beside.length > 0) {
+    const vault = command.secretFile ? ` For a vault, run ${ouroCommand(deps)} vault create --agent <name> --secret-file <path> once the agent is made.` : ""
+    throw hatchUsage(`${file} has answers for ouro-v2, which takes every answer from the file, so ${beside.join(", ")} can't go beside it. Nothing was changed. Put the answers in the file and run ${ouroCommand(deps)} hatch --answers ${shellArg(file)}.${vault}`)
+  }
+  // ouro-v2 can open an ordinary file itself. A pipe was emptied by the first read, and /dev/fd/3 is open only in this process, so then it gets what was read.
+  const again = fs.statSync(file).isFile() && !/^\/(?:dev|proc)\//.test(path.resolve(file)) ? {} : { input: answers.forOuroV2 }
+  const args = ["hatch", "--answers", "input" in again ? "/dev/stdin" : file]
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const exitCode = await (deps.runV2Command ?? runV2Command)("hatch", args, { ...again, aboutAgent: answers.agentName ?? "" })
+  if (exitCode === null) throw v2Missing(`${file} has answers for ouro-v2`, "no agent was made. Nothing was changed", args.map(shellArg).join(" "))
+  if (exitCode === 0) await performSystemSetup(deps)
+  else deps.setExitCode?.(exitCode)
+  return ""
+}
+
 /** Who to hatch on ouro-v2 and with which credential, all of it settled before anything is written. */
-async function resolveHatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, deps: OuroCliDeps): Promise<import("../hatch/hatch-flow").HatchFlowInput> {
+async function resolveHatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, answers: HatchAnswers, deps: OuroCliDeps): Promise<import("../hatch/hatch-flow").HatchFlowInput> {
   const { askForProvider, askUntil } = await import("./hatch-prompts")
-  const answers = command.answersFile ? readHatchAnswers(command.answersFile) : {}
   const ask = !command.answersFile && deps.promptInput && canAskPerson(deps)
     ? async (question: string): Promise<string> => (await deps.promptInput!(question)).trim()
     : undefined
@@ -2767,8 +2794,8 @@ async function bringUpOnV2(agent: string, provider: AgentProvider, credentialKep
 }
 
 /** Hatches an agent for ouro-v2 from flags, an answers file and questions. */
-async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, deps: OuroCliDeps): Promise<string> {
-  const input = await resolveHatchOnV2(command, deps)
+async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, answers: HatchAnswers, deps: OuroCliDeps): Promise<string> {
+  const input = await resolveHatchOnV2(command, answers, deps)
   const { agentName, provider } = input
   const { vaultLocked } = await deps.runHatchFlow!(input)
   await performSystemSetup(deps)
@@ -7432,7 +7459,9 @@ async function executeProviderRefresh(
 function readSecretValueFile(flag: string, filePath: string): string {
   let raw: string
   try {
-    raw = fs.readFileSync(filePath, "utf8")
+    const bytes = fs.readFileSync(filePath)
+    // Windows PowerShell's `>` writes UTF-16, which starts with these two bytes.
+    raw = bytes.toString(bytes[0] === 0xff && bytes[1] === 0xfe ? "utf16le" : "utf8")
   } catch (error) {
     /* v8 ignore next -- fs.readFileSync only throws Error objects @preserve */
     throw new Error(`could not read ${flag} ${filePath}: ${error instanceof Error ? error.message : String(error)}`)
@@ -11071,9 +11100,12 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       return message
     }
 
-    if (await hatchesOnV2(deps)) return hatchOnV2(command, deps)
+    // Read once, here: a pipe can't be read twice.
+    const answers: HatchAnswers = command.answersFile ? readHatchAnswers(command.answersFile) : {}
+    if (answers.forOuroV2 !== undefined) return handHatchToOuroV2(command, answers, deps)
+    if (await hatchesOnV2(deps)) return hatchOnV2(command, answers, deps)
 
-    const hatchInput = await resolveHatchInput(command, deps)
+    const hatchInput = await resolveHatchInput(command, answers, deps)
     const result = await hatchRunner(hatchInput)
 
     await performSystemSetup(deps)
