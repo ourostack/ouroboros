@@ -151,6 +151,7 @@ fn fs_tools_refuse_paths_outside_the_workspace() {
 #[cfg(unix)]
 #[test]
 fn file_tools_stay_in_the_workspace_while_its_folders_change() {
+    use base64::Engine as _;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     let base = tempfile::tempdir().unwrap();
     let base = base.path().canonicalize().unwrap();
@@ -158,11 +159,27 @@ fn file_tools_stay_in_the_workspace_while_its_folders_change() {
     let dir = open.join("dir");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::create_dir(&other).unwrap();
-    let gif = |tail: &str| [b"GIF89a".as_slice(), tail.as_bytes()].concat();
+    let gif = |color| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(1, 1, image::Rgb(color))
+            .write_to(&mut bytes, image::ImageFormat::Gif)
+            .unwrap();
+        bytes.into_inner()
+    };
+    let own_gif = gif([255, 0, 0]);
+    let other_gif = gif([0, 0, 255]);
+    let own_image = format!(
+        "data:image/gif;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&own_gif)
+    );
+    let other_image = format!(
+        "data:image/gif;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&other_gif)
+    );
     std::fs::write(dir.join("a.txt"), "mine\n").unwrap();
-    std::fs::write(dir.join("a.gif"), gif("mine")).unwrap();
+    std::fs::write(dir.join("a.gif"), own_gif).unwrap();
     std::fs::write(other.join("a.txt"), "not yours\n").unwrap();
-    std::fs::write(other.join("a.gif"), gif("not yours")).unwrap();
+    std::fs::write(other.join("a.gif"), other_gif).unwrap();
     std::fs::write(other.join("theirs.txt"), "not yours\n").unwrap();
     let before = std::fs::read_dir(&other).unwrap().count();
 
@@ -236,6 +253,13 @@ fn file_tools_stay_in_the_workspace_while_its_folders_change() {
         };
         let as_expected = said.is_error == fails && said.content.contains(says);
         assert!(as_expected, "{name} {input}: {}", said.content);
+        if *name == "view_image" {
+            let [ContentBlock::Media { handle, .. }] = said.media.as_slice() else {
+                panic!("view_image did not attach one picture: {said:?}");
+            };
+            assert_eq!(handle, &own_image);
+            assert_ne!(handle, &other_image);
+        }
     }
     std::fs::remove_file(dir.join("c.txt")).unwrap();
     std::fs::remove_dir_all(dir.join("new")).unwrap();
@@ -276,10 +300,9 @@ fn file_tools_stay_in_the_workspace_while_its_folders_change() {
             let until = std::time::Instant::now() + std::time::Duration::from_millis(700);
             while std::time::Instant::now() < until {
                 let said = tool.execute(&call, &own);
-                let image = said
-                    .media
-                    .iter()
-                    .any(|m| format!("{m:?}").contains("R0lGODlhbm90"));
+                let image = said.media.iter().any(|m| {
+                    matches!(m, ContentBlock::Media { handle, .. } if handle == &other_image)
+                });
                 let intact = std::fs::read(other.join("a.txt")).is_ok_and(|t| t == b"not yours\n")
                     && std::fs::read_dir(&other).unwrap().count() == before;
                 let listed = said.content.contains("theirs.txt") && name == "glob";
