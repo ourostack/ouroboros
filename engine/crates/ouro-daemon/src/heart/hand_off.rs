@@ -582,9 +582,6 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         for said in job.said.iter_mut().filter(|s| s.n <= known) {
             said.tried = true;
         }
-        if stopped.is_some() {
-            job.keep_hidden(&text);
-        }
         job.ended = Some(Ended { stopped, text });
         Ok(())
     })
@@ -701,6 +698,10 @@ pub(crate) fn scan(
         };
         rows[at].job.tell(Kind::Ended, text);
         for i in tries {
+            let ended = rows[i].job.ended.clone();
+            if let Some(ended) = ended.filter(|e| e.stopped.is_some()) {
+                rows[i].job.keep_hidden(&ended.text);
+            }
             rows[i].job.group = None;
             if i != at {
                 rows[i].job.done = true;
@@ -730,7 +731,7 @@ fn last_wrote(text: &str) -> String {
 
 const WHOLE_NOTE: &str = "\n(Where a link reads [REDACTED:link-key], its key lets anyone in; \
     list_scheduled_tasks with the job's `id` shows this whole in `wrote`, read from the machine \
-    the job ran on.)";
+    the job ran on. A guest's chat finds the job only on that machine.)";
 
 /// What job `id` wrote that its asker was shown with a link's key hidden, whole and oldest first.
 pub(crate) fn wrote(arc: &ArcStore, id: &str, machine: Option<&str>) -> Option<Value> {
@@ -832,12 +833,10 @@ fn step(
         }
         status if job.ended.is_none() => {
             // A build that doesn't keep how it went ran it.
-            let text = last_text(&saved_history(arc, &session));
-            let stopped = (status == "failed").then(|| "its turn failed".into());
-            if stopped.is_some() {
-                job.keep_hidden(&text);
-            }
-            job.ended = Some(Ended { stopped, text });
+            job.ended = Some(Ended {
+                stopped: (status == "failed").then(|| "its turn failed".into()),
+                text: last_text(&saved_history(arc, &session)),
+            });
         }
         _ => {}
     }
