@@ -156,8 +156,13 @@ impl OnBackup for Notice {
     fn answer_ended(&self, reached: Reached) {
         let stood_in = {
             let mut stood_in = lock(&self.stood_in);
-            // Only the main model's words reached them. A message the backup sent still may.
-            if reached == Reached::Text && stood_in.as_ref().is_some_and(|s| !s.wrote) {
+            // Only the main model's words reached them; the backup's still may.
+            let mains = |s: &StoodIn| match reached {
+                Reached::Text => !s.wrote,
+                Reached::Message => s.back,
+                Reached::Nothing => false,
+            };
+            if stood_in.as_ref().is_some_and(mains) {
                 return;
             }
             stood_in.take()
@@ -240,5 +245,7 @@ mod tests {
         assert_eq!(recorded(&[(&[BackupTool], &[Text, Message])]), Some(false));
         // The backup's words were cut off, and the main model finished them.
         assert_eq!(recorded(&[(&[BackupText, Main], &[Text])]), Some(true));
+        // The backup's words were cut off unseen, and the main model sent a message of its own.
+        assert_eq!(recorded(&[(&[BackupText, Main], &[Message])]), None);
     }
 }
