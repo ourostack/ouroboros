@@ -274,7 +274,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "up",
         aliases: &[],
-        summary: "Start the daemon and check its health. Plain up sets up automatic startup on Mac and Linux and backs up a new hatchling's files to a private repository on the signed-in GitHub account",
+        summary: "Start the daemon and check its health. Plain up has the agent start again by itself at sign-in or boot and backs up a new hatchling's files to a private repository on the signed-in GitHub account",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
