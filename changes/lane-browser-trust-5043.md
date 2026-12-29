@@ -1,0 +1,1 @@
+Playwright's `browser_run_code_unsafe` now requires Family trust even when its MCP server does not declare that restriction. Other browser tools keep their existing trust levels. A denied call explains who can request it and is not sent to the server.
