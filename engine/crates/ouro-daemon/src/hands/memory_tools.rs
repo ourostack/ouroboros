@@ -957,8 +957,9 @@ impl MemoryTools {
             next: format!(
                 "not ticked yet: compare what you told {name} with your `note`. If it gives them \
                  all of that, call `step` again the same way. If it gives them less or something \
-                 else, first tell {name} in their own chat what they have now, and what is still \
-                 coming or isn't; telling whoever asked you for this doesn't reach {name}. Then \
+                 else, first tell {name} in their own chat what they have now, name what you'd told \
+                 them they'd get that this isn't, and say whether that is still coming; telling \
+                 whoever asked you for this doesn't reach {name}. Then \
                  leave the step open while more is coming, or call `step` again if this is all"
             ),
         }))
