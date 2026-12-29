@@ -1,0 +1,1 @@
+`ouro-v2 backup` waits for the daemon's real backup receipt instead of giving up at a turn's five-minute deadline. If the response is lost, it reports an unconfirmed result, not a failed backup, and explains how to list and verify the new file without stopping the daemon or starting another backup.
