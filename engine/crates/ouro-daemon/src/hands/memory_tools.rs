@@ -10,8 +10,8 @@ use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
 use crate::heart::obligations::{
-    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, steps_left, title,
-    deadline, unfinished_ask, unkept,
+    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, deadline, keeper, steps_left, title,
+    unfinished_ask, unkept,
 };
 use ouro_arc::{
     ArcError, ArcStore, Calendar, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
@@ -288,17 +288,28 @@ impl MemoryTools {
             obj.insert("due".into(), json!(due));
         }
         if PROMISE_KINDS.contains(&hit.kind.as_str()) {
-            let record = self.store.get_record(&hit.kind, &hit.id)
+            let record = self
+                .store
+                .get_record(&hit.kind, &hit.id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("Promise `{}` changed during the search; repeat recall_memory", hit.id))?;
+                .ok_or_else(|| {
+                    format!(
+                        "Promise `{}` changed during the search; repeat recall_memory",
+                        hit.id
+                    )
+                })?;
             if let Some(due) = deadline(
                 &record.body,
                 &crate::local_time::owner_calendar(&self.bundle_root),
             ) {
-                obj.entry("due").or_insert_with(|| json!(format_when(due.at_ms)));
+                obj.entry("due")
+                    .or_insert_with(|| json!(format_when(due.at_ms)));
                 obj.insert("due_day".into(), json!(due.day));
                 obj.insert("due_at_ms".into(), json!(due.at_ms));
-                obj.insert("overdue".into(), json!(hit.open == Some(true) && due.overdue(self.clock.now_ms())));
+                obj.insert(
+                    "overdue".into(),
+                    json!(hit.open == Some(true) && due.overdue(self.clock.now_ms())),
+                );
             }
         }
         if !hit.friend_ids.is_empty() {
@@ -388,7 +399,11 @@ impl MemoryTools {
         payload.insert("hit_count".into(), json!(hits.len()));
         payload.insert(
             "hits".into(),
-            Value::Array(hits.iter().map(|h| self.hit_json(h)).collect::<Result<_, _>>()?),
+            Value::Array(
+                hits.iter()
+                    .map(|h| self.hit_json(h))
+                    .collect::<Result<_, _>>()?,
+            ),
         );
         if hits.is_empty() {
             payload.insert(
@@ -452,9 +467,13 @@ impl MemoryTools {
             .transpose()?;
         let due = match optional_str(input, "due")? {
             Some(raw) if raw.len() == 10 && raw.parse::<jiff::civil::Date>().is_ok() => {
-                let calendar = zone.as_ref().map(|(tz, _)| Calendar::new(tz.clone()))
+                let calendar = zone
+                    .as_ref()
+                    .map(|(tz, _)| Calendar::new(tz.clone()))
                     .unwrap_or_else(|| crate::local_time::owner_calendar(&self.bundle_root));
-                calendar.end(raw).and_then(|at| at.checked_add(1))
+                calendar
+                    .end(raw)
+                    .and_then(|at| at.checked_add(1))
                     .ok_or_else(|| "`due` is outside the supported calendar".to_string())?;
                 Some(raw.to_string())
             }
@@ -530,14 +549,14 @@ impl MemoryTools {
                 "nothing yet, so it is on every turn's now board until I `link` the card or task doing it or `close` it"
             ),
         });
-        if let Some(due) = deadline(
-            &body,
-            &crate::local_time::owner_calendar(&self.bundle_root),
-        ) {
+        if let Some(due) = deadline(&body, &crate::local_time::owner_calendar(&self.bundle_root)) {
             payload["due_day"] = json!(due.day);
             payload["due_at_ms"] = json!(due.at_ms);
             if due.date_only {
-                let zone = zone.as_ref().map(|(_, whose)| format!(" ({whose})")).unwrap_or_default();
+                let zone = zone
+                    .as_ref()
+                    .map(|(_, whose)| format!(" ({whose})"))
+                    .unwrap_or_default();
                 payload["due_local"] = json!(format!("by the end of {}{zone}", due.day));
             } else if let Some((tz, whose)) = &zone {
                 payload["due_local"] = json!(crate::local_time::local_label(tz, due.at_ms, whose));
