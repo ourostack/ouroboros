@@ -7,6 +7,7 @@
 use super::{Host, InboundApprovalBinding, reply_target, unified_threads};
 use crate::identity;
 use crate::runner::ApprovalPrompt;
+use ouro_arc::SideEffectStatus;
 use ouro_core::exec::Trust;
 use ouro_core::policy::ApprovalCheckpoint;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
@@ -181,8 +182,13 @@ impl Host {
             .transpose()
     }
 
-    /// The questions open in `conversation`, each with the id of the message that asked it.
-    fn open_asks(&self, sense: &str, p: &InboundParams) -> Result<Vec<(Ask, String)>, String> {
+    /// The questions open in `p`'s chat, each with the id of the message that asked it, or `None`
+    /// when nothing confirmed that message.
+    fn open_asks(
+        &self,
+        sense: &str,
+        p: &InboundParams,
+    ) -> Result<Vec<(Ask, Option<String>)>, String> {
         let store = &self.inner.store;
         let waiting = store.list_approvals(Some(self.now()));
         let mut open = Vec::new();
@@ -196,9 +202,12 @@ impl Host {
                 continue;
             }
             let sent = store.get_side_effect_and_payload(&ask_send_key(&cp.id));
-            let receipt = sent.map_err(|e| e.to_string())?.0.and_then(|r| r.receipt);
-            let message = receipt.and_then(|r| r["external_message_id"].as_str().map(String::from));
-            open.extend(message.map(|id| (ask, id)));
+            let sent = sent.map_err(|e| e.to_string())?.0;
+            let Some(sent) = sent.filter(|r| r.status != SideEffectStatus::Cleared) else {
+                continue;
+            };
+            let id = |r: serde_json::Value| r["external_message_id"].as_str().map(String::from);
+            open.push((ask, sent.receipt.and_then(id)));
         }
         open.sort_by_key(|(ask, _)| ask.number);
         Ok(open)
@@ -229,14 +238,18 @@ impl Host {
         // iMessage names only the message that opened the thread, so a yes there may answer
         // anything said in it since.
         let exact = !unified_threads(&p.transport);
-        let target = reply_target(p).filter(|_| exact);
+        let target = reply_target(p);
         let replies = target.is_some();
-        let replied = target.and_then(|id| open.iter().find(|(_, sent)| *sent == id));
+        let replied = (target.filter(|_| exact)).and_then(|id| {
+            open.iter()
+                .find(|(_, sent)| sent.as_deref() == Some(id.as_str()))
+        });
         let chosen = match (words.number, words.says) {
             (Some(n), _) => open.iter().find(|(ask, _)| ask.number == n),
             (None, Some(_)) if replied.is_some() => replied,
+            // One they may never have seen needs its number.
             (None, Some(_)) if words.outright && !replies && card.is_none() && open.len() == 1 => {
-                open.first()
+                open.first().filter(|(_, sent)| sent.is_some())
             }
             _ => None,
         };
@@ -261,7 +274,7 @@ impl Host {
             return Some(AskReading {
                 answers: None,
                 note: "[This approved and denied nothing: no request with that number is open \
-                       here. It was answered already or ran out of time.]"
+                       here. It was answered already, ran out of time, or its job was cancelled.]"
                     .into(),
             });
         }

@@ -2348,22 +2348,84 @@ fn a_bare_yes_in_the_talk_approves_nothing() {
     scheduler.tick();
     assert_eq!(world.waiting(), 1);
 
-    // Nor a yes in the question's iMessage thread, which may answer anything said there since.
-    let reply = InboundParams {
-        idempotency_key: world.next_key("inbound"),
-        transport: "imessage".into(),
-        conversation_id: "ari".into(),
-        thread_id: None,
-        sender_external_id: FAMILY_PHONE.into(),
-        sent_at: 1_000,
-        content_blocks: vec![ContentBlock::Text { text: "yes".into() }],
-        attachments: vec![],
-        transport_meta: json!({"reply_to": {"message_id": "imsg-1"}}),
-    };
-    world.plugin.as_ref().unwrap().send_inbound(&reply).unwrap();
-    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+    // Nor a yes in an iMessage thread, which may answer anything said there since.
+    for (word, thread) in [("yes", "imsg-1"), ("approve", "another")] {
+        let reply = InboundParams {
+            idempotency_key: world.next_key("inbound"),
+            transport: "imessage".into(),
+            conversation_id: "ari".into(),
+            thread_id: None,
+            sender_external_id: FAMILY_PHONE.into(),
+            sent_at: 1_000,
+            content_blocks: vec![ContentBlock::Text { text: word.into() }],
+            attachments: vec![],
+            transport_meta: json!({"reply_to": {"message_id": thread}}),
+        };
+        world.plugin.as_ref().unwrap().send_inbound(&reply).unwrap();
+        assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+        scheduler.tick();
+        assert_eq!(world.waiting(), 1, "{word} to {thread}");
+    }
+}
+
+#[test]
+fn an_answer_too_late_to_use_is_not_taken_for_a_call_that_ran() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    world.ari_says("approve 101");
+    clock.advance(16 * 60 * 1000);
     scheduler.tick();
-    assert_eq!(world.waiting(), 1);
+    let job = world.job_said("dinner");
+    assert!(
+        job.contains("The answer came too late to use, so request 101"),
+        "{job}"
+    );
+    assert!(!job.contains("A person approved"), "{job}");
+}
+
+#[test]
+fn a_question_nothing_confirmed_is_answered_by_its_number() {
+    let (world, _, scheduler) = waiting_jobs(&["dinner"]);
+    rusqlite::Connection::open(ouro_arc::bundle_db_path(&world.root))
+        .unwrap()
+        .execute_batch(
+            "UPDATE side_effect_journal SET status = 'unknown', receipt = NULL \
+             WHERE idempotency_key LIKE 'ask:%'",
+        )
+        .unwrap();
+    let shown = world.ari_says("approve");
+    assert!(shown.contains("approved and denied nothing"), "{shown}");
+    let shown = world.ari_says("approve 101");
+    assert!(shown.contains("[This approved request 101"), "{shown}");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+}
+
+#[test]
+fn a_job_made_beside_a_busy_chat_asks_in_that_chat() {
+    let (world, clock) = World::at_send_time();
+    jobs_made_in(
+        "imessage:ari#side",
+        &["dinner"],
+        &world,
+        &clock,
+        Arc::default(),
+    );
+    assert_eq!(world.outbox.wait_for(1)[0].0, "ari");
+}
+
+#[test]
+fn a_cancelled_job_asks_nothing_more_and_never_goes_on() {
+    let (world, clock, scheduler) = waiting_jobs(&["dinner"]);
+    let store = world.daemon.arc_store().unwrap();
+    store.cancel_scheduled_task("dinner").unwrap();
+    let before = world.job_said("dinner");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    let shown = world.ari_says("approve 101");
+    assert!(shown.contains("its job was cancelled"), "{shown}");
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    assert_eq!(world.job_said("dinner"), before);
 }
 
 #[test]
@@ -2438,6 +2500,30 @@ fn a_job_that_never_goes_on_says_so_in_its_chat_once() {
     }
     let stopped = |(_, text): &(String, String)| text.contains("stopped before it was done");
     assert_eq!(world.outbox.sent().iter().filter(|s| stopped(s)).count(), 1);
+}
+
+#[test]
+fn a_job_whose_last_word_was_never_confirmed_is_let_go() {
+    let (world, clock) = World::at_send_time();
+    let fails = Arc::new(AtomicUsize::new(usize::MAX));
+    let scheduler = jobs_made_in("imessage:ari", &["dinner"], &world, &clock, fails);
+    let store = world.daemon.arc_store().unwrap();
+    let id = store.list_approvals(None).unwrap()[0].id.clone();
+    let key = format!("ask_stopped:{id}");
+    let tried = ouro_arc::SideEffectAttempt {
+        idempotency_key: &key,
+        action: "outbound",
+        digest: "an earlier try",
+        supports_idempotency: false,
+        can_reconcile: false,
+    };
+    store.begin_side_effect(&tried, 1_000).unwrap();
+    world.ari_says("approve 101");
+    for _ in 0..14 {
+        scheduler.tick();
+        clock.advance(60 * 60 * 1000);
+    }
+    assert!(store.counters_with_prefix("asks_owed:").unwrap().is_empty());
 }
 
 #[test]
