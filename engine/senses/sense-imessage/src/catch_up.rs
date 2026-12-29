@@ -131,16 +131,9 @@ impl CatchUp {
         };
         let place = Place { next_row, ..place };
         if self.place.as_ref() != Some(&place) {
-            self.file.save(&place).map_err(|error| {
-                self.log(
-                    "catch_up_failed",
-                    Level::Error,
-                    "error",
-                    json!(error.to_string()),
-                );
-                "iMessage catch-up could not save its place; check the sense-imessage log"
-                    .to_string()
-            })?;
+            self.file
+                .save(&place)
+                .map_err(|e| format!("iMessage catch-up could not save its place: {e}"))?;
             self.place = Some(place);
         }
         Ok(())
@@ -167,7 +160,6 @@ impl CatchUp {
         if newest.is_none_or(|id| id < place.next_row.saturating_sub(LOOK_BACK)) {
             place.next_row = after_newest;
         }
-
         Ok(place)
     }
 
