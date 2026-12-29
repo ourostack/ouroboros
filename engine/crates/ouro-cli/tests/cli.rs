@@ -1868,6 +1868,21 @@ fn up_says_why_a_daemon_ended_while_starting() {
 }
 
 #[test]
+fn a_daemon_that_cannot_open_its_bundle_leaves_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(root.join("agent.json"), "{").unwrap();
+    let b = root.to_str().unwrap();
+    let left = root.join("state/daemon.start-failed.json");
+    json_of(&call(&["up", "--check", "--bundle", b, "--json"]));
+    assert!(!left.exists(), "a check starts nothing");
+    let v = json_of(&call(&["up", "--foreground", "--bundle", b, "--json"]));
+    let kept: Value = serde_json::from_slice(&std::fs::read(&left).unwrap()).unwrap();
+    assert_eq!(kept["error"]["problem"], v["error"]["problem"]);
+}
+
+#[test]
 fn up_refuses_a_path_too_long_for_its_socket_before_it_starts_anything() {
     let dir = tempfile::tempdir().unwrap();
     let deep = dir.path().join("a".repeat(120));
