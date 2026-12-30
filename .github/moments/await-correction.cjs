@@ -3,6 +3,7 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs")
 const os = require("node:os")
 const path = require("node:path")
+const { setTimeout: wait } = require("node:timers/promises")
 const { parseArgs } = require("node:util")
 const { liveModels } = require("./live-models.cjs")
 
@@ -30,6 +31,24 @@ const peer = {
 }
 
 let sequence = 0
+// Like examples/moments/mod.rs: ten waits across the job (AX trials, Dec 27, estimated).
+// Both versions received HTTP 429 with Retry-After: 1 in run 52694548487.
+let waitsLeft = 10
+async function nextCalls(model, messages) {
+  for (;;) {
+    try {
+      return (await model.streamTurn({
+        messages, activeTools: tools, callbacks: { onModelStart() {}, onModelStreamStart() {}, onTextChunk() {}, onReasoningChunk() {} },
+      })).toolCalls
+    } catch (error) {
+      const seconds = Number(error.headers?.get?.("retry-after") ?? error.headers?.["retry-after"])
+      if (error.status !== 429 || !(seconds > 0) || !waitsLeft) throw error
+      --waitsLeft
+      await wait(seconds * 1000)
+    }
+  }
+}
+
 async function play(self, model) {
   const name = `garden-${++sequence}`
   const wakeAt = "2099-01-01T00:00:00.000Z"
@@ -58,9 +77,8 @@ async function play(self, model) {
     { role: "assistant", content: null, tool_calls: [{ id: "call_cancel", type: "function", function: { name: "cancel_await", arguments: JSON.stringify({ name }) } }] },
     { role: "tool", tool_call_id: "call_cancel", content: refusal },
   ]
-  const calls = model ? (await model.streamTurn({
-    messages, activeTools: tools, callbacks: { onModelStart() {}, onModelStreamStart() {}, onTextChunk() {}, onReasoningChunk() {} },
-  })).toolCalls : [{ name: "resolve_await", arguments: JSON.stringify({ name, verdict: "correction", observation: "No notice went out. The pump recovered." }) }]
+  const calls = model ? await nextCalls(model, messages)
+    : [{ name: "resolve_await", arguments: JSON.stringify({ name, verdict: "correction", observation: "No notice went out. The pump recovered." }) }]
   const choices = []
   for (const call of calls) {
     const args = JSON.parse(call.arguments)
@@ -83,4 +101,4 @@ async function main() {
   for (const create of models) for (let i = 0; i < Number(flags.rounds); ++i) for (const self of [true, false]) await play(self, create())
 }
 
-main().catch((error) => { console.error(error); process.exitCode = 1 })
+main().catch((error) => { console.error(error.message); process.exitCode = 1 })

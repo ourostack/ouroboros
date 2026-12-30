@@ -727,6 +727,33 @@ describe("tools-awaiting", () => {
       }
     })
 
+    it("leaves the replacement alone if a peer's watch changes hands before archival", async () => {
+      await file("another")
+      const replacement = readAwaitDefinition(agentRoot, name)!
+      const read = vi.spyOn(awaitFiles, "readAwaitDefinition").mockReturnValueOnce({ ...replacement, filed_for_friend_id: "peer" })
+      try {
+        expect(parse(cancelAwaitDef.handler({ name }, chat()) as string).code).toBe("await-changed")
+        expect(readAwaitDefinition(agentRoot, name)).toEqual(replacement)
+        expect(awaitFiles.readAwaitDoneDefinition(agentRoot, name)).toBeNull()
+      } finally {
+        read.mockRestore()
+      }
+    })
+
+    it("checks for a correction while preparing an owner question, then lets a fresh decision go through", async () => {
+      await file("self")
+      const notices: string[] = []
+      setAwaitToolDeps({ notifyOwner: () => async ({ text }) => { notices.push(text) } })
+      const ask = { name, verdict: "ask_owner", observation: "Waiting", question: "Reset the service?", choices: ["yes", "no"] }
+      const asking = resolveAwaitDef.handler(ask, undefined)
+      expect(await correct(chat())).toMatchObject({ recorded: true })
+      expect(parse(await asking as string)).toMatchObject({ code: "await-changed" })
+      expect(notices).toHaveLength(0)
+      expect(readAwaitDefinition(agentRoot, name)?.status).toBe("pending")
+      expect(parse(await resolveAwaitDef.handler({ ...ask, question: "Keep watching?" }, undefined) as string).asked).toBe(true)
+      expect(notices).toEqual([expect.stringContaining("Keep watching?")])
+    })
+
     it("cannot promise a correction when the event no longer names that wake", async () => {
       vi.stubEnv("HOME", agentRoot)
       try {
@@ -735,6 +762,9 @@ describe("tools-awaiting", () => {
           ...chat({ id: "self" }), currentExternalEvent: { ...event, schemaVersion: 1, claimOwner: "fixture" },
         })
         const original = readAwaitDefinition(agentRoot, name)
+        const refused = parse(cancelAwaitDef.handler({ name }, chat()) as string)
+        expect(refused.error).toMatch(/for myself.*no longer/iu)
+        expect(refused.error).not.toContain("resolve_await")
         expect((await correct(chat())).code).toBe("event-inactive")
         expect(readAwaitDefinition(agentRoot, name)).toEqual(original)
         expect(readExternalEventRecord(event.recordPath)).toEqual(event)
