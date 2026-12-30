@@ -241,6 +241,27 @@ pub(crate) fn is_job(id: &str) -> bool {
     id.starts_with(PREFIX)
 }
 
+/// Whether `task` is a handed-off job of this machine whose end hasn't been passed on yet. Another
+/// machine's scan passes on its own.
+pub(crate) fn is_untold(arc: &ArcStore, task: &ScheduledTask) -> bool {
+    is_job(&task.id)
+        && !arc.elsewhere()(task.machine_id.as_deref())
+        && of(arc, &task.id).is_some_and(|job| !job.done)
+}
+
+/// How the reminder that a job has ended begins.
+const OVER: &str = "A job you handed off is over";
+
+/// The brief of the job whose end `task` tells of, if it is such a reminder. It says so itself,
+/// because another machine has it without the record of its job.
+pub(crate) fn ended_brief(task: &ScheduledTask) -> Option<&str> {
+    let tells = is_of_one(&task.id) && !is_job(&task.id) && task.title.starts_with(OVER);
+    // What the job wrote comes before its brief, and isn't read for steps.
+    tells
+        .then(|| task.prompt.rsplit_once("\n\nThe job: "))?
+        .map(|(_, brief)| brief)
+}
+
 /// Whether a turn with `trust` may see `task`: a handed-off job and its wake, only with the trust
 /// it was handed off with.
 pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
@@ -1005,7 +1026,7 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
     let what = match news.kind {
         Kind::Asks => "A job you handed off asks something",
         Kind::Quiet => "A job you handed off has gone quiet",
-        Kind::Ended => "A job you handed off is over",
+        Kind::Ended => OVER,
     };
     let mut wake = arc.wake_task(
         format!("wake-{}-{}", row.id, row.job.news_n),

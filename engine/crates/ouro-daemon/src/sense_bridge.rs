@@ -467,6 +467,10 @@ impl DaemonTurnRunner {
 }
 
 impl TurnRunner for DaemonTurnRunner {
+    fn turn_finished(&self) {
+        self.daemon.carry_promises();
+    }
+
     fn recover_silent(&self, host: &Host, sense: &str, reconnected: std::sync::mpsc::Receiver<()>) {
         if cfg!(target_os = "macos") {
             crate::heart::launchd::recover_silent(&self.daemon, host, sense, &reconnected);
