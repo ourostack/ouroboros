@@ -599,10 +599,9 @@ fn records(agent: &str, now: u64, all: &mut Vec<Value>) -> io::Result<()> {
         );
         if record.stopped_ms.is_none() {
             if !record.test_copy
-                && let Some(sync) = crate::sync::report(&record.bundle, now)
-                && sync["failed_since_ms"].is_u64()
+                && let Some(at) = sync_failed_since(&record.bundle, now)
             {
-                row["sync_failed_since_ms"] = sync["failed_since_ms"].clone();
+                row["sync_failed_since_ms"] = json!(at);
             }
             row["running"] = json!(may_run(record.pid));
             row["stop"] = json!(format!(
@@ -614,6 +613,13 @@ fn records(agent: &str, now: u64, all: &mut Vec<Value>) -> io::Result<()> {
     }
     all.sort_by(|a, b| a["bundle"].as_str().cmp(&b["bundle"].as_str()));
     problem.map_or(Ok(()), Err)
+}
+
+/// Since when that bundle's sync fails, by the same judgement as its own `sync` line.
+fn sync_failed_since(bundle: &Path, now: u64) -> Option<u64> {
+    let sync = crate::sync::report(bundle, now)?;
+    let (ok, ..) = crate::sync::says(&sync);
+    sync["failed_since_ms"].as_u64().filter(|_| !ok)
 }
 
 pub(crate) fn add(data: &mut Value, daemon: &Daemon, now: u64) {
@@ -891,6 +897,25 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_copy_whose_failed_sync_may_pass_is_not_failing_yet() {
+        let folder = tempfile::tempdir().unwrap();
+        let bundle = folder.path();
+        fs::create_dir_all(bundle.join("state")).unwrap();
+        fs::write(bundle.join("agent.json"), r#"{"sync":{"enabled":true}}"#).unwrap();
+        let since = |trying_again: bool, now: u64| {
+            let last = json!({"pushed": null, "problem": "timed out", "failed_since_ms": 5,
+                "trying_again": trying_again, "at_ms": 9});
+            fs::write(bundle.join("state/bundle-sync.json"), last.to_string()).unwrap();
+            sync_failed_since(bundle, now)
+        };
+        assert_eq!(since(true, 10), None);
+        assert_eq!(since(false, 10), Some(5));
+        // No second try came.
+        let stale = 10 + ouro_daemon::heart::git::SYNC_STALE_MS;
+        assert_eq!(since(true, stale), Some(5));
     }
 
     #[test]
