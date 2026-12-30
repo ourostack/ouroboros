@@ -55,15 +55,17 @@ pub use probe::{
     windows_report,
 };
 pub use procinfo::{
-    ProcInfo, booted_at, holds_lock, inspect as inspect_process, is_alive, kill_group,
-    parse_linux_stat, parse_ps,
+    ProcInfo, booted_at, holds_lock, inspect as inspect_process, is_alive, job_argument_matches,
+    kill_group, parse_linux_stat, parse_ps,
 };
 pub use seatbelt::{GUEST_PROGRAMS, profile as seatbelt_profile};
 pub use seccomp::{
     FilterSpec, Insn, build as build_seccomp_filter, evaluate as evaluate_seccomp_filter,
 };
 pub use spec::*;
-pub use stop::{note_foreground, stop_foreground, stop_if_told, stop_left_behind, watch_for_stop};
+pub use stop::{
+    LeftBehind, note_foreground, stop_foreground, stop_if_told, stop_left_behind, watch_for_stop,
+};
 #[cfg(windows)]
 pub use winfile::{
     WindowsFile, WindowsProcess, WindowsProcessIdentity, remove_windows_socket, windows_file,

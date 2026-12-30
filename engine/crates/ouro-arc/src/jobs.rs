@@ -49,6 +49,8 @@ pub struct NewJob {
     pub pgid: Option<u32>,
     /// Process start time, so a reused pid is not mistaken for the original process.
     pub start_time_ns: u64,
+    /// Native macOS start evidence; absent in legacy records.
+    pub start_unix_us: Option<u64>,
     pub command: String,
     pub sandbox_profile: String,
     pub log_path: String,
@@ -60,6 +62,7 @@ pub struct JobRecord {
     pub pid: u32,
     pub pgid: Option<u32>,
     pub start_time_ns: u64,
+    pub start_unix_us: Option<u64>,
     pub command: String,
     pub sandbox_profile: String,
     pub status: JobStatus,
@@ -82,10 +85,23 @@ type JobRow = (
     String,
     i64,
     Option<String>,
+    Option<i64>,
 );
 
 const JOB_COLS: &str = "job_id, pid, pgid, start_time_ns, command, sandbox_profile, status, \
                         exit_code, log_path, generation, machine_id";
+
+fn job_columns(conn: &rusqlite::Connection) -> Result<String> {
+    let native: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'start_unix_us')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(format!(
+        "{JOB_COLS}, {}",
+        if native { "start_unix_us" } else { "NULL" }
+    ))
+}
 
 fn read_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
     Ok((
@@ -100,6 +116,7 @@ fn read_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         r.get(8)?,
         r.get(9)?,
         r.get(10)?,
+        r.get(11)?,
     ))
 }
 
@@ -116,6 +133,7 @@ fn build_job(row: JobRow) -> Result<JobRecord> {
         log_path,
         generation,
         machine_id,
+        start_unix_us,
     ) = row;
     let narrow = |v: i64, col: &str| -> Result<u32> {
         u32::try_from(from_i64(v, "jobs", &job_id, col)?).map_err(|_| ArcError::CorruptRow {
@@ -128,6 +146,9 @@ fn build_job(row: JobRow) -> Result<JobRecord> {
         pid: narrow(pid, "pid")?,
         pgid: pgid.map(|v| narrow(v, "pgid")).transpose()?,
         start_time_ns: from_i64(start, "jobs", &job_id, "start_time_ns")?,
+        start_unix_us: start_unix_us
+            .map(|v| from_i64(v, "jobs", &job_id, "start_unix_us"))
+            .transpose()?,
         status: JobStatus::parse(&status, &job_id)?,
         generation: from_i64(generation, "jobs", &job_id, "generation")?,
         command,
@@ -177,8 +198,8 @@ impl ArcStore {
         self.transaction(|tx| {
             tx.conn().execute(
                 "INSERT INTO jobs (job_id, pid, pgid, start_time_ns, command, sandbox_profile, \
-                 status, log_path, generation, machine_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 1, ?8)",
+                 status, log_path, generation, machine_id, start_unix_us) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', ?7, 1, ?8, ?9)",
                 params![
                     job.job_id,
                     job.pid,
@@ -187,7 +208,10 @@ impl ArcStore {
                     job.command,
                     job.sandbox_profile,
                     job.log_path,
-                    remembered(tx)?
+                    remembered(tx)?,
+                    job.start_unix_us
+                        .map(|v| to_i64(v, "start_unix_us"))
+                        .transpose()?
                 ],
             )?;
             Ok(())
@@ -198,7 +222,10 @@ impl ArcStore {
         self.read_transaction(|tx| {
             tx.conn()
                 .query_row(
-                    &format!("SELECT {JOB_COLS} FROM jobs WHERE job_id = ?1"),
+                    &format!(
+                        "SELECT {} FROM jobs WHERE job_id = ?1",
+                        job_columns(tx.conn())?
+                    ),
                     params![job_id],
                     read_job,
                 )
@@ -211,7 +238,8 @@ impl ArcStore {
     pub fn list_jobs(&self, status: Option<JobStatus>) -> Result<Vec<JobRecord>> {
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(&format!(
-                "SELECT {JOB_COLS} FROM jobs WHERE (?1 IS NULL OR status = ?1) ORDER BY job_id"
+                "SELECT {} FROM jobs WHERE (?1 IS NULL OR status = ?1) ORDER BY job_id",
+                job_columns(tx.conn())?,
             ))?;
             let rows = stmt
                 .query_map(params![status.map(JobStatus::as_str)], read_job)?
@@ -281,7 +309,8 @@ impl ArcStore {
     pub fn mark_orphans_dead(&self, is_alive: &dyn Fn(&JobRecord) -> bool) -> Result<Vec<String>> {
         self.transaction(|tx| {
             let mut stmt = tx.conn().prepare(&format!(
-                "SELECT {JOB_COLS} FROM jobs WHERE status = 'running' ORDER BY job_id"
+                "SELECT {} FROM jobs WHERE status = 'running' ORDER BY job_id",
+                job_columns(tx.conn())?,
             ))?;
             let rows = stmt
                 .query_map([], read_job)?

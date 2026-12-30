@@ -707,6 +707,7 @@ fn job(id: &str, pid: u32) -> NewJob {
         pid,
         pgid: Some(pid),
         start_time_ns: 1_000 + u64::from(pid),
+        start_unix_us: Some(1_798_500_000_000_000 + u64::from(pid)),
         command: "sleep 1".into(),
         sandbox_profile: "default".into(),
         log_path: format!("state/jobs/{id}.log"),
@@ -795,9 +796,56 @@ fn restart_marks_orphaned_jobs_dead() {
     assert_eq!(s.list_jobs(Some(JobStatus::Running)).unwrap().len(), 1);
     assert!(s.mark_orphans_dead(&|_| false).unwrap() == vec!["job-alive".to_string()]);
     let rec = s.get_job("job-alive").unwrap().unwrap();
+    assert_eq!(rec.start_unix_us, Some(1_798_500_000_000_010));
     assert_eq!(
         (rec.pgid, rec.start_time_ns, rec.sandbox_profile.as_str()),
         (Some(10), 1010, "default")
+    );
+}
+
+#[test]
+fn process_identity_legacy_jobs_are_read_only_until_writable_migration() {
+    let b = bundle();
+    let s = store_in(b.path());
+    s.register_job(&job("job-legacy", 10)).unwrap();
+    let path = s.path().to_path_buf();
+    drop(s);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE jobs DROP COLUMN start_unix_us")
+        .unwrap();
+    let reader = ArcStore::open_for_status(&path).unwrap().unwrap();
+    assert_eq!(
+        reader.get_job("job-legacy").unwrap().unwrap().start_unix_us,
+        None
+    );
+    assert_eq!(reader.list_jobs(None).unwrap().len(), 1);
+    let native: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='start_unix_us')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!native, "status must not migrate");
+    drop(reader);
+    let migrated = store_in(b.path());
+    assert_eq!(
+        migrated
+            .get_job("job-legacy")
+            .unwrap()
+            .unwrap()
+            .start_unix_us,
+        None
+    );
+    migrated.register_job(&job("job-native", 11)).unwrap();
+    drop(migrated);
+    assert_eq!(
+        store_in(b.path())
+            .get_job("job-native")
+            .unwrap()
+            .unwrap()
+            .start_unix_us,
+        Some(1_798_500_000_000_011),
     );
 }
 

@@ -136,6 +136,7 @@ mod tests {
                 pid: 1,
                 pgid: None,
                 start_time_ns: 0,
+                start_unix_us: None,
                 command: "true".into(),
                 sandbox_profile: "none".into(),
                 log_path: log.to_string_lossy().into_owned(),
