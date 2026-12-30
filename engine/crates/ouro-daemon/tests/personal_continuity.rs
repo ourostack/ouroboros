@@ -888,6 +888,23 @@ fn carry_ask(store: &ArcStore, status: &str) {
 }
 
 #[test]
+fn an_idle_promise_check_leaves_an_untouched_bundle_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let scheduler = ouro_daemon::heart::scheduler::BackgroundScheduler::new(
+        daemon,
+        Arc::new(SyntheticModel),
+        Default::default(),
+    );
+    let db = ouro_arc::bundle_db_path(&root);
+    assert!(!db.exists());
+    let report = scheduler.tick();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(!db.exists());
+}
+
+#[test]
 fn a_turn_that_leaves_a_part_with_nobody_is_followed_by_one_that_carries_on() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

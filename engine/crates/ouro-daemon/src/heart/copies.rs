@@ -1092,6 +1092,9 @@ impl Copies {
             }
             without
         };
+        // A continuation travels with its proof, never as a separate runnable task
+        // on copies that can't check it.
+        tasks.retain(|t| !super::obligations::carry::is_carry(&t.id));
         let running_sessions = here
             .others
             .keys()
@@ -1579,7 +1582,11 @@ impl Copies {
                         Err(error) => rejected.push(error),
                     }
                 }
-                for task in note.tasks.iter().chain(&carry_tasks) {
+                let ordinary = note
+                    .tasks
+                    .iter()
+                    .filter(|task| !super::obligations::carry::is_carry(&task.id));
+                for task in ordinary.chain(&carry_tasks) {
                     let mut task = task.clone();
                     if task.status == "running" {
                         // The run may not end, so it is known here as still to do.
@@ -2457,6 +2464,21 @@ fn malformed_promise_carry_does_not_discard_the_peers_other_work() {
     assert_eq!(report.body["closed"], false);
     assert_eq!(report.body["report"]["told"], false);
     assert!(report.body["task"].is_string());
+    // The peer's note can arrive before the bundle brings the ask itself.
+    let published = here.note(now, false).unwrap();
+    assert!(published.tasks.iter().any(|task| task.id == "ordinary"));
+    assert!(
+        published
+            .tasks
+            .iter()
+            .all(|t| !t.id.starts_with("promise-carry-"))
+    );
+    assert!(
+        published
+            .promise_carries
+            .iter()
+            .all(|v| v["state"]["closed"] == true)
+    );
 }
 
 #[test]

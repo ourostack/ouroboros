@@ -181,21 +181,23 @@ pub(crate) fn share(arc: &ArcStore) -> ouro_arc::Result<Vec<Value>> {
         } else {
             Vec::new()
         };
-        states
+        let shared = states
             .into_iter()
             .map(|(id, generation, mut state)| {
                 if !state.closed {
-                    let ask = tx.get_record(KIND_OBLIGATIONS, &state.ask)?;
-                    let coherent = ask.is_some_and(|ask| {
-                        if state.step == 0 {
-                            !report_ended(&ask.body)
-                        } else {
-                            ask.body["status"] == ASKED
-                                && ask.body["steps"]
-                                    .get(state.step - 1)
-                                    .is_some_and(|step| step["done"].is_null())
-                        }
-                    });
+                    // A peer's note can arrive before the ask. Keep its proof locally until
+                    // this copy can check it, without silencing the rest of this copy's note.
+                    let Some(ask) = tx.get_record(KIND_OBLIGATIONS, &state.ask)? else {
+                        return Ok(None);
+                    };
+                    let coherent = if state.step == 0 {
+                        !report_ended(&ask.body)
+                    } else {
+                        ask.body["status"] == ASKED
+                            && ask.body["steps"]
+                                .get(state.step - 1)
+                                .is_some_and(|step| step["done"].is_null())
+                    };
                     if !coherent {
                         return Err(ouro_arc::ArcError::Invalid {
                             what: "promise continuation",
@@ -278,9 +280,10 @@ pub(crate) fn share(arc: &ArcStore) -> ouro_arc::Result<Vec<Value>> {
                     .flatten()
                     .map(|record| serde_json::from_value(record.body))
                     .transpose()?;
-                Ok(serde_json::to_value(Shared { id, state, task })?)
+                Ok(Some(serde_json::to_value(Shared { id, state, task })?))
             })
-            .collect()
+            .collect::<ouro_arc::Result<Vec<_>>>()?;
+        Ok(shared.into_iter().flatten().collect())
     })?;
     if !contradictory.is_empty() {
         return Err(ouro_arc::ArcError::Invalid {
@@ -1903,6 +1906,7 @@ mod tests {
         w.daemon.steering.own().insert(
             "helper".into(),
             crate::OwnTurn {
+                inbound_key: Some("helper".into()),
                 token: ouro_core::CancelToken::new(),
                 transport: "cli".into(),
                 attempt: None,
@@ -2215,6 +2219,57 @@ mod tests {
         w.task("paused-review", ouro_arc::TASK_PAUSED, None);
         assert_eq!(scan(&w.daemon).unwrap(), 0);
         assert!(w.wakes().is_empty());
+    }
+
+    #[test]
+    fn a_delivered_request_for_help_is_not_acceptance_even_after_restart() {
+        let w = World::new();
+        let ask = w
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap();
+        let mut body = ask.body;
+        body["words"] = json!("Pip is unwell. Find somebody to help.");
+        body["steps"] = json!([
+            {"step":"find help for Pip", "done":null},
+            {"step":"check on Pip", "done":"Checked on Pip."}
+        ]);
+        w.arc
+            .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+            .unwrap();
+        w.began("helper", Trust::Own);
+        let key = "tool:send_message:helper:ask-kit:synthetic-content";
+        w.arc
+            .begin_side_effect_with_payload(
+                &SideEffectAttempt {
+                    idempotency_key: key,
+                    action: "sense.outbound",
+                    digest: "synthetic",
+                    supports_idempotency: true,
+                    can_reconcile: false,
+                },
+                &json!({"conversation_id":"synthetic-kit","text":"Can you help Pip?"}),
+                None,
+                NOW,
+            )
+            .unwrap();
+        w.arc
+            .record_receipt(key, &json!({"delivered":true}), NOW)
+            .unwrap();
+        assert_eq!(scan(&w.daemon).unwrap(), 1);
+        drop(w.daemon);
+        let back = Daemon::open(w.dir.path()).unwrap().with_clock(w.clock);
+        assert_eq!(scan(&back).unwrap(), 0);
+        let arc = back.arc_store().unwrap();
+        let ask = arc.get_record(KIND_OBLIGATIONS, "proof").unwrap().unwrap();
+        assert_eq!(ask.body["status"], ASKED);
+        assert!(ask.body["steps"][0]["done"].is_null());
+        let wakes = arc.list_scheduled_tasks().unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0].enabled && ready(&back, &wakes[0], NOW).unwrap());
+        assert_eq!(step_refs(&wakes[0].prompt).collect::<Vec<_>>(), ["proof#1"]);
+        assert!(wakes[0].prompt.contains("Pip is unwell."));
     }
 
     #[test]
@@ -2580,6 +2635,7 @@ mod tests {
             w.daemon.steering.own().insert(
                 "helper".into(),
                 crate::OwnTurn {
+                    inbound_key: None,
                     token: ouro_core::CancelToken::new(),
                     transport: "cli".into(),
                     attempt: None,
