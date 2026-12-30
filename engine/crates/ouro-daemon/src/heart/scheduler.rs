@@ -1391,6 +1391,10 @@ impl BackgroundScheduler {
         if !arc.finish_handed_reminder(claim, &receipt)? {
             return Ok(true);
         }
+        if delivered {
+            let to = format!("{sense}:{chat}");
+            super::obligations::carry::reminder_told(arc, task, &to, "the busy chat sent it")?;
+        }
         self.daemon.mark_snapshots_dirty();
         let now = self.daemon.clock().now_ms();
         if !delivered {

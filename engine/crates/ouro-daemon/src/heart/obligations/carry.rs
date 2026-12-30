@@ -933,7 +933,7 @@ fn covered(
         }
         // A job that has just ended has its reminder made next, which tells of it.
         let ends = matches!(task.status.as_str(), "completed" | "failed");
-        if task_live(arc, task, now, false, over)? || (ends && hand_off::is_untold(arc, &task.id)) {
+        if task_live(arc, task, now, false, over)? || (ends && hand_off::is_untold(arc, task)) {
             return Ok(true);
         }
     }
@@ -1050,11 +1050,11 @@ pub(crate) fn reminder_told(
     chat: &str,
     told: &str,
 ) -> ouro_arc::Result<()> {
-    if hand_off::is_job(&task.id) || !hand_off::is_of_one(&task.id) {
+    let Some(brief) = hand_off::ended_brief(task) else {
         return Ok(());
-    }
+    };
     let _publication = publication_lock()?;
-    let named: BTreeSet<&str> = step_refs(&task.prompt).collect();
+    let named: BTreeSet<&str> = step_refs(brief).collect();
     let asks: BTreeSet<&str> = named
         .iter()
         .filter_map(|key| Some(key.rsplit_once('#')?.0))
