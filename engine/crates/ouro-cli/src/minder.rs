@@ -262,10 +262,10 @@ pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
         state.moves = look.progress.map(|now| now.moves);
     }
     if slow {
-        (state.silent, state.slow) = (1, state.slow + 1);
-    }
-    // 0 when an older minder counted the looks before this one.
-    if state.silent == 1 || state.since_ms == 0 {
+        // The next look that finds it frozen is the first one that does.
+        (state.silent, state.slow, state.since_ms) = (1, state.slow + 1, 0);
+    } else if state.silent == 1 || state.since_ms == 0 {
+        // 0 when an older minder counted the looks before this one, too.
         state.since_ms = now;
     }
     if state.silent < LOOKS && !stop {
@@ -884,6 +884,24 @@ mod tests {
             ticked_ago,
             ..Look::default()
         }
+    }
+
+    #[test]
+    fn a_daemon_is_said_to_be_frozen_only_since_the_first_look_that_found_it_so() {
+        let moved = |moves| Look {
+            progress: Some(Progress {
+                moves,
+                written_ago: 0,
+                answered_before: Some(1000),
+                ticked_before: Some(1000),
+            }),
+            ..silent(7)
+        };
+        let world = World::default();
+        // The second look finds it slow, and from the third on it doesn't move.
+        let said = world.see(vec![moved(1), moved(2), moved(2), moved(2)]);
+        assert!(said[1].as_deref().unwrap().starts_with("slow, not frozen"));
+        assert_eq!(*world.told.borrow(), [(180_000, "timed out".to_owned())]);
     }
 
     #[test]
