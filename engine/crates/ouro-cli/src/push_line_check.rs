@@ -12,14 +12,32 @@ use ouro_daemon::heart::launchd;
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 const LABEL: &str = "bot.ouro.housesitter.push-line";
+/// The finding's code. Not an `imessage_` one, because those turn the `imessage` line red: an
+/// update that turns a green line red is put back, and the old build wouldn't bring the job.
+pub(crate) const UNWATCHED: &str = "apple_line_unwatched";
+/// The finding's own line in doctor, there only while something is wrong.
+pub(crate) const AREA: &str = "apple line";
 /// Puts the job there or repairs it, also on a Mac with nothing else of Housesitter.
 pub(crate) const INSTALL: &str =
     "npx --yes 'github:ourostack/housesitter#semver:*' push-line --install";
 /// The program writes its file every 30 seconds while it listens.
 const LISTENED_WITHIN: Duration = Duration::from_secs(10 * 60);
+
+/// Runs a program that may hang, so doctor still answers.
+fn timed(program: &str, args: &[&str]) -> Result<String, String> {
+    // Chosen by the agent that wrote this check, 2026-12-30, fairly sure. launchctl gets the 5
+    // seconds Housesitter gives it. profiles has taken 20 on a busy Mac, and gets less than
+    // Housesitter's 60 because a doctor that reads another Mac's gives up after 90.
+    let limit = Duration::from_secs(if program == "launchctl" { 5 } else { 40 });
+    let mut command = Command::new(program);
+    command.args(args);
+    ouro_daemon::heart::git::run_until(command, None, limit, &AtomicBool::new(false))
+}
 
 /// Where the job and what decides about it are kept.
 struct Places {
@@ -91,15 +109,18 @@ fn check(report: &mut Value, run: launchd::Runner<'_>, at: &Places) {
     let Some(wrong) = problem(run, at) else {
         return;
     };
-    // Not one of the report's `checks`: an update that turns those red is put back, and going back
-    // to the old build wouldn't bring the job.
+    let log = if wrong.ends_with("running") || wrong.ends_with("listening") {
+        "; if that doesn't help, /var/log/housesitter-push-line.log says why"
+    } else {
+        ""
+    };
     let found = Diagnostic::new(
         Severity::Warning,
-        "imessage_push_line_unwatched",
+        UNWATCHED,
         format!("texts to this Mac can wait up to 10 minutes when its line to Apple dies: {wrong}"),
-        RepairActor::AgentRunnable,
+        RepairActor::HumanRequired,
         format!(
-            "run `{INSTALL}` in Terminal on this Mac; it asks for an administrator's password once"
+            "run `{INSTALL}` in Terminal on this Mac; it asks for an administrator's password once{log}"
         ),
     );
     crate::doctor_fix::add_findings(report, &[found]);
@@ -108,13 +129,13 @@ fn check(report: &mut Value, run: launchd::Runner<'_>, at: &Places) {
 /// Adds the finding to a doctor report when this Mac gets an agent's texts and goes without the job.
 pub(crate) fn extend_doctor(report: &mut Value) {
     if cfg!(target_os = "macos") {
-        check(report, &launchd::system, &Places::here());
+        check(report, &timed, &Places::here());
     }
 }
 
 /// Whether a Mac that is being given iMessage still needs [`INSTALL`].
 pub(crate) fn needed() -> bool {
-    cfg!(target_os = "macos") && problem(&launchd::system, &Places::here()).is_some()
+    cfg!(target_os = "macos") && problem(&timed, &Places::here()).is_some()
 }
 
 #[cfg(test)]
@@ -184,14 +205,13 @@ mod tests {
             let report = self.report(json!({"ok": true, "apple_push": "receiving"}));
             let found = report["diagnostics"].as_array()?;
             assert_eq!(found.len(), 1, "{report}");
-            assert_eq!(found[0]["code"], "imessage_push_line_unwatched");
-            assert!(found[0]["repair"].as_str().unwrap().contains(INSTALL));
-            assert_eq!(
-                report["checks"],
-                Value::Null,
-                "no update is put back for it"
-            );
-            Some(found[0]["message"].as_str().unwrap().to_string())
+            let (says, fix) = (&found[0]["message"], found[0]["repair"].as_str().unwrap());
+            let says = says.as_str().unwrap().to_string();
+            assert!(fix.contains(INSTALL));
+            // The job writes its log only once it has started.
+            let ran = says.ends_with("running") || says.ends_with("listening");
+            assert_eq!(fix.contains("push-line.log"), ran, "{says}: {fix}");
+            Some(says)
         }
     }
 
@@ -213,6 +233,30 @@ mod tests {
         assert!(mac.says().unwrap().ends_with("isn't loaded"));
         std::fs::remove_file(&mac.at.plist).unwrap();
         assert!(mac.says().unwrap().ends_with("nothing finds a dead one"));
+    }
+
+    #[test]
+    fn an_update_that_brings_the_finding_is_not_put_back() {
+        let green = |report: &Value| {
+            let lines = crate::doctor_report::lines(report);
+            let lines: Vec<_> = lines.into_iter().map(|l| (l.area, l.ok)).collect();
+            crate::auto_update::green(&lines)
+        };
+        let mac = Mac::new();
+        let sense = |mut report: Value| {
+            report["senses"] = json!([{"sense": "imessage", "ok": true, "says": "answering"}]);
+            report
+        };
+        let health = json!({"ok": true, "apple_push": "receiving"});
+        let before = green(&sense(mac.report(health.clone())));
+        std::fs::remove_file(&mac.at.plist).unwrap();
+        let after = sense(mac.report(health));
+        assert_eq!(green(&after), before, "no line that was green is lost");
+        let lines = crate::doctor_report::lines(&after);
+        let red: Vec<_> = lines.iter().filter(|l| l.area == AREA).collect();
+        assert_eq!(red.len(), 1, "it is said once");
+        assert!(!red[0].ok);
+        assert_eq!(red[0].actor.as_deref(), Some("human-required"));
     }
 
     #[test]

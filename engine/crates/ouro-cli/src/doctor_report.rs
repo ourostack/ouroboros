@@ -2731,6 +2731,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
 
     let behind_builds = |d: &Value| d["code"] == crate::launchd_check::BEHIND_BUILDS;
+    let apple_line = |d: &Value| d["code"] == crate::push_line_check::UNWATCHED;
     let is_other = |d: &&Value| {
         let code = text(&d["code"]);
         !sense_codes.contains(&code.as_str())
@@ -2741,6 +2742,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             && code != STATE_PERMISSIONS_LOOSE
             && !lane_red.iter().any(|l| l["code"] == d["code"])
             && !behind_builds(d)
+            && !apple_line(d)
             && !cannot_run(d)
     };
     let errors: Vec<&Value> = diagnostics
@@ -2799,6 +2801,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     let behind = diagnostics.iter().filter(|d| behind_builds(d));
     out.extend(behind.map(|d| Line::red("priority", d)));
+    let unwatched = diagnostics.iter().filter(|d| apple_line(d));
+    out.extend(unwatched.map(|d| Line::red(crate::push_line_check::AREA, d)));
     if data["memory"].is_object() {
         out.push(crate::memory::line(&data["memory"]));
     }
