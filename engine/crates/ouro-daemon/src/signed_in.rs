@@ -154,9 +154,9 @@ impl<P> SignedIn<P> {
     fn ask_noting<T>(
         &self,
         held: &Held<P>,
-        ask: &impl Fn(&P) -> std::result::Result<T, ModelError>,
+        ask: &impl Fn(&Held<P>) -> std::result::Result<T, ModelError>,
     ) -> std::result::Result<T, ModelError> {
-        let answer = ask(&held.with);
+        let answer = ask(held);
         let now = self.clock.now_ms();
         match &answer {
             Ok(_) if self.lists => held.standing.listed(now),
@@ -177,6 +177,20 @@ impl<P> SignedIn<P> {
     pub(crate) fn ask<T>(
         &self,
         ask: impl Fn(&P) -> std::result::Result<T, ModelError>,
+    ) -> std::result::Result<T, ModelError> {
+        self.ask_with_sign_in(|held| ask(&held.with))
+    }
+
+    pub(crate) fn ask_named<T>(
+        &self,
+        ask: impl Fn(&P, &str) -> std::result::Result<T, ModelError>,
+    ) -> std::result::Result<T, ModelError> {
+        self.ask_with_sign_in(|held| ask(&held.with, &held.name))
+    }
+
+    fn ask_with_sign_in<T>(
+        &self,
+        ask: impl Fn(&Held<P>) -> std::result::Result<T, ModelError>,
     ) -> std::result::Result<T, ModelError> {
         // Only an answer, or an error the request itself caused, may end the turn. A second that is
         // out of quota or unavailable must leave it no worse off than having none.
@@ -241,7 +255,7 @@ impl SignedIn<ProviderSettings> {
         list: impl Fn(&ProviderSettings) -> std::result::Result<(), ModelError>,
     ) -> Option<Vec<Value>> {
         let check = |held: &Held<ProviderSettings>| {
-            let answer = self.ask_noting(held, &list);
+            let answer = self.ask_noting(held, &|h| list(&h.with));
             let unchecked = answer.err().filter(|e| !is_sign_in_turned_away(e));
             json!({
                 "credential": held.name,
@@ -462,6 +476,6 @@ impl ModelExecutor for SignedIn<Box<dyn ModelExecutor>> {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
-        self.ask(|model| model.complete(request, cancel))
+        self.ask_named(|model, account| model.complete(request, &cancel.for_provider(account)))
     }
 }

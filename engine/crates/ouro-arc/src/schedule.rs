@@ -1378,12 +1378,13 @@ impl ArcStore {
         &self,
         claim_token: &str,
         receipt: &HabitReceipt,
+        delivered_for: Option<&str>,
     ) -> Result<bool> {
         self.finish_scheduled_task(
             &receipt.habit_id,
             claim_token,
             &receipt.outcome,
-            Some(receipt),
+            Some((receipt, delivered_for)),
         )
         .map(|finished| finished.is_some())
     }
@@ -1393,7 +1394,7 @@ impl ArcStore {
         id: &str,
         claim_token: &str,
         outcome: &str,
-        handed: Option<&HabitReceipt>,
+        handed: Option<(&HabitReceipt, Option<&str>)>,
     ) -> Result<Option<ScheduledTask>> {
         self.transaction(|tx| {
             let Some(rec) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
@@ -1409,10 +1410,19 @@ impl ArcStore {
             if task.status == "cancelled" || task.claim_token.as_deref() != Some(claim_token) {
                 return Ok(handed.is_none().then_some(task));
             }
-            if let Some(receipt) = handed {
+            if let Some((receipt, delivered_for)) = handed {
                 let key = &receipt.id;
-                let body = serde_json::to_value(receipt)?;
-                if let Some(old) = tx.get_record(KIND_HABIT_RECEIPTS, key)? {
+                let mut body = serde_json::to_value(receipt)?;
+                let old = tx.get_record(KIND_HABIT_RECEIPTS, key)?;
+                // A resumed sender may have kept its original key after its due time moved.
+                let sender = old.as_ref().and_then(|r| r.body["scheduled_key"].as_str());
+                if let Some(run) = delivered_for {
+                    tx.note_model_call_outcome(sender.unwrap_or(run), true)?;
+                }
+                if let Some(sender) = sender {
+                    body["scheduled_key"] = Value::String(sender.to_owned());
+                }
+                if let Some(old) = old {
                     tx.cas_update(KIND_HABIT_RECEIPTS, key, old.generation, &body)?;
                 } else {
                     tx.put_record(KIND_HABIT_RECEIPTS, key, &body)?;

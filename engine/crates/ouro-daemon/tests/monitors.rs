@@ -343,6 +343,53 @@ fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss(
 }
 
 #[test]
+fn asking_a_watch_to_keep_its_current_state_is_not_an_action() {
+    let w = world();
+    let (watch, failed) = w.call(
+        "schedule_task",
+        json!({"title":"Build", "prompt":"Check build", "on_event":"^build"}),
+    );
+    assert!(!failed, "{watch}");
+    let id = watch["watch_id"].as_str().unwrap();
+    for (key, status, expected) in [
+        ("unchanged", "watching", "rested"),
+        ("pause", "paused", "acted"),
+        ("still-paused", "paused", "rested"),
+        ("resume", "watching", "acted"),
+    ] {
+        let input = json!({"id":id, "status":status});
+        let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+            Ok(if step == 0 {
+                vec![
+                    ModelEvent::Block(ContentBlock::tool_use("tune", "tune_watch", input.clone())),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+            } else {
+                vec![
+                    ModelEvent::TextDelta("NO_REPLY".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]
+            })
+        }));
+        let mut request = TurnRequest::new("scheduled:review", "check watch");
+        request.trust = Trust::Family;
+        request.inbound_key = Some(key.into());
+        let result = w.daemon.run_turn(&request, &model).unwrap();
+        assert!(result.rest.is_some());
+        assert_eq!(w.status(id), status);
+        let rows = w
+            .arc()
+            .query_readonly(
+                &format!("SELECT DISTINCT outcome FROM model_calls WHERE turn_id = '{key}'"),
+                Default::default(),
+            )
+            .unwrap()
+            .rows;
+        assert_eq!(rows, [json!({"outcome":expected})], "{key}");
+    }
+}
+
+#[test]
 fn pausing_holds_a_queued_event_and_resumes_at_the_next_unread_line() {
     let w = world();
     let (reply, failed) = w.call(
@@ -1593,6 +1640,22 @@ fn what_a_command_prints_again_when_started_again_uses_up_no_wake() {
         assert!(told.contains("Matched lines:\nB closed\n"), "{told}");
         assert!(!told.contains("old news:"), "{told}");
         assert!(told.contains("The watch is finished"), "{told}");
+        let usage = w
+            .arc()
+            .query_readonly(
+                "SELECT wake_number FROM monitor_usage ORDER BY wake_ms",
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            usage.rows,
+            [
+                json!({"wake_number":1}),
+                json!({"wake_number":2}),
+                json!({"wake_number":3})
+            ],
+            "the repeat used a model call, not a place in the watch's budget"
+        );
     }
 }
 
@@ -1992,6 +2055,20 @@ fn each_wake_of_a_monitor_with_a_chat_is_delivered_afresh_not_as_a_late_retry() 
     let prompt = w.model.all().pop().unwrap();
     assert!(prompt.contains("PING 2"), "{prompt}");
     assert!(!prompt.contains("attempt"), "{prompt}");
+    let wakes = w
+        .arc()
+        .query_readonly(
+            "SELECT wake_number, calls, outcome FROM monitor_usage ORDER BY wake_number",
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        wakes.rows,
+        [
+            json!({"wake_number":1,"calls":3,"outcome":"rested"}),
+            json!({"wake_number":2,"calls":1,"outcome":"rested"}),
+        ]
+    );
 }
 
 #[test]
@@ -2116,6 +2193,8 @@ struct StartsAJob {
 enum Then {
     /// Takes one more step, and answers.
     Reads,
+    /// Reads the wake and stays quiet.
+    Quiet,
     /// Answers at once, so the wake never reaches the turn.
     Ends,
     /// Takes one more step, whose model call fails with the wake in it.
@@ -2150,9 +2229,13 @@ impl ModelExecutor for StartsAJob {
                 "shell",
                 json!({"command": "echo the mac is up", "wake_on": "exit", "prompt": "Tell Ari."}),
             ),
-            (2, Then::Reads | Then::Fails) | (2 | 3, Then::FailsLater) => {
+            (2, Then::Reads | Then::Quiet | Then::Fails) | (2 | 3, Then::FailsLater) => {
                 call("list_scheduled_tasks", json!({}))
             }
+            (3, Then::Quiet) => vec![
+                ModelEvent::TextDelta("NO_REPLY".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ],
             (3, Then::Fails) | (4, Then::FailsLater) => {
                 return Err(ModelError::Invalid("cut off".into()));
             }
@@ -2209,6 +2292,14 @@ fn a_job_that_exits_while_its_turn_runs_is_told_to_that_turn_and_starts_no_other
         return;
     };
     assert_eq!(prompt, None);
+    let wakes = w
+        .arc()
+        .query_readonly(
+            "SELECT habit_id, calls FROM monitor_usage",
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(wakes.rows, [json!({"habit_id":id,"calls":1})]);
     for part in [
         id.as_str(),
         "it exited with code 0",
@@ -2217,6 +2308,24 @@ fn a_job_that_exits_while_its_turn_runs_is_told_to_that_turn_and_starts_no_other
     ] {
         assert!(steps[2].contains(part), "{part}: {}", steps[2]);
     }
+}
+
+#[test]
+fn starting_a_job_is_not_an_action_in_response_to_its_inline_wake() {
+    let w = world();
+    let Some((_, _, id)) = job_that_exits_mid_turn(&w, Then::Quiet, |model| {
+        assert!(family_turn(&w, model));
+    }) else {
+        return;
+    };
+    let wakes = w
+        .arc()
+        .query_readonly(
+            "SELECT habit_id, outcome FROM monitor_usage",
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(wakes.rows, [json!({"habit_id":id,"outcome":"rested"})]);
 }
 
 #[test]
