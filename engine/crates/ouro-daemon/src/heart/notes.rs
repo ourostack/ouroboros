@@ -434,9 +434,11 @@ pub(crate) fn passing(why: &str) -> bool {
 }
 
 fn exhausted_files(why: &str) -> bool {
-    ["(os error 24)", "(os error 23)"]
-        .iter()
-        .any(|error| why.contains(error))
+    why.contains("Too many open files")
+        || (cfg!(unix)
+            && ["(os error 24)", "(os error 23)"]
+                .iter()
+                .any(|error| why.contains(error)))
 }
 
 /// Read through the `gh` this machine is signed in to.
@@ -640,6 +642,14 @@ mod tests {
                 .unwrap()
                 .contains("Drop this line")
         );
+    }
+
+    #[test]
+    fn file_error_numbers_are_interpreted_on_the_platform_that_reported_them() {
+        assert_eq!(passing("gh: resource failed (os error 24)"), cfg!(unix));
+        assert_eq!(passing("gh: resource failed (os error 23)"), cfg!(unix));
+        assert!(!passing("gh: Permission denied (os error 13)"));
+        assert!(!passing("gh: invalid resource (os error 240)"));
     }
 
     #[test]

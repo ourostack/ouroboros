@@ -30,17 +30,48 @@ fn isolated(program: &str, home: &Path) -> Command {
 #[test]
 fn a_daemon_started_with_256_files_reports_its_own_raised_limit() {
     for (soft, hard, expected) in [
-        (256, 512, 512),
-        (256, 256, 256),
-        (256, 20_000, 10_240),
-        (20_000, 20_000, 20_000),
+        (256, Some(512), 512),
+        (256, Some(256), 256),
+        (256, Some(20_000), 10_240),
+        (20_000, Some(20_000), 20_000),
+        (256, None, 10_240),
     ] {
         daemon_limits(soft, hard, expected);
     }
 }
 
-fn daemon_limits(soft: u64, hard: u64, expected: u64) {
+fn daemon_limits(soft: u64, hard: Option<u64>, expected: u64) {
     let home = tempfile::tempdir().unwrap();
+    let inherited = isolated("python3", home.path())
+        .args([
+            "-c",
+            "import resource; print(resource.getrlimit(resource.RLIMIT_NOFILE)[1])",
+        ])
+        .output()
+        .unwrap();
+    assert!(inherited.status.success(), "{inherited:?}");
+    let inherited: i64 = String::from_utf8(inherited.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let hard_value = hard.map_or_else(
+        || {
+            if inherited < 0 {
+                Value::Null
+            } else {
+                json!(inherited)
+            }
+        },
+        |hard| json!(hard),
+    );
+    let expected = hard_value
+        .as_u64()
+        .map_or(expected, |hard| expected.min(hard));
+    let hard = hard.map_or_else(
+        || "resource.getrlimit(resource.RLIMIT_NOFILE)[1]".to_string(),
+        |hard| hard.to_string(),
+    );
     let root = home.path().join("files.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "Keep the fixture steady.").unwrap();
@@ -97,7 +128,7 @@ fn daemon_limits(soft: u64, hard: u64, expected: u64) {
     let files = &status["process_files"];
     assert_eq!(files["pid"], daemon.0.id(), "{status}");
     assert_eq!(files["soft_limit"], expected, "{status}");
-    assert_eq!(files["hard_limit"], hard, "{status}");
+    assert_eq!(files["hard_limit"], hard_value, "{status}");
     assert!(
         files["open"]
             .as_u64()
