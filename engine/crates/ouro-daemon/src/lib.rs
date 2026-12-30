@@ -3183,9 +3183,15 @@ impl Daemon {
         &self,
         call: &heart::copies::Call,
     ) -> std::result::Result<String, String> {
+        let session = if call.tool == heart::copies::For::SentMessageStatus {
+            heart::copies::abroad_origin(&call.session)
+                .ok_or("status lookup did not name the original sending chat")?
+        } else {
+            &call.session
+        };
         let ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
-            session_id: call.session.clone(),
+            session_id: session.into(),
             trust: call.trust,
             approved: true,
             subagent_depth: 0,
@@ -3201,6 +3207,19 @@ impl Daemon {
         if out.is_error {
             Err(out.content)
         } else {
+            if call.tool == heart::copies::For::SendMessage
+                && let Ok(receipt) = serde_json::from_str::<Value>(&out.content)
+                && receipt["sense"] == "a2a"
+                && receipt["replayed"] != true
+                && let Some((_, key)) = receipt["message_id"]
+                    .as_str()
+                    .and_then(ouro_sense_sdk::A2aSubmission::from_receipt)
+                && hands::tools::sent_key(&call.session, &call.id, &call.input).as_deref()
+                    == Some(key)
+            {
+                state.arc.set_flag(&heart::copies::a2a_forwarded_flag(key), true, self.clock.now_ms())
+                    .map_err(|e| format!("The message was submitted, but its sending chat could not be saved for status: {e}"))?;
+            }
             Ok(out.content)
         }
     }

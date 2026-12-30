@@ -1344,6 +1344,7 @@ impl BackgroundScheduler {
             return Ok(true);
         }
         let delivered = relay == ReminderRelay::Delivered;
+        let submitted = relay == ReminderRelay::Submitted;
         let diagnostic = format!(
             "Reminder `{}` ({}) was handed to {sense} conversation `{chat}`, but its delivery \
              was not confirmed. Check that conversation before sending it again.",
@@ -1352,6 +1353,10 @@ impl BackgroundScheduler {
         if delivered {
             receipt.outcome = "completed".into();
             receipt.summary = "The busy chat sent the reminder.".into();
+        } else if submitted {
+            receipt.outcome = "submitted".into();
+            receipt.summary =
+                "The relay queued the reminder; the receiver has not confirmed delivery.".into();
         } else {
             receipt.outcome = "undelivered".into();
             receipt.summary = truncate_summary(&format!("Not delivered: {diagnostic}"));
@@ -1361,7 +1366,7 @@ impl BackgroundScheduler {
         }
         self.daemon.mark_snapshots_dirty();
         let now = self.daemon.clock().now_ms();
-        if !delivered {
+        if !delivered && !submitted {
             self.emit(
                 TelemetryEvent::new("scheduler", "reminder_delivery_failed", Level::Error, now)
                     .attr("task_id", task.id.as_str())
@@ -1371,11 +1376,12 @@ impl BackgroundScheduler {
             );
             report.errors.push(diagnostic);
         }
-        self.publish_event(
-            "scheduler_task_settled",
-            json!({"task_id": task.id, "outcome": receipt.outcome, "delivered": delivered}),
-            now,
-        );
+        let mut event =
+            json!({"task_id": task.id, "outcome": receipt.outcome, "delivered": delivered});
+        if submitted {
+            event["submission"] = json!("relay_queued");
+        }
+        self.publish_event("scheduler_task_settled", event, now);
         Ok(true)
     }
 
@@ -1665,7 +1671,14 @@ impl BackgroundScheduler {
         });
 
         // A reminder's state follows its delivery, not just how the turn ended.
+        let relay_only =
+            !sends_to_target.is_empty() && sends_to_target.iter().all(|d| d.relay_queued());
         let task_outcome = match verdict {
+            Some(ReminderVerdict::Delivered) if relay_only => {
+                outcome_str = "submitted".into();
+                summary = "The relay queued the reminder; delivery is unconfirmed.".into();
+                "submitted".into()
+            }
             Some(ReminderVerdict::Delivered) => "completed".to_string(),
             Some(ReminderVerdict::Rested(_)) => "rested".to_string(),
             _ => outcome_str.clone(),

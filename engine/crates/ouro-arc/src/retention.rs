@@ -471,7 +471,10 @@ fn evidence(db: &Connection, owner: &str) -> Result<BTreeMap<String, Evidence>> 
             .entry(format!("scheduled:{}", receipt.habit_id))
             .or_default();
         if receipt.id != r.get::<_, String>(0)?
-            || !matches!(receipt.outcome.as_str(), "completed" | "rested")
+            || !matches!(
+                receipt.outcome.as_str(),
+                "completed" | "rested" | "submitted"
+            )
         {
             e.uncertain = true;
         }
@@ -808,7 +811,10 @@ fn candidate(
         || task.next_run_ms.is_some()
         || task.claim_token.is_some()
         || task.claimed_at_ms.is_some()
-        || !matches!(task.status.as_str(), "completed" | "cancelled" | "rested")
+        || !matches!(
+            task.status.as_str(),
+            "completed" | "cancelled" | "rested" | "submitted"
+        )
         || task.schedule.starts_with("when ") != (origin.watch == 1)
         || !valid_watch(db, id, origin)?
         || !settled(db, &session, &task, e, end)?

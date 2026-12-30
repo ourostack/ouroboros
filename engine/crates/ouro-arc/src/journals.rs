@@ -79,6 +79,24 @@ pub enum ReminderRelay {
     Waiting,
     Delivered,
     Unconfirmed,
+    Submitted,
+}
+
+impl ReminderRelay {
+    /// What an outbound journal receipt proves about a reminder.
+    pub fn from_receipt(receipt: &Value) -> Self {
+        match receipt["external_message_id"].as_str() {
+            Some(id)
+                if id
+                    .strip_prefix("a2a-text-only:")
+                    .unwrap_or(id)
+                    .starts_with("relay:") =>
+            {
+                Self::Submitted
+            }
+            _ => Self::Delivered,
+        }
+    }
 }
 
 /// Holding machine, send key and, for an unanswered call, its admission deadline.
@@ -98,6 +116,7 @@ impl ReminderHandoffs {
         self.outcome = Some(match (self.outcome, next) {
             (Some(Waiting), _) | (_, Waiting) => Waiting,
             (Some(Unconfirmed), _) | (_, Unconfirmed) => Unconfirmed,
+            (Some(Submitted), _) | (_, Submitted) => Submitted,
             _ => Delivered,
         });
     }
@@ -564,6 +583,10 @@ impl ArcStore {
         self.set_flag(&format!("relay-sent:{key}"), true, now_ms)
     }
 
+    pub fn record_relay_submission(&self, key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("relay-submitted:{key}"), true, now_ms)
+    }
+
     /// Retire a sender made replayable by recovery, never a live attempt that won the race.
     pub fn retire_recovered_sender(&self, run: &str) -> Result<()> {
         self.transaction(|tx| {
@@ -657,12 +680,13 @@ impl ArcStore {
     /// the host's confirmation or the exact outbound receipt, even after a crash mid-send.
     pub fn reminder_handoffs(&self, run: &str) -> Result<ReminderHandoffs> {
         self.read_transaction(|tx| {
-            let sql = "SELECT t.status, coalesce(f.value, 0) OR j.receipt IS NOT NULL, \
+            let sql = "SELECT t.status, coalesce(f.value, 0), \
                  json_extract(r.value, '$.machine'), json_extract(r.value, '$.send'), a.body, \
-                 json_extract(r.value, '$.start_before') \
+                 json_extract(r.value, '$.start_before'), j.receipt, coalesce(s.value, 0) \
                  FROM runtime_blobs b, json_each(b.body) r \
                  LEFT JOIN turn_attempts t ON t.inbound_key = json_extract(r.value, '$.relay') \
                  LEFT JOIN control_flags f ON f.name = 'relay-sent:' || json_extract(r.value, '$.relay') \
+                 LEFT JOIN control_flags s ON s.name = 'relay-submitted:' || json_extract(r.value, '$.relay') \
                  LEFT JOIN side_effect_journal j ON j.idempotency_key = json_extract(r.value, '$.send') \
                    AND j.action = 'sense.outbound' AND j.status = 'receipt' \
                  LEFT JOIN runtime_blobs a ON a.key = 'relay-answer:' || \
@@ -683,10 +707,18 @@ impl ArcStore {
                 }
                 let status: Option<String> = row.get(0)?;
                 let sent: bool = row.get(1)?;
-                result.include(match (sent, status.as_deref()) {
-                    (true, _) => ReminderRelay::Delivered,
-                    (_, Some("running" | "pending")) => ReminderRelay::Waiting,
-                    _ => ReminderRelay::Unconfirmed,
+                let receipt: Option<String> = row.get(6)?;
+                let submitted: bool = row.get(7)?;
+                result.include(if sent {
+                    ReminderRelay::Delivered
+                } else if let Some(receipt) = receipt {
+                    ReminderRelay::from_receipt(&serde_json::from_str(&receipt)?)
+                } else if submitted {
+                    ReminderRelay::Submitted
+                } else if matches!(status.as_deref(), Some("running" | "pending")) {
+                    ReminderRelay::Waiting
+                } else {
+                    ReminderRelay::Unconfirmed
                 });
             }
             Ok(result)

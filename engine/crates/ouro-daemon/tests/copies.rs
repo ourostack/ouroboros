@@ -4704,6 +4704,7 @@ fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
             .with_copies(Arc::new(std::sync::OnceLock::from(a.copies.clone()))),
     );
     let ctx = sending_chat("cli:receipt-owner");
+    let receiving_did = receiver.did.clone();
     let sent = {
         let tools = tools.clone();
         let ctx = ctx.clone();
@@ -4713,7 +4714,7 @@ fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
                 &ctx,
                 "send_message",
                 json!({
-                    "sense": "a2a", "conversation_id": receiver.did, "text": "From the other copy",
+                    "sense": "a2a", "conversation_id": receiving_did, "text": "From the other copy",
                 }),
             )
         })
@@ -4754,6 +4755,15 @@ fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
         )
         .is_error
     );
+    assert!(
+        call(
+            &resumed,
+            &sending_chat("cli:receipt-owner on another machine"),
+            "sent_message_status",
+            json!({"message_id":receipt["message_id"]})
+        )
+        .is_error
+    );
     assert_eq!(b.store.list_side_effects(None).unwrap(), before);
     let old_id = format!(
         "{}:legacy",
@@ -4788,6 +4798,26 @@ fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
         assert!(copy.store.recent_turns(0, 10).unwrap().is_empty());
     }
     assert_eq!(model.0.load(SeqCst), 1);
+    let direct =
+        json!({"sense":"a2a", "conversation_id": receiver.did, "text":"Sent before takeover"});
+    let original = value(call(&resumed, &ctx, "send_message", direct.clone()));
+    assert!(receiver_host.wait_idle(Duration::from_secs(30)));
+    let attempts_before_read = model.0.load(SeqCst);
+    let replayed = value(until_sent(&w, &up, {
+        let (tools, ctx) = (tools.clone(), ctx.clone());
+        std::thread::spawn(move || call(&tools, &ctx, "send_message", direct))
+    }));
+    assert_eq!(replayed["message_id"], original["message_id"]);
+    assert_eq!(replayed["replayed"], true);
+    let id = json!({"message_id":original["message_id"]});
+    let local = value(call(&resumed, &ctx, "sent_message_status", id.clone()));
+    let after_takeover = value(until_sent(
+        &w,
+        &up,
+        std::thread::spawn(move || call(&tools, &ctx, "sent_message_status", id)),
+    ));
+    assert_eq!(after_takeover, local);
+    assert_eq!(model.0.load(SeqCst), attempts_before_read);
     sense.stop();
     receiver_sense.stop();
     receiver_host.shutdown();

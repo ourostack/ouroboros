@@ -835,6 +835,9 @@ const RECENT_SENDS: usize = 3;
 
 /// Picks the sends known to have arrived, for [`Host::recent_sends`].
 const LANDED: &str = "j.receipt IS NOT NULL";
+const LANDED_WITHOUT_RELAY: &str = "j.receipt IS NOT NULL \
+    AND coalesce(json_extract(j.receipt, '$.external_message_id'), '') NOT GLOB 'relay:*' \
+    AND coalesce(json_extract(j.receipt, '$.external_message_id'), '') NOT GLOB 'a2a-text-only:relay:*'";
 
 /// How much of the unanswered message, and of each recent send, a recovery turn is shown: an
 /// oversized message may be what failed, so the brief never carries it whole.
@@ -1709,9 +1712,16 @@ impl Host {
         // Whoever hadn't read it can't have meant to say it, so only the same message counts,
         // answering the same one. A lost send is matched on its words all the same: that can't
         // settle it as said, only keep the host from sending a second copy.
-        let said = match turn {
-            Some(_) => says(&landed),
-            None => (self.sent_since(
+        let (said, submitted) = match turn {
+            Some(_) => {
+                let said = says(&landed);
+                let submitted = said
+                    && job.params.transport == "a2a"
+                    && handed.from.starts_with("scheduled:")
+                    && !says(&sent(LANDED_WITHOUT_RELAY));
+                (said, submitted)
+            }
+            None => match self.sent_since(
                 &format!(
                     "(SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = {})",
                     sql_text(&job.key)
@@ -1721,12 +1731,25 @@ impl Host {
                 handed.in_reply_to,
                 handed.text,
                 handed.key,
-            ))
-            .is_some(),
+            ) {
+                Some((id, _)) => (
+                    true,
+                    job.params.transport == "a2a"
+                        && matches!(
+                            A2aSubmission::from_receipt(&id),
+                            Some((A2aSubmission::Relay, _))
+                        ),
+                ),
+                None => (false, false),
+            },
         };
         if said {
             if handed.from.starts_with("scheduled:")
-                && let Err(error) = store.confirm_relay(&job.key, self.now())
+                && let Err(error) = if submitted {
+                    store.record_relay_submission(&job.key, self.now())
+                } else {
+                    store.confirm_relay(&job.key, self.now())
+                }
             {
                 self.alert("relay_receipt_failed", &job.key, &error.to_string());
                 let _ = store.defer_waiting_turn(&job.key, ctx.attempt);
@@ -7644,17 +7667,17 @@ impl Host {
         }
     }
 
-    /// Resolves one saved receipt locally, then asks the A2A sense without sending it again.
-    pub fn a2a_sent_status(
-        &self,
+    /// Validates a saved receipt even while the sending sense is disconnected.
+    pub fn a2a_sent_receipt(
+        store: &ArcStore,
         id: &str,
-    ) -> Result<Option<A2aMessageStatus>, A2aSentStatusError> {
+    ) -> Result<OutboundParams, A2aSentStatusError> {
         use A2aSentStatusError::MissingReceipt;
         let (_, key) = A2aSubmission::from_receipt(id).ok_or(MissingReceipt)?;
-        let (record, payload) = self.inner.store.get_side_effect_and_payload(key)
+        let (record, payload) = store.get_side_effect_and_payload(key)
             .map_err(|e| A2aSentStatusError::Unavailable(format!("Could not read the A2A send receipt: {e}. Check the sending daemon with `ouro-v2 doctor`.")))?;
         let record = record
-            .filter(|r| r.action == method::OUTBOUND)
+            .filter(|r| r.action == method::OUTBOUND && r.status == SideEffectStatus::Receipt)
             .ok_or(MissingReceipt)?;
         if !record
             .receipt
@@ -7667,11 +7690,10 @@ impl Host {
         if params.transport != "a2a" || params.idempotency_key != key {
             return Err(MissingReceipt);
         }
-        self.ask_a2a_sent_status(params)
-            .map_err(A2aSentStatusError::Unavailable)
+        Ok(params)
     }
 
-    fn ask_a2a_sent_status(
+    pub fn a2a_sent_status(
         &self,
         params: OutboundParams,
     ) -> Result<Option<A2aMessageStatus>, String> {

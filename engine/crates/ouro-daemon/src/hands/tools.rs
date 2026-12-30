@@ -1497,32 +1497,47 @@ impl DaemonTools {
             .and_then(|k| k.rsplit_once(':')?.0.rsplit_once(':'))
             .map(|(session, _)| session)
             .ok_or_else(invalid)?;
-        let sessions = [ctx.session_id.as_str(), ctx.starting_session()];
         let unknown = |why: String| {
             crate::DaemonError::MessageStatusUnknown(format!(
                 "Receiver status unknown (submission: {}). {why}",
                 submission.as_str()
             ))
         };
-        let forwarded = sessions
-            .into_iter()
-            .find(|session| crate::heart::copies::abroad(session) == original_session);
-        if !sessions.contains(&original_session) && forwarded.is_none() {
+        let delegated = crate::heart::copies::abroad_origin(original_session);
+        let session = ctx.session_id.as_str();
+        if session != original_session && Some(session) != delegated {
             return Err(invalid());
         }
         use ouro_sense_host::host::A2aSentStatusError;
-        let local = self.host().map(|host| host.a2a_sent_status(id));
+        let host = self.host();
+        let store = self
+            .store
+            .as_deref()
+            .or_else(|| host.as_ref().map(Host::store))
+            .ok_or_else(invalid)?;
+        let local = match delegated {
+            None => Host::a2a_sent_receipt(store, id),
+            Some(owner)
+                if session == owner
+                    && store.flag(&crate::heart::copies::a2a_forwarded_flag(key))? =>
+            {
+                Host::a2a_sent_receipt(store, id)
+            }
+            Some(_) => Err(A2aSentStatusError::MissingReceipt),
+        };
         let status = match local {
-            Some(Ok(status)) => status,
-            Some(Err(A2aSentStatusError::Unavailable(why))) => return Err(unknown(why)),
-            Some(Err(A2aSentStatusError::MissingReceipt)) | None if forwarded.is_some() => {
-                let session = forwarded.ok_or_else(invalid)?;
-                let recorded = self
-                    .store
-                    .as_ref()
-                    .ok_or_else(invalid)?
-                    .a2a_sent_elsewhere(session, id)?
-                    .ok_or_else(invalid)?;
+            Ok(params) => host
+                .ok_or_else(|| {
+                    unknown(
+                        "This machine's A2A sense is disconnected. Check again when it reconnects."
+                            .into(),
+                    )
+                })?
+                .a2a_sent_status(params)
+                .map_err(unknown)?,
+            Err(A2aSentStatusError::Unavailable(why)) => return Err(unknown(why)),
+            Err(A2aSentStatusError::MissingReceipt) => {
+                let recorded = store.a2a_sent_elsewhere(session, id)?.ok_or_else(invalid)?;
                 let copies = self.copies.get().ok_or_else(|| {
                     unknown("The copy that sent this message cannot be reached.".into())
                 })?;
@@ -1532,13 +1547,6 @@ impl DaemonTools {
                 return serde_json::from_str(&answer).map_err(|e| {
                     unknown(format!("The sending copy returned unreadable status: {e}"))
                 });
-            }
-            Some(Err(A2aSentStatusError::MissingReceipt)) => return Err(invalid()),
-            None => {
-                return Err(unknown(
-                    "This machine's A2A sense is disconnected. Check again when it reconnects."
-                        .into(),
-                ));
             }
         };
         let Some(status) = status else {

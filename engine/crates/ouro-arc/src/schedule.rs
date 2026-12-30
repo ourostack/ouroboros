@@ -1426,6 +1426,7 @@ impl ArcStore {
                 task.status = match outcome {
                     "completed" => "completed",
                     "rested" => "rested",
+                    "submitted" => "submitted",
                     _ => "failed",
                 }
                 .into();
@@ -1434,7 +1435,14 @@ impl ArcStore {
                     .ok()
                     .and_then(|expr| expr.next_run_after(task.last_run_ms.unwrap_or(0)));
                 task.enabled = task.next_run_ms.is_some();
-                task.status = if task.enabled { "active" } else { "completed" }.into();
+                task.status = if task.enabled {
+                    "active"
+                } else if outcome == "submitted" {
+                    "submitted"
+                } else {
+                    "completed"
+                }
+                .into();
             }
             tx.cas_update(
                 KIND_SCHEDULED_TASKS,

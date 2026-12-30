@@ -29,6 +29,17 @@ fn run(root: &Path, watch: Option<&str>) -> (ArcStore, String) {
 }
 
 fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &str) -> String {
+    seed_with_outcome(store, root, watch, id, receipt, "completed")
+}
+
+fn seed_with_outcome(
+    store: &ArcStore,
+    root: &Path,
+    watch: Option<&str>,
+    id: &str,
+    receipt: &str,
+    outcome: &str,
+) -> String {
     let session = format!("scheduled:{id}");
     let key = format!("{session}:2000");
     let mut task: ScheduledTask = serde_json::from_value(json!({
@@ -124,16 +135,14 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
                 id,
                 "scheduled_task",
                 3000,
-                "completed",
+                outcome,
                 3,
                 "done",
                 true,
             ),
         )
         .unwrap();
-    store
-        .complete_scheduled_task(id, "claim", "completed")
-        .unwrap();
+    store.complete_scheduled_task(id, "claim", outcome).unwrap();
     let stem = ouro_arc::session_file_stem(&session);
     let path = root
         .join("state/sessions")
@@ -148,6 +157,23 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
     )
     .unwrap();
     history
+}
+
+#[test]
+fn compact_keeps_the_receipt_of_a_submitted_reminder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = ArcStore::open_bundle(root).unwrap();
+    store.set_machine("here").unwrap();
+    let original = seed_with_outcome(&store, root, None, ID, "r", "submitted");
+    drop(store);
+    let now = SystemClock.now_ms() + AGE;
+    let preview = scheduled_history(root, Some("here"), now, None).unwrap();
+    assert_eq!(preview.eligible, 1);
+    scheduled_history(root, Some("here"), now, preview.confirmation.as_deref()).unwrap();
+    let compacted = fs::read_to_string(mirror(root)).unwrap();
+    assert!(compacted.len() < original.len());
+    assert!(compacted.contains("relay:queued"));
 }
 
 #[test]

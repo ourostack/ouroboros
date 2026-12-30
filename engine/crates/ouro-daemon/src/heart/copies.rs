@@ -53,8 +53,8 @@ use zeroize::Zeroizing;
 
 mod calls;
 pub(crate) use calls::FOR_ANOTHER;
-pub(crate) use calls::abroad;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
+pub(crate) use calls::{a2a_forwarded_flag, abroad_origin};
 pub(crate) mod cancels;
 pub(crate) mod loss;
 mod texts;
@@ -1031,7 +1031,10 @@ impl Copies {
                         if row.action == ouro_sense_sdk::method::OUTBOUND
                             && row.receipt.is_some() =>
                     {
-                        ouro_arc::ReminderRelay::Delivered
+                        row.receipt.as_ref().map_or(
+                            ouro_arc::ReminderRelay::Unconfirmed,
+                            ouro_arc::ReminderRelay::from_receipt,
+                        )
                     }
                     Some(row) if row.status == ouro_arc::SideEffectStatus::Attempted => {
                         ouro_arc::ReminderRelay::Waiting
@@ -1048,6 +1051,13 @@ impl Copies {
                     }
                     _ => ouro_arc::ReminderRelay::Unconfirmed,
                 },
+            };
+            // Older copies must still be able to read this note. A relay submission
+            // is not delivery evidence in the shared reminder protocol.
+            let outcome = if outcome == ouro_arc::ReminderRelay::Submitted {
+                ouro_arc::ReminderRelay::Unconfirmed
+            } else {
+                outcome
             };
             relay_answers.insert(send, outcome);
         }

@@ -427,12 +427,17 @@ fn sent_message_status_uses_the_tool_receipt_and_distinguishes_running_completed
         .rsplit_once(':')
         .unwrap()
         .0;
+    let another = format!("{}{}", ctx.session_id, ouro_core::waiting::BESIDE);
     for (chat, message_id) in [
         (
             other_chat.session_id.as_str(),
             send["message_id"].as_str().unwrap().to_string(),
         ),
         (ctx.session_id.as_str(), format!("{missing}:unknown")),
+        (
+            another.as_str(),
+            send["message_id"].as_str().unwrap().to_string(),
+        ),
     ] {
         let (http, error) = api
             .client()
@@ -463,6 +468,18 @@ fn sent_message_status_uses_the_tool_receipt_and_distinguishes_running_completed
     let (http, error) = api.client().post(path, &valid).unwrap();
     assert_eq!(http, 409, "{error}");
     assert_eq!(error["error"]["code"], "message_status_unknown");
+    let disconnected = ControlServer::start(
+        Arc::new(Daemon::open(from.path()).unwrap()),
+        sender_model.clone(),
+        None,
+        ControlConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(disconnected.client().post(path, &valid).unwrap().0, 409);
+    let invalid = json!({"conversationId":ctx.session_id,"messageId":format!("{missing}:unknown")});
+    let (http, error) = disconnected.client().post(path, &invalid).unwrap();
+    assert_eq!(http, 400, "{error}");
+    assert_eq!(error["error"]["code"], "invalid_action_input");
     sender_sense.handler().register_peer(contact(None));
     let relay_only = read(&ctx);
     assert!(
@@ -675,6 +692,79 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
         assert_eq!(frame["data"]["submission"], "relay_queued");
         assert_eq!(frame["data"]["delivered"], false);
         assert!(frame["data"]["retry_at_ms"].is_null());
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            store
+                .get_scheduled_task("relay-reminder")
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "submitted"
+        );
+        let run = format!("scheduled:busy-relay:{RECEIVED_AT}");
+        let send_key = sent["idempotency_key"].as_str().unwrap();
+        task.id = "busy-relay".into();
+        store.create_scheduled_task(&task).unwrap();
+        store
+            .claim_due_scheduled_task(RECEIVED_AT, "busy-claim", false, &[])
+            .unwrap()
+            .unwrap();
+        store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "scheduler",
+                    idempotency_key: &run,
+                    payload: &json!({"session":"scheduled:busy-relay"}),
+                },
+                RECEIVED_AT,
+            )
+            .unwrap();
+        store.begin_turn(&run, 3, RECEIVED_AT).unwrap();
+        store
+            .record_inbound_for_reminder(
+                &ouro_arc::InboundEvent {
+                    transport: "a2a",
+                    idempotency_key: "a2a:a2a:synthetic-busy-relay",
+                    payload: &json!({"sense_id":"a2a","params":{"conversation_id":receiver.did}}),
+                },
+                RECEIVED_AT,
+                Some((&run, send_key)),
+            )
+            .unwrap();
+        store.complete_turn(&run).unwrap();
+        store
+            .record_scheduled_receipt(
+                &run,
+                &ouro_arc::HabitReceipt::new(
+                    format!("rcpt-busy-relay-{RECEIVED_AT}-relay"),
+                    "busy-relay",
+                    "scheduled_task",
+                    RECEIVED_AT,
+                    "handed",
+                    1,
+                    "The busy chat has it.",
+                    true,
+                ),
+            )
+            .unwrap();
+        assert!(scheduler.tick().errors.is_empty());
+        let settled = events
+            .try_iter()
+            .map(|event| serde_json::from_str::<Value>(&event).unwrap())
+            .find(|event| event["type"] == "scheduler_task_settled")
+            .unwrap();
+        assert_eq!(settled["data"]["submission"], "relay_queued");
+        assert_eq!(settled["data"]["delivered"], false);
+        assert_eq!(
+            store
+                .get_scheduled_task("busy-relay")
+                .unwrap()
+                .unwrap()
+                .body
+                .status,
+            "submitted"
+        );
         assert_eq!(accepted.load(Ordering::SeqCst), 3);
         sense.stop();
         drop(stop_on_exit);
