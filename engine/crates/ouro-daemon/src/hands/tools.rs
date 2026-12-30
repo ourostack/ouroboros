@@ -2826,7 +2826,7 @@ impl ToolExecutor for DaemonTools {
                         "text": {"type": "string", "description": "The message, or the files' caption. Before you say something is ready, reread what they asked and open the finished thing as they will; fix what differs, or say so."},
                         "attachments": {
                             "type": "array",
-                            "description": "Up to 25 MiB each (Family trust), and much less over A2A.",
+                            "description": "Up to 25 MiB each (Family trust), and much less over A2A. On iMessage a file can leave minutes late, and its text waits with it: send words that can't wait first, on their own.",
                             "items": {
                                 "type": "object",
                                 "required": [AS_SEEN, "path"],

@@ -173,6 +173,8 @@ struct BlueBubbles {
     version: Arc<Mutex<&'static str>>,
     /// Whether Messages fails the combined message after BlueBubbles took it.
     fails_later: Arc<AtomicBool>,
+    /// While set, a file isn't answered, and nothing sent after it is taken.
+    frozen: Arc<AtomicBool>,
 }
 
 impl BlueBubbles {
@@ -195,6 +197,8 @@ impl BlueBubbles {
         let fails_later = Arc::new(AtomicBool::new(false));
         let (one_message, kept) = (Arc::clone(&together), Arc::clone(&keep));
         let (runs, fails) = (Arc::clone(&version), Arc::clone(&fails_later));
+        let frozen = Arc::new(AtomicBool::new(false));
+        let stuck = Arc::clone(&frozen);
         std::thread::spawn(move || {
             let (mut files, mut texts) = (0, 0);
             for mut req in server.incoming_requests() {
@@ -221,6 +225,10 @@ impl BlueBubbles {
                 };
                 if path != "/api/v1/server/info" {
                     seen.lock().unwrap().push((path.clone(), body));
+                }
+                let file = ["/api/v1/message/multipart", "/api/v1/message/attachment"];
+                while file.contains(&path.as_str()) && stuck.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
                 }
                 if let Some((status, data)) = answer {
                     let reply = json!({"status": status, "data": data}).to_string();
@@ -265,6 +273,7 @@ impl BlueBubbles {
             keep,
             version,
             fails_later,
+            frozen,
         }
     }
 
@@ -406,6 +415,34 @@ fn a_caption_goes_out_in_one_message_with_its_photos() {
     let again = handler.outbound(message).unwrap();
     assert_eq!(again.external_message_id, "bb-both-1");
     assert_eq!(bb.calls().len(), calls.len());
+}
+
+/// Messages can freeze before the file has left, and then its caption waits too (#4706).
+#[test]
+fn words_sent_before_a_file_leave_though_the_file_is_stuck() {
+    let bb = BlueBubbles::start();
+    bb.frozen.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("staged.png");
+    std::fs::write(&photo, PNG).unwrap();
+    let handler = bb.handler();
+    let words = message_with("k-words", "The door code is 4410", &[]);
+    let receipt = handler.outbound(words).unwrap();
+    assert_eq!(receipt.external_message_id, "bb-text-1");
+
+    let file = message_with("k-file", "The map", &[("map.png", &photo)]);
+    std::thread::scope(|s| {
+        let sending = s.spawn(|| handler.outbound(file));
+        while !bb.calls().iter().any(|(p, _)| p.ends_with("/multipart")) {
+            assert!(!sending.is_finished(), "the file never reached Messages");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!sending.is_finished(), "the file and its caption wait");
+        bb.frozen.store(false, Ordering::SeqCst);
+        let receipt = sending.join().unwrap().unwrap();
+        assert_eq!(receipt.external_message_id, "bb-both-1");
+    });
 }
 
 #[test]
