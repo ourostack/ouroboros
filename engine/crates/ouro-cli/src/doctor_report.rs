@@ -732,6 +732,15 @@ impl Line {
         }
     }
 
+    /// What tells it from another red line.
+    pub(crate) fn as_red(&self) -> ouro_daemon::senses::doctor_owners::Red<'_> {
+        ouro_daemon::senses::doctor_owners::Red {
+            area: &self.area,
+            problem: self.problem.as_deref(),
+            says: &self.says,
+        }
+    }
+
     pub(crate) fn owner_note(&self) -> String {
         self.owner
             .as_ref()
