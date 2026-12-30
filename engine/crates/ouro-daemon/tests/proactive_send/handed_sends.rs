@@ -832,7 +832,11 @@ fn check_trim(overflow: bool) {
         }
     }
     // Output leaves before messages do, so the budget trim's call answers with too little to leave.
-    let tool = if overflow { "sense_status" } else { "read_file" };
+    let tool = if overflow {
+        "sense_status"
+    } else {
+        "read_file"
+    };
     let ask = format!(r#"/tool {tool} {{"note":"{HOLD}"}}"#);
     assert!(world.deliver_from(FAMILY_PHONE, "bridge", &ask));
     world.model.wait_until_held();
