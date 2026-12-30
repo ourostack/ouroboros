@@ -1672,6 +1672,74 @@ fn slow_sends_that_failed_or_never_show_up_turn_health_red() {
     assert!(failed.last_error.unwrap().contains("(Messages error 22)"));
 }
 
+/// A later message with the same words can still be the first send's when the second never left.
+#[test]
+fn a_resend_bluebubbles_never_got_does_not_end_the_search_for_the_first() {
+    use ouro_sense_sdk::SenseHandler;
+    use std::io::{BufRead, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    // It answers the first text too late, and then BlueBubbles is gone.
+    let server = std::thread::spawn(move || {
+        loop {
+            let mut stream = listener.accept().unwrap().0;
+            let mut request = std::io::BufReader::new(stream.try_clone().unwrap());
+            let (mut first, mut length) = (String::new(), 0);
+            request.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                request.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            request.read_exact(&mut vec![0; length]).unwrap();
+            let answer =
+                "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(answer.as_bytes()).unwrap();
+            if first.contains("/api/v1/message/text") {
+                return;
+            }
+        }
+    });
+    let kept = tempfile::tempdir().unwrap();
+    let file = kept.path().join("send-health.json");
+    let api = sense_imessage::BlueBubblesApi::with_send_health(
+        sense_imessage::BlueBubblesConfig {
+            base_url: format!("http://{addr}"),
+            password: "pass".into(),
+            allow_loopback_http: true,
+            timeout: Duration::from_secs(5),
+        },
+        Arc::new(sense_imessage::SendHealth::kept_in(file.clone())),
+    )
+    .unwrap();
+    let handler = sense_imessage::IMessageHandler::new(
+        Arc::new(api),
+        sense_imessage::OutboundConfig::default(),
+        Arc::new(NullSink),
+        Arc::new(sense_imessage::ShutdownSignal::default()),
+    );
+    send_unanswered(&handler, "first", "Dinner is at seven");
+    server.join().unwrap();
+    let kept =
+        || -> Value { serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+    let before = kept();
+    assert_eq!(before["unanswered"].as_array().unwrap().len(), 1);
+
+    let mut again = stream_frame(OutboundKind::Message, "again", "Dinner is at seven");
+    again.stream_id = None;
+    let error = handler.outbound(again).unwrap_err();
+    assert_eq!(error.data.unwrap()["not_sent"], true);
+    let after = kept();
+    assert_eq!(after["consecutive_send_failures"], 1);
+    assert_eq!(after["unanswered"], before["unanswered"]);
+}
+
 /// BlueBubbles posting what became of a text this Mac sent.
 fn post_own(listen: std::net::SocketAddr, event: &str, guid: &str, more: Value) {
     let mut data = json!({"guid": guid, "isFromMe": true, "chatGuid": "iMessage;-;+15550199",
