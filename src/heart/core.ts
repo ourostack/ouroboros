@@ -2577,7 +2577,7 @@ async function runCountedTurn(
     )
     const forcingHistoricalEffect = forcedHistoricalToolNames.size > 0
     const activeTools = stepReportIteration !== null
-      ? [...candidateActiveTools.filter((tool) => tool.function.name === stepReportTool), ...messageTools.filter((tool) => goesThroughInWrapUp(tool.function.name))]
+      ? [...new Set([...candidateActiveTools, ...messageTools])].filter((tool) => tool.function.name === stepReportTool || goesThroughInWrapUp(tool.function.name))
       : forcingHistoricalEffect
       ? candidateActiveTools.filter((tool) => forcedHistoricalToolNames.has(tool.function.name))
       : candidateActiveTools
