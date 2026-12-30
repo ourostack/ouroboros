@@ -232,6 +232,61 @@ fn user_message(text: &str, model_text: Option<&str>) -> Value {
     m
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "child fixture, run by a_short_pause_preserves_the_ahp_connection"]
+fn paused_ahp_subject() {
+    use crate::paused_process::{input, report};
+    assert_eq!(input(), "start");
+    let (_host, connector) = MockHost::new("ahp-token", Limits::default(), true);
+    let cfg = AhpSenseConfig::new("ahp-token", "127.0.0.1:0".parse().unwrap());
+    let sense = AhpSense::start(cfg, Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(T));
+    report(sense.local_addr());
+    assert_eq!(input(), "quit");
+    sense.shutdown();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_short_pause_preserves_the_ahp_connection() {
+    use crate::paused_process::Subject;
+    let subject = Subject::start("ahp_roundtrip::paused_ahp_subject", "start");
+    let mut client = Ws::connect(subject.receive().parse().unwrap());
+    client.ok(
+        "initialize",
+        json!({
+            "channel": "ahp-root://", "protocolVersions": ["1.0.0"], "clientId": "pause-test"
+        }),
+    );
+    for paused in [false, true] {
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(20));
+            if paused {
+                subject.pause();
+            }
+            client.ok("ping", json!({}));
+        }
+    }
+    client.ws.close(None).unwrap();
+    match client.ws.read() {
+        Ok(Message::Close(_))
+        | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed)
+        | Err(tungstenite::Error::Protocol(
+            tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+        )) => {}
+        Err(tungstenite::Error::Io(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("the closed AHP connection did not terminate: {other:?}"),
+    }
+    subject.finish();
+}
+
 #[test]
 fn live_loopback_round_trip() {
     let (host, connector) = MockHost::new("ahp-token", Limits::default(), true);

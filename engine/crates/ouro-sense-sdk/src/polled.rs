@@ -23,6 +23,7 @@ impl PolledStream {
 /// Waits, for as long as the stream's read timeout, until it has something to read: `true` for
 /// data, `false` for its end. It takes nothing. "Nothing yet" is `WouldBlock` or `TimedOut`,
 /// and on Windows so is a stream whose own receiving half this process has shut down.
+/// `Interrupted` is passed to the caller, not turned into an end of stream.
 pub fn wait(stream: &TcpStream) -> Result<bool> {
     #[cfg(windows)]
     until_ready(stream)?;
@@ -54,7 +55,14 @@ impl Read for PolledStream {
 
 impl Write for PolledStream {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        self.0.write(buf)
+        // WebSocket writers retain buffered frames on an error, but their callers may
+        // disconnect. Retry an interrupted syscall here, before it looks like a lost link.
+        loop {
+            match self.0.write(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
     }
 
     fn flush(&mut self) -> Result<()> {

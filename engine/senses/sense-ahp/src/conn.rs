@@ -154,11 +154,13 @@ pub(crate) fn serve(stream: TcpStream, hub: &Hub) {
     hub.disconnect(conn_id);
 }
 
-/// The socket could not take or give data within its timeout; try again on the next pass.
+/// A timeout or interruption is not a disconnect; try again on the next pass.
 fn would_block(e: &Error) -> bool {
     matches!(e, Error::Io(io) if matches!(
         io.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
     ))
 }
 
@@ -168,4 +170,30 @@ pub(crate) fn loopback_headers(host: Option<&HeaderValue>, origin: Option<&Heade
     let host_ok = host.is_none_or(|h| h.to_str().is_ok_and(is_loopback_host));
     let origin_ok = origin.is_none_or(|o| o.to_str().is_ok_and(origin_is_loopback));
     host_ok && origin_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn interrupted_reads_are_not_closed_connections() {
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+            ErrorKind::Interrupted,
+        ] {
+            assert!(would_block(&Error::Io(kind.into())));
+        }
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+        ] {
+            assert!(!would_block(&Error::Io(kind.into())));
+        }
+        assert!(!would_block(&Error::ConnectionClosed));
+        assert!(!would_block(&Error::AlreadyClosed));
+    }
 }

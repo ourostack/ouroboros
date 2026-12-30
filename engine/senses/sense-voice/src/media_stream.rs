@@ -206,10 +206,38 @@ fn drain(ws: &mut WebSocket<PolledStream>, outbox: &Receiver<Value>) -> bool {
     !wrote || ws.flush().is_ok()
 }
 
-/// The socket had nothing to give within its timeout.
+/// The read timed out or was interrupted; neither means the socket closed.
 pub(crate) fn would_block(e: &Error) -> bool {
     matches!(e, Error::Io(io) if matches!(
         io.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn interrupted_reads_are_not_closed_connections() {
+        for kind in [
+            ErrorKind::WouldBlock,
+            ErrorKind::TimedOut,
+            ErrorKind::Interrupted,
+        ] {
+            assert!(would_block(&Error::Io(kind.into())));
+        }
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::BrokenPipe,
+        ] {
+            assert!(!would_block(&Error::Io(kind.into())));
+        }
+        assert!(!would_block(&Error::ConnectionClosed));
+        assert!(!would_block(&Error::AlreadyClosed));
+    }
 }

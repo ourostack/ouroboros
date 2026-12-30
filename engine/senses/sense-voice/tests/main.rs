@@ -6,3 +6,7 @@ mod media_actuator;
 mod media_plane;
 mod support;
 mod voice_sense;
+
+#[cfg(target_os = "linux")]
+#[path = "../../../test-support/paused_process.rs"]
+mod paused_process;
