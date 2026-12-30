@@ -1342,6 +1342,20 @@ fn http_list_changed_refreshes_tools_before_the_next_call() {
 }
 
 #[test]
+fn http_internal_call_does_not_bypass_a_new_approval_requirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(None, false, true, false);
+    let mcp = http_mcp_tools(dir.path(), &server);
+    assert!(!call(&mcp, "mcp__guarded__ping", json!({}), false).is_error);
+    let refused = mcp
+        .call("guarded", "do_thing", json!({"id": "a"}))
+        .unwrap()
+        .unwrap_err();
+    assert!(refused.contains("needs approval"), "{refused}");
+    assert_eq!(server.executed(), ["ping"]);
+}
+
+#[test]
 fn http_refresh_failure_requires_approval_and_never_runs_the_stale_tool() {
     let dir = tempfile::tempdir().unwrap();
     let server = MockHttpServer::start(None, false, true, true);

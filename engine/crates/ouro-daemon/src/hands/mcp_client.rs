@@ -3001,8 +3001,7 @@ impl McpClientTools {
                 session_id: String::new(),
                 trust: Trust::Family,
                 approved: false,
-                // Ouro's own code chose this call, so there is nobody to ask.
-                granted: true,
+                granted: false,
                 subagent_depth: 0,
                 action_key: None,
             },
