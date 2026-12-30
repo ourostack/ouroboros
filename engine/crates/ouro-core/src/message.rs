@@ -165,12 +165,52 @@ pub(crate) fn tail(text: &str) -> String {
 }
 
 /// What the agent is told about a call the output token limit cut, or `None` for a whole call.
+///
+/// A provider may hold each argument back until it is complete, as Claude's API does, so one cut
+/// inside a long file can arrive with none of it. What arrived then says nothing about how much was
+/// written, and half its size is no advice.
 pub fn cut_off_call(input: &Value) -> Option<String> {
     let got = input.as_str()?;
-    let (sent, end) = (got.chars().count(), tail(got));
+    let end = tail(got);
+    let (arrived, size) = if got.trim().trim_start_matches('{').trim().is_empty() {
+        (
+            "None of them arrived, so how much you had written isn't known.".to_string(),
+            "smaller parts",
+        )
+    } else if ends_in_a_string(got) {
+        (
+            format!(
+                "They were cut at {} characters, ending `{end}`.",
+                got.chars().count()
+            ),
+            "parts of half that size or less",
+        )
+    } else {
+        (
+            format!(
+                "What arrived ends `{end}`, before the next value, so how much you had written isn't known."
+            ),
+            "smaller parts",
+        )
+    };
     Some(format!(
-        "not run: your step reached its output token limit before this call's arguments were complete, so nothing was run or changed. They were cut at {sent} characters, ending `{end}`. Send it again in parts of half that size or less, one part per step: for a long file, write only its start now, then add each next part with append_file. Thinking, text and every call in a step share the one limit."
+        "not run: your step reached its output token limit before this call's arguments were complete, so nothing was run or changed. {arrived} Send it again in {size}, one part per step: for a long file, write only its start now, then add each next part with append_file. Thinking, text and every call in a step share the one limit."
     ))
+}
+
+/// Whether cut JSON stops inside a string, which is where a long argument is cut when a provider
+/// sends arguments as they are written.
+fn ends_in_a_string(json: &str) -> bool {
+    let (mut inside, mut escaped) = (false, false);
+    for c in json.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if inside => escaped = true,
+            '"' => inside = !inside,
+            _ => {}
+        }
+    }
+    inside
 }
 
 /// What a provider is sent as the result of a stored tool call that never got one (a call

@@ -5,8 +5,8 @@ use crate::catalog;
 use crate::sse::{SseEvent, SseParser};
 use crate::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError, find_header};
 use ouro_core::exec::{
-    Alive, AliveWhile, CancelToken, Clock, Effort, ModelError, ModelEvent, ModelRequest,
-    ModelStream, SystemClock, ThinkingConfig, Usage,
+    Alive, AliveWhile, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelEvent,
+    ModelRequest, ModelStream, SystemClock, ThinkingConfig, Usage,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -420,6 +420,10 @@ pub fn map_http_error_at(
         }
         m
     };
+    // OpenAI's answer to one request over a whole minute's allowance: no wait makes it fit.
+    if status == 429 && lower.contains(ONE_REQUEST_TOO_LARGE) {
+        return ModelError::QuotaExhausted(format!("HTTP {status}: {message}"));
+    }
     if status < 500 && (status == 402 || QUOTA_HINTS.iter().any(|h| lower.contains(h))) {
         return ModelError::QuotaExhausted(with_retry(format!("HTTP {status}: {message}")));
     }
@@ -452,6 +456,49 @@ pub fn map_transport_error(e: TransportError) -> ModelError {
         TransportError::Connect(_) => ModelError::Unreachable(e.to_string()),
         _ => ModelError::Unavailable(e.to_string()),
     }
+}
+
+/// "Request too large ... The input or output tokens must be reduced in order to run successfully."
+const ONE_REQUEST_TOO_LARGE: &str = "output tokens must be reduced";
+
+/// How providers name the output limit when they refuse a request over it: too much beside the
+/// prompt for the window (Anthropic, OpenAI), more than the model can write, or more than the
+/// account's credit (OpenRouter) or allowance a minute (OpenAI) covers.
+const OUTPUT_LIMIT_HINTS: [&str; 5] = [
+    ONE_REQUEST_TOO_LARGE,
+    "max_tokens",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "in the completion",
+];
+
+/// Asks with all the output the model can write and, if the provider refuses over that, once more
+/// with the default limit, so a longer limit never costs a turn that the default had room for.
+/// A limit the lane set is sent as it is, once.
+pub(crate) fn ask_with_room<T>(
+    request: &ModelRequest,
+    discovered: Option<u32>,
+    ask: impl Fn(&ModelRequest) -> Result<T, ModelError>,
+) -> Result<T, ModelError> {
+    let refused = match ask(request) {
+        Err(error) if request.max_tokens.is_none() => error,
+        done => return done,
+    };
+    let why = match &refused {
+        ModelError::ContextOverflow(why)
+        | ModelError::InvalidRequest(why)
+        | ModelError::QuotaExhausted(why) => why.to_ascii_lowercase(),
+        _ => return Err(refused),
+    };
+    if !OUTPUT_LIMIT_HINTS.iter().any(|hint| why.contains(hint))
+        || catalog::output_limit(request, discovered) <= DEFAULT_MAX_TOKENS
+    {
+        return Err(refused);
+    }
+    ask(&ModelRequest {
+        max_tokens: Some(DEFAULT_MAX_TOKENS),
+        ..request.clone()
+    })
 }
 
 /// Sends and returns the (unread) response for 2xx; maps everything else to an error.

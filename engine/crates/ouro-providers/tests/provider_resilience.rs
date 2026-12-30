@@ -1834,7 +1834,8 @@ fn anthropic_thinking_takes_the_shape_each_model_accepts() {
     // Adaptive asked of a 4.7 model adds no effort of its own.
     assert_eq!(effort(&with("claude-opus-4-7", None, ADAPTIVE)), None);
 
-    // Before 4.6 only `budget_tokens`: adaptive becomes half of max_tokens, budgets clamp to
+    // Before 4.6 only `budget_tokens`: adaptive becomes half of a limit the lane set, else half of
+    // the default one however much more the model can write. Budgets clamp to
     // [1024, max_tokens - 1], and no room for 1024 leaves thinking off.
     // (Claude 3.x caps max_tokens at 8192, so half of it is 4096.)
     for (model, half) in [
@@ -1855,13 +1856,19 @@ fn anthropic_thinking_takes_the_shape_each_model_accepts() {
     );
     assert_eq!(
         thinking(&with("claude-sonnet-4-5", None, budget(100_000))),
-        Some(json!({"type":"enabled","budget_tokens":16_383}))
+        Some(json!({"type":"enabled","budget_tokens":63_999}))
+    );
+    let mut set = with("claude-sonnet-4-5", None, ADAPTIVE);
+    set.max_tokens = Some(40_000);
+    assert_eq!(
+        thinking(&set),
+        Some(json!({"type":"enabled","budget_tokens":20_000}))
     );
     let mut tight = with("claude-haiku-4-5", None, ADAPTIVE);
-    tight.max_tokens = 1_024;
+    tight.max_tokens = Some(1_024);
     assert_eq!(thinking(&tight), None);
     let mut roomy = with("claude-haiku-4-5", None, Some((false, None)));
-    roomy.max_tokens = 1_025;
+    roomy.max_tokens = Some(1_025);
     assert_eq!(
         thinking(&roomy),
         Some(json!({"type":"enabled","budget_tokens":1_024}))

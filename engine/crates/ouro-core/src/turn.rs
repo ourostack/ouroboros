@@ -8,9 +8,9 @@
 
 use crate::breaker::{BreakReason, LoopBreaker};
 use crate::exec::{
-    Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest,
-    Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome,
-    Trust, Usage, collect_response, collect_response_streaming, offered_tools, random_hex,
+    Alive, CancelToken, Clock, Effort, ModelError, ModelExecutor, ModelRequest, Rng, StopReason,
+    SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust, Usage,
+    collect_response, collect_response_streaming, offered_tools, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
@@ -77,7 +77,8 @@ pub struct TurnConfig {
     pub lane: String,
     pub model: String,
     pub system: Vec<SystemBlock>,
-    pub max_tokens: u32,
+    /// See [`ModelRequest::max_tokens`].
+    pub max_tokens: Option<u32>,
     pub thinking: Option<ThinkingConfig>,
     pub effort: Option<Effort>,
     pub trust: Trust,
@@ -148,7 +149,7 @@ impl TurnConfig {
             lane: lane.into(),
             model: model.into(),
             system: Vec::new(),
-            max_tokens: DEFAULT_MAX_TOKENS,
+            max_tokens: None,
             thinking: None,
             effort: None,
             trust: Trust::Friend,
