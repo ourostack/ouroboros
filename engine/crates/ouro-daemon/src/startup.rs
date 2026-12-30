@@ -16,6 +16,7 @@ pub(crate) struct Preparation<'a> {
     since: Instant,
     elapsed: BTreeMap<&'static str, u64>,
     finished: bool,
+    discarded: bool,
 }
 
 impl<'a> Preparation<'a> {
@@ -31,6 +32,7 @@ impl<'a> Preparation<'a> {
             since: now,
             elapsed: BTreeMap::new(),
             finished: false,
+            discarded: false,
         }
     }
 
@@ -45,10 +47,17 @@ impl<'a> Preparation<'a> {
     pub(crate) fn finish(mut self) {
         self.finished = true;
     }
+
+    pub(crate) fn discard(mut self) {
+        self.discarded = true;
+    }
 }
 
 impl Drop for Preparation<'_> {
     fn drop(&mut self) {
+        if self.discarded {
+            return;
+        }
         self.next(self.phase);
         self.daemon.sink.emit(
             TelemetryEvent::new(

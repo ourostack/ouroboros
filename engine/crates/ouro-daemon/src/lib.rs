@@ -6806,9 +6806,11 @@ impl Daemon {
         preparation.next(Phase::SessionAdmission);
         let session_lock = self.session_lock(&req.session);
         let Ok(guard) = session_lock.try_lock() else {
+            preparation.discard();
             return Ok(None);
         };
         if self.is_session_in_doubt(&req.session) {
+            preparation.discard();
             return Ok(None);
         }
         self.adopt_turn_executor(req.lane, &model);
