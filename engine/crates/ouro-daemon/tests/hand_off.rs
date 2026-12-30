@@ -6,8 +6,7 @@ use crate::lanes_reminders_checkpoints::{
 };
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
 use ouro_core::{
-    Clock, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    Role, StopReason, Trust,
+    Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor, ModelRequest, Role, Trust,
 };
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
@@ -549,6 +548,8 @@ fn a_job_that_waits_for_its_watch_ends_its_turn_and_goes_on_when_it_fires() {
 #[cfg(unix)]
 #[test]
 fn the_first_news_of_several_waits_reaches_the_job_while_the_others_still_run() {
+    use ouro_core::{ModelEvent, StopReason};
+
     let dir = tempfile::tempdir().unwrap();
     let mut commands = vec!["sleep 590".to_string(); 3];
     commands.insert(0, until_go(dir.path(), "echo CI green"));
