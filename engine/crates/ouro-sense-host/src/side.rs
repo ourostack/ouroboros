@@ -637,6 +637,39 @@ impl Host {
         })
     }
 
+    /// What side turns wrote in the chat `ck` about the message `job` answers, for a turn that goes
+    /// on after it failed, and whether any of it is known to have arrived. `None` when nothing went
+    /// out.
+    pub(super) fn told_beside(&self, ck: &str, job: &Job) -> Option<(bool, String)> {
+        let message = ouro_arc::answers(&job.key);
+        let message = message.strip_prefix(BACK).unwrap_or(message);
+        let to = ReplyTo {
+            sense: job.sense_id.clone(),
+            conversation_id: job.params.conversation_id.clone(),
+            message_id: None,
+            in_reply_to: None,
+        };
+        let (mut arrived, mut told) = (false, Vec::new());
+        for key in [message.to_string(), back_key(message)] {
+            for side in self.inner.store.answered_beside(&key).unwrap_or_default() {
+                // Its last words go out under its own key, and what it sent with a tool doesn't.
+                if let Some(wrote) = self.side_wrote(&side) {
+                    let sent = self.inner.store.get_side_effect(&side).ok().flatten();
+                    let receipt = sent.and_then(|sent| sent.receipt).unwrap_or_default();
+                    let at = receipt["delivered_at"].as_u64();
+                    arrived |= at.is_some_and(|at| at != ouro_sense_sdk::DELIVERY_UNCONFIRMED);
+                    told.push(wrote);
+                } else if (self.inner.runner.already_sent(&session(ck), &side, &to))
+                    .unwrap_or(false)
+                {
+                    // Whether that one was confirmed isn't known here.
+                    told.push("It wrote to them with `send_message`.".into());
+                }
+            }
+        }
+        (!told.is_empty()).then(|| (arrived, told.join(" ")))
+    }
+
     /// What a turn is told of a message of `p`'s chat that the side turn `key` took.
     pub(super) fn handed_back(&self, p: &InboundParams, key: &str) -> String {
         let side = session(&conv_key(&p.transport, &p.conversation_id));
