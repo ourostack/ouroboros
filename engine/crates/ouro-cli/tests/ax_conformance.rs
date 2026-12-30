@@ -750,7 +750,8 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
         &["obligations", "--limit", "100"],
         &["cofee", "--bundle", b],
         &["memory", "teapot"],
-        &["help", "sessions"],
+        &["help", "teapot"],
+        &["teapot", "--help", "--bundle", b],
         // About another agent, or every agent, so not counted here.
         &["senses", "--agnt", "bob"],
         &["doctor", "--all", "--bogus"],
@@ -787,7 +788,7 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
         ("sessions", 1),
         ("obligations", 2),
         ("unknown-command", 2),
-        ("help", 1),
+        ("help", 2),
     ] {
         let used = row(name).unwrap();
         assert_eq!(used["calls"], times, "{used}");
