@@ -1,1 +1,0 @@
-Release the iMessage reader's update lock when its owner finishes, even if a starting program still holds a copy of the file, so an interrupted update can be retried immediately. Apply the same explicit release to history publishing and retention, first-backup checks, and friction recording and filing without weakening their serialization.
