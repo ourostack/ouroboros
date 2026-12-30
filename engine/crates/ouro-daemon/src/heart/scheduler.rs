@@ -2388,7 +2388,7 @@ impl HabitRunner for LiveHabitRunner {
             crate::push_line(&mut evidence, &self.redactor.redact(&text));
         }
         let instructions = crate::instructions_for(&self.instructions, trust);
-        let instructions = crate::with_skills(instructions, &version.extensions.skills);
+        let instructions = crate::with_skills(&instructions, &version.extensions.skills);
         let prompt_input = ouro_mind::PromptInput::new(
             bundle,
             &instructions,

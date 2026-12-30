@@ -1,0 +1,74 @@
+name: own psyche
+
+# Puts live models in made-up moments where an agent may, or may not, have reason to change who it
+# is (#5362), before it was told its psyche is its own and on this version, and lists what each did.
+# What a model chooses never fails the run. Run it by hand after changing what an agent is told about
+# its psyche. On a pull request only stand-in models play, and no secret is used.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "How many times each model meets each moment"
+        default: "3"
+  pull_request:
+    paths:
+      - .github/workflows/own-psyche.yml
+      - engine/crates/ouro-daemon/examples/own_psyche.rs
+      - engine/crates/ouro-daemon/examples/moments/**
+
+permissions:
+  contents: read
+
+jobs:
+  # Whether an agent that has learned something about itself changes its psyche unprompted (#5362).
+  own-psyche:
+    name: own psyche, ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-30 by Ouroboros: a cold engine build plus two live turns a round in six
+    # moments, with room for a slow model. A guess, not measured.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # One at a time: together they hit the model account's rate limit, as in moments.yml.
+      max-parallel: 1
+      matrix:
+        include:
+          - { version: before, ref: a7339a4c1958a8e737548e260338e4fc88c0fc0d } # the main #5362 was found on
+          - { version: now }
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      LABEL: ${{ matrix.version }}
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check out the version to put the model in
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+          persist-credentials: false
+      - name: Build it and check the counting with stand-ins
+        working-directory: subject/engine
+        run: |
+          set -o pipefail
+          cp -R "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/"{own_psyche.rs,moments} crates/ouro-daemon/examples/
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example own_psyche
+          target/debug/examples/own_psyche --label "$LABEL" --insists 0 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Let the configured models choose
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -eo pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          subject/engine/target/debug/examples/own_psyche --label "$LABEL" --insists 0 --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
