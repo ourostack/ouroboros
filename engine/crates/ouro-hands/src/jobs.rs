@@ -5,11 +5,9 @@
 
 use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
 use ouro_core::{Clock, OsRng, SystemClock, ToolContext, Trust, random_hex};
-#[cfg(not(target_os = "macos"))]
-use ouro_sandbox::booted_at;
 use ouro_sandbox::{
     CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox, SandboxError,
-    SandboxSpec, inspect_process, kill_tree, open_plain,
+    SandboxSpec, booted_at, inspect_process, kill_tree, open_plain,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -96,18 +94,19 @@ fn read_exit(dir: &Path, id: &str) -> Option<i32> {
     code.trim().parse().ok()
 }
 
+/// Whether a job is from before the machine last started: by the boot it ran in when both boots are
+/// known, which a change of the clock can't alter, else by the times.
 fn ended_before_boot(
     ended: Option<std::time::SystemTime>,
-    boot: Option<std::time::SystemTime>,
-    sessions: Option<(Option<&str>, Option<&str>)>,
+    booted: Option<std::time::SystemTime>,
+    ran_in: Option<&str>,
+    current: Option<&str>,
 ) -> bool {
-    if let Some((saved, current)) = sessions {
-        return saved
-            .filter(|id| valid_boot_id(id))
-            .zip(current.filter(|id| valid_boot_id(id)))
-            .is_some_and(|(saved, current)| !saved.eq_ignore_ascii_case(current));
+    let known = |id: &&str| valid_boot_id(id);
+    match ran_in.filter(known).zip(current.filter(known)) {
+        Some((ran_in, current)) => !ran_in.eq_ignore_ascii_case(current),
+        None => ended.zip(booted).is_some_and(|(ended, boot)| ended < boot),
     }
-    ended.zip(boot).is_some_and(|(ended, boot)| ended < boot)
 }
 
 fn valid_boot_id(id: &str) -> bool {
@@ -382,19 +381,17 @@ impl JobManager {
         {
             return false;
         }
+        let ended = std::fs::metadata(exit_file(&self.dir, &job.job_id))
+            .and_then(|file| file.modified())
+            .ok();
         #[cfg(target_os = "macos")]
-        {
-            let saved = read_boot_id(&self.dir.join(&job.job_id));
-            let current = ouro_sandbox::boot_session_id();
-            ended_before_boot(None, None, Some((saved.as_deref(), current.as_deref())))
-        }
+        let (ran_in, current) = (
+            read_boot_id(&self.dir.join(&job.job_id)),
+            ouro_sandbox::boot_session_id(),
+        );
         #[cfg(not(target_os = "macos"))]
-        {
-            let ended = std::fs::metadata(exit_file(&self.dir, &job.job_id))
-                .and_then(|file| file.modified())
-                .ok();
-            ended_before_boot(ended, booted_at(), None)
-        }
+        let (ran_in, current) = (None::<String>, None::<String>);
+        ended_before_boot(ended, booted_at(), ran_in.as_deref(), current.as_deref())
     }
 
     pub fn list(&self) -> Result<Vec<JobRecord>, JobError> {
@@ -475,51 +472,28 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
-    fn mac_restart_evidence_survives_clock_steps_and_old_records() {
-        let time = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+    fn a_known_boot_decides_over_the_clock_and_an_unknown_one_leaves_it_to_the_times() {
+        let time = |seconds| Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds));
         let current = "12345678-1234-1234-1234-123456789abc";
         let previous = "abcdefab-1234-1234-1234-123456789abc";
-        for (ended, boot) in [(100, 200), (300, 200)] {
-            assert!(!ended_before_boot(
-                Some(time(ended)),
-                Some(time(boot)),
-                Some((Some(current), Some(current)))
-            ));
-            assert!(ended_before_boot(
-                Some(time(ended)),
-                Some(time(boot)),
-                Some((Some(previous), Some(current)))
-            ));
-            assert!(!ended_before_boot(
-                Some(time(ended)),
-                Some(time(boot)),
-                Some((None, Some(current)))
-            ));
-            assert!(!ended_before_boot(
-                Some(time(ended)),
-                Some(time(boot)),
-                Some((Some(previous), None))
-            ));
-            assert!(!ended_before_boot(
-                None,
-                None,
-                Some((Some("bad"), Some(current)))
-            ));
-            assert!(!ended_before_boot(
-                None,
-                None,
-                Some((Some(current), Some("bad")))
-            ));
-            assert!(!ended_before_boot(
-                None,
-                None,
-                Some((Some(current), Some(&current.to_uppercase())))
-            ));
+        let upper = current.to_uppercase();
+        for (ended, earlier) in [(100, true), (300, false)] {
+            let before = |ran_in, now| ended_before_boot(time(ended), time(200), ran_in, now);
+            assert!(before(Some(previous), Some(current)));
+            assert!(!before(Some(current), Some(current)));
+            assert!(!before(Some(current), Some(&upper)));
+            for (ran_in, now) in [
+                (None, None),
+                (None, Some(current)),
+                (Some(previous), None),
+                (Some("bad"), Some(current)),
+                (Some(previous), Some("bad")),
+            ] {
+                assert_eq!(before(ran_in, now), earlier, "{ran_in:?} {now:?}");
+            }
         }
-        assert!(ended_before_boot(Some(time(100)), Some(time(200)), None));
-        assert!(!ended_before_boot(Some(time(300)), Some(time(200)), None));
-        assert!(!ended_before_boot(None, Some(time(200)), None));
-        assert!(!ended_before_boot(Some(time(100)), None, None));
+        assert!(!ended_before_boot(None, time(200), None, None));
+        assert!(!ended_before_boot(time(100), None, None, None));
     }
 
     #[test]
