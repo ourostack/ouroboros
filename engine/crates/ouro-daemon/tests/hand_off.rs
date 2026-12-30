@@ -312,7 +312,10 @@ fn waiter(tool: &'static str, input: Value, news: &'static str) -> Arc<ScriptedM
 #[cfg(unix)]
 fn until_go(dir: &Path, then: &str) -> String {
     let go = dir.join("go");
-    format!("while [ ! -f '{}' ]; do sleep 0.1; done; {then}", go.display())
+    format!(
+        "while [ ! -f '{}' ]; do sleep 0.1; done; {then}",
+        go.display()
+    )
 }
 
 #[cfg(unix)]
@@ -322,7 +325,11 @@ impl World {
         self.settle();
         for _ in 0..2 {
             assert_eq!(self.status(id), TASK_WATCHING);
-            assert_eq!(self.sent(), Vec::<String>::new(), "it is neither over nor quiet");
+            assert_eq!(
+                self.sent(),
+                Vec::<String>::new(),
+                "it is neither over nor quiet"
+            );
             self.clock.advance(minutes * MINUTE);
             self.settle();
         }
@@ -415,9 +422,10 @@ fn a_friends_job_waits_for_its_one_time_task_too() {
     w.clock.advance(61 * MINUTE);
     w.settle();
     let requests = w.model.requests();
-    let resumed = requests.iter().map(newest_prompt).find(|p| {
-        p.contains("This job was handed to you") && p.contains("Look at the checks.")
-    });
+    let resumed = requests
+        .iter()
+        .map(newest_prompt)
+        .find(|p| p.contains("This job was handed to you") && p.contains("Look at the checks."));
     assert!(resumed.is_some(), "it goes on in the job");
 }
 
@@ -432,6 +440,63 @@ fn a_job_with_a_task_that_repeats_is_over_when_its_turn_ends() {
     assert_eq!(sent.len(), 1, "{sent:#?}");
     assert!(sent[0].contains("Waiting for CI."), "{sent:#?}");
     assert_eq!(w.status(&id), "completed");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_whose_watch_is_cancelled_while_it_waits_is_over() {
+    let watch = json!({"command": "sleep 60", "wake_on": "exit"});
+    let w = world(waiter("shell", watch, "nothing says this"));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    assert_eq!(w.status(&id), TASK_WATCHING);
+    let tasks = w.arc().list_scheduled_tasks().unwrap();
+    let watch = tasks.iter().find(|t| t.id.starts_with("watch-")).unwrap();
+    let (text, is_error) = w.tool(
+        Trust::Family,
+        "cancel_scheduled_task",
+        &json!({"id": watch.id}),
+    );
+    assert!(!is_error, "{text}");
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("Waiting for CI."), "{sent:#?}");
+    assert_eq!(w.status(&id), "completed");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_still_at_work_reads_at_its_next_step_that_its_task_is_due() {
+    const WOKE: &str = "what this job waited for woke it";
+    let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>)>::new());
+    let seen = Arc::clone(&running);
+    let w = world(model(move |_, request| {
+        Ok(
+            if request.messages.iter().any(|m| m.text().contains(WOKE)) {
+                say("Merged.")
+            } else if !has_result(request) {
+                let task = json!({"title": "Check CI", "prompt": "Look.", "in_minutes": 1});
+                call("set", "schedule_task", task)
+            } else {
+                // It comes due while this turn goes on.
+                let (daemon, clock) = seen.get().unwrap();
+                clock.advance(2 * MINUTE);
+                let idle = model(|_, _| Ok(say("A turn of its own.")));
+                let config = SchedulerConfig::default();
+                BackgroundScheduler::new(Arc::clone(daemon), idle, config).tick();
+                call("on", "shell", json!({"command": "true"}))
+            },
+        )
+    }));
+    let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock)));
+    w.hand_off(&comparison());
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("Merged."), "{sent:#?}");
+    // Three steps of the job and two of the turn that tells of it: none for a turn of the task's.
+    assert_eq!(w.model.requests().len(), 5);
 }
 
 /// Runs a job whose one step makes `limits.len()` shell calls with those time limits, and looks at

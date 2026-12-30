@@ -1419,6 +1419,51 @@ impl BackgroundScheduler {
         let target = reminder_target(&claimed.task)
             .map(|(sense, conv)| (sense.to_string(), conv.to_string()));
         let monitor = crate::heart::monitors::of(arc, &claimed.task.id);
+        // A job's own watch or one-time task starts no turn of its own: the job goes on with it.
+        let words = match &monitor {
+            Some(m) => m.wake.as_ref().map(|wake| {
+                let said = crate::heart::monitors::wake_lines(m, wake, &claimed.task.id);
+                format!("{said}{}", claimed.task.prompt.trim())
+            }),
+            None => Some(format!(
+                "Your one-time task `{}`, {}, is due:\n{}",
+                claimed.task.id, claimed.task.title, claimed.task.prompt
+            )),
+        };
+        let woke = words.map_or(Ok(false), |words| {
+            hand_off::woke(arc, &claimed.task, &self.daemon.redactor().redact(&words))
+        });
+        match woke {
+            Ok(true) => {
+                let receipt = HabitReceipt::new(
+                    format!(
+                        "rcpt-{}-{now_ms}-{}",
+                        claimed.task.id,
+                        random_hex(&OsRng, 4)
+                    ),
+                    claimed.task.id.clone(),
+                    "scheduled_task",
+                    now_ms,
+                    "completed",
+                    0,
+                    "Given to the handed-off job that waits for it.",
+                    false,
+                );
+                let key = occurrence_key(arc, &run_session, occurrence_ms);
+                if let Err(e) = arc.record_scheduled_receipt(&key, &receipt) {
+                    report.errors.push(e.to_string());
+                }
+                let (id, claim) = (&claimed.task.id, &claimed.claim_token);
+                if let Err(e) = arc.complete_scheduled_task(id, claim, "completed") {
+                    report.errors.push(e.to_string());
+                }
+                self.daemon.mark_snapshots_dirty();
+                report.tasks_ran.push(claimed.task.id);
+                return true;
+            }
+            Ok(false) => {}
+            Err(e) => report.errors.push(e),
+        }
         // Each wake of a monitor is delivered afresh: only its own runs count as attempts.
         let wake_ms = monitor
             .as_ref()
