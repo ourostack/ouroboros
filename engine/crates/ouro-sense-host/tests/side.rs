@@ -287,9 +287,13 @@ fn no_side_strand_while_the_model_is_out() {
     out.wait_reached(1);
     chat.pass(120);
     assert!(chat.asked().is_empty());
+    // Status says so too, or doctor would call it at work.
+    let waits = || chat.rig.host.active_turns_snapshot()[0].waits;
+    assert!(waits());
     // It is back, and the busy turn gets ten seconds to say something itself.
     out.release();
     gate.wait_reached(1);
+    assert!(!waits());
     chat.pass(9);
     assert!(chat.asked().is_empty());
     chat.pass(1);
@@ -1169,6 +1173,14 @@ fn a_promise_the_busy_turn_never_gets_to_is_followed_up() {
     }
     let all = ["On it.", "side: 1", "side: 2", "side: 3", "side: 4"];
     assert_eq!(chat.rec.texts(), all);
+    // Doctor finds what side turns said by these keys (`sense_checks`): the first is on hers, each
+    // later one on hers as it came back.
+    let sent = chat.rec.outbound.lock().unwrap().clone();
+    let keys: Vec<&str> = sent[1..].iter().map(|s| &*s.idempotency_key).collect();
+    let hers = keys[0].strip_prefix("side:").unwrap();
+    for key in &keys[1..] {
+        assert!(key.starts_with(&format!("side:back:{hers}@")), "{keys:?}");
+    }
     chat.end(&gate);
 }
 
