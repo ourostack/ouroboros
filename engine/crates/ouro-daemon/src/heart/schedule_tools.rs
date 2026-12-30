@@ -423,6 +423,7 @@ impl ScheduleTools {
             created_at_ms: Some(now_ms),
             trust: Some(ctx.trust.as_str().into()),
             machine_id: self.store.machine(),
+            peer_warnings: Default::default(),
         };
 
         let source = self

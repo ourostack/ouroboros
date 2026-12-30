@@ -17,6 +17,7 @@ use ouro_daemon::heart::copies::{
     AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
     report_at, turn_of,
 };
+use ouro_daemon::senses::peers;
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
     TurnRequest, build_sense_host, ensure_sense_token,
@@ -572,6 +573,314 @@ impl Copy {
 
 fn total(copies: &[&Copy], what: &str) -> usize {
     copies.iter().map(|c| c.asked(what)).sum()
+}
+
+fn check_peer(copy: &Copy, areas: &[&str]) {
+    let dir = copy.daemon.bundle().root().join("state/senses/a2a");
+    std::fs::create_dir_all(&dir).unwrap();
+    let peer = json!({"name":"A Friendly Alias", "did":"did:example:other", "url":"http://box"});
+    std::fs::write(dir.join("peers.json"), json!([peer]).to_string()).unwrap();
+    let card = json!({"name":"other", "metadata":{"ouro":{"machine":"box"}}});
+    let lines = areas
+        .iter()
+        .map(|area| json!({"area":area, "ok":false, "says":"down for 3 h", "problem":"offline"}));
+    peers::check(
+        &copy.daemon,
+        &|_| Ok(card.clone()),
+        &|_, _| None,
+        &|_| Some(String::new()),
+        &|_| false,
+        &|_, _| Ok(lines.clone().collect()),
+    )
+    .unwrap();
+}
+
+/// The fleet doctor writes before posting. A completed journal row alone does not prove success.
+fn fleet_warning(copy: &Copy, at: u64) -> TurnRequest {
+    let key = format!("doctor:{at}");
+    let said = json!({"other mail: offline": {
+        "says":"other mail: down for 12 min", "at_ms":at, "probe":true, "peer_turn":key
+    }});
+    std::fs::write(
+        peers::doctor_said(copy.daemon.bundle().root()),
+        said.to_string(),
+    )
+    .unwrap();
+    let mut request = TurnRequest::new("mcp:local:doctor", "other mail: down for 12 min");
+    request.transport = Some("mcp".into());
+    request.inbound_key = Some(key);
+    request
+}
+
+#[test]
+fn peer_warning_from_fleet_counts_only_the_finished_turn_in_a_readable_note() {
+    for (outcome, readable, wakes) in [
+        ("completed", true, 0),
+        ("cut off", true, 1),
+        ("cancelled", true, 1),
+        ("completed", false, 1),
+    ] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let req = fleet_warning(&a, T0);
+        if outcome == "completed" {
+            let result = a.daemon.run_turn(&req, &SyntheticModel).unwrap();
+            assert_eq!(result.status, "completed");
+        } else {
+            let key = req.inbound_key.as_deref().unwrap();
+            let event = ouro_arc::InboundEvent {
+                transport: "mcp",
+                idempotency_key: key,
+                payload: &json!({"session":"mcp:local:doctor"}),
+            };
+            a.store.record_inbound(&event, T0).unwrap();
+            a.store.begin_turn(key, 3, T0).unwrap();
+            if outcome == "cancelled" {
+                a.store.complete_turn(key).unwrap();
+            } else {
+                a.store.recover_incomplete(3).unwrap();
+            }
+        }
+        a.copies.beat();
+        w.clock.advance(MINUTE);
+        b.copies.beat();
+        if !readable {
+            // Lose the note after reading it once. A cached success must not mask that.
+            std::fs::write(
+                w.root("studio").join("state/copies.key"),
+                format!("{}A=", "B".repeat(42)),
+            )
+            .unwrap();
+            w.clock.advance(SECOND);
+            b.copies.beat();
+        }
+        check_peer(&b, &["mail"]);
+        let tasks = b.store.list_scheduled_tasks().unwrap();
+        assert_eq!(tasks.len(), wakes, "outcome={outcome}, readable={readable}");
+    }
+}
+
+#[test]
+fn peer_warning_queued_while_the_fleet_turn_runs_is_checked_again_before_it_starts() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let req = fleet_warning(&a, T0);
+    a.copies.beat();
+    w.clock.advance(MINUTE);
+    b.copies.beat();
+    check_peer(&b, &["mail"]);
+    assert_eq!(b.store.list_scheduled_tasks().unwrap().len(), 1);
+    a.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    w.pass(4 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "down for 3 h"), 0);
+    assert!(!b.store.list_scheduled_tasks().unwrap()[0].enabled);
+    // The scheduler retired this wake on the strength of the other copy's note.
+    // If the note goes away, there is still no completed delivery here.
+    w.clock.advance(30 * MINUTE);
+    check_peer(&b, &["mail"]);
+    let tasks = b.store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.iter().filter(|task| task.enabled).count(), 1);
+}
+
+#[test]
+fn peer_warning_seen_only_in_a_note_is_not_a_local_delivery_during_an_outage() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    a.daemon
+        .run_turn(&fleet_warning(&a, T0), &SyntheticModel)
+        .unwrap();
+    a.copies.beat();
+    w.clock.advance(MINUTE);
+    b.copies.beat();
+    check_peer(&b, &["mail"]);
+    assert!(b.store.list_scheduled_tasks().unwrap().is_empty());
+    w.clock.advance(30 * MINUTE);
+    check_peer(&b, &["mail"]);
+    assert_eq!(b.store.list_scheduled_tasks().unwrap().len(), 1);
+}
+
+#[test]
+fn peer_warning_already_covered_is_left_out_of_a_mixed_wake() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let req = fleet_warning(&a, T0);
+    check_peer(&b, &["sync", "mail"]);
+    a.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    w.pass(4 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "sync: down for 3 h"), 1);
+    assert_eq!(total(&[&a, &b], "mail: down for 3 h"), 0);
+    assert_eq!(total(&[&a, &b], "has 1 line(s) that turned red"), 1);
+    w.clock.advance(30 * MINUTE);
+    check_peer(&b, &["sync", "mail"]);
+    let pending = b
+        .store
+        .list_scheduled_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|task| task.enabled)
+        .unwrap();
+    assert!(pending.prompt.contains("mail: down"));
+    assert!(!pending.prompt.contains("sync: down"));
+}
+
+#[test]
+fn peer_warning_replay_of_a_closed_attempt_is_not_proof_of_success() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    check_peer(&a, &["mail"]);
+    let task = a.store.list_scheduled_tasks().unwrap().pop().unwrap();
+    let key = ouro_daemon::heart::copies::task_run(&task.id, T0);
+    let event = ouro_arc::InboundEvent {
+        transport: "scheduler",
+        idempotency_key: &key,
+        payload: &json!({"session":format!("scheduled:{}",task.id)}),
+    };
+    a.store.record_inbound(&event, T0).unwrap();
+    a.store.begin_turn(&key, 3, T0).unwrap();
+    a.store.complete_turn(&key).unwrap();
+    b.copies.beat();
+    w.pass(3 * MINUTE, &[&a]);
+    assert!(
+        !a.store
+            .get_scheduled_task(&task.id)
+            .unwrap()
+            .unwrap()
+            .body
+            .enabled
+    );
+    w.clock.advance(SECOND);
+    a.copies.beat();
+    b.copies.beat();
+    assert!(b.copies.others().iter().any(|other| other.quiet_ms == 0));
+    check_peer(&b, &["mail"]);
+    assert_eq!(b.store.list_scheduled_tasks().unwrap().len(), 1);
+}
+
+#[test]
+fn peer_warning_on_a_taken_over_task_needs_no_state_from_the_original_watch() {
+    for finished_here in [true, false] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        check_peer(&a, &["mail"]);
+        a.copies.beat();
+        w.clock.advance(MINUTE);
+        b.copies.beat();
+        b.copies.take_in_tasks().unwrap();
+        let task = b.store.list_scheduled_tasks().unwrap().pop().unwrap();
+        assert!(task.prompt.contains("mail: down"));
+        drop(a);
+        if finished_here {
+            let req = fleet_warning(&b, w.clock.now_ms());
+            b.daemon.run_turn(&req, &SyntheticModel).unwrap();
+        }
+        w.pass(6 * MINUTE, &[&b]);
+        assert_eq!(b.asked("mail: down for 3 h"), usize::from(!finished_here));
+        assert!(
+            !b.store
+                .get_scheduled_task(&task.id)
+                .unwrap()
+                .unwrap()
+                .body
+                .enabled
+        );
+        // Start a watcher without the original machine's local record. The taking copy
+        // publishes the warning it actually finished, whichever way it was told.
+        w.bundle("spare");
+        let c = w.start("spare");
+        w.clock.advance(SECOND);
+        b.copies.beat();
+        c.copies.beat();
+        assert!(
+            peers::heard_warnings(c.daemon.bundle().root(), w.clock.now_ms())
+                .contains_key(&peers::warning_id("other", "mail: offline"))
+        );
+    }
+}
+
+#[test]
+fn peer_warning_can_be_skipped_before_the_watch_finishes_reading_all_peers() {
+    let w = World::new();
+    let a = w.start("mini");
+    let dir = w.root("mini").join("state/senses/a2a");
+    std::fs::create_dir_all(&dir).unwrap();
+    let peers = json!([
+        {"name":"other", "did":"did:example:other", "url":"http://box"},
+        {"name":"slow", "did":"did:example:slow", "url":"http://slow"}
+    ]);
+    std::fs::write(dir.join("peers.json"), peers.to_string()).unwrap();
+    let req = fleet_warning(&a, T0);
+    let card = json!({"name":"other", "metadata":{"ouro":{"machine":"box"}}});
+    peers::check(
+        &a.daemon,
+        &|peer| {
+            if peer.name == "slow" {
+                assert_eq!(a.store.list_scheduled_tasks().unwrap().len(), 1);
+                a.daemon.run_turn(&req, &SyntheticModel).unwrap();
+                w.pass(3 * MINUTE, &[&a]);
+                assert!(!a.store.list_scheduled_tasks().unwrap()[0].enabled);
+                return Ok(Value::Null);
+            }
+            Ok(card.clone())
+        },
+        &|_, _| None,
+        &|_| Some(String::new()),
+        &|_| false,
+        &|_, _| {
+            Ok(vec![json!({
+                "area":"mail", "ok":false, "says":"down for 3 h", "problem":"offline"
+            })])
+        },
+    )
+    .unwrap();
+    assert_eq!(a.asked("mail: down for 3 h"), 0);
+}
+
+#[test]
+fn peer_warnings_share_one_reminder_per_line_and_a_green_read_ends_the_streak() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let start = w.clock.now_ms();
+    check_peer(&a, &["mail"]);
+    w.pass(MINUTE, &[&a, &b]);
+    b.copies.beat();
+    check_peer(&b, &["mail"]);
+    assert_eq!(total(&[&a, &b], "mail: down"), 1);
+    assert!(
+        !b.store
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .any(|t| t.machine_id.as_deref() == Some("studio"))
+    );
+
+    w.clock.advance(30 * MINUTE);
+    a.copies.beat();
+    b.copies.beat();
+    check_peer(&b, &["mail", "sync"]);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "sync: down"), 1);
+    assert_eq!(total(&[&a, &b], "mail: down"), 1);
+
+    w.clock.advance(start + 360 * MINUTE - w.clock.now_ms());
+    a.copies.beat();
+    b.copies.beat();
+    check_peer(&b, &["mail", "sync"]);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    check_peer(&a, &["mail", "sync"]);
+    w.pass(MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "mail: still red"), 1);
+    assert_eq!(total(&[&a, &b], "sync: still red"), 0);
+    assert_eq!(total(&[&a, &b], "sync: down"), 1);
+
+    w.clock.advance(30 * MINUTE);
+    check_peer(&a, &[]);
+    w.clock.advance(30 * MINUTE);
+    b.copies.beat();
+    a.copies.beat();
+    check_peer(&a, &["mail"]);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "mail: down"), 2);
 }
 
 #[test]

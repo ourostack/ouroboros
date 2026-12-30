@@ -165,6 +165,7 @@ impl World {
             created_at_ms: Some(at),
             trust: Some("friend".into()),
             machine_id: None,
+            peer_warnings: Default::default(),
         };
         self.store.create_scheduled_task(&task).unwrap();
     }

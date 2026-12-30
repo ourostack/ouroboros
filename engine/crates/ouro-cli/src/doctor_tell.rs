@@ -20,6 +20,7 @@
 use crate::doctor_fleet::{INFRA, Member, Owner, REPAIRED};
 use crate::doctor_report::{HABITS, LOGIN_AT_BOOT, Line, PEER_DARK};
 use crate::{ControlClient, Reached};
+use ouro_core::{OsRng, random_hex};
 use ouro_daemon::heart::copies;
 use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
@@ -123,8 +124,21 @@ fn at_login(problem: &str) -> bool {
     problem.starts_with(LOGIN_AT_BOOT)
 }
 
+// A replacement names its boot, but only the undated "retained" result clears it.
+fn login_clearance(agent: &str) -> String {
+    format!("{agent} custody: {LOGIN_AT_BOOT}")
+}
+
 fn actionable(line: &Line) -> bool {
     !peers::needs_person(line.actor.as_deref()) && !line.owner.as_ref().is_some_and(Owner::open)
+}
+
+fn reminder_due(line: &Line, at: u64, now: u64) -> bool {
+    // Checking the affected sign-ins can't change what happened at boot.
+    let once = line.area == HABITS
+        || line.ends_ms.is_some()
+        || line.problem.as_deref().is_some_and(at_login);
+    !once && actionable(line) && peers::say_again(at, now)
 }
 
 /// What is new since `told`: each red line not yet told (with its key), and each told key whose
@@ -174,13 +188,7 @@ fn to_say<'a>(
     now: u64,
 ) -> Vec<(String, &'a Member, &'a Line)> {
     let (mut red, _) = news(results, &BTreeMap::new());
-    red.retain(|(k, _, l)| {
-        // Checking the affected sign-ins can't change what happened at boot.
-        let once =
-            l.area == HABITS || l.ends_ms.is_some() || l.problem.as_deref().is_some_and(at_login);
-        at.get(k)
-            .is_none_or(|&at| !once && actionable(l) && peers::say_again(at, now))
-    });
+    red.retain(|(k, _, l)| at.get(k).is_none_or(|&at| reminder_due(l, at, now)));
     red
 }
 
@@ -262,7 +270,7 @@ pub(crate) fn tell(
     home: &Path,
     run: Run,
     again: &dyn Fn(&[Member]) -> Read,
-    send: &dyn Fn(&str) -> Result<(), String>,
+    send: &dyn Fn(&str, &str) -> Result<(), String>,
 ) -> Value {
     let own_member = match target_of(target, members) {
         Ok(m) => m,
@@ -394,6 +402,39 @@ pub(crate) fn tell(
         let mut seen = was_red.iter().filter(|(was, _)| was == *m);
         seen.any(|(_, area)| *area == l.area || no_report(m, area))
     });
+    // Only a peer's doctor is common to the copies. A local fault can need the same
+    // repair on each machine, and a failed ssh check says something about this machine.
+    let peer = |m: &Member, l: &Line| m.ssh.is_some() && m.agent != target && l.area != "doctor";
+    let warning = |m: &Member, l: &Line| {
+        let problem = peers::problem(&l.area, l.problem.as_deref(), &l.says);
+        peers::warning_id(&m.agent, &problem)
+    };
+    let mut reads = peers::FleetReads::load(&own);
+    let mut heard = peers::heard_warnings(&own, now_ms());
+    let mut local_read = true;
+    if fresh.iter().any(|(_, m, l)| peer(m, l)) {
+        let db = ouro_arc::bundle_db_path(&own);
+        local_read = ouro_arc::ArcStore::open_for_status(&db)
+            .and_then(|store| match store {
+                Some(store) => peers::include_local(&mut heard, &store, now_ms()),
+                None => Ok(()),
+            })
+            .is_ok();
+    }
+    fresh.retain(|(k, m, l)| {
+        if !peer(m, l) {
+            return true;
+        }
+        let id = warning(m, l);
+        let clear = if l.problem.as_deref().is_some_and(at_login) {
+            reads.last_clear(&m.agent, &login_clearance(&m.agent))
+        } else {
+            reads.last_clear(&m.agent, k)
+        };
+        heard
+            .get(&id)
+            .is_none_or(|&at| Some(at) <= clear || reminder_due(l, at, now))
+    });
     let restarted = run
         .booted_ms
         .filter(|&at| last_run.is_some_and(|last| at > ms(last)));
@@ -405,6 +446,7 @@ pub(crate) fn tell(
         .iter()
         .map(|(_, m, l)| format!("{} {}", m.agent, l.area))
         .collect();
+    let turn = format!("doctor:{now}-{}", random_hex(&OsRng, 6));
     let record = |told: &BTreeMap<String, String>,
                   at: &BTreeMap<String, u64>,
                   probed: &BTreeMap<String, bool>,
@@ -412,12 +454,19 @@ pub(crate) fn tell(
         let kept: BTreeMap<&String, Value> = told
             .iter()
             .map(|(k, says)| {
-                let mut kept = json!({"says": says, "at_ms": at.get(k), "probe": probed.get(k)});
+                let mut entry = json!({"says": says, "at_ms": at.get(k), "probe": probed.get(k)});
                 if let Some((date, quiet)) = ends.get(k) {
-                    kept["ends_ms"] = json!(date);
-                    kept["quiet"] = json!(quiet);
+                    entry["ends_ms"] = json!(date);
+                    entry["quiet"] = json!(quiet);
                 }
-                (k, kept)
+                if let Some((_, m, l)) = fresh.iter().find(|(key, _, _)| key == k) {
+                    if peer(m, l) {
+                        entry["peer_turn"] = json!(turn);
+                    }
+                } else if let Some(previous) = kept.get(k).and_then(|v| v.get("peer_turn")) {
+                    entry["peer_turn"] = previous.clone();
+                }
+                (k, entry)
             })
             .collect();
         std::fs::create_dir_all(path.parent().unwrap_or(&own))
@@ -427,12 +476,30 @@ pub(crate) fn tell(
             .is_ok()
     };
     // Its own watch on these agents needn't read them again, once this run has told what it read.
-    let heard = || {
+    let mut record_peers = || {
         let read = results
             .iter()
             .filter(|(m, lines)| m.ssh.is_some() && lines.iter().any(|l| l.area == "lanes"));
-        let read: Vec<&str> = read.map(|(m, _)| m.agent.as_str()).collect();
-        let _ = peers::told(&own, &read, now_ms());
+        let mut agents = Vec::new();
+        for (m, lines) in read {
+            agents.push(m.agent.as_str());
+            if m.agent != target {
+                let login = login_clearance(&m.agent);
+                let red = lines
+                    .iter()
+                    .filter(|l| !l.ok || l.unread && l.problem.is_some())
+                    .filter(|l| !l.problem.as_deref().is_some_and(at_login))
+                    .map(|l| key(&m.agent, l))
+                    .chain(unread(&login, results).then_some(login));
+                let missing = lines
+                    .iter()
+                    .filter(|l| l.unread && (!l.ok || l.problem.is_none()))
+                    .map(|l| l.area.clone());
+                reads.observe(&m.agent, run.read_ms, red, missing, |k| unread(k, results));
+            }
+        }
+        agents.is_empty()
+            || (reads.save(&own).is_ok() && peers::told(&own, &agents, now_ms()).is_ok())
     };
     let record_probe = || {
         !run.probe
@@ -441,14 +508,17 @@ pub(crate) fn tell(
                 .any(|(m, lines)| m == own_member && lines.iter().any(|l| l.probed))
             || std::fs::write(peers::doctor_probed(&own), now_ms().to_string()).is_ok()
     };
+    let mut finish = |recorded: bool| {
+        let peers_recorded = record_peers();
+        recorded && record_probe() && peers_recorded && local_read
+    };
     // Another run told the agent while this one read: the next one looks at what is left.
     if modified(&path) != recorded_at {
         return json!({"agent": target, "sent": false, "new_red": fresh.len(),
             "cleared": cleared.len(), "told_meanwhile": true});
     }
     if fresh.is_empty() && cleared.is_empty() && starting.is_empty() && repaired.is_empty() {
-        heard();
-        let recorded = record(&told, &at, &probed, &ends) && record_probe();
+        let recorded = finish(record(&told, &at, &probed, &ends));
         return json!({"agent": target, "sent": false, "new_red": 0, "cleared": 0,
             "recorded": recorded});
     }
@@ -477,7 +547,7 @@ pub(crate) fn tell(
     // Written before the agent's turn, which can take minutes, so a run that starts meanwhile
     // doesn't say it too.
     let recorded = record(&next, &at, &probed, &ends);
-    if let Err(error) = send(&text) {
+    if let Err(error) = send(&text, &turn) {
         // As it was, and as old: when it was written says when the agent last heard.
         let _ = match (before, recorded_at) {
             (Some(before), Some(at)) => std::fs::write(&path, before)
@@ -488,8 +558,7 @@ pub(crate) fn tell(
         return json!({"agent": target, "sent": false, "error": error,
             "new_red": fresh.len(), "cleared": cleared.len(), "starting": waiting});
     }
-    heard();
-    let recorded = recorded && record_probe();
+    let recorded = finish(recorded);
     json!({"agent": target, "sent": true, "new_red": fresh.len(), "cleared": cleared.len(),
         "starting": waiting, "recorded": recorded})
 }
@@ -509,6 +578,7 @@ pub(crate) fn send(
     members: &[Member],
     home: &Path,
     text: &str,
+    key: &str,
 ) -> Result<(), String> {
     let root = target_of(target, members)?.local_root(Some(home));
     let client = match Reached::look(&root, ControlClient::DEFAULT_READ_TIMEOUT) {
@@ -521,7 +591,6 @@ pub(crate) fn send(
     if waits.as_array().is_some_and(|w| !w.is_empty()) {
         return Err(format!("{target} waits for a working credential itself"));
     }
-    let key = format!("doctor:{}", now_ms());
     client
         .post_message(
             "mcp:local:doctor",
@@ -533,7 +602,7 @@ pub(crate) fn send(
             }),
         )
         .map(drop)
-        .or_else(|error| arrived(&root, &key).then_some(()).ok_or(error))
+        .or_else(|error| arrived(&root, key).then_some(()).ok_or(error))
 }
 
 /// Whether the agent holds the message sent as `key` though no reply came back: a daemon that
@@ -849,7 +918,7 @@ mod tests {
         let tell = |target: &str, ok: bool| {
             let mut found = vec![(member("slugger"), vec![line("imessage", ok, "no reply")])];
             let read = found.clone();
-            let send = |text: &str| send(target, &members, home.path(), text);
+            let send = |text: &str, key: &str| send(target, &members, home.path(), text, key);
             super::tell(
                 target,
                 &members,
@@ -897,7 +966,7 @@ mod tests {
                 let asked = |m: &Member| doubted.contains(m);
                 then.iter().filter(|(m, _)| asked(m)).cloned().collect()
             };
-            let send = |text: &str| {
+            let send = |text: &str, _: &str| {
                 self.sent.borrow_mut().push(text.to_string());
                 Ok(())
             };
@@ -1072,6 +1141,115 @@ mod tests {
     }
 
     #[test]
+    fn fleet_shares_only_peer_turns_and_keeps_this_machines_own_diagnosis() {
+        let first = runs();
+        let red = vec![
+            (member("slugger"), vec![line("mail", false, "down")]),
+            (
+                Member {
+                    ssh: Some("box".into()),
+                    ..member("other")
+                },
+                vec![line("lanes", true, "ok"), line("mail", false, "down")],
+            ),
+        ];
+        assert_eq!(first.run(None, &red, &red)["new_red"], 2);
+        assert_eq!(first.run(None, &red, &red)["sent"], false);
+        let kept: Value =
+            serde_json::from_slice(&std::fs::read(said(first.home.path())).unwrap()).unwrap();
+        assert!(
+            kept["other mail: down"]["peer_turn"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("doctor:"))
+        );
+        assert!(kept["slugger mail: down"]["peer_turn"].is_null());
+
+        let second = runs();
+        let root = member("slugger").local_root(Some(second.home.path()));
+        let events = root.join("state/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let now = now_ms();
+        let heard = json!({"read_ms":now, "warnings":{
+            (peers::warning_id("other", "mail: down")):now,
+            (peers::warning_id("slugger", "mail: down")):now
+        }});
+        std::fs::write(events.join("peer-doctor-heard.json"), heard.to_string()).unwrap();
+        assert_eq!(second.run(None, &red, &red)["new_red"], 1);
+        let sent = second.sent.borrow();
+        assert!(sent[0].contains("slugger mail: down"));
+        assert!(!sent[0].contains("other mail"));
+        drop(sent);
+        let stale = now - ouro_daemon::heart::copies::SILENT;
+        let old = json!({"read_ms":stale, "warnings":{
+            (peers::warning_id("other", "mail: down")):stale
+        }});
+        std::fs::write(events.join("peer-doctor-heard.json"), old.to_string()).unwrap();
+        assert_eq!(second.run(None, &red, &red)["new_red"], 1);
+        assert!(second.sent.borrow()[1].contains("other mail: down"));
+    }
+
+    #[test]
+    fn a_green_fleet_read_separates_two_streaks_even_while_the_old_note_is_fresh() {
+        let runs = runs();
+        let peer = Member {
+            ssh: Some("box".into()),
+            ..member("other")
+        };
+        let red = vec![(
+            peer.clone(),
+            vec![line("lanes", true, "ok"), line("mail", false, "down")],
+        )];
+        let mut unrelated = line("messages", true, "could not check");
+        unrelated.unread = true;
+        let green = vec![(
+            peer,
+            vec![
+                line("lanes", true, "ok"),
+                line("mail", true, "up"),
+                unrelated,
+            ],
+        )];
+        let events = member("slugger")
+            .local_root(Some(runs.home.path()))
+            .join("state/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let now = now_ms();
+        let heard = json!({"read_ms":now, "warnings":{
+            (peers::warning_id("other", "mail: down")):now - 1
+        }});
+        std::fs::write(events.join("peer-doctor-heard.json"), heard.to_string()).unwrap();
+        let mut unknown = green.clone();
+        unknown[0].1[1].unread = true;
+        assert_eq!(runs.run(None, &unknown, &unknown)["sent"], false);
+        assert_eq!(runs.run(None, &unknown, &unknown)["sent"], false);
+        assert_eq!(runs.run(None, &red, &red)["sent"], false);
+        assert_eq!(runs.run(None, &red, &red)["sent"], false);
+        assert_eq!(runs.run(None, &green, &green)["sent"], false);
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
+        assert!(runs.sent.borrow()[0].contains("other mail: down"));
+    }
+
+    #[test]
+    fn the_fleet_reads_a_warning_the_local_scheduler_finished() {
+        let runs = runs();
+        let root = member("slugger").local_root(Some(runs.home.path()));
+        let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        let now = now_ms();
+        let id = peers::warning_id("other", "mail: down");
+        store
+            .put_record("peer_doctor_warnings", &id, &json!(now))
+            .unwrap();
+        let red = vec![(
+            Member {
+                ssh: Some("box".into()),
+                ..member("other")
+            },
+            vec![line("lanes", true, "ok"), line("mail", false, "down")],
+        )];
+        assert_eq!(runs.run(None, &red, &red)["sent"], false);
+    }
+
+    #[test]
     fn a_red_line_that_a_second_look_finds_green_is_not_sent() {
         let runs = runs();
         let of = |mail: bool, voice: bool| {
@@ -1099,6 +1277,50 @@ mod tests {
             "{}",
             sent[0]
         );
+    }
+
+    #[test]
+    fn another_copys_login_warning_stays_quiet_when_a_peer_reminder_is_due() {
+        let runs = runs();
+        let root = member("slugger").local_root(Some(runs.home.path()));
+        let events = root.join("state/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let now = now_ms();
+        let due = now - peers::SAY_AGAIN.as_millis() as u64;
+        let login = format!("{LOGIN_AT_BOOT} 1");
+        let heard = json!({"read_ms":now, "warnings":{
+            (peers::warning_id("other", &format!("custody: {login}"))):due,
+            (peers::warning_id("other", "mail: down")):due
+        }});
+        std::fs::write(events.join("peer-doctor-heard.json"), heard.to_string()).unwrap();
+        let peer = Member {
+            ssh: Some("box".into()),
+            ..member("other")
+        };
+        let mut unknown = line("custody", true, "unknown at the last restart");
+        unknown.problem = Some(LOGIN_AT_BOOT.into());
+        unknown.unread = true;
+        let first = vec![(peer.clone(), vec![line("lanes", true, "ok"), unknown])];
+        assert_eq!(runs.run(None, &first, &first)["sent"], false);
+        let mut replacement = line("custody", false, "replaced at this boot");
+        replacement.problem = Some(login);
+        let red = vec![(
+            peer,
+            vec![
+                line("lanes", true, "ok"),
+                replacement,
+                line("mail", false, "down"),
+            ],
+        )];
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
+        let sent = runs.sent.borrow();
+        assert!(sent[0].contains("other mail: down"));
+        assert!(!sent[0].contains("replaced at this boot"));
+        drop(sent);
+        let mut later = red;
+        later[0].1[1].problem = Some(format!("{LOGIN_AT_BOOT} 2"));
+        assert_eq!(runs.run(None, &later, &later)["new_red"], 1);
+        assert!(runs.sent.borrow()[1].contains("replaced at this boot"));
     }
 
     #[test]
@@ -1194,7 +1416,7 @@ mod tests {
             runs.home.path(),
             Run::default(),
             &|_| open.clone(),
-            &|_| Err("offline".into()),
+            &|_, _| Err("offline".into()),
         );
         assert_eq!(failed["error"], "offline");
         assert!(!said(runs.home.path()).exists());
@@ -1373,7 +1595,7 @@ mod tests {
             runs.home.path(),
             Run::default(),
             &|_| both.clone(),
-            &|_| {
+            &|_, _| {
                 // A run that starts during the turn finds it told.
                 assert!(state().0.contains("voice"));
                 Err("the turn failed".into())
@@ -1593,12 +1815,47 @@ mod tests {
                 ..Run::default()
             },
             &|_| red.clone(),
-            &|_| Err("send failed".into()),
+            &|_, _| Err("send failed".into()),
         );
         assert_eq!(did["error"], "send failed");
         assert!(!peers::doctor_probed(&root).exists());
         assert_eq!(runs.run(None, &red, &red)["sent"], true);
         assert!(peers::doctor_probed(&root).exists());
+    }
+
+    #[test]
+    fn a_peer_warning_handled_elsewhere_does_not_hide_a_completed_own_probe() {
+        let runs = runs();
+        runs.probe.set(true);
+        let root = member("slugger").local_root(Some(runs.home.path()));
+        let events = root.join("state/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let now = now_ms();
+        let heard = json!({"read_ms":now, "warnings":{
+            (peers::warning_id("other", "mail: down")):now
+        }});
+        std::fs::write(events.join("peer-doctor-heard.json"), heard.to_string()).unwrap();
+        let mut own = line("lanes", true, "answered");
+        own.probed = true;
+        let fleet = vec![
+            (member("slugger"), vec![own]),
+            (
+                Member {
+                    ssh: Some("box".into()),
+                    ..member("other")
+                },
+                vec![line("lanes", true, "ok"), line("mail", false, "down")],
+            ),
+        ];
+        let did = runs.run(None, &fleet, &fleet);
+        assert_eq!(did["sent"], false);
+        assert_eq!(did["recorded"], true);
+        assert!(peers::doctor_probed(&root).exists());
+        let mut green = fleet.clone();
+        green[1].1[1].ok = true;
+        assert_eq!(runs.run(None, &green, &green)["sent"], false);
+        assert_eq!(runs.run(None, &fleet, &fleet)["new_red"], 1);
+        assert!(runs.sent.borrow()[0].contains("other mail: down"));
     }
 
     const FAILED: &str =

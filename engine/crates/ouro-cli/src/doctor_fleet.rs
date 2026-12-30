@@ -751,7 +751,7 @@ pub(crate) fn outcome(
                 .map(|m| ouro_daemon::heart::copies::report(&m.local_root(Some(home)), read_ms))
                 .unwrap_or_default(),
         };
-        let send = |text: &str| crate::doctor_tell::send(t, members, home, text);
+        let send = |text: &str, key: &str| crate::doctor_tell::send(t, members, home, text, key);
         crate::doctor_tell::tell(t, members, &mut results, home, run, &again, &send)
     });
     let red = results

@@ -294,6 +294,7 @@ fn stored_task(id: &str, schedule: &str, last_run: Option<&str>, next: &str) -> 
         created_at_ms: Some(at("2026-12-10T20:00:00Z")),
         trust: Some("family".into()),
         machine_id: None,
+        peer_warnings: Default::default(),
     }
 }
 
