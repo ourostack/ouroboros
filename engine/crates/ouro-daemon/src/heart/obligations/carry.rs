@@ -784,7 +784,9 @@ fn remember_report(
                 state.proof.sessions.insert(format!("scheduled:{old}"));
                 // A correction can arrive during the reporting turn, before the scheduler
                 // saves its receipt. Only an unstarted queued report is free to replace.
-                if task.body["status"] == "active" && task.body["last_run_ms"].is_null() {
+                if matches!(task.body["status"].as_str(), Some("active" | "running" | "paused"))
+                    && !tx.scheduled_turn_stepped(&old)?
+                {
                     state.round = state.ended.last().copied().unwrap_or_default();
                 } else {
                     state.ended.insert(state.round);
@@ -989,11 +991,15 @@ fn report_needed(body: &Value) -> bool {
 }
 
 fn report_version(ask: &ouro_arc::Record) -> (u64, u64) {
-    let at = ask.body["closedAt"]
+    body_version(&ask.body)
+}
+
+fn body_version(body: &Value) -> (u64, u64) {
+    let at = body["closedAt"]
         .as_str()
         .and_then(|time| ouro_arc::parse_iso8601_utc_ms(time).ok())
         .unwrap_or_default();
-    (ask.body["outcomeRevision"].as_u64().unwrap_or(0), at)
+    (body["outcomeRevision"].as_u64().unwrap_or(0), at)
 }
 
 /// A peer can finish reporting a corrected outcome before the original ask syncs.
@@ -1001,10 +1007,20 @@ fn report_version(ask: &ouro_arc::Record) -> (u64, u64) {
 pub(crate) fn inherit_report_revision(
     arc: &ArcStore,
     id: &str,
+    session: &str,
     body: &mut Value,
 ) -> ouro_arc::Result<()> {
     if let Some(record) = arc.get_record(KIND, &stem(id, 0))? {
         let state: Carry = serde_json::from_value(record.body)?;
+        if let Some(task) = session.strip_prefix("scheduled:")
+            && task.starts_with(&format!("{}-", record.id))
+            && (state.task.as_deref() != Some(task) || state.report_version < body_version(body))
+        {
+            return Err(ouro_arc::ArcError::Invalid {
+                what: "promise report",
+                detail: "This report was superseded. Check the current result with `track_promise` before reporting it. Do not repeat the earlier send.".into(),
+            });
+        }
         if state.report_version.0 > body["outcomeRevision"].as_u64().unwrap_or(0)
             || (body["status"] == ASKED && state.report.is_some())
         {
@@ -1030,14 +1046,63 @@ fn stop_detail(ask: &str) -> String {
     )
 }
 
-/// Attribute a receipt to the brief the sender was executing, not every part that
-/// session ever touched. A general recovery turn's outreach is not acceptance.
-fn evidence(
-    arc: &ArcStore,
-    ask: &ouro_arc::Record,
-    step: usize,
-    stem: &str,
-) -> ouro_arc::Result<BTreeSet<String>> {
+/// Keep only the delivery identity and its assignment. A failed bookkeeping write
+/// must not turn a delivered message into an invitation to send it again.
+pub(crate) fn record_delivery(arc: &ArcStore, session: &str, part: &str, receipt: &mut Value) {
+    if receipt["delivered"] != true
+        || receipt["confirmed"] == false
+        || receipt["replayed"] == true
+        || receipt["handed"] == true
+        || receipt["delivered_at"] == 0
+    {
+        return;
+    }
+    let Some((id, number)) = part.rsplit_once('#').and_then(|(id, n)| {
+        n.parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0 && !id.is_empty())
+            .map(|n| (id, n))
+    }) else {
+        receipt["promise_error"] =
+            Value::from("Message sent. Check the step id#number; do not resend.");
+        return;
+    };
+    let (Some(sense), Some(chat), Some(message)) = (
+        receipt["sense"].as_str(),
+        receipt["conversation_id"].as_str(),
+        receipt["message_id"].as_str().filter(|id| !id.is_empty()),
+    ) else {
+        receipt["promise_error"] = Value::from(
+            "No delivery identifier was returned. Check the original message; do not resend.",
+        );
+        return;
+    };
+    let key = format!(
+        "promise-delivery:{:x}",
+        Sha256::digest(format!("{sense}\0{chat}\0{message}").as_bytes())
+    );
+    let binding = serde_json::json!({"owner":stem(id, number), "session":session});
+    match arc
+        .save_side_effect_payload(&key, &binding)
+        .and_then(|()| arc.side_effect_payload(&key))
+    {
+        Ok(Some(saved)) if saved == binding => receipt["promise_step"] = Value::from(part),
+        Ok(_) => {
+            receipt["promise_error"] = Value::from(
+                "Message sent. Its receipt already belongs to other work; do not resend.",
+            )
+        }
+        Err(e) => {
+            receipt["promise_error"] = Value::from(format!(
+                "Message sent. Could not record its promise step: {e}. Do not resend."
+            ))
+        }
+    }
+}
+
+/// A label never starts work. Only a confirmed delivery from an assigned helper
+/// or this part's own scheduled turn can renew the budget.
+fn evidence(arc: &ArcStore, step: usize, stem: &str) -> ouro_arc::Result<BTreeSet<String>> {
     if step == 0 {
         return Ok(BTreeSet::new());
     }
@@ -1047,46 +1112,15 @@ fn evidence(
         .transpose()?
         .map(|state| state.proof.sessions)
         .unwrap_or_default();
-    let key = format!("{}#{step}", ask.id);
     let effects = arc.find_payload(
-        "SELECT json_group_array(json_object(
-             'effect', json_remove(p.payload, '$.idempotency_key'),
-             'brief', json_extract(i.payload, '$.message'),
-             'assigned', json_extract(i.payload, '$.scheduled_steps')))
-         FROM side_effect_journal j JOIN side_effect_payloads p USING (idempotency_key)
-         JOIN json_each(?1) s ON instr(j.idempotency_key, 'tool:send_message:' || s.value || ':') = 1
-         JOIN inbound_journal i ON i.seq = (
-             SELECT b.seq FROM inbound_journal b JOIN turn_attempts t ON t.inbound_key = b.idempotency_key
-             WHERE json_extract(b.payload, '$.session') = s.value
-               AND t.last_started_ms <= j.attempted_at_ms
-             ORDER BY t.last_started_ms DESC, b.seq DESC LIMIT 1)
-         WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
-           AND json_extract(j.receipt, '$.delivered_at') > 0
-           AND json_extract(i.payload, '$.stepped') > 0
-           AND json_extract(i.payload, '$.trust') IN ('own', 'family')",
-        &[&serde_json::to_string(&helpers)?],
+        "SELECT json_group_array(idempotency_key) FROM side_effect_payloads
+         WHERE idempotency_key GLOB 'promise-delivery:*'
+           AND json_extract(payload, '$.owner') = ?1
+           AND (json_extract(payload, '$.session') IN (SELECT value FROM json_each(?2))
+             OR instr(json_extract(payload, '$.session'), 'scheduled:' || ?1 || '-') = 1)",
+        &[stem, &serde_json::to_string(&helpers)?],
     )?;
-    let mut confirmed = BTreeSet::new();
-    for row in effects
-        .as_ref()
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let assigned = match row["assigned"].as_array() {
-            Some(parts) => parts.len() == 1 && parts[0] == key,
-            None => row["brief"].as_str().is_some_and(|brief| {
-                !brief.starts_with("[Scheduled Task:") && step_refs(brief).eq([key.as_str()])
-            }),
-        };
-        if assigned {
-            confirmed.insert(format!(
-                "delivered {:x}",
-                Sha256::digest(serde_json::to_vec(&row["effect"])?)
-            ));
-        }
-    }
-    Ok(confirmed)
+    Ok(serde_json::from_value(effects.unwrap_or_default())?)
 }
 
 fn carry(
@@ -1097,7 +1131,7 @@ fn carry(
     now: u64,
 ) -> ouro_arc::Result<usize> {
     let stem = stem(&ask.id, step);
-    let evidence = evidence(arc, ask, step, &stem)?;
+    let evidence = evidence(arc, step, &stem)?;
     if let Some(record) = arc.get_record(KIND, &stem)? {
         let state: Carry = serde_json::from_value(record.body)?;
         if let Some(id) = state.task
@@ -1159,6 +1193,7 @@ fn carry(
         } else {
             "The helper for this previously begun part ended, and no live wake or helper keeps it. \
              Carry on from the existing result; check what already happened before doing a step. \
+             When delivering work with `send_message`, give its `promise_step` below. \
              If you wait, leave a real wake and a date to look again. A sent request for help isn't \
              an acceptance. Finish and tell them, or say what actually blocks it."
         };
@@ -2490,7 +2525,7 @@ mod tests {
         let update = |arc: &ArcStore, status: &str, note: &str, told: Value| {
             let ask = arc.get_record(KIND_OBLIGATIONS, "proof").unwrap().unwrap();
             let mut body = ask.body;
-            inherit_report_revision(arc, "proof", &mut body).unwrap();
+            inherit_report_revision(arc, "proof", "helper", &mut body).unwrap();
             super::super::close_obligation(
                 body.as_object_mut().unwrap(),
                 "2026-12-29T00:00:00Z",
@@ -2552,6 +2587,29 @@ mod tests {
         assert!(tasks[0].prompt.contains("locker 42"));
         assert!(!tasks[0].prompt.contains("locker 23"));
         assert!(!tasks[0].prompt.contains("Promise-Step:"));
+        let mut local = other
+            .arc
+            .get_record(KIND_OBLIGATIONS, "proof")
+            .unwrap()
+            .unwrap()
+            .body;
+        assert!(
+            inherit_report_revision(
+                &other.arc,
+                "proof",
+                &format!("scheduled:{}", old.id),
+                &mut local
+            )
+            .is_err()
+        );
+        assert!(ready(&other.daemon, &tasks[0], NOW).unwrap());
+        inherit_report_revision(
+            &other.arc,
+            "proof",
+            &format!("scheduled:{}", tasks[0].id),
+            &mut local,
+        )
+        .unwrap();
         update(&other.arc, "kept", "Reported.", json!("synthetic-receipt"));
         scan(&other.daemon).unwrap();
         assert!(other.wakes().iter().all(|task| !task.enabled));
@@ -2598,10 +2656,44 @@ mod tests {
                 assert!(scan(&w.daemon).is_err());
             } else {
                 scan(&w.daemon).unwrap();
+                if round + 1 == STOP_AFTER {
+                    let claimed = w
+                        .arc
+                        .claim_due_scheduled_task(NOW, "test-claim", false, &[])
+                        .unwrap()
+                        .unwrap();
+                    let ask = w
+                        .arc
+                        .get_record(KIND_OBLIGATIONS, "proof")
+                        .unwrap()
+                        .unwrap();
+                    let mut body = ask.body;
+                    super::super::close_obligation(
+                        body.as_object_mut().unwrap(),
+                        "2026-12-29T00:00:00Z",
+                        "kept",
+                        Some("Corrected before the model started"),
+                    );
+                    w.arc
+                        .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+                        .unwrap();
+                    scan(&w.daemon).unwrap();
+                    assert!(!ready(&w.daemon, &claimed.task, NOW).unwrap());
+                    let live = w.wakes().into_iter().find(|task| task.enabled).unwrap();
+                    assert!(ready(&w.daemon, &live, NOW).unwrap());
+                    assert!(live.prompt.contains("Corrected before the model started"));
+                }
                 w.end_wake();
             }
         }
-        assert_eq!(w.wakes().len(), STOP_AFTER as usize);
+        assert_eq!(
+            w.wakes()
+                .iter()
+                .filter(|task| task.status == "completed")
+                .count(),
+            STOP_AFTER as usize
+        );
+        assert!(w.wakes().iter().all(|task| !task.enabled));
     }
 
     #[test]
@@ -2892,20 +2984,36 @@ mod tests {
         let state = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
         assert_eq!(state.body["unchanged"], 1);
         w.end_wake();
-        for recipient in ["synthetic-kit", "synthetic-chat"] {
-            let key = &format!("tool:send_message:helper:send-proof:{recipient}");
-            w.arc.begin_side_effect_with_payload(&SideEffectAttempt {
-                        idempotency_key:key, action:"sense.outbound", digest:"synthetic-proof",
-                        supports_idempotency:true, can_reconcile:false,
-                    }, &json!({"transport":"imessage", "conversation_id":recipient, "text":"Here are the proofs."}), None, NOW).unwrap();
-            w.arc
-                .record_receipt(key, &json!({"delivered_at":NOW}), NOW)
-                .unwrap();
+        for (sender, recipient) in [
+            ("helper".to_string(), "synthetic-kit"),
+            ("helper".to_string(), "synthetic-chat"),
+            (
+                format!("scheduled:{}-3", stem("proof", 1)),
+                "synthetic-third",
+            ),
+        ] {
+            let mut receipt = json!({"delivered":true,"delivered_at":NOW,"sense":"imessage",
+                "conversation_id":recipient,"message_id":"synthetic-proof"});
+            record_delivery(&w.arc, &sender, "proof#1", &mut receipt);
+            assert_eq!(receipt["promise_step"], "proof#1");
             scan(&w.daemon).unwrap();
             let state = w.arc.get_record(KIND, &stem("proof", 1)).unwrap().unwrap();
             assert_eq!(state.body["unchanged"], 0);
             w.end_wake();
         }
+        let mut receipt = json!({"delivered":true,"confirmed":false,"sense":"imessage",
+            "conversation_id":"synthetic-third","message_id":"unconfirmed"});
+        record_delivery(&w.arc, "helper", "proof#1", &mut receipt);
+        assert!(receipt["promise_step"].is_null());
+        scan(&w.daemon).unwrap();
+        assert_eq!(
+            w.arc
+                .get_record(KIND, &stem("proof", 1))
+                .unwrap()
+                .unwrap()
+                .body["unchanged"],
+            1
+        );
     }
 
     #[test]

@@ -64,6 +64,17 @@ fn write_approval_disposition(conn: &rusqlite::Connection, key: &str, payload: &
 }
 
 impl Tx<'_> {
+    /// Claiming an occurrence is not evidence that its model took a step.
+    pub fn scheduled_turn_stepped(&self, task: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbound_journal
+             WHERE idempotency_key > ?1 AND idempotency_key < ?2
+               AND json_extract(payload, '$.stepped') > 0)",
+            params![format!("scheduled:{task}:"), format!("scheduled:{task};")],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Unknown outcomes retain their session after the original checkpoint has been retired.
     /// A legacy outcome without that linkage is returned as unassigned, not presumed unrelated.
     pub fn unresolved_approval_outcomes(&self) -> Result<Vec<(String, Option<String>)>> {

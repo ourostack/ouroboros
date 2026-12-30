@@ -2236,6 +2236,7 @@ impl ToolExecutor for DaemonTools {
                     "required": [AS_SAID, "sense", "conversation_id"],
                     "properties": {
                         AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it, and what they'd want now, as things are."},
+                        "promise_step": {"type": "string", "description": "Only when delivering work for an assigned part: its Promise-Step id#number. A confirmed delivery counts as progress, not completion. Leave this out for requests for help and status updates."},
                         "sense": {"type": "string", "description": "Target sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key; an agent in Family also gets your board, which `ouro-v2 peer-board` shows). A session id (`<sense>:<conversation_id>`) works too."},
                         "in_reply_to": {"type": "string", "description": IN_REPLY_TO},
@@ -2395,7 +2396,30 @@ impl ToolExecutor for DaemonTools {
             "sense_status" => self.sense_status(ctx),
             "report_friction" => self.report_friction(&call.input, ctx),
             "resolve_friction" => self.resolve_friction(&call.input, ctx),
-            "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
+            "send_message" => self
+                .send_message(&call.input, &call.id, ctx, cancel)
+                .map(|result| {
+                    let Some(part) = call.input["promise_step"]
+                        .as_str()
+                        .filter(|_| !ctx.trust.is_guest())
+                    else {
+                        return result;
+                    };
+                    let Ok(mut receipt) = serde_json::from_str::<Value>(&result) else {
+                        return result;
+                    };
+                    if let Some(store) = &self.store {
+                        crate::heart::obligations::carry::record_delivery(
+                            store,
+                            &ctx.session_id,
+                            part,
+                            &mut receipt,
+                        );
+                    } else {
+                        receipt["promise_error"] = json!("No promise store is open. Check the delivery receipt before taking any further action.");
+                    }
+                    receipt.to_string()
+                }),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
