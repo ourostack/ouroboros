@@ -7,6 +7,7 @@
 use crate::error::{Result, io_err};
 use crate::store::{ArcStore, KIND_HABITS, Target};
 use crate::util::{sha256_hex, to_i64, validate_id};
+use ouro_core::{OsRng, random_hex};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -142,6 +143,7 @@ pub fn habit_frontmatter(text: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// A new definition gets the creating turn's origin, never one copied from a template.
+/// The line has an `id` of its own, so a new habit under an old name isn't taken for the old one.
 /// Replacing the file keeps its original line, including its absence in older habits.
 pub fn with_habit_origin<'a>(
     text: &'a str,
@@ -163,7 +165,11 @@ pub fn with_habit_origin<'a>(
         .filter(|(_, head, _)| definition(head));
     let original = match old {
         Some((_, head, _)) => head.lines().rfind(is_origin).map(str::to_owned),
-        None => origin.map(|o| format!("{ORIGIN}: {}", json!(o))),
+        None => origin.map(|o| {
+            let mut line = json!(o);
+            line["id"] = json!(random_hex(&OsRng, 8));
+            format!("{ORIGIN}: {line}")
+        }),
     };
     if head.lines().filter(is_origin).eq(original.as_deref()) {
         return Cow::Borrowed(text);
@@ -269,7 +275,12 @@ impl ArcStore {
                                 || status.eq_ignore_ascii_case("canceled")
                         };
                         // A file scan started before cancellation must not reactivate the habit.
-                        if existing_body.as_ref().is_some_and(cancelled) && !cancelled(&body) {
+                        // One with another origin is a new habit under the old name.
+                        let ended = existing_body.as_ref().is_some_and(|old| {
+                            cancelled(old)
+                                && old["frontmatter"][ORIGIN] == body["frontmatter"][ORIGIN]
+                        });
+                        if ended && !cancelled(&body) {
                             receipt.unchanged += 1;
                             continue;
                         }

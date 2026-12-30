@@ -1597,12 +1597,24 @@ pub(super) fn cancel_habit_here(
         ("status", "cancelled".to_string()),
         (HABIT_STATUS_REVISION, revision.to_string()),
     ];
+    // The record first: a file that can't be written doesn't keep the habit running.
+    let mut body = habit.body;
+    body["status"] = json!("cancelled");
+    for (key, value) in &changes {
+        body["frontmatter"][*key] = json!(value);
+    }
+    store
+        .cas_update(KIND_HABITS, id, habit.generation, &body)
+        .map_err(|e| e.to_string())?;
+    let stale = |why: String| {
+        format!("habit `{id}` is cancelled here, but habits/{id}.md doesn't say so: {why}")
+    };
     let updated = std::fs::read_to_string(&path)
         .ok()
         .or_else(|| write_out_builtin_habit(store, id, &path))
         .and_then(|text| set_frontmatter(&text, &changes))
-        .ok_or_else(|| format!("habits/{id}.md can't be changed"))?;
-    std::fs::write(&path, updated).map_err(|e| format!("cannot write habits/{id}.md: {e}"))?;
+        .ok_or_else(|| stale("it can't be read or has no frontmatter".into()))?;
+    std::fs::write(&path, updated).map_err(|e| stale(e.to_string()))?;
     sync_bundle_habits_dir(root, store).map_err(|e| e.to_string())?;
     Ok(Some(true))
 }

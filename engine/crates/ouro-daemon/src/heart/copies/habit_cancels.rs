@@ -1,6 +1,7 @@
 //! A habit cancelled while another copy couldn't confirm it. This copy's notes, which wait on the
 //! Git remote, say which habits were cancelled here, so a copy that comes back cancels them too,
-//! whether or not the bundle's files have reached it.
+//! before the bundle's files reach it. A copy that still has an older habit under the name keeps
+//! that one until the files do.
 
 use super::{Copies, FORGOTTEN, Note};
 use crate::heart::schedule_tools::{HABIT_STATUS_REVISION, cancel_habit_here, revised_at_ms};
@@ -8,7 +9,7 @@ use crate::heart::scheduler::habit_cancelled;
 use ouro_arc::{ArcError, ArcStore, HABIT_ORIGIN, KIND_HABITS, Record, extract_habit_status};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// The cancels this copy has carried out. Each counts once, and outlives the habit's file.
 const KIND: &str = "habit_cancels";
@@ -37,6 +38,13 @@ impl HabitCancel {
         })
     }
 
+    /// Whether no other habit can be taken for the one cancelled. Those written by hand, or
+    /// before origins had an `id`, can.
+    fn names_one_habit(&self) -> bool {
+        let origin = self.origin.as_deref().map(serde_json::from_str::<Value>);
+        origin.is_some_and(|o| o.is_ok_and(|o| o["id"].is_string()))
+    }
+
     fn key(&self) -> String {
         format!("{}:{}", self.id, self.revision)
     }
@@ -54,21 +62,26 @@ pub(crate) fn know(store: &ArcStore, habit: &Record) -> ouro_arc::Result<()> {
     HabitCancel::of(habit).map_or(Ok(()), |cancel| cancel.know(store))
 }
 
-/// The cancels of habits still here, and of those deleted since for as long as a copy that is
-/// away is waited for.
+/// The cancels of habits still here, and of those deleted since. One that could be taken for a
+/// later habit's is said only for as long as a copy that is away is waited for.
 pub(super) fn said(store: &ArcStore, now_ms: u64) -> ouro_arc::Result<Vec<HabitCancel>> {
     let mut said = Vec::new();
-    for habit in store.list(KIND_HABITS)? {
-        if let Some(cancel) = HabitCancel::of(&habit) {
+    let habits = store.list(KIND_HABITS)?;
+    for habit in &habits {
+        if let Some(cancel) = HabitCancel::of(habit) {
             cancel.know(store)?;
             said.push(cancel);
         }
     }
     for known in store.list(KIND)? {
         if let Ok(cancel) = serde_json::from_value::<HabitCancel>(known.body)
-            && revised_at_ms(&cancel.revision)
-                .is_some_and(|at| now_ms.saturating_sub(at) < FORGOTTEN)
-            && !said.contains(&cancel)
+            && !habits.iter().any(|h| {
+                h.id == cancel.id
+                    && h.body["frontmatter"][HABIT_ORIGIN].as_str() == cancel.origin.as_deref()
+            })
+            && (cancel.names_one_habit()
+                || revised_at_ms(&cancel.revision)
+                    .is_some_and(|at| now_ms.saturating_sub(at) < FORGOTTEN))
         {
             said.push(cancel);
         }
