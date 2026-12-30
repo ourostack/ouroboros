@@ -561,7 +561,7 @@ fn respond(mut stream: TcpStream, code: u16, body: &Value) {
 fn live<'d>(daemon: &'d Daemon, mock: &Mock) -> ChatBackend<'d> {
     ChatBackend::Live {
         daemon,
-        client: mock.client(),
+        client: Box::new(mock.client()),
         addr: mock.addr.clone(),
     }
 }
@@ -1451,7 +1451,7 @@ fn beside_a_real_daemon_turns_and_status_go_through_its_control_api() {
     let reader = Daemon::open(&root).unwrap();
     let backend = ChatBackend::Live {
         daemon: &reader,
-        client: server.client(),
+        client: Box::new(server.client()),
         addr: server.local_addr().to_string(),
     };
     let mut script = String::new();

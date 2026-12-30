@@ -180,7 +180,7 @@ pub fn senses_line(status: &Value) -> String {
 pub enum ChatBackend<'a> {
     Live {
         daemon: &'a Daemon,
-        client: ControlClient,
+        client: Box<ControlClient>,
         addr: String,
     },
     Local {
@@ -3366,7 +3366,7 @@ should-not-run
         let addr = "127.0.0.1:0";
         let backend = ChatBackend::Live {
             daemon: &daemon,
-            client: ControlClient::new(format!("http://{addr}"), "unused"),
+            client: Box::new(ControlClient::new(format!("http://{addr}"), "unused")),
             addr: addr.into(),
         };
         let summary = chat(&backend, "live-chat", "/model\n/effort\n/tools\n");
