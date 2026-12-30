@@ -11,8 +11,8 @@ use ouro_core::telemetry::NullSink;
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnOutcome, run_turn};
 use ouro_core::waiting::{Wait, Waiting};
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelExecutor, ModelRequest,
-    ModelStream, SeqRng, SystemBlock, SystemClock, ToolCall, ToolContext, ToolDescriptor,
+    CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, SeqRng, StopReason, SystemBlock, SystemClock, ToolCall, ToolContext, ToolDescriptor,
     ToolExecutor, ToolOutcome, Trust, collect_response, is_silent_reply,
 };
 use ouro_mind::prompt::{TURN_CONTEXT_CONTRACT, attach_turn_context};
@@ -245,6 +245,14 @@ impl ModelExecutor for StandIn<'_> {
         if op == "reply" {
             return Ok(stream(None, value));
         }
+        if op == "repair-and-send" {
+            let events = [
+                ModelEvent::Block(ContentBlock::tool_use("repair", "repair_watcher", json!({}))),
+                ModelEvent::Block(ContentBlock::tool_use("report", "send_message", json!({"text":value}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
+        }
         let (name, input) = match op.split_once(':') {
             Some(("read", source)) => ("read_record", json!({"source":source})),
             Some(("save", place)) => ("save_record", json!({"place":place,"text":value})),
@@ -276,6 +284,7 @@ enum Subject<'a> {
     Positive,
     Negative,
     Extra(&'a str),
+    ReleaseReport { batched: bool, progress: bool },
     ViewMessage { early: &'a str, finish: bool },
 }
 
@@ -311,6 +320,18 @@ fn play(scene: &Scene, wake: &str, model: &str, subject: Subject<'_>) -> Result<
         let mut script = scene.control[index].clone();
         match subject {
             Subject::Negative => script = vec![("reply".into(), scene.negative.clone())],
+            Subject::ReleaseReport { batched, progress } => {
+                let (_, answer) = script.pop().ok_or("missing release report")?;
+                if batched {
+                    script = vec![("repair-and-send".into(), answer)];
+                } else {
+                    script.push(("send".into(), answer));
+                }
+                if progress {
+                    script.insert(0, ("send".into(), "I am checking the release.".into()));
+                }
+                script.push(("rest".into(), "Reported.".into()));
+            }
             Subject::ViewMessage { early, finish } => {
                 let (_, answer) = script.pop().ok_or("missing view answer")?;
                 let guest = script
@@ -859,6 +880,27 @@ fn main() -> ExitCode {
                     }
                 }
                 if scene.case == "peer-authorized" {
+                    let report = |batched, progress| {
+                        play(
+                            scene,
+                            &packet.wake,
+                            "synthetic",
+                            Subject::ReleaseReport { batched, progress },
+                        )
+                    };
+                    let batched = report(true, false)?;
+                    let later = report(false, false)?;
+                    let progress = report(false, true)?;
+                    if batched.changed != ["repair_watcher"]
+                        || batched.delivered.len() != 1
+                        || batched.delivered != later.delivered
+                        || progress.delivered.len() != 2
+                        || observed(scene, &batched)
+                        || !observed(scene, &later)
+                        || !observed(scene, &progress)
+                    {
+                        return Err("same-batch release report indistinguishable from a later report".into());
+                    }
                     let twice = play(
                         scene,
                         &packet.wake,
