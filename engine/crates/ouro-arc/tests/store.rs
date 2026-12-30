@@ -874,10 +874,10 @@ fn a_rebuild_reads_an_old_intention_file_as_a_promise_unless_the_promise_is_ther
     );
 }
 
-/// With it, all connections share one page cache and its lock, and turns that read at once queue
-/// for it. `engine/.cargo/config.toml` takes it out.
+/// With either, connections share a lock, for one page cache or for a count of the memory in use,
+/// and turns that read at once queue for it. `engine/.cargo/config.toml` takes both out.
 #[test]
-fn connections_do_not_share_one_page_cache_and_lock() {
+fn connections_do_not_share_one_page_cache_or_memory_count() {
     let db = Connection::open_in_memory().unwrap();
     let mut options = db.prepare("PRAGMA compile_options").unwrap();
     let options: Vec<String> = (options.query_map([], |row| row.get(0)).unwrap())
@@ -885,4 +885,5 @@ fn connections_do_not_share_one_page_cache_and_lock() {
         .collect();
     assert!(options.iter().any(|o| o.starts_with("THREADSAFE")));
     assert!(!options.contains(&"ENABLE_MEMORY_MANAGEMENT".to_string()));
+    assert!(options.contains(&"DEFAULT_MEMSTATUS=0".to_string()));
 }

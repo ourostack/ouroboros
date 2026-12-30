@@ -1,5 +1,7 @@
 # libsqlite3-sys builds SQLite with memory management on. That gives every connection in a process
 # one page cache with one lock, so turns that read the database at once queue for it, and on a full
 # machine wait long for whoever holds it. Nothing here asks SQLite to give memory back.
+# It also counts the memory it uses, under one lock that every allocation in the process takes.
+# Nothing here reads that count.
 [env]
-LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT"
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0"
