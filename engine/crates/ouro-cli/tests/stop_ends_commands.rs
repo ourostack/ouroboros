@@ -36,15 +36,10 @@ impl Drop for Daemon {
 }
 
 fn start(root: &Path) -> (Daemon, ControlClient) {
-    start_with(root, &std::env::var("PATH").unwrap())
-}
-
-fn start_with(root: &Path, path: &str) -> (Daemon, ControlClient) {
     let daemon = Daemon(
         Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
             .args(["up", "--foreground", "--bundle"])
             .arg(root)
-            .env("PATH", path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -139,6 +134,28 @@ fn a_daemon_told_to_stop_writes_its_last_changes_first() {
         .output()
         .unwrap();
     assert!(grep.status.success(), "{reply}");
+}
+
+/// Starts a daemon that finds its commands on `path`.
+#[cfg(unix)]
+fn start_with(root: &Path, path: &str) -> (Daemon, ControlClient) {
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+    daemon
+        .args(["up", "--foreground", "--bundle"])
+        .arg(root)
+        .env("PATH", path)
+        .env("HOME", root)
+        .env_remove("OURO_AGENT_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let daemon = Daemon(daemon.spawn().unwrap());
+    let client = wait_for("the daemon answers", || {
+        let desc = read_descriptor(root).filter(|d| d.pid == daemon.0.id())?;
+        let client = ControlClient::from_descriptor(&desc);
+        client.health().is_ok().then_some(client)
+    });
+    (daemon, client)
 }
 
 #[cfg(unix)]
