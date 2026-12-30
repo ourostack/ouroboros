@@ -1,0 +1,120 @@
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+
+const [suite, version, pkg] = process.argv.slice(2);
+const work = fs.mkdtempSync(path.join(os.tmpdir(), "released-5336-"));
+const actual = JSON.parse(fs.readFileSync(path.join(pkg, "package.json"), "utf8")).version;
+if (actual !== version) throw new Error("Installed release does not match the requested version");
+console.log(JSON.stringify({ suite, version, installedVersion: actual }));
+
+function scrub(text) {
+  for (const prefix of [pkg, work, process.env.RUNNER_TEMP, process.env.GITHUB_WORKSPACE, os.homedir()].filter(Boolean).sort((a, b) => b.length - a.length)) {
+    text = text.split(prefix).join("<isolated>");
+  }
+  return text.replace(/\/tmp\/[^\s"'<>]+/g, "<temporary>").replace(/\/home\/[^\s"'<>]+/g, "<home>");
+}
+
+async function fixture(sha, file, name = path.basename(file)) {
+  const response = await fetch(`https://raw.githubusercontent.com/ourostack/ouroboros/${sha}/${file}`);
+  if (!response.ok) throw new Error(`Public proof fixture could not be read: ${response.status}`);
+  const target = path.join(work, name);
+  fs.writeFileSync(target, await response.text());
+  return target;
+}
+
+function run(command, args, env = {}, cwd = work) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.once("error", reject);
+    child.once("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
+  });
+}
+
+function isolation() {
+  const home = fs.mkdtempSync(path.join(work, "home-"));
+  const tmp = fs.mkdtempSync(path.join(work, "tmp-"));
+  return { HOME: home, USERPROFILE: home, TMPDIR: tmp, TEMP: tmp, TMP: tmp };
+}
+
+async function minimax() {
+  const file = await fixture("fd66f1595169bb6f423c6ff6d2329ec3fa2e125a", "case.mjs");
+  let source = fs.readFileSync(file, "utf8");
+  source = source.replace('  exact: { parts: [EXACT], bad: true },', `  exact: { parts: [EXACT], bad: true },
+  "ok-inline": { parts: ['An example is ' + String.fromCharCode(96) + '<invoke name="media_queue"></invoke>' + String.fromCharCode(96) + '.'] },
+  "ok-fenced": { parts: [String.fromCharCode(96).repeat(3) + '\\n<invoke name="media_queue"></invoke>\\n' + String.fromCharCode(96).repeat(3)] },
+  "bare-split": { parts: ['<inv', 'oke name="media_queue">', '</invoke>'], bad: true },`);
+  fs.writeFileSync(file, source);
+  const rows = [];
+  for (const setup of ["telegram", "mcp", "telegram-fallback", "telegram-notools"]) {
+    for (const text of ["exact", "bare-invoke", "bare-split", "inside-settle", "inside-speak", "one-char-chunks", "ok-prose", "ok-inline", "ok-fenced"]) {
+      if (setup.includes("notools") && text.startsWith("inside-")) continue;
+      const result = await run(process.execPath, [file, pkg, setup, "corrected", text], isolation());
+      const line = result.stdout.split("\n").find((value) => value.startsWith("@@"));
+      if (!line) throw new Error(`No completed result for ${setup}/${text}: ${scrub(result.stderr)}`);
+      const row = { version, ...JSON.parse(line.slice(2)) };
+      rows.push(row);
+      console.log(scrub(JSON.stringify(row)));
+    }
+  }
+  for (const text of ["exact", "bare-invoke", "inside-settle"]) {
+    const result = await run(process.execPath, [file, pkg, "telegram", "repeat", text], isolation());
+    const line = result.stdout.split("\n").find((value) => value.startsWith("@@"));
+    if (!line) throw new Error("Retry-exhaustion scenario did not finish");
+    const row = { version, ...JSON.parse(line.slice(2)) };
+    rows.push(row);
+    console.log(scrub(JSON.stringify(row)));
+  }
+  console.log(JSON.stringify({ completed: rows.length, errors: rows.filter((row) => row.error || row.timeout).length }));
+  if (rows.some((row) => row.error || row.timeout)) process.exitCode = 1;
+}
+
+async function daemon() {
+  const sha = "f18602cafd8c38bc503089f0d4d7e52e097a4fe6";
+  const bench = await fixture(sha, ".github/scripts/edge-benchmark.cjs");
+  fs.appendFileSync(bench, "\nObject.assign(module.exports, { writeFakes, startFakeVault, seedAgent });\n");
+  await fixture(sha, ".github/scripts/edge-benchmark-cli.cjs");
+  const file = await fixture(sha, ".github/scripts/see-3898.cjs");
+  let source = fs.readFileSync(file, "utf8");
+  source = source.replace('await look("after the cold start", 75)', 'await look("after the cold start", 18)');
+  source = source.replace('await look("after the restart", 45)', 'await look("after the restart", 18)');
+  source = source.replace('await look("after it came back", 30)', 'await look("after it came back", 5)');
+  source = source.replace('const s = await cli(["status"], null, 60_000)', 'const s = await cli(["status", "--agent", AGENT], null, 60_000)');
+  source = source.replace('  await say("are you there?")', `  await say("are you there?")
+  if (await connects(socket)) {
+    for (const lane of ["outward", "inner"]) {
+      const checked = await cli(["check", "--agent", AGENT, "--lane", lane], null, 60000)
+      const status = await cli(["status", "--agent", AGENT], null, 60000)
+      const json = await cli(["status", "--agent", AGENT, "--json"], null, 60000)
+      console.log("CHECK", lane, checked.code, checked.out, checked.err)
+      console.log("STATUS_AFTER_CHECK", lane, status.out, status.err)
+      console.log("JSON_AFTER_CHECK", lane, json.out, json.err)
+    }
+  }`);
+  fs.writeFileSync(file, source);
+  const result = await run(process.execPath, [file, pkg, version], isolation());
+  console.log(scrub(result.stdout));
+  if (result.stderr) console.log(scrub(result.stderr));
+  if (result.code !== 0 || result.stdout.includes("SCENARIO FAILED TO RUN")) process.exitCode = 1;
+}
+
+async function mcp() {
+  const sha = "ce9d89a4a091709fab918d4944bebec2ddbaacc0";
+  for (const file of ["setup.sh", "try.sh", "model.cjs", "talk.cjs"]) await fixture(sha, `probe/${file}`);
+  const setup = path.join(work, "setup.sh");
+  let source = fs.readFileSync(setup, "utf8");
+  source = source.replace('V=$(npm view @ouro.bot/cli@latest version)', `V=${version}`);
+  source = source.replace('SPEC=@ouro.bot/cli@$V', `SPEC=${path.join(process.env.RUNNER_TEMP, "release", `ouro.bot-cli-${version}.tgz`)}`);
+  fs.writeFileSync(setup, source);
+  const result = await run("bash", ["try.sh", "published"], isolation());
+  console.log(scrub(result.stdout));
+  if (result.stderr) console.log(scrub(result.stderr));
+  if (result.code !== 0 || !result.stdout.includes("checks failed")) process.exitCode = 1;
+}
+
+({ minimax, daemon, mcp }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
+  .catch((error) => { console.error(scrub(String(error))); process.exitCode = 1; });

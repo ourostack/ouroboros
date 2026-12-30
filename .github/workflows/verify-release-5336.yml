@@ -1,0 +1,41 @@
+name: Compare installed releases for 5336
+on:
+  push:
+    branches: [lane/devbox-ouroboros-5336-r520d5b62e019774364fbe5c9]
+    paths:
+      - .github/workflows/verify-release-5336.yml
+      - .github/scripts/verify-release-5336.cjs
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {suite: minimax, version: 0.1.0-alpha.3466}
+          - {suite: minimax, version: 0.1.0-alpha.3530}
+          - {suite: daemon, version: 0.1.0-alpha.3501}
+          - {suite: daemon, version: 0.1.0-alpha.3530}
+          - {suite: mcp, version: 0.1.0-alpha.3462}
+          - {suite: mcp, version: 0.1.0-alpha.3530}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Install the published package in this runner only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          gh release download "v$VERSION" --repo ourostack/ouroboros --pattern '*.tgz' --dir "$RUNNER_TEMP/release"
+          npm install --prefix "$RUNNER_TEMP/installed" --omit=dev --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/release/ouro.bot-cli-$VERSION.tgz" > "$RUNNER_TEMP/install.log" 2>&1 || { echo "Published-package dependency installation failed"; exit 1; }
+          node -p "require('$RUNNER_TEMP/installed/node_modules/@ouro.bot/cli/package.json').version"
+      - name: Exercise only disposable agents and local stand-ins
+        env:
+          SUITE: ${{ matrix.suite }}
+          VERSION: ${{ matrix.version }}
+        run: node .github/scripts/verify-release-5336.cjs "$SUITE" "$VERSION" "$RUNNER_TEMP/installed/node_modules/@ouro.bot/cli"
