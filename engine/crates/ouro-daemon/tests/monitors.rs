@@ -3197,8 +3197,9 @@ fn a_watch_that_lost_only_a_shell_runs_one_copy_and_hears_it() {
 #[cfg(unix)]
 #[test]
 fn a_pause_right_after_a_watch_lost_its_shell_keeps_the_watch() {
+    use ouro_core::Clock as _;
     let when = json!({"wake_on": "line", "match": "^NEWS", "max_wakes": 3});
-    for signal in ["-KILL", "-TERM"] {
+    for (signal, expires) in [("-KILL", false), ("-TERM", false), ("-TERM", true)] {
         let w = world();
         let command = "/bin/sh -c 'echo $$ >> pids; echo started; sleep 60'; true";
         let id = w.monitor(command, when.clone()).unwrap();
@@ -3212,6 +3213,16 @@ fn a_pause_right_after_a_watch_lost_its_shell_keeps_the_watch() {
 
         w.tune(&id, "paused");
         assert!(wait_for(|| copies(&w) == (1, 0)), "{signal}");
+        if expires {
+            w.clock
+                .advance(w.record(&id).expires_at_ms - w.clock.now_ms());
+            w.tune(&id, "watching");
+            assert_eq!(w.scheduler.tick().monitors_fired, [id.as_str()]);
+            let told = w.model.all().pop().unwrap();
+            assert!(told.contains("it expired"), "{told}");
+            assert_eq!(copies(&w), (1, 0));
+            continue;
+        }
         w.tune(&id, "watching");
         assert!(w.scheduler.tick().monitors_fired.is_empty(), "{signal}");
         assert_ne!(w.record(&id).job_id, old.job_id, "{signal}");

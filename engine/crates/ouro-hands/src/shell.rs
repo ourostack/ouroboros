@@ -436,7 +436,7 @@ impl ToolExecutor for ShellTools {
             ),
             ToolDescriptor::new(
                 "job_kill",
-                "Stop a background shell job and everything it started. Returns the job and its recent log tail.",
+                "Stop a running background shell job and everything it started. What a job left running when it finished by itself isn't stopped. Returns the job and its recent log tail.",
                 id,
             )
             .with_effect(Effect::Write, false)

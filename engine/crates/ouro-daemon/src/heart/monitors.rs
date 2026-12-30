@@ -618,8 +618,8 @@ fn follow_job(
     };
     let restarted = job.as_ref().is_some_and(|j| jobs.ended_by_restart(j));
     let code = job.as_ref().and_then(|j| j.exit_code);
-    let killed = now_ms < monitor.expires_at_ms
-        && job.as_ref().is_some_and(|j| unfinished(jobs, monitor, j));
+    let cut_off = job.as_ref().is_some_and(|j| unfinished(jobs, monitor, j));
+    let killed = cut_off && now_ms < monitor.expires_at_ms;
     if killed && !caught_up {
         return false; // the new job has a log of its own, so this one is read to its end first
     }
@@ -674,7 +674,9 @@ fn follow_job(
             }
         }
         Some((JobStatus::Running, _)) => {}
-        Some((JobStatus::Exited, code)) if !(restarted || killed || start_again) => {
+        Some((JobStatus::Exited, code))
+            if !(restarted || killed || start_again || (resume && cut_off)) =>
+        {
             monitor.ended = end("exited", code)
         }
         Some((JobStatus::Killed, _)) if !resume => monitor.ended = end("stopped", None),
