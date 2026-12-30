@@ -312,10 +312,10 @@ export function noteVaultUnlockSelfHeal(config: VaultUnlockConfig, storeKind: Va
   })
 }
 
-function readFromStore(config: VaultUnlockConfig, store: VaultUnlockStoreSelection, deps: VaultUnlockDeps, haveCopy = false): { secret: string; source: VaultUnlockConfig } | null {
+function readFromStore(config: VaultUnlockConfig, store: VaultUnlockStoreSelection, deps: VaultUnlockDeps): { secret: string; source: VaultUnlockConfig } | null {
   const local = openLocalSecretStore(store.kind, deps)
   for (const candidate of vaultConfigCandidates(config)) {
-    const secret = local.read(unlockSlot(candidate), { haveCopy })
+    const secret = local.read(unlockSlot(candidate))
     if (secret) return { secret, source: exactVaultConfig(candidate) }
   }
   return null
@@ -342,21 +342,11 @@ interface LocatedVaultUnlock {
   loaded: { secret: string; source: VaultUnlockConfig } | null
 }
 
-/** Whether a saved file could stand in for the keychain, so that nobody need be asked to unlock it. */
-function haveFileCopy(config: VaultUnlockConfig, deps: VaultUnlockDeps): boolean {
-  try {
-    return readFromApprovedFile(config, deps) !== null
-  } catch {
-    // A copy that can't be opened stands in for nothing. If the keychain fails too, reading it again says why.
-    return false
-  }
-}
-
 function locateVaultUnlock(config: VaultUnlockConfig, deps: VaultUnlockDeps): LocatedVaultUnlock {
   let primary: LocatedVaultUnlock
   try {
     const store = resolveVaultUnlockStore(config, deps)
-    primary = { store, loaded: readFromStore(config, store, deps, store.kind === "macos-keychain" && haveFileCopy(config, deps)) }
+    primary = { store, loaded: readFromStore(config, store, deps) }
   } catch (error) {
     const fallback = readFromApprovedFile(config, deps)
     if (!fallback) throw error
