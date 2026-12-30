@@ -2267,10 +2267,19 @@ fn stands(notes: Option<Vec<Note>>, lost: Option<u64>, machine: &str, since: u64
     }
 }
 
-/// The other machines, by id and name, that had `sense` connected when they last said anything,
-/// and neither said since that the agent stopped there nor were declared lost. However long ago
-/// that was: one that sleeps may still have it. The one heard from last comes first.
-pub fn may_have(daemon: &Daemon, sense: &str) -> Vec<(String, String)> {
+/// Another machine that had a sense connected when it last said anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Had {
+    pub machine: String,
+    pub name: String,
+    /// Its last word was that the agent stopped there. The sense's own job can outlive that.
+    pub stopped: bool,
+}
+
+/// The other machines that had `sense` connected when they last said anything, without those
+/// declared lost since. However long ago that was: one that sleeps may still have it. The one
+/// heard from last comes first.
+pub fn may_have(daemon: &Daemon, sense: &str) -> Vec<Had> {
     let store = daemon.report_store().ok().flatten();
     let losses = store.and_then(|store| store.machine_losses().ok());
     let place = Place::find(daemon.bundle().root()).ok();
@@ -2280,18 +2289,19 @@ pub fn may_have(daemon: &Daemon, sense: &str) -> Vec<(String, String)> {
 }
 
 /// [`may_have`] for a place given by hand, as [`report_at`]. `losses` is when each was declared so.
-pub fn may_have_at(
-    place: &Place,
-    losses: &BTreeMap<String, u64>,
-    sense: &str,
-) -> Vec<(String, String)> {
+pub fn may_have_at(place: &Place, losses: &BTreeMap<String, u64>, sense: &str) -> Vec<Had> {
     let (mut notes, _) = read_notes(place).unwrap_or_default();
     notes.retain(|n| {
         let lost = losses.get(&n.machine).is_some_and(|lost| n.at_ms <= *lost);
-        n.machine != place.machine && !n.stopped && !lost && n.senses.iter().any(|s| s == sense)
+        n.machine != place.machine && !lost && n.senses.iter().any(|s| s == sense)
     });
     notes.sort_by_key(|n| std::cmp::Reverse(n.at_ms));
-    notes.into_iter().map(|n| (n.machine, n.name)).collect()
+    let had = notes.into_iter().map(|n| Had {
+        machine: n.machine,
+        name: n.name,
+        stopped: n.stopped,
+    });
+    had.collect()
 }
 
 /// The machines the agent in `bundle` is known to run on, by id and name, this one first.

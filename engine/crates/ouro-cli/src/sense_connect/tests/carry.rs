@@ -114,7 +114,29 @@ fn what_another_computer_has_or_nobody_saved_is_left_alone() {
     let (said, states) = new.bring(&[&TELEGRAM_BOT, &TEAMS], &kept);
     assert_eq!(states, ["telegram elsewhere", "teams elsewhere"], "{said}");
     assert!(said.contains("stays on Old Mac"), "{said}");
-    assert!(said.contains("launchctl bootout gui/$UID/"), "{said}");
+    // Its job there is all there is of Teams until the vault has it, so that is saved first.
+    let (telegram, teams) = said.split_once("teams").unwrap();
+    assert!(
+        telegram.contains("`ouro update` and then `ouro-v2 down"),
+        "{said}"
+    );
+    assert!(telegram.contains("launchctl bootout gui/$UID/"), "{said}");
+    let save = "run `ouro update` there first, wait two minutes so the agent's vault has";
+    let by_hand = "and run `ouro connect teams --agent ada` here";
+    assert!(!telegram.contains(save), "{said}");
+    assert!(teams.contains(save) && teams.contains(by_hand), "{said}");
+    new.untouched();
+
+    // The same for one that has gone quiet.
+    new.copies = json!([{"name": "Old Mac", "machine": "old", "here": false,
+        "senses": ["teams"], "seen_s_ago": 90_000, "alive": false}, {"here": true, "alive": true}]);
+    let (said, states) = new.bring(&[&TEAMS], &[]);
+    assert_eq!(states, ["teams elsewhere"], "{said}");
+    assert!(said.contains(save) && said.contains(by_hand), "{said}");
+    assert!(
+        said.contains("(its id is `old`), and then run `ouro connect teams"),
+        "{said}"
+    );
     new.untouched();
 
     // It can't tell whether another machine has it.
@@ -137,6 +159,34 @@ fn what_another_computer_has_or_nobody_saved_is_left_alone() {
     let (_, states) = here.bring(&[&TELEGRAM_BOT], &kept);
     assert_eq!(states, ["telegram here"]);
     here.untouched();
+}
+
+/// Its job there starts again at the next login, whichever computer the vault's copy names.
+#[test]
+fn every_computer_that_stopped_gets_the_line_that_ends_its_channel() {
+    for (id, on) in [
+        ("old", "On Desk Mac, paste"),
+        ("new", "On old Mac and on Desk Mac, paste"),
+    ] {
+        let old = Mac::new();
+        old.connect(TOKEN);
+        let kept = [old.record(&TELEGRAM_BOT)];
+        let mut new = Mac::new().alone();
+        new.id = id;
+        let stopped = |machine: &str, name: &str| {
+            json!({"machine": machine, "name": name, "here": false, "stopped": true,
+                "senses": ["telegram"], "seen_s_ago": 90_000, "alive": false})
+        };
+        new.copies = json!([stopped("desk", "Desk Mac"), new.copies[0]]);
+        if id == "new" {
+            let copies = new.copies.as_array_mut().unwrap();
+            copies.push(stopped("old", "old Mac"));
+        }
+        new.needs_a_restart(2);
+        let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
+        assert_eq!(states, ["telegram here"], "{said}");
+        assert!(said.contains(on), "{said}");
+    }
 }
 
 /// Its old computer may be asleep, or have its sync off, and then says nothing.

@@ -306,8 +306,8 @@ struct Connect<'a> {
     machine: &'a dyn Fn() -> Option<(String, String)>,
     /// What [`copies::standing`] says of the machine with this id.
     standing: &'a dyn Fn(&str, u64) -> Standing,
-    /// The other machines, by id and name, that [`copies::may_have`] says may have a sense.
-    may_have: &'a dyn Fn(&str) -> Vec<(String, String)>,
+    /// The other machines that [`copies::may_have`] says had a sense.
+    may_have: &'a dyn Fn(&str) -> Vec<copies::Had>,
     senses: &'a dyn Fn() -> Result<Value, String>,
     pause: Duration,
     /// Whether the daemon has read lately what its copies on other machines are doing.
@@ -1951,12 +1951,16 @@ mod tests {
                         let lost = c["machine"] == "old" && self.old == Standing::Lost;
                         let senses = c["senses"].as_array();
                         c["here"] != true
-                            && c["stopped"] != true
                             && !lost
                             && senses.is_some_and(|all| all.iter().any(|s| s == sense))
                     });
                     let text = |c: &Value, key: &str| c[key].as_str().unwrap_or_default().into();
-                    has.map(|c| (text(c, "machine"), text(c, "name"))).collect()
+                    let had = has.map(|c| copies::Had {
+                        machine: text(c, "machine"),
+                        name: text(c, "name"),
+                        stopped: c["stopped"] == true,
+                    });
+                    had.collect()
                 },
                 senses: &|| {
                     let mut says = self.says.borrow_mut();
