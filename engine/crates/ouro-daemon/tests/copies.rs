@@ -871,9 +871,9 @@ fn a_habit_cancelled_while_a_copy_is_away_is_cancelled_there_before_it_runs() {
     let ran = away.asked("Take the pulse");
     w.pass(2 * MINUTE, &[&away, &third]);
     assert_eq!(pulse_status(&away), "cancelled");
-    let path = w.root("mini").join("habits/pulse.md");
-    let file = std::fs::read_to_string(&path).unwrap();
-    assert!(file.contains("status: cancelled"), "{file}");
+    // The bundle's sync brings the file. Changed here too, it could clash with its deletion there.
+    let file = std::fs::read_to_string(w.root("mini").join("habits/pulse.md")).unwrap();
+    assert!(!file.contains("cancelled"), "{file}");
     w.pass(2 * 60 * MINUTE, &[&away, &third]);
     assert_eq!(away.asked("Take the pulse"), ran);
 
@@ -892,22 +892,26 @@ fn a_habit_cancelled_while_a_copy_is_away_is_cancelled_there_before_it_runs() {
     assert_eq!([&new, &away].map(pulse_status), ["active", "active"]);
 }
 
+/// Two machines can each have made a habit of the same name before their files met.
 #[cfg(unix)]
 #[test]
-fn a_returning_copy_cancels_a_habit_whose_file_it_cannot_write() {
-    use std::os::unix::fs::PermissionsExt;
+fn cancelling_a_habit_leaves_another_of_its_name_on_a_connected_copy_alone() {
     let w = World::new();
-    let (away, by) = (w.start("mini"), w.start("studio"));
-    w.pass(MINUTE, &[&away, &by]);
-    w.pass(10 * MINUTE, &[&by]);
-    let done = pulse_becomes("cancelled", &by, &[&by]).unwrap();
-    assert_eq!(done["later_on"].as_array().unwrap().len(), 1, "{done}");
-    let path = w.root("mini").join("habits/pulse.md");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
-    let ran = away.asked("Take the pulse");
-    w.pass(3 * 60 * MINUTE, &[&away, &by]);
-    assert_eq!(pulse_status(&away), "cancelled");
-    assert_eq!(away.asked("Take the pulse"), ran);
+    let made = |id: &str| {
+        format!(
+            "---\ntitle: Pulse\ninterval: 1h\nhabit_origin: {{\"kind\":\"self\",\"id\":\"{id}\"}}\n---\nTake the pulse.\n"
+        )
+    };
+    for machine in ["mini", "studio"] {
+        std::fs::write(w.root(machine).join("habits/pulse.md"), made(machine)).unwrap();
+    }
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let refused = pulse_becomes("cancelled", &first, &up).unwrap_err();
+    assert!(refused.contains("another habit"), "{refused}");
+    w.pass(2 * MINUTE, &up);
+    assert_eq!(up.map(pulse_status), ["cancelled", "active"]);
 }
 
 /// A run at work when its habit is cancelled finishes, and is the last on any copy.
@@ -976,10 +980,6 @@ fn a_cancelled_habits_run_that_a_restart_cut_off_is_not_run_again() {
     w.pass(10 * MINUTE, &[&second]);
     let done = pulse_becomes("cancelled", &second, &[&second]).unwrap();
     assert_eq!(done["later_on"].as_array().unwrap().len(), 1, "{done}");
-    // Written on Windows.
-    let path = w.root("mini").join("habits/pulse.md");
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("\u{feff}{}", text.replace('\n', "\r\n"))).unwrap();
     let first = w.start("mini");
     let up = [&first, &second];
     let asked = |copy: &Copy| copy.asked("Take the pulse") + copy.asked("go on");

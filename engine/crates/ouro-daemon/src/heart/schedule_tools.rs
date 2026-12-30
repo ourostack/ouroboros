@@ -4,7 +4,7 @@
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
-use super::copies::habit_cancels::{self, HabitCancel};
+use super::copies::habit_cancels;
 use super::hand_off;
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
@@ -1089,10 +1089,21 @@ impl ScheduleTools {
             {
                 hook();
             }
-            let current_status = self
+            let here = self
                 .store
                 .get_record(KIND_HABITS, id)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            // An older copy doesn't say which habit it means.
+            if made_for_another
+                && let Some(origin) = input.get(HABIT_ORIGIN)
+                && let Some(here) = &here
+                && here.body["frontmatter"][HABIT_ORIGIN].as_str() != origin.as_str()
+            {
+                return Err(format!(
+                    "`{id}` is another habit on this machine, made separately, so it was left as it is"
+                ));
+            }
+            let current_status = here
                 .as_ref()
                 .map(|rec| extract_habit_status(&rec.body).to_string())
                 .unwrap_or_else(|| "active".into());
@@ -1230,6 +1241,7 @@ impl ScheduleTools {
                     "id": id,
                     "status": status,
                     "_ouro_status_revision": revision,
+                    HABIT_ORIGIN: rec.body["frontmatter"][HABIT_ORIGIN],
                 }),
                 ctx.trust,
                 cancel,
@@ -1530,7 +1542,7 @@ impl ToolExecutor for ScheduleTools {
 }
 
 /// Held while a habit's file is read and rewritten.
-fn writing_habits() -> MutexGuard<'static, ()> {
+pub(super) fn writing_habits() -> MutexGuard<'static, ()> {
     static WRITING: Mutex<()> = Mutex::new(());
     WRITING.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1562,61 +1574,6 @@ fn write_out_builtin_habit(store: &ArcStore, id: &str, path: &std::path::Path) -
     std::fs::create_dir_all(path.parent()?).ok()?;
     std::fs::write(path, &text).ok()?;
     Some(text)
-}
-
-/// Carries out here the `cancel` another copy made, and says whether that changed anything.
-/// `None` when this copy doesn't have that habit, or the revision isn't one.
-pub(super) fn cancel_habit_here(
-    root: &std::path::Path,
-    store: &ArcStore,
-    cancel: &HabitCancel,
-) -> Result<Option<bool>, String> {
-    let (id, revision) = (&*cancel.id, &*cancel.revision);
-    if status_revision_parts(revision).is_none() {
-        return Ok(None);
-    }
-    let _writing = writing_habits();
-    sync_bundle_habits_dir(root, store).map_err(|e| e.to_string())?;
-    let habit = store
-        .get_record(KIND_HABITS, id)
-        .map_err(|e| e.to_string())?;
-    let Some(habit) = habit else {
-        return Ok(None);
-    };
-    if habit.body["frontmatter"][HABIT_ORIGIN].as_str() != cancel.origin.as_deref() {
-        return Ok(None);
-    }
-    // With the cancel's own revision, somebody has changed the file by hand since.
-    if habit_cancelled(extract_habit_status(&habit.body))
-        || habit.body["frontmatter"][HABIT_STATUS_REVISION].as_str() == Some(revision)
-    {
-        return Ok(Some(false));
-    }
-    let path = root.join("habits").join(format!("{id}.md"));
-    let changes = [
-        ("status", "cancelled".to_string()),
-        (HABIT_STATUS_REVISION, revision.to_string()),
-    ];
-    // The record first: a file that can't be written doesn't keep the habit running.
-    let mut body = habit.body;
-    body["status"] = json!("cancelled");
-    for (key, value) in &changes {
-        body["frontmatter"][*key] = json!(value);
-    }
-    store
-        .cas_update(KIND_HABITS, id, habit.generation, &body)
-        .map_err(|e| e.to_string())?;
-    let stale = |why: String| {
-        format!("habit `{id}` is cancelled here, but habits/{id}.md doesn't say so: {why}")
-    };
-    let updated = std::fs::read_to_string(&path)
-        .ok()
-        .or_else(|| write_out_builtin_habit(store, id, &path))
-        .and_then(|text| set_frontmatter(&text, &changes))
-        .ok_or_else(|| stale("it can't be read or has no frontmatter".into()))?;
-    std::fs::write(&path, updated).map_err(|e| stale(e.to_string()))?;
-    sync_bundle_habits_dir(root, store).map_err(|e| e.to_string())?;
-    Ok(Some(true))
 }
 
 pub(super) const HABIT_STATUS_REVISION: &str = "_ouro_status_revision";

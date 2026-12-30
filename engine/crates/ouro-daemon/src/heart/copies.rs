@@ -1262,7 +1262,7 @@ impl Copies {
                     Level::Error,
                     self.clock.now_ms(),
                 )
-                .attr("error", error),
+                .attr("error", error.to_string()),
             );
         }
         let now = self.clock.now_ms();
