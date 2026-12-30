@@ -1868,8 +1868,10 @@ exec git "$@"
                 // from the tries below.
                 let second = scope.spawn(|| sync(&root, &to, &going));
                 let third = scope.spawn(|| sync(&root, &to, &stopped));
+                thread::sleep(Duration::from_millis(200));
                 stopped.store(true, Ordering::SeqCst);
                 assert!(!third.join().unwrap());
+                assert_eq!(w.sh("cat twin.ouro/state/tidy-tries"), "start");
                 assert!(first.join().unwrap());
                 assert!(second.join().unwrap());
             });

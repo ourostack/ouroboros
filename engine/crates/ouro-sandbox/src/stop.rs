@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Child;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(unix)]
@@ -51,6 +53,10 @@ static TOLD: AtomicI32 = AtomicI32::new(0);
 // 1 s: slugger-mini-ouroboros-4080 2026-12-30, #4791, for git to take its locks away on a busy Mac and leave most of launchd's 5 s to save the last changes; guess
 #[cfg(unix)]
 const ASKED: Duration = Duration::from_secs(1);
+
+/// While [`stop_foreground`] ends every command, having asked each one already.
+#[cfg(unix)]
+static STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// Asks each of these groups to end, and waits until they have or [`ASKED`] is over.
 #[cfg(unix)]
@@ -228,14 +234,18 @@ impl Foreground {
         #[cfg(unix)]
         if self.0.container.is_none() {
             if interrupted || output_open() {
+                // Asking twice would cut short what it does before it ends.
+                let asked = STOPPING.load(Ordering::SeqCst);
                 // A refusal counts only if the kill below is refused too: Linux also refuses to
                 // signal a root command that has just ended and whose output is still being read.
-                let _ = procinfo::signal_group(self.0.pid, libc::SIGTERM);
+                if !asked {
+                    let _ = procinfo::signal_group(self.0.pid, libc::SIGTERM);
+                }
                 // 250 ms: Copilot, 2026-12-22, the grace the MCP client gives a server it stops,
                 // enough for a short handler without making a cancelled turn wait (an estimate).
                 // Tests give a busy runner longer.
-                let grace = if cfg!(test) { 2_000 } else { 250 };
-                let deadline = Instant::now() + Duration::from_millis(grace);
+                let grace = Duration::from_millis(if cfg!(test) { 2_000 } else { 250 });
+                let deadline = Instant::now() + if asked { ASKED } else { grace };
                 while (interrupted || output_open()) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -327,6 +337,16 @@ fn windows_cancel_or_deadline_at_the_launch_lock_never_runs_the_command() {
     }
 }
 
+/// Foreground commands are being stopped until this is dropped.
+struct Stopping(#[allow(dead_code)] MutexGuard<'static, Vec<Arc<Running>>>);
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        STOPPING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Ends every foreground command and all it started, asking them first. Until the answer is dropped, none starts
 /// and none that was killed reports back, so hold it until the process ends.
 #[must_use]
@@ -334,13 +354,14 @@ pub fn stop_foreground() -> impl Sized {
     let running = running();
     #[cfg(unix)]
     {
+        STOPPING.store(true, Ordering::SeqCst);
         let plain = running.iter().filter(|c| c.container.is_none());
         ask_to_end(&plain.map(|c| c.pid).collect::<Vec<_>>());
     }
     for command in running.iter() {
         command.stop();
     }
-    running
+    Stopping(running)
 }
 
 /// Has SIGTERM and SIGINT wait for [`stop_if_told`], which a loop must then call. One sent again
