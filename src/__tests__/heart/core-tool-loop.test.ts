@@ -297,6 +297,87 @@ describe("relationship-scoped canonical option boundaries", () => {
     expect(custom).not.toHaveBeenCalled()
   })
 
+  describe("a person whose turn isn't offered ponder", () => {
+    const pendingWork = {
+      inner: { job: { status: "queued", content: null, origin: null, mode: "reflect", obligationStatus: "pending", surfacedResult: null, queuedAt: null, startedAt: null, surfacedAt: null } },
+    } as unknown as NonNullable<import("../../heart/core").RunAgentOptions["activeWorkFrame"]>
+    const PONDER_REFUSAL = "someone is waiting for your answer. finish the thought first, or ponder to keep working on it privately."
+    const NOTHING_QUEUED = "this turn can't queue private work"
+
+    /** Runs one turn offering only these tools, and returns what the person got and what the model was sent back. */
+    async function turn(ask: string, offered: string[], options: Partial<import("../../heart/core").RunAgentOptions> = {}) {
+      const base = context()
+      const delivered: string[] = []
+      const callbacks = makeCallbacks({
+        onTextChunk: vi.fn((chunk: string) => { delivered.push(chunk) }),
+        onClearText: vi.fn(() => { delivered.length = 0 }),
+      })
+      const { runAgent } = await import("../../heart/core")
+      const result = await runAgent([{ role: "user", content: ask }], callbacks, "telegram", undefined, {
+        ...options, toolContext: { ...base, relationshipAuthorization: { ...base.relationshipAuthorization, advertisedToolNames: offered } },
+      })
+      const sentBack = mockCreate.mock.calls.slice(1).map(([request]) => JSON.stringify(request.messages.filter((message: { role: string }) => message.role !== "system"))).join("\n")
+      return { result, delivered: delivered.join(""), sentBack }
+    }
+
+    it("answers them while the agent has private work pending", async () => {
+      mockCreate.mockReturnValueOnce(call("settle", { answer: "The kitchen light is off." }))
+      const { result, delivered } = await turn("is the kitchen light on?", ["house_status", "settle", "speak"], { activeWorkFrame: pendingWork })
+      expect(result.outcome).toBe("settled")
+      expect(delivered).toBe("The kitchen light is off.")
+      expect(mockCreate).toHaveBeenCalledOnce()
+    })
+
+    it("still holds a turn that has ponder to that work", async () => {
+      mockCreate
+        .mockReturnValueOnce(call("settle", { answer: "The kitchen light is off." }))
+        .mockReturnValueOnce(call("observe", { reason: "holding" }))
+      const { delivered, sentBack } = await turn("is the kitchen light on?", ["house_status", "settle", "speak", "observe", "ponder"], { activeWorkFrame: pendingWork })
+      expect(delivered).toBe("")
+      expect(sentBack).toContain(PONDER_REFUSAL)
+    })
+
+    it.each([
+      ["a settle", () => call("settle", { answer: "Your private pass is queued; I'll come back later." }), {}],
+      ["plain text", () => makeStream([makeChunk("Your private pass is queued; I'll come back later.")]), { toolChoiceRequired: false }],
+    ] as const)("is told nothing is queued, and not to use ponder, when it promises a private return by %s", async (_how, first, options) => {
+      mockCreate.mockReturnValueOnce(first()).mockReturnValueOnce(call("settle", { answer: "Blue would suit it." }))
+      const { delivered, sentBack } = await turn("think about the paint and report back", ["settle", "speak"], options)
+      expect(sentBack).toContain(NOTHING_QUEUED)
+      expect(sentBack).not.toContain("ponder")
+      expect(delivered).toBe("Blue would suit it.")
+    })
+
+    it.each([
+      ["a settle", (answer: string) => call("settle", { answer }), {}],
+      ["plain text", (answer: string) => makeStream([makeChunk(answer)]), { toolChoiceRequired: false }],
+    ] as const)("sends %s back over a private return once, so an honest no reaches them", async (_how, reply, options) => {
+      const honest = "I can't think it over and come back to you later, but blue would suit it."
+      mockCreate.mockReturnValueOnce(reply("Your private pass is queued.")).mockReturnValueOnce(reply(honest))
+      const { result, delivered } = await turn("think about the paint and report back", ["settle", "speak"], options)
+      expect(result.outcome).toBe("settled")
+      expect(delivered).toBe(honest)
+      expect(mockCreate).toHaveBeenCalledTimes(2)
+    })
+
+    it("keeps a plain-text answer when other corrections have used up the retries", async () => {
+      const thinking = () => makeStream([makeChunk("<think>hmm</think>")])
+      mockCreate.mockReturnValueOnce(thinking()).mockReturnValueOnce(thinking()).mockReturnValueOnce(makeStream([makeChunk("Yes, and it closes later on Saturday.")]))
+      const { delivered } = await turn("I think I need to return this kettle. Is the shop open?", ["settle", "speak"], { toolChoiceRequired: true })
+      expect(delivered).toBe("Yes, and it closes later on Saturday.")
+    })
+
+    it.each([
+      { offered: ["settle", "speak"], ending: "calling settle with your answer. emit" },
+      { offered: ["settle", "speak", "observe"], ending: "calling settle with your answer (or observe). emit" },
+      { offered: ["settle", "speak", "observe", "ponder"], ending: "calling settle with your answer (or ponder/observe). emit" },
+    ])("names only offered ways to end a turn that called no tool: $offered", async ({ offered, ending }) => {
+      mockCreate.mockReturnValueOnce(makeStream([makeChunk("<think>hmm</think>")])).mockReturnValueOnce(call("settle", { answer: "Hello." }))
+      const { sentBack } = await turn("hello", offered, { toolChoiceRequired: true })
+      expect(sentBack).toContain(ending)
+    })
+  })
+
   it("runs the current relationship gate before a custom ordinary executor", async () => {
     const { resolveToolDefinition } = await import("../../repertoire/tools")
     const toolContext = context()
@@ -2455,6 +2536,21 @@ describe("runAgent tool loop guard", () => {
       const batched = await run(execTool)
       expect(batched.completion?.answer).toBe("all done in batches")
       expect(execTool).toHaveBeenCalledTimes(42)
+    })
+
+    it.each([
+      { who: "someone with ponder, over pending private work", ask: "keep probing", report: "probed once, and it was fine", engineTools: {} },
+      { who: "someone without ponder, whatever it says about later", ask: "think about the probe and report back", report: "probed once; I can't return to it later", engineTools: { allowedEngineTools: ["settle"] } },
+    ])("delivers the last progress report to $who", async ({ ask, report, engineTools }) => {
+      const { MAX_PROVIDER_ITERATIONS, runAgent } = await import("../../heart/core")
+      for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
+      mockCreate.mockReturnValueOnce(settleCall(report))
+      const result = await runAgent([{ role: "user", content: ask }], makeCallbacks(), "cli", undefined, {
+        tools: [probeTool] as any, execTool: vi.fn().mockResolvedValue("ok"), toolContext: { signin: async () => undefined, ...engineTools } as any,
+        activeWorkFrame: { inner: { job: { status: "queued", obligationStatus: "pending" } } } as any,
+      })
+      expect(result.outcome).toBe("settled")
+      expect(result.completion?.answer).toBe(report)
     })
 
     it("stops a turn that goes round a circle of the same calls, however wide the circle", async () => {
