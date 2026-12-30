@@ -11,12 +11,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+// 1024 px: Microsoft's documented limit, read 2026-12-30; past it Teams may show nothing.
 const MAX_SIDE: u32 = 1024;
+// 1 MB: Microsoft's documented limit, read 2026-12-30; past it Teams may show nothing.
 const MAX_BYTES: usize = 1024 * 1024;
-/// The host allows a file up to 25 MB; nothing bigger is read here.
-const MAX_READ: u64 = 25 * 1024 * 1024;
-/// Making a picture smaller takes about a second. Every Teams chat waits meanwhile, and the host
-/// allows this much for each picture (`receipt_timeout`).
+// 12 s: this change's agent, 2026-12-30; it took 0.6 s on a loaded Mac, every Teams chat waits
+// meanwhile, and the host allows 15 (`receipt_timeout`). A guess.
 const PATIENCE: Duration = Duration::from_secs(12);
 
 /// The message attachment showing `a`, or why Teams can't show it.
@@ -24,9 +24,6 @@ pub(crate) fn inline(a: &AttachmentRef) -> Result<Value, String> {
     let path = a.path.as_deref().ok_or("its file isn't here")?;
     let path = Path::new(path);
     let unread = |e: std::io::Error| format!("its file can't be read: {}", e.kind());
-    if std::fs::metadata(path).map_err(unread)?.len() > MAX_READ {
-        return Err("it is too big".into());
-    }
     let bytes = std::fs::read(path).map_err(unread)?;
     let mime = sniff_mime(&bytes).unwrap_or_default();
     if !mime.starts_with("image/") {
