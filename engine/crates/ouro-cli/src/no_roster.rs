@@ -318,11 +318,9 @@ fn not_found(
 fn on_v2_elsewhere(name: &str) -> Option<String> {
     let home = user_home_dir()?;
     let fleet = doctor_fleet::read_fleet(&doctor_fleet::fleet_path(&home)).ok()?;
-    fleet
-        .into_iter()
-        .find(|m| m.agent == name && (m.ssh.is_some() || m.v1))
+    doctor_fleet::elsewhere(&fleet, name)
         .filter(|m| !m.v1)
-        .and_then(|m| m.ssh)
+        .and_then(|m| m.ssh.clone())
 }
 
 /// How the doctor line names the agent at `bundle`. A path the person gave stays that path. A
@@ -335,11 +333,8 @@ fn doctor_names(bundle: &Path, by_path: bool) -> String {
         return path;
     };
     let elsewhere = user_home_dir().is_some_and(|home| {
-        doctor_fleet::read_fleet(&doctor_fleet::fleet_path(&home)).is_ok_and(|fleet| {
-            fleet
-                .iter()
-                .any(|m| m.agent == name && (m.ssh.is_some() || m.v1))
-        })
+        doctor_fleet::read_fleet(&doctor_fleet::fleet_path(&home))
+            .is_ok_and(|fleet| doctor_fleet::elsewhere(&fleet, name).is_some())
     });
     if by_path || elsewhere || !named.starts_with("--agent ") {
         path
