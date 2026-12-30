@@ -1,0 +1,41 @@
+name: probe-5345
+on:
+  push:
+    branches: [probe/5345-windows-watch]
+permissions:
+  contents: read
+jobs:
+  watch:
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [new, old]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        shell: bash
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - if: matrix.code == 'old'
+        run: |
+          git checkout 9a2c9e05d9 -- crates/ouro-sandbox crates/ouro-hands
+          echo 'pub fn created_at(_pid: u32) -> Option<u64> { Some(0) }' >> crates/ouro-sandbox/src/lib.rs
+          git status --short
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo test -p ouro-daemon --test ouro-daemon --no-run
+      - run: |
+          failed=0
+          for round in $(seq ${{ matrix.code == 'new' && 15 || 1 }}); do
+            for t in a_windows_watch_that_lost_only_a_shell_runs_one_copy_and_hears_it a_windows_shell_lost_while_no_daemon_ran_never_makes_two_copies what_a_nameless_windows_job_may_have_left_is_named_and_no_copy_starts_beside_it; do
+              echo "== round $round $t"
+              cargo test -q -p ouro-daemon --test ouro-daemon -- --exact "monitors::$t" || failed=$((failed + 1))
+            done
+          done
+          echo "failed: $failed"
+          [ "$failed" = 0 ]
