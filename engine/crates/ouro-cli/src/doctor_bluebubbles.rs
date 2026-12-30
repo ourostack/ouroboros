@@ -38,7 +38,7 @@ pub(crate) fn line(home: &Path, app: &Path, redact: impl Fn(&str) -> String) -> 
         }
         Ok(_) => "BlueBubbles' helper isn't ours, so replies may get lost behind typing dots and arrive without bold or italic".to_string(),
         Err(why) if why.kind() == ErrorKind::NotFound => {
-            format!("there is no helper at {}", helper.display())
+            format!("there is no helper at {}, so BlueBubbles has to be installed again first", helper.display())
         }
         // It may well be ours, so this is neither a fault nor proof that one has gone.
         Err(why) => {
@@ -59,7 +59,7 @@ pub(crate) fn line(home: &Path, app: &Path, redact: impl Fn(&str) -> String) -> 
     Some(Line {
         ok: false,
         fix: Some(format!(
-            "on the Mac this line is about: after an update the `bot.ouro.bluebubbles-fixes` job puts our helper back, which took 8 minutes on a busy Mac. If it hasn't, read `{folder}/install.log`. If that says it doesn't know BlueBubbles' new helper, check whether a release now has both fixes. Otherwise install our latest release as {README} says, which restarts Messages and can restart BlueBubbles. If this Mac should run BlueBubbles as it comes, run `\"{folder}/install.sh\" --undo`, do what it says if it kept nothing for this version, and only then delete that folder"
+            "on the Mac this line is about: after an update the `bot.ouro.bluebubbles-fixes` job puts our helper back, which took 8 minutes on a busy Mac. If it hasn't, read `{folder}/install.log`. If that says it doesn't know BlueBubbles' new helper, check whether that one has both fixes: if so, this Mac can run BlueBubbles as it comes. Otherwise install our latest release as {README} says, which restarts Messages and can restart BlueBubbles. If this Mac should run BlueBubbles as it comes, run `\"{folder}/install.sh\" --undo`, do what it says if it kept nothing for this version, and only then delete that folder"
         )),
         actor: Some("agent-runnable".into()),
         // The log moves on while the problem stays the same.
