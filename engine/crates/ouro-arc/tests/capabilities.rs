@@ -107,6 +107,48 @@ fn habits_sync_loads_valid_markdown_skips_operational_files_and_is_idempotent() 
 }
 
 #[test]
+fn a_stale_habit_snapshot_cannot_undo_cancellation() {
+    for status in ["Cancelled", "Canceled"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let stale = HabitInput {
+            file: "pulse.md".into(),
+            title: "Pulse".into(),
+            cadence: Some("1h".into()),
+            last_run: None,
+            status: Some("active".into()),
+            frontmatter: BTreeMap::from([("status".into(), "active".into())]),
+            body: "Work.".into(),
+        };
+        store.sync_habits(std::slice::from_ref(&stale)).unwrap();
+        let mut cancelled = stale.clone();
+        cancelled.status = Some(status.into());
+        cancelled.frontmatter.insert("status".into(), status.into());
+        assert_eq!(
+            store
+                .sync_habits(std::slice::from_ref(&cancelled))
+                .unwrap()
+                .updated,
+            1
+        );
+        cancelled.body = "Updated instructions, still cancelled.".into();
+        assert_eq!(store.sync_habits(&[cancelled]).unwrap().updated, 1);
+        let generation = store
+            .get_record(KIND_HABITS, "pulse")
+            .unwrap()
+            .unwrap()
+            .generation;
+
+        let receipt = store.sync_habits(&[stale]).unwrap();
+        assert_eq!(receipt.unchanged, 1);
+        assert_eq!(receipt.updated, 0);
+        let record = store.get_record(KIND_HABITS, "pulse").unwrap().unwrap();
+        assert_eq!(record.body["status"], status);
+        assert_eq!(record.generation, generation);
+    }
+}
+
+#[test]
 fn compact_flight_events_prunes_by_age_and_max_rows_and_vacuums() {
     let dir = tempfile::tempdir().unwrap();
     let store = ArcStore::open_bundle(dir.path()).unwrap();

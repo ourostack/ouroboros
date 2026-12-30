@@ -100,6 +100,7 @@ pub struct ScheduleTools {
     event_relay: Option<crate::senses::events::Relay>,
     copies: CopiesSlot,
     jobs: Option<Arc<ouro_hands::JobManager>>,
+    habit_write: Mutex<()>,
     is_card: IsCard,
 }
 
@@ -150,6 +151,7 @@ impl ScheduleTools {
             event_relay: None,
             copies: CopiesSlot::default(),
             jobs: None,
+            habit_write: Mutex::new(()),
             is_card: Arc::new(|_| false),
         }
     }
@@ -1080,7 +1082,13 @@ impl ScheduleTools {
         Some(text)
     }
 
-    fn tune_habit(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn tune_habit(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let input = &call.input;
         if ctx.trust < Trust::Family {
             return Err(format!(
                 "`tune_habit` changes the agent's own habits, so it needs Family trust; this turn has {}",
@@ -1094,6 +1102,7 @@ impl ScheduleTools {
             .as_ref()
             .ok_or_else(|| "this runtime has no bundle to edit habits in".to_string())?;
         let path = root.join("habits").join(format!("{id}.md"));
+        let made_for_another = ctx.action_key.as_deref() == Some(call.id.as_str());
         let mut changes: Vec<(&str, String)> = Vec::new();
         for key in ["cadence", "after_activity", "status", "machine"] {
             let Some(v) = input.get(key) else { continue };
@@ -1144,6 +1153,10 @@ impl ScheduleTools {
                     .into(),
             );
         }
+        let _habit_write = self
+            .habit_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let text = std::fs::read_to_string(&path)
             .ok()
             .or_else(|| self.write_out_builtin_habit(id, &path))
@@ -1160,6 +1173,103 @@ impl ScheduleTools {
                     known.join(", ")
                 )
             })?;
+        let requested_status = changes
+            .iter()
+            .find(|(key, _)| *key == "status")
+            .map(|(_, status)| status.clone());
+        let mut status_revision_to_send = None;
+        if requested_status.is_some() {
+            let synced = sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
+            if synced.inserted + synced.updated > 0
+                && let Some(hook) = &self.on_arc_write
+            {
+                hook();
+            }
+            let current_status = self
+                .store
+                .get_record(KIND_HABITS, id)
+                .map_err(|e| e.to_string())?
+                .as_ref()
+                .map(|rec| extract_habit_status(&rec.body).to_string())
+                .unwrap_or_else(|| "active".into());
+            if habit_cancelled(&current_status) && requested_status.as_deref() != Some("cancelled")
+            {
+                return Err(format!(
+                    "habit `{id}` is cancelled and cannot be resumed; create a new habit instead"
+                ));
+            }
+            let current_revision = habit_status_revision(&text);
+            if current_revision.is_some_and(|revision| status_revision_parts(revision).is_none()) {
+                return Err(format!(
+                    "habits/{id}.md has an invalid `{HABIT_STATUS_REVISION}`; remove that frontmatter field and retry"
+                ));
+            }
+            let revision = if made_for_another {
+                let revision = input
+                    .get(HABIT_STATUS_REVISION)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|revision| !revision.is_empty())
+                    .ok_or_else(|| {
+                        format!("forwarded habit status is missing `{HABIT_STATUS_REVISION}`")
+                    })?;
+                if status_revision_parts(revision).is_none() {
+                    return Err(format!(
+                        "forwarded habit status has an invalid `{HABIT_STATUS_REVISION}`"
+                    ));
+                }
+                let newly_cancelled = requested_status.as_deref() == Some("cancelled")
+                    && !current_status.eq_ignore_ascii_case("cancelled");
+                if !newly_cancelled && !status_revision_is_newer(revision, current_revision) {
+                    sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
+                    if let Some(hook) = &self.on_arc_write {
+                        hook();
+                    }
+                    let now_ms = self.clock.now_ms();
+                    let rec = self
+                        .store
+                        .get_record(KIND_HABITS, id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| {
+                            format!(
+                                "habits/{id}.md no longer syncs as a habit; check its frontmatter"
+                            )
+                        })?;
+                    let due = self.store.habit_due(&rec, now_ms);
+                    let next = match (extract_habit_status(&rec.body), due.next_ms) {
+                        (status, _) if habit_cancelled(status) => {
+                            "cancelled: it will not run again; create a new habit to replace it"
+                                .into()
+                        }
+                        ("paused", _) => {
+                            "paused: it runs only with run_habit_now until you set status active"
+                                .into()
+                        }
+                        (_, Some(at)) => format_iso8601_utc(at.max(now_ms)),
+                        (_, None) if due.after_activity_ms.is_some() => {
+                            "after the next conversation settles".into()
+                        }
+                        (_, None) => {
+                            "never on its own: it has no cadence or after_activity".to_string()
+                        }
+                    };
+                    return Ok(json!({
+                        "id": id,
+                        "changed": [],
+                        "rhythm": due.rhythm(),
+                        "status": extract_habit_status(&rec.body),
+                        "next_run": next,
+                        "also_on": [],
+                    })
+                    .to_string());
+                }
+                revision.to_string()
+            } else {
+                next_status_revision(current_revision, self.clock.now_ms())?
+            };
+            changes.push((HABIT_STATUS_REVISION, revision.clone()));
+            status_revision_to_send = Some(revision);
+        }
         let updated = set_frontmatter(&text, &changes)
             .ok_or_else(|| format!("habits/{id}.md has no `---` frontmatter to change"))?;
         std::fs::write(&path, updated).map_err(|e| format!("cannot write habits/{id}.md: {e}"))?;
@@ -1176,13 +1286,13 @@ impl ScheduleTools {
                 format!("habits/{id}.md no longer syncs as a habit; check its frontmatter")
             })?;
         let due = self.store.habit_due(&rec, now_ms);
+        let status = extract_habit_status(&rec.body);
         let next = match (extract_habit_status(&rec.body), due.next_ms) {
+            (status, _) if habit_cancelled(status) => {
+                "cancelled: it will not run again; create a new habit to replace it".into()
+            }
             ("paused", _) => {
                 "paused: it runs only with run_habit_now until you set status active".into()
-            }
-            (status, _) if habit_cancelled(status) => {
-                "cancelled: it never runs, not even with run_habit_now, until you set status active"
-                    .into()
             }
             (_, Some(at)) => format_iso8601_utc(at.max(now_ms)),
             (_, None) if due.after_activity_ms.is_some() => {
@@ -1190,14 +1300,36 @@ impl ScheduleTools {
             }
             (_, None) => "never on its own: it has no cadence or after_activity".to_string(),
         };
-        Ok(json!({
+        let mut result = json!({
             "id": id,
-            "changed": changes.iter().map(|(k, v)| json!({*k: v})).collect::<Vec<_>>(),
+            "changed": changes
+                .iter()
+                .filter(|(key, _)| *key != HABIT_STATUS_REVISION)
+                .map(|(k, v)| json!({*k: v}))
+                .collect::<Vec<_>>(),
             "rhythm": due.rhythm(),
-            "status": extract_habit_status(&rec.body),
+            "status": status,
             "next_run": next,
-        })
-        .to_string())
+            "also_on": [],
+        });
+        drop(_habit_write);
+        if !made_for_another
+            && let Some(status) = requested_status
+            && let Some(revision) = status_revision_to_send
+            && let Some(copies) = others(&self.copies, &call.id, ctx)
+        {
+            result["also_on"] = json!(copies.tune_habit_on_others(
+                &ctx.session_id,
+                &json!({
+                    "id": id,
+                    "status": status,
+                    "_ouro_status_revision": revision,
+                }),
+                ctx.trust,
+                cancel,
+            )?);
+        }
+        Ok(result.to_string())
     }
 
     /// A local `ouro event submit` adapter can still feed the watch without a relay.
@@ -1418,7 +1550,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause, resume or end it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), run it after people stop messaging you (`after_activity`), pause or resume it, permanently cancel it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. A status change also reaches every connected copy and names any copy that could not confirm it. A cancelled habit cannot be resumed; create a new habit to replace it. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -1426,7 +1558,7 @@ impl ToolExecutor for ScheduleTools {
                         "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
                         "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). `none` drops it."},
                         "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you in a chat (`10m`; MCP and CLI sessions don't count), at most once per conversation. `none` drops it."},
-                        "status": {"type": "string", "enum": ["active", "paused", "cancelled"], "description": "`paused` stops it until you set `active` again; run_habit_now still works. `cancelled` ends it: it never runs."},
+                        "status": {"type": "string", "enum": ["active", "paused", "cancelled"], "description": "`paused` stops it until you set `active` again; run_habit_now still works. `cancelled` permanently ends it: it never runs."},
                         "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. `none` lets any copy run it."}
                     }
                 }),
@@ -1486,7 +1618,7 @@ impl ToolExecutor for ScheduleTools {
             },
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
             "hand_off" => self.hand_off(&call.input, ctx),
-            "tune_habit" => self.tune_habit(&call.input, ctx),
+            "tune_habit" => self.tune_habit(call, ctx, cancel),
             other => Err(format!(
                 "unknown schedule tool `{other}` in session {}",
                 ctx.session_id
@@ -1497,6 +1629,54 @@ impl ToolExecutor for ScheduleTools {
             Err(text) => ToolOutcome::error(text),
         }
     }
+}
+
+const HABIT_STATUS_REVISION: &str = "_ouro_status_revision";
+
+fn habit_status_revision(text: &str) -> Option<&str> {
+    let head = text.strip_prefix("---\n")?.split_once("\n---")?.0;
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (key.trim() == HABIT_STATUS_REVISION)
+            .then(|| value.trim().trim_matches(|c| c == '"' || c == '\''))
+    })
+}
+
+fn status_revision_parts(revision: &str) -> Option<(u64, &str)> {
+    let (counter, event) = revision.split_once(':')?;
+    if counter.len() != 20
+        || !counter.bytes().all(|byte| byte.is_ascii_digit())
+        || event.len() != 16
+        || !event.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some((counter.parse().ok()?, event))
+}
+
+fn status_revision_is_newer(candidate: &str, current: Option<&str>) -> bool {
+    let Some(candidate) = status_revision_parts(candidate) else {
+        return false;
+    };
+    current
+        .and_then(status_revision_parts)
+        .is_none_or(|current| candidate > current)
+}
+
+fn next_status_revision(current: Option<&str>, now_ms: u64) -> Result<String, String> {
+    let next = match current {
+        Some(current) => status_revision_parts(current)
+            .ok_or_else(|| format!("invalid `{HABIT_STATUS_REVISION}`"))?
+            .0
+            .checked_add(1)
+            .ok_or_else(|| format!("`{HABIT_STATUS_REVISION}` is exhausted"))?,
+        None => 0,
+    };
+    Ok(format!(
+        "{:020}:{}",
+        now_ms.max(next),
+        random_hex(&OsRng, 8)
+    ))
 }
 
 /// `text` with each `key: value` in `changes` set in its leading `---` frontmatter: replaced
@@ -1510,14 +1690,11 @@ fn set_frontmatter(text: &str, changes: &[(&str, String)]) -> Option<String> {
     for (key, value) in changes {
         let at = lines
             .iter()
-            .position(|l| l.split_once(':').is_some_and(|(k, _)| k.trim() == *key));
-        match (at, value.is_empty()) {
-            (Some(i), true) => {
-                lines.remove(i);
-            }
-            (Some(i), false) => lines[i] = format!("{key}: {value}"),
-            (None, false) => lines.push(format!("{key}: {value}")),
-            (None, true) => {}
+            .position(|l| l.split_once(':').is_some_and(|(k, _)| k.trim() == *key))
+            .unwrap_or(lines.len());
+        lines.retain(|l| !l.split_once(':').is_some_and(|(k, _)| k.trim() == *key));
+        if !value.is_empty() {
+            lines.insert(at, format!("{key}: {value}"));
         }
     }
     Some(format!("---\n{}{tail}", lines.join("\n")))
@@ -1624,5 +1801,52 @@ mod source_warning_tests {
             });
             assert!(reply.get("warning").is_none(), "{reply}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn habit_status_changes_replace_duplicate_fields() {
+        let file = "---\nstatus: active\ncadence: 1h\nstatus: active\n---\nWork.\n";
+        assert_eq!(
+            set_frontmatter(file, &[("status", "cancelled".into())]).unwrap(),
+            "---\nstatus: cancelled\ncadence: 1h\n---\nWork.\n"
+        );
+        assert_eq!(
+            set_frontmatter(file, &[("status", String::new())]).unwrap(),
+            "---\ncadence: 1h\n---\nWork.\n"
+        );
+    }
+
+    #[test]
+    fn habit_status_revisions_are_ordered_and_checked() {
+        let earlier = format!("{:020}:{}", 42, "a".repeat(16));
+        let later = format!("{:020}:{}", 42, "b".repeat(16));
+        assert!(status_revision_is_newer(&later, Some(&earlier)));
+        assert!(!status_revision_is_newer(&earlier, Some(&later)));
+        assert!(!status_revision_is_newer("bad", Some(&earlier)));
+        assert!(status_revision_parts("42:not-a-valid-event").is_none());
+
+        let next = next_status_revision(Some(&earlier), 1).unwrap();
+        assert_eq!(status_revision_parts(&next).unwrap().0, 43);
+        assert!(next_status_revision(Some("bad"), 1).is_err());
+        assert!(
+            next_status_revision(
+                Some(&format!("{:020}:{}", u64::MAX, "a".repeat(16))),
+                u64::MAX
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn habit_status_revision_is_read_from_frontmatter() {
+        let revision = format!("{:020}:{}", 42, "a".repeat(16));
+        let file = format!("---\nstatus: paused\n{HABIT_STATUS_REVISION}: \"{revision}\"\n---\n");
+        assert_eq!(habit_status_revision(&file), Some(revision.as_str()));
+        assert_eq!(habit_status_revision("no frontmatter"), None);
     }
 }
