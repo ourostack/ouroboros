@@ -357,8 +357,13 @@ impl Cards {
                         unnamed.push((number, if again { base } else { name.to_string() }));
                         continue;
                     }
+                    let unread = if row.state == RowState::Unreadable {
+                        ", though that card's Steps table can't be read to check the row is there"
+                    } else {
+                        ""
+                    };
                     found.notes.push(format!(
-                        "Step {number} stays on {}; `link` it if it moved too",
+                        "Step {number} stays on {}{unread}; `link` it if it moved too",
                         row.id
                     ));
                 }

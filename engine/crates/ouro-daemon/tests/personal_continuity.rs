@@ -758,6 +758,46 @@ fn a_part_that_has_a_row_by_its_text_keeps_it_when_its_ask_moves() {
     }
 }
 
+/// A row that can't be read may still exist, so a new one could repeat its work.
+#[test]
+fn a_part_stays_on_a_card_whose_table_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let asks = Asks(&h);
+    let broken = "---\nstatus: processing\n---\n## Steps\n| Step |\n|---|\n";
+    write(&h.root, Asks::CARD, broken);
+    asks.card("desk/site/next/task.md", "processing", &[]);
+    asks.put(
+        "page",
+        json!([{"step":"publish"}, {"step":"book-boat"}, {"step":"Tell Sam"},
+            {"step":"send a note", "keptBy":"site/launch#notify"}]),
+    );
+    let moved = asks.link("page", "site/next");
+    let there = [
+        "site/launch#publish",
+        "site/launch#book-boat",
+        "site/next#tell-sam",
+        "site/launch#notify",
+    ];
+    assert_eq!(asks.rows("page"), there);
+    assert_eq!(added(&moved), ["tell-sam"]);
+    let next = moved["next"].as_str().unwrap();
+    for n in [1, 2, 4] {
+        let stays = format!("Step {n} stays on {}, though", there[n - 1]);
+        assert!(next.contains(&stays), "{next}");
+    }
+
+    // A promise with no parts has nothing to bring along, so it keeps no list of old cards.
+    let plain = json!({"status":"pending", "origin":{"friendId":"friend-jordan"},
+        "content":"Send it", "keptBy":"site/launch"});
+    h.store
+        .put_record(KIND_OBLIGATIONS, "plain", &plain)
+        .unwrap();
+    asks.link("plain", "site/next");
+    let saved = h.store.get_record(KIND_OBLIGATIONS, "plain");
+    assert!(saved.unwrap().unwrap().body["movedFrom"].is_null());
+}
+
 #[test]
 fn an_ask_that_comes_from_a_task_is_as_new_to_its_first_card_as_any_other() {
     let dir = tempfile::tempdir().unwrap();

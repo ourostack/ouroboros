@@ -764,7 +764,7 @@ impl MemoryTools {
             // Its parts come along once it's on a card that can hold them; see `name_parts`.
             let was_on = body["keptBy"]
                 .as_str()
-                .filter(|by| by.contains('/') && *by != kept_by);
+                .filter(|by| by.contains('/') && *by != kept_by && unfinished_ask(&body));
             if let Some(was_on) = was_on.map(|by| json!(by)) {
                 rows::Cards::default().keep_links(&self.bundle_root, &mut body);
                 match body["movedFrom"].as_array_mut() {
