@@ -154,7 +154,8 @@ pub fn parse_linux_stat(stat: &str) -> Option<ProcInfo> {
     let start: u64 = fields.get(19)?.parse().ok()?;
     Some(ProcInfo {
         start_token: start,
-        zombie: *state == "Z",
+        // `X` is one being reaped this moment.
+        zombie: matches!(*state, "Z" | "X"),
     })
 }
 
@@ -667,6 +668,15 @@ mod tests {
         assert_eq!(parse_boot(""), None);
         #[cfg(unix)]
         assert!(booted_at().unwrap() < std::time::SystemTime::now());
+    }
+
+    #[test]
+    fn a_process_being_reaped_has_ended() {
+        for (state, zombie) in [("S", false), ("T", false), ("Z", true), ("X", true)] {
+            let stat = format!("42 (a) b) {state} 1{} 99 0", " 0".repeat(17));
+            let found = parse_linux_stat(&stat).unwrap();
+            assert_eq!((found.start_token, found.zombie), (99, zombie), "{state}");
+        }
     }
 
     /// macOS can't make a pipe that other new processes never inherit: it is marked just after it is
