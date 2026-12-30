@@ -4408,13 +4408,12 @@ fn a_handed_reminder_on_another_copy_waits_past_takeover_and_settles_once() {
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].outcome, "completed");
     assert_eq!(total(&up, "remember stretch"), 1);
+    assert_eq!(first.asked("Time to stretch."), 1);
+    assert_eq!(second.asked("Time to stretch."), 0);
+    // The scripted model repeats the start of what it read.
     let sent = teams.sent.lock().unwrap();
-    assert_eq!(
-        sent.iter()
-            .filter(|s| s.contains("Time to stretch."))
-            .count(),
-        1
-    );
+    let told = |s: &&String| s.contains("[from your session scheduled:stretch");
+    assert_eq!(sent.iter().filter(told).count(), 1, "{sent:?}");
 }
 
 #[test]

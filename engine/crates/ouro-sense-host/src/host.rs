@@ -3240,7 +3240,14 @@ impl Host {
         let store = &self.inner.store;
         if settled {
             match store.turn_refused(turn_key) {
-                Ok(true) => return,
+                // The refusal settled the rest with it. What it wrote about before that is said.
+                Ok(true) => {
+                    for told in absorbed.iter().filter(|job| job.is_handed()) {
+                        let _ = store.clear_turn_error(&told.key);
+                        let _ = store.complete_turn(&told.key);
+                    }
+                    return;
+                }
                 Err(error) => {
                     self.alert("turn_status_unreadable", turn_key, &error.to_string());
                     return;
@@ -3259,7 +3266,8 @@ impl Host {
                 .flag(&format!("unanswered:{turn_key}"))
                 .unwrap_or(false);
             for steer in absorbed {
-                if silent {
+                // `close_mailbox` marked the handed ones, by what the turn wrote after each.
+                if silent && !steer.is_handed() {
                     let _ = store.mark_unanswered(&steer.key, self.now());
                 }
                 if let Some(error) = &failed {
@@ -3267,7 +3275,7 @@ impl Host {
                     if recovered {
                         let _ = store.settle_owed(&steer.key, self.now());
                     }
-                } else if !silent {
+                } else if !silent || steer.is_handed() {
                     let _ = store.clear_turn_error(&steer.key);
                 }
                 let _ = store.complete_turn(&steer.key);
@@ -3386,6 +3394,8 @@ impl Host {
                         .as_ref()
                         .is_some_and(|t| t.status == TurnStatus::Completed);
                     if done || self.answered(&parent) {
+                        // An error of its own is from before the turn that dealt with it.
+                        let _ = store.clear_turn_error(&job.key);
                         return store.complete_turn(&job.key).is_ok();
                     }
                     // One that was cut off goes on where it stopped, with this in what it read,
@@ -5700,6 +5710,8 @@ impl Host {
         let heard = !cancel.is_cancelled();
         let answers = heard && matches!(reply, TurnReply::Text(_));
         let asks = matches!(reply, TurnReply::NeedsApproval(_));
+        let refused = matches!(reply, TurnReply::Refused { .. });
+        let rests = heard && matches!(reply, TurnReply::Silent);
         let unconfirmed = matches!(reply, TurnReply::RefusalUnconfirmed | TurnReply::Deferred);
         let closed = lock(&self.inner.convs).get_mut(ck).map(|conv| {
             let written = conv.turn.written_through;
@@ -5715,14 +5727,19 @@ impl Host {
             let absorbed = conv.turn.absorbed.iter().enumerate();
             let wrote = absorbed.filter(|(at, job)| job.is_handed() && (answers || *at < said));
             let mut joined: Vec<_> = wrote.map(|(_, job)| job.key.clone()).collect();
+            let unsaid = conv.turn.absorbed.iter().skip(said);
+            let unsaid = unsaid.filter(|job| rests && relay::chat_owned(&job.params));
+            let unsaid: Vec<_> = unsaid.map(|job| job.key.clone()).collect();
             let burst = Some(conv.turn.key.clone());
             conv.give_back(|at, job| match unconfirmed {
                 // While a card waits, what came in after its last words has not been dealt with.
+                // Nor has it when the model refused: that may be over something else it had read.
                 _ if relay::chat_owned(&job.params) => {
                     heard
                         && !unconfirmed
                         && !matches!(reply, TurnReply::Failed { .. })
                         && (!asks || at < said || job.burst == burst)
+                        && (!refused || at < said)
                 }
                 _ if job.is_handed() => false,
                 // A replay can have gathered the winner's messages before this
@@ -5736,14 +5753,18 @@ impl Host {
             });
             let handed = joined.len();
             joined.extend(conv.turn.absorbed.iter().map(|job| job.key.clone()));
-            (unseen, read, joined, handed)
+            (unseen, read, joined, handed, unsaid)
         });
-        if let Some((unseen, read, joined, handed)) = closed {
+        if let Some((unseen, read, joined, handed, unsaid)) = closed {
             // The guarded transaction owns the joins. A late callback must not
             // remove a replacement attempt's joins or answer its saved inputs.
             if stop.is_some() {
                 self.report_unseen(&unseen);
                 return;
+            }
+            // Before the turn is settled, so that a restart in between can't call them told.
+            for key in &unsaid {
+                let _ = self.inner.store.mark_unanswered(key, self.now());
             }
             let failed = unconfirmed || matches!(reply, TurnReply::Failed { .. });
             // `turn_saved` joined them while the turn ran. What a failed turn wrote after reading
@@ -8184,6 +8205,9 @@ impl Host {
         let joined = joined.filter(|_| !job.is_handed() || relay::chat_owned(&job.params));
         let turn = joined.unwrap_or_else(|| job.key.clone());
         if self.answered(&job.key) || self.answered(&turn) {
+            if job.is_handed() && turn != job.key {
+                let _ = self.inner.store.clear_turn_error(&job.key);
+            }
             let completed = self.inner.store.complete_turn(&job.key).is_ok();
             self.emit(
                 "turn_already_answered",

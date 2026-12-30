@@ -2433,32 +2433,72 @@ fn handed_line_in(tx: &Tx<'_>, relay: &str, send: &str) -> Result<(ReminderRelay
     }
     let answerer = ArcStore::joined_turn_in(tx, relay)?.unwrap_or_else(|| relay.to_string());
     // A turn that wrote with `send_message` has no `out:` row, and that send was its own to check.
+    // Words it wrote before a tool call are notices, and may be all it said about the line.
     let (silent, coming, lost): (bool, bool, bool) = tx.conn().query_row(
         "WITH answers AS ( \
            SELECT j.receipt IS NOT NULL AS arrived, j.status AS status, \
              (SELECT w.receipt IS NOT NULL OR w.status = 'attempted' FROM side_effect_journal w \
               WHERE w.idempotency_key = j.idempotency_key || ':whole') AS again \
            FROM side_effect_journal j \
-           WHERE j.idempotency_key > 'out:' || ?1 || ':' \
-           AND j.idempotency_key < 'out:' || ?1 || ';') \
+           WHERE (j.idempotency_key > 'out:' || ?1 || ':' \
+             AND j.idempotency_key < 'out:' || ?1 || ';') \
+           OR (j.idempotency_key > 'notice:' || ?1 || ':' \
+             AND j.idempotency_key < 'notice:' || ?1 || ';' \
+             AND j.attempted_at_ms >= (SELECT received_at_ms FROM inbound_journal \
+               WHERE idempotency_key = ?2))) \
          SELECT EXISTS (SELECT 1 FROM control_flags \
-             WHERE name IN ('unanswered:' || ?1, 'unanswered:' || ?2) AND value = 1), \
+             WHERE name = 'unanswered:' || ?2 AND value = 1), \
            EXISTS (SELECT 1 FROM answers WHERE NOT arrived AND status = 'attempted'), \
            EXISTS (SELECT 1 FROM answers \
              WHERE NOT arrived AND status <> 'attempted' AND NOT coalesce(again, 0))",
         [answerer.as_str(), relay],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let outcome = if turn.last_error.is_some() || silent {
+    let outcome = if turn.last_error.is_some() || silent || refused_in(tx, relay)? {
         ReminderRelay::Unconfirmed
     } else if coming {
         ReminderRelay::Waiting
+    } else if lost && relay != answerer {
+        recovered_in(tx, &answerer)?
     } else if lost {
         ReminderRelay::Unconfirmed
     } else {
         ReminderRelay::Delivered
     };
     Ok((outcome, None))
+}
+
+/// How the lost answer of the turn `answerer` stands: its chat's recovery turn reads what was lost
+/// and says it again, or judges that it arrived.
+fn recovered_in(tx: &Tx<'_>, answerer: &str) -> Result<ReminderRelay> {
+    let (settled, told, coming): (bool, bool, bool) = tx.conn().query_row(
+        "WITH recovery AS ( \
+           SELECT t.inbound_key AS key, t.status AS status \
+           FROM inbound_journal a JOIN inbound_journal i ON i.transport = a.transport \
+             AND i.idempotency_key > 'owed:' AND i.idempotency_key < 'owed;' AND i.seq > a.seq \
+             AND json_extract(i.payload, '$.params.conversation_id') \
+               = json_extract(a.payload, '$.params.conversation_id') \
+           JOIN turn_attempts t ON t.inbound_key = i.idempotency_key \
+           WHERE a.idempotency_key = ?1), \
+         said AS ( \
+           SELECT j.receipt IS NOT NULL AS arrived, j.status AS status \
+           FROM recovery r JOIN side_effect_journal j \
+             ON j.idempotency_key > 'out:' || r.key || ':' \
+             AND j.idempotency_key < 'out:' || r.key || ';') \
+         SELECT EXISTS (SELECT 1 FROM control_flags WHERE name = ?2 AND value = 1), \
+           EXISTS (SELECT 1 FROM said WHERE arrived), \
+           EXISTS (SELECT 1 FROM recovery WHERE status IN ('pending', 'running')) \
+             OR EXISTS (SELECT 1 FROM said WHERE NOT arrived AND status = 'attempted')",
+        [answerer, crate::owed::settled_flag(answerer).as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(if settled || told {
+        ReminderRelay::Delivered
+    } else if coming {
+        ReminderRelay::Waiting
+    } else {
+        ReminderRelay::Unconfirmed
+    })
 }
 
 fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
