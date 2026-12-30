@@ -270,7 +270,25 @@ mod tests {
         let why = linux.get().unwrap_err();
         assert!(why.contains("ffprobe 6.1.1"), "{why}");
         assert!(!home.path().join("tools/pair").exists());
+        std::fs::remove_file(home.path().join("pair-6.1.1.tar.xz")).unwrap();
+        assert_eq!(linux.get().unwrap_err(), why);
         assert_eq!(linux.missing().unwrap().1, Some(Waiting::Failed(why)));
+    }
+
+    #[test]
+    fn linux_photos_retry_local_setup_offline_and_remove_the_archive_after_install() {
+        let home = tempfile::tempdir().unwrap();
+        let linux = fixture(home.path(), "9.1");
+        let (build, to) = linux.install.as_ref().unwrap();
+        let why = build
+            .unpack_checked(to, |_| Err("cannot start ffprobe".into()))
+            .unwrap_err();
+        assert_eq!(linux.missing().unwrap().1, Some(Waiting::Failed(why)));
+        std::fs::remove_file(home.path().join("pair-9.1.tar.xz")).unwrap();
+        linux.get().unwrap();
+        assert!(linux.find().is_ok());
+        assert!(!to.with_extension("tar.xz").exists());
+        assert!(!to.with_extension("why").exists());
     }
 
     #[test]

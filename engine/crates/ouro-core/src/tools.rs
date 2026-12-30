@@ -279,12 +279,21 @@ impl Download {
 
     fn download_and_unpack(&self, to: &Path, check: Option<CheckPrograms>) -> Result<(), String> {
         let archive = self.archive(to);
-        self.download(&archive)?;
-        let unpacked = (|| {
-            // A restart can leave an archive under its final name.
-            if !self.is(&archive) {
-                return Err("archive checksum mismatch".into());
+        // The caller locks checked installs. Recheck the saved archive on each
+        // retry so a missing local dependency (such as xz) costs no more downloads.
+        let cached = check.is_some() && archive.is_file();
+        if !cached || !self.is(&archive) {
+            if cached {
+                std::fs::remove_file(&archive)
+                    .map_err(|e| format!("could not replace {}: {e}", archive.display()))?;
             }
+            self.download(&archive)?;
+            if !self.is(&archive) {
+                let _ = std::fs::remove_file(&archive);
+                return Err(format!("archive checksum mismatch: {}", archive.display()));
+            }
+        }
+        let unpacked = (|| {
             let io = |e: std::io::Error| e.to_string();
             let scratch = tempfile::tempdir_in(to.parent().unwrap_or(to)).map_err(io)?;
             let out = Command::new("/usr/bin/tar")
@@ -316,7 +325,9 @@ impl Download {
             }
             std::fs::rename(scratch.path(), to).map_err(io)
         })();
-        let _ = std::fs::remove_file(&archive);
+        if unpacked.is_ok() || check.is_none() {
+            let _ = std::fs::remove_file(&archive);
+        }
         unpacked.map_err(|e| format!("could not unpack {}: {e}", archive.display()))
     }
 
