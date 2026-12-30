@@ -764,17 +764,16 @@ impl KeychainBackend for OsKeychain {
     fn delete(&self, service: &str, account: &str) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
-            // `security` prints the removed item's record, which would land in our own `--json`.
             let _ = Command::new("security")
                 .args(["delete-generic-password", "-s", service, "-a", account])
-                .output();
+                .status();
             Ok(())
         }
         #[cfg(target_os = "linux")]
         {
             let _ = Command::new("secret-tool")
                 .args(["clear", "service", service, "account", account])
-                .output();
+                .status();
             Ok(())
         }
         #[cfg(windows)]
