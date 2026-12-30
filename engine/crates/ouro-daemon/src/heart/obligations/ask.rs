@@ -3,7 +3,7 @@
 
 use super::steps_left;
 use crate::proprioception::now_board::sender_of;
-use ouro_arc::{ArcStore, Mark, Moment, MomentKind, Span, format_iso8601_utc};
+use ouro_arc::{ArcStore, Moment, MomentKind, Span, format_iso8601_utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -320,7 +320,6 @@ pub(crate) fn task_told(arc: &ArcStore, body: &Value, by: &str) -> bool {
     let from = format!("scheduled:{by}");
     let span = Span {
         session: Some(&target),
-        since: ask.ready_since_ms.map(Mark::at),
         own: true,
         ..Span::default()
     };

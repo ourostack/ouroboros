@@ -784,6 +784,252 @@ fn a_step_compares_every_receipt_in_bounded_batches() {
 }
 
 #[test]
+fn short_step_names_compare_prior_receipts_without_erasing_the_label() {
+    for (label, promised) in [
+        ("tax", "Step 'tax' will include the agreed details."),
+        ("pay", "Step 'pay' will include the agreed details."),
+        ("SMS", "Step 'SMS' will include the agreed details."),
+        ("A", "Step 'A' will include the agreed details."),
+        ("A", "Variant A's export includes all rows."),
+        ("A", "Variant A\u{2019}s export includes all rows."),
+        ("tax", "Your taxes will include the agreed details."),
+        ("pay", "Your payment will include the agreed details."),
+        ("tell Don", "Don's order will include the agreed details."),
+    ] {
+        let c = Chat::new();
+        let words = format!("Please finish {label}.");
+        c.nora("start", &words);
+        c.clock.advance(MIN);
+        delivered(&c.daemon, "prior", "shop", promised);
+        c.clock.advance(MIN);
+        let opened = c
+            .track(json!({"action":"open","friend":"Nora","words":words,
+                "owners":["Nora"],"state":"go","covers":[label],
+                "steps":[label,"tidy the garage"]}))
+            .unwrap();
+        let id = &opened["id"];
+        let step = || c.track(json!({"action":"step","id":id,"step":label,"note":"finished"}));
+        let held = step().unwrap();
+        assert_eq!(held["still_open"], label, "{held}");
+        assert_eq!(held["you_told_them"].as_array().unwrap().len(), 1);
+        assert_eq!(held["you_told_them"][0]["text"], promised);
+        let done = step().unwrap();
+        assert_eq!(done["done"], label, "{done}");
+        assert_eq!(done["status"], "asked");
+        assert_eq!(done["left"], 1);
+        assert!(
+            c.track(json!({"action":"step","id":id,"step":"tidy the garage",
+                "note":"not agreed"}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn contractions_in_unrelated_receipts_do_not_hold_short_steps() {
+    for (label, text) in [
+        ("tax", "I don't have garage news."),
+        ("tax", "I don\u{2019}t have garage news."),
+        ("SMS", "Nora's photo arrived."),
+        ("SMS", "Nora\u{2019}s photo arrived."),
+        ("tell Don", "I don't have garage news."),
+        ("tell Don", "I don\u{2019}t have garage news."),
+        ("tax", "The taxi is outside."),
+        ("pay", "The payload was accepted."),
+        ("tell Don", "The donation arrived."),
+    ] {
+        let c = Chat::new();
+        let words = format!("Please finish {label}.");
+        c.nora("start", &words);
+        c.clock.advance(MIN);
+        delivered(&c.daemon, "unrelated", "shop", text);
+        let opened = c
+            .track(json!({"action":"open","friend":"Nora","words":words,
+                "owners":["Nora"],"state":"go","covers":[label],
+                "steps":[label,"tidy the garage"]}))
+            .unwrap();
+        let id = &opened["id"];
+        let done = c
+            .track(json!({"action":"step","id":id,"step":label,"note":"finished"}))
+            .unwrap();
+        assert_eq!(done["done"], label, "{done}");
+        assert_eq!(done["status"], "asked");
+        assert_eq!(done["left"], 1);
+        assert!(
+            c.track(json!({"action":"step","id":id,"step":"tidy the garage",
+                "note":"not agreed"}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn names_with_either_apostrophe_style_compare_the_same_receipt() {
+    for (label, name) in [("O'Brien", "O\u{2019}Brien"), ("O\u{2019}Brien", "O'Brien")] {
+        let c = Chat::new();
+        let words = format!("Finish the {label} order.");
+        c.nora("start", &words);
+        c.clock.advance(MIN);
+        let text = format!("The {name} order includes express packaging.");
+        delivered(&c.daemon, "prior", "shop", &text);
+        let opened = c
+            .track(json!({"action":"open","friend":"Nora","words":words,
+                "owners":["Nora"],"state":"go","covers":[label],"steps":[label,"garage"]}))
+            .unwrap();
+        let id = &opened["id"];
+        let step = || {
+            c.track(json!({"action":"step","id":id,"step":label,"note":"finished"}))
+                .unwrap()
+        };
+        let held = step();
+        assert_eq!(held["still_open"], label, "{held}");
+        assert_eq!(held["you_told_them"][0]["text"], text);
+        let done = step();
+        assert_eq!(done["done"], label, "{done}");
+        assert_eq!(done["left"], 1);
+        assert!(
+            c.track(json!({"action":"step","id":id,"step":"garage","note":"not agreed"}))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn a_send_attempted_before_the_request_compares_its_later_verified_delivery() {
+    let c = Chat::new();
+    let arc = c.daemon.arc_store().unwrap();
+    let key = "late-confirmation";
+    let text = "The basket will include the agreed options.";
+    let attempted = c.clock.now_ms();
+    arc.begin_side_effect_with_payload(
+        &SideEffectAttempt {
+            idempotency_key: key,
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: true,
+            can_reconcile: false,
+        },
+        &json!({"transport":"imessage","conversation_id":"shop","text":text,"kind":"message"}),
+        None,
+        attempted,
+    )
+    .unwrap();
+    arc.unconfirmed_send(key, "Awaiting confirmation.", false, attempted)
+        .unwrap();
+    c.nora("start", "Build the basket.");
+    let opened = c
+        .track(
+            json!({"action":"open","friend":"Nora","words":"Build the basket.",
+            "owners":["Nora"],"state":"go","covers":["basket"],"steps":["basket"]}),
+        )
+        .unwrap();
+    let id = &opened["id"];
+    c.clock.advance(MIN);
+    let delivered = c.clock.now_ms();
+    c.clock.advance(MIN);
+    arc.record_receipt(
+        key,
+        &json!({"delivered_at":delivered,"external_message_id":key}),
+        c.clock.now_ms(),
+    )
+    .unwrap();
+    let moment = arc
+        .timeline(&ouro_arc::Span {
+            session: Some("imessage:shop"),
+            own: true,
+            ..ouro_arc::Span::default()
+        })
+        .unwrap()
+        .into_iter()
+        .find(|m| m.key == key)
+        .unwrap();
+    assert_eq!(moment.at_ms, attempted);
+    let step = || {
+        c.track(json!({"action":"step","id":id,"step":"basket","note":"built","told":key}))
+            .unwrap()
+    };
+    let held = step();
+    assert_eq!(held["still_open"], "basket", "{held}");
+    assert_eq!(held["you_told_them"].as_array().unwrap().len(), 1);
+    assert_eq!(held["you_told_them"][0]["text"], text);
+    assert_eq!(
+        held["you_told_them"][0]["at"],
+        ouro_arc::format_iso8601_utc(delivered)
+    );
+    let done = step();
+    assert_eq!(done["done"], "basket", "{done}");
+    assert_eq!(done["status"], "kept");
+    assert_eq!(done["left"], 0);
+    assert_eq!(done["told"]["you_sent"], text);
+    assert_eq!(
+        arc.get_record(ouro_arc::KIND_OBLIGATIONS, id.as_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .body["told"],
+        key
+    );
+}
+
+#[test]
+fn recovered_receipts_keep_actual_delivery_dates_and_newest_context() {
+    let c = Chat::new();
+    c.nora("start", "Build the basket.");
+    let opened = c
+        .track(
+            json!({"action":"open","friend":"Nora","words":"Build the basket.",
+            "owners":["Nora"],"state":"go","covers":["basket"],"steps":["basket","collection"]}),
+        )
+        .unwrap();
+    let id = &opened["id"];
+    let start = c.clock.now_ms();
+    c.clock.advance(10 * MIN);
+    let latest = "The basket now includes the agreed options.";
+    let mut expected = std::collections::BTreeMap::from([(latest.to_owned(), c.clock.now_ms())]);
+    delivered(&c.daemon, "latest", "shop", latest);
+    c.clock.advance(10 * MIN);
+    for n in 2..=7 {
+        let text = format!("The basket previously included option {n}.");
+        let at = start + n * MIN;
+        delivered_at(&c.daemon, &format!("recovered-{n}"), "shop", &text, at);
+        expected.insert(text, at);
+        c.clock.advance(MIN);
+    }
+    let step = || {
+        c.track(json!({"action":"step","id":id,"step":"basket","note":"built"}))
+            .unwrap()
+    };
+    let mut compared = std::collections::BTreeSet::new();
+    for batch in 0..2 {
+        let held = step();
+        assert_eq!(held["still_open"], "basket", "{held}");
+        let shown = held["you_told_them"].as_array().unwrap();
+        assert!(shown.len() <= 5, "{held}");
+        if batch == 0 {
+            assert_eq!(shown.len(), 5);
+        }
+        assert!(shown.iter().any(|m| m["text"] == latest), "{held}");
+        for message in shown {
+            let text = message["text"].as_str().unwrap();
+            assert_eq!(
+                message["at"],
+                ouro_arc::format_iso8601_utc(expected[text]),
+                "{message}"
+            );
+            compared.insert(text.to_owned());
+        }
+    }
+    assert_eq!(compared.len(), expected.len());
+    let done = step();
+    assert_eq!(done["done"], "basket", "{done}");
+    assert_eq!(done["status"], "asked");
+    assert_eq!(done["left"], 1);
+    assert!(
+        c.track(json!({"action":"step","id":id,"step":"collection","note":"not agreed"}))
+            .is_err()
+    );
+}
+
+#[test]
 fn card_rows_preserve_agreed_scope_and_do_not_count_blocked_steps_as_done() {
     let c = Chat::new();
     let rows = STEPS
@@ -956,8 +1202,48 @@ fn a_task_result_while_talking_cannot_keep_the_ask_after_a_later_go() {
 
 #[test]
 fn promise_details_and_both_boards_require_the_same_fresh_original_chat_receipt() {
-    for receipt in ["missing", "stale", "wrong-chat", "fresh"] {
+    for receipt in [
+        "missing",
+        "stale",
+        "wrong-chat",
+        "fresh",
+        "checked-fresh",
+        "checked-stale",
+        "checked-wrong-chat",
+        "checked-wrong-task",
+    ] {
         let c = Chat::new();
+        let arc = c.daemon.arc_store().unwrap();
+        let send = if receipt == "checked-wrong-task" {
+            "tool:send_message:scheduled:another:final:digest"
+        } else {
+            "tool:send_message:scheduled:result:final:digest"
+        };
+        let checked = receipt.starts_with("checked-");
+        let attempted = c.clock.now_ms();
+        if checked {
+            let chat = if receipt == "checked-wrong-chat" {
+                "elsewhere"
+            } else {
+                "shop"
+            };
+            arc.begin_side_effect_with_payload(
+                &SideEffectAttempt {
+                    idempotency_key: send,
+                    action: "sense.outbound",
+                    digest: "d",
+                    supports_idempotency: true,
+                    can_reconcile: false,
+                },
+                &json!({"transport":"imessage","conversation_id":chat,
+                    "text":"built it","kind":"message"}),
+                None,
+                attempted,
+            )
+            .unwrap();
+            arc.unconfirmed_send(send, "Awaiting confirmation.", false, attempted)
+                .unwrap();
+        }
         c.nora("request", "Build the basket.");
         let opened = c
             .track(json!({
@@ -968,7 +1254,6 @@ fn promise_details_and_both_boards_require_the_same_fresh_original_chat_receipt(
         let id = &opened["id"];
         let agreed_at = c.clock.now_ms();
         c.clock.advance(MIN);
-        let arc = c.daemon.arc_store().unwrap();
         arc.put_record(
             ouro_arc::KIND_SCHEDULED_TASKS,
             "result",
@@ -980,14 +1265,38 @@ fn promise_details_and_both_boards_require_the_same_fresh_original_chat_receipt(
             }),
         )
         .unwrap();
-        let send = "tool:send_message:scheduled:result:final:digest";
         match receipt {
             "missing" => {}
             "stale" => delivered_at(&c.daemon, send, "shop", "built it", agreed_at),
             "wrong-chat" => delivered(&c.daemon, send, "elsewhere", "built it"),
             "fresh" => delivered(&c.daemon, send, "shop", "built it"),
+            _ if checked => {
+                let at = if receipt == "checked-stale" {
+                    agreed_at
+                } else {
+                    c.clock.now_ms()
+                };
+                c.clock.advance(MIN);
+                arc.record_receipt(
+                    send,
+                    &json!({"delivered_at":at,"external_message_id":send}),
+                    c.clock.now_ms(),
+                )
+                .unwrap();
+                let moment = arc
+                    .timeline(&ouro_arc::Span {
+                        own: true,
+                        ..ouro_arc::Span::default()
+                    })
+                    .unwrap()
+                    .into_iter()
+                    .find(|m| m.key == send)
+                    .unwrap();
+                assert_eq!(moment.at_ms, attempted);
+            }
             _ => unreachable!(),
         }
+        let fresh = matches!(receipt, "fresh" | "checked-fresh");
         assert_eq!(
             c.track(json!({"action":"link","id":id,"kept_by":"result"}))
                 .unwrap()["linked"],
@@ -1005,7 +1314,7 @@ fn promise_details_and_both_boards_require_the_same_fresh_original_chat_receipt(
         let detail = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
         assert_eq!(
             detail["kept_by"]["state"],
-            if receipt == "fresh" { "told" } else { "done" }
+            if fresh { "told" } else { "done" }
         );
         assert_eq!(detail["record"]["status"], "asked");
         assert!(detail["record"]["steps"][0]["done"].is_null());
@@ -1017,7 +1326,7 @@ fn promise_details_and_both_boards_require_the_same_fresh_original_chat_receipt(
         let model = Recording(Mutex::new(Vec::new()));
         c.daemon.run_turn(&req, &model).unwrap();
         let direct = turn_context(&model.0.lock().unwrap()[0]);
-        if receipt == "fresh" {
+        if fresh {
             assert!(
                 family.contains("scheduled task result delivered; check the steps left"),
                 "{family}"
@@ -1025,7 +1334,7 @@ fn promise_details_and_both_boards_require_the_same_fresh_original_chat_receipt(
             assert!(direct.contains("on result ["), "{direct}");
         }
         for board in [&family, &direct] {
-            if receipt == "fresh" {
+            if fresh {
                 assert!(
                     !board.contains("the task didn't cover this agreement"),
                     "{board}"

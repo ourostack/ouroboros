@@ -978,7 +978,9 @@ impl MemoryTools {
             Some(ask) => ask.told_by(&self.store, m),
             None => self.in_their_chat(person, m, &mut chats),
         };
-        let since = |m: &Moment| m.kind == MomentKind::Sent && made.is_none_or(|at| m.at_ms > at);
+        let since = |m: &Moment| {
+            m.kind == MomentKind::Sent && (ask.is_some() || made.is_none_or(|at| m.at_ms > at))
+        };
         let named = match given {
             Some(id) => self.store.moments_named(id, None),
             None => Ok(Vec::new()),
@@ -998,13 +1000,14 @@ impl MemoryTools {
             body["told"] = json!(m.key);
             return Ok(said);
         }
-        let span = Span {
-            since: made.map(Mark::at),
-            own: true,
-            ..Span::default()
+        let sent = self.sent_candidates(ask.as_ref(), made)?;
+        let last = if let Some(ask) = &ask {
+            sent.into_iter()
+                .filter(|m| since(m) && theirs(m))
+                .max_by_key(|m| ask.delivered_at(&self.store, m))
+        } else {
+            sent.into_iter().find(|m| since(m) && theirs(m))
         };
-        let sent = self.store.timeline(&span).map_err(|e| e.to_string())?;
-        let last = sent.into_iter().find(|m| since(m) && theirs(m));
         let why = given.map_or_else(
             || "no message is named as telling them".to_string(),
             |id| format!("`{id}` is not a message sent to {name} since this promise"),
@@ -1060,6 +1063,34 @@ impl MemoryTools {
         })
     }
 
+    fn sent_candidates(
+        &self,
+        ask: Option<&ask::Ask>,
+        made: Option<u64>,
+    ) -> Result<Vec<Moment>, String> {
+        let source = ask
+            .and_then(ask::Ask::request)
+            .and_then(|d| d.source.as_ref());
+        // A recovered delivery can retain an attempt timestamp from before the request.
+        let span = Span {
+            session: source.map(|s| s.session.as_str()),
+            since: if ask.is_none() {
+                made.map(Mark::at)
+            } else {
+                None
+            },
+            own: true,
+            ..Span::default()
+        };
+        Ok(self
+            .store
+            .timeline(&span)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|m| m.kind == MomentKind::Sent)
+            .collect())
+    }
+
     /// What the person has been told about `step` since they asked: a step's own words can be met
     /// with less than a later message said they'd get. Those sent after `seen` come first.
     fn told_about(
@@ -1073,16 +1104,15 @@ impl MemoryTools {
             return Ok(None);
         };
         let ask = ask::Ask::read(body)?;
-        let made = ask
+        let source = ask
             .as_ref()
             .and_then(ask::Ask::request)
-            .and_then(|d| d.source.as_ref())
-            .map(|s| s.at_ms)
-            .or_else(|| {
-                body["createdAt"]
-                    .as_str()
-                    .and_then(|at| parse_iso8601_utc_ms(at).ok())
-            });
+            .and_then(|d| d.source.as_ref());
+        let made = source.map(|s| s.at_ms).or_else(|| {
+            body["createdAt"]
+                .as_str()
+                .and_then(|at| parse_iso8601_utc_ms(at).ok())
+        });
         let mut known: std::collections::BTreeSet<_> = seen_messages
             .unwrap_or_default()
             .iter()
@@ -1090,48 +1120,41 @@ impl MemoryTools {
             .map(str::to_owned)
             .collect();
         let about = telling_words(step.as_str().unwrap_or_default());
-        let span = Span {
-            since: made.map(Mark::at),
-            own: true,
-            ..Span::default()
-        };
-        let sent = self.store.timeline(&span).map_err(|e| e.to_string())?;
+        let sent = self.sent_candidates(ask.as_ref(), made)?;
         let mut chats = std::collections::BTreeMap::new();
-        let mut hits: Vec<(usize, Moment)> = (sent.into_iter())
-            .filter(|m| m.kind == MomentKind::Sent && made.is_none_or(|at| m.at_ms > at))
-            .map(|m| (shared_words(&about, &telling_words(&m.text)), m))
-            .filter(|(shared, m)| {
-                *shared > 0
-                    && match &ask {
-                        Some(ask) => ask
-                            .delivered_at(&self.store, m)
-                            .is_some_and(|at| made.is_none_or(|made| at > made)),
-                        None => self.in_their_chat(&person, m, &mut chats),
-                    }
+        let mut hits: Vec<(usize, u64, Moment)> = (sent.into_iter())
+            .filter_map(|m| {
+                let at = match &ask {
+                    Some(ask) => ask.delivered_at(&self.store, &m),
+                    None => self
+                        .in_their_chat(&person, &m, &mut chats)
+                        .then_some(m.at_ms),
+                }?;
+                let shared = shared_words(&about, &telling_words(&m.text));
+                (shared > 0 && made.is_none_or(|made| at > made)).then_some((shared, at, m))
             })
             .collect();
-        let Some((_, latest)) = hits.iter().max_by_key(|(_, m)| m.at_ms) else {
+        let Some((_, newest, latest)) = hits.iter().max_by_key(|(_, at, _)| *at) else {
             return Ok(None);
         };
-        let (newest, newest_key) = (latest.at_ms, latest.key.clone());
-        let unseen = hits.iter().any(|(_, m)| !known.contains(m.key.as_str()));
+        let (newest, newest_key) = (*newest, latest.key.clone());
+        let unseen = hits.iter().any(|(_, _, m)| !known.contains(m.key.as_str()));
         // Keep the latest receipt and prioritize messages this session hasn't considered.
-        hits.sort_by_key(|(shared, m)| {
-            let at = m.at_ms;
+        hits.sort_by_key(|(shared, at, m)| {
             std::cmp::Reverse((
                 m.key == newest_key,
                 !known.contains(m.key.as_str()),
-                Some(at) > seen,
+                Some(*at) > seen,
                 *shared,
-                at,
+                *at,
             ))
         });
         hits.truncate(MAX_TOLD);
-        known.extend(hits.iter().map(|(_, m)| m.key.clone()));
+        known.extend(hits.iter().map(|(_, _, m)| m.key.clone()));
         let messages = known.into_iter().collect();
-        hits.sort_by_key(|(_, m)| m.at_ms);
+        hits.sort_by_key(|(_, at, _)| *at);
         let said: Vec<Value> = (hits.iter())
-            .map(|(_, m)| json!({"at": format_iso8601_utc(m.at_ms), "text": bounded_text(&m.text)}))
+            .map(|(_, at, m)| json!({"at": format_iso8601_utc(*at), "text": bounded_text(&m.text)}))
             .collect();
         let name = &person.name;
         Ok(Some(ToldAbout {
@@ -1161,12 +1184,13 @@ struct ToldAbout {
     next: String,
 }
 
-/// The words of `text` long enough to say what it is about.
+/// The case-insensitive words naming or describing a step.
 fn telling_words(text: &str) -> std::collections::BTreeSet<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        // 4: Copilot session on #4693, 2026-12-28, leaves out "the", "and", "to"; guess, not measured
-        .filter(|w| w.chars().count() >= 4)
-        .map(str::to_lowercase)
+    let apostrophe = |c| matches!(c, '\'' | '\u{2019}');
+    text.split(|c: char| !c.is_alphanumeric() && !apostrophe(c))
+        .map(|word| word.trim_matches(apostrophe))
+        .filter(|w| !w.is_empty())
+        .map(|word| word.to_lowercase().replace('\u{2019}', "'"))
         .collect()
 }
 
@@ -1175,11 +1199,63 @@ fn shared_words(
     about: &std::collections::BTreeSet<String>,
     text: &std::collections::BTreeSet<String>,
 ) -> usize {
+    fn base(word: &str) -> &str {
+        word.strip_suffix("'s").unwrap_or(word)
+    }
+    let subject = |word: &String| {
+        !matches!(
+            base(word),
+            "a" | "an"
+                | "and"
+                | "as"
+                | "at"
+                | "be"
+                | "by"
+                | "do"
+                | "for"
+                | "he"
+                | "i"
+                | "if"
+                | "in"
+                | "is"
+                | "it"
+                | "me"
+                | "my"
+                | "of"
+                | "on"
+                | "or"
+                | "so"
+                | "the"
+                | "to"
+                | "us"
+                | "we"
+                | "you"
+        )
+    };
+    if !about.iter().any(subject) {
+        return about
+            .iter()
+            .filter(|a| text.iter().any(|w| base(a) == base(w)))
+            .count();
+    }
+    let form = |word: &str, stem: &str| {
+        let stem = base(stem);
+        base(word).strip_prefix(stem).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "" | "s" | "es" | "ed" | "ing" | "ion" | "ions" | "ment" | "ments"
+            ) ||
+                // 4: Copilot, #3804, 2026-12-30: retain #4693's long-word matching,
+                // but not incidental short prefixes (tax/taxi). Existing heuristic, not measured.
+                (stem.chars().count() >= 4 && !suffix.starts_with('\''))
+        })
+    };
     let same = |a: &String| {
         text.iter()
-            .any(|w| w.starts_with(a.as_str()) || a.starts_with(w.as_str()))
+            .filter(|word| subject(word))
+            .any(|w| form(w.as_str(), a.as_str()) || form(a.as_str(), w.as_str()))
     };
-    about.iter().filter(|a| same(a)).count()
+    about.iter().filter(|a| subject(a) && same(a)).count()
 }
 
 /// Resolve a step against the original list. Retrying a label after one of two
@@ -1312,7 +1388,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track my `promise` or a person's ask. `open` with their whole `words`, why, steps and owners. An instruction is a `go` for exactly those steps; thinking aloud is `talking`. A reference never grants permission. `decide` changes the same ask. Before asking anyone, `ask` finds earlier answers and attempts without sending. Gather what I need before starting. `link` work, mark each agreed `step` done by its original number or `close` with the true outcome. Run returned `card_updates` through Desk; they are proposals, not edits. Delivery closes only with no steps left. Tell the requester where they asked. Private memory, unavailable in guest turns.",
+                "Track my `promise` or a person's ask. `open` with their whole `words`, why, steps and owners. An instruction is a `go` for exactly those steps; thinking aloud is `talking`. A reference never grants permission. `decide` updates the same ask. `ask` checks past answers and attempts before asking, without sending. Gather needed facts first. `link` work, mark each agreed `step` done by its original number or `close` with the true outcome. `card_updates` propose Desk edits; apply them there. Delivery closes only with no steps left. Tell the requester where they asked. Private memory; no guest turns.",
                 json!({
                     "type": "object",
                     "required": ["action"],
