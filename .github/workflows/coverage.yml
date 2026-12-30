@@ -94,6 +94,29 @@ jobs:
             node .github/scripts/ci-prepass.cjs
           fi
 
+      - name: Prove disposable browser cleanup on a stand-in site
+        id: profile-cleanup
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- scripts/github-owner-browser.cjs scripts/edge-devtools.cjs src/__tests__/scripts/github-owner-browser.test.ts .github/scripts/profile-cleanup-proof.cjs .github/workflows/coverage.yml; then
+            echo "Disposable browser cleanup is unchanged."
+            exit 0
+          fi
+          command -v google-chrome
+          wrapper="$RUNNER_TEMP/profile-cleanup-browser"
+          printf '%s\n' '#!/bin/bash' 'exec google-chrome --headless=new --no-sandbox --no-proxy-server --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --host-resolver-rules="EXCLUDE 127.0.0.1, MAP * ~NOTFOUND" "$@"' > "$wrapper"
+          chmod +x "$wrapper"
+          echo "ran=true" >> "$GITHUB_OUTPUT"
+          node .github/scripts/profile-cleanup-proof.cjs "$wrapper" "$RUNNER_TEMP/evidence/profile-cleanup-5036"
+
+      - name: Keep synthetic cleanup results and browser captures
+        if: always() && steps.profile-cleanup.outputs.ran == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: profile-cleanup-proof
+          path: ${{ runner.temp }}/evidence/profile-cleanup-5036
+          if-no-files-found: error
+          retention-days: 7
+
       # A pull request that fails the pre-pass fails the shards too, so stop the
       # run now: the PR is red (a cancelled required check is not a pass) in a
       # minute instead of after the shards. Never on main, where publish runs.

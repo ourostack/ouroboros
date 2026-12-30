@@ -21,7 +21,8 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 /// The key prefix of the turn the sense host runs to answer a chat's owed messages. Such a turn
-/// is never itself owed; when it finishes cleanly it answers the chat's owed messages.
+/// is never itself owed; when it finishes cleanly it answers the message in its key
+/// ([`answers`]) and the chat's earlier ones.
 pub const OWED_REPLAY_PREFIX: &str = "owed:";
 
 /// Why a message is owed though its turn answered: part of the answer may not have arrived.
@@ -36,9 +37,11 @@ pub(crate) fn settled_flag(inbound_key: &str) -> String {
     format!("owed-settled:{inbound_key}")
 }
 
-/// The flag that says an outage ended the turn `inbound_key` after its last try.
+/// Starts the name of the flag that says an outage ended a turn after its last try.
+const OUTAGE_FLAG: &str = "owed-outage:";
+
 fn outage_flag(inbound_key: &str) -> String {
-    format!("owed-outage:{inbound_key}")
+    format!("{OUTAGE_FLAG}{inbound_key}")
 }
 
 /// SQL that says whether the inbound turn whose key is `key` was answered though it may have
@@ -190,22 +193,35 @@ owed AS MATERIALIZED (
   FROM failed CROSS JOIN chat c ON c.seq = failed.seq
   WHERE c.words AND c.conv IS NOT NULL AND NOT c.settled AND (c.lost OR NOT c.replied)
 ),
--- The newest answer in each chat that has one of those. One before all of them settles none, so
--- the search ends there: the chat may be long.
+-- The newest message answered in each chat that has one of those. One before all of them settles
+-- none, so the search ends there: the chat may be long.
 answered AS MATERIALIZED (
-  SELECT o.tr, o.conv, (
-    SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest
-    AND (c.settled OR (NOT c.lost AND (c.replied
-       OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
-           AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
-           AND (c.words OR substr(c.k, 1, 5) = 'owed:')))))
-    ORDER BY c.seq DESC LIMIT 1) AS s
+  SELECT o.tr, o.conv, max(
+    coalesce((
+      SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest
+      AND substr(c.k, 1, 5) <> 'owed:'
+      AND (c.settled OR (NOT c.lost AND (c.replied
+         OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
+             AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
+             AND c.words))))
+      ORDER BY c.seq DESC LIMIT 1), 0),
+    -- A replay answers its own message and those before it, whatever came in before it ran. There
+    -- are few, so each `+` has them found by their key and not by walking the chat.
+    coalesce((
+      SELECT max((SELECT m.seq FROM inbound_journal m
+                  WHERE m.idempotency_key = substr(c.k, 6 + instr(substr(c.k, 6), ':'))))
+      FROM chat c WHERE c.k > 'owed:' AND c.k < 'owed;' AND +c.tr = o.tr AND +c.conv = o.conv
+      AND +c.seq > o.oldest
+      AND (c.settled OR (NOT c.lost AND (c.replied
+         OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
+             AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)))))
+      ), 0)) AS s
   FROM (SELECT tr, conv, min(seq) AS oldest FROM owed GROUP BY tr, conv) o
 )
 SELECT o.k, o.tr, o.conv, i.payload, o.at, CASE WHEN o.lost THEN ?2 ELSE o.last_error END, o.machine_id
 FROM owed o JOIN inbound_journal i ON i.seq = o.seq
 JOIN answered a ON a.tr = o.tr AND a.conv = o.conv
-WHERE o.seq > coalesce(a.s, 0)
+WHERE o.seq > a.s
 ORDER BY o.seq";
 
 impl ArcStore {
@@ -414,21 +430,54 @@ impl ArcStore {
     /// then ends another way stays ended. Its attempts count on, since what it sent is named by
     /// them. Returns the attempts it has had, or `None` when it stays as it was.
     pub fn reopen_after_outage(&self, replay_key: &str, now_ms: u64) -> Result<Option<u32>> {
+        let ended = format!(
+            "status = 'abandoned' AND EXISTS (SELECT 1 FROM control_flags \
+             WHERE name = '{OUTAGE_FLAG}' || turn_attempts.inbound_key AND value = 1)"
+        );
+        self.reopen(replay_key, &ended, |attempts| attempts, now_ms)
+    }
+
+    /// Puts the turn `replay_key` back to `pending` for another try after it failed, whatever
+    /// ended it: abandoned, or settled with an error. After `max_attempts` in all it has one try,
+    /// so a turn that always crashes does so once each time. A turn that was refused stays ended.
+    /// Its attempts count on. Returns the attempts it has had, or `None` when it stays as it was.
+    pub fn reopen_failed(
+        &self,
+        replay_key: &str,
+        max_attempts: u32,
+        now_ms: u64,
+    ) -> Result<Option<u32>> {
+        let ended = "(status = 'abandoned' OR (status = 'completed' AND last_error IS NOT NULL)) \
+             AND NOT EXISTS (SELECT 1 FROM control_flags \
+             WHERE name = 'turn-refused:' || turn_attempts.inbound_key AND value = 1)";
+        let stepped = |attempts: u32| (attempts + 1).saturating_sub(max_attempts);
+        self.reopen(replay_key, ended, stepped, now_ms)
+    }
+
+    /// Puts the turn `replay_key` back to `pending` as if it arrived now, if the SQL condition
+    /// `ended` holds. The attempts up to `stepped` no longer count towards its bound.
+    fn reopen(
+        &self,
+        replay_key: &str,
+        ended: &str,
+        stepped: impl Fn(u32) -> u32,
+        now_ms: u64,
+    ) -> Result<Option<u32>> {
         let now = to_i64(now_ms, "now_ms")?;
         self.transaction(|tx| {
             let c = tx.conn();
             let attempts: Option<u32> = c
                 .query_row(
-                    "UPDATE turn_attempts SET status = 'pending', last_started_ms = NULL, \
-                     generation = generation + 1 \
-                     WHERE inbound_key = ?1 AND status = 'abandoned' AND EXISTS ( \
-                       SELECT 1 FROM control_flags WHERE name = ?2 AND value = 1) \
-                     RETURNING attempts",
-                    params![replay_key, outage_flag(replay_key)],
+                    &format!(
+                        "UPDATE turn_attempts SET status = 'pending', last_started_ms = NULL, \
+                         generation = generation + 1 \
+                         WHERE inbound_key = ?1 AND {ended} RETURNING attempts"
+                    ),
+                    [replay_key],
                     |r| r.get(0),
                 )
                 .optional()?;
-            if attempts.is_some() {
+            if let Some(attempts) = attempts {
                 c.execute(
                     "DELETE FROM control_flags WHERE name = ?1",
                     [outage_flag(replay_key)],
@@ -438,11 +487,62 @@ impl ArcStore {
                     "UPDATE inbound_journal SET received_at_ms = ?1, \
                      payload = json_set(json_remove(payload, '$.alive_ms'), '$.stepped', ?2) \
                      WHERE idempotency_key = ?3",
-                    params![now, attempts, replay_key],
+                    params![now, stepped(attempts), replay_key],
                 )?;
             }
             Ok(attempts)
         })
+    }
+
+    /// The flag that says a try at the turn `key` on `build` was given up, and when. It is set
+    /// (true) when no outage ended the try.
+    fn tried_flag(build: &str, key: &str) -> String {
+        format!("owed-failed-on:{build}:{key}")
+    }
+
+    /// Records that a try at the turn `key` on `build` was given up now.
+    pub fn note_tried(&self, build: &str, key: &str, outage: bool, now_ms: u64) -> Result<()> {
+        self.set_flag(&Self::tried_flag(build, key), !outage, now_ms)
+    }
+
+    /// Whether a try at the turn `key` was given up on `build`, and if so whether something other
+    /// than an outage ended the last one.
+    pub fn tried(&self, build: &str, key: &str) -> Result<Option<bool>> {
+        self.read_transaction(|tx| {
+            Ok(tx
+                .conn()
+                .query_row(
+                    "SELECT value FROM control_flags WHERE name = ?1",
+                    [Self::tried_flag(build, key)],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// When a try at the turn `key` last started or was given up on `build`, whichever is later.
+    pub fn last_try_ms(&self, build: &str, key: &str) -> Result<Option<u64>> {
+        let at: Option<i64> = self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT max(at) FROM ( \
+                   SELECT changed_at_ms AS at FROM control_flags WHERE name = ?1 \
+                   UNION ALL SELECT last_started_ms FROM turn_attempts WHERE inbound_key = ?2)",
+                params![Self::tried_flag(build, key), key],
+                |r| r.get(0),
+            )?)
+        })?;
+        Ok(at.and_then(|at| u64::try_from(at).ok()))
+    }
+
+    /// Records that the agent, asked on `build` about the failed message `inbound_key`, chose not
+    /// to answer it, so it isn't asked again there.
+    pub fn note_left_unanswered(&self, build: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("owed-left:{build}:{inbound_key}"), true, now_ms)
+    }
+
+    /// Whether [`Self::note_left_unanswered`] was called for `inbound_key` on `build`.
+    pub fn left_unanswered(&self, build: &str, inbound_key: &str) -> Result<bool> {
+        self.flag(&format!("owed-left:{build}:{inbound_key}"))
     }
 
     /// Forgets answer tracking older than the debt window, not restart-group identities.
@@ -466,6 +566,8 @@ impl ArcStore {
                  OR (name > 'beside:' AND name < 'beside;') \
                  OR (name > 'owed-settled:' AND name < 'owed-settled;') \
                  OR (name > 'owed-outage:' AND name < 'owed-outage;') \
+                 OR (name > 'owed-failed-on:' AND name < 'owed-failed-on;') \
+                 OR (name > 'owed-left:' AND name < 'owed-left;') \
                  OR (name > 'unanswered:' AND name < 'unanswered;') \
                  OR (name > 'unsent:' AND name < 'unsent;'))",
                 params![before],
@@ -582,6 +684,63 @@ mod tests {
         assert_eq!(store.reopen_after_outage(key, 5_000).unwrap(), None);
     }
 
+    #[test]
+    fn a_failed_turn_is_reopened_for_one_more_try_and_an_answered_one_never() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        let write = |key: &str| {
+            let ev = InboundEvent {
+                transport: "chat",
+                idempotency_key: key,
+                payload: &json!({}),
+            };
+            store.record_inbound(&ev, 1_000).unwrap();
+        };
+        let fail = |key: &str, at: u64| {
+            store.begin_turn(key, 3, at).unwrap();
+            store.fail_turn(key, "it stood still", 3).unwrap()
+        };
+        let key = "owed:v1:chat:1";
+        write(key);
+        assert_eq!(store.last_try_ms("v1", key).unwrap(), None);
+        assert_eq!(fail(key, 2_000), TurnStatus::Pending);
+        assert_eq!(
+            store.reopen_failed(key, 3, 2_500).unwrap(),
+            None,
+            "not over"
+        );
+        fail(key, 3_000);
+        assert_eq!(fail(key, 4_000), TurnStatus::Abandoned);
+        assert_eq!(store.last_try_ms("v1", key).unwrap(), Some(4_000));
+
+        store.note_tried("v1", key, true, 5_000).unwrap();
+        assert_eq!(store.last_try_ms("v1", key).unwrap(), Some(5_000));
+        assert_eq!(store.tried("v1", key).unwrap(), Some(false));
+        assert_eq!(store.tried("v2", key).unwrap(), None);
+
+        for attempts in 3..6 {
+            assert_eq!(store.reopen_failed(key, 3, 6_000).unwrap(), Some(attempts));
+            assert_eq!(store.reopen_failed(key, 3, 6_000).unwrap(), None);
+            assert_eq!(fail(key, 7_000), TurnStatus::Abandoned, "one try each time");
+        }
+
+        // Settled with an error counts as failed; settled without one is over.
+        write("owed:v1:chat:2");
+        store.begin_turn("owed:v1:chat:2", 3, 2_000).unwrap();
+        store.note_turn_error("owed:v1:chat:2", "refused").unwrap();
+        store.complete_turn("owed:v1:chat:2").unwrap();
+        assert_eq!(
+            store.reopen_failed("owed:v1:chat:2", 3, 3_000).unwrap(),
+            Some(1)
+        );
+        store.begin_turn("owed:v1:chat:2", 3, 4_000).unwrap();
+        store.complete_turn("owed:v1:chat:2").unwrap();
+        assert_eq!(
+            store.reopen_failed("owed:v1:chat:2", 3, 5_000).unwrap(),
+            None
+        );
+    }
+
     /// Each held message asks this again every two seconds, and it once took seconds, all of them
     /// spent on flags of other messages (ouroboros#3530).
     #[test]
@@ -633,7 +792,10 @@ chat AS (
   AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL
 ),
 answered AS (
-  SELECT tr, conv, max(seq) AS s FROM chat
+  SELECT tr, conv, max(CASE WHEN substr(k, 1, 5) = 'owed:' THEN (
+      SELECT m.seq FROM inbound_journal m
+      WHERE m.idempotency_key = substr(k, 6 + instr(substr(k, 6), ':'))) ELSE seq END) AS s
+  FROM chat
   WHERE settled OR (NOT lost AND (replied
      OR (status = 'completed' AND last_error IS NULL AND attempts > 0
          AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
@@ -678,7 +840,8 @@ ORDER BY c.seq";
         };
         let key = |n: u64| {
             if n % 5 == 4 {
-                format!("owed:b:m{n}")
+                // It answers one with others after it.
+                format!("owed:b:m{}", n - 4)
             } else {
                 format!("m{n}")
             }
@@ -854,6 +1017,22 @@ ORDER BY c.seq";
         let owed = store.owed_anywhere(1_000).unwrap();
         assert_eq!(owed.len(), 1);
         assert_eq!(owed[0].messages[0].inbound_key, "failed");
+    }
+
+    /// A chat can be long, and the search for what a replay answered has no newest one to end at.
+    #[test]
+    fn replays_are_found_by_their_key_and_not_by_walking_the_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        let conn = store.lock_conn();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {OWED_SQL}"))
+            .unwrap();
+        let steps = stmt.query_map(params![1_000, REPLY_UNCONFIRMED], |r| r.get(3));
+        let steps: Vec<String> = steps.unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        let by_key = "SEARCH i USING INDEX sqlite_autoindex_inbound_journal_1 \
+                      (idempotency_key>? AND idempotency_key<?)";
+        assert!(steps.iter().any(|step| step == by_key), "{steps:#?}");
     }
 
     /// A database an older build made has no such index until it is opened.
