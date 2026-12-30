@@ -1,4 +1,4 @@
-use ouro_arc::{ArcStore, JobStatus, NewJob};
+use ouro_arc::{ArcStore, JobStatus, NewJob, Source};
 use ouro_core::exec::*;
 use ouro_core::hooks::Hooks;
 use ouro_core::message::*;
@@ -695,10 +695,22 @@ fn background_jobs_survive_a_restart_and_can_be_killed() {
     let first = manager(state.path(), sandbox.clone());
     let spec = spec().reads(work.path()).writes(work.path());
     let long = first
-        .start(&spec, "echo started; sleep 60", work.path(), &ctx())
+        .start(
+            &spec,
+            "echo started; sleep 60",
+            work.path(),
+            &ctx(),
+            Source::default(),
+        )
         .unwrap();
     let quick = first
-        .start(&spec, "echo quick; exit 3", work.path(), &ctx())
+        .start(
+            &spec,
+            "echo quick; exit 3",
+            work.path(),
+            &ctx(),
+            Source::default(),
+        )
         .unwrap();
     assert!(wait_for(
         || first.status(&quick).unwrap().status == JobStatus::Exited
@@ -734,6 +746,7 @@ fn reconcile_finalizes_finished_jobs_and_marks_vanished_ones_dead() {
         command: "x".into(),
         sandbox_profile: "seatbelt:test".into(),
         log_path: state.path().join("none.log").to_string_lossy().into_owned(),
+        source: Source::default(),
     };
     store.register_job(&new("job-finished")).unwrap();
     store.register_job(&new("job-vanished")).unwrap();
@@ -1005,7 +1018,13 @@ fn real_host_jobs_redirects_reach_its_log() {
     let bundle = base.join("bundle");
     let command = "echo one > /dev/stderr; echo two | tee /dev/stderr; exit 3";
     let id = jobs
-        .start(&spec().writes(&bundle), command, &bundle, &ctx())
+        .start(
+            &spec().writes(&bundle),
+            command,
+            &bundle,
+            &ctx(),
+            Source::default(),
+        )
         .unwrap();
     let ended = (0..300).find_map(|_| {
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1153,6 +1172,7 @@ fn a_jobs_files_are_read_only_when_they_are_plain_files() {
             command: "x".into(),
             sandbox_profile: "seatbelt:test".into(),
             log_path: folder.join("out.log").to_string_lossy().into_owned(),
+            source: Source::default(),
         };
         store.register_job(&job).unwrap();
         let sandbox = Arc::new(Sandbox::detect());

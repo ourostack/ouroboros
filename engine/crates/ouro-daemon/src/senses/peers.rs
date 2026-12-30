@@ -746,7 +746,7 @@ pub fn check(
                         let title = format!("{} on {host} has a red doctor line", peer.name);
                         let prompt = red_prompt(&peer.name, &host, agent, &fresh);
                         daemon
-                            .wake_agent(title, daemon.redactor().redact(&prompt))
+                            .wake_agent("", title, daemon.redactor().redact(&prompt))
                             .map_err(std::io::Error::other)?;
                     }
                 }
@@ -945,7 +945,7 @@ fn wake(
         how,
     );
     let id = daemon
-        .wake_agent(title, prompt)
+        .wake_agent("", title, prompt)
         .map_err(std::io::Error::other)?;
     let now_ms = daemon.clock().now_ms();
     let event = if seen.link_broken {
