@@ -16,7 +16,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 mod turns;
 
 use ouro_arc::{DEFAULT_BACKUP_KEEP, MAX_BACKUP_KEEP, OnlineBackupReceipt};
-use ouro_core::accept::{AcceptLoop, bind_loopback};
+use ouro_core::accept::{AcceptLoop, bind_loopback, finish_refusal};
 use ouro_core::exec::effective_trust;
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -968,6 +968,7 @@ fn handle_connection(state: &Arc<ServerState>, stream: Arc<TcpStream>) {
         Ok(r) => r,
         Err(resp) => {
             let _ = write_http(&stream, &resp);
+            finish_refusal(&stream);
             return;
         }
     };

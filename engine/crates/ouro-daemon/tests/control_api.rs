@@ -1950,3 +1950,55 @@ fn a_windows_daemon_removes_only_its_own_dead_sense_socket() {
     kept("a socket that answers");
     drop(live);
 }
+
+fn control_server(dir: &Path) -> ControlServer {
+    let daemon = Arc::new(Daemon::open(synthetic_bundle(dir)).unwrap());
+    let config = ControlConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        write_descriptor: false,
+        ..ControlConfig::default()
+    };
+    ControlServer::start(daemon, Arc::new(SyntheticModel), None, config).unwrap()
+}
+
+/// Sends a request with a body over the limit, all of it, then reads to the end of the reply.
+fn send_too_much(addr: std::net::SocketAddr) -> std::io::Result<String> {
+    let mut caller = TcpStream::connect(addr)?;
+    caller.set_read_timeout(Some(Duration::from_secs(30)))?;
+    let body = vec![b'x'; 8 * 1024 * 1024];
+    let length = body.len();
+    write!(
+        caller,
+        "POST /v1/turns HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {length}\r\n\r\n"
+    )?;
+    caller.write_all(&body)?;
+    let mut reply = String::new();
+    caller.read_to_string(&mut reply)?;
+    Ok(reply)
+}
+
+#[test]
+fn a_caller_that_sends_too_much_reads_the_refusal_and_then_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = control_server(dir.path());
+    let reply = send_too_much(server.local_addr()).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 413 "), "{reply}");
+    assert!(
+        reply.ends_with(r#"request body exceeded 1 MiB cap"},"ok":false}"#),
+        "{reply}"
+    );
+}
+
+#[test]
+fn a_caller_past_the_connection_limit_reads_the_refusal_and_then_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = control_server(dir.path());
+    let addr = server.local_addr();
+    let _served: Vec<_> = (0..64).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    let reply = send_too_much(addr).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+    assert!(
+        reply.ends_with(r#""too many concurrent control connections"}}"#),
+        "{reply}"
+    );
+}
