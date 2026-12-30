@@ -188,12 +188,13 @@ fn to_say<'a>(
 type Read = Vec<(Member, Vec<Line>)>;
 
 /// What the agent hears of the line told as `key` once it is no longer red: when the agent was
-/// first told of it (`since`, unknown when an older version told it) and last (`at`). Its words
-/// then are marked as such, since their ages and counts were only true at that moment. `results`
-/// says whether its area is green now. While it isn't, another problem may only hide this one, so
-/// the notice doesn't call it over. Nor does it call an area green that doctor calls unproven, or
-/// of which something in `held` was told and has not cleared. One with no line at all may not have
-/// been looked at, as when a sense is off or no daemon runs to ask.
+/// first told of it (`since`, unknown when an older version or the daemon itself told it) and when
+/// doctor last noted it (`at`). Its words then are marked as such, since their ages and counts were
+/// only true at that moment. `results` says whether its area is green now. While it isn't, another
+/// problem may only hide this one, so the notice doesn't call it over. Nor does it call an area
+/// green that doctor calls unproven, or of which something in `held` was told and has not cleared.
+/// One with no line at all may not have been looked at, as when a sense is off or no daemon runs to
+/// ask.
 fn cleared_line(
     key: &str,
     told: &str,
@@ -204,17 +205,20 @@ fn cleared_line(
 ) -> String {
     let read = || (results.iter()).flat_map(|(m, lines)| lines.iter().map(move |l| (m, l)));
     // A service's name may hold a colon of its own, so the longest that fits is the one.
-    let name = read()
-        .map(|(m, l)| format!("{} {}", m.agent, l.area))
-        .filter(|name| key.starts_with(&format!("{name}: ")))
-        .max_by_key(String::len)
-        .unwrap_or_else(|| key.split_once(": ").map_or(key, |(name, _)| name).into());
+    let name_of = |key: &str| {
+        read()
+            .map(|(m, l)| format!("{} {}", m.agent, l.area))
+            .filter(|name| key.starts_with(&format!("{name}: ")))
+            .max_by_key(String::len)
+            .unwrap_or_else(|| key.split_once(": ").map_or(key, |(name, _)| name).into())
+    };
+    let name = name_of(key);
     let any = |is: fn(&Line) -> bool| {
         read().any(|(m, l)| is(l) && format!("{} {}", m.agent, l.area) == name)
     };
     let now = if any(|l| !l.ok) {
         "still red, but no longer for this"
-    } else if any(Line::unproven) || held.iter().any(|k| k.starts_with(&format!("{name}: "))) {
+    } else if any(Line::unproven) || held.iter().any(|k| name_of(k) == name) {
         "no longer red for this, but not proven green"
     } else if any(|_| true) {
         "green now"
@@ -224,11 +228,15 @@ fn cleared_line(
     let said = told.strip_prefix(&format!("{name}: ")).unwrap_or(told);
     let time = ouro_arc::format_iso8601_utc;
     let when = match since {
-        Some(since) if since == at => format!("first told at {}. It said then", time(at)),
-        Some(since) => format!("first told at {}. It said at {}", time(since), time(at)),
-        None => format!("last told at {}. It said then", time(at)),
+        Some(since) if since == at => format!("You were first told at {}. It said then", time(at)),
+        Some(since) => format!(
+            "You were first told at {}. It said at {}",
+            time(since),
+            time(at)
+        ),
+        None => format!("Doctor last noted it at {}. It said then", time(at)),
     };
-    format!("{name}: {now}. You were {when}: {said}")
+    format!("{name}: {now}. {when}: {said}")
 }
 
 /// The message the agent gets: each newly red line with its fix, what `cleared` (each a
@@ -349,7 +357,6 @@ pub(crate) fn tell(
     for (k, _, l) in news(results, &told).0 {
         if l.problem.as_deref() == Some(PEER_DARK) && k.starts_with(&format!("{target} ")) {
             at.insert(k.clone(), now);
-            since.insert(k.clone(), now);
             probed.insert(k.clone(), run.probe);
             told.insert(k, format!("{target} peers: {}", l.says));
         }
@@ -887,7 +894,7 @@ mod tests {
         assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
         assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
-        let says = "- slugger mail: green now. You were last told at ";
+        let says = "- slugger mail: green now. Doctor last noted it at ";
         assert!(sent[1].contains(says), "{}", sent[1]);
         assert!(!sent[1].contains("first told"), "{}", sent[1]);
     }
@@ -901,16 +908,29 @@ mod tests {
                 line("site: main", true, "answers"),
             ],
         )];
-        let said = cleared_line(
-            "infra site: main: no answer",
-            "infra site: main: no answer",
-            Some(0),
-            0,
-            &up,
-            &[],
-        );
+        let told = |key: &str, held: &[&String]| cleared_line(key, key, Some(0), 0, &up, held);
+        let said = told("infra site: main: no answer", &[]);
         assert!(said.starts_with("infra site: main: green now. "), "{said}");
         assert!(said.ends_with("It said then: no answer"), "{said}");
+        // Nor does one still told make the other unproven.
+        let site = "infra site: another problem".to_string();
+        let said = told("infra site: main: no answer", &[&site]);
+        assert!(said.starts_with("infra site: main: green now. "), "{said}");
+    }
+
+    #[test]
+    fn a_service_still_red_leaves_the_one_whose_name_starts_its_own_green() {
+        let read = vec![(
+            member("infra"),
+            vec![
+                line("site", true, "answers"),
+                line("site: main", false, "no answer"),
+            ],
+        )];
+        let held = "infra site: main: no answer".to_string();
+        let key = "infra site: no answer";
+        let said = cleared_line(key, key, Some(0), 0, &read, &[&held]);
+        assert!(said.starts_with("infra site: green now. "), "{said}");
     }
 
     #[test]
@@ -1628,6 +1648,12 @@ mod tests {
                 "{did}"
             );
         }
+        // Doctor didn't tell it, so it can't say when the agent was told.
+        let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        let sent = runs.sent.borrow();
+        let says = "- slugger peers: no longer listed. Doctor last noted it at ";
+        assert!(sent[0].contains(says), "{}", sent[0]);
     }
 
     #[test]
