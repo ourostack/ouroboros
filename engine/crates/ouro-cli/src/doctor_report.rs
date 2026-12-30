@@ -3911,13 +3911,11 @@ for line in sys.stdin:
         // A slow start is not a fault, alone or beside one, whatever the last start came to.
         let slow = json!({"name": "web", "status": "starting", "last_error": "it stopped",
             "starting_for_secs": 20, "start_limit_secs": 300});
-        let words = "`web` is still starting after 20s and may take up to 300s, so there is nothing to fix";
+        let words =
+            "`web` is still starting after 20s and may take up to 300s, so there is nothing to fix";
         let alone = mcp_lines(&json!({"servers": [slow]}));
         assert!(alone.len() == 1 && alone[0].ok, "{alone:?}");
-        assert_eq!(
-            alone[0].says,
-            format!("0 of 1 servers connected; {words}")
-        );
+        assert_eq!(alone[0].says, format!("0 of 1 servers connected; {words}"));
         let failed = json!({"name": "gh", "status": "failed", "error": "it kept stopping"});
         let both = mcp_lines(&json!({"servers": [slow, failed]}));
         assert!(!both[0].ok && both[0].says.contains("`gh`"), "{both:?}");

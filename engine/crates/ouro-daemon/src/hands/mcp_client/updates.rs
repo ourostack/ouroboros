@@ -1,11 +1,11 @@
 //! Keep the serving connection until an exact replacement has answered discovery. The
 //! version in agent.json is the last one that worked, including for the next daemon start. Another
 //! machine may have saved one that needs a newer Ouro than this machine has, so each machine also
-//! remembers the last one that worked on it, and starts that instead ([`McpClientTools::pick_release`]).
+//! remembers the last one that worked on it, and starts that instead ([`Servers::pick_release`]).
 
 use super::{
-    Client, Connection, McpClientTools, McpEntryTransport, McpServerEntry, Server, ServerSlot,
-    ServerState, Startup, Status, parse_entries,
+    Client, Connection, McpEntryTransport, McpServerEntry, Server, ServerSlot, ServerState,
+    Servers, Startup, Status, parse_entries,
 };
 use crate::agent_json::{McpEdit, edit_mcp};
 use crate::friends_living::FRIENDS_PACKAGE as FRIENDS;

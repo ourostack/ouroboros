@@ -234,8 +234,7 @@ fn an_approved_call_whose_server_fails_to_start_is_refused() {
         std::fs::write(dir.path().join("broken"), "").unwrap();
     });
     assert_eq!(calls(dir.path()), 0, "{reply:?}");
-    let refused =
-        "`mcp__slow_one__poke` did not run: the `slow_one` MCP server did not start: ";
+    let refused = "`mcp__slow_one__poke` did not run: the `slow_one` MCP server did not start: ";
     assert!(
         matches!(&reply, TurnReply::Text(text) if text.contains(refused)),
         "{reply:?}"
@@ -268,6 +267,7 @@ fn an_answer_the_daemon_stops_under_is_kept_for_the_next_daemon() {
     assert_eq!(calls(dir.path()), 0);
 
     let next = Arc::new(Daemon::open(dir.path().join("mock.ouro")).unwrap());
-    let reply = runner(&next, Arc::new(SyntheticModel)).resume("approval", &answer, &CancelToken::new());
+    let reply =
+        runner(&next, Arc::new(SyntheticModel)).resume("approval", &answer, &CancelToken::new());
     assert_eq!(calls(dir.path()), 1, "{reply:?}");
 }
