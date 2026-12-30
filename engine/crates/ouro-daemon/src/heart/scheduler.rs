@@ -2853,7 +2853,7 @@ mod tests {
             let arc = daemon.arc_store().unwrap();
             let session = format!("habit:{held_id}");
             let key = format!("{session}:{now}");
-            let mut req = TurnRequest::new(session.clone(), format!("Run {held_id}."));
+            let mut req = TurnRequest::new(&session, &format!("Run {held_id}."));
             req.lane = LaneName::Inner;
             req.trust = Trust::Family;
             req.inbound_key = Some(key.clone());
