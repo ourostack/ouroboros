@@ -1,0 +1,1 @@
+A handed-off job whose brief opens with a `Promise-Step:` line is now seen to have that step. Before, `hand_off` wrote "The job: " in front of it, so the first step such a job named read as "nobody linked" on the now board while the job was working on it, and nothing could tell when the job had ended with the step still open.
