@@ -275,43 +275,66 @@ fn a_handoff_keeps_only_existing_threads_in_the_named_chat() {
     let address = |id: &str| w.saved_address("imessage", "chat", id);
     heard("chat", "BLUEBIRD-one", None, None);
     heard("other", "elsewhere", Some("BLUEBIRD-one"), None);
+    w.heard(
+        "imessage",
+        "imessage",
+        json!({
+            "conversation_id": "chat",
+            "transport_meta": {"message_guid": "BLUEBIRD-two", "brought_by": "another copy"}
+        }),
+    );
     heard("chat", "threaded", Some("root"), None);
     heard("chat", "quoted", None, Some("root"));
     let main = json!({"sense": "imessage", "conversation_id": "chat"});
     for id in ["BLUEBIRD-one", "bluebird-one", "bluebird"] {
         assert_eq!(address(id), main, "{id}");
     }
-    for id in ["threaded", "THREA", "quoted", "unseen"] {
+    for id in ["threaded", "quoted", "unseen"] {
         assert_eq!(address(id)["in_reply_to"], id);
     }
+    let saved = address("THREA");
+    heard("chat", "threaded-too", None, None);
+    assert_eq!(saved["in_reply_to"], "threaded");
     heard("chat", "later", Some("BLUEBIRD-one"), None);
-    assert_eq!(address("bluebird")["in_reply_to"], "bluebird");
+    assert_eq!(address("bluebird")["in_reply_to"], "BLUEBIRD-one");
     heard("chat", "red-one", None, None);
     heard("chat", "red-two", None, None);
     assert_eq!(address("red")["in_reply_to"], "red");
     heard("chat", "red", None, None);
     assert_eq!(address("red"), main);
 
-    heard("chat", "GOLD-one", None, None);
     let arc = w.arc();
-    let now = w.clock.now_ms();
-    arc.begin_side_effect_with_payload(
-        &ouro_arc::SideEffectAttempt {
-            idempotency_key: "ack",
-            action: "sense.outbound",
-            digest: "d",
-            supports_idempotency: true,
-            can_reconcile: false,
-        },
-        &json!({"transport": "imessage", "conversation_id": "chat", "in_reply_to": "gold"}),
-        None,
-        now,
-    )
-    .unwrap();
-    assert_eq!(address("GOLD-one"), main);
-    arc.record_receipt("ack", &json!({"external_message_id": "ack-id"}), now)
+    let ack = |key: &str, prefix: &str| {
+        arc.begin_side_effect_with_payload(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: "d",
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &json!({"transport": "imessage", "conversation_id": "chat", "in_reply_to": prefix}),
+            None,
+            w.clock.now_ms(),
+        )
         .unwrap();
+    };
+    let delivered = |key: &str| {
+        arc.record_receipt(key, &json!({"external_message_id": key}), w.clock.now_ms())
+            .unwrap();
+    };
+    ack("earlier", "silver");
+    delivered("earlier");
+    heard("chat", "SILVER-new", None, None);
+    assert_eq!(address("SILVER-new"), main);
+
+    heard("chat", "GOLD-one", None, None);
+    ack("ack", "gold");
+    assert_eq!(address("GOLD-one"), main);
+    delivered("ack");
+    heard("chat", "GOLD-two", None, None);
     assert_eq!(address("GOLD-one")["in_reply_to"], "GOLD-one");
+    assert_eq!(address("GOLD-two"), main);
 }
 
 #[test]
