@@ -1,4 +1,4 @@
-//! SSRF-hardened `fetch_url` tool for reading public web pages and watching YouTube videos
+//! SSRF-hardened `fetch_url` tool for reading web pages, seeing pictures and watching YouTube videos
 //! (metadata + full timestamped transcript).
 //!
 //! Security properties:
@@ -13,8 +13,11 @@
 //! - Manually follows up to 5 HTTP 3xx redirects, re-validating every `Location` hop.
 //! - Enforces a 2 MiB download cap and 20s deadline.
 
-use crate::amazon;
-use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
+use crate::vision::{MAX_IMAGE_BYTES, detect_image_mime, encode_base64};
+use crate::{amazon, github};
+use ouro_core::{
+    ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+};
 use serde_json::{Value, json};
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -26,6 +29,9 @@ pub const MAX_CHARS_CAP: usize = 60_000;
 pub const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAX_REDIRECTS: usize = 5;
+/// Pictures one page brings with it. A guess (December 2026) at more than a comment has and few
+/// enough to take in at once; the rest are a comment's own link away.
+const MAX_PICTURES: usize = 10;
 
 pub(crate) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -56,6 +62,7 @@ pub struct WebTools {
     timeout: Duration,
     max_redirects: usize,
     user_agent: String,
+    github: Box<github::Get>,
     #[cfg(test)]
     allow_loopback: bool,
     #[cfg(test)]
@@ -75,6 +82,7 @@ impl WebTools {
             timeout: DEFAULT_TIMEOUT,
             max_redirects: MAX_REDIRECTS,
             user_agent: agent_user_agent("ouro"),
+            github: Box::new(github::gh),
             #[cfg(test)]
             allow_loopback: false,
             #[cfg(test)]
@@ -107,7 +115,11 @@ impl WebTools {
         DEFAULT_YOUTUBE_ORIGIN
     }
 
-    fn fetch_url(&self, input: &Value, trust: Trust) -> Result<String, String> {
+    fn fetch_url(
+        &self,
+        input: &Value,
+        trust: Trust,
+    ) -> Result<(String, Vec<ContentBlock>), String> {
         let raw_url = input
             .get("url")
             .and_then(Value::as_str)
@@ -142,7 +154,18 @@ impl WebTools {
 
         if let Some(video_id) = extract_youtube_video_id(&parsed) {
             let content = self.fetch_youtube(&video_id, deadline)?;
-            return Ok(paginate_chars(&content, offset, max_chars, &[]));
+            return Ok((paginate_chars(&content, offset, max_chars, &[]), vec![]));
+        }
+
+        // `gh` opens what its owner can, so only for family. Without it, the page is still there.
+        let mut unread = None;
+        if trust == Trust::Family && github::asks(&parsed).is_some() {
+            match github::read(&parsed, &*self.github, remaining_timeout(deadline)?) {
+                Ok((text, pictures)) => {
+                    return Ok(self.with_pictures(&text, &pictures, offset, max_chars));
+                }
+                Err(why) => unread = Some(why),
+            }
         }
 
         let headers = [
@@ -156,7 +179,12 @@ impl WebTools {
         ];
         // Family can open a private address from the shell already.
         let family = trust == Trust::Family;
-        let body = self.http_get(parsed.as_str(), &headers, deadline, family)?;
+        let body = self
+            .http_get(parsed.as_str(), &headers, deadline, family)
+            .map_err(|e| match unread {
+                Some(why) => format!("{e}. Read with `gh` instead: {why}"),
+                None => e,
+            })?;
         let at_home = body.private.map(|ip| {
             let host = parsed.host_str().unwrap_or_default();
             format!("[`{host}` is at {ip}, not a public address]")
@@ -166,7 +194,7 @@ impl WebTools {
             None => said,
         };
         if body.status == 204 {
-            return Ok(with_note("(no content: HTTP 204)".into()));
+            return Ok((with_note("(no content: HTTP 204)".into()), vec![]));
         }
         let mime = body
             .content_type
@@ -182,10 +210,14 @@ impl WebTools {
             || mime.ends_with("+json")
             || mime == "application/xml"
             || mime.ends_with("+xml");
+        if let Some(mime) = detect_image_mime(&body.bytes) {
+            let picture = picture(&body, mime, parsed.path())?;
+            let said = format!("[picture, {mime}, {} bytes: shown here]", body.bytes.len());
+            return Ok((with_note(said), vec![picture]));
+        }
         if !is_text {
-            return Ok(with_note(format!(
-                "[content type `{mime}`; binary content not shown]"
-            )));
+            let said = format!("[content type `{mime}`; binary content not shown]");
+            return Ok((with_note(said), vec![]));
         }
         let decoded = String::from_utf8_lossy(&body.bytes);
         if is_html && amazon::is_captcha(&decoded) {
@@ -204,7 +236,52 @@ impl WebTools {
             notes.push(format!("[download truncated at {} bytes]", self.max_bytes));
         }
         notes.extend(at_home);
-        Ok(paginate_chars(&text, offset, max_chars, &notes))
+        Ok((paginate_chars(&text, offset, max_chars, &notes), vec![]))
+    }
+
+    /// The part of `text` asked for, and the pictures it marks as `[picture N...]`.
+    fn with_pictures(
+        &self,
+        text: &str,
+        pictures: &[String],
+        offset: usize,
+        max_chars: usize,
+    ) -> (String, Vec<ContentBlock>) {
+        let page = paginate_chars(text, offset, max_chars, &[]);
+        let marked = |n: &usize| {
+            let mark = format!("[picture {n}");
+            page.contains(&format!("{mark}]")) || page.contains(&format!("{mark}:"))
+        };
+        let here: Vec<usize> = (1..=pictures.len()).filter(marked).collect();
+        let (mut shown, mut notes) = (Vec::new(), Vec::new());
+        for n in here.iter().take(MAX_PICTURES) {
+            let deadline = Instant::now() + self.timeout;
+            let headers = [("User-Agent", self.user_agent.as_str())];
+            let opened = self
+                .http_get(&pictures[n - 1], &headers, deadline, false)
+                .and_then(|body| {
+                    let mime = detect_image_mime(&body.bytes).ok_or("not a picture I can see")?;
+                    picture(&body, mime, &format!("picture {n}"))
+                });
+            match opened {
+                Ok(picture) => shown.push(picture),
+                // Its address is a key to it for five minutes, so the reason leaves it out.
+                Err(why) => {
+                    let why = why.replace(&pictures[n - 1], "it");
+                    notes.push(format!("[picture {n} couldn't be opened: {why}]"));
+                }
+            }
+        }
+        if here.len() > MAX_PICTURES {
+            notes.push(format!(
+                "[the first {MAX_PICTURES} of {} pictures are shown; fetch a comment's own link to see its pictures]",
+                here.len()
+            ));
+        }
+        if notes.is_empty() {
+            return (page, shown);
+        }
+        (format!("{page}\n{}", notes.join("\n")), shown)
     }
 
     fn http_get(
@@ -279,7 +356,13 @@ impl WebTools {
                 current = next.into();
                 continue;
             }
-            let body = read_response_body(resp, parsed, self.max_bytes)?;
+            let kind = resp.header("content-type").unwrap_or_default();
+            // One too big for a model is cut one byte past what it takes, and refused.
+            let max = match kind.starts_with("image/") {
+                true => usize::try_from(MAX_IMAGE_BYTES).unwrap_or(usize::MAX),
+                false => self.max_bytes,
+            };
+            let body = read_response_body(resp, parsed, max)?;
             return Ok(HttpBody { private, ..body });
         }
         Err(format!(
@@ -490,14 +573,14 @@ impl ToolExecutor for WebTools {
         vec![
             ToolDescriptor::new(
                 "fetch_url",
-                "Fetch a public web page as readable text, an Amazon product's prices, stock, delivery and details, or a YouTube video's metadata and timestamped transcript. offset and max_chars (default 24000, at most 60000) page through it. A private or loopback address needs Family trust; downloads stop at 2 MiB and 20 s.",
+                "Fetch a web page as readable text, a picture so you can see it, an Amazon product's prices, stock, delivery and details, or a YouTube video's metadata and timestamped transcript. In a Family turn a GitHub issue, pull request or comment link opens with its pictures, private repositories included. offset and max_chars (default 24000, at most 60000) page through it. A private or loopback address needs Family trust; downloads stop at 2 MiB and 20 s.",
                 json!({
                     "type": "object",
                     "required": ["url"],
                     "properties": {
                         "url": {
                             "type": "string",
-                            "description": "http:// or https:// URL to fetch (web page or YouTube video URL)."
+                            "description": "http:// or https:// URL to fetch (web page, picture, GitHub issue or YouTube video URL)."
                         },
                         "offset": {
                             "type": "integer",
@@ -529,10 +612,25 @@ impl ToolExecutor for WebTools {
             ));
         }
         match self.fetch_url(&call.input, ctx.trust) {
-            Ok(text) => ToolOutcome::ok(text),
+            Ok((text, pictures)) => ToolOutcome::ok_with_media(text, pictures),
             Err(err) => ToolOutcome::error(err),
         }
     }
+}
+
+/// `body` as a picture the model sees.
+fn picture(body: &HttpBody, mime: &str, name: &str) -> Result<ContentBlock, String> {
+    if body.truncated {
+        return Err(format!(
+            "the picture is over {} MiB, too big to show",
+            body.bytes.len() / (1024 * 1024)
+        ));
+    }
+    Ok(ContentBlock::media(
+        format!("data:{mime};base64,{}", encode_base64(&body.bytes)),
+        mime,
+        Some(name.to_string()),
+    ))
 }
 
 pub(crate) struct HttpBody {
@@ -1621,6 +1719,144 @@ mod tests {
             let out = call(&tools, Trust::Family, json!({"url": url}));
             assert!(out.is_error && out.content.contains("refused"), "{url}");
         }
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nmade-up picture";
+
+    #[test]
+    fn a_link_to_a_picture_shows_it() {
+        let (base, handle) = spawn_mock_http(
+            |_, path, _| match path {
+                "/big" => {
+                    let mut big = PNG.to_vec();
+                    big.resize(usize::try_from(MAX_IMAGE_BYTES).unwrap() + 1, 0);
+                    MockResponse::ok("image/png", big)
+                }
+                _ => MockResponse::ok("application/octet-stream", PNG),
+            },
+            2,
+        );
+        let mut tools = WebTools::new();
+        tools.allow_loopback = true;
+        let seen = call(
+            &tools,
+            Trust::Friend,
+            json!({"url": format!("{base}/a.png")}),
+        );
+        assert!(!seen.is_error, "{}", seen.content);
+        assert_eq!(seen.media.len(), 1);
+        let ContentBlock::Media {
+            handle: pixels,
+            mime_type,
+            ..
+        } = &seen.media[0]
+        else {
+            panic!("{:?}", seen.media);
+        };
+        assert_eq!(mime_type, "image/png");
+        assert_eq!(
+            *pixels,
+            format!("data:image/png;base64,{}", encode_base64(PNG))
+        );
+        let big = call(&tools, Trust::Friend, json!({"url": format!("{base}/big")}));
+        assert!(
+            big.is_error && big.content.contains("over 5 MiB"),
+            "{big:?}"
+        );
+        handle.join().unwrap();
+    }
+
+    /// A chat without a shell was sent a private issue comment and couldn't see its pictures.
+    #[test]
+    fn family_opens_a_private_github_comment_with_its_pictures() {
+        let (base, handle) = spawn_mock_http(
+            |_, path, _| match path {
+                "/one.png?jwt=key" => MockResponse::ok("image/png", PNG),
+                "/two.png?jwt=key" => MockResponse::redirect("http://10.0.0.1/two.png"),
+                _ => MockResponse::ok("text/html", "<p>signed out</p>"),
+            },
+            3,
+        );
+        let mut tools = WebTools::new();
+        tools.allow_loopback = true;
+        let body = format!(
+            "<p>Here it is:</p><img src=\"{base}/one.png?jwt=key\" alt=\"The door\">\
+             <img src=\"{base}/two.png?jwt=key\">"
+        );
+        tools.github = Box::new(move |path, _| match path {
+            "repos/acme/app/issues/comments/42" => Ok(json!({
+                "user": {"login": "sam"},
+                "created_at": "2026-12-30T10:00:00Z",
+                "html_url": "https://github.com/acme/app/issues/7#issuecomment-42",
+                "body_html": body,
+            })
+            .to_string()),
+            "repos/acme/app/issues/7" => Ok(json!({
+                "title": "The door sticks", "state": "open", "comments": 101,
+                "user": {"login": "sam"}, "created_at": "2026-12-29T10:00:00Z",
+                "html_url": "https://github.com/acme/app/issues/7", "body_html": "<p>It does.</p>",
+            })
+            .to_string()),
+            "repos/acme/app/issues/7/comments?per_page=100" => Ok(json!([{
+                "user": {"login": "ana"}, "created_at": "2026-12-30T11:00:00Z",
+                "html_url": "https://github.com/acme/app/issues/7#issuecomment-43",
+                "body_html": format!("<img src=\"{base}/one.png?jwt=key\">"),
+            }])
+            .to_string()),
+            other => Err(format!("Not Found: {other}")),
+        });
+        let link = "https://github.com/acme/app/issues/7";
+        let seen = call(
+            &tools,
+            Trust::Family,
+            json!({"url": format!("{link}#issuecomment-42")}),
+        );
+        assert!(!seen.is_error, "{}", seen.content);
+        assert_eq!(
+            seen.content,
+            format!(
+                "sam, 2026-12-30T10:00:00Z, {link}#issuecomment-42\n\nHere it is:\n\
+                 [picture 1: The door][picture 2]\n[picture 2 couldn't be opened: the page \
+                 redirects to http://10.0.0.1/two.png: refused: `10.0.0.1` is at 10.0.0.1, \
+                 a private, local, or non-routable address]"
+            )
+        );
+        assert_eq!(seen.media.len(), 1);
+
+        let whole = call(&tools, Trust::Family, json!({"url": link}));
+        assert!(
+            whole.content.starts_with("The door sticks (open)\nsam, "),
+            "{}",
+            whole.content
+        );
+        assert!(whole.content.contains("ana, "), "{}", whole.content);
+        assert!(whole.content.ends_with("[the first 1 of 101 comments]"));
+        assert_eq!(whole.media.len(), 1);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn only_family_reads_github_with_the_owners_sign_in() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tools = WebTools::new();
+        // No time to reach the page itself.
+        tools.timeout = Duration::from_millis(1);
+        let count = Arc::clone(&asked);
+        tools.github = Box::new(move |_, _| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("gh: Not Found (HTTP 404)".into())
+        });
+        let link = json!({"url": "https://github.com/acme/app/issues/7"});
+        assert!(call(&tools, Trust::Friend, link.clone()).is_error);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let out = call(&tools, Trust::Family, link);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            out.content.ends_with("gh: Not Found (HTTP 404)"),
+            "{}",
+            out.content
+        );
     }
 
     #[test]
