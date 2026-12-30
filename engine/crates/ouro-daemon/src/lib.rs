@@ -7256,8 +7256,34 @@ impl Daemon {
         );
         if let Some(sends) = &imessage_sends {
             let mut imessage_news = String::new();
+            let mut seen_states = BTreeSet::new();
             // Its added evidence can itself trim the opening that held the earlier notice.
             loop {
+                let state = (
+                    trim.messages_dropped,
+                    trim.outputs_before,
+                    imessage_news.clone(),
+                );
+                if !seen_states.insert(state) {
+                    // If trimming cycles, repeat eligible notices rather than risk hiding one
+                    // because an earlier record was only visible in a previous trim state.
+                    imessage_news = self.imessage_news(req, shared, sends, &[])?;
+                    evidence = base_evidence.clone();
+                    push_line(&mut evidence, &imessage_news);
+                    user_message = attach_turn_context(&turn_message, &evidence);
+                    let new_message = estimate_tokens(std::slice::from_ref(&user_message));
+                    measured =
+                        base_measured.saturating_add(new_message.saturating_sub(base_new_message));
+                    trim = trim_report(
+                        &source_history,
+                        &source_history,
+                        &budget,
+                        measured,
+                        own,
+                        own,
+                    );
+                    break;
+                }
                 let mut visible_history = source_history.clone();
                 if trim.trimmed() {
                     drop_tool_outputs(
