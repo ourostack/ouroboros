@@ -194,6 +194,8 @@ struct Job {
     params: InboundParams,
     /// The words it steers a running turn with, when it asked to and its content can.
     steer: Option<String>,
+    /// The strongest A2A submission evidence already reported to an unread hand-off.
+    handoff_submission: Option<A2aSubmission>,
     /// How long ago it was sent, when a restart or an outage kept it waiting.
     waited: Option<String>,
     /// Whether the saved steps of the turn it joined are known to hold it.
@@ -1527,6 +1529,7 @@ impl Host {
             sense_id: sense_id.to_string(),
             key: key.clone(),
             steer: self.steer_guidance(sense_id, &params),
+            handoff_submission: None,
             waited: None,
             saved: false,
             told: false,
@@ -2658,6 +2661,7 @@ impl Host {
             at: Instant::now(),
             params: p,
             steer,
+            handoff_submission: None,
             waited,
             saved: false,
             told: false,
@@ -6648,8 +6652,15 @@ impl Host {
                     );
                 }
                 let msg_id = receipt_message_id(&v, idempotency_key);
+                let submission = A2aSubmission::from_receipt(&msg_id)
+                    .filter(|_| params.transport == "a2a")
+                    .map(|(submission, _)| submission);
                 self.emit(
-                    "outbound_delivered",
+                    if submission.is_some() {
+                        "outbound_submitted"
+                    } else {
+                        "outbound_delivered"
+                    },
                     Level::Info,
                     &[
                         ("sense_id", json!(sense_id)),
@@ -6659,7 +6670,7 @@ impl Host {
                     ],
                 );
                 let ck = conv_key(&params.transport, conversation_id);
-                self.on_conv(&ck, |conv| conv.already_went(params));
+                self.on_conv(&ck, |conv| conv.already_went(params, submission));
                 Ok((msg_id, false))
             }
             Err(e) => {
@@ -7427,6 +7438,7 @@ impl Host {
             sense_id: sense_id.to_string(),
             key: t.inbound_key,
             steer,
+            handoff_submission: None,
             waited,
             saved: false,
             told: false,

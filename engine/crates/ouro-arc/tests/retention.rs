@@ -141,7 +141,11 @@ fn seed_with_outcome(
         receipt.outcome = "handed".into();
         store.record_scheduled_receipt(&key, &receipt).unwrap();
         receipt.outcome = "submitted".into();
-        assert!(store.finish_handed_reminder(&claimed, &receipt).unwrap());
+        assert!(
+            store
+                .finish_handed_reminder(&claimed.claim_token, &receipt)
+                .unwrap()
+        );
     } else {
         store.record_scheduled_receipt(&key, &receipt).unwrap();
         store.complete_scheduled_task(id, "claim", outcome).unwrap();
