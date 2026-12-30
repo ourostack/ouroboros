@@ -930,17 +930,10 @@ impl McpClientTools {
             });
             package.launch = next;
             slot.entry = candidate.entry;
-            slot.tools = conn.tools;
             slot.boot_failures = 0;
             slot.boot_retry_at = None;
             slot.stderr_file = self.keep_stderr(&slot.entry.name, None);
-            let retired = std::mem::replace(
-                &mut slot.state,
-                ServerState::Connected {
-                    client: conn.client,
-                    stdio: conn.stdio,
-                },
-            );
+            let retired = slot.install(conn);
             inner.rebuild_routes();
             drop(inner);
             drop(retired);
