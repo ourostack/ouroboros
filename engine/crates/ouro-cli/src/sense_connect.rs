@@ -1543,7 +1543,7 @@ impl BlueBubbles<'_> {
             Ok(answer) => answer.into_string().unwrap_or_default(),
             Err(ureq::Error::Status(status, _)) => return Err((status, format!("HTTP {status}"))),
             Err(ureq::Error::Transport(e)) => {
-                return Err((0, format!("no connection ({})", e.kind())));
+                return Err((0, no_connection(&e)));
             }
         };
         let mut answer: Value = serde_json::from_str(&answer)
@@ -1570,7 +1570,27 @@ fn ask(api: &str, token: &str, method: &str) -> Result<Value, (u16, String)> {
             .and_then(|text| serde_json::from_str(&text).ok())
             .ok_or_else(|| (0, "its answer can't be read".into())),
         Err(ureq::Error::Status(status, _)) => Err((status, format!("HTTP {status}"))),
-        Err(ureq::Error::Transport(e)) => Err((0, format!("no connection ({})", e.kind()))),
+        Err(ureq::Error::Transport(e)) => Err((0, no_connection(&e))),
+    }
+}
+
+/// Why nothing answered. It leaves out the error's own text, which starts with the address and
+/// so shows the token or password in it.
+fn no_connection(e: &ureq::Transport) -> String {
+    let cause = std::error::Error::source(e).map(ToString::to_string);
+    let cause = cause.map(|c| format!(": {c}{}", about_certificate(&c)));
+    format!("no connection ({}{})", e.kind(), cause.unwrap_or_default())
+}
+
+/// What to look at when TLS turned a certificate down, from the words rustls has for it: the
+/// clock for one out of its dates, and for any other, whoever answered with it.
+fn about_certificate(cause: &str) -> &'static str {
+    if !cause.contains("certificate") {
+        ""
+    } else if cause.contains("certificate expired") || cause.contains("certificate not valid yet") {
+        "; check that this computer's date and time are right"
+    } else {
+        "; a VPN, a security app or the network may be answering in its place"
     }
 }
 
@@ -2485,11 +2505,55 @@ mod tests {
             assert!(!said.contains("SECRET") && !said.contains("pw@"), "{said}");
             mac.untouched();
         }
-        let mut mac = Mac::new();
-        mac.api = "http://127.0.0.1:1".into();
-        let (_, said) = mac.connect(TOKEN);
-        assert!(said.contains("could not check"), "{said}");
-        mac.untouched();
+        // Nothing there, and something there that doesn't speak TLS: it says which.
+        let plain = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = plain.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut client, _) = plain.accept().unwrap();
+            let _ = client.read(&mut [0; 16_384]).unwrap();
+            client
+                .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .unwrap();
+        });
+        for (api, why) in [
+            ("http://127.0.0.1:1".into(), "refused"),
+            (format!("https://{address}"), "corrupt message"),
+        ] {
+            let mut mac = Mac::new();
+            mac.api = api;
+            let (_, said) = mac.connect(TOKEN);
+            assert!(said.contains("could not check"), "{said}");
+            assert!(said.contains(why) && !said.contains(TOKEN), "{said}");
+            mac.untouched();
+        }
+    }
+
+    #[test]
+    fn a_certificate_turned_down_says_what_to_look_at() {
+        for (cause, look_at) in [
+            ("invalid peer certificate: UnknownIssuer", "VPN"),
+            ("invalid peer certificate: BadSignature", "VPN"),
+            (
+                "invalid peer certificate: Other(OtherError(CaUsedAsEndEntity))",
+                "VPN",
+            ),
+            (
+                "invalid peer certificate: certificate not valid for name \"api.telegram.org\"",
+                "VPN",
+            ),
+            (
+                "invalid peer certificate: certificate expired: verification time 9",
+                "date and time",
+            ),
+            (
+                "invalid peer certificate: certificate not valid yet: verification time 1",
+                "date and time",
+            ),
+        ] {
+            assert!(about_certificate(cause).contains(look_at), "{cause}");
+        }
+        assert_eq!(about_certificate("Connection refused (os error 61)"), "");
     }
 
     #[test]

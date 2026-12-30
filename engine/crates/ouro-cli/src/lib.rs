@@ -320,7 +320,13 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[BUNDLE, AGENT],
-        refusals: &["bundle_unreadable", "control_api_error", "stop_failed"],
+        refusals: &[
+            "bundle_unreadable",
+            "control_api_error",
+            "stop_failed",
+            "still_running",
+            "sense_socket_unconfirmed",
+        ],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
     },
     Command {
@@ -1066,7 +1072,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "mcp call",
         aliases: &[],
-        summary: "Run one tool on one of the agent's MCP servers and print its answer; a tool that needs the person's approval is refused",
+        summary: "Run one tool on one of the agent's MCP servers and print its answer, with the trust of the turn whose shell it runs in; a tool that needs the person's approval is refused",
         effect: AxEffect::Others,
         read_only: false,
         protocol: false,
@@ -1097,6 +1103,7 @@ const COMMANDS: &[Command] = &[
         refusals: &[
             "agent_not_found",
             "bundle_unreadable",
+            "trust_needed",
             "mcp_arguments_invalid",
             "mcp_server_unknown",
             "mcp_server_failed",
@@ -2519,11 +2526,13 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
     }
     let uses_synthetic = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
-    // Only an agent kept where agents live gets a minder, never a throwaway or synthetic one.
+    // Only an agent kept where agents live changes this machine, never a throwaway or synthetic one.
+    let kept = !uses_synthetic
+        && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
+            .iter()
+            .any(|folder| root.parent() == Some(folder.as_path()));
     let minded = || {
-        let folders = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref());
-        let kept = folders.iter().any(|f| root.parent() == Some(f.as_path()));
-        if kept && !uses_synthetic {
+        if kept {
             minder::for_up(&root, &agent)
         } else {
             String::new()
@@ -2556,12 +2565,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         return refused(o);
     }
     let custom = UP_SETUP.iter().any(|name| has(p, name));
-    let managed = !custom
-        && !has(p, "foreground")
-        && !uses_synthetic
-        && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
-            .iter()
-            .any(|folder| root.parent() == Some(folder.as_path()));
+    let managed = kept && !custom && !has(p, "foreground");
     // Before `prepare`, which has systemd start the daemon.
     let asked_ms = early_end::now_ms();
     let (systemd_unit, startup_message) = if managed && startup::valid_name(&agent) {
@@ -2674,6 +2678,15 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         std::thread::spawn(move || Daemon::watch_for_newer_models(watching));
         ouro_daemon::heart::sign_ins::keep(&daemon);
         sense_connect::keep(&daemon);
+        // launchd starts it without the variable that says where else agents are kept.
+        let from_launchd = || {
+            use ouro_daemon::heart::launchd;
+            let agents = launchd::agents_dir();
+            launchd::runs_daemon(&launchd::system, &agents, &agent, &root).unwrap_or(false)
+        };
+        if kept || (cfg!(target_os = "macos") && !uses_synthetic && from_launchd()) {
+            ouro_daemon::hands::messages::keep_current(&daemon);
+        }
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
             .ok()
             .map(Arc::new);
@@ -2699,7 +2712,8 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 let senses = daemon.bundle().agent.senses.iter();
                 host.expect(senses.filter(|(_, s)| s.enabled).map(|(id, _)| id.clone()));
             }
-            match SenseSocketServer::bind(&sock_path, Arc::clone(host)) {
+            match SenseSocketServer::bind_within(&sock_path, Arc::clone(host), SOCKET_CLOSES_WITHIN)
+            {
                 Ok(srv) => {
                     sense_socket_str = Some(srv.path().to_string_lossy().into_owned());
                     sense_socket_server = Some(srv);
@@ -3054,6 +3068,11 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
     }
 }
 
+/// How long `up` waits for an old daemon's sense socket to go. A stopping daemon removes its record
+/// just before it closes that socket, so `up` straight after `down` can find it still in use.
+// 5 s: slugger-mini 12-28, far above the 0.07 s a stopping daemon took on Ubuntu; a guess at a busy machine
+const SOCKET_CLOSES_WITHIN: Duration = Duration::from_secs(5);
+
 /// `up`'s flags that ask for a daemon other than the one a LaunchAgent runs.
 const UP_SETUP: [&str; 7] = [
     "addr",
@@ -3150,6 +3169,7 @@ fn windows_quote_args(args: &[String]) -> String {
 /// PowerShell `Start-Process` creates the daemon with `bInheritHandles = FALSE` and exits at once.
 /// When a stdin credential must also be piped on Windows, a current-user-ACL-only named pipe
 /// hands the bytes across the `Start-Process` handle-isolation boundary into the child's stdin.
+/// The daemon outlives the shell it was started from, so it doesn't get that shell's turn.
 fn spawn_detached_daemon(
     exe: &Path,
     args: &[String],
@@ -3207,6 +3227,7 @@ fn spawn_detached_daemon(
                  [Array]::Clear($bytes, 0, $bytes.Length)"
             );
             let mut child = ProcessCommand::new("powershell")
+                .env_remove(ouro_core::Trust::SHELL_ENV)
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -3247,6 +3268,7 @@ fn spawn_detached_daemon(
             arg_items.join(", ")
         );
         let status = ProcessCommand::new("powershell")
+            .env_remove(ouro_core::Trust::SHELL_ENV)
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -3265,6 +3287,7 @@ fn spawn_detached_daemon(
         let mut daemon = ProcessCommand::new(exe);
         daemon
             .args(args)
+            .env_remove(ouro_core::Trust::SHELL_ENV)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // A terminal that closes, or Ctrl-C in it, ends everything in the group of what it runs.

@@ -313,6 +313,9 @@ pub enum DaemonError {
     Hooks(String),
     #[error("no stored history for session `{0}`, so there is nothing to approve")]
     NoPendingApproval(String),
+    /// The daemon stopped before the answer was used, so the next one can take it up.
+    #[error("the daemon is stopping; the approval still waits for an answer")]
+    ApprovalStillWaits,
     #[error("control API error: {0}")]
     ControlApi(String),
     #[error("unknown action `{0}`")]
@@ -337,7 +340,7 @@ impl DaemonError {
             Self::History { .. } => "history_unreadable",
             Self::Hooks(_) => "hooks_invalid",
             Self::NoPendingApproval(_) => "approval_not_found",
-            Self::ControlApi(_) => "control_api_error",
+            Self::ControlApi(_) | Self::ApprovalStillWaits => "control_api_error",
             Self::UnknownAction(_) => "unknown_action",
             Self::InvalidActionInput(_) => "invalid_action_input",
         }
@@ -952,6 +955,14 @@ impl TurnMailbox {
             attempt,
             #[cfg(windows)]
             cancel: CancelToken::new(),
+        }
+    }
+
+    /// Marks that a step of getting the caller's turn ready has ended. Nobody watches the daemon's
+    /// own.
+    fn beat(&self) {
+        if let Self::Caller(cancel) = self {
+            cancel.beat();
         }
     }
 
@@ -3792,6 +3803,7 @@ impl Daemon {
             &self.credentials,
             transport,
             self.clock(),
+            Arc::new(ThreadSleeper),
             &self.redactor(),
             self.telemetry_sink().as_ref(),
         )
@@ -4550,6 +4562,14 @@ impl Daemon {
                     ));
                 };
                 self.set_sense_paused(sense_id, paused)?;
+                if !paused && let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
+                    // Owed messages held by the pause get their turn now.
+                    if matches!(sense_id.trim(), "" | "*") {
+                        h.notify_pause(false);
+                    } else {
+                        h.replay_owed(sense_id);
+                    }
+                }
                 let view = self.composed_ui_view("senses", sense_host).ok();
                 Ok(json!({
                     "ok": true,
@@ -5240,6 +5260,9 @@ impl Daemon {
                         },
                     },
                 );
+                if let Some(copies) = self.copies() {
+                    copies.takeover_mailbox(session, &token);
+                }
                 let listing = OwnTurnListing {
                     daemon: self,
                     session: session.to_string(),
@@ -6436,6 +6459,7 @@ impl Daemon {
         if let Some(ref m) = child_model {
             self.adopt_turn_executor(req.lane, m);
         }
+        cancel.beat();
         let waits = cancel.alive_while(Alive::WaitingFor("the chat's other turn"));
         let mut session_lock = self.session_lock(&req.session);
         let _guard = loop {
@@ -6807,7 +6831,7 @@ impl Daemon {
     ) -> Result<Option<TurnReport>> {
         self.refresh_bundle();
         self.check_ready_for_scheduled_lane(req.lane)?;
-        let canonical = self.canonical_request(req);
+        let mut canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
         let (model_name, pinned) = self.pin_turn(req.lane, model.as_ref())?;
         let model = pinned.unwrap_or(model);
@@ -6819,6 +6843,10 @@ impl Daemon {
         if self.is_session_in_doubt(&req.session) {
             return Ok(None);
         }
+        let _takeover = self
+            .copies()
+            .and_then(|copies| copies.taking_over(canonical.to_mut()));
+        let req: &TurnRequest = &canonical;
         self.adopt_turn_executor(req.lane, &model);
         let m_ref = Arc::clone(&model);
         self.run_journaled(
@@ -6896,6 +6924,7 @@ impl Daemon {
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
+        mailbox.beat();
         // All callers (including scheduled and sense turns) have claimed this turn
         // before reaching here. Do not save an invented unknown result while the
         // actual attempt is still being reconciled.
@@ -6964,6 +6993,7 @@ impl Daemon {
         } else {
             self.turn_evidence(req)
         };
+        mailbox.beat();
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
         if req.session.starts_with("imessage:") {
@@ -7044,6 +7074,7 @@ impl Daemon {
         let desk = (!private_notice && req.transport.as_deref() != Some("subagent"))
             .then(|| Desk::seen_by(&view, now_ms, &self.shelf))
             .flatten();
+        mailbox.beat();
         let view = view.for_board(req);
         // List the turn before it reads the board, so a named lane sees the
         // steps it has taken on its very first call.
@@ -7061,6 +7092,7 @@ impl Daemon {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }
         }
+        cancel.beat();
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -7145,12 +7177,19 @@ impl Daemon {
             &cancel,
             &rng,
         );
+        cancel.beat();
         let injected = ouro_core::turn::session_start(&opening, &cfg);
         if !private_notice {
             push_line(&mut evidence, &injected.join("\n"));
         }
         let user_message = match cut_off {
-            Some((_, ask)) => Message::user_text(ask),
+            Some((_, mut ask)) => {
+                if let Some(notice) = self.copies().and_then(|c| c.takeover_notice(&req.session)) {
+                    // An `ask` that repeats the message has it already, further down.
+                    ask = notice.clone() + &ask.replace(&notice, "");
+                }
+                Message::user_text(ask)
+            }
             None => self.build_user_message(req),
         };
         let topic = Topic::opening(&user_message, &history);
@@ -7163,6 +7202,7 @@ impl Daemon {
             .as_ref()
             .and_then(|desk| desk.changed(history.iter().chain([&user_message]), &self.redactor));
         push_line(&mut evidence, &changed.unwrap_or_default());
+        cancel.beat();
         let mut user_message = resume::mark(user_message, key);
         user_message.group_all_family = req.group.as_ref().map(|_| view.whole);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
@@ -7750,9 +7790,7 @@ impl Daemon {
         let already_stopped =
             matches!(&mailbox, TurnMailbox::Caller(token) if token.is_cancelled());
         if !already_stopped && !self.wait_for_model(req.lane, model) {
-            return early_err(DaemonError::ControlApi(
-                "the daemon is stopping; the approval still waits for an answer".into(),
-            ));
+            return early_err(DaemonError::ApprovalStillWaits);
         }
         if model.stopped() {
             return early_err(TurnError::Model(ModelError::Cancelled).into());
@@ -7787,6 +7825,7 @@ impl Daemon {
         if history.is_empty() {
             return early_err(DaemonError::NoPendingApproval(req.session.clone()));
         }
+        mailbox.beat();
         let hooks = match self.hooks() {
             Ok(hooks) => Arc::new(hooks),
             Err(err) => return early_err(err),
@@ -7942,6 +7981,27 @@ impl Daemon {
         } else {
             None
         };
+        // Before the answer is used up too: a server still starting lists no tools yet, so the
+        // call would be refused as unknown.
+        let approved = checkpoint
+            .as_ref()
+            .filter(|cp| answer.approved && cp.stage.is_pending());
+        let active_tools = match approved {
+            Some(cp) => {
+                let ready = hands::approved_call::once_started(
+                    &self.mcp_tools,
+                    active_tools,
+                    &cp.tool_call,
+                    &cancel,
+                    &self.stopping,
+                );
+                match ready {
+                    Some(tools) => tools,
+                    None => return early_err(DaemonError::ApprovalStillWaits),
+                }
+            }
+            None => active_tools,
+        };
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -7982,7 +8042,9 @@ impl Daemon {
                 }
             }
         };
+        cancel.beat();
         let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
+        cancel.beat();
         let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,

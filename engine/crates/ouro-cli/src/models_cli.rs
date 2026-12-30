@@ -10,7 +10,7 @@ use crate::{ExecResult, Parsed, Reached, SOON, TOOL_NAME, failure, flag, has, ne
 use ouro_core::ouro_cli::agent_word;
 use ouro_daemon::control_api::{ControlClient, read_descriptor};
 use ouro_daemon::credentials::SECOND_COPILOT;
-use ouro_daemon::models::{self, Moved, Newer, Switch, SwitchError};
+use ouro_daemon::models::{self, Moved, Newer, Switch, SwitchError, leave_it};
 use ouro_daemon::providers::{
     LaneProbe, OURO_PROVIDERS, ProviderOffer, Silence, provider_settings, sign_in,
 };
@@ -887,12 +887,25 @@ fn code_and_fix(error: &SwitchError, root: &Path, asked: &Switch) -> (&'static s
                 ),
             )
         }
-        SwitchError::TestFailed { .. } => (
-            "model_test_failed",
-            format!(
-                "the error is the provider's own; fix what it names and run the same command again, or pick another from `{TOOL_NAME} models --bundle {bundle}`"
-            ),
-        ),
+        SwitchError::TestFailed {
+            cause,
+            retry_after_ms,
+            ..
+        } => {
+            let first = match cause {
+                Silence::Busy => leave_it(*retry_after_ms),
+                Silence::Unreachable => {
+                    "check this machine's network connection and the provider's address".into()
+                }
+                _ => "the error is the provider's own; fix what it names".into(),
+            };
+            (
+                "model_test_failed",
+                format!(
+                    "{first} and run the same command again, or pick another from `{TOOL_NAME} models --bundle {bundle}`"
+                ),
+            )
+        }
         SwitchError::ChangedMeanwhile => {
             let lane = match asked.lanes.as_slice() {
                 [one] => one.as_str(),
@@ -995,6 +1008,28 @@ mod tests {
             assert!(fix.contains(&format!("--provider {provider} --credential-stdin`")));
         }
         assert!(fix("openai").starts_with("pipe its credential into"));
+    }
+
+    #[test]
+    fn what_to_do_about_a_failed_test_fits_the_failure() {
+        let fix = |cause, retry_after_ms| {
+            let asked = Switch {
+                lanes: LANES.to_vec(),
+                provider: "minimax".into(),
+                model: "m".into(),
+            };
+            let error = SwitchError::TestFailed {
+                lane: LaneName::Inner,
+                error: "x".into(),
+                cause,
+                retry_after_ms,
+            };
+            code_and_fix(&error, Path::new("/x.ouro"), &asked).1
+        };
+        assert!(fix(Silence::Busy, None).starts_with("wait a few minutes"));
+        assert!(fix(Silence::Busy, Some(1_800_000)).starts_with("wait at least 30 minutes"));
+        assert!(fix(Silence::Unreachable, None).contains("network"));
+        assert!(fix(Silence::OutOfQuota, None).contains("fix what it names"));
     }
 
     #[test]

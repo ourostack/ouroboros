@@ -10,6 +10,7 @@ use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::obligations::is_card;
 use crate::heart::scheduler::{resolve_habit_trust, resolve_task_trust, will_run_as_guest};
 use crate::heart::{asks, monitors};
+use crate::senses::events::Coverage;
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
@@ -1128,15 +1129,22 @@ impl ScheduleTools {
 
     /// A local `ouro event submit` adapter can still feed the watch without a relay.
     fn report_source(&self, pattern: &str, payload: &mut Value) {
-        use crate::senses::events::{self, Coverage};
-        let Some((source, repository)) = events::relay_source(pattern) else {
+        Self::report_source_with(pattern, payload, |source, repository| {
+            self.event_relay
+                .as_ref()
+                .map(|r| crate::senses::events::coverage(r, &self.store, source, repository))
+        });
+    }
+
+    fn report_source_with(
+        pattern: &str,
+        payload: &mut Value,
+        check: impl FnOnce(&str, Option<String>) -> Option<Result<Coverage, &'static str>>,
+    ) {
+        let Some((source, repository)) = crate::senses::events::relay_source(pattern) else {
             return;
         };
-        let reason = match self
-            .event_relay
-            .as_ref()
-            .map(|r| events::coverage(r, &self.store, source, repository))
-        {
+        let reason = match check(source, repository) {
             Some(Ok(Coverage::Ready)) => return,
             Some(Ok(Coverage::UnknownRepositories)) => {
                 if let Value::String(note) = &mut payload["note"] {
@@ -1429,4 +1437,108 @@ fn set_frontmatter(text: &str, changes: &[(&str, String)]) -> Option<String> {
         }
     }
     Some(format!("---\n{}{tail}", lines.join("\n")))
+}
+
+#[cfg(test)]
+mod source_warning_tests {
+    use super::*;
+
+    #[test]
+    fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
+        for pattern in [
+            "^a2a ",
+            "^tailscale host online",
+            "pull_request closed",
+            "github-actions",
+            "desk online",
+            "^github x|^desk y",
+        ] {
+            let mut reply = json!({});
+            ScheduleTools::report_source_with(pattern, &mut reply, |_, _| {
+                panic!("unexpected relay check for {pattern}")
+            });
+            assert!(reply.get("warning").is_none(), "{reply}");
+        }
+        for (pattern, source) in [
+            (r"(?i)^github.*#(42|43)\b.*closed", "github"),
+            (r"(?i)^desk\s+news", "desk"),
+        ] {
+            let mut reply = json!({});
+            ScheduleTools::report_source_with(pattern, &mut reply, |asked, _| {
+                assert_eq!(asked, source);
+                Some(Ok(Coverage::MissingSource))
+            });
+            let warning = reply["warning"].as_str().unwrap();
+            for part in [source, "won't fire", "`shell`", "wake_on: line"] {
+                assert!(warning.contains(part), "{warning}");
+            }
+            assert!(!warning.contains("couldn't verify"), "{warning}");
+        }
+        for pattern in ["^github ping", "(?i)^AppStore Example", "^desk news"] {
+            let mut reply = json!({});
+            ScheduleTools::report_source_with(pattern, &mut reply, |_, _| {
+                Some(Err("the relay check failed"))
+            });
+            let warning = reply["warning"].as_str().unwrap();
+            assert!(
+                warning.contains("couldn't verify") && warning.contains("wake_on: line"),
+                "{warning}"
+            );
+            assert!(!warning.contains("won't fire"), "{warning}");
+        }
+    }
+
+    #[test]
+    fn setup_names_a_repository_the_relay_does_not_list_and_says_when_it_cannot_tell() {
+        for pattern in [
+            r"(?i)^github example/project#(7|8) issue_comment",
+            r"github example/project@main push",
+            r"^github\s+example/project#42\s+pull_request closed",
+            r"^github(\s+)example/project#43",
+        ] {
+            let ask = |answer: fn(String) -> Coverage| {
+                let mut reply = json!({"note": "Watching."});
+                ScheduleTools::report_source_with(pattern, &mut reply, |source, repository| {
+                    assert_eq!(source, "github");
+                    Some(Ok(answer(repository.expect(pattern))))
+                });
+                reply
+            };
+            let reply = ask(Coverage::MissingRepository);
+            let warning = reply["warning"].as_str().unwrap();
+            for part in [
+                "example/project",
+                "won't fire",
+                "relayed",
+                "`shell`",
+                "wake_on: line",
+            ] {
+                assert!(warning.contains(part), "{warning}");
+            }
+            assert_eq!(reply["note"], "Watching.");
+
+            let reply = ask(|_| Coverage::UnknownRepositories);
+            assert!(reply.get("warning").is_none(), "{reply}");
+            let note = reply["note"].as_str().unwrap();
+            assert!(note.contains("doesn't say which repositories"), "{note}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_covering_multiple_repositories_names_none_to_the_relay() {
+        for pattern in [
+            "^github example/project#7|^github example/other#8",
+            "^github example/project.*#7",
+            "^github example/project",
+            r"^github example/project\s*.*",
+            r"^github(\s+)example/project#7|^github(\s+)example/other#7",
+        ] {
+            let mut reply = json!({"note": "Watching."});
+            ScheduleTools::report_source_with(pattern, &mut reply, |source, repository| {
+                assert_eq!((source, repository), ("github", None), "{pattern}");
+                Some(Ok(Coverage::UnknownRepositories))
+            });
+            assert!(reply.get("warning").is_none(), "{reply}");
+        }
+    }
 }

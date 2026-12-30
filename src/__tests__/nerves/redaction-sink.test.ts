@@ -59,6 +59,35 @@ describe("nerves/redaction-sink integration", () => {
     expect(lines[0]).not.toContain("sk-ant-api03-realkey123")
   })
 
+  it("keeps serialized header diagnostics valid JSON while hiding Basic values", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ouro-redact-basic-"))
+    const filePath = join(dir, "events.ndjson")
+    const sink = createNdjsonFileSink(filePath)
+    const credential = Buffer.from("fixture-reader:fixture-password").toString("base64")
+    const entry: LogEvent = {
+      ts: "2026-04-08T00:00:00.000Z",
+      level: "error",
+      event: "test.request_failed",
+      trace_id: "trace-basic",
+      component: "test",
+      message: `connection refused\nAuthorization: Basic ${credential}`,
+      meta: {
+        headers: { "Proxy-Authorization": `Basic ${credential}` },
+        attempts: [{ Authorization: `Basic ${credential}`, status: 407 }],
+      },
+    }
+    sink(entry)
+    const lines = await waitForLines(filePath, 1)
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).not.toContain(credential)
+    const parsed = JSON.parse(lines[0]!)
+    expect(parsed.message).toContain("connection refused")
+    expect(JSON.stringify(parsed.meta.headers)).toContain("[REDACTED:basic_authorization]")
+    expect(parsed.meta.attempts[0].status).toBe(407)
+    expect(JSON.stringify(parsed.meta.attempts[0])).toContain("[REDACTED:basic_authorization]")
+    expect(entry.meta.headers).toEqual({ "Proxy-Authorization": `Basic ${credential}` })
+  })
+
   it("writes unredacted output when OURO_LOG_VERBOSE=1", async () => {
     process.env.OURO_LOG_VERBOSE = "1"
     const dir = mkdtempSync(join(tmpdir(), "ouro-redact-verbose-"))

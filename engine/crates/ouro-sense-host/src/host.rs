@@ -47,9 +47,8 @@ use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
     ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
-    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, PauseParams,
-    ReactionParams, RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle,
-    code, method,
+    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams,
+    RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -851,6 +850,8 @@ enum Heard {
     Unsure,
     /// It had written to the chat.
     Wrote,
+    /// A side turn had, and it may have been the answer or only how it stood.
+    Beside,
 }
 
 /// The message a recovery turn starts from: what failed, where in the request the provider
@@ -862,7 +863,7 @@ fn recovery_brief(
     earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
-    heard: Heard,
+    (heard, beside): (Heard, &str),
 ) -> String {
     let mut brief = if heard == Heard::Unsure {
         format!(
@@ -875,6 +876,12 @@ fn recovery_brief(
              written to this chat, so they may have their answer already: what you sent is listed \
              below. This turn leaves the chat's stored history out, in case something in it caused \
              the failure; what you say now is added back to it.\n\n",
+        )
+    } else if heard == Heard::Beside {
+        String::from(
+            "[harness: recovery] Your turn answering the message below failed. Your side turn had \
+             written to them about it meanwhile. This turn leaves the chat's stored history out, \
+             in case something in it caused the failure; what you say now is added back to it.\n\n",
         )
     } else {
         String::from(
@@ -926,7 +933,7 @@ fn recovery_brief(
             brief.push_str(&format!("- {ago}: {}\n", clip(text, RECOVERY_SEND_CHARS)));
         }
     }
-    if heard != Heard::Nothing {
+    if matches!(heard, Heard::Unsure | Heard::Wrote) {
         brief.push_str("Reply NO_REPLY unless you know a question still needs an answer. Do not quote this error in the chat.");
         return brief;
     }
@@ -934,13 +941,24 @@ fn recovery_brief(
         "\nIf an item of the stored history is what fails, `chat_history` shows it and removes \
          it; once it is out, this chat's next message goes through normally.\n",
     );
+    if heard == Heard::Beside {
+        brief.push_str(&format!(
+            "\nYour side turn: {beside}\nIf that gives them all they asked for, reply NO_REPLY. \
+             Otherwise answer them now in your own voice, with whatever they were told comes next. \
+             Your reply is sent to this chat, so never mention the failure or quote the error \
+             there."
+        ));
+    } else {
+        brief.push_str(
+            "\nNow answer them in your own voice: answering is the default, in a group too, and if \
+             you repaired something, the person still needs their answer. Your reply is sent to \
+             this chat, so never mention the failure or quote the error there. Reply NO_REPLY only \
+             when the moment has truly passed or a reply would be out of place.",
+        );
+    }
     brief.push_str(
-        "\nNow answer them in your own voice: answering is the default, in a group too, and if \
-         you repaired something, the person still needs their answer. Your reply is sent to this \
-         chat, so never mention the failure or quote the error there. Reply NO_REPLY only when \
-         the moment has truly passed or a reply would be out of place. If your tools allow, \
-         tell your owner privately with send_message, and record a real bug with \
-         report_friction.",
+        " If your tools allow, tell your owner privately with send_message, and record a real bug \
+         with report_friction.",
     );
     brief
 }
@@ -2254,6 +2272,7 @@ impl Host {
             nonce,
             out,
             closer,
+            paused,
         ));
         // Snapshot pre-existing crash recovery synchronously BEFORE answering handshake so
         // newly arriving inbound frames can never be double-enqueued by `recover_incomplete`.
@@ -2438,6 +2457,10 @@ impl Host {
                     drop(links);
                     // Tells the plugin this daemon still runs: a frozen one keeps its socket open.
                     let _ = link.notify(method::HEALTH, &SenseLink::blank_meta());
+                    self.catch_up_pause(link);
+                    if link.take_resumed() {
+                        self.replay_owed(&link.sense_id);
+                    }
                 }
                 method::ACTION_RESULT => {
                     if let Ok(result) = serde_json::from_value::<ActionResult>(params) {
@@ -2619,6 +2642,7 @@ impl Host {
                 let why = format!("turn worker panicked: {said}");
                 let store = &self.inner.store;
                 let max = self.inner.config.max_turn_attempts;
+                self.note_outage(&key, false);
                 if matches!(store.fail_turn(&key, &why, max), Ok(TurnStatus::Pending)) {
                     let tried = store.turn_attempt(&key).ok().flatten();
                     self.book_replay(&job, tried.map_or(1, |turn| turn.attempts));
@@ -2914,6 +2938,7 @@ impl Host {
         #[cfg(not(windows))]
         let Some(link) = lock(&self.inner.links).get(&job.sense_id).cloned() else {
             // The plugin is gone; the turn stays incomplete and replays when it returns.
+            self.note_outage(&job.key, true);
             let _ = self
                 .inner
                 .store
@@ -3088,20 +3113,19 @@ impl Host {
             let session_id = ctx.session_id.clone();
             return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         }
-        // A replay applies what its first attempt decided on a card, and never decides again:
-        // by now the card it answered is let go.
-        if ctx.attempt > 1 {
-            #[cfg(not(windows))]
-            let decided = match self.decisions().decided(&ctx.job.key) {
-                Ok(decided) => decided,
-                Err(e) => {
-                    self.decision_store_failed("replay", &e);
-                    return false;
-                }
-            };
-            if let Some(Decided::Approval(approved)) = decided {
-                return self.replay_approval(ctx, &ck, approved);
+        // A replay applies what an earlier attempt decided on a card, and never decides again: by
+        // now the card it answered is let go. The record tells, not the attempt's number, which a
+        // deferred turn gives back.
+        #[cfg(not(windows))]
+        let decided = match self.decisions().decided(&ctx.job.key) {
+            Ok(decided) => decided,
+            Err(e) => {
+                self.decision_store_failed("replay", &e);
+                return false;
             }
+        };
+        if let Some(Decided::Approval(approved)) = decided {
+            return self.replay_approval(ctx, &ck, approved);
         }
         let mut text = String::new();
         let mut answer: Option<(String, String, Decision)> = None;
@@ -3751,6 +3775,8 @@ impl Host {
         }
         let max = self.inner.config.max_turn_attempts;
         let detail = failure_detail(&self.inner.config.redactor, detail);
+        // First, so a crash between the two can't lose why the replay stopped.
+        self.note_outage(&ctx.job.key, outage);
         // Only a retryable failure goes back to `pending` for another attempt. Any other is
         // settled now: the turn stays `running`, keeps why it failed, and `process` completes it.
         let status = if retryable {
@@ -3836,11 +3862,17 @@ impl Host {
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
+        // The brief quotes only the first of the messages the turn took in, so side words about that
+        // one say nothing of the rest.
+        let joined = self.inner.store.joined_to(&ctx.job.key).unwrap_or_default();
+        let beside = self.told_beside(&ck, ctx.job).filter(|_| joined.is_empty());
         let heard = match (check_first, ctx.wrote) {
             (true, _) => Heard::Unsure,
             (false, true) => Heard::Wrote,
+            (false, false) if beside.is_some() => Heard::Beside,
             (false, false) => Heard::Nothing,
         };
+        let said = beside.map(|(_, said)| said).unwrap_or_default();
         let brief = recovery_brief(
             detail,
             streak,
@@ -3848,7 +3880,7 @@ impl Host {
             earlier.as_deref(),
             &recent,
             self.now(),
-            heard,
+            (heard, said.as_str()),
         );
         self.emit(
             "recovery_turn",
@@ -4010,7 +4042,8 @@ impl Host {
     /// recovery turn could not run or failed too. Repeats for the same chat collapse on the
     /// notice ladder, a pause holds it like any unprompted note, and with no owner chat known
     /// nothing is sent. No other chat ever hears of a failure. Nor does the owner when the turn had
-    /// written to its chat before it failed: it isn't unanswered.
+    /// written to its chat before it failed: it isn't unanswered. A side turn's words may have been
+    /// the answer or only a promise, so then the notice goes out, says so, and settles nothing.
     fn tell_owner_of_failure(
         &self,
         ctx: &mut Ctx<'_>,
@@ -4029,6 +4062,7 @@ impl Host {
         let failing = conv_key(&p.transport, &p.conversation_id);
         let reason = short_reason(detail, outage);
         let (recovering, key) = (ctx.recovering, ctx.job.key.clone());
+        let beside = self.told_beside(&failing, ctx.job);
         self.tell_owner(ctx, owner, detail, |own_chat, label| {
             // In the owner's own chat the notice speaks of "my answer"; elsewhere it names the chat.
             let (what, there) = if own_chat {
@@ -4036,28 +4070,41 @@ impl Host {
             } else {
                 (format!("A turn in {label}"), " there")
             };
+            let yet = match (&beside, own_chat) {
+                (None, _) if will_retry => format!(", so I haven't answered{there} yet"),
+                (None, _) if outage && !recovering => {
+                    format!(", so I've stopped trying and didn't answer{there}")
+                }
+                (None, _) => format!(", so I didn't answer{there}"),
+                (Some((true, _)), true) => {
+                    ". I'd written to you about it before that, so you may have your answer".into()
+                }
+                (Some((true, _)), false) => {
+                    ". I'd written there about it before that, so they may have their answer".into()
+                }
+                (Some((false, _)), _) => {
+                    ". I'd written something about it before that, but can't tell if it arrived"
+                        .into()
+                }
+            };
             // One outage notice covers every chat it holds up; giving up is told once per turn;
             // a failed recovery once per chat while the ladder holds.
             if will_retry {
                 (
                     "provider-outage".to_string(),
                     format!(
-                        "{what} couldn't reach my model ({reason}), so I haven't answered{there} yet; I'll retry when it's back."
+                        "{what} couldn't reach my model ({reason}){yet}; I'll retry when it's back."
                     ),
                 )
             } else if outage && !recovering {
                 (
                     format!("turn-abandoned:{key}"),
-                    format!(
-                        "{what} still couldn't reach my model ({reason}), so I've stopped trying and didn't answer{there}."
-                    ),
+                    format!("{what} still couldn't reach my model ({reason}){yet}."),
                 )
             } else {
                 (
                     format!("away-failure:{failing}"),
-                    format!(
-                        "{what} failed ({reason}) and I couldn't recover, so I didn't answer{there}."
-                    ),
+                    format!("{what} failed ({reason}) and I couldn't recover{yet}."),
                 )
             }
         });
@@ -4329,13 +4376,7 @@ impl Host {
         };
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
-            let _ = l.notify(
-                method::PAUSE,
-                &PauseParams {
-                    meta: SenseLink::blank_meta(),
-                    paused,
-                },
-            );
+            l.tell_pause(paused);
         }
         self.emit("control", Level::Info, &[("paused", json!(paused))]);
         self.deliver(
@@ -5307,6 +5348,7 @@ impl Host {
         let key = format!("stream:{}:{}", ctx.job.key, self.now());
         let params = self.outbound_params(ctx, &key, kind, stream_id, text, None);
         self.inner.runner.sending(&ctx.link.sense_id);
+        self.catch_up_pause(ctx.link);
         let v = ctx.link.request(method::OUTBOUND, &params, SEND_TIMEOUT)?;
         serde_json::from_value(v).map_err(|_| LinkError::Disconnected)
     }
@@ -5777,6 +5819,7 @@ impl Host {
         retry: Option<u32>,
     ) -> Result<(), LinkError> {
         self.inner.runner.sending(&link.sense_id);
+        self.catch_up_pause(link);
         // Past this check a send that fails may still have arrived.
         if !link.is_open() {
             let _ = self.inner.store.mark_unsent(key, self.now());
@@ -5969,17 +6012,18 @@ impl Host {
         left.map(|note| note.note + "\n").collect()
     }
 
+    /// Tells a sense of a pause or resume it hasn't heard of, such as one saved beside the database
+    /// while the daemon was frozen. A sense that refuses sends while paused must know before it is
+    /// handed one. Each heartbeat checks too, so none stays paused after a resume.
+    fn catch_up_pause(&self, link: &SenseLink) {
+        link.catch_up_pause(|| self.inner.notices.is_paused().ok());
+    }
+
     /// Broadcasts a pause/resume notification to all connected senses.
     pub fn notify_pause(&self, paused: bool) {
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in &links {
-            let _ = l.notify(
-                method::PAUSE,
-                &PauseParams {
-                    meta: SenseLink::blank_meta(),
-                    paused,
-                },
-            );
+            l.tell_pause(paused);
         }
         if !paused {
             // Owed messages held by the pause get their turn now.
@@ -6454,6 +6498,7 @@ impl Host {
             ],
         );
         self.inner.runner.sending(sense_id);
+        self.catch_up_pause(link);
         let patience = receipt_timeout(&params.transport, params.attachments.len());
         let result = if imessage {
             link.send_imessage(params, patience)
@@ -7129,6 +7174,11 @@ impl Host {
                 }
                 // However late, a handed line is sent or told about, never dropped unsaid.
                 if !handed && self.is_stale_unanswered(&t, stale_before) {
+                    // Cut off with nothing wrong, an owed message is still worth its answer:
+                    // `replay_owed` runs it again as of now.
+                    if t.last_error.is_none() {
+                        self.note_outage(&t.inbound_key, true);
+                    }
                     let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
                     self.alert("turn_abandoned", &t.inbound_key, STALE_TURN_REASON);
                     continue;

@@ -18,7 +18,7 @@ use ouro_providers::{
     AnthropicConfig, BuildContext, CopilotConfig, CopilotProvider, FailoverChain, FailoverEntry,
     HttpTransport, OpenAiCompatConfig, ProviderSettings, ResponsesConfig, RetryPolicy,
     RetryingExecutor, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, build_executor,
-    is_retryable, is_sign_in_turned_away, model_catalog,
+    is_retryable, is_sign_in_turned_away, model_catalog, retry_after_hint_ms,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -712,7 +712,8 @@ pub enum Silence {
     NotBuilt,
     /// The check could not connect to the provider.
     Unreachable,
-    /// It was still rate limited or unavailable after the waits a turn makes.
+    /// It was still rate limited or unavailable after the waits its caller makes, or it asked for
+    /// a longer one.
     Busy,
     /// Its account has no quota or credit left.
     OutOfQuota,
@@ -864,9 +865,16 @@ fn ask_once(
     Ok(clock.now_ms().saturating_sub(began))
 }
 
+/// The most time moving to a new model may lose to a provider that is busy or failing: its failed
+/// tries and the waits between them, over every lane together.
+// 75 s: Claude 12-29, a per-minute rate limit resets within it with room for the tries, and `hatch` run from an agent's shell has the rest of that tool's 120 s for the answers; guess, not measured
+const TEST_PATIENCE_MS: u64 = 75_000;
+
 /// Asks `provider`'s `model` one short question with `lane`'s effort and thinking settings, on
-/// the agent's stored credential and with no fallback, so only that model can answer. How long
-/// it took, or the exact error.
+/// the agent's stored credential and with no fallback, so only that model can answer. A provider
+/// that is busy or failing is asked again while `lost_ms` stays within [`TEST_PATIENCE_MS`]; one
+/// that can't be reached is not. How long the answer itself took, or the exact error.
+#[allow(clippy::too_many_arguments)]
 pub fn test_model(
     agent: &AgentConfig,
     lane: LaneName,
@@ -874,19 +882,47 @@ pub fn test_model(
     model: &str,
     creds: &Arc<CredentialManager>,
     ctx: &BuildContext,
+    sleeper: &dyn Sleeper,
+    lost_ms: &mut u64,
     redactor: &ouro_core::redact::SecretRedactor,
 ) -> std::result::Result<u64, SwitchError> {
-    let failed = |e: String| SwitchError::TestFailed {
+    let failed = |e: String, cause, retry_after_ms| SwitchError::TestFailed {
         lane,
         error: redactor.redact(&e),
+        cause,
+        retry_after_ms,
     };
     let executor =
         build_one(provider, creds, &CredentialLookup::default(), ctx).map_err(|e| match e {
             DaemonError::CredentialRequired { provider } => SwitchError::NoCredential { provider },
-            e => failed(e.to_string()),
+            e => failed(e.to_string(), Silence::NotBuilt, None),
         })?;
     let request = test_request(agent, lane, model);
-    ask_once(executor.as_ref(), &request, ctx.clock.as_ref()).map_err(|e| failed(e.to_string()))
+    let policy = RetryPolicy {
+        max_wait_ms: TEST_PATIENCE_MS,
+        ..RetryPolicy::default()
+    };
+    let clock = ctx.clock.as_ref();
+    let mut retries = 0;
+    loop {
+        let began = clock.now_ms();
+        let error = match ask_once(executor.as_ref(), &request, clock) {
+            Ok(answered_ms) => return Ok(answered_ms),
+            Err(error) => error,
+        };
+        *lost_ms += clock.now_ms().saturating_sub(began);
+        let cause = Silence::from(&error);
+        let wait = policy
+            .wait_ms(&error, retries, *lost_ms, 0)
+            .filter(|_| cause != Silence::Unreachable);
+        let Some(wait) = wait else {
+            let asked = retry_after_hint_ms(&error);
+            return Err(failed(error.to_string(), cause, asked));
+        };
+        sleeper.sleep(wait, &CancelToken::new());
+        *lost_ms += wait;
+        retries += 1;
+    }
 }
 
 /// One short question to `model`, with `lane`'s effort and thinking settings.

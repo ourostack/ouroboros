@@ -8,7 +8,7 @@ import { gitRuntimeEnv, resolveGitBinary } from "./git-binary"
 import type { SyncConfig } from "./config"
 import type { SyncClassification } from "./sync-classification"
 import { formatOutageDuration, OUTAGE_NOTICE_THRESHOLD_MS } from "./daemon/daemon-health"
-import { asRecord, pushCause, pushReason, pushStreak, readBundleSyncFailure as readPreviousFailure, refusedSyncKey, syncNoticeDir, type BundleSyncFailure, type BundleSyncHealthRow, type PushStreak } from "./sync-health"
+import { asRecord, parseBundleSyncFailure, parsePushStreak, pushDiagnosis, pushReason, pushStreak, readBundleSyncFailure as readPreviousFailure, readPendingSyncRecord, refusedSyncKey, syncNoticeDir, type BundleSyncHealthRow, type PushStreak } from "./sync-health"
 import { getPrivateRuntimePendingDir, PRIVATE_RUNTIME_PENDING, type PendingMessage } from "../mind/pending"
 import { writeJsonAtomicSync } from "./atomic-file"
 import { acquireSyncLock, tryAcquireSyncLockSync, type SyncLockBusy, type SyncLockHandle } from "./sync-lock"
@@ -74,6 +74,8 @@ export interface PendingSyncRecord {
   consecutiveFailures?: number
   /** Only failed pushes, including refused push preflights. Local errors don't advance this clock. */
   push?: PushStreak
+  /** Completed streaks awaiting notice delivery while the restore still needs attention. */
+  recoveredPushes?: Array<PushStreak & { recoveredAt: number }>
   /** A `refs/ouro-sync/repair/*` ref holding work this record is about. Never pruned while named here. */
   repairRef?: string
 }
@@ -549,16 +551,6 @@ function gitDirEntry(agentRoot: string, name: string): string {
 
 // ---------- persistent records ----------
 
-/** The repair ref the pending record names, if any. */
-function pendingRepairRef(agentRoot: string): string | null {
-  try {
-    const record = JSON.parse(fs.readFileSync(pendingSyncPath(agentRoot), "utf-8")) as Partial<PendingSyncRecord> | null
-    return typeof record?.repairRef === "string" ? record.repairRef : null
-  } catch {
-    return null
-  }
-}
-
 interface FailedPushAttempt {
   preflight?: boolean
   exitCode?: number | null
@@ -572,14 +564,17 @@ function writePendingSync(
   repairRef?: string,
   attempt?: FailedPushAttempt,
 ): void {
-  const previous = readPreviousFailure(agentRoot)
+  const pending = readPendingSyncRecord(agentRoot)
+  const keepRestore = pending?.classification === "repair_restore_incomplete" && classification !== "repair_restore_incomplete"
+  if (keepRestore && !attempt) return
+  const previous = parseBundleSyncFailure(pending)
   const failedAt = new Date().toISOString()
   const previousFirst = previous && previous.firstFailedAt !== "unknown" ? previous.firstFailedAt : null
   const previousPush = pushStreak(previous)
   const push = attempt ? {
     firstFailedAt: previousPush && previousPush.firstFailedAt !== "unknown" ? previousPush.firstFailedAt : failedAt,
     consecutiveFailures: (previousPush?.consecutiveFailures ?? 0) + 1,
-    cause: pushCause(error, classification),
+    ...pushDiagnosis(error, classification),
     ...(attempt.preflight ? { preflight: true } : {}),
     ...(typeof attempt.exitCode === "number" ? { exitCode: attempt.exitCode } : {}),
   } : previousPush
@@ -591,9 +586,10 @@ function writePendingSync(
     firstFailedAt: previousFirst ?? failedAt,
     consecutiveFailures: (previous?.consecutiveFailures ?? 0) + 1,
     ...(push ? { push } : {}),
+    ...(Array.isArray(pending?.recoveredPushes) ? { recoveredPushes: pending.recoveredPushes } : {}),
     ...(repairRef === undefined ? {} : { repairRef }),
   }
-  writeJsonAtomicSync(pendingSyncPath(agentRoot), record)
+  writeJsonAtomicSync(pendingSyncPath(agentRoot), keepRestore ? { ...pending, push } : record)
   if (push) reconcileSyncNotices(agentRoot, "writer", true)
 }
 
@@ -605,8 +601,6 @@ function recordPendingSync(
   repairRef?: string,
   attempt?: FailedPushAttempt,
 ): void {
-  // An incomplete restore outranks later failures: it names the ref holding the agent's work.
-  if (classification !== "repair_restore_incomplete" && readPreviousFailure(agentRoot)?.classification === "repair_restore_incomplete") return
   try {
     writePendingSync(agentRoot, error, classification, conflictFiles, repairRef, attempt)
   } catch {
@@ -633,8 +627,26 @@ export function clearPendingSync(agentRoot: string): void {
  * incomplete restore: that one stays until a person clears it
  * (`clearPendingSync`), since the agent's work is only in the named ref.
  */
-function settlePendingSync(agentRoot: string): void {
-  if (readPreviousFailure(agentRoot)?.classification === "repair_restore_incomplete") return
+function settlePendingSync(agentRoot: string, remoteSucceeded = false): void {
+  const pending = readPendingSyncRecord(agentRoot)
+  if (pending?.classification === "repair_restore_incomplete") {
+    const push = parseBundleSyncFailure(pending)?.push
+    if (remoteSucceeded && push) {
+      // Keep both edges until notice delivery can catch up, even if its cursor is temporarily unreadable.
+      try {
+        const awaiting = Array.isArray(pending.recoveredPushes) ? pending.recoveredPushes : []
+        const recoveredPushes = [...awaiting, { ...push, recoveredAt: Date.now() }]
+        writeJsonAtomicSync(pendingSyncPath(agentRoot), { ...pending, push: undefined, recoveredPushes })
+      } catch (error) {
+        emitNervesEvent({
+          level: "warn", component: "heart", event: "heart.sync_push_settlement_failed",
+          message: "sync: the remote succeeded but saving the recovery failed; the next push will retry",
+          meta: { agentRoot, error: errorText(error) },
+        })
+      }
+    }
+    return
+  }
   clearPendingSync(agentRoot)
 }
 
@@ -1019,7 +1031,7 @@ function listRepairRefs(agentRoot: string, agentName: string): RepairRef[] {
 
 /** Drop repair refs past the newest ten that are 30 days old, except one the pending record names. */
 function pruneRepairRefs(agentRoot: string, agentName: string, refs: RepairRef[]): void {
-  const protectedRef = pendingRepairRef(agentRoot)
+  const protectedRef = readPendingSyncRecord(agentRoot)?.repairRef
   const now = Date.now()
   const doomed = refs.filter(
     (ref, i) => i >= REPAIR_REFS_KEPT && now - ref.committedMs >= REPAIR_REF_MAX_AGE_MS && ref.name !== protectedRef,
@@ -1364,7 +1376,7 @@ export async function listRemoteRefs(agentRoot: string, remote: string, patterns
 function settleRemoteAttempt(agentRoot: string): void {
   // A sustained failure may have qualified while the daemon was stopped or between checks.
   if (fs.existsSync(pendingSyncPath(agentRoot))) reconcileSyncNotices(agentRoot, "writer", true)
-  settlePendingSync(agentRoot)
+  settlePendingSync(agentRoot, true)
   reconcileSyncNotices(agentRoot, "writer", true)
 }
 
@@ -1724,7 +1736,8 @@ export function postTurnPush(agentRoot: string, config: SyncConfig, agentName: s
     // The turn waits only up to here: the network push, when there is one, runs after it.
     emitNervesEvent({ component: "heart", event: "heart.sync_commit_end", message: "post-turn commit done", meta: { agentRoot } })
     const remote = hasRemote(agentRoot, agentName, config)
-    if (remote && readPreviousFailure(agentRoot)?.classification === "pull_rebase_conflict") {
+    const pending = remote ? readPreviousFailure(agentRoot) : null
+    if (pending?.classification === "pull_rebase_conflict") {
       // The push would be rejected until the conflict is merged; the next integrate retries it.
       emitNervesEvent({
         component: "heart",
@@ -1734,7 +1747,9 @@ export function postTurnPush(agentRoot: string, config: SyncConfig, agentName: s
       })
       return { ok: true }
     }
-    if (remote && commitsAhead(agentRoot, agentName, config) === 0) {
+    // If saving a successful push failed, confirm it with Git again even on a clean turn.
+    const retrySettlement = pending?.classification === "repair_restore_incomplete" && pending.push && refExists(agentRoot, agentName, "HEAD")
+    if (remote && !retrySettlement && commitsAhead(agentRoot, agentName, config) === 0) {
       settlePendingSync(agentRoot)
       emitNervesEvent({
         component: "heart",
@@ -1825,7 +1840,7 @@ function readCursor(file: string): SyncNoticeCursor | null {
 }
 
 /** Sync and the daemon serialize transitions with the bundle lock. Only the final rename makes a notice claimable. */
-function notifyBundleSync(agentRoot: string, failure: BundleSyncFailure | null, hasRemote: boolean): void {
+function notifyBundleSync(agentRoot: string, record: Record<string, unknown> | null, hasRemote: boolean): void {
   const state = path.join(agentRoot, "state")
   const cursor = path.join(state, "bundle-sync-notice.json")
   const staged = path.join(state, "bundle-sync-notice.pending")
@@ -1840,14 +1855,50 @@ function notifyBundleSync(agentRoot: string, failure: BundleSyncFailure | null, 
   const interrupted = readCursor(staged)
   let last = interrupted ? publish(interrupted) : readCursor(cursor)
   const now = Date.now()
-  const queue = (since: number | null, content: string) => {
-    const next = { since, timestamp: Math.max(now, (last?.timestamp ?? 0) + 1) }
+  const queue = (since: number | null, content: string, at: number) => {
+    const next = { since, timestamp: Math.max(at, (last?.timestamp ?? 0) + 1) }
     writeJsonAtomicSync(staged, {
       ...PRIVATE_RUNTIME_PENDING, ...next, from: "bundle sync", content,
     } satisfies PendingMessage & SyncNoticeCursor)
     last = publish(next)
   }
 
+  const failure = parseBundleSyncFailure(record)
+  const restore = failure?.classification === "repair_restore_incomplete"
+  const warn = (streak: PushStreak, at: number) => {
+    const start = Date.parse(streak.firstFailedAt)
+    if (!Number.isFinite(start) || start > at || last?.since === start) return
+    // Two attempts and 15 min: Copilot 2026-12-27, give transient failures the owner outage grace period;
+    // derived from the existing outage policy. A repeated key refusal needs an access check, not a longer wait.
+    if (streak.consecutiveFailures < 2 || (streak.cause !== "key" && at - start < OUTAGE_NOTICE_THRESHOLD_MS)) return
+    const elapsed = at - start < 60_000 ? "less than a minute" : formatOutageDuration(at - start)
+    queue(start, `At ${new Date(at).toISOString()} my bundle pushes had been failing for ${elapsed} (since ${new Date(start).toISOString()}). ${pushReason(streak, !restore)}`, at)
+  }
+  const recover = (start: number, at: number) => {
+    const began = new Date(start).toISOString()
+    if (fs.existsSync(path.join(state, "sync-first-push-held.json"))) {
+      queue(null, "The remote check recovered. My first bundle push is still waiting for approval.", at)
+    } else if (restore) {
+      queue(null, `My bundle pushes recovered from the failure that began at ${began}. The file restore is still incomplete.`, at)
+    } else {
+      queue(null, `My bundle sync recovered from the failure that began at ${began}.`, at)
+    }
+  }
+  // Finish any interrupted deliveries before considering a newer push failure.
+  if (restore && Array.isArray(record?.recoveredPushes)) {
+    if (!hasRemote) return
+    for (const entry of record.recoveredPushes) {
+      const ended = parsePushStreak(entry)
+      const at = asRecord(entry)?.recoveredAt
+      if (!ended || typeof at !== "number" || at > now) continue
+      if (last?.since === null && last.timestamp >= at) continue
+      const start = Date.parse(ended.firstFailedAt)
+      if (last && last.since !== null && last.since > start) continue
+      warn(ended, at)
+      if (last?.since === start) recover(start, at)
+    }
+    writeJsonAtomicSync(pendingSyncPath(agentRoot), { ...record, recoveredPushes: undefined })
+  }
   const push = pushStreak(failure)
   if (failure && !push) return
   const since = push ? Date.parse(push.firstFailedAt) : null
@@ -1855,16 +1906,9 @@ function notifyBundleSync(agentRoot: string, failure: BundleSyncFailure | null, 
   if (last && last.since !== null && last.since !== since) {
     // An unreadable record, missing checkout or disconnected remote is not evidence of recovery.
     if (!hasRemote || (!failure && fs.statSync(path.join(state, "pending-sync.json"), { throwIfNoEntry: false }))) return
-    queue(null, fs.existsSync(path.join(state, "sync-first-push-held.json"))
-      ? "The remote check recovered. My first bundle push is still waiting for approval."
-      : `My bundle sync recovered from the failure that began at ${new Date(last.since).toISOString()}.`)
+    recover(last.since, now)
   }
-  if (!failure || !push || since === null || last?.since === since) return
-  // Two attempts and 15 min: Copilot 2026-12-27, give transient failures the owner outage grace period;
-  // derived from the existing outage policy. A repeated key refusal needs an access check, not a longer wait.
-  if (push.consecutiveFailures < 2 || (push.cause !== "key" && now - since < OUTAGE_NOTICE_THRESHOLD_MS)) return
-  const elapsed = now - since < 60_000 ? "less than a minute" : formatOutageDuration(now - since)
-  queue(since, `At ${new Date(now).toISOString()} my bundle pushes had been failing for ${elapsed} (since ${new Date(since).toISOString()}). ${pushReason(push)}`)
+  if (push) warn(push, now)
 }
 
 /** Only the writer already holds the lock. Health checks and private turns never wait for it. */
@@ -1874,9 +1918,9 @@ export function reconcileSyncNotices(agentRoot: string, source: "writer" | "heal
     if (lock && "busy" in lock) return
     try {
       // A push can complete after discovery. Never publish from the stale row.
-      const failure = readPreviousFailure(agentRoot)
+      const record = readPendingSyncRecord(agentRoot)
       // The turn doesn't probe Git. A new push streak is evidence of a transition, a missing file alone isn't.
-      notifyBundleSync(agentRoot, failure, source === "turn" ? Boolean(failure) : hasRemote)
+      notifyBundleSync(agentRoot, record, source === "turn" ? Boolean(record) : hasRemote)
     } finally {
       lock?.release()
     }

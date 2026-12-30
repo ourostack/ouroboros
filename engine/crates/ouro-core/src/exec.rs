@@ -189,6 +189,8 @@ struct Guidance {
     sent_ms: Option<u64>,
     /// Whether it should change what the turn is about to do.
     urgent: bool,
+    /// Whether no call that changes anything may run before the turn reads it.
+    holds_changes: bool,
 }
 
 #[derive(Debug, Default)]
@@ -234,6 +236,8 @@ struct TurnSignals {
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
     steering: Mutex<Steering>,
+    /// Whether what its next model request needs has been gathered.
+    ready: AtomicBool,
     beats: AtomicU64,
     beat_at: BeatAt,
     /// Each tool call under way that can say nothing for long.
@@ -424,8 +428,23 @@ impl CancelToken {
         self.0.root().abandoned.load(Ordering::SeqCst)
     }
 
-    /// Marks progress: the turn loop beats as each tool call starts and ends, and whatever sees
-    /// a long call get on (a shell's output, a sub-agent's steps, the model's stream) beats too.
+    /// Marks progress, and says whether the turn is now ready to ask its model or call a tool. It
+    /// isn't when it begins, nor while it gathers what the next request needs.
+    pub fn set_ready(&self, ready: bool) {
+        let root = self.0.root();
+        // The beat first: whoever sees the turn ready also sees that it has only just become so.
+        root.beat();
+        root.ready.store(ready, Ordering::SeqCst);
+    }
+
+    /// Whether the turn is getting ready, step by step, to ask its model.
+    pub fn getting_ready(&self) -> bool {
+        !self.0.root().ready.load(Ordering::SeqCst)
+    }
+
+    /// Marks progress: the turn beats as each step of getting ready ends, the turn loop as each
+    /// tool call starts and ends, and whatever sees a long call get on (a shell's output, a
+    /// sub-agent's steps, the model's stream) beats too.
     pub fn beat(&self) {
         self.0.root().beat();
     }
@@ -531,6 +550,19 @@ impl CancelToken {
         self.queue(text.into(), Vec::new(), urgent, id.map(str::to_owned), None)
     }
 
+    /// An urgent [`Self::steer_note`] that also skips messages and other writes, for news that
+    /// what the turn is about to do may already have been done.
+    pub fn steer_warning(&self, text: &str, id: &str) -> bool {
+        self.push(Guidance {
+            text: text.into(),
+            note_id: Some(id.into()),
+            pictures: Vec::new(),
+            sent_ms: None,
+            urgent: true,
+            holds_changes: true,
+        })
+    }
+
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
     pub fn note(&self, text: impl Into<String>) {
         self.queue(text.into(), Vec::new(), false, None, None);
@@ -544,20 +576,29 @@ impl CancelToken {
         note_id: Option<String>,
         sent_ms: Option<u64>,
     ) -> bool {
-        if text.trim().is_empty() {
-            return false;
-        }
-        let mut steering = self.steering();
-        if note_id.as_deref().is_some_and(|id| steering.knows(id)) {
-            return false;
-        }
-        steering.queued.push(Guidance {
+        self.push(Guidance {
             text,
             note_id,
             pictures,
             sent_ms,
             urgent,
-        });
+            holds_changes: false,
+        })
+    }
+
+    fn push(&self, piece: Guidance) -> bool {
+        if piece.text.trim().is_empty() {
+            return false;
+        }
+        let mut steering = self.steering();
+        if piece
+            .note_id
+            .as_deref()
+            .is_some_and(|id| steering.knows(id))
+        {
+            return false;
+        }
+        steering.queued.push(piece);
         true
     }
 
@@ -577,6 +618,12 @@ impl CancelToken {
     /// a person's words, or an urgent note.
     pub fn has_steering(&self) -> bool {
         self.steering().queued.iter().any(|piece| piece.urgent)
+    }
+
+    /// True while a [`Self::steer_warning`] is not yet delivered.
+    pub(crate) fn holds_changes(&self) -> bool {
+        let steering = self.steering();
+        steering.queued.iter().any(|piece| piece.holds_changes)
     }
 
     /// [`Self::has_steering`], or a note from another session the turn should read before it rests or waits on.
@@ -1315,6 +1362,35 @@ impl Trust {
 
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|level| level.as_str() == name)
+    }
+
+    /// The environment variable a turn's shell passes on whose turn it is in. Ouro on v1 writes and
+    /// reads it too (`src/repertoire/mcp-write-guard.ts`). It prevents mistakes and isn't a security
+    /// wall: a command can change its own environment.
+    pub const SHELL_ENV: &str = "OURO_TURN";
+
+    /// What [`Self::SHELL_ENV`] holds for a command of this turn's, which Ouro stops at `until_ms`
+    /// when it has a time limit.
+    pub fn for_shell(self, until_ms: Option<u64>) -> String {
+        let mut turn = serde_json::json!({"trust": self.as_str()});
+        if let Some(until_ms) = until_ms {
+            turn["until"] = until_ms.into();
+        }
+        turn.to_string()
+    }
+
+    /// The trust [`Self::for_shell`] passed on. `Err` when `turn` is broken, or its command should
+    /// have ended by now: then the trust is a friend's at most.
+    pub fn of_shell(turn: &str, now_ms: u64) -> Result<Self, Self> {
+        let turn: Value = serde_json::from_str(turn).unwrap_or_default();
+        let trust = turn["trust"].as_str().and_then(Self::parse);
+        let ended = turn
+            .get("until")
+            .is_some_and(|until| until.as_u64().is_none_or(|until| until <= now_ms));
+        match trust {
+            Some(trust) if !ended => Ok(trust),
+            trust => Err(trust.unwrap_or(Self::Friend).min(Self::Friend)),
+        }
     }
 
     /// Whether someone below Family began the turn, so it may not read other people's words.

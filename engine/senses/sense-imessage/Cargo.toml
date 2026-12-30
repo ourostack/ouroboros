@@ -28,7 +28,8 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle = "2"
 thiserror.workspace = true
-tiny_http = "0.12"
+# From 0.12.1 a client that resets its connection early no longer panics, which ended the sense.
+tiny_http = "0.12.2"
 ureq = { workspace = true }
 url = "2"
 
@@ -39,6 +40,7 @@ core-foundation = "0.10"
 macos-accessibility-client = "0.0.2"
 
 [dev-dependencies]
+socket2 = "0.6"
 tempfile.workspace = true
 
 [lints]

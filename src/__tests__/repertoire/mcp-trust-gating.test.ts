@@ -15,7 +15,7 @@ describe("MCP server trust gating via shell guardrails", () => {
     vi.mocked(fs.existsSync).mockReturnValue(false)
   })
 
-  // --- browser MCP: friend+ trust, no group chat ---
+  // --- browser MCP: friend+ trust. Group chats are refused where the call lands: mcp-call-from-a-shell.test.ts ---
 
   it("browser MCP call allowed for family trust in non-group context", async () => {
     const { guardInvocation } = await import("../../repertoire/guardrails")
@@ -45,19 +45,6 @@ describe("MCP server trust gating via shell guardrails", () => {
       { readPaths: new Set(), trustLevel: "acquaintance" },
     )
     expect(result.allowed).toBe(false)
-  })
-
-  it("browser MCP call denied in group chat even for family trust", async () => {
-    const { guardInvocation } = await import("../../repertoire/guardrails")
-    const result = guardInvocation(
-      "shell",
-      { command: "ouro mcp call browser navigate" },
-      { readPaths: new Set(), trustLevel: "family", isGroupChat: true },
-    )
-    expect(result.allowed).toBe(false)
-    if (!result.allowed) {
-      expect(result.reason).toContain("1:1")
-    }
   })
 
   // --- non-browser MCP: default friend-level trust ---

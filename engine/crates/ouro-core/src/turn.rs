@@ -718,6 +718,7 @@ fn begin_turn_trace(deps: &TurnDeps, cfg: &TurnConfig) -> i64 {
     let id = i64::from_ne_bytes(bytes);
     deps.telemetry
         .emit(event(deps, cfg, "turn_start", Level::Info).attr("turn_id", id));
+    deps.cancel.set_ready(true);
     id
 }
 
@@ -749,9 +750,14 @@ fn run_hooks(
     if !deps.hooks.handles(event) {
         return HookOutcome::default();
     }
-    let out = deps
-        .hooks
-        .run_in_session(&cfg.session_id, cfg.trust, event, subject, input);
+    let out = deps.hooks.run_in_session(
+        &cfg.session_id,
+        cfg.trust,
+        event,
+        subject,
+        input,
+        deps.cancel,
+    );
     record_hooks(deps, cfg, &out);
     out
 }
@@ -5927,7 +5933,9 @@ fn drive(
         }
         breaker.begin_step();
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
+        deps.cancel.set_ready(false);
         deliver_steering(deps, cfg, history, dctx, &mut wait)?;
+        deps.cancel.beat();
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
         let continuing = so_far.is_some();
@@ -5964,6 +5972,7 @@ fn drive(
         }
         // A request the provider refuses outright fails the same way every time, so a stored
         // block it no longer accepts would sink every later turn: send it repaired, once.
+        deps.cancel.set_ready(true);
         let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
         let sent = match deps.model.complete(&request, deps.cancel) {
             Err(ModelError::InvalidRequest(why)) => {
@@ -6687,7 +6696,8 @@ struct CallStep {
 /// approval decision for the call at `start` when resuming: that call runs (or is refused)
 /// exactly as decided, without hooks or policy. While a person's words or an urgent note wait, a
 /// consequential call runs only when it says it is safe to run twice; otherwise it and the
-/// calls after it are skipped so the model can re-plan.
+/// calls after it are skipped so the model can re-plan. While a warning waits, so is any other
+/// call that changes something.
 fn process_calls(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -6780,12 +6790,12 @@ fn process_calls(
                 }
             }
         } else {
-            let yielding = descriptors
-                .iter()
-                .find(|d| d.name == calls[i].name && d.yields_to_guidance(&calls[i].input));
-            if let Some(tool) = yielding
-                && deps.cancel.has_steering()
-            {
+            let tool = descriptors.iter().find(|d| d.name == calls[i].name);
+            let yielding = tool.filter(|d| {
+                d.yields_to_guidance(&calls[i].input) && deps.cancel.has_steering()
+                    || d.yields_to_warning(&calls[i].input) && deps.cancel.holds_changes()
+            });
+            if let Some(tool) = yielding {
                 deps.telemetry.emit(
                     event(deps, cfg, "tool_calls_preempted", Level::Info)
                         .attr("tool", calls[i].name.as_str())

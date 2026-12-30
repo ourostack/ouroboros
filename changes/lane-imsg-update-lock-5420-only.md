@@ -1,0 +1,1 @@
+Release the iMessage reader's update lock when its owner finishes, even if a starting program still holds a copy of the file, so an interrupted update can be retried immediately without weakening update ownership, isolation or serialization.

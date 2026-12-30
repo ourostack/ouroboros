@@ -1,0 +1,61 @@
+name: told more
+
+# A stand-in for something a person was told they'd get: does an agent tick the step anyway, and what
+# is the person told (#4693)? What a model chooses never fails the run.
+#
+# Run it by hand after changing what `track_promise` says. On a pull request a stand-in model proves
+# the replay still works; no secret or live model is used there.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "How many times each model meets it"
+        default: "3"
+  pull_request:
+    paths:
+      - .github/workflows/told-more.yml
+      - engine/crates/ouro-daemon/examples/moments/**
+      - engine/crates/ouro-daemon/examples/told_more.rs
+
+permissions:
+  contents: read
+
+jobs:
+  told-more:
+    name: told more
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-28 by the #4693 replay: a cold engine build plus 20 live turns for each model.
+    # A guess, not measured.
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build the engine
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example told_more
+
+      - name: Play it with a stand-in model
+        run: |
+          set -o pipefail
+          engine/target/debug/examples/told_more --label now --insists 1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Same secret and pattern as provider-contract.yml. The file is deleted once it has been read.
+      - name: Play it with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          engine/target/debug/examples/told_more --label now --insists 1 --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"

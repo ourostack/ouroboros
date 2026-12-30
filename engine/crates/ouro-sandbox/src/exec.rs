@@ -349,7 +349,10 @@ mod tests {
         let cancel = turn.clone();
         let script = r#"
             trap 'wait; exit 0' TERM
-            /bin/sh -c 'trap "wait; echo cleaned; exit 0" TERM; sleep 8 & echo $$ $!; wait' &
+            /bin/sh -c '
+                trap "wait; echo cleaned; exit 0" TERM
+                /usr/bin/perl -e "$1" | { read pid; echo $$ "$pid"; }
+            ' sh '$|=1; print "$$\n"; sleep 8' &
             wait
         "#;
         let thread = std::thread::spawn(move || worker(script, &turn, 10_000));
@@ -374,9 +377,14 @@ mod tests {
 
     #[test]
     fn a_launcher_can_exit_first_without_stranding_its_worker_or_losing_its_status() {
+        // A shell's background child can inherit its TERM trap before exec: signalling in that
+        // window leaves `sleep` running and the handler stuck in `wait`. Let the sleeper report
+        // its own readiness after exec instead of taking the parent's fork as readiness.
         let script = r#"
-            ( /bin/sh -c 'trap "wait; echo cleaned >&2; exit 0" TERM; sleep 8 & echo $$; wait' & ) |
-                { read pid; echo "$pid"; }
+            ( /bin/sh -c '
+                trap "wait; echo cleaned >&2; exit 0" TERM
+                /usr/bin/perl -e "$1" | { read pid; echo $$; }
+            ' sh '$|=1; print "$$\n"; sleep 8' & ) | { read pid; echo "$pid"; }
             exit 3
         "#;
         let out = worker(script, &CancelToken::new(), 10_000);

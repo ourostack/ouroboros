@@ -8,14 +8,15 @@
 //!   build, often the one that fixed what failed), the host runs one turn per chat that owes,
 //!   on its newest owed message, with the earlier ones as context. The turn is journaled under
 //!   [`ouro_arc::OWED_REPLAY_PREFIX`] with the build in its key, so each build tries a chat
-//!   once and a restart on the same build never loops.
+//!   once and a restart on the same build never loops. One that an outage ended runs again at
+//!   the next connect.
 //! - The owner's turns are told of any chat that has owed a message for more than
 //!   [`OWED_ORIENT_AFTER_MS`] ([`owed_orientation`]).
 
 use super::{APART_META, Ctx, Host, conv_key, lock, reply_target};
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
-    ReplayTurn,
+    ReplayTurn, TurnStatus,
 };
 use ouro_core::telemetry::Level;
 use ouro_sense_sdk::InboundParams;
@@ -299,7 +300,8 @@ impl Host {
 
     /// Records that turn `inbound_key` failed on this build for a reason no retry fixes, so
     /// [`Self::replay_owed`] leaves it to a later build. An outage is not recorded: it passes
-    /// on its own, and the next connect tries again.
+    /// on its own, and the next connect tries again
+    /// ([`ouro_arc::ArcStore::reopen_after_outage`]).
     pub(super) fn note_failed_here(&self, inbound_key: &str) {
         let _ = self
             .inner
@@ -307,10 +309,20 @@ impl Host {
             .set_flag(&self.failed_here_flag(inbound_key), true, self.now());
     }
 
+    /// Records, for a turn that answers owed messages, whether what stops it passes on its own
+    /// (an outage, or its sense being away), so the next connect tries it again.
+    pub(super) fn note_outage(&self, key: &str, outage: bool) {
+        if is_owed_replay(key)
+            && let Err(e) = self.inner.store.note_outage(key, outage, self.now())
+        {
+            self.alert("owed_replay_failed", key, &e.to_string());
+        }
+    }
+
     /// Runs one turn per chat that owes messages and came through `sense_id`, on its newest
     /// owed message with the earlier ones as context, unless this build already tried that
-    /// chat. Returns how many it queued. Held while the agent or the sense is paused; a resume
-    /// calls it again.
+    /// chat and something other than an outage ended the try. Returns how many it queued. Held
+    /// while the agent or the sense is paused; a resume calls it again.
     pub fn replay_owed(&self, sense_id: &str) -> usize {
         if !self.is_connected(sense_id) {
             return 0;
@@ -363,6 +375,10 @@ impl Host {
                 "{OWED_REPLAY_PREFIX}{}:{}",
                 self.inner.config.build, newest.inbound_key
             );
+            // Its last try is still being put away: `start` would drop it. The next connect tries.
+            if lock(&self.inner.active_keys).contains(&key) {
+                continue;
+            }
             let mut payload = newest.payload.clone();
             payload["key"] = json!(key);
             payload["came_from"] = json!(newest.machine);
@@ -389,9 +405,20 @@ impl Host {
                 },
                 now,
             );
-            if !matches!(recorded, Ok(InboundOutcome::Fresh { .. })) {
-                continue;
-            }
+            let attempts = match recorded {
+                Ok(InboundOutcome::Fresh { .. }) => 0,
+                Ok(InboundOutcome::Duplicate {
+                    turn_status: TurnStatus::Abandoned,
+                }) => match store.reopen_after_outage(&key, now) {
+                    Ok(Some(attempts)) => attempts,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        self.alert("owed_replay_failed", sense_id, &e.to_string());
+                        continue;
+                    }
+                },
+                _ => continue,
+            };
             // Paused while it was being recorded.
             if self.held_by_pause(&key, sense_id) {
                 continue;
@@ -402,7 +429,7 @@ impl Host {
                     inbound_key: key.clone(),
                     transport: chat.transport.clone(),
                     payload,
-                    attempts: 0,
+                    attempts,
                     last_started_ms: None,
                     last_error: None,
                     machine_id: None,

@@ -34,7 +34,6 @@
 
 use crate::ENGINE_VERSION;
 use crate::credentials::CredentialManager;
-use crate::friends_living::FRIENDS_PACKAGE;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
@@ -118,6 +117,13 @@ pub fn exposed_name(server: &str, tool: &str) -> String {
     let digest = Sha256::digest(format!("{server}\0{tool}").as_bytes());
     let suffix: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
     format!("{}_{suffix}", &full[..MAX_TOOL_NAME - 9])
+}
+
+/// Whether a tool called `exposed` can be one of `server`'s, going by [`exposed_name`]. Two servers
+/// can both match when one's name begins with the other's and two underscores.
+pub(crate) fn names_server(exposed: &str, server: &str) -> bool {
+    let prefix = exposed_name(server, "");
+    exposed.starts_with(&prefix[..prefix.len().min(MAX_TOOL_NAME - 9)])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2896,34 +2902,6 @@ impl Drop for McpClientTools {
     }
 }
 
-/// The exact friends version `entry` launches: only what `npx -y <package>@<version>` names.
-fn version(entry: &McpServerEntry) -> Option<Version> {
-    let McpEntryTransport::Stdio { command, args, .. } = &entry.transport else {
-        return None;
-    };
-    let [yes, spec, ..] = args.as_slice() else {
-        return None;
-    };
-    if command != "npx" || !matches!(yes.as_str(), "-y" | "--yes") {
-        return None;
-    }
-    Version::parse(spec.strip_prefix(FRIENDS_PACKAGE)?.strip_prefix('@')?).ok()
-}
-
-/// The friends version `client` is connected to: what it says itself, or `launch` when it says the
-/// `0.1.0` that every alpha so far does. A server of another name, such as a proxy or a fork, says
-/// its own version and not that of the friends behind it.
-fn running(client: &Client, launch: &Version) -> Option<Version> {
-    let info = client.server_info();
-    if info["name"] != "friends-mcp-server" {
-        return None;
-    }
-    if info["version"] == "0.1.0" {
-        return Some(launch.clone());
-    }
-    Version::parse(info["version"].as_str()?).ok()
-}
-
 impl McpClientTools {
     /// Whether the bundle configures a server by this name.
     pub fn has_server(&self, server: &str) -> bool {
@@ -2933,8 +2911,8 @@ impl McpClientTools {
             .any(|slot| slot.entry.name == server)
     }
 
-    /// The version of [`FRIENDS_PACKAGE`] that `server` runs, starting it if it hasn't started.
-    /// `None` while it isn't connected, or when nothing says for certain: see [`running`].
+    /// The version of `@ouro.bot/friends` that `server` runs, starting it if it hasn't started.
+    /// `None` while it isn't connected, or when nothing says for certain: see [`updates::running`].
     pub fn friends_version(&self, server: &str) -> Option<Version> {
         self.ensure_connected();
         let guard = self.lock_inner();
@@ -2942,7 +2920,7 @@ impl McpClientTools {
         let ServerState::Connected { client, .. } = &slot.state else {
             return None;
         };
-        running(client, &version(&slot.entry)?)
+        updates::running(client, &updates::version(&slot.entry)?)
     }
 
     /// Every tool the servers offer, starting those that haven't started.

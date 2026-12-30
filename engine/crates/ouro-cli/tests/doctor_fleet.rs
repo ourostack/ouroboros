@@ -198,6 +198,15 @@ fn an_agent_is_told_what_is_red_in_its_own_doctor_once_whoever_runs_it() {
             "{did}"
         );
     }
+    // Only a run that asked the models takes the place of the daemon's own.
+    let probed = ouro_daemon::senses::peers::doctor_probed(&root);
+    assert!(!probed.exists());
+    for run in [&["--all", "--probe"][..], &["--bundle", bundle, "--probe"]] {
+        let did = told(run);
+        assert_eq!(did["recorded"], true, "{did}");
+        assert!(probed.exists(), "{run:?}: {did}");
+        std::fs::remove_file(&probed).unwrap();
+    }
     drop(server);
 }
 

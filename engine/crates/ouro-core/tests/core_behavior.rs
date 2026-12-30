@@ -577,6 +577,23 @@ fn trust_ceiling_denies_writes_to_low_trust() {
         assert_eq!(level.is_guest(), level <= Trust::Friend);
     }
     assert_eq!(Trust::parse("owner"), None);
+
+    for level in Trust::ALL {
+        assert_eq!(Trust::of_shell(&level.for_shell(None), 5), Ok(level));
+        assert_eq!(Trust::of_shell(&level.for_shell(Some(6)), 5), Ok(level));
+        let late = Trust::of_shell(&level.for_shell(Some(5)), 5);
+        assert_eq!(late, Err(level.min(Trust::Friend)));
+    }
+    for broken in [
+        "",
+        "{",
+        "5",
+        "{}",
+        r#"{"trust":"owner"}"#,
+        r#"{"trust":"family","until":"x"}"#,
+    ] {
+        assert_eq!(Trust::of_shell(broken, 5), Err(Trust::Friend), "{broken}");
+    }
     config.trust = effective_trust(Trust::Family, Trust::Stranger);
     let mut history = Vec::new();
     run_turn(&rig.deps(), &config, &mut history, Message::user_text("x")).unwrap();

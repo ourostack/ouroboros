@@ -655,6 +655,390 @@ fn copies_started_together_run_each_habit_and_task_once() {
     assert_eq!(total(&[&a, &b], "Take the pulse"), 2);
 }
 
+fn wait_for_model_calls(copy: &Copy, count: usize) {
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while copy.model.asked.lock().unwrap().len() < count {
+        assert!(
+            std::time::Instant::now() < until,
+            "fewer than {count} calls on {}",
+            copy.machine
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn takeover_words(copy: &Copy) -> String {
+    copy.model
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|call| call.last.as_ref())
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ouro_core::ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+struct HeldModels(Vec<Arc<AtomicBool>>);
+
+impl Drop for HeldModels {
+    fn drop(&mut self) {
+        for held in &self.0 {
+            held.store(false, SeqCst);
+        }
+    }
+}
+
+struct HoldAfterFirst {
+    model: Arc<Model>,
+    held: Arc<AtomicBool>,
+    first: AtomicBool,
+}
+
+impl ModelExecutor for HoldAfterFirst {
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let answer = self.model.complete(request, cancel)?;
+        if !self.first.swap(false, SeqCst) {
+            while self.held.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Ok(answer)
+    }
+}
+
+#[test]
+fn a_silent_started_task_is_named_and_its_return_reaches_the_takeover_turn() {
+    started_work_takeover("task", false);
+}
+
+#[test]
+fn a_silent_started_habit_is_named_and_its_return_reaches_the_takeover_turn() {
+    started_work_takeover("habit", false);
+}
+
+#[test]
+fn a_silent_started_watch_wake_is_named_and_its_return_reaches_the_takeover_turn() {
+    started_work_takeover("watch", false);
+}
+
+#[test]
+fn a_task_finished_before_its_completion_is_observed_still_warns_against_repeating_sends() {
+    started_work_takeover("task", true);
+}
+
+fn started_work_takeover(kind: &str, finished: bool) {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let began = w.clock.now_ms();
+    let destination = "iMessage;-;+15550199";
+    let sent = json!({
+        "sense": "imessage", "conversation_id": destination,
+        "text": "Which result did you find?", "as_said": "Check the synthetic result."
+    });
+    let words = if kind == "habit" {
+        let origin = json!({"kind": "requested", "by": "Pat", "chat": "cli:made-up", "at_ms": T0});
+        let text = format!(
+            "---\ntitle: Takeover\ninterval: 1h\nmachine: mini\nhabit_origin: '{origin}'\n---\nCheck synthetic habit results.\n"
+        );
+        for copy in [&a, &b] {
+            std::fs::write(w.root(copy.machine).join("habits/takeover.md"), &text).unwrap();
+        }
+        "Check synthetic habit results"
+    } else {
+        a.remind("takeover", began);
+        let record = a.store.get_scheduled_task("takeover").unwrap().unwrap();
+        let mut task = record.body.clone();
+        let source = ouro_arc::Source::session("cli:made-up", Some(T0));
+        a.store
+            .learn_task_source(&task, &serde_json::to_value(&source).unwrap())
+            .unwrap();
+        if kind == "watch" {
+            task.machine_id = None;
+            a.store
+                .cas_update(
+                    ouro_arc::KIND_SCHEDULED_TASKS,
+                    "takeover",
+                    record.generation,
+                    &serde_json::to_value(&task).unwrap(),
+                )
+                .unwrap();
+            b.store.create_scheduled_task(&task).unwrap();
+            b.store
+                .learn_task_source(&task, &serde_json::to_value(&source).unwrap())
+                .unwrap();
+            let monitor: ouro_arc::JobMonitor = serde_json::from_value(json!({
+                "job_id": "synthetic-ended-job", "command": "synthetic", "cwd": ".",
+                "wake_on": "exit", "expires_at_ms": began, "max_wakes": 1, "wakes": 1,
+                "done": true, "wake": {"reason": "exited", "last": true, "at_ms": began}
+            }))
+            .unwrap();
+            for copy in [&a, &b] {
+                copy.store
+                    .put_record(
+                        ouro_arc::KIND_JOB_MONITORS,
+                        "takeover",
+                        &serde_json::to_value(&monitor).unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+        "remember takeover"
+    };
+    let held_first = Arc::new(AtomicBool::new(true));
+    let mut held_models = HeldModels(vec![held_first.clone()]);
+    *w.tool.lock().unwrap() = Some(("send_message", sent));
+    let scheduler = BackgroundScheduler::new(
+        a.daemon.clone(),
+        Arc::new(HoldAfterFirst {
+            model: a.model.clone(),
+            held: held_first.clone(),
+            first: AtomicBool::new(true),
+        }),
+        SchedulerConfig::default(),
+    );
+    let calls = a.model.asked.lock().unwrap().len();
+    let mut first = Some(std::thread::spawn(move || scheduler.tick()));
+    wait_for_model_calls(&a, calls + 2);
+    assert!(a.asked(words) > 0);
+    assert_eq!(
+        a.sent(),
+        1,
+        "the scheduled original sent before going quiet"
+    );
+    w.clock.advance(1);
+    a.copies.beat();
+    b.copies.beat();
+    b.copies.take_in_tasks().unwrap();
+    if finished {
+        held_first.store(false, SeqCst);
+        let result = first.take().unwrap().join().unwrap();
+        assert!(result.errors.is_empty(), "{result:?}");
+        let key = format!("scheduled:takeover:{began}");
+        assert_eq!(
+            a.store.turn_attempt(&key).unwrap().unwrap().status,
+            ouro_arc::TurnStatus::Completed,
+            "completion is saved locally, not yet published to the receiver"
+        );
+    }
+    let held_second = w.hang_next();
+    held_models.0.push(held_second.clone());
+    for _ in 0..12 {
+        w.clock.advance(15 * SECOND);
+        b.copies.beat();
+    }
+    let scheduler = b.scheduler.clone();
+    let calls = b.model.asked.lock().unwrap().len();
+    let second = std::thread::spawn(move || scheduler.tick());
+    wait_for_model_calls(&b, calls + 1);
+    let opening = takeover_words(&b);
+    // The first visible fault: the second model otherwise sees a fresh instruction to repeat.
+    assert!(
+        opening.contains("[Taking over work already started"),
+        "{opening}"
+    );
+    assert!(opening.contains("mini"), "{opening}");
+    assert!(
+        opening.contains(&ouro_arc::format_iso8601_utc(began)),
+        "{opening}"
+    );
+    assert!(
+        opening.contains(&format!(
+            "Last heard here (UTC): {}",
+            ouro_arc::format_iso8601_utc(began + 1)
+        )),
+        "{opening}"
+    );
+    assert!(opening.contains("before repeating any step"), "{opening}");
+    assert!(
+        opening.contains("may be done or still running"),
+        "{opening}"
+    );
+    assert!(
+        opening.contains("Recorded") && opening.contains("cli:made-up"),
+        "{opening}"
+    );
+    if kind == "watch" {
+        assert!(
+            opening.contains("Watch: background job") && opening.contains("it exited"),
+            "{opening}"
+        );
+    }
+
+    w.clock.advance(1);
+    a.copies.beat();
+    b.copies.beat();
+    *w.tool.lock().unwrap() = Some((
+        "send_message",
+        json!({
+            "sense": "imessage", "conversation_id": destination,
+            "text": "What result have you found?", "as_said": "Check the synthetic result again."
+        }),
+    ));
+    held_second.store(false, SeqCst);
+    let result = second.join().unwrap();
+    assert!(result.errors.is_empty(), "{result:?}");
+    let returned = takeover_words(&b);
+    assert!(
+        returned.contains("was heard again") && returned.contains("mini"),
+        "{returned}"
+    );
+    assert!(
+        returned.contains("leave the work to that copy"),
+        "{returned}"
+    );
+    assert!(
+        returned.contains(if finished {
+            "reports this run finished"
+        } else {
+            "still reports this run running"
+        }),
+        "{returned}"
+    );
+    assert_eq!(
+        b.sent(),
+        0,
+        "the takeover must not repeat the prior synthetic send"
+    );
+    assert!(
+        b.requests_with(|block| matches!(
+            block,
+            ouro_core::ContentBlock::ToolResult { content, .. }
+                if content.contains("new guidance arrived before this ran; re-plan with it")
+        )) > 0,
+        "the proposed repeat must be skipped because the returning peer's guidance is unread"
+    );
+    if let Some(first) = first {
+        held_first.store(false, SeqCst);
+        let result = first.join().unwrap();
+        assert!(result.errors.is_empty(), "{result:?}");
+    }
+}
+
+#[test]
+fn genuine_loss_takes_over_at_the_same_time_but_unstarted_work_has_no_takeover_notice() {
+    for (started, resuming, spoke_since) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        w.pass(2 * MINUTE, &[&a, &b]);
+        let began = w.clock.now_ms();
+        a.remind("lost-copy", began);
+        let key = format!("scheduled:lost-copy:{began}");
+        if resuming {
+            let mut opening = ouro_core::Message::user_text("remember lost-copy");
+            opening.id = Some(format!("turn:{key}"));
+            let mut history = vec![
+                opening,
+                ouro_core::Message::assistant(vec![ouro_core::ContentBlock::tool_use(
+                    "read-before-cut",
+                    "sense_status",
+                    json!({}),
+                )]),
+                ouro_core::Message::user(vec![ouro_core::ContentBlock::tool_result(
+                    "read-before-cut",
+                    "{}",
+                    false,
+                )]),
+            ];
+            if spoke_since {
+                let mut other = ouro_core::Message::user_text("a later synthetic question");
+                other.id = Some("turn:synthetic-later".into());
+                history.extend([other, ouro_core::Message::assistant_text("answered")]);
+            }
+            b.store
+                .put_session_history_blob_cas_if_no_active_approval(
+                    "scheduled:lost-copy",
+                    &serde_json::to_string(&history).unwrap(),
+                    0,
+                )
+                .unwrap();
+        }
+        if started {
+            let payload =
+                json!({"session": "scheduled:lost-copy", "message": "remember lost-copy"});
+            a.store
+                .record_inbound(
+                    &ouro_arc::InboundEvent {
+                        transport: "scheduler",
+                        idempotency_key: &key,
+                        payload: &payload,
+                    },
+                    began,
+                )
+                .unwrap();
+            a.store.begin_turn(&key, 5, began).unwrap();
+        }
+        w.clock.advance(1);
+        a.copies.beat();
+        b.copies.beat();
+        b.copies.take_in_tasks().unwrap();
+        drop(a);
+        for _ in 0..11 {
+            w.clock.advance(15 * SECOND);
+            b.copies.beat();
+        }
+        w.clock.advance(15 * SECOND - 1);
+        b.copies.beat();
+        assert!(b.scheduler.tick().tasks_ran.is_empty());
+        w.clock.advance(1);
+        b.copies.beat();
+        let result = b.scheduler.tick();
+        assert!(result.errors.is_empty(), "{result:?}");
+        assert_eq!(
+            result.tasks_ran,
+            ["lost-copy"],
+            "started={started}; {result:?}; task={:?}; peers={:?}",
+            b.store.get_scheduled_task("lost-copy").unwrap(),
+            b.copies
+                .others()
+                .iter()
+                .map(|p| (&p.machine, p.quiet_ms))
+                .collect::<Vec<_>>()
+        );
+        let words = takeover_words(&b);
+        assert_eq!(
+            words.contains("[Taking over work already started"),
+            started,
+            "{words}"
+        );
+        if resuming {
+            assert!(
+                words.contains("You were cut off before you finished"),
+                "{words}"
+            );
+            assert_eq!(
+                words.contains("The message you were answering"),
+                spoke_since
+            );
+            assert_eq!(
+                b.requests_with(|block| matches!(
+                    block,
+                    ouro_core::ContentBlock::Text { text, .. }
+                        if text.contains("[Taking over work already started")
+                            && (!text.starts_with("[Taking over")
+                                || text.matches("[Taking over work already started").count() > 1)
+                )),
+                0,
+                "{words}"
+            );
+        }
+    }
+}
+
 #[test]
 fn one_live_copy_is_first_to_do_what_all_of_them_share() {
     let w = World::new();
@@ -1560,7 +1944,7 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     a.hear(w.message("one"));
     w.pass(2 * MINUTE, &[&a, &b]);
     let out = Command::new("git")
-        .arg("-C")
+        .arg("--git-dir")
         .arg(w.dir.path().join("remote.git"))
         .args(["log", "--all", "--format=%ae %ce%n%B"])
         .output()
@@ -1589,7 +1973,7 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
 /// How many notes `machine`'s own repository of them holds.
 fn notes_kept(w: &World, machine: &str) -> usize {
     let out = Command::new("git")
-        .arg("-C")
+        .arg("--git-dir")
         .arg(w.root(machine).join("state/copies.git"))
         .args(["cat-file", "--batch-all-objects"])
         .arg("--batch-check=%(objecttype)")
@@ -4153,8 +4537,9 @@ fn a_message_goes_out_once_through_the_copy_that_has_the_sense() {
     }
     // Nothing is left behind on the remote.
     let left = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
         .args(["for-each-ref", "refs/ouro/calls", "refs/ouro/answers"])
-        .current_dir(w.dir.path().join("remote.git"))
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&left.stdout), "");
@@ -4171,8 +4556,9 @@ fn a_sender_that_restarts_while_it_waits_gets_the_answer_to_the_call_it_left() {
     // It died, so it never took its call back.
     let (commit, at) = left.split_once(' ').unwrap();
     let put_back = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
         .args(["update-ref", at, commit])
-        .current_dir(w.dir.path().join("remote.git"))
         .status()
         .unwrap();
     assert!(put_back.success());
@@ -4518,9 +4904,10 @@ fn move_dir(from: &std::path::Path, to: &std::path::Path) {
 /// What the remote has of calls left for other machines.
 fn calls_left(w: &World) -> String {
     let left = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
         .args(["for-each-ref", "--format=%(objectname) %(refname)"])
         .arg("refs/ouro/calls")
-        .current_dir(w.dir.path().join("remote.git"))
         .output()
         .unwrap();
     String::from_utf8(left.stdout).unwrap().trim().to_string()
@@ -4571,8 +4958,9 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     // It never got to take its call back.
     let (commit, at) = left.split_once(' ').unwrap();
     let put_back = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
         .args(["update-ref", at, commit])
-        .current_dir(w.dir.path().join("remote.git"))
         .status();
     assert!(put_back.unwrap().success());
     teams.sense.shutdown();
@@ -5350,9 +5738,10 @@ fn sending_files(w: &World, from: &Copy) -> JoinHandle<Result<Value, String>> {
 #[cfg(unix)]
 fn left_of_calls(w: &World) -> String {
     let left = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
         .args(["for-each-ref", "refs/ouro/calls", "refs/ouro/answers"])
         .arg("refs/ouro/files")
-        .current_dir(w.dir.path().join("remote.git"))
         .output()
         .unwrap();
     String::from_utf8(left.stdout).unwrap()
@@ -6671,8 +7060,9 @@ mod only_one_has {
         let files = &call.replace("calls", "files");
         let put = |at: &str| {
             let put = Command::new("git")
+                .arg("--git-dir")
+                .arg(w.dir.path().join("remote.git"))
                 .args(["update-ref", at, sha])
-                .current_dir(w.dir.path().join("remote.git"))
                 .status();
             assert!(put.unwrap().success());
         };

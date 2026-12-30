@@ -1,0 +1,1 @@
+An approval you give while the agent's tool server is still starting, such as right after a restart, now runs the call once the server is up. It used to be refused and used up, so the agent had to ask you again. If the server doesn't start, the call still doesn't run, and the agent is told why.

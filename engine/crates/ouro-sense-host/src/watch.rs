@@ -1,8 +1,9 @@
 //! Runs a chat's turn on a thread of its own, so one that has died can be left behind.
 //!
 //! A turn has died when nothing in it is alive (see [`Alive`]) and it has stood still for
-//! [`crate::config::HostConfig::stall_ms`]. A thread can't be stopped from outside, so the host
-//! walks away from it and the turn goes on from its last saved step in a new attempt.
+//! [`crate::config::HostConfig::stall_ms`], or for [`crate::config::HostConfig::ready_stall_ms`]
+//! in one step of getting ready to ask its model. A thread can't be stopped from outside, so the
+//! host walks away from it and the turn goes on from its last saved step in a new attempt.
 
 use super::Host;
 use crate::runner::TurnRunner;
@@ -22,7 +23,9 @@ impl Host {
         turn: impl FnOnce(&dyn TurnRunner, &mut dyn FnMut(&str)) -> T + Send + 'static,
         mut show: impl FnMut(&str),
     ) -> Result<T, Duration> {
-        let limit = Duration::from_millis(self.inner.config.stall_ms.max(1));
+        let config = &self.inner.config;
+        let limit = Duration::from_millis(config.stall_ms.max(1));
+        let ready_limit = Duration::from_millis(config.ready_stall_ms.max(1));
         // 1 s: this lane 12-27, ouroboros#3801, small beside the 3 minutes it measures; a guess.
         let look = (limit / 4).min(Duration::from_secs(1));
         let (says, said) = channel();
@@ -46,6 +49,11 @@ impl Host {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     // In this order: what ends just now says so before it goes.
+                    let limit = if cancel.getting_ready() {
+                        ready_limit
+                    } else {
+                        limit
+                    };
                     let dead = cancel.alive_inside() == Alive::Nothing;
                     let still = cancel.still();
                     if dead && still >= limit {
@@ -74,6 +82,7 @@ impl Host {
         still: Duration,
     ) {
         let barged_in = cancel.is_cancelled();
+        let getting_ready = cancel.getting_ready();
         cancel.abandon();
         self.all_said(key);
         self.inner.runner.abandon(session);
@@ -85,6 +94,7 @@ impl Host {
                 ("attempt", json!(attempt)),
                 ("still_ms", json!(still.as_millis() as u64)),
                 ("beats", json!(cancel.beats())),
+                ("getting_ready", json!(getting_ready)),
                 ("barged_in", json!(barged_in)),
             ],
         );

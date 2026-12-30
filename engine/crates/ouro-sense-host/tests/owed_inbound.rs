@@ -11,16 +11,16 @@
 //! at 17:00, and the owed messages answered by the new build without any new message from the group.
 
 use crate::common::*;
-use ouro_arc::ArcStore;
-use ouro_core::exec::{Clock, ManualClock, Trust};
+use ouro_arc::{ArcStore, InboundEvent};
+use ouro_core::exec::{CancelToken, Clock, ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::HostConfig;
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts, OWED_WINDOW_MS, owed_orientation};
-use ouro_sense_host::runner::{TurnReply, TurnRequest, TurnRunner};
+use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
 use ouro_sense_sdk::*;
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 /// 2026-12-20T15:00:00Z, when the group's first message failed.
 const T15: u64 = 1_797_778_800_000;
@@ -73,6 +73,14 @@ fn model(
         reply(req)
     });
     (runner, seen)
+}
+
+fn unreachable_model() -> TurnReply {
+    TurnReply::Failed {
+        retryable: true,
+        outage: true,
+        detail: "provider unavailable: connection refused".into(),
+    }
 }
 
 struct Daemon {
@@ -659,34 +667,241 @@ fn the_owner_is_oriented_about_a_chat_owed_for_more_than_ten_minutes() {
     stop(d, client);
 }
 
+/// The outage outlasts replays of the message too, each given up like the message itself.
 #[test]
 fn a_message_given_up_in_an_outage_is_answered_at_the_next_connect_on_the_same_build() {
+    for outages in [0, 1, 2] {
+        let down = Arc::new(Mutex::new(true));
+        let d2 = down.clone();
+        let (runner, seen) = model(move |req| {
+            if *d2.lock().unwrap() {
+                unreachable_model()
+            } else if req.text.contains("[harness: owed]") {
+                TurnReply::Text("Back now: yes.".into())
+            } else {
+                TurnReply::Text("ok".into())
+            }
+        });
+        let d = start_with(None, "v1", runner, T15, |c| c.max_turn_attempts = 1);
+        let (mut client, _) = connected(&d);
+        assert!(d.rig.host.wait_idle(T), "nothing owed yet to replay");
+        send(&d, &client, &in_group("e1", "juno-ext", "Coming tonight?"));
+        for n in 1..=outages {
+            client.shutdown();
+            (client, _) = connected(&d);
+            assert!(d.rig.host.wait_idle(T));
+            assert_eq!(owed_turns(&seen).len(), n, "one try at each connect");
+        }
+        assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up, and owed");
+
+        *down.lock().unwrap() = false;
+        client.shutdown();
+        let (client, rec) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        assert_eq!(sent_to(&rec, GROUP), ["Back now: yes."], "{outages}");
+        assert!(owed(&d).is_empty());
+
+        client.shutdown();
+        let (client, rec) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        assert!(sent_to(&rec, GROUP).is_empty(), "answered once");
+        stop(d, client);
+    }
+}
+
+/// A laptop asleep in the outage: the replay has tries left, but is too old to go on with.
+#[test]
+fn a_replay_its_sense_left_for_an_hour_in_an_outage_is_answered_when_it_returns() {
     let down = Arc::new(Mutex::new(true));
     let d2 = down.clone();
-    let (runner, _) = model(move |req| {
-        if *d2.lock().unwrap() {
-            TurnReply::Failed {
-                retryable: true,
-                outage: true,
-                detail: "provider unavailable: connection refused".into(),
-            }
-        } else if req.text.contains("[harness: owed]") {
-            TurnReply::Text("Back now: yes.".into())
-        } else {
-            TurnReply::Text("ok".into())
-        }
+    let (runner, seen) = model(move |_| match *d2.lock().unwrap() {
+        true => unreachable_model(),
+        false => TurnReply::Text("Back now: yes.".into()),
     });
-    let d = start_with(None, "v1", runner.clone(), T15, |c| c.max_turn_attempts = 1);
+    let d = start_with(None, "v1", runner, T15, |c| c.max_turn_attempts = 2);
     let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T), "nothing owed yet to replay");
     send(&d, &client, &in_group("e1", "juno-ext", "Coming tonight?"));
-    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up, and owed");
+    client.shutdown();
+    d.clock.advance(HOUR);
+    // Given up as too old, the message gets a replay of its own, which fails once.
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(owed_turns(&seen).len(), 1);
+    client.shutdown();
+    d.clock.advance(HOUR);
 
     *down.lock().unwrap() = false;
-    client.shutdown();
     let (client, rec) = connected(&d);
-    wait_for("answered", || sent_to(&rec, GROUP).len() == 1);
-    assert_eq!(sent_to(&rec, GROUP), ["Back now: yes."]);
     assert!(d.rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, GROUP), ["Back now: yes."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn a_replay_too_old_to_go_on_with_is_tried_again_only_if_it_was_cut_off() {
+    for failed in [None, Some("could not save the history")] {
+        let down = Arc::new(Mutex::new(true));
+        let d2 = down.clone();
+        let (runner, _) = model(move |_| match *d2.lock().unwrap() {
+            true => unreachable_model(),
+            false => TurnReply::Text("Back now: yes.".into()),
+        });
+        let d = start_with(None, "v1", runner, T15, |c| c.max_turn_attempts = 2);
+        let (client, _) = connected(&d);
+        assert!(d.rig.host.wait_idle(T), "nothing owed yet to replay");
+        send(&d, &client, &in_group("e1", "juno-ext", "Coming tonight?"));
+        d.clock.advance(10 * 60 * 1000);
+        assert_eq!(d.rig.host.poll_outage_replays(), 1);
+        assert!(d.rig.host.wait_idle(T));
+        client.shutdown();
+
+        // The daemon stopped during the replay's first try, or just after it failed.
+        let chats = d.rig.store.owed_inbound(T15 - HOUR).unwrap();
+        let message = chats[0].newest().unwrap();
+        let key = format!("owed:v1:{}", message.inbound_key);
+        let mut payload = message.payload.clone();
+        payload["key"] = json!(key);
+        let replay = InboundEvent {
+            transport: &chats[0].transport,
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        let now = d.clock.now_ms();
+        d.rig.store.record_inbound(&replay, now).unwrap();
+        d.rig.store.begin_turn(&key, 2, now).unwrap();
+        if let Some(why) = failed {
+            d.rig.store.fail_turn(&key, why, 2).unwrap();
+        }
+        d.clock.advance(HOUR);
+
+        *down.lock().unwrap() = false;
+        let (client, rec) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        let answers = sent_to(&rec, GROUP).len();
+        assert_eq!(answers, usize::from(failed.is_none()), "{failed:?}");
+        stop(d, client);
+    }
+}
+
+#[test]
+fn a_replay_that_fails_for_good_after_an_outage_is_not_tried_again() {
+    let down = Arc::new(Mutex::new(true));
+    let d2 = down.clone();
+    let (runner, seen) = model(move |_| {
+        if *d2.lock().unwrap() {
+            unreachable_model()
+        } else {
+            TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            }
+        }
+    });
+    let d = start_with(None, "v1", runner, T15, |c| c.max_turn_attempts = 1);
+    let (mut client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T), "nothing owed yet to replay");
+    send(&d, &client, &in_group("e1", "juno-ext", "hello"));
+    let mut calls = Vec::new();
+    for still_down in [true, false, false, false] {
+        *down.lock().unwrap() = still_down;
+        client.shutdown();
+        (client, _) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        calls.push(seen.lock().unwrap().len());
+    }
+    assert!(calls[1] > calls[0], "tried once the outage was over");
+    assert_eq!(calls[1..], [calls[1]; 3], "and not again");
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "for the next build");
+    stop(d, client);
+}
+
+#[test]
+fn a_replay_that_crashes_after_an_outage_is_not_tried_again() {
+    let down = Arc::new(Mutex::new(true));
+    let d2 = down.clone();
+    let (runner, seen) = model(move |_| {
+        let down = *d2.lock().unwrap();
+        assert!(down, "the turn crashes once the model is back");
+        unreachable_model()
+    });
+    let d = start_with(None, "v1", runner, T15, |c| c.max_turn_attempts = 2);
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T), "nothing owed yet to replay");
+    let next_try = || {
+        d.clock.advance(10 * 60 * 1000);
+        assert_eq!(d.rig.host.poll_outage_replays(), 1);
+        assert!(d.rig.host.wait_idle(T));
+    };
+    send(&d, &client, &in_group("e1", "juno-ext", "hello"));
+    next_try();
+    client.shutdown();
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(owed_turns(&seen).len(), 1, "stopped by the outage");
+    *down.lock().unwrap() = false;
+    next_try();
+    assert_eq!(owed_turns(&seen).len(), 2, "crashed");
+
+    client.shutdown();
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(owed_turns(&seen).len(), 2, "left for the next build");
+    stop(d, client);
+}
+
+/// A model that can't be asked until the test lets go of the other end of `ready`.
+struct SlowToReady {
+    runner: Arc<FnRunner>,
+    waiting: mpsc::Sender<()>,
+    ready: Mutex<mpsc::Receiver<()>>,
+}
+
+impl TurnRunner for SlowToReady {
+    fn wait_ready(&self) -> bool {
+        let _ = self.waiting.send(());
+        let _ = self.ready.lock().unwrap().recv();
+        true
+    }
+    fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
+        self.runner.run(req, on_delta)
+    }
+    fn resume(&self, session: &str, d: &ApprovalDecision, c: &CancelToken) -> TurnReply {
+        self.runner.resume(session, d, c)
+    }
+}
+
+#[test]
+fn a_replay_whose_sense_left_before_it_started_is_answered_when_it_returns() {
+    let (runner, _) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Still there?"));
+    let dir = stop(d, client);
+
+    let (waiting, waits) = mpsc::channel();
+    let (hold, ready) = mpsc::channel();
+    let runner = SlowToReady {
+        runner: fixed_build().0,
+        waiting,
+        ready: Mutex::new(ready),
+    };
+    let d = start(Some(dir), "v2", Arc::new(runner), T15 + HOUR);
+    let (client, _) = connected(&d);
+    waits.recv_timeout(T).unwrap();
+    client.shutdown();
+    wait_for("the sense to be gone", || {
+        d.rig.sink.names().iter().any(|n| n == "disconnected")
+    });
+    drop(hold);
+    assert!(d.rig.host.wait_idle(T));
+
+    d.clock.advance(HOUR);
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(sent_to(&rec, GROUP).len(), 1);
     assert!(owed(&d).is_empty());
     stop(d, client);
 }
