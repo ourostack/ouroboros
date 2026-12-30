@@ -207,8 +207,18 @@ impl Place {
     /// Whether `path` is one of the bundle's [`OWNERS`]. Names are compared without case, since a new
     /// `Hooks.json` is `hooks.json` on most Macs.
     fn is_owners(&self, path: &Path) -> bool {
-        let top = self.top(path).map(|t| t.to_uppercase().to_lowercase());
-        top.is_some_and(|t| OWNERS.contains(&t.as_str()))
+        self.top_folded(path)
+            .is_some_and(|t| OWNERS.contains(&t.as_str()))
+    }
+
+    /// Whether `path` is in the agent's description of itself.
+    fn is_psyche(&self, path: &Path) -> bool {
+        self.top_folded(path).as_deref() == Some("psyche")
+    }
+
+    /// [`Place::top`] with its case folded.
+    fn top_folded(&self, path: &Path) -> Option<String> {
+        self.top(path).map(|t| t.to_uppercase().to_lowercase())
     }
 
     /// Whether `ctx`'s turn, one below Family, must leave `path` as it is. For a guest's that is
@@ -597,10 +607,17 @@ pub(crate) fn reach(
                 && !own_temp
                 && place.is_fixed(ctx, &path) =>
         {
-            Err(format!(
-                "`{requested}` can't be changed in a {trust:?}-trust turn: it can decide trust, run as code or instruct the agent in the owner's turns. Fix: write in `{}`, use `schedule_task` for work that repeats, or have the owner ask in their own chat.",
-                place.temp(ctx).display()
-            ))
+            let why = format!("`{requested}` can't be changed in a {trust:?}-trust turn");
+            Err(if place.is_psyche(&path) {
+                format!(
+                    "{why}: such a turn may have read a stranger's words, and these files instruct you in your owner's turns. They're still yours to change from a Family turn, such as your heartbeat. Fix: if this turn taught you something about yourself, note in your diary what happened and where it came from, and decide there."
+                )
+            } else {
+                format!(
+                    "{why}: it can decide trust, run as code or instruct the agent in the owner's turns. Fix: write in `{}`, use `schedule_task` for work that repeats, or have the owner ask in their own chat.",
+                    place.temp(ctx).display()
+                )
+            })
         }
         Ok(path)
             if trust < Trust::Family

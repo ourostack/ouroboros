@@ -87,6 +87,9 @@ fn if_blocked(guest: bool, editors: bool) -> Value {
             "change the project's files with the file tools;{build} leave a commit to the owner, who can also start the session with `ouro-v2 acp-serve --trust family`"
         ));
     }
+    if !guest {
+        told["psyche"] = json!("yours to change, from a Family turn, such as your heartbeat");
+    }
     if guest && cfg!(target_os = "macos") {
         // Not every macOS ships all of them.
         let here = |name: &&&str| {

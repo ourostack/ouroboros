@@ -310,7 +310,8 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
     let reply1 = runner.run(&sense_req_ari, &mut |_| {});
     assert!(matches!(reply1, TurnReply::Text(_)));
 
-    // Turn 2: inbound iMessage from a different sender with no friend record.
+    // Turn 2: inbound iMessage from a different sender with no friend record. Both turns are
+    // Family, since a guest's instructions are shorter for everyone.
     clock.advance(5_000);
     let sense_req_other = SenseTurnRequest {
         session_id: "imessage:chat-other".into(),
@@ -320,9 +321,9 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
             external_id: "+15559999999".into(),
             friend_id: None,
             display_name: Some("Guest".into()),
-            friend_trust: Trust::Friend,
-            ceiling: Trust::Friend,
-            effective: Trust::Friend,
+            friend_trust: Trust::Family,
+            ceiling: Trust::Family,
+            effective: Trust::Family,
         },
         attempt: 1,
         cancel: CancelToken::new(),
