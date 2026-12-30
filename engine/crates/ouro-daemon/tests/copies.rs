@@ -1762,6 +1762,45 @@ fn a_first_note_waits_until_the_last_one_was_read() {
     assert!(found.find(Kind::Sense, "imessage").is_some(), "{found:?}");
 }
 
+/// The notes may be fetched, and git then fail to list them.
+#[test]
+fn a_first_note_waits_until_the_last_one_could_be_listed() {
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    // What isn't a note has no date, and stops the listing.
+    let remote = w.dir.path().join("remote.git");
+    let file = w.dir.path().join("not-a-note");
+    std::fs::write(&file, "not a note").unwrap();
+    let blob = Command::new("git")
+        .arg("-C")
+        .arg(&remote)
+        .args(["hash-object", "-w"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(blob.status.success(), "{blob:?}");
+    let blob = String::from_utf8(blob.stdout).unwrap();
+    let odd = "refs/ouro/copies/odd";
+    git(&remote, &["update-ref", odd, blob.trim()]);
+    let again = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(Here::default),
+        b.daemon.telemetry_sink(),
+    );
+    w.clock.advance(MINUTE);
+    again.beat();
+    git(&remote, &["update-ref", "-d", odd]);
+    again.beat();
+
+    w.start("mini").copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert!(found.find(Kind::Sense, "imessage").is_some(), "{found:?}");
+}
+
 /// A copy on its own seldom writes a note, and its machine may stop without a last one.
 #[test]
 fn a_copy_on_its_own_says_at_once_what_newly_works() {

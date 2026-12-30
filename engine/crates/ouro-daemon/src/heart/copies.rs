@@ -1098,7 +1098,10 @@ impl Copies {
     /// Takes over what this machine's last note said worked, which a restart would forget. `fetched`
     /// says that the notes were just brought from the remote.
     fn recall_working(&self, fetched: bool) {
-        let (notes, unread) = read_notes(&self.place).unwrap_or_default();
+        let Some((notes, unread)) = read_notes(&self.place) else {
+            // They are there, but git couldn't list them: nothing was taken over yet.
+            return;
+        };
         let own = notes.into_iter().find(|n| n.machine == self.place.machine);
         let mut state = lock(&self.state);
         state.lost = unread.iter().any(|(m, _)| *m == self.place.machine);
@@ -1146,6 +1149,9 @@ impl Copies {
                 )?;
             }
             self.recall_working(true);
+            if !lock(&self.state).recalled {
+                return Err("the notes can't be listed".into());
+            }
         }
         // Taken before the store is read: work that ends in between still reads as going on.
         let mut acting = lock(&self.state).acting.clone();
