@@ -846,15 +846,15 @@ impl BundleVersion {
 }
 
 /// The evidence of earlier turns that this turn's model will be sent, reading `history` at
-/// `viewer`'s trust. A guest gets no other trust's, a clean turn gets no history and nobody gets a
+/// `viewer`'s trust. A guest gets no higher trust's, a clean turn gets no history and nobody gets a
 /// removed message, so what only those said has to be said again.
 fn evidence_sent<'h>(req: &TurnRequest, viewer: Trust, history: &'h [Message]) -> Vec<&'h str> {
-    let mine = format!("trust: {} (", format_trust(viewer));
+    let sent = |block: &str| recent_exchange::trust_of(block).is_some_and(|trust| trust <= viewer);
     history
         .iter()
         .filter(|m| !req.clean_context && m.removed.is_none())
         .filter_map(turn_context_of)
-        .filter(|block| !viewer.is_guest() || block.lines().any(|line| line.starts_with(&mine)))
+        .filter(|block| !viewer.is_guest() || sent(block))
         .collect()
 }
 
@@ -8442,7 +8442,7 @@ mod approval_durability_tests {
     }
 
     #[test]
-    fn evidence_only_a_removed_message_or_another_trust_said_was_not_sent() {
+    fn evidence_only_a_removed_message_or_a_higher_trust_said_was_not_sent() {
         let said = |trust: Trust| {
             let who = format_trust(trust);
             let block = format!("sense: cli\ntrust: {who} (from the sender)");
@@ -8457,7 +8457,7 @@ mod approval_durability_tests {
         assert_eq!(sent(&req, Trust::Family), 2);
         assert_eq!(sent(&req, Trust::Acquaintance), 1);
         // A Family sender in a group with someone unknown in it reads the history as a friend.
-        assert_eq!(sent(&req, Trust::Friend), 0);
+        assert_eq!(sent(&req, Trust::Friend), 1);
         req.clean_context = true;
         assert_eq!(sent(&req, Trust::Family), 0);
     }

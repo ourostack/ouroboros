@@ -167,9 +167,9 @@ fn a_family_turn_in_a_group_with_an_unknown_member_is_told_again_of_a_late_skill
     let root = bundle(dir.path());
     let d = Daemon::open(&root).unwrap();
     let model = Capturing::default();
-    let told = |text: &str| {
+    let told = |trust: Trust, text: &str| {
         let mut req = TurnRequest::new("chat:orchard-group", text);
-        req.trust = Trust::Family;
+        req.trust = trust;
         req.group = Some(Default::default());
         d.run_turn(&req, &model).unwrap();
         let sent = model.seen.lock().unwrap().last().unwrap().clone();
@@ -178,10 +178,15 @@ fn a_family_turn_in_a_group_with_an_unknown_member_is_told_again_of_a_late_skill
             .matches("\n- expenses: Files receipts.")
             .count()
     };
-    assert_eq!(told("hello"), 0);
+    assert_eq!(told(Trust::Family, "hello"), 0);
     let skill = "---\nname: expenses\ndescription: Files receipts.\n---\nAttach each one.\n";
     write(&root, "skills/expenses/SKILL.md", skill);
-    assert_eq!([told("hello again"), told("and again")], [1, 1]);
+    for text in ["hello again", "and again"] {
+        assert_eq!(told(Trust::Family, text), 1);
+    }
+    // It is sent the whole of a turn of lower trust, so what that one said isn't said again.
+    assert_eq!(told(Trust::Acquaintance, "hi all"), 1);
+    assert_eq!(told(Trust::Family, "hello, you"), 1);
 }
 
 /// Loads the skill `expenses` when a habit's prompt asks it to, and keeps what the habit was sent.
