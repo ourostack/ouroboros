@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 7c1f00bd304b990c1447a2fd86d26dc823bcc22f
+          ref: 0f16278c2f25d29a09ebabf18d2c67863f939dc2
           fetch-depth: 10
       - name: Record the tested source
         run: |
@@ -76,11 +76,13 @@ jobs:
       - name: Check format and lint
         run: |
           cargo fmt --all --check
-          cargo clippy --locked -p ouro-daemon -p ouro-arc -p ouro-cli --all-targets -- -D warnings
+          cargo clippy --locked -p ouro-daemon -p ouro-arc -p ouro-cli -p sense-a2a --all-targets -- -D warnings
       - name: Test the actual daemon and history store
         run: cargo test --locked -p ouro-daemon -p ouro-arc
       - name: Test the CLI guards and existing behavior
         run: cargo test --locked -p ouro-cli --lib
+      - name: Test synthetic sealed-state operations
+        run: cargo test --locked -p sense-a2a --lib keystore::sealed
       - name: Verify the tested tree was restored
         run: |
           test -z "$(git status --porcelain)"
