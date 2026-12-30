@@ -123,8 +123,8 @@ fn prompt(asked: &str, hits: &[MemoryHit], most: usize, now_ms: u64) -> (String,
 
 /// The lines an answer picks, best first and each once, or `None` when it picks none that exist.
 /// Some models think aloud or correct themselves, so the picks are its last marked list, even when
-/// that is empty, and none when that can't be read. An unmarked list counts only when the answer is nothing else: with words around
-/// it, it may be what the model left out.
+/// that is empty, and none when that can't be read. An unmarked list counts only when the answer is
+/// nothing else: with words around it, it may be what the model left out.
 fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
     let numbers = |text: &str| -> Option<Vec<usize>> {
         let only = |c: char| c.is_ascii_digit() || c.is_whitespace() || ",\"'".contains(c);
@@ -134,13 +134,19 @@ fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
             .all(only)
             .then(|| digits.map(|n| n.parse().unwrap_or(0)).collect())
     };
-    // A last list that can't be read, or "PICKS none", replaced the ones before it, so those aren't
-    // the answer. "Those PICKS cover both days" replaces nothing.
+    // A later mark replaces an earlier list when a list, "none" or nothing at all follows it, even
+    // when that can't be read. "PICKS are ordered by risk" and "Those PICKS cover both days"
+    // replace nothing.
     let marked = answer.rmatch_indices(MARK).find_map(|(at, _)| {
         let after = answer[at + MARK.len()..].trim_start_matches([' ', ':', '*', '`', '\n']);
-        let before = answer[..at].trim_end_matches([' ', '*', '`']);
+        let before = answer[..at].trim_end_matches([' ', '*', '`', '#', '-']);
         let own_line = before.is_empty() || before.ends_with('\n');
-        (own_line || after.starts_with(|c: char| c == '[' || c.is_ascii_digit())).then_some(after)
+        let word = after.split(|c: char| !c.is_alphanumeric()).next();
+        if word.is_some_and(|word| word.eq_ignore_ascii_case("none")) {
+            return Some("[]");
+        }
+        let listed = after.starts_with(|c: char| c == '[' || c.is_ascii_digit());
+        (listed || (own_line && after.is_empty())).then_some(after)
     });
     let in_marked = |after: &str| numbers(after.strip_prefix('[')?.split_once(']')?.0);
     let unmarked = || {
@@ -578,6 +584,9 @@ mod tests {
             "PICKS [5, 2]\n\nOn reflection:\nPICKS [3, 1]",
             "PICKS [3, 1]\n\nLeft out:\n[]",
             "PICKS [3, 1]\n\nThose PICKS cover both days.",
+            "PICKS [3, 1]\n\nPICKS are ordered by risk.",
+            "PICKS [3, 1]\n\n**PICKS** explained: 5 is a repeat.",
+            "## PICKS\n[3, 1]",
             "I end with PICKS [number, number].\nPICKS [3, 1]\nNot [5].",
             // Unmarked, but nothing else is said.
             "[3, 1]",
@@ -587,7 +596,17 @@ mod tests {
         ] {
             assert_eq!(named(answer, 5), Some(vec![2, 0]), "{answer}");
         }
-        for answer in ["PICKS []", "[]", "Lines [1, 2] are only words.\nPICKS []"] {
+        for answer in [
+            "PICKS []",
+            "[]",
+            "Lines [1, 2] are only words.\nPICKS []",
+            "PICKS none",
+            "PICKS [5, 2]\n\nOn reflection, none matters.\nPICKS none",
+            "PICKS [5, 2]\n\nOn reflection, PICKS none.",
+            "PICKS [5, 2]\n\n- PICKS none",
+            "PICKS [5, 2]\n\nFinal PICKS: None",
+            "PICKS [5, 2]\n\n## PICKS\n\nnone",
+        ] {
             assert_eq!(named(answer, 5), Some(Vec::new()), "{answer}");
         }
         // Which of these were picked and which were left out is anybody's guess.
@@ -602,7 +621,7 @@ mod tests {
             "PICKS [3, 1",
             "PICKS [5, 2]\n\nOn reflection:\nPICKS [3, 1",
             "PICKS [5, 2]\n\nOn reflection:\nPICKS 3, 1",
-            "PICKS [5, 2]\n\nOn reflection, none matters.\nPICKS none",
+            "PICKS [5, 2]\n\nOn reflection:\n## PICKS",
             "",
         ] {
             assert_eq!(named(answer, 50), None, "{answer}");

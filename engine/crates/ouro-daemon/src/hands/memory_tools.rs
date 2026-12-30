@@ -441,10 +441,10 @@ impl MemoryTools {
             ),
             _ => {}
         }
-        if warnings_left_out && chosen == Some(Chosen::ByReading) {
+        if warnings_left_out {
             lesser.push(
-                "what was picked fills every place, and lines that may be warnings were left out; \
-                 a higher `limit` leaves room for them"
+                "every place is taken, and lines that may be warnings were left out; a \
+                 higher `limit` leaves room for them"
                     .to_string(),
             );
         }

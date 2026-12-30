@@ -1308,6 +1308,8 @@ fn a_search_with_one_place_says_nothing_was_read() {
     assert_eq!(found["hit_count"], 1);
     let why = found["searched"].as_str().unwrap();
     assert!(why.contains("matching words alone"), "{why}");
+    // The line about ten warns, and isn't shown.
+    assert!(why.contains("may be warnings were left out"), "{why}");
     assert!(model.asked.lock().unwrap().is_empty());
 }
 
