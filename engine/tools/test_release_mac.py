@@ -32,6 +32,9 @@ class Take(unittest.TestCase):
         before = os.getcwd()
         self.addCleanup(os.chdir, before)
         os.chdir(clone)
+        sha = mock.patch.dict(os.environ, GITHUB_SHA=self.commits[1])
+        sha.start()
+        self.addCleanup(sha.stop)
         self.jobs = {}  # run: its jobs
         self.takes = {}  # commit: the runs whose Mac took it
 
@@ -81,6 +84,23 @@ class Take(unittest.TestCase):
         self.jobs[OTHER] = [job(r.MAC, conclusion="cancelled")]
         self.assertEqual(self.take(), 3)
 
+    def test_one_whose_publishing_failed_is_free_again(self):
+        self.takes[self.commits[3]] = [OTHER]
+        self.jobs[OTHER] = [job(r.MAC), job(r.RELEASE, "in_progress")]
+        self.assertIsNone(self.take())
+        self.jobs[OTHER] = [job(r.MAC), job(r.RELEASE, conclusion="failure")]
+        self.assertEqual(self.take(), 3)
+
+    def test_one_that_changes_how_releases_are_made_waits_for_its_own_mac(self):
+        os.makedirs(os.path.join(self.dir.name, "origin/.github/workflows"))
+        with open(os.path.join(self.dir.name, "origin/.github/workflows", r.WORKFLOW), "w") as f:
+            f.write("a new gate")
+        self.git("add", "-A")
+        self.commits.append(self.commit())
+        self.assertEqual(self.take(), 3)
+        with mock.patch.dict(os.environ, GITHUB_SHA=self.commits[4]):
+            self.assertEqual(self.take(), 4)
+
     def test_this_runs_own_earlier_try_doesnt_count(self):
         self.takes[self.commits[3]] = [HERE]
         self.jobs[HERE] = [job(r.MAC, conclusion="failure")]
@@ -91,8 +111,10 @@ class Take(unittest.TestCase):
         self.jobs[OTHER] = [job(r.MAC, conclusion="failure")]
         self.assertEqual(self.take(), 2)
         self.takes = {}
-        self.jobs = {3: [job("build (x86_64-unknown-linux-gnu)", conclusion="failure")]}
-        self.assertEqual(self.take(), 2)
+        for end in "failure", "cancelled", "skipped":
+            with self.subTest(end):
+                self.jobs = {3: [job("build (x86_64-unknown-linux-gnu)", conclusion=end)]}
+                self.assertEqual(self.take(), 2)
 
     def test_one_whose_other_builds_are_still_going_can_be_taken(self):
         self.jobs[3] = [job("build (x86_64-unknown-linux-gnu)", "queued"), job(r.MAC, "in_progress")]

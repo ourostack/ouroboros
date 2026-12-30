@@ -21,7 +21,7 @@ import sys
 import time
 
 WORKFLOW = "rust-v2-release.yml"
-MAC = "build (macOS)"
+MAC, RELEASE = "build (macOS)", "checksums, provenance & release"
 OTHERS = re.compile(r"^(build|container) \((?!macOS)")
 TAG = re.compile(r"v2-(\d+)\.(\d+)\.(\d+)")
 # How many pushes back it looks: Slugger, 30 December 2026, #5558. The busiest hours that day had about ten.
@@ -69,16 +69,21 @@ def took(commit):
 
 def why_not(push, this_run):
     """Why this push shouldn't be built here, as (whether an older one might, the reason), or None to build it."""
-    if any(j["conclusion"] in ("failure", "timed_out") for j in jobs(push["id"]) if OTHERS.match(j["name"])):
-        return True, "another system's build of it failed"
-    for other in took(push["head_sha"]):
-        mac = next((j for j in jobs(other) if j["name"] == MAC), None)
+    commit = push["head_sha"]
+    # This run's own steps would build it, without a check that commit adds. Its own Mac comes later.
+    if subprocess.run(["git", "diff", "--quiet", os.environ["GITHUB_SHA"], commit, "--", f".github/workflows/{WORKFLOW}", "engine/tools/release_mac.py"]).returncode:
+        return True, "it's released another way than this run knows"
+    if any(j["conclusion"] not in (None, "success") for j in jobs(push["id"]) if OTHERS.match(j["name"])):
+        return True, "another system's build of it didn't pass"
+    for other in took(commit):
+        ends = {j["name"]: j for j in jobs(other)}
+        mac, release = ends.get(MAC), ends.get(RELEASE)
         if other == this_run or not mac:
             continue
-        if mac["status"] != "completed" or mac["conclusion"] == "success":
-            return False, f"another Mac has it, in run {other}"
         if mac["conclusion"] == "failure":
             return True, f"it failed on another Mac, in run {other}"
+        if mac["conclusion"] in (None, "success") and not (release and release["conclusion"] not in (None, "success")):
+            return False, f"another Mac has it, in run {other}"
     return None
 
 
