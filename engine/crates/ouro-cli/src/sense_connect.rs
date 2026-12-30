@@ -1472,8 +1472,10 @@ fn listener_of(url: &str) -> Listener {
 fn listener(at: SocketAddr) -> Listener {
     // 1 s: Claude 12-24, for this Mac answering itself; guess, not measured.
     let limit = Duration::from_secs(1);
+    // Its own port, since asking for any port fails the same way once the Mac has none to spare. UDP,
+    // since a listener here, however brief, could take what is sent to a busy one.
     let missing = || {
-        let bound = std::net::TcpListener::bind((at.ip(), 0));
+        let bound = std::net::UdpSocket::bind(at);
         bound.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrNotAvailable)
     };
     match std::net::TcpStream::connect_timeout(&at, limit) {
@@ -2169,6 +2171,7 @@ mod tests {
 
         // One that is only stopped gets them again when it starts, on whichever port this one asks for.
         drop(its);
+        until_gone(&format!("127.0.0.1:{port}"));
         let job = mac.dir.path().join("agents/bot.ouro.v2.bob.imessage.plist");
         let bobs = json!({"Label": "bot.ouro.v2.bob.imessage", "ProgramArguments": ["/x/sense-imessage",
             "--sense-socket", "/x/bob.ouro/state/sense.sock", "--listen", format!("127.0.0.1:{port}")]});
@@ -2194,8 +2197,9 @@ mod tests {
         let at = its.local_addr().unwrap();
         rustix::net::listen(&its, 1).unwrap();
         let mut waiting = Vec::new();
-        // 100 ms: Claude 2026-12-30, this Mac answers itself in under one; guess.
-        let limit = Duration::from_millis(100);
+        // 3 s: Claude 2026-12-30, longer than `listener` waits, so a slow machine isn't taken for a
+        // full queue; guess.
+        let limit = Duration::from_secs(3);
         while let Ok(one) = std::net::TcpStream::connect_timeout(&at, limit) {
             waiting.push(one);
             assert!(waiting.len() < 50, "its queue never fills");
@@ -2246,12 +2250,18 @@ mod tests {
         mac.untouched();
     }
 
+    // Other systems have every 127 address.
+    #[cfg(target_os = "macos")]
     #[test]
-    fn an_address_this_machine_lacks_is_said_to_be_missing() {
-        // Set aside for documentation, so no machine has it.
-        let lacks = SocketAddr::from(([192, 0, 2, 1], 18790));
-        let (said, _) = free_to_listen(lacks, lacks).unwrap_err();
+    fn an_address_this_mac_lacks_is_named_beside_a_webhook_left_behind() {
+        let texts = Texts::new(&[format!("http://{}/webhook?secret=its-own", free())]);
+        let mac = Mac::new();
+        let lacks: SocketAddr = free().replace("127.0.0.1", "127.0.0.2").parse().unwrap();
+        assert_eq!(listener(lacks), Listener::Gone);
+        let (state, said) = mac.imessage(&texts, "right one", &lacks.to_string());
+        assert_eq!(state, "failed", "{said}");
         assert!(said.contains("doesn't have the address"), "{said}");
+        mac.untouched();
     }
 
     #[test]
@@ -2834,15 +2844,19 @@ mod tests {
                     && std::net::TcpListener::bind(at).is_ok()
             })
             .unwrap();
-        // A process another test is starting holds a copy of the listener just tried until it runs
-        // its program, and the port answers until then.
+        until_gone(&at);
+        at
+    }
+
+    /// A process another test is starting holds a copy of a listener just dropped until it runs its
+    /// program, and the port answers until then.
+    fn until_gone(at: &str) {
         // 10 s: Claude 2026-12-28, far longer than starting a program takes; guess.
         let deadline = Instant::now() + Duration::from_secs(10);
         while listener(at.parse().unwrap()) != Listener::Gone {
             assert!(Instant::now() < deadline, "{at} still answers");
             std::thread::sleep(Duration::from_millis(1));
         }
-        at
     }
 
     #[test]
