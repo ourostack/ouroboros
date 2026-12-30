@@ -83,7 +83,8 @@ fn stopped_by(stop: impl FnOnce(&str, &ControlClient)) -> Option<i32> {
     let (mut daemon, client) = start(&root);
     let asked = ask(
         &root,
-        "echo $$ > pid.tmp; mv pid.tmp pid; sleep 30; touch x",
+        // Longer than `wait_for` waits, so the command can't reach its end on a slow machine.
+        "echo $$ > pid.tmp; mv pid.tmp pid; sleep 300; touch x",
     );
     let pid = wait_for("the command runs", || {
         assert!(!asked.is_finished(), "the turn ended without running it");
