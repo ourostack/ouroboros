@@ -142,6 +142,8 @@ struct Note {
     holding: HashMap<String, String>,
     #[serde(default)]
     relay_answers: HashMap<String, ouro_arc::ReminderRelay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    promise_carries: Vec<Value>,
     /// Chats where it asked for an approval that is still open.
     #[serde(default)]
     asking: Vec<String>,
@@ -187,6 +189,9 @@ struct Note {
     /// Its build reads the others' `cancels`.
     #[serde(default)]
     takes_cancels: bool,
+    /// Live execution is independent of the bounded recent-turn summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    running_sessions: Option<Vec<String>>,
     /// Where people reach the agent's iMessage account, when its sense is connected there.
     #[serde(default)]
     addresses: Vec<String>,
@@ -1090,6 +1095,17 @@ impl Copies {
             }
             without
         };
+        // A continuation travels with its proof, never as a separate runnable task
+        // on copies that can't check it.
+        tasks.retain(|t| !super::obligations::carry::is_carry(&t.id));
+        let running_sessions = here
+            .others
+            .keys()
+            .chain(here.sessions.values().map(|(session, _)| session))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         Ok(Note {
             machine: self.place.machine.clone(),
             name: self.place.name.clone(),
@@ -1103,6 +1119,7 @@ impl Copies {
             turns,
             receipts,
             task_sources: store.task_sources(&tasks).map_err(err)?,
+            promise_carries: super::obligations::carry::share(store).map_err(err)?,
             tasks,
             handed,
             holding: store.held_reminders().map_err(err)?,
@@ -1127,6 +1144,7 @@ impl Copies {
             },
             cancels: cancels::ids(store).map_err(err)?.into_iter().collect(),
             takes_cancels: true,
+            running_sessions: Some(running_sessions),
             addresses: here.addresses,
             shown: self.shown_lately(now),
             ends_told: peers::endings(&self.place.bundle, now)
@@ -1508,6 +1526,22 @@ impl Copies {
         up.flat_map(on).collect()
     }
 
+    pub(crate) fn session_running(&self, session: &str) -> bool {
+        let now = self.clock.now_ms();
+        lock(&self.state).peers.values().any(|peer| {
+            peer.alive(now)
+                && peer.note.running_sessions.as_ref().map_or_else(
+                    || {
+                        peer.note
+                            .turns
+                            .iter()
+                            .any(|turn| turn.chat == session && turn.state == "running")
+                    },
+                    |sessions| sessions.iter().any(|known| known == session),
+                )
+        })
+    }
+
     /// Whether this copy read the others' notes lately and knows what they are doing.
     pub fn observing(&self) -> bool {
         let now = self.clock.now_ms();
@@ -1540,11 +1574,28 @@ impl Copies {
 
     /// Brings this copy's tasks up to date with what the others say of them.
     pub fn take_in_tasks(&self) -> ouro_arc::Result<()> {
-        let theirs = {
+        let _publication = super::obligations::carry::publication_lock()?;
+        let (theirs, learned, rejected) = {
             let state = lock(&self.state);
             let mut theirs = Vec::new();
+            let mut learned = Vec::new();
+            let mut rejected = Vec::new();
             for note in state.peers.values().map(|p| &p.note) {
-                for task in &note.tasks {
+                let mut carry_tasks = Vec::new();
+                for value in &note.promise_carries {
+                    match super::obligations::carry::read_shared(value) {
+                        Ok(shared) => {
+                            carry_tasks.extend(shared.task.iter().cloned());
+                            learned.push(shared);
+                        }
+                        Err(error) => rejected.push(error),
+                    }
+                }
+                let ordinary = note
+                    .tasks
+                    .iter()
+                    .filter(|task| !super::obligations::carry::is_carry(&task.id));
+                for task in ordinary.chain(&carry_tasks) {
                     let mut task = task.clone();
                     if task.status == "running" {
                         // The run may not end, so it is known here as still to do.
@@ -1562,8 +1613,19 @@ impl Copies {
                     theirs.push((task, source));
                 }
             }
-            theirs
+            (theirs, learned, rejected)
         };
+        for error in rejected {
+            self.log.emit(
+                TelemetryEvent::new(
+                    "copies",
+                    "promise_carry_rejected",
+                    Level::Warn,
+                    self.clock.now_ms(),
+                )
+                .attr("error", error.to_string()),
+            );
+        }
         for (task, source) in theirs {
             let learn = |task: &ScheduledTask| match &source {
                 Some(source) => self.store.learn_task_source(task, source),
@@ -1596,6 +1658,9 @@ impl Copies {
                     learn(&task)?;
                 }
             }
+        }
+        for shared in learned {
+            super::obligations::carry::learn(&self.store, &shared)?;
         }
         Ok(())
     }
@@ -1736,6 +1801,13 @@ impl Copies {
     /// The due tasks to leave for now, asked before each run: all but the first that is this
     /// copy's to run.
     pub fn tasks_to_leave(&self) -> ouro_arc::Result<Vec<String>> {
+        self.tasks_to_leave_if(|_| true)
+    }
+
+    pub(crate) fn tasks_to_leave_if(
+        &self,
+        mut eligible: impl FnMut(&ScheduledTask) -> bool,
+    ) -> ouro_arc::Result<Vec<String>> {
         let mut leave = Vec::new();
         let holding = self.store.held_reminders()?;
         let now = self.clock.now_ms();
@@ -1776,6 +1848,7 @@ impl Copies {
             let home = task.machine_id.as_deref();
             if holding.contains_key(&key)
                 || on.is_some()
+                || !eligible(&task)
                 || self.turn_of(&key, &chat, None, home) == Say::Wait
             {
                 leave.push(task.id);
@@ -2257,6 +2330,186 @@ pub fn health(copies: &Value) -> Health {
 }
 
 #[test]
+fn live_helper_coverage_outlives_the_recent_turn_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_798_000_000_000;
+    let make = |name: &str, here: Box<dyn Fn() -> Here + Send + Sync>| {
+        let bundle = dir.path().join(name);
+        Copies::new(
+            Place {
+                bundle: bundle.clone(),
+                machine: name.into(),
+                name: name.into(),
+                host: name.into(),
+                remote: String::new(),
+                vault: None,
+            },
+            ArcStore::open_bundle(&bundle).unwrap(),
+            Arc::new(ouro_core::ManualClock::new(now)),
+            here,
+            Arc::new(ouro_core::telemetry::NullSink),
+        )
+    };
+    let source = make(
+        "synthetic-peer",
+        Box::new(|| Here {
+            others: HashMap::from([("helper".into(), ouro_core::CancelToken::new().progress())]),
+            sessions: HashMap::from([(
+                "message".into(),
+                (
+                    "imessage:synthetic-chat".into(),
+                    ouro_core::CancelToken::new().progress(),
+                ),
+            )]),
+            ..Default::default()
+        }),
+    );
+    for i in 0..=300 {
+        let key = format!("synthetic-{i}");
+        let session = if i == 0 { "helper".into() } else { key.clone() };
+        let at = if i == 0 { now - 1_000 } else { now };
+        source
+            .store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "cli",
+                    idempotency_key: &key,
+                    payload: &json!({"session":session, "message":"synthetic", "trust":"own"}),
+                },
+                at,
+            )
+            .unwrap();
+        source.store.begin_turn(&key, 3, at).unwrap();
+        if i > 0 {
+            source.store.complete_turn(&key).unwrap();
+        }
+    }
+    let note = source.note(now, false).unwrap();
+    assert!(note.turns.iter().all(|turn| turn.chat != "helper"));
+    let receiver = make("here", Box::new(Here::default));
+    lock(&receiver.state)
+        .peers
+        .insert("synthetic-peer".into(), Peer::new(note, now, None));
+    assert!(receiver.session_running("helper"));
+    assert!(receiver.session_running("imessage:synthetic-chat"));
+    {
+        let mut state = lock(&receiver.state);
+        let peer = state.peers.get_mut("synthetic-peer").unwrap();
+        peer.note.turns[0].chat = "helper".into();
+        peer.note.turns[0].state = "running".into();
+        peer.note.running_sessions = Some(Vec::new());
+    }
+    assert!(!receiver.session_running("helper"));
+    lock(&receiver.state)
+        .peers
+        .get_mut("synthetic-peer")
+        .unwrap()
+        .note
+        .running_sessions = None;
+    assert!(receiver.session_running("helper"));
+}
+
+#[test]
+fn malformed_promise_carry_does_not_discard_the_peers_other_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_798_000_000_000;
+    let make = |name: &str| {
+        let bundle = dir.path().join(name);
+        let store = ArcStore::open_bundle(&bundle).unwrap();
+        std::fs::write(
+            bundle.join("agent.json"),
+            json!({
+                "name":name,
+                "outward":{"provider":"synthetic","model":"synthetic"},
+                "inner":{"provider":"synthetic","model":"synthetic"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Copies::new(
+            Place {
+                bundle,
+                machine: name.into(),
+                name: name.into(),
+                host: name.into(),
+                remote: String::new(),
+                vault: None,
+            },
+            store,
+            Arc::new(ouro_core::ManualClock::new(now)),
+            Box::new(Here::default),
+            Arc::new(ouro_core::telemetry::NullSink),
+        )
+    };
+    let (here, peer) = (make("here"), make("synthetic-peer"));
+    peer.store
+        .put_record(
+            ouro_arc::KIND_OBLIGATIONS,
+            "proof",
+            &json!({
+                "status":"kept", "told":false, "words":"Report the finished synthetic proof.",
+                "origin":{"key":"synthetic-chat"}, "steps":[{"step":"proof","done":"finished"}]
+            }),
+        )
+        .unwrap();
+    let daemon = crate::Daemon::open(&peer.place.bundle)
+        .unwrap()
+        .with_clock(Arc::new(ouro_core::ManualClock::new(now)));
+    super::obligations::carry::scan(&daemon).unwrap();
+    let mut facts = super::obligations::carry::share(&peer.store).unwrap();
+    facts.insert(0, json!({"invalid":"not a carry"}));
+    let ordinary = peer.store.wake_task(
+        "ordinary".into(),
+        "ordinary".into(),
+        "synthetic".into(),
+        "own",
+        now,
+    );
+    let note = Note {
+        machine: "synthetic-peer".into(),
+        promise_carries: facts,
+        tasks: vec![ordinary],
+        ..Default::default()
+    };
+    lock(&here.state)
+        .peers
+        .insert("synthetic-peer".into(), Peer::new(note, now, None));
+    here.take_in_tasks().unwrap();
+    assert!(here.store.get_scheduled_task("ordinary").unwrap().is_some());
+    let learned = here.store.list("promise_carries").unwrap();
+    assert_eq!(learned.len(), 2);
+    assert!(learned.iter().all(|record| record.body["ask"] == "proof"));
+    let closed = learned
+        .iter()
+        .find(|record| record.body["step"] == 1)
+        .unwrap();
+    assert_eq!(closed.body["closed"], true);
+    assert!(closed.body["task"].is_null());
+    let report = learned
+        .iter()
+        .find(|record| record.body["step"] == 0)
+        .unwrap();
+    assert_eq!(report.body["closed"], false);
+    assert_eq!(report.body["report"]["told"], false);
+    assert!(report.body["task"].is_string());
+    // The peer's note can arrive before the bundle brings the ask itself.
+    let published = here.note(now, false).unwrap();
+    assert!(published.tasks.iter().any(|task| task.id == "ordinary"));
+    assert!(
+        published
+            .tasks
+            .iter()
+            .all(|t| !t.id.starts_with("promise-carry-"))
+    );
+    assert!(
+        published
+            .promise_carries
+            .iter()
+            .all(|v| v["state"]["closed"] == true)
+    );
+}
+
+#[test]
 fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_steps() {
     use crate::proprioception::{now_board::View, steering::Steering};
 
@@ -2361,6 +2614,7 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
         .unwrap();
     let note = peer.note(now, false).unwrap();
     assert!(note.watching.iter().all(|w| w.held && w.id == "print"));
+    assert_eq!(note.watching[0].resolving_steps, ["proof#2"]);
     hear(serde_json::to_value(note).unwrap());
     assert!(board(now).contains("nobody linked: #1 front; #2 back"));
 }

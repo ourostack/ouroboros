@@ -1200,6 +1200,97 @@ fn one_that_stops_early_says_why_and_can_go_on() {
     assert!(sent[1].contains("All fares are in."));
 }
 
+impl World {
+    /// Keeps what Nora, a person it knows, asked, with `steps` still to do.
+    fn asked(&self, steps: &[&str]) {
+        let nora = json!({
+            "schemaVersion": 1, "id": "nora", "name": "Nora", "kind": "human",
+            "trustLevel": "family", "externalIds": [], "notes": {},
+        });
+        std::fs::create_dir_all(self.root.join("friends")).unwrap();
+        std::fs::write(self.root.join("friends/nora.json"), nora.to_string()).unwrap();
+        let steps = steps.iter().map(|s| json!({"step": s, "done": null}));
+        let ask = json!({
+            "status": "asked", "words": "Which tram is cheaper?",
+            "createdAt": "2026-12-27T16:00:00Z",
+            "origin": {"friendId": "nora", "channel": "teams", "key": "teams:conv-nora"},
+            "steps": steps.collect::<Vec<_>>(),
+        });
+        self.arc()
+            .put_record(KIND_OBLIGATIONS, "trams", &ask)
+            .unwrap();
+    }
+
+    fn ask(&self) -> Value {
+        let ask = self.arc().get_record(KIND_OBLIGATIONS, "trams").unwrap();
+        ask.unwrap().body
+    }
+}
+
+fn tick(n: u64) -> Reply {
+    let input = json!({"action": "step", "id": "trams", "step_number": n, "note": "Done."});
+    Ok(call(&format!("tick-{n}"), "track_promise", input))
+}
+
+#[test]
+fn a_job_that_ticks_its_steps_goes_on_and_tells_its_result_once() {
+    // With a third step still open, or with the whole ask done and so owed a report.
+    for steps in [
+        &["compare the fares", "tell her", "book it"][..],
+        &["compare the fares", "tell her"][..],
+    ] {
+        let w = world(model(move |prompt, request| {
+            assert!(
+                !prompt.contains("nobody has been told"),
+                "told already: {prompt}"
+            );
+            let answers = request.messages.iter();
+            match answers.filter(|m| m.role == Role::Assistant).count() {
+                0 => tick(1),
+                1 => tick(2),
+                _ => Ok(say("Both are done.")),
+            }
+        }));
+        w.asked(steps);
+        let mut job = comparison();
+        job["job"] = json!("Compare them.\nPromise-Step: trams#1\nPromise-Step: trams#2");
+        w.hand_off(&job);
+        w.settle();
+        w.settle();
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(sent[0].contains("Both are done."), "{}", sent[0]);
+        let ask = w.ask();
+        assert_eq!(ask["status"] == "kept", steps.len() == 2, "{ask}");
+        assert_eq!(ask["told"].is_string(), steps.len() == 2, "{ask}");
+    }
+}
+
+#[test]
+fn a_question_from_a_job_is_not_the_report_of_what_it_finished() {
+    let w = world(model(|_, request| {
+        let answers = request.messages.iter();
+        match answers.filter(|m| m.role == Role::Assistant).count() {
+            0 => tick(1),
+            1 => Ok(call("ask", "hand_off", json!({"ask": "Shall I book it?"}))),
+            _ => Ok(say("Waiting.")),
+        }
+    }));
+    w.asked(&["compare the fares"]);
+    let mut job = comparison();
+    job["job"] = json!("Compare them.\nPromise-Step: trams#1");
+    w.hand_off(&job);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("Shall I book it?"), "{}", sent[0]);
+    let ask = w.ask();
+    assert_eq!(
+        (&ask["status"], &ask["told"]),
+        (&json!("kept"), &json!(false))
+    );
+}
+
 #[test]
 fn what_a_job_wrote_before_it_stopped_early_shows_no_links_key() {
     for tries in [1, 2] {
