@@ -6,6 +6,7 @@
 use crate::common::*;
 use ouro_arc::InboundEvent;
 use ouro_core::exec::{ManualClock, Trust};
+use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::host::Said;
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::runner::{REFUSAL_REPLY, TurnReply, TurnRequest};
@@ -544,6 +545,70 @@ fn a_side_answer_the_busy_turn_overtook_is_dropped() {
     chat.end(&gate);
 }
 
+/// The busy turn fails mid-sentence. Closing what it had begun says nothing, so the side answer
+/// still goes out.
+#[test]
+fn a_side_answer_goes_out_when_the_busy_turn_broke_off_mid_stream() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..typing()
+    };
+    let chat = Chat::new(caps, true, move |req, on_delta| {
+        if !req.clean_context {
+            busy.pass();
+            on_delta("At t");
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: "HTTP 400".into(),
+        }
+    });
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(30);
+    chat.side(1);
+    chat.pass(2);
+    gate.release();
+    wait_for("the busy turn's end", || {
+        chat.rig.host.active_turns_snapshot().is_empty()
+    });
+    chat.beside.release();
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
+    assert_eq!(chat.rec.texts().last().unwrap(), "side: 1");
+    chat.end(&gate);
+}
+
+/// What the busy turn wrote before a tool call is its own word too, not a notice of the host's.
+#[test]
+fn a_side_answer_is_dropped_when_the_busy_turn_spoke_before_a_tool_call() {
+    let (gate, spoken) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let (busy, speaks) = (gate.clone(), spoken.clone());
+    let caps = Capabilities {
+        streaming_edits: true,
+        ..typing()
+    };
+    let chat = Chat::new(caps, true, move |_, on_delta| {
+        speaks.pass();
+        on_delta("At two, let me check.");
+        on_delta(ouro_core::turn::STEP_END);
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "what time's the van?");
+    spoken.wait_reached(1);
+    chat.pass(30);
+    chat.side(1);
+    chat.pass(2);
+    spoken.release();
+    gate.wait_reached(1);
+    chat.beside.release();
+    wait_for("the side turn's end", || ended(&chat.rig) == ["overtaken"]);
+    chat.end(&gate);
+}
+
 /// A side turn answers messages the busy turn has read too, and none that came after it started.
 #[test]
 fn a_side_answer_is_told_with_every_message_it_answers_and_none_that_came_since() {
@@ -966,7 +1031,7 @@ fn a_side_answer_to_an_earlier_message_says_nothing_of_a_newer_one() {
         chat.rec.texts(),
         [
             "side: 1",
-            "My answer failed (HTTP 400 from the model) and I couldn't recover, so I didn't answer."
+            "My answer failed (HTTP 400 from the model) and I couldn't recover, so I haven't answered yet. I'll keep trying."
         ]
     );
     assert!(!chat.rig.store.owed_settled("chat:chat-dm:k2").unwrap());
@@ -1405,4 +1470,183 @@ fn ended(rig: &Rig) -> Vec<String> {
     let over = events.filter(|e| e.name == "side_turn");
     over.map(|e| e.attrs["ended"].as_str().unwrap().into())
         .collect()
+}
+
+/// The chat's own turn is given up while a side turn still works on its answer. No other try
+/// starts beside it. Its answer goes out, though the owner was told of the failure meanwhile, and
+/// the next try reads it and leaves it there. Refused with nothing sent, it is for that try to give.
+#[test]
+fn a_message_given_up_waits_for_the_side_turn_that_is_on_it_and_is_answered_once() {
+    for refused in [false, true] {
+        let (gate, beside) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+        let (busy, held) = (gate.clone(), beside.clone());
+        let tries = Arc::new(Mutex::new(Vec::new()));
+        let tried = tries.clone();
+        let runner = FnRunner::new(move |req, _| {
+            if req.session_id == SIDE {
+                held.pass();
+                return TurnReply::Text("At two.".into());
+            }
+            if req.text.contains("[harness: owed]") {
+                tried.lock().unwrap().push(req.text.clone());
+                return match req.text.contains("about it: \"At two.\"\n") {
+                    true => TurnReply::Silent,
+                    false => TurnReply::Text("Two o'clock.".into()),
+                };
+            }
+            if !req.clean_context {
+                busy.pass();
+            }
+            TurnReply::Failed {
+                retryable: true,
+                outage: false,
+                detail: "the turn stood still for 180 seconds".into(),
+            }
+        });
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let rig = rig_on(clock.clone(), runner, |c| {
+            c.settle_ms = 0;
+            c.max_turn_attempts = 1;
+            c.outage_replay.tick = None;
+        });
+        let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+        assert!(client.wait_connected(T));
+        let said = inbound("chat-dm", "c1", "alice-ext", "k1", "what time's the van?");
+        client.send_inbound(&said).unwrap();
+        gate.wait_reached(1);
+        clock.advance(46 * SEC);
+        beside.wait_reached(1);
+        gate.release();
+        wait_for("the busy turn's end", || {
+            rig.host.active_turns_snapshot().is_empty()
+        });
+        assert!(rec.texts()[0].contains("I'll keep trying."), "{refused}");
+        for _ in 0..10 {
+            clock.advance(60 * SEC);
+            assert_eq!(rig.host.poll_outage_replays(), 0, "the side turn is on it");
+        }
+
+        if refused {
+            let error = RpcError::new(code::TERMINAL, "nothing was sent");
+            *rec.refusal.lock().unwrap() = Some(error);
+        }
+        beside.release();
+        assert!(rig.host.wait_idle(T));
+        *rec.refusal.lock().unwrap() = None;
+        for _ in 0..60 {
+            clock.advance(60 * SEC);
+            rig.host.poll_outage_replays();
+            assert!(rig.host.wait_idle(T));
+        }
+        assert_eq!(tries.lock().unwrap().len(), 1, "refused: {refused}");
+        // The recorder keeps the one it refused too.
+        let answers: &[&str] = match refused {
+            true => &["At two.", "Two o'clock."],
+            false => &["At two."],
+        };
+        assert_eq!(rec.texts()[1..], *answers, "refused: {refused}");
+        client.shutdown();
+    }
+}
+
+/// The side answer may be in the chat though nothing confirmed it. The chat's own turn failed and
+/// so did its recovery, so the next try has to hear of it, or it says the same again.
+#[test]
+fn a_later_try_is_told_of_a_side_answer_that_may_have_arrived() {
+    let (gate, tries) = (Arc::new(Gate::default()), Arc::new(Mutex::new(Vec::new())));
+    let (busy, tried) = (gate.clone(), tries.clone());
+    let chat = Chat::new(typing(), false, move |req, _| {
+        if req.text.contains("[harness: owed]") {
+            tried.lock().unwrap().push(req.text.clone());
+            return TurnReply::Silent;
+        }
+        if !req.clean_context {
+            busy.pass();
+        }
+        broke()
+    });
+    let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
+    *chat.rec.refusal.lock().unwrap() = Some(lost);
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(30);
+    wait_for("the side turn's end", || {
+        ended(&chat.rig) == ["not delivered"]
+    });
+    *chat.rec.refusal.lock().unwrap() = None;
+    gate.release();
+    assert!(chat.rig.host.wait_idle(T));
+    for _ in 0..5 {
+        chat.pass(60);
+        chat.rig.host.poll_outage_replays();
+        assert!(chat.rig.host.wait_idle(T));
+    }
+    let tries = tries.lock().unwrap().clone();
+    assert_eq!(tries.len(), 1, "it chose to leave it there");
+    let told = "Your side turn wrote to them about it: \"side: 1\" (it may not have arrived; \
+                if it still matters and you can't tell, say it again)";
+    assert!(tries[0].contains(told), "{}", tries[0]);
+    chat.end(&gate);
+}
+
+/// An iMessage nobody confirmed is never said again on a guess, whoever wrote it.
+#[test]
+fn a_later_try_leaves_an_unconfirmed_side_imessage_alone() {
+    let (gate, tries) = (Arc::new(Gate::default()), Arc::new(Mutex::new(Vec::new())));
+    let (busy, tried) = (gate.clone(), tries.clone());
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id.ends_with("#side") {
+            return TurnReply::Text("At two.".into());
+        }
+        if req.text.contains("[harness: owed]") {
+            tried.lock().unwrap().push(req.text.clone());
+            return TurnReply::Silent;
+        }
+        if !req.clean_context {
+            busy.pass();
+        }
+        broke()
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |c| {
+        c.settle_ms = 0;
+        c.outage_replay.tick = None;
+        c.senses.push(SenseBinding::new(
+            "imessage",
+            "tok-imessage",
+            vec![TransportBinding {
+                transport: "imessage".into(),
+                trust_ceiling: Trust::Family,
+            }],
+            true,
+        ));
+    });
+    let (client, rec) = connect(&rig.host, "imessage", "tok-imessage", typing());
+    assert!(client.wait_connected(T));
+    let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
+    *rec.refusal.lock().unwrap() = Some(lost);
+    let said = inbound("imessage", "c1", "dana-ext", "k1", "what time's the van?");
+    client.send_inbound(&said).unwrap();
+    gate.wait_reached(1);
+    clock.advance(30 * SEC);
+    wait_for("the side turn's end", || ended(&rig) == ["not delivered"]);
+    *rec.refusal.lock().unwrap() = None;
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    for _ in 0..5 {
+        clock.advance(60 * SEC);
+        rig.host.poll_outage_replays();
+        assert!(rig.host.wait_idle(T));
+    }
+    let tries = tries.lock().unwrap().clone();
+    assert_eq!(tries.len(), 1);
+    for told in [
+        "\"At two.\" (it may not have arrived; delivery unconfirmed)",
+        "If you cannot tell whether it arrived, leave it alone.",
+        "Reply NO_REPLY unless you know a question still needs an answer.",
+        "A promise isn't an answer",
+    ] {
+        assert!(tries[0].contains(told), "{told}: {}", tries[0]);
+    }
+    client.shutdown();
 }

@@ -5,7 +5,7 @@
 
 use crate::common::*;
 use ouro_arc::TurnStatus;
-use ouro_core::exec::{CancelToken, Trust};
+use ouro_core::exec::{CancelToken, ManualClock, Trust};
 use ouro_core::policy::MemoryApprovalStore;
 use ouro_core::telemetry::{MemorySink, TelemetryEvent};
 use ouro_core::{
@@ -20,7 +20,7 @@ use ouro_sense_host::runner::{
 use ouro_sense_host::steer::{self, ActiveTurn, QUEUE_MODE, STEER_MODE, SteerError, SteerReceipt};
 use ouro_sense_sdk::*;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvError, TryRecvError};
 use std::sync::{Arc, Mutex};
 
@@ -1957,5 +1957,73 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     assert_eq!(told.recv(), Err(RecvError), "all told");
     gate.release();
     assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
+/// Somebody talking over the turn that would have answered didn't make the agent choose silence,
+/// so what it owes is tried again: after a recovery talked over, and after a later try.
+#[test]
+fn an_owed_message_is_tried_again_after_somebody_talks_over_its_answer() {
+    let gate = Arc::new(Gate::default());
+    let answering = gate.clone();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    let runner = FnRunner::new(move |req, _| {
+        if req.clean_context || req.text.contains("[harness: owed]") {
+            counted.fetch_add(1, Ordering::SeqCst);
+            answering.pass();
+            return TurnReply::Silent;
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: "HTTP 400".into(),
+        }
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner.clone(), |c| {
+        c.settle_ms = 0;
+        c.outage_replay.tick = None;
+    });
+    let caps = Capabilities {
+        streaming_edits: true,
+        actions: vec!["response.cancel".into()],
+        ..Capabilities::default()
+    };
+    let (client, _rec) = connect(&rig.host, "voice", "tok-voice", caps);
+    assert!(client.wait_connected(T));
+    let said = inbound("phone", "call-1", "+15550100", "v1", "book a table");
+    client.send_inbound(&said).unwrap();
+    let later = |minutes: u64| {
+        for _ in 0..minutes {
+            clock.advance(60_000);
+            rig.host.poll_outage_replays();
+        }
+    };
+    // The recovery, then two more tries.
+    for talked_over in 1..=3 {
+        gate.wait_reached(talked_over);
+        // It had told them it was on it when somebody spoke, and that isn't an answer.
+        runner.wrote.store(true, Ordering::SeqCst);
+        client
+            .send_barge_in(&BargeIn {
+                transport: "phone".into(),
+                call_id: "call-1".into(),
+            })
+            .unwrap();
+        wait_for("barge-in handled", || {
+            host_events(&rig, "turn_barged_in").len() == talked_over
+        });
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+        later(3);
+    }
+    // Left to finish, it chooses silence, and that ends the tries.
+    gate.wait_reached(4);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    later(30);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
     client.shutdown();
 }

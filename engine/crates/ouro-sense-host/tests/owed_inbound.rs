@@ -5,6 +5,8 @@
 //!   owed message, with the earlier ones as context;
 //! - a recovery turn quotes the chat's other owed messages and answers by default;
 //! - any later turn in the chat is shown them first;
+//! - a message that was given up is tried again by itself, ever more rarely, until it is answered
+//!   or the agent leaves it;
 //! - the owner's turns are told of a chat that has owed for more than ten minutes.
 //!
 //! The first test has a group whose stored history makes every turn fail from 15:00, a fix installed
@@ -222,7 +224,7 @@ fn a_group_left_unanswered_answers_itself_once_the_fix_is_installed() {
     assert!(sent_to(&rec, GROUP).is_empty(), "nothing reached the group");
     assert_eq!(owed(&d), [(GROUP.to_string(), 2)], "both messages are owed");
 
-    // A restart on the same build tries nothing again: it would only fail the same way.
+    // An hour later the same build has tried again, and it failed the same way.
     let dir = stop(d, client);
     let (runner, _) = poisoned_build();
     let d = start(Some(dir), "v1+broken", runner, T15 + HOUR);
@@ -571,7 +573,7 @@ fn a_pause_during_the_write_before_an_owed_turn_holds_it_through_a_restart_until
 }
 
 #[test]
-fn an_owed_turn_that_fails_again_gets_a_recovery_turn_and_waits_for_the_next_build() {
+fn an_owed_turn_that_fails_again_gets_a_recovery_turn() {
     let (runner, _) = poisoned_build();
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
@@ -660,7 +662,7 @@ fn the_owner_is_oriented_about_a_chat_owed_for_more_than_ten_minutes() {
     assert_eq!(
         note,
         "owed answers (chats whose turns failed or whose replies may not have arrived; the host \
-         replays them when a new build starts, or you can answer them yourself):\n- \"Book \
+         keeps trying them, or you can answer them yourself):\n- \"Book \
          club\" (chat-dm): 1 unanswered message(s), the oldest 2 h ago; last error: turn failed: provider refused the request: [stored history item 41] \
          HTTP 400: messages.41.content.0: text content blocks must be non-empty"
     );
@@ -740,7 +742,7 @@ fn a_replay_its_sense_left_for_an_hour_in_an_outage_is_answered_when_it_returns(
 }
 
 #[test]
-fn a_replay_too_old_to_go_on_with_is_tried_again_only_if_it_was_cut_off() {
+fn a_replay_too_old_to_go_on_with_is_tried_again_whether_it_failed_or_was_cut_off() {
     for failed in [None, Some("could not save the history")] {
         let down = Arc::new(Mutex::new(true));
         let d2 = down.clone();
@@ -779,14 +781,13 @@ fn a_replay_too_old_to_go_on_with_is_tried_again_only_if_it_was_cut_off() {
         *down.lock().unwrap() = false;
         let (client, rec) = connected(&d);
         assert!(d.rig.host.wait_idle(T));
-        let answers = sent_to(&rec, GROUP).len();
-        assert_eq!(answers, usize::from(failed.is_none()), "{failed:?}");
+        assert_eq!(sent_to(&rec, GROUP).len(), 1, "{failed:?}");
         stop(d, client);
     }
 }
 
 #[test]
-fn a_replay_that_fails_for_good_after_an_outage_is_not_tried_again() {
+fn a_replay_that_fails_for_good_after_an_outage_is_not_tried_again_at_once() {
     let down = Arc::new(Mutex::new(true));
     let d2 = down.clone();
     let (runner, seen) = model(move |_| {
@@ -814,12 +815,12 @@ fn a_replay_that_fails_for_good_after_an_outage_is_not_tried_again() {
     }
     assert!(calls[1] > calls[0], "tried once the outage was over");
     assert_eq!(calls[1..], [calls[1]; 3], "and not again");
-    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "for the next build");
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "for the next try");
     stop(d, client);
 }
 
 #[test]
-fn a_replay_that_crashes_after_an_outage_is_not_tried_again() {
+fn a_replay_that_crashes_after_an_outage_is_not_tried_again_at_once() {
     let down = Arc::new(Mutex::new(true));
     let d2 = down.clone();
     let (runner, seen) = model(move |_| {
@@ -848,7 +849,7 @@ fn a_replay_that_crashes_after_an_outage_is_not_tried_again() {
     client.shutdown();
     let (client, _) = connected(&d);
     assert!(d.rig.host.wait_idle(T));
-    assert_eq!(owed_turns(&seen).len(), 2, "left for the next build");
+    assert_eq!(owed_turns(&seen).len(), 2, "left for the next try");
     stop(d, client);
 }
 
@@ -907,7 +908,7 @@ fn a_replay_whose_sense_left_before_it_started_is_answered_when_it_returns() {
 }
 
 #[test]
-fn a_reconnect_on_the_build_a_turn_failed_on_does_not_retry_it() {
+fn a_reconnect_right_after_a_turn_failed_does_not_retry_it() {
     let (runner, seen) = poisoned_build();
     let d = start(None, "v1", runner, T15);
     let (client, _) = connected(&d);
@@ -920,7 +921,7 @@ fn a_reconnect_on_the_build_a_turn_failed_on_does_not_retry_it() {
     assert_eq!(
         owed(&d),
         [(GROUP.to_string(), 1)],
-        "still owed, for the next build"
+        "still owed, for the next try"
     );
     stop(d, client);
 }
@@ -988,4 +989,570 @@ fn resting_on_a_reply_that_may_have_arrived_settles_it_for_every_build() {
         assert!(owed(&d).is_empty(), "on {build}");
         dir = stop(d, client);
     }
+}
+
+/// Moves the clock on by `ms` and has the host look for what is due, as its own thread does.
+fn later(d: &Daemon, ms: u64) -> usize {
+    d.clock.advance(ms);
+    let queued = d.rig.host.poll_outage_replays();
+    assert!(d.rig.host.wait_idle(T));
+    queued
+}
+
+/// Every step the host takes on its own over `ms`, a minute at a time.
+fn over(d: &Daemon, ms: u64) -> usize {
+    (0..ms / MINUTE).map(|_| later(d, MINUTE)).sum()
+}
+
+const MINUTE: u64 = 60_000;
+
+/// What stops a turn on an overloaded machine: it is given up as dead, and may be tried again.
+fn stood_still() -> TurnReply {
+    TurnReply::Failed {
+        retryable: true,
+        outage: false,
+        detail: "the turn stood still for 180 seconds".into(),
+    }
+}
+
+/// A model that is stuck until `well` is set, and what it was asked.
+fn stuck_until(well: &Arc<Mutex<bool>>, answer: &'static str) -> (Arc<FnRunner>, Seen) {
+    let well = well.clone();
+    model(move |req| {
+        if !req.session_id.contains(GROUP) {
+            TurnReply::Text("ok".into())
+        } else if *well.lock().unwrap() {
+            TurnReply::Text(answer.into())
+        } else {
+            stood_still()
+        }
+    })
+}
+
+/// Three tries and a recovery turn all fail on a slow machine. Nobody writes again, nothing
+/// reconnects and no new build comes, and the message is answered once the machine is well.
+#[test]
+fn a_message_given_up_is_answered_with_no_new_message_reconnect_or_build() {
+    let well = Arc::new(Mutex::new(false));
+    let (runner, _) = stuck_until(&well, "Yes, Thursday works.");
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    over(&d, 10 * MINUTE);
+    assert!(sent_to(&rec, GROUP).is_empty());
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up, and owed");
+
+    *well.lock().unwrap() = true;
+    over(&d, 10 * MINUTE);
+    assert_eq!(sent_to(&rec, GROUP), ["Yes, Thursday works."]);
+    assert!(owed(&d).is_empty());
+    assert_eq!(over(&d, 3 * HOUR), 0, "answered once");
+    assert_eq!(sent_to(&rec, GROUP).len(), 1);
+    stop(d, client);
+}
+
+/// The tries go on for as long as it takes, thin out, and are told of once.
+#[test]
+fn tries_thin_out_and_the_owner_hears_of_the_failure_once() {
+    let well = Arc::new(Mutex::new(false));
+    let (runner, _) = stuck_until(&well, "Here at last.");
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    let hello = inbound("chat-dm", OWNER_CHAT, "alice-ext", "o1", "hi");
+    send(&d, &client, &hello);
+    send(&d, &client, &in_group("e1", "juno-ext", "Are you ok?"));
+
+    let first_hour = over(&d, HOUR);
+    assert!((5..=20).contains(&first_hour), "{first_hour} in an hour");
+    let next_five = over(&d, 5 * HOUR);
+    assert!((5..=10).contains(&next_five), "{next_five} in five hours");
+    let next_day = over(&d, 24 * HOUR);
+    assert!((22..=25).contains(&next_day), "{next_day} in a day");
+    let told = sent_to(&rec, OWNER_CHAT);
+    assert_eq!(told.len(), 2, "its answer, and one notice: {told:?}");
+    assert!(told[1].contains("I'll keep trying."), "{}", told[1]);
+    assert!(sent_to(&rec, GROUP).is_empty());
+
+    *well.lock().unwrap() = true;
+    over(&d, 2 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP), ["Here at last."]);
+    stop(d, client);
+}
+
+/// A restart on the same build keeps the message and when it was last tried.
+#[test]
+fn a_restart_neither_forgets_a_given_up_message_nor_tries_it_at_once() {
+    let well = Arc::new(Mutex::new(false));
+    let (runner, _) = stuck_until(&well, "unused");
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    over(&d, 40 * MINUTE);
+    let mut now = d.clock.now_ms();
+    let mut dir = stop(d, client);
+    for _ in 0..3 {
+        let (runner, seen) = stuck_until(&well, "unused");
+        let d = start(Some(dir), "v1", runner, now);
+        let (client, _) = connected(&d);
+        assert!(d.rig.host.wait_idle(T));
+        let calls = seen.lock().unwrap().len();
+        assert!(
+            calls <= 2,
+            "a restart is no reason for more than a due try: {calls}"
+        );
+        now = d.clock.now_ms();
+        dir = stop(d, client);
+    }
+
+    *well.lock().unwrap() = true;
+    let (runner, _) = stuck_until(&well, "Yes, Thursday works.");
+    let d = start(Some(dir), "v1", runner, now);
+    let (client, rec) = connected(&d);
+    over(&d, HOUR);
+    assert_eq!(sent_to(&rec, GROUP), ["Yes, Thursday works."]);
+    stop(d, client);
+}
+
+#[test]
+fn an_agent_that_leaves_a_given_up_message_is_not_asked_again() {
+    for recovering in [true, false] {
+        let failing = Arc::new(Mutex::new(true));
+        let f2 = failing.clone();
+        let (runner, seen) = model(move |req| {
+            if *f2.lock().unwrap() && !(recovering && req.clean_context) {
+                stood_still()
+            } else {
+                TurnReply::Silent
+            }
+        });
+        let d = start(None, "v1", runner, T15);
+        let (client, rec) = connected(&d);
+        send(&d, &client, &in_group("e1", "juno-ext", "ok, night!"));
+        over(&d, 5 * MINUTE);
+        *failing.lock().unwrap() = false;
+        over(&d, HOUR);
+        let calls = seen.lock().unwrap().len();
+        let asked = owed_turns(&seen).len();
+        assert_eq!(asked > 0, !recovering, "asked in {asked} tries");
+        assert_eq!(over(&d, 24 * HOUR), 0, "recovering: {recovering}");
+        assert_eq!(seen.lock().unwrap().len(), calls);
+        assert!(sent_to(&rec, GROUP).is_empty());
+        stop(d, client);
+    }
+}
+
+/// A message that crashes every turn that reads it is tried no faster, and one written after it is
+/// answered at once.
+#[test]
+fn a_message_that_always_crashes_its_turn_neither_loops_nor_holds_up_the_next() {
+    let (runner, seen) = model(|req| {
+        assert!(!req.text.contains("BOOM") || req.text.contains("Dinner?"));
+        TurnReply::Text("Seven.".into())
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "BOOM"));
+    over(&d, HOUR);
+    let crashes = seen.lock().unwrap().len();
+    assert!((5..=20).contains(&crashes), "{crashes} in an hour");
+
+    send(&d, &client, &in_group("e2", "juno-ext", "Dinner?"));
+    assert_eq!(sent_to(&rec, GROUP), ["Seven."]);
+    assert_eq!(over(&d, 3 * HOUR), 0, "that turn was shown both");
+    stop(d, client);
+}
+
+/// The model stays out past every try. No reconnect comes, and the message is answered.
+#[test]
+fn a_message_given_up_in_an_outage_is_answered_while_its_sense_stays_connected() {
+    let down = Arc::new(Mutex::new(true));
+    let d2 = down.clone();
+    let (runner, _) = model(move |_| match *d2.lock().unwrap() {
+        true => unreachable_model(),
+        false => TurnReply::Text("Back now: yes.".into()),
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Coming tonight?"));
+    over(&d, HOUR);
+    assert!(sent_to(&rec, GROUP).is_empty());
+    *down.lock().unwrap() = false;
+    over(&d, HOUR);
+    assert_eq!(sent_to(&rec, GROUP), ["Back now: yes."]);
+    assert_eq!(over(&d, 3 * HOUR), 0, "answered once");
+    stop(d, client);
+}
+
+/// What the agent sent the chat meanwhile, from a side turn or another session, is shown to the
+/// next try, which can leave it there.
+#[test]
+fn a_try_after_the_agent_wrote_there_is_shown_what_it_said() {
+    let well = Arc::new(Mutex::new(false));
+    let w2 = well.clone();
+    let (runner, seen) = model(move |_| match *w2.lock().unwrap() {
+        true => TurnReply::Silent,
+        false => stood_still(),
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    over(&d, 5 * MINUTE);
+    d.rig
+        .host
+        .send_proactive("chat", GROUP, "Thursday works.", "p1")
+        .unwrap();
+    *well.lock().unwrap() = true;
+    over(&d, HOUR);
+    let turns = owed_turns(&seen);
+    let last = turns.last().unwrap();
+    assert!(last.contains("Trying before didn't work"), "{last}");
+    assert!(last.contains("Thursday works."), "{last}");
+    assert_eq!(over(&d, 3 * HOUR), 0, "left there");
+    assert_eq!(sent_to(&rec, GROUP), ["Thursday works."]);
+    stop(d, client);
+}
+
+/// An outage stops the first try, the second answers with `send_message` and is then cut off too.
+/// The message has its answer, so nothing asks for another.
+#[test]
+fn a_message_answered_by_a_try_that_then_failed_is_not_tried_again() {
+    let (runner, seen) = model(|req| match req.session_id.contains(GROUP) {
+        true => unreachable_model(),
+        false => TurnReply::Text("ok".into()),
+    });
+    let wrote = runner.clone();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(
+        &d,
+        &client,
+        &inbound("chat-dm", OWNER_CHAT, "alice-ext", "o1", "hi"),
+    );
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    wrote.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+    over(&d, 2 * HOUR);
+    assert!(owed_turns(&seen).is_empty(), "{:?}", owed_turns(&seen));
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The daemon restarts during a pause, and the pause ends without the host being told.
+#[test]
+fn a_given_up_message_is_tried_after_a_pause_however_the_pause_ends() {
+    let (runner, _) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    d.rig.store.set_flag("paused", true, T15 + 1).unwrap();
+    let dir = stop(d, client);
+
+    let (runner, _) = fixed_build();
+    let d = start(Some(dir), "v1", runner, T15 + HOUR);
+    let (client, rec) = connected(&d);
+    assert_eq!(over(&d, HOUR), 0, "paused");
+    let now = d.clock.now_ms();
+    d.rig.store.set_flag("paused", false, now).unwrap();
+    over(&d, 5 * MINUTE);
+    assert_eq!(sent_to(&rec, GROUP).len(), 1);
+    stop(d, client);
+}
+
+/// A try that something left unfinished, with nothing to go on with it, is taken up again.
+#[test]
+fn a_try_left_unfinished_while_the_sense_stays_connected_is_taken_up_again() {
+    let well = Arc::new(Mutex::new(false));
+    let (runner, _) = stuck_until(&well, "Yes, Thursday works.");
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    over(&d, 10 * MINUTE);
+    let chats = d.rig.store.owed_inbound(0).unwrap();
+    let key = format!("owed:v1:{}", chats[0].newest().unwrap().inbound_key);
+    let store = &d.rig.store;
+    store
+        .reopen_failed(&key, 3, d.clock.now_ms())
+        .unwrap()
+        .unwrap();
+    *well.lock().unwrap() = true;
+    over(&d, HOUR);
+    assert_eq!(sent_to(&rec, GROUP), ["Yes, Thursday works."]);
+    stop(d, client);
+}
+
+/// A try waits out an outage while a second message fails for good. Each gets its own answer, once.
+#[test]
+fn a_waiting_try_answers_its_own_message_and_not_one_that_failed_since() {
+    let (runner, _) = poisoned_build();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    let dir = stop(d, client);
+    // A new build tries at once and meets an outage, so its try waits for the next.
+    let phase = Arc::new(Mutex::new("out"));
+    let p2 = phase.clone();
+    let (runner, seen) = model(move |req| match *p2.lock().unwrap() {
+        "out" => unreachable_model(),
+        "well" => TurnReply::Text(match req.text.contains("Friday") {
+            true => "Friday too.".into(),
+            false => "Thursday works.".into(),
+        }),
+        _ => TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        },
+    });
+    let d = start(Some(dir), "v2", runner, T15 + HOUR);
+    let (client, rec) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(owed_turns(&seen).len(), 1);
+    *phase.lock().unwrap() = "poisoned";
+    send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+    *phase.lock().unwrap() = "well";
+    assert_eq!(later(&d, 20_000), 1, "the first message's try is due first");
+    assert_eq!(sent_to(&rec, GROUP), ["Thursday works."]);
+    assert_eq!(
+        owed(&d),
+        [(GROUP.to_string(), 1)],
+        "the second is still owed"
+    );
+    over(&d, 3 * HOUR);
+    assert_eq!(sent_to(&rec, GROUP), ["Thursday works.", "Friday too."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The first message is answered while a later one still waits for its next try. When that one is
+/// given up too, it is still owed.
+#[test]
+fn an_answer_leaves_a_later_message_that_was_still_being_tried() {
+    let phase = Arc::new(Mutex::new("stuck"));
+    let p2 = phase.clone();
+    let (runner, _) = model(move |req| match *p2.lock().unwrap() {
+        "well" => TurnReply::Text("Friday too.".into()),
+        // The second message's own turn meets an outage; the first one's try gets through.
+        "mixed" if req.text.starts_with("[harness: owed] These") => {
+            TurnReply::Text("Thursday works.".into())
+        }
+        "mixed" | "out" => unreachable_model(),
+        _ => TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        },
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.outage_replay.backoff_ms = vec![5 * MINUTE];
+    });
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    *phase.lock().unwrap() = "out";
+    send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+    *phase.lock().unwrap() = "mixed";
+    assert_eq!(later(&d, MINUTE), 1, "the first message's try");
+    assert_eq!(sent_to(&rec, GROUP), ["Thursday works."]);
+    *phase.lock().unwrap() = "out";
+    over(&d, 20 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up, and owed");
+    *phase.lock().unwrap() = "well";
+    over(&d, HOUR);
+    assert_eq!(sent_to(&rec, GROUP), ["Thursday works.", "Friday too."]);
+    stop(d, client);
+}
+
+/// The agent leaves the newest message. An older one that is given up after that is still tried.
+#[test]
+fn a_message_the_agent_left_does_not_hold_back_an_older_one() {
+    let phase = Arc::new(Mutex::new("out"));
+    let p2 = phase.clone();
+    let (runner, seen) = model(move |req| match *p2.lock().unwrap() {
+        "well" => TurnReply::Text("Yes, Thursday works.".into()),
+        "left" if req.clean_context => TurnReply::Silent,
+        "left" => TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        },
+        _ => unreachable_model(),
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.outage_replay.backoff_ms = vec![5 * MINUTE];
+    });
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    *phase.lock().unwrap() = "left";
+    send(&d, &client, &in_group("e2", "juno-ext", "ok, night!"));
+    *phase.lock().unwrap() = "out";
+    over(&d, 20 * MINUTE);
+    *phase.lock().unwrap() = "well";
+    over(&d, HOUR);
+    assert_eq!(sent_to(&rec, GROUP), ["Yes, Thursday works."]);
+    // Not the first message's own next tries, which are shown the second one before it.
+    let mut turns = owed_turns(&seen);
+    turns.retain(|turn| turn.starts_with("[harness: owed] These"));
+    assert!(!turns.is_empty());
+    assert!(turns.iter().all(|t| !t.contains("night!")), "{turns:?}");
+    stop(d, client);
+}
+
+/// The model refuses a later message. That is no answer to the one before it.
+#[test]
+fn a_refusal_of_a_later_message_leaves_the_owed_one_owed() {
+    let well = Arc::new(Mutex::new(false));
+    let w2 = well.clone();
+    let (runner, _) = model(move |req| {
+        if req.text.contains("Something else") {
+            TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent: false,
+            }
+        } else if *w2.lock().unwrap() {
+            TurnReply::Text("Yes, Thursday works.".into())
+        } else {
+            stood_still()
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    over(&d, 5 * MINUTE);
+    send(&d, &client, &in_group("e2", "juno-ext", "Something else"));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    *well.lock().unwrap() = true;
+    over(&d, HOUR);
+    let sent = sent_to(&rec, GROUP);
+    assert_eq!(sent.last().unwrap(), "Yes, Thursday works.", "{sent:?}");
+    stop(d, client);
+}
+
+/// A try answers with `send_message` and then crashes. What it was shown has its answer.
+#[test]
+fn a_message_answered_by_a_try_that_then_crashed_is_not_tried_again() {
+    let (runner, seen) = model(|req| match req.text.contains("[harness: owed]") {
+        true => panic!("it crashes"),
+        false => stood_still(),
+    });
+    let wrote = runner.clone();
+    let d = start(None, "v1", runner, T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    *wrote.wrote_as.lock().unwrap() = Some("owed:v1:chat:chat-dm:e1".into());
+    wrote.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+    over(&d, 5 * HOUR);
+    let tries = owed_turns(&seen).len();
+    assert!((1..=3).contains(&tries), "{tries}");
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// The first try says "on it" and meets an outage. A second message fails for good before the next
+/// try, which is shown it and fails too, or ends with nothing to add. "On it" was no answer to the
+/// second one, so it stays owed.
+#[test]
+fn what_an_earlier_try_said_does_not_settle_a_later_message() {
+    for ends in ["fails", "adds nothing"] {
+        let phase = Arc::new(Mutex::new("out"));
+        let p2 = phase.clone();
+        let (runner, _) = model(move |_| match *p2.lock().unwrap() {
+            "out" => unreachable_model(),
+            "well" => TurnReply::Text("Yes to both.".into()),
+            "adds nothing" => TurnReply::Sent,
+            _ => TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: POISONED.into(),
+            },
+        });
+        let wrote = runner.clone();
+        let d = start(None, "v1", runner, T15);
+        let (client, rec) = connected(&d);
+        send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+        *wrote.wrote_as.lock().unwrap() = Some("chat:chat-dm:e1".into());
+        wrote.wrote.store(true, std::sync::atomic::Ordering::SeqCst);
+        *phase.lock().unwrap() = "poisoned";
+        send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+        *phase.lock().unwrap() = ends;
+        assert_eq!(later(&d, 20_000), 1, "the first message's next try");
+        assert_eq!(
+            owed(&d),
+            [(GROUP.to_string(), 1)],
+            "{ends}: the second is owed"
+        );
+        *phase.lock().unwrap() = "well";
+        over(&d, HOUR);
+        assert_eq!(sent_to(&rec, GROUP), ["Yes to both."], "{ends}");
+        stop(d, client);
+    }
+}
+
+/// Two messages are owed, and the model refuses the try at the newer one. The older one still gets
+/// its own, with no reconnect.
+#[test]
+fn an_older_message_is_tried_after_the_try_at_a_newer_one_is_refused() {
+    let well = Arc::new(Mutex::new(false));
+    let w2 = well.clone();
+    let (runner, _) = model(move |req| {
+        if !*w2.lock().unwrap() {
+            stood_still()
+        } else if req.text.contains("Friday") {
+            TurnReply::Refused {
+                reason: "safety".into(),
+                already_sent: false,
+            }
+        } else {
+            TurnReply::Text("Thursday works.".into())
+        }
+    });
+    let d = start(None, "v1", runner, T15);
+    let (client, rec) = connected(&d);
+    send(&d, &client, &in_group("e1", "juno-ext", "Thursday?"));
+    send(&d, &client, &in_group("e2", "juno-ext", "And Friday?"));
+    over(&d, 5 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 2)]);
+    *well.lock().unwrap() = true;
+    over(&d, HOUR);
+    let sent = sent_to(&rec, GROUP);
+    assert_eq!(sent.last().unwrap(), "Thursday works.", "{sent:?}");
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// Somebody let in only because the sense knows them. The check of who they are can't tell on a
+/// later try, whatever the reason. They are still tried again, and answered.
+fn answered_after_a_check_that_failed_with(why: i64) {
+    let well = Arc::new(Mutex::new(false));
+    let (runner, _) = stuck_until(&well, "Yes, Thursday works.");
+    // The sense holds the check's deadline against the real time.
+    let now = ouro_core::exec::SystemClock.now_ms();
+    let d = start(None, "v1", runner, now);
+    let mut caps = text_caps();
+    caps.actions = vec![ActionName::PersonVouch.as_str().into()];
+    let (client, rec) = connect(&d.rig.host, "chat", "tok-chat", caps);
+    assert!(client.wait_connected(T));
+    *rec.action_result.lock().unwrap() = Some(json!({"known": true}));
+    send(&d, &client, &in_group("e1", "colleague-ext", "Thursday?"));
+    // Given up, and the first round of tries too.
+    over(&d, 10 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    *rec.action_error.lock().unwrap() = Some(RpcError::new(why, "couldn't tell"));
+    let checks = rec.executed.lock().unwrap().len();
+    over(&d, 10 * MINUTE);
+    assert!(rec.executed.lock().unwrap().len() > checks, "it was tried");
+    *rec.action_error.lock().unwrap() = None;
+    *well.lock().unwrap() = true;
+    over(&d, HOUR);
+    assert_eq!(sent_to(&rec, GROUP), ["Yes, Thursday works."]);
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
+fn a_check_of_who_wrote_that_failed_in_passing_does_not_end_the_tries() {
+    answered_after_a_check_that_failed_with(code::RETRYABLE);
+}
+
+/// As when the machine slept through the check's deadline.
+#[test]
+fn a_check_of_who_wrote_that_failed_for_good_does_not_end_the_tries() {
+    answered_after_a_check_that_failed_with(code::TERMINAL);
 }

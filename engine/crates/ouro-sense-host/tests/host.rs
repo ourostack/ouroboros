@@ -592,6 +592,39 @@ fn a_refusal_after_approval_names_the_original_sender_even_across_restart() {
     client.shutdown();
 }
 
+/// After an approval, what the turn sends is kept under the turn that asked. A failure after that
+/// finds it there, so nobody is told that there was no answer, and none is owed.
+#[test]
+fn a_turn_that_wrote_after_an_approval_and_then_failed_is_not_owed() {
+    let failed = || TurnReply::Failed {
+        retryable: false,
+        outage: false,
+        detail: "HTTP 400".into(),
+    };
+    let mut runner = approval_runner();
+    let r = Arc::get_mut(&mut runner).unwrap();
+    let asks = std::mem::replace(&mut r.run, Box::new(|_, _| TurnReply::Silent));
+    r.run = Box::new(move |req, on_delta| match req.clean_context {
+        true => failed(),
+        false => asks(req, on_delta),
+    });
+    r.resume = Box::new(move |_| failed());
+    *r.wrote_as.get_mut().unwrap() = Some("chat:chat-dm:asks".into());
+    let rig = rig_with(runner.clone(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    client.send_inbound(&dm("asks", "deploy it")).unwrap();
+    wait_for("card", || rec.texts().len() == 1);
+    assert!(rig.host.wait_idle(T));
+    runner.wrote.store(true, Ordering::SeqCst);
+    client.send_inbound(&dm("approval", "1")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let owed = rig.store.owed_inbound(0).unwrap();
+    assert!(owed.is_empty(), "{owed:?}");
+    let told = rec.texts().iter().any(|text| text.contains("answer"));
+    assert!(!told, "{:?}", rec.texts());
+    client.shutdown();
+}
+
 #[test]
 fn low_trust_cannot_approve() {
     let rig = rig_with(approval_runner(), |_| {});
