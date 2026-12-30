@@ -1199,7 +1199,10 @@ fn manual_heartbeat(low_disk: bool) {
     let request = inner.next().expect("the manual heartbeat ran");
     assert!(inner.next().is_none(), "expected one heartbeat step");
     assert!(
-        request.tools.iter().any(|t| t.name == ouro_core::turn::QUIET_MODEL_TOOL)
+        request
+            .tools
+            .iter()
+            .any(|t| t.name == ouro_core::turn::QUIET_MODEL_TOOL)
     );
     let context = request.messages.iter().find_map(turn_context_of).unwrap();
     if low_disk {

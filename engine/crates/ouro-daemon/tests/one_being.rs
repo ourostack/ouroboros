@@ -2662,7 +2662,10 @@ fn refusal_notices_keep_the_senders_trust_and_never_take_their_words() {
         let context = turn_context(&seen[0]);
         assert!(context.contains(&format!("trust: {trust:?}")), "{context}");
         assert!(
-            seen[0].tools.iter().all(|tool| tool.name == ouro_core::turn::QUIET_MODEL_TOOL)
+            seen[0]
+                .tools
+                .iter()
+                .all(|tool| tool.name == ouro_core::turn::QUIET_MODEL_TOOL)
         );
         let sent = serde_json::to_string(&seen[0]).unwrap();
         for private in ["PRIVATE_BODY", "PRIVATE_KEY", "UNBOUND_NAME"] {
