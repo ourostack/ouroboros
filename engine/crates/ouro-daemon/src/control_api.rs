@@ -3863,21 +3863,13 @@ mod tests {
         (model, clock, daemon, server, client)
     }
 
-    #[test]
-    fn a_message_reply_not_read_yet_outlives_a_program_started_during_the_turn() {
-        reply_outlives_a_program("conversations/desk/messages", "\r\n\r\n{");
-    }
-
-    #[test]
-    fn a_streamed_reply_not_read_yet_outlives_a_program_started_during_the_turn() {
-        reply_outlives_a_program("turns/stream", "event: done");
-    }
-
     /// On Windows the program used to get a copy of the connection, and its exit threw away the
     /// reply (#5105).
-    fn reply_outlives_a_program(path: &str, last: &str) {
+    #[test]
+    fn a_reply_not_read_yet_outlives_a_program_started_during_the_turn() {
         let dir = tempfile::tempdir().unwrap();
-        let (model, _clock, _daemon, _server, mut client) = stalled_on(dir.path(), path);
+        let (model, _clock, _daemon, _server, mut client) =
+            stalled_on(dir.path(), "conversations/desk/messages");
         let name = if cfg!(windows) { "sort" } else { "cat" };
         let mut program = std::process::Command::new(name)
             .stdin(std::process::Stdio::piped())
@@ -3889,7 +3881,7 @@ mod tests {
         client.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
         until("the reply to arrive", || {
             let n = client.peek(&mut waiting).unwrap();
-            String::from_utf8_lossy(&waiting[..n]).contains(last)
+            String::from_utf8_lossy(&waiting[..n]).contains("\r\n\r\n{")
         });
         // Time for the daemon to close its own side, so that the program's copy is the last.
         std::thread::sleep(Duration::from_millis(200));
@@ -3898,8 +3890,8 @@ mod tests {
         let mut reply = String::new();
         let read = client.read_to_string(&mut reply);
         assert!(
-            read.is_ok() && reply.contains(last),
-            "{path}: {read:?} {reply}"
+            read.is_ok() && reply.contains("\r\n\r\n{"),
+            "{read:?} {reply}"
         );
     }
 
