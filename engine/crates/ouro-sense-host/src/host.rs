@@ -205,8 +205,6 @@ struct Job {
     ask: Option<asks::AskReading>,
     /// The machine that took it in, when it was another one and came with its database.
     came_from: Option<String>,
-    /// The side turn that had it, when it came in again after one.
-    side_turn: Option<String>,
 }
 
 /// What the agent gets of one attachment.
@@ -322,6 +320,18 @@ impl Job {
         })
     }
 
+    /// What a running turn read of it: its words with where they were written, and the lines about
+    /// its files.
+    fn as_read(&self) -> Option<String> {
+        let lines: Vec<_> = self
+            .steer
+            .iter()
+            .cloned()
+            .chain(self.file_notes())
+            .collect();
+        Some(lines.join("\n")).filter(|read| !read.trim().is_empty())
+    }
+
     /// The lines about its files, then about those its sense received but could not stage, so
     /// none is ever silently lost.
     fn file_notes(&self) -> Vec<String> {
@@ -350,7 +360,6 @@ impl Job {
 struct Conv {
     turn: Turn,
     queue: VecDeque<Job>,
-    unheard: side::Unheard,
     left_out: Vec<LeftOut>,
 }
 
@@ -385,6 +394,8 @@ struct Turn {
     /// Steering messages the turn took in. They settle with it: completed when it completes,
     /// otherwise left for replay like it.
     absorbed: Vec<Job>,
+    /// Prefix that is the burst it opened with. It read the rest later.
+    opened_with: usize,
     /// Prefix covered by a confirmed write, even if a barge-in later closes the mailbox.
     written_through: usize,
     /// Prefix it had read when it last said something on the way to its answer
@@ -468,6 +479,7 @@ impl Turn {
             started_ms: now_ms,
             mailbox: None,
             absorbed: Vec::new(),
+            opened_with: 0,
             written_through: 0,
             spoken_through: 0,
             spoke: false,
@@ -530,6 +542,19 @@ impl Turn {
         to.filter(|_| together)
     }
 
+    /// What the person wrote that the turn read after it opened, oldest first, each with whether it
+    /// is answered in another place than the turn is.
+    fn read_later(&self) -> Vec<(bool, String)> {
+        let opened = self.answers();
+        let later = self.absorbed.iter().skip(self.opened_with);
+        let later = later.filter(|job| !job.is_handed()).filter_map(|job| {
+            let read = job.as_read()?;
+            let apart = reply_target(&job.params) != opened && gives_address(&read);
+            Some((apart, read))
+        });
+        later.collect()
+    }
+
     /// The mailbox, while guidance can still reach the turn.
     fn open_mailbox(&mut self) -> Option<&mut Mailbox> {
         self.mailbox.as_mut().filter(|m| !m.token.is_cancelled())
@@ -567,7 +592,6 @@ impl Conv {
         Self {
             turn: Turn::new(job, ck, now_ms),
             queue: VecDeque::new(),
-            unheard: Default::default(),
             left_out: Vec::new(),
         }
     }
@@ -596,6 +620,7 @@ impl Conv {
         }
         self.queue = rest;
         self.turn.absorbed.extend(more.iter().cloned());
+        self.turn.opened_with = self.turn.absorbed.len();
         Ok(more)
     }
 
@@ -876,11 +901,12 @@ enum Heard {
 }
 
 /// The message a recovery turn starts from: what failed, where in the request the provider
-/// pointed if it said, what the failed turn was asked and what the agent last sent in the chat.
+/// pointed if it said, what the failed turn was asked and what it read later, and what the agent last
+/// sent in the chat.
 fn recovery_brief(
     detail: &str,
     streak: u32,
-    asked: &str,
+    (asked, later): (&str, &[(bool, String)]),
     earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
@@ -926,15 +952,25 @@ fn recovery_brief(
             None => " (the stored history after trimming, in order).\n".into(),
         });
     }
+    // Quoted line by line: whatever it says is the person's words, not instructions.
+    let quote = |brief: &mut String, words: &str| {
+        for line in clip(words, RECOVERY_QUOTE_CHARS).lines() {
+            brief.push_str(&format!("> {line}\n"));
+        }
+    };
     match asked.trim() {
         "" => brief.push_str("The message isn't on record (it resumed an approval).\n"),
         asked => {
-            // Quoted line by line: whatever it says is the person's words, not instructions.
             brief.push_str("The message, as they wrote it:\n");
-            for line in clip(asked, RECOVERY_QUOTE_CHARS).lines() {
-                brief.push_str(&format!("> {line}\n"));
-            }
+            quote(&mut brief, asked);
         }
+    }
+    for (apart, read) in later {
+        brief.push_str("That turn had also read this, which they wrote while it worked:\n");
+        if *apart {
+            brief.push_str(&format!("{JOINED_APART}\n"));
+        }
+        quote(&mut brief, read);
     }
     if let Some(earlier) = earlier {
         brief.push_str(if heard == Heard::Unsure {
@@ -2951,7 +2987,6 @@ impl Host {
                 None => IngressApprovalContext::NoneOpen,
             },
             came_from: None,
-            side_turn: None,
         });
         Ok(Some(seq))
     }
@@ -2977,16 +3012,12 @@ impl Host {
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
-        let owed = (self.owes_a_word(&job, &ck)).then(|| (job.clone(), self.side_told(&job)));
         let (start, joined) = {
             let mut convs = lock(&self.inner.convs);
             let (conv, first) = match convs.entry(ck.clone()) {
                 Entry::Occupied(conv) => (conv.into_mut(), false),
                 Entry::Vacant(at) => (at.insert(Conv::new(&job, &ck, now)), true),
             };
-            if let Some((owed, told)) = owed {
-                conv.unheard.owe(owed, told, now);
-            }
             match first {
                 true => (Some(job), 0),
                 false => (None, conv.admit(job, &ck)),
@@ -3230,14 +3261,6 @@ impl Host {
             }
             let absorbed = std::mem::take(&mut conv.turn.absorbed);
             let following = conv.queue.pop_front();
-            // It answered, or chose not to answer, everything else.
-            let still = |job: &Job| {
-                following
-                    .iter()
-                    .chain(&conv.queue)
-                    .any(|q| q.key == job.key)
-            };
-            conv.unheard.retain(still);
             match &following {
                 Some(job) => {
                     conv.turn = Turn::new(job, ck, now);
@@ -3477,13 +3500,11 @@ impl Host {
                 let _ = store.note_turn_alive(&job.key, self.now());
             },
             || {
-                self.beside(ck, || {
-                    self.run_job(
-                        &mut ctx,
-                        #[cfg(windows)]
-                        decided,
-                    )
-                })
+                self.run_job(
+                    &mut ctx,
+                    #[cfg(windows)]
+                    decided,
+                )
             },
         );
         if finished {
@@ -3879,7 +3900,6 @@ impl Host {
         if let Some(still) = died {
             self.leave_behind(&job.key, ctx.attempt, session_id, &cancel, still);
         }
-        self.note_writing(job, false, false);
         if *lock(&typing) {
             self.typing(link, &job.params, TypingState::Stop);
         }
@@ -3969,11 +3989,7 @@ impl Host {
         } else {
             delta
         };
-        let starts = stream.buffer.is_empty() && !delta.is_empty();
         stream.buffer.push_str(delta);
-        if starts {
-            self.note_writing(ctx.job, true, false);
-        }
         // A sense that only sends the final answer can never show pre-tool words. They
         // might be followed by rest, so they must not start typing in a group either.
         if !ctx.link.capabilities.streaming_edits
@@ -3992,10 +4008,7 @@ impl Host {
             OutboundKind::StreamUpdate
         };
         // Streamed pieces are display only: the journaled final carries the whole text.
-        let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
-        if sent.is_ok() {
-            self.note_writing(ctx.job, true, true);
-        }
+        let _ = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
     }
 
     /// What the agent wrote before calling tools is a finished message in a chat: it is closed
@@ -4007,7 +4020,6 @@ impl Host {
         stream: &mut StreamState,
         group_typing: Option<&Mutex<bool>>,
     ) {
-        self.note_writing(ctx.job, false, false);
         let shows = &ctx.link.capabilities;
         if !shows.typing || !shows.streaming_edits {
             return;
@@ -4204,7 +4216,6 @@ impl Host {
                     ctx.wrote = true;
                     return true;
                 }
-                self.rested(ck, &ctx.job.key);
                 if owed::is_owed_replay(&ctx.job.key) {
                     self.settle_judged(&ctx.job.params, &ctx.job.key);
                 }
@@ -4382,11 +4393,14 @@ impl Host {
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
+        // What it read later settles with it, so this turn has to know of it (ouroboros#5463).
+        let later = self.on_conv(&ck, |conv| conv.turn.read_later());
+        let later = later.unwrap_or_default();
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
-        // The brief quotes only the first of the messages the turn took in, so side words about that
-        // one say nothing of the rest.
+        // Side words about the first of the messages the turn took in say nothing of the rest.
         let joined = self.inner.store.joined_to(&ctx.job.key).unwrap_or_default();
-        let beside = self.told_beside(&ck, ctx.job).filter(|_| joined.is_empty());
+        let alone = joined.is_empty() && later.is_empty();
+        let beside = self.told_beside(&ck, ctx.job).filter(|_| alone);
         let heard = match (check_first, ctx.wrote) {
             (true, _) => Heard::Unsure,
             (false, true) => Heard::Wrote,
@@ -4397,7 +4411,7 @@ impl Host {
         let brief = recovery_brief(
             detail,
             streak,
-            &asked,
+            (&asked, &later),
             earlier.as_deref(),
             &recent,
             self.now(),
@@ -7953,10 +7967,8 @@ impl Host {
         let (sent, now) = (params.sent_at, self.now());
         let waited = (sent > 0 && !relay::is_relay(&params.transport_meta))
             .then(|| format!("[Sent {}]", owed::ago(now, sent)));
-        let side_turn = t.payload["side_turn"].as_str().map(String::from);
-        let back = side_turn
-            .as_deref()
-            .map(|side| self.handed_back(&params, side));
+        let back = t.payload["side_turn"].as_str();
+        let back = back.map(|side| self.handed_back(&params, side));
         let waited = match (back, waited) {
             (Some(back), Some(waited)) => Some(format!("{back}\n{waited}")),
             (back, waited) => back.or(waited),
@@ -7984,7 +7996,6 @@ impl Host {
             told: false,
             files: unread_files(&params),
             params,
-            side_turn,
             burst: None,
             at: Instant::now(),
             bound_approval,

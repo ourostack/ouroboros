@@ -15,7 +15,7 @@
 use crate::friends_living::{self, ToldSoFar};
 use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
-use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
+use crate::recent_exchange::calls_of;
 use crate::{Daemon, TurnRequest};
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
@@ -28,7 +28,7 @@ use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, Beside, FrictionNote, Omission, OmissionBatcher, ReplyTo,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, OmissionBatcher, ReplyTo,
     ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
 };
 pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
@@ -255,10 +255,7 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
 /// Allow the room observer to infer plain rest only if no command hook already received
 /// the decision. A tapback is a reaction, and an empty model completion proves nothing.
 fn observe_answer(req: &TurnRequest, report: &crate::TurnReport) -> bool {
-    // A side turn that says nothing decided nothing: the chat's own turn still has the message.
-    let beside = req.beside.is_some() && report.rest.is_some();
     report.status == "completed"
-        && !beside
         && (matches!(
             TurnReply::from_text(report.text.clone()),
             TurnReply::Text(_)
@@ -342,17 +339,20 @@ impl DaemonTurnRunner {
         on_delta: &mut dyn FnMut(&str),
     ) -> TurnReply {
         let turn = &turn;
-        // A side turn opens with the host's words. The messages it is about were told by theirs.
-        let opened = (turn.beside.is_none()).then(|| friends_living::opening(turn));
-        let (ran, so_far) =
-            self.telling(turn, key, &req.cancel, opened.into_iter().collect(), || {
+        let (ran, so_far) = self.telling(
+            turn,
+            key,
+            &req.cancel,
+            vec![friends_living::opening(turn)],
+            || {
                 self.daemon.run_turn_unjournaled_arc_streaming(
                     turn,
                     Arc::clone(&self.model),
                     req.cancel.clone(),
                     on_delta,
                 )
-            });
+            },
+        );
         if req.cancel.is_abandoned() {
             return TurnReply::Silent;
         }
@@ -546,21 +546,6 @@ impl TurnRunner for DaemonTurnRunner {
         on_delta: &mut dyn FnMut(&str),
     ) -> TurnReply {
         self.answer(self.turn(req), key, req, on_delta)
-    }
-
-    fn run_beside(&self, req: &SenseTurnRequest, beside: &Beside) -> TurnReply {
-        let mut turn = self.turn(req);
-        let chat = self.daemon.canonical_session(&beside.chat);
-        let now = self.daemon.clock().now_ms();
-        let so_far = recent_exchange(&self.daemon, &chat, turn.trust, now);
-        let tool = last_tool(&self.daemon, &chat, turn.trust)
-            .map(|tool| format!("That turn's last tool call: {tool}.\n"));
-        turn.message = format!("{}\n{}{so_far}", req.text, tool.unwrap_or_default());
-        turn.beside = Some(beside.takes);
-        // The key its history is saved under, by which its deliveries are found if it fails.
-        let key = turn.inbound_key.clone();
-        let key = key.unwrap_or_else(|| format!("sense:{}", random_hex(&OsRng, 12)));
-        self.answer(turn, &key, req, &mut |_| {})
     }
 
     fn did_beside(&self, session: &str, key: &str) -> Option<Vec<String>> {

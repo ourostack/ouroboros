@@ -2209,8 +2209,7 @@ fn a_habit_carries_the_original_request_to_another_copy_but_not_to_guests() {
     ask.friend_id = Some("fixture-requester".into());
     ask.sender_name = Some("Robin".into());
     ask.claimed_name = Some("not-the-requester".into());
-    ask.beside = Some(true);
-    ask.inbound_key = Some(format!("side:{}", event.idempotency_key));
+    ask.inbound_key = Some(event.idempotency_key.to_string());
     ask.reply_to = Some(ouro_sense_host::runner::ReplyTo {
         sense: "mail".into(),
         conversation_id: "fixture-harbour".into(),

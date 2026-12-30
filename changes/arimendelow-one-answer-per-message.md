@@ -1,0 +1,1 @@
+A message gets one answer. When a turn ran for more than half a minute, a second one used to answer beside it, and people got two answers to one message seconds apart. Now what someone writes meanwhile is read and answered by the turn that is already running, or by the next one. A slow answer can take longer to come than before.
