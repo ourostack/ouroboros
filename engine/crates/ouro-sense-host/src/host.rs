@@ -2981,12 +2981,13 @@ impl Host {
             }
         };
         let friends = &self.inner.friends;
+        let mut unread = None;
         if p.transport == "imessage" && !job.is_handed() {
             // Between two people the other participant is the agent itself.
             let group = identity::is_group(&p.transport, &p.transport_meta);
             let others = group.then(|| identity::handles(&p.transport_meta));
             let others = others.unwrap_or_default();
-            friends.look_up(&p.sender_external_id, &others, self.now());
+            unread = friends.look_up(&p.sender_external_id, &others, self.now());
         }
         let Ok(sender) = identity::bind_inbound(binding, friends, p, vouched) else {
             return self.inner.store.complete_turn(&job.key).is_ok();
@@ -3000,6 +3001,9 @@ impl Host {
                     &job.sense_id,
                     self.now().saturating_add(owed::LOOK_AGAIN_MS),
                 );
+                // Their contact card may be all that says who they are.
+                let unread = unread.map(|why| RpcError::new(code::RETRYABLE, why));
+                unchecked = unchecked.or(unread);
             }
             // They may be a colleague, so a check that failed in passing is made again. For an owed
             // message any check that couldn't tell is one more try that failed: only an answer

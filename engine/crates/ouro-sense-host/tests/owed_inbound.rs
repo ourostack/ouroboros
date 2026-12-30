@@ -16,7 +16,8 @@ use crate::common::*;
 use ouro_arc::{ArcStore, InboundEvent};
 use ouro_core::exec::{CancelToken, Clock, ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;
-use ouro_sense_host::config::HostConfig;
+use ouro_sense_host::config::{HostConfig, TransportBinding};
+use ouro_sense_host::contacts::{Card, Contacts};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts, OWED_WINDOW_MS, owed_orientation};
 use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRequest, TurnRunner};
@@ -27,6 +28,7 @@ use std::sync::{Arc, Mutex, mpsc};
 /// 2026-12-20T15:00:00Z, when the group's first message failed.
 const T15: u64 = 1_797_778_800_000;
 const HOUR: u64 = 60 * 60 * 1000;
+const KIT: &str = "kit@example.test";
 const OWNER_CHAT: &str = "dm;-;owner";
 const GROUP: &str = "group;+;book-club";
 
@@ -121,6 +123,7 @@ fn start_with(
     let sink = Arc::new(MemorySink::default());
     let mut people = friends();
     people.push(friend("juno", Trust::Friend, "chat-dm", "juno-ext"));
+    people.push(friend("kit", Trust::Friend, "imessage-handle", KIT));
     let host = Host::new(HostParts {
         config: cfg,
         store: store.clone(),
@@ -1555,4 +1558,83 @@ fn a_check_of_who_wrote_that_failed_in_passing_does_not_end_the_tries() {
 #[test]
 fn a_check_of_who_wrote_that_failed_for_good_does_not_end_the_tries() {
     answered_after_a_check_that_failed_with(code::TERMINAL);
+}
+
+/// A number that only Kit's contact card ties to them.
+const NUMBER: &str = "+15550100001";
+
+/// Contacts that say `0` when it holds an error, and who has [`NUMBER`] otherwise. They can't save
+/// the number to Kit's record.
+struct Cards(Arc<Mutex<Option<&'static str>>>, Mutex<usize>);
+
+impl Contacts for Cards {
+    fn cards(&self, _: &[String]) -> Result<Vec<Card>, String> {
+        *self.1.lock().unwrap() += 1;
+        match *self.0.lock().unwrap() {
+            Some(why) => Err(why.into()),
+            None => Ok(vec![Card {
+                name: "Kit".into(),
+                whose: None,
+                addresses: vec![NUMBER.into(), KIT.into()],
+                shared: Vec::new(),
+            }]),
+        }
+    }
+
+    fn link(&self, _: &str, _: &str) -> Result<(), String> {
+        Err("not saved".into())
+    }
+}
+
+/// Kit's message was given up, and the daemon that starts next can't read the contacts for `why`.
+/// Returns whether it is still owed after some tries, and what was sent once they can be read.
+fn after_contacts_failed_with(why: &'static str) -> (bool, Vec<String>) {
+    let imessage = |cfg: &mut HostConfig| {
+        cfg.senses[0].transports.push(TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Family,
+        });
+    };
+    let (well, failing) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(None)));
+    let (runner, _) = stuck_until(&well, "Yes, Thursday works.");
+    let d = start_with(None, "v1", runner.clone(), T15, imessage);
+    let cards = || Arc::new(Cards(failing.clone(), Mutex::default()));
+    d.rig.host.set_contacts(cards(), T);
+    let (client, _) = connected(&d);
+    let mut message = in_group("e1", NUMBER, "Thursday?");
+    message.transport = "imessage".into();
+    send(&d, &client, &message);
+    over(&d, 10 * MINUTE);
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)], "given up, and owed");
+
+    *failing.lock().unwrap() = Some(why);
+    *well.lock().unwrap() = true;
+    let now = d.clock.now_ms();
+    let d = start_with(Some(stop(d, client)), "v1", runner, now, imessage);
+    let book = cards();
+    d.rig.host.set_contacts(book.clone(), T);
+    let (client, rec) = connected(&d);
+    over(&d, HOUR);
+    assert!(*book.1.lock().unwrap() > 0, "it was tried");
+    assert!(sent_to(&rec, GROUP).is_empty());
+    let still_owed = !owed(&d).is_empty();
+
+    *failing.lock().unwrap() = None;
+    over(&d, 3 * HOUR);
+    let sent = sent_to(&rec, GROUP);
+    stop(d, client);
+    (still_owed, sent)
+}
+
+/// As when the Mac with the contacts is asleep: that doesn't say its sender is a stranger.
+#[test]
+fn contacts_that_could_not_be_read_do_not_end_the_tries() {
+    let answered = vec!["Yes, Thursday works.".to_string()];
+    assert_eq!(after_contacts_failed_with("asleep"), (true, answered));
+}
+
+/// No family member's contacts are kept anywhere any more, so nothing is left to wait for.
+#[test]
+fn having_no_contacts_ends_the_tries_at_a_stranger() {
+    assert_eq!(after_contacts_failed_with(""), (false, Vec::new()));
 }

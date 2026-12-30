@@ -61,6 +61,8 @@ struct Looked {
     reading: bool,
     /// Whether a message has waited its full time and got nothing.
     waited: bool,
+    /// Why the last read failed, when it did.
+    failed: Option<String>,
     cards: Vec<Card>,
 }
 
@@ -102,11 +104,10 @@ impl SavedContacts {
     }
 
     /// Reads the cards of the people in a chat, `sender` among them, and saves the addresses of
-    /// those who are friends. Without an answer in time, everyone stays who they were.
-    pub fn look_up(&self, sender: &str, others: &[String], now_ms: u64) {
-        let Some(source) = self.source.get() else {
-            return;
-        };
+    /// those who are friends. Without an answer in time, everyone stays who they were, and for a
+    /// sender nobody knows this returns why the cards couldn't tell.
+    pub fn look_up(&self, sender: &str, others: &[String], now_ms: u64) -> Option<String> {
+        let source = self.source.get()?;
         let mut people = vec![sender.to_string()];
         people.extend(others.iter().filter(|o| *o != sender).cloned());
         let known = |person: &String| self.friends.lookup("imessage", person).is_some();
@@ -138,6 +139,12 @@ impl SavedContacts {
                 for person in &unread {
                     let entry = looked.entry(person.clone()).or_default();
                     entry.reading = false;
+                    entry.failed = match &said {
+                        Ok(Ok(_)) => None,
+                        // No family member's contacts are kept anywhere, which is an answer.
+                        Ok(Err(why)) => (!why.is_empty()).then(|| why.clone()),
+                        Err(_) => Some("reading the contacts crashed".into()),
+                    };
                     if let Ok(Ok(cards)) = &said {
                         entry.cards = cards.iter().filter(|c| c.has(person)).cloned().collect();
                         entry.waited = false;
@@ -168,6 +175,15 @@ impl SavedContacts {
         }
         if !asks {
             self.save_later(people, now_ms);
+        }
+        if self.lookup("imessage", sender).is_some() {
+            return None;
+        }
+        let looked = lock(&self.looked.0);
+        let last = looked.get(sender)?;
+        match last.reading {
+            true => Some("the contacts haven't answered yet".into()),
+            false => last.failed.clone(),
         }
     }
 
