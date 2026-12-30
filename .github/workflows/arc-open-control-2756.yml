@@ -1,0 +1,158 @@
+name: arc opening replacement acceptance
+on:
+  push:
+    branches:
+      - lane/arc-open-control-2756-integrated
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    continue-on-error: true
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        shell: bash
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-windows-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-windows-latest-
+      - name: Verify ordinary FULL with the production SQLite build
+        run: |
+          set +e
+          cargo fmt --all --check > arc-format.log 2>&1
+          format=$?
+          cargo clippy --locked -p ouro-arc --all-targets -- -D warnings > arc-clippy.log 2>&1
+          clippy=$?
+          cargo test --locked -p ouro-arc > arc-full.log 2>&1
+          current=$?
+          printf 'format=%s\nclippy=%s\nfull=%s\n' "$format" "$clippy" "$current" | tee arc-outcomes.txt
+          cat arc-full.log
+          cat arc-outcomes.txt >> "$GITHUB_STEP_SUMMARY"
+          [ "$format" -eq 0 ] && [ "$clippy" -eq 0 ] && [ "$current" -eq 0 ] && grep -q 'ordinary_open_configures_full_durability_for_fresh_and_existing_databases ... ok' arc-full.log
+      - name: Run the exact diagnostic rerun in PowerShell
+        shell: pwsh
+        run: |
+          @'
+          import json
+          import re
+          from pathlib import Path
+          source = Path("crates/ouro-arc/tests/store.rs").read_text()
+          matches = re.findall(r'"rerun: ((?:\\.|[^"\\])*)"', source, re.S)
+          assert len(matches) == 1, "expected this regression's one rerun command"
+          command = json.loads('"' + re.sub(r"\\\n\s*", "", matches[0]) + '"')
+          workflow = Path("../.github/workflows/rust-v2.yml").read_text()
+          block = workflow.split("- name: Concurrent database opening with native locks and no disk syncs", 1)[1]
+          lines = block.split("run: >-", 1)[1].split("\n\n", 1)[0].splitlines()
+          expected = " ".join(line.strip() for line in lines if line.strip())
+          assert command == expected, (command, expected)
+          Path("arc-rerun.txt").write_text(command)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $command = Get-Content arc-rerun.txt -Raw
+          Write-Output "Running verbatim diagnostic command: $command"
+          $output = & ([scriptblock]::Create($command)) 2>&1
+          $code = $LASTEXITCODE
+          $output | Tee-Object arc-current.log
+          "printed_command_current=$code" | Tee-Object -Append arc-outcomes.txt
+          "printed_command_current=$code" >> $env:GITHUB_STEP_SUMMARY
+          if ($code -ne 0 -or ($output -join "`n") -notmatch 'test result: ok\. 1 passed; 0 failed') { exit 1 }
+      - name: Restore original opening race as a negative control
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          path = Path("crates/ouro-arc/src/store.rs")
+          text = path.read_text()
+          start = text.index("        let mut wait = OpenWait::new(budget);", text.index("    fn open_with_budget("))
+          end = text.index("        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;", start)
+          original = r'''
+                  fn original_retry(
+                      conn: &mut Connection,
+                      deadline: Instant,
+                      mut op: impl FnMut(&mut Connection, &mut OpenPhase) -> Result<()>,
+                  ) -> Result<()> {
+                      let mut backoff = OPEN_RETRY_INITIAL_BACKOFF;
+                      let mut phase = OpenPhase::Connect;
+                      loop {
+                          let remaining = deadline.saturating_duration_since(Instant::now());
+                          conn.busy_timeout(remaining.max(Duration::from_millis(1)))?;
+                          match op(conn, &mut phase) {
+                              Ok(value) => return Ok(value),
+                              Err(err) if err.is_busy() => {
+                                  let now = Instant::now();
+                                  if now >= deadline {
+                                      return Err(err);
+                                  }
+                                  std::thread::sleep(backoff.min(deadline.saturating_duration_since(now)));
+                                  backoff = (backoff * 2).min(OPEN_RETRY_MAX_BACKOFF);
+                              }
+                              Err(err) => return Err(err),
+                          }
+                      }
+                  }
+                  let _ = &mut report;
+                  let mut conn = Connection::open(path)?;
+                  conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+                  conn.pragma_update(None, "synchronous", "FULL")?;
+                  conn.pragma_update(None, "foreign_keys", "ON")?;
+                  let deadline = Instant::now() + budget;
+                  original_retry(&mut conn, deadline, |conn, _| {
+                      let current: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+                      let mode: String = if current.eq_ignore_ascii_case("wal") {
+                          current
+                      } else {
+                          conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?
+                      };
+                      if !mode.eq_ignore_ascii_case("wal") {
+                          return Err(ArcError::Invalid {
+                              what: "journal mode",
+                              detail: format!("expected WAL, database reports `{mode}`"),
+                          });
+                      }
+                      Ok(())
+                  })?;
+                  original_retry(&mut conn, deadline, |conn, phase| {
+                      schema::migrate_with_timing(conn, phase, timing.as_deref_mut(), || {
+                          if let Some(before_lock) = before_lock.as_deref_mut() {
+                              before_lock();
+                          }
+                      })
+                  })?;
+          '''
+          path.write_text(text[:start] + original + text[end:])
+          PY
+          git diff -- crates/ouro-arc/src/store.rs > arc-original-control.patch
+          set +e
+          command=$(cat arc-rerun.txt)
+          bash -c "$command" > arc-original.log 2>&1
+          original=$?
+          cat arc-original.log
+          if [ "$original" -ne 0 ] && grep -q 'failed to open during migration handoff: sqlite: database is locked' arc-original.log && grep -q '1 failed' arc-original.log; then
+            verdict='original opening race: FAILED as required'
+            accepted=0
+          else
+            verdict='original opening race: NOT CAUGHT; replacement is not accepted'
+            accepted=1
+          fi
+          printf 'original_exit=%s\n%s\n' "$original" "$verdict" | tee -a arc-outcomes.txt
+          printf 'original_exit=%s\n%s\n' "$original" "$verdict" >> "$GITHUB_STEP_SUMMARY"
+          exit "$accepted"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arc-opening-replacement-acceptance
+          path: |
+            engine/arc-*.log
+            engine/arc-outcomes.txt
+            engine/arc-rerun.txt
+            engine/arc-original-control.patch
