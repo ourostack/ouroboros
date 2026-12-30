@@ -38,6 +38,7 @@ pub use winjob::{ForegroundExits, observe_foreground_exit};
 use ouro_core::CancelToken;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 pub use container::{RealContainerProbe, args as container_args, container_path};
 pub use exec::{ContainerHandle, Detached, Launch, RunOutput, exit_code, kill_tree};
@@ -208,8 +209,22 @@ impl Sandbox {
         cancel: &CancelToken,
         overflow_dir: Option<&Path>,
     ) -> Result<RunOutput, SandboxError> {
+        self.run_pausable(spec, cmd, cancel, overflow_dir, &|_| {})
+    }
+
+    /// [`Self::run`], calling `carries_on` before a paused `cmd` goes on, with how long it has been
+    /// paused in all. Its timeout has moved on by as much.
+    pub fn run_pausable(
+        &self,
+        spec: &SandboxSpec,
+        cmd: &CommandSpec,
+        cancel: &CancelToken,
+        overflow_dir: Option<&Path>,
+        carries_on: &dyn Fn(Duration),
+    ) -> Result<RunOutput, SandboxError> {
         let (launch, fell_back) = self.launch(spec, cmd)?;
-        exec::run(launch, fell_back, &spec.limits, cancel, overflow_dir)
+        let limits = &spec.limits;
+        exec::run(launch, fell_back, limits, cancel, overflow_dir, carries_on)
     }
 
     /// Starts `cmd` under `spec` with output appended to `log` and returns at once. The child

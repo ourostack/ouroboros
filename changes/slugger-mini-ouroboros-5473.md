@@ -1,0 +1,1 @@
+A command you pause and later carry on keeps its access to the agent's connected services for as long as it runs. Before, once a pause had taken it past its first time limit, it could be refused them partway through.

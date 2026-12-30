@@ -227,17 +227,23 @@ impl ShellTools {
                 .to_string(),
             ));
         }
-        let limit = Some(spec.limits.timeout_ms);
+        let limit = self.jobs.limit(spec.limits.timeout_ms);
+        if let Some(dir) = limit.dir() {
+            spec = spec.reads(dir);
+        }
         let cmd = self
             .jobs
-            .shell_command(ctx, limit, command, &cwd, None)
+            .shell_command(ctx, Some(&limit), command, &cwd, None)
             .map_err(|e| e.to_string())?;
         // A guest can't open what is saved for the agent, so none of theirs is.
         let saved = self.overflow_dir.as_deref();
         let saved = saved.filter(|_| !ctx.trust.is_guest());
         let out = self
             .sandbox
-            .run(&spec, &cmd, cancel, saved)
+            .run_pausable(&spec, &cmd, cancel, saved, &|paused| {
+                // Failing that, it loses its turn's trust at its first limit.
+                let _ = limit.move_on(paused);
+            })
             .map_err(|e| format!("{}: {e}", e.code()))?;
         let stdout = self.redactor.redact(&out.stdout);
         let stderr = self.redactor.redact(&out.stderr);

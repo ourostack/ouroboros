@@ -23,6 +23,7 @@ jiff.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
+ed25519-dalek.workspace = true
 
 [lints]
 workspace = true

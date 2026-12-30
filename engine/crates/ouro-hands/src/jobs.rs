@@ -4,6 +4,7 @@
 //! the ones that finished while it was down and marks only genuinely vanished ones `dead`.
 
 use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
+use ouro_core::shell_limit::ShellLimit;
 use ouro_core::{Clock, OsRng, SystemClock, ToolContext, Trust, random_hex};
 use ouro_sandbox::{
     CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox, SandboxError,
@@ -177,13 +178,23 @@ impl JobManager {
         }
     }
 
+    /// The limit of a foreground command that Ouro stops `limit_ms` from now.
+    pub(crate) fn limit(&self, limit_ms: u64) -> ShellLimit {
+        // The real path is the one a sandboxed command can open. Without it there is no folder,
+        // and a pause doesn't make its turn's trust last longer.
+        let _ = ouro_core::private_files::create_dir(&self.dir);
+        let dir = ouro_sandbox::canonical(&self.dir).unwrap_or_else(|_| self.dir.clone());
+        let dir = dir.join(format!("limit-{}", random_hex(&OsRng, 6)));
+        ShellLimit::new(SystemClock.now_ms().saturating_add(limit_ms), dir)
+    }
+
     /// Foreground commands and jobs get the same child-only environment. A Unix job's outer
-    /// shell also records its exit code so a restarted daemon can recover it. `limit_ms` is when
+    /// shell also records its exit code so a restarted daemon can recover it. `limit` is when
     /// Ouro stops the command, if it does: what outlives it no longer has its turn's trust.
     pub(crate) fn shell_command(
         &self,
         ctx: &ToolContext,
-        limit_ms: Option<u64>,
+        limit: Option<&ShellLimit>,
         command: &str,
         cwd: &Path,
         exit: Option<&Path>,
@@ -212,10 +223,9 @@ impl JobManager {
             CommandSpec::new("/bin/sh", &["-c", RUN, "ouro-shell", command], cwd)
         };
         let id = self.store.shell_session_id(&ctx.session_id)?;
-        let until_ms = limit_ms.map(|limit| SystemClock.now_ms().saturating_add(limit));
+        let turn = limit.map_or_else(|| ctx.trust.for_shell(), |l| l.for_shell(ctx.trust));
         cmd.env.push(("OURO_SESSION_ID".into(), id));
-        cmd.env
-            .push((Trust::SHELL_ENV.into(), ctx.trust.for_shell(until_ms)));
+        cmd.env.push((Trust::SHELL_ENV.into(), turn));
         Ok(cmd)
     }
 

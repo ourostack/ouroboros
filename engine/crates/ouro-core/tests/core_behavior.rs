@@ -579,9 +579,10 @@ fn trust_ceiling_denies_writes_to_low_trust() {
     assert_eq!(Trust::parse("owner"), None);
 
     for level in Trust::ALL {
-        assert_eq!(Trust::of_shell(&level.for_shell(None), 5), Ok(level));
-        assert_eq!(Trust::of_shell(&level.for_shell(Some(6)), 5), Ok(level));
-        let late = Trust::of_shell(&level.for_shell(Some(5)), 5);
+        assert_eq!(Trust::of_shell(&level.for_shell(), 5), Ok(level));
+        let until = |ms: u64| serde_json::json!({"trust": level.as_str(), "until": ms}).to_string();
+        assert_eq!(Trust::of_shell(&until(6), 5), Ok(level));
+        let late = Trust::of_shell(&until(5), 5);
         assert_eq!(late, Err(level.min(Trust::Friend)));
     }
     for broken in [

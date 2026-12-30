@@ -1,4 +1,5 @@
 /** `ouro mcp call` typed in a turn's shell meets the same guard as a tool call in that turn (ourostack/ouroboros#3598). */
+import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
@@ -88,6 +89,44 @@ describe("ouro mcp call from a turn's shell", () => {
     expect(answer.error).toContain("(OURO_TURN) are broken or out of date, so the call counts as a friend's. To use your turn's own trust, run it in a new shell call. A person whose terminal an agent opened can quit it, open it again themselves and run this there.")
     expect(callTool).not.toHaveBeenCalled()
     expect(await call(given, "media_plain")).toMatchObject({ ok: true })
+  })
+
+  describe("a command ouro-v2 carried on after a pause", () => {
+    // The Rust reader is held to the same file (engine/crates/ouro-core/tests/shell_limit.rs).
+    const shared = JSON.parse(fs.readFileSync("engine/crates/ouro-core/tests/fixtures/moved-shell-limit.json", "utf8"))
+    const carriedOn = async (content?: string) => {
+      const file = path.join(root, "until.json")
+      if (content !== undefined) fs.writeFileSync(file, content)
+      return await call(JSON.stringify({ trust: "family", until: 1, moved: { file, key: shared.key } }), "media_quality_profile")
+    }
+
+    it("keeps its turn's trust until the limit ouro-v2 signed", async () => {
+      expect(await carriedOn(JSON.stringify(shared.file))).toMatchObject({ ok: true })
+      const now = vi.spyOn(Date, "now").mockReturnValue(shared.file.until)
+      try {
+        expect((await carriedOn(JSON.stringify(shared.file))).error).toContain("broken or out of date")
+      } finally { now.mockRestore() }
+    })
+
+    it.each([
+      ["a limit it wrote itself", JSON.stringify({ ...shared.file, until: shared.file.until + 1 })],
+      ["an unsigned limit", JSON.stringify({ until: shared.file.until })],
+      ["a broken file", "{"],
+      ["a file too long to be ouro-v2's", " ".repeat(2_000) + JSON.stringify(shared.file)],
+      ["no file", undefined],
+    ])("counts as a friend's with %s", async (_what, content) => {
+      expect((await carriedOn(content)).error).toContain("broken or out of date")
+      expect(callTool).not.toHaveBeenCalled()
+    })
+
+    it("doesn't wait on a folder or a pipe in the file's place", async () => {
+      fs.mkdirSync(path.join(root, "until.json"))
+      expect((await carriedOn()).error).toContain("broken or out of date")
+      if (process.platform === "win32") return
+      fs.rmdirSync(path.join(root, "until.json"))
+      execFileSync("mkfifo", [path.join(root, "until.json")])
+      expect((await carriedOn()).error).toContain("broken or out of date")
+    })
   })
 
   it("never lifts a turn: another engine's own turn, an acquaintance, or a rung the trust doesn't have", async () => {

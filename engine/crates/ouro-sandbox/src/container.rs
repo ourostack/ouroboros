@@ -170,7 +170,14 @@ impl ContainerProbe for RealContainerProbe {
         );
         let cmd = CommandSpec::new("sh", &["-c", &script], mount.clone());
         if let Ok(launch) = prepare(config, &spec, &cmd)
-            && let Ok(out) = exec::run(launch, false, &spec.limits, &CancelToken::new(), None)
+            && let Ok(out) = exec::run(
+                launch,
+                false,
+                &spec.limits,
+                &CancelToken::new(),
+                None,
+                &|_| {},
+            )
         {
             let has = |t: &str| out.stdout.lines().any(|l| l == t);
             o.rootfs_read_only = has("DONE") && !has("ROOT_RW") && has("BIND_OK");
