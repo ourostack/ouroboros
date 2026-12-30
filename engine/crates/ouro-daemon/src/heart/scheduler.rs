@@ -922,6 +922,8 @@ impl BackgroundScheduler {
             ..TickReport::default()
         };
         if let Some(arc) = self.ready(now_ms, &mut report) {
+            // Let existing watch resolvers wake first; retry scans held while copies settle.
+            self.daemon.carry_promises();
             self.run_tasks(&arc, now_ms, start, &mut report);
         } else {
             self.waits(TASKS, None);
@@ -1202,7 +1204,18 @@ impl BackgroundScheduler {
             let mut skipped_task_ids = seen_task_ids.clone();
             let left = copies.map_or(Ok(Vec::new()), |c| {
                 c.take_in_tasks()?;
-                c.tasks_to_leave()
+                c.tasks_to_leave_if(|task| {
+                    if seen_task_ids.contains(&task.id) {
+                        return false;
+                    }
+                    match super::obligations::carry::ready(&self.daemon, task, now_ms) {
+                        Ok(ready) => ready,
+                        Err(e) => {
+                            report.errors.push(e.to_string());
+                            false
+                        }
+                    }
+                })
             });
             match left {
                 Ok(ids) => skipped_task_ids.extend(ids),
@@ -1406,6 +1419,31 @@ impl BackgroundScheduler {
         now_ms: u64,
         report: &mut TickReport,
     ) -> bool {
+        match super::obligations::carry::ready(
+            &self.daemon,
+            &claimed.task,
+            self.daemon.clock().now_ms(),
+        ) {
+            Ok(true) => {}
+            ready => {
+                if let Err(e) = ready {
+                    self.emit(
+                        TelemetryEvent::new("scheduler", "run_not_started", Level::Warn, now_ms)
+                            .attr("task_id", claimed.task.id.as_str())
+                            .attr("error", e.to_string()),
+                    );
+                    report.errors.push(e.to_string());
+                }
+                if let Err(e) = arc.release_scheduled_task_claim(&claimed) {
+                    report.errors.push(e.to_string());
+                }
+                self.emit(
+                    TelemetryEvent::new("scheduler", "promise_carry_held", Level::Debug, now_ms)
+                        .attr("task_id", claimed.task.id.as_str()),
+                );
+                return false;
+            }
+        }
         // A peer that changed its key since the task was made is reached at its DID now.
         let root = self.daemon.bundle().root();
         let address = |conv: &str| BundleFriends::new(root).current_did(conv);
@@ -1483,6 +1521,11 @@ impl BackgroundScheduler {
             &monitor,
         );
         let mut req = TurnRequest::new(&run_session, &prompt);
+        req.scheduled_steps = Some(
+            crate::heart::monitors::assigned_steps(&claimed.task)
+                .map(str::to_owned)
+                .collect(),
+        );
         req.lane = scheduler_lane(&self.daemon);
         req.trust = resolve_task_trust(&claimed.task);
         req.transport = Some("scheduler".into());
@@ -1780,10 +1823,12 @@ impl BackgroundScheduler {
             None | Some(ReminderVerdict::Delivered | ReminderVerdict::Rested(_)) => {
                 // A task that runs once and tells no one gets the retries a reminder gets, and
                 // waits out a model that can't answer: its line reaches no one else.
-                let again = (task_outcome == "failed" && claimed.task.one_shot)
-                    .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
-                    .flatten()
-                    .copied();
+                let again = (task_outcome == "failed"
+                    && claimed.task.one_shot
+                    && !super::obligations::carry::is_carry(&claimed.task.id))
+                .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
+                .flatten()
+                .copied();
                 let again = out_wait_ms
                     .or(again)
                     .map(|wait_ms| finished_ms.saturating_add(wait_ms));
@@ -1849,6 +1894,7 @@ impl BackgroundScheduler {
             finished_ms,
         );
         report.tasks_ran.push(claimed.task.id);
+        self.daemon.carry_promises();
         true
     }
 

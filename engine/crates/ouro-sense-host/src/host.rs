@@ -2642,6 +2642,9 @@ impl Host {
             if !job.is_handed() && following.as_ref().is_none_or(|job| job.key != key) {
                 self.release(&key);
             }
+            if following.is_none() {
+                self.inner.runner.turn_finished();
+            }
             next = following;
         }
     }

@@ -66,6 +66,100 @@ fn a_chat_note_waits_until_a_turn_that_read_it_has_completed() {
 }
 
 #[test]
+fn approval_unknown_outcomes_keep_their_session_through_every_retirement_path() {
+    use ouro_core::policy::ApprovalDisposition;
+    for route in 0..4 {
+        let b = bundle();
+        let store = store_in(b.path());
+        let cp = checkpoint(1_000);
+        store.put(&cp).unwrap();
+        let generation = store
+            .get_approval_with_generation(&cp.id)
+            .unwrap()
+            .unwrap()
+            .generation;
+        match route {
+            0 => {
+                store
+                    .record_approval_disposition(&cp.id, ApprovalDisposition::InterruptedUnknown)
+                    .unwrap();
+                assert!(
+                    store
+                        .remove_approval_if_generation(&cp.id, generation)
+                        .unwrap()
+                );
+            }
+            1 => store
+                .retire_approval_with_disposition(&cp.id, ApprovalDisposition::InterruptedUnknown)
+                .unwrap(),
+            2 => {
+                assert!(
+                    !store
+                        .retire_approval_if_generation_with_disposition(
+                            &cp.id,
+                            generation + 1,
+                            ApprovalDisposition::InterruptedUnknown,
+                        )
+                        .unwrap()
+                );
+                assert!(
+                    store
+                        .transaction(|tx| tx.unresolved_approval_outcomes())
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(
+                    store
+                        .retire_approval_if_generation_with_disposition(
+                            &cp.id,
+                            generation,
+                            ApprovalDisposition::InterruptedUnknown,
+                        )
+                        .unwrap()
+                );
+            }
+            _ => assert!(
+                store
+                    .retire_approval_checkpoints_atomic(&[(
+                        &cp.id,
+                        generation,
+                        ApprovalDisposition::InterruptedUnknown
+                    ),])
+                    .unwrap()
+            ),
+        }
+        drop(store);
+        let back = store_in(b.path());
+        back.record_approval_disposition(&cp.id, ApprovalDisposition::Expired)
+            .unwrap();
+        assert!(back.get(&cp.id).unwrap().is_none());
+        assert_eq!(
+            back.transaction(|tx| tx.unresolved_approval_outcomes())
+                .unwrap(),
+            vec![(cp.id, Some(cp.session_id))]
+        );
+    }
+}
+
+#[test]
+fn legacy_approval_unknown_outcomes_remain_explicitly_unassigned() {
+    let b = bundle();
+    let store = store_in(b.path());
+    store
+        .record_approval_disposition(
+            "unassigned",
+            ouro_core::policy::ApprovalDisposition::InterruptedUnknown,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .transaction(|tx| tx.unresolved_approval_outcomes())
+            .unwrap(),
+        vec![("unassigned".into(), None)]
+    );
+}
+
+#[test]
 fn duplicate_inbound_burst_yields_exactly_one_fresh() {
     let b = bundle();
     let s = store_in(b.path());
