@@ -113,7 +113,8 @@ fn removing_a_credential_prints_only_our_own_answer_and_says_when_it_was_refused
     for (remove, look) in [
         (removed, not_there.as_str()),
         (not_there.as_str(), not_there.as_str()),
-        (refused, "echo made-up-key"),
+        (refused, refused),
+        ("exit 1", "echo 'label = a locked item'"),
     ] {
         for tool in ["security", "secret-tool"] {
             let rel = format!("bin/{tool}");
@@ -144,11 +145,13 @@ fn removing_a_credential_prints_only_our_own_answer_and_says_when_it_was_refused
         let answer: Value =
             serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
         assert!(out.stderr.is_empty(), "{out:?}");
-        if remove == refused {
-            let problem = answer["error"]["problem"].as_str().unwrap();
-            assert!(problem.contains("made-up refusal"), "{problem}");
-        } else {
+        let why = answer["error"]["problem"].as_str().unwrap_or_default();
+        if remove == removed || remove == not_there && look == not_there {
             assert_eq!(answer["data"]["deleted"], true, "{answer}");
+        } else if remove == refused {
+            assert!(why.contains("made-up refusal"), "{answer}");
+        } else {
+            assert!(why.contains("may be locked"), "{answer}");
         }
     }
 }

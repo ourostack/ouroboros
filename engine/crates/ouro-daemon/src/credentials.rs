@@ -778,18 +778,25 @@ impl KeychainBackend for OsKeychain {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(e) => return Err(format!("the keychain's tool didn't start: {e}")),
             };
-            // `security` exits 44 when there was no such item. `secret-tool` fails alike for that
-            // and for a refusal, so only a look tells them apart.
+            let said = String::from_utf8_lossy(&out.stderr);
+            let said = said.trim();
             #[cfg(target_os = "macos")]
-            let gone = out.status.code() == Some(44);
+            let absent = || out.status.code() == Some(44);
+            // `secret-tool` says nothing both for no such item and for a locked one it left, and
+            // a search lists the locked one.
             #[cfg(target_os = "linux")]
-            let gone = out.status.success() || self.lookup(service, account, None)?.is_none();
-            if out.status.success() || gone {
+            let absent = || {
+                said.is_empty()
+                    && Command::new("secret-tool")
+                        .args(["search", "service", service, "account", account])
+                        .output()
+                        .is_ok_and(|found| found.stdout.is_empty() && found.stderr.is_empty())
+            };
+            if out.status.success() || absent() {
                 return Ok(());
             }
-            let said = String::from_utf8_lossy(&out.stderr);
-            Err(match said.trim() {
-                "" => format!("the keychain didn't remove it ({})", out.status),
+            Err(match said {
+                "" => "the keychain didn't remove it, and may be locked".into(),
                 said => said.into(),
             })
         }
