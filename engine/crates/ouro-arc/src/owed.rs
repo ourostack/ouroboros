@@ -15,6 +15,7 @@
 //! context all read.
 
 use crate::error::Result;
+use crate::journals::RecentTurn;
 use crate::store::ArcStore;
 use crate::util::to_i64;
 use rusqlite::{OptionalExtension, params};
@@ -54,6 +55,34 @@ pub fn answered_sql(key: &str) -> String {
     )
 }
 
+/// SQL that says whether the failed turn `t` of the inbound row `i`, on what a side turn handed
+/// back, was answered by a later turn of its chat, whose answer `went_out` doesn't say stayed here.
+/// It is the rule of [`OWED_SQL`], but a turn that started before `t` answered nothing of it.
+pub(crate) fn answered_later_sql(went_out: &str) -> String {
+    let answered = answered_sql("l.idempotency_key");
+    format!(
+        "(i.idempotency_key LIKE '{HANDED_BACK_PREFIX}%' AND t.status NOT IN ('pending', 'running')
+          AND EXISTS (SELECT 1 FROM inbound_journal l
+            JOIN turn_attempts lt ON lt.inbound_key = l.idempotency_key
+            WHERE l.seq > i.seq AND l.transport = i.transport
+            AND json_extract(l.payload, '$.params.conversation_id')
+              = json_extract(i.payload, '$.params.conversation_id')
+            AND lt.last_started_ms >= coalesce(t.last_started_ms, i.received_at_ms)
+            AND json_type(l.payload, '$.params.transport_meta.relay') IS NULL
+            AND NOT EXISTS (SELECT 1 FROM control_flags f
+                            WHERE f.name = 'turn-refused:' || l.idempotency_key AND f.value = 1)
+            AND ({answered}
+              OR (lt.status = 'completed' AND lt.last_error IS NULL AND lt.attempts > 0
+                AND NOT EXISTS (SELECT 1 FROM control_flags f
+                                WHERE f.name = 'unanswered:' || l.idempotency_key AND f.value = 1)
+                AND (l.idempotency_key LIKE '{OWED_REPLAY_PREFIX}%'
+                  OR EXISTS (SELECT 1 FROM json_each(l.payload, '$.params.content_blocks') b
+                             WHERE json_extract(b.value, '$.kind') = 'text')
+                  OR coalesce(json_array_length(l.payload, '$.params.attachments'), 0) > 0)))
+            AND coalesce({went_out}, 1)))"
+    )
+}
+
 /// The flag that says `inbound_key` joined the running turn `turn_key`. No key holds a newline.
 pub(crate) fn joined_flag(turn_key: &str, inbound_key: &str) -> String {
     format!("joined:{inbound_key}\n{turn_key}")
@@ -89,6 +118,40 @@ pub fn answers(key: &str) -> &str {
     key.strip_prefix(OWED_REPLAY_PREFIX)
         .and_then(|k| k.split_once(':'))
         .map_or(key, |(_build, inbound)| inbound)
+}
+
+/// Starts the key of a message that a side turn took and handed back, followed by the message's
+/// own.
+pub const HANDED_BACK_PREFIX: &str = "back:";
+
+/// The message `key` came in for, whether its turn answers what was owed or what a side turn
+/// handed back.
+pub fn message_of(key: &str) -> &str {
+    let key = answers(key);
+    key.strip_prefix(HANDED_BACK_PREFIX).map_or(key, answers)
+}
+
+/// Whether one machine's `turns` say that it gave the message `key` its answer. An answer that
+/// never left it is still to give, and so is one to what its side turn handed back.
+pub fn answered_in(turns: &[RecentTurn], key: &str) -> bool {
+    settled_in(turns, key, |t| {
+        t.state == "done" && t.went_out != Some(false)
+    })
+}
+
+/// Whether one machine's `turns` settle the message `key`, each judged by `gave`. What its side
+/// turn handed back decides, with any later try at it: the turn that only read the message is done
+/// before that is.
+pub fn settled_in(turns: &[RecentTurn], key: &str, gave: impl Fn(&RecentTurn) -> bool) -> bool {
+    let message = message_of(key);
+    let mut of_it = turns.iter().filter(|t| message_of(&t.key) == message);
+    let mut back = (of_it.clone())
+        .filter(|t| answers(&t.key).starts_with(HANDED_BACK_PREFIX))
+        .peekable();
+    if back.peek().is_some() {
+        return back.any(gave);
+    }
+    of_it.any(gave)
 }
 
 /// A chat's owed messages, oldest first.
@@ -580,6 +643,37 @@ mod tests {
         store.note_outage(key, true, 5_000).unwrap();
         store.note_outage(key, false, 5_000).unwrap();
         assert_eq!(store.reopen_after_outage(key, 5_000).unwrap(), None);
+    }
+
+    /// The turn that a side turn's message joined counts as done, whatever is left of the message.
+    #[test]
+    fn a_message_handed_back_is_answered_only_once_that_is_done() {
+        let turn = |key: &str, state: &str| RecentTurn {
+            key: key.into(),
+            chat: "teams:a:chat".into(),
+            started_ms: None,
+            state: state.into(),
+            trail: 0,
+            call: 0,
+            limit_ms: 0,
+            went_out: None,
+        };
+        let joined = turn("teams:two", "done");
+        let left = [joined.clone(), turn("back:teams:two", "queued")];
+        assert!(!answered_in(&left, "teams:two"));
+        let over = [joined.clone(), turn("back:teams:two", "done")];
+        assert!(answered_in(&over, "teams:two"));
+        let again = turn("owed:build:back:teams:two", "done");
+        let failed = turn("back:teams:two", "open");
+        let mut unsent = again.clone();
+        unsent.went_out = Some(false);
+        assert!(answered_in(
+            &[again, joined.clone(), failed.clone()],
+            "teams:two"
+        ));
+        assert!(!answered_in(&[unsent, joined.clone(), failed], "teams:two"));
+        assert!(answered_in(&[joined], "back:teams:two"));
+        assert!(!answered_in(&over, "teams:three"));
     }
 
     /// Each held message asks this again every two seconds, and it once took seconds, all of them

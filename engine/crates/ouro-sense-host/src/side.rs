@@ -12,10 +12,10 @@
 //! What it hasn't read is marked as taken before the side turn starts, and the side turn may do
 //! something small.
 //!
-//! What a side turn took comes in again once it ends, as a message of its own ([`BACK`]), with what
-//! that turn wrote and did: it may have failed, or only promised. The running turn reads it, or it
-//! starts one, and that turn does what is left. It is journaled before the side turn starts, so a
-//! restart brings it in too.
+//! What a side turn took comes in again once it ends, as a message of its own
+//! ([`HANDED_BACK_PREFIX`]), with what that turn wrote and did: it may have failed, or only
+//! promised. The running turn reads it, or it starts one, and that turn does what is left. It is
+//! journaled before the side turn starts, so a restart brings it in too.
 //!
 //! The busy turn may stay stuck, so whoever a side turn answered hears how it stands again until
 //! that turn is over ([`Followed`]), first after [`NEWS_AFTER_MS`], then after twice as long each
@@ -25,7 +25,7 @@
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
-use ouro_arc::SIDE_TURN_PREFIX as SIDE;
+use ouro_arc::{HANDED_BACK_PREFIX, SIDE_TURN_PREFIX as SIDE};
 use ouro_core::waiting::BESIDE;
 
 /// How long nothing may reach the chat after a message.
@@ -63,12 +63,9 @@ pub const HANDED_BACK: [&str; 2] = [
 /// How what a side turn is asked starts.
 pub const BRIEF: &str = "[You are answering beside yourself.";
 
-/// Starts the journal key of a message a side turn took, followed by the message's own.
-const BACK: &str = "back:";
-
 /// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
-    format!("{BACK}{key}")
+    format!("{HANDED_BACK_PREFIX}{key}")
 }
 
 /// The key a side turn that starts from message `key` sends under. One that follows up, `again_at`
@@ -145,7 +142,7 @@ pub(super) struct Unheard {
 impl Unheard {
     /// `job` came at `now`, and its sender is owed a word. A side turn may have `told` them one.
     pub(super) fn owe(&mut self, job: Job, told: bool, now: u64) {
-        if job.key.starts_with(BACK) {
+        if job.key.starts_with(HANDED_BACK_PREFIX) {
             self.follow(job, if told { NEWS_AFTER_MS } else { ANSWER_AFTER_MS }, now);
             return;
         }
@@ -472,7 +469,10 @@ impl Host {
         }
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let errand = self.on_conv(ck, |conv| conv.errand(ck, now)).flatten();
-        errand.iter().for_each(|errand| self.keep_back(errand));
+        if let Some(errand) = &errand {
+            lock(&self.inner.besides).push((errand.stop.clone(), errand.jobs.clone()));
+            self.keep_back(errand);
+        }
         let (host, ck) = (self.clone(), ck.to_string());
         std::thread::spawn(move || {
             if let Some(errand) = errand {
@@ -524,6 +524,13 @@ impl Host {
             TurnReply::Silent => return "said nothing",
             _ => return "failed",
         };
+        // This can take seconds, so what happened here meanwhile is looked at after it.
+        if self.answered_beside(&errand.jobs) {
+            return "overtaken";
+        }
+        if errand.stop.is_cancelled() {
+            return "gave way";
+        }
         // The busy turn had these too, and has spoken: a second answer would only repeat it.
         if !errand.takes() && self.reached(p, began).is_some() {
             return "overtaken";
@@ -642,7 +649,7 @@ impl Host {
     /// out.
     pub(super) fn told_beside(&self, ck: &str, job: &Job) -> Option<(bool, String)> {
         let message = ouro_arc::answers(&job.key);
-        let message = message.strip_prefix(BACK).unwrap_or(message);
+        let message = message.strip_prefix(HANDED_BACK_PREFIX).unwrap_or(message);
         let to = ReplyTo {
             sense: job.sense_id.clone(),
             conversation_id: job.params.conversation_id.clone(),
@@ -691,6 +698,7 @@ impl Host {
     fn end_beside(&self, ck: &str, errand: &Errand, ended: &str) {
         let (now, p) = (self.now(), &errand.jobs[0].params);
         let side = &errand.key;
+        lock(&self.inner.besides).retain(|(stop, _)| !stop.shares_mailbox(&errand.stop));
         for job in &errand.jobs[..errand.taken] {
             self.give_again(job, side);
         }

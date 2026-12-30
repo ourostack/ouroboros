@@ -1,0 +1,1 @@
+- When one agent runs on two machines whose databases started as copies, a Teams message is no longer answered twice when the machine answering it stops, sleeps or loses its network, the other machine answers, and the first comes back. Before the first machine shows any of its answer, it looks at what the other machine did. If it can't look within about five seconds, it answers.

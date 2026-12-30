@@ -269,6 +269,11 @@ impl Job {
         relay::is_relay(&self.params.transport_meta)
     }
 
+    /// Whether it runs again after it was cut off or failed.
+    fn is_cut_off(&self) -> bool {
+        self.burst.as_ref().is_some_and(|turn| !turn.is_empty())
+    }
+
     /// Whether it only brings what is in a file sent before (see [`Host::later`]).
     fn is_late_file(&self) -> bool {
         self.params.transport_meta.get(LATE_FILE_META).is_some()
@@ -402,6 +407,8 @@ struct Turn {
     carries_on: bool,
     /// Someone talked over it while no model loop ran. Only a turn that carries on heeds it.
     talked_over: bool,
+    /// Another copy of the agent answered it ([`Host::answered_meanwhile`]).
+    answered_elsewhere: bool,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -466,6 +473,7 @@ impl Turn {
             goes_on: false,
             carries_on: false,
             talked_over: false,
+            answered_elsewhere: false,
             notes: Default::default(),
             opening: job.clone(),
             tell: None,
@@ -480,6 +488,13 @@ impl Turn {
             mailbox.steers.iter_mut().take(read).flatten()
         });
         self.absorbed.iter_mut().chain(steers)
+    }
+
+    /// Every message it answers by now. What it hasn't read yet gets a turn of its own.
+    fn keys(&mut self) -> Vec<String> {
+        let mut keys = vec![self.key.clone()];
+        keys.extend(self.read().map(|job| job.key.clone()));
+        keys
     }
 
     /// Tells whoever listens each message it has read and not told of yet.
@@ -755,6 +770,8 @@ struct Inner {
     silent: Mutex<HashMap<String, Sender<()>>>,
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<HashMap<String, Conv>>,
+    /// What each side turn that runs is on, and what stops it. One can outlast its chat's `convs`.
+    besides: Mutex<Vec<(CancelToken, Vec<Job>)>>,
     active_keys: Mutex<HashSet<String>>,
     queued: AtomicUsize,
     /// The agent's other copies, when it may have any.
@@ -1056,6 +1073,7 @@ impl Host {
                 silent: Mutex::new(HashMap::new()),
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::new(HashMap::new()),
+                besides: Mutex::default(),
                 active_keys: Mutex::new(HashSet::new()),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
@@ -2635,9 +2653,13 @@ impl Host {
     fn drain(&self, ck: &str, first: Job) {
         let mut next = Some(first);
         while let Some(mut job) = next {
-            self.gather(&mut job, ck);
+            // Asked of each message by itself: the next one may not have been answered.
+            let answered = self.answered_while_away(&job);
+            if !answered {
+                self.gather(&mut job, ck);
+            }
             let key = job.key.clone();
-            let outcome = ouro_core::panics::catch(|| self.process(&job, ck));
+            let outcome = ouro_core::panics::catch(|| answered || self.process(&job, ck));
             let settled = outcome.unwrap_or_else(|said| {
                 let why = format!("turn worker panicked: {said}");
                 let store = &self.inner.store;
@@ -2653,6 +2675,9 @@ impl Host {
             let (absorbed, following) = self.finish_turn(ck);
             if !absorbed.is_empty() {
                 self.settle_absorbed(&key, settled, &absorbed);
+            }
+            if settled && !answered {
+                self.tell_answered(&job, &absorbed);
             }
             for steer in absorbed {
                 self.release(&steer.key);
@@ -3463,6 +3488,13 @@ impl Host {
         {
             return;
         }
+        if stream.held || self.answered_meanwhile(ctx.job, stream.id.is_some()) {
+            return;
+        }
+        if stream.id.is_none() && self.answered_in_parallel(ctx.job) {
+            stream.held = true;
+            return;
+        }
         let kind = if stream.id.is_none() {
             if let Some(typing) = group_typing {
                 self.typing(ctx.link, &ctx.job.params, TypingState::Start);
@@ -3476,6 +3508,7 @@ impl Host {
         // Streamed pieces are display only: the journaled final carries the whole text.
         let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
         if sent.is_ok() {
+            stream.shown.clone_from(&stream.buffer);
             self.note_writing(ctx.job, true, true);
         }
     }
@@ -3492,6 +3525,12 @@ impl Host {
         self.note_writing(ctx.job, false, false);
         let shows = &ctx.link.capabilities;
         if !shows.typing || !shows.streaming_edits {
+            return;
+        }
+        if !stream.buffer.trim().is_empty()
+            && !ouro_core::is_silent_reply(&stream.buffer)
+            && self.answered_meanwhile(ctx.job, false)
+        {
             return;
         }
         let said = std::mem::take(stream);
@@ -3527,6 +3566,24 @@ impl Host {
         stream: Option<StreamState>,
     ) -> bool {
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
+        let answers = matches!(
+            reply,
+            TurnReply::Text(_) | TurnReply::NeedsApproval(_) | TurnReply::Failed { .. }
+        );
+        let stopped = matches!(reply, TurnReply::Silent | TurnReply::Sent)
+            && self.was_answered(ck, &ctx.job.key);
+        if stopped || answers && self.answered_meanwhile(ctx.job, false) {
+            if let (Some(id), Some(started)) = (stream_id, stream) {
+                // What the person already saw of this answer stays, finished.
+                let _ = self.send_outbound_unjournaled(
+                    ctx,
+                    OutboundKind::StreamFinal,
+                    Some(id),
+                    &started.shown,
+                );
+            }
+            return true;
+        }
         // A tool error does not count as a successful reply. It must not make
         // the same turn's final text a second copy of an uncertain caption.
         let reply = if let TurnReply::Text(text) = &reply
@@ -3597,7 +3654,8 @@ impl Host {
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if text == crate::runner::REFUSAL_REPLY);
-                let notice = (!receipt)
+                let elsewhere = self.answered_meanwhile(ctx.job, false);
+                let notice = (!receipt && !elsewhere)
                     .then(|| {
                         crate::runner::refusal_notice(
                             store,
@@ -3637,6 +3695,7 @@ impl Host {
                 ctx.refusal_settled = true;
                 // A send already confirmed in this chat must not acquire a second answer.
                 if already_sent
+                    || elsewhere
                     || receipt
                     || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
                 {
@@ -7822,6 +7881,10 @@ struct Ctx<'a> {
 struct StreamState {
     id: Option<String>,
     buffer: String,
+    /// What of it the person can see.
+    shown: String,
+    /// It is shown only once it is whole ([`Host::answered_in_parallel`]).
+    held: bool,
 }
 
 /// The stream a turn's next message is written in. Each one closed before the turn's last took a
