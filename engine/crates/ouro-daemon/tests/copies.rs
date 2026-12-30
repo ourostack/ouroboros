@@ -1538,16 +1538,10 @@ fn copied_pause_question(on_studio: bool) {
         cut_off_in(&b.store, &session, &key, T0);
     }
     let backup = || b.store.get_scheduled_task(&task.id).unwrap().unwrap().body;
-    // The backup hears the original task, but its own copy of the file is missing.
-    for _ in 0..16 {
-        w.clock.advance(15 * SECOND);
-        a.copies.beat();
-        b.copies.beat();
-        assert!(b.scheduler.tick().errors.is_empty());
-        if !backup().enabled {
-            break;
-        }
-    }
+    // Restoring assigns an unpinned task to the original machine. Let that machine
+    // go quiet so the backup actually takes over before the habit file arrives.
+    a.copies.beat();
+    w.pass(5 * MINUTE, &[&b]);
     let question = "habit `errand` back on?";
     assert_eq!(total(&[&a, &b], question), 0);
     let waiting = backup();
