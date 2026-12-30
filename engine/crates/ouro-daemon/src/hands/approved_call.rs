@@ -2,23 +2,35 @@
 //! isn't spent on a tool nobody lists yet.
 
 use super::mcp_client::{McpClientTools, names_server};
-use ouro_core::{CancelToken, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::exec::Alive;
+use ouro_core::{
+    CancelToken, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long between looks at a starting server.
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
 
-/// `tools`, once the server `call` goes to has finished starting, within the time a start may take
-/// or until the turn is cancelled. When the server didn't come up, that one call says why. `None`
-/// when the daemon stops first: the answer is still good for the next one.
-pub(crate) fn once_started(
+/// What came of waiting for the server an approved call goes to.
+pub(crate) enum Waited {
+    /// It is up, the call goes to no server, or the turn was cancelled.
+    GoOn,
+    /// It didn't come up, and why.
+    NotStarted(String),
+    /// The daemon stops first: the answer is still good for the next one.
+    Stopping,
+}
+
+/// Waits until the server `call` goes to has finished starting, within the time a start may take
+/// or until the turn is cancelled.
+pub(crate) fn wait_for_server(
     servers: &McpClientTools,
-    tools: Arc<dyn ToolExecutor>,
     call: &ToolCall,
     cancel: &CancelToken,
     stopping: &CancelToken,
-) -> Option<Arc<dyn ToolExecutor>> {
+) -> Waited {
     let mine = || -> Vec<serde_json::Value> {
         let snapshot = servers.status_snapshot();
         let all = snapshot["servers"].as_array().into_iter().flatten();
@@ -27,19 +39,22 @@ pub(crate) fn once_started(
             .collect()
     };
     if mine().is_empty() || cancel.is_cancelled() {
-        return Some(tools);
+        return Waited::GoOn;
     }
-    // Starts what nobody has started. A start another turn began is waited for below.
+    let limit = servers.start_limit();
+    let deadline = Instant::now() + limit;
+    // Twice the limit, because the first look below may itself wait for a start.
+    let _alive = cancel.within(limit * 2, Alive::WaitingFor("an MCP server to start"));
+    // Starts what nobody has started. A start still going on is waited for below.
     servers.ensure_connected();
-    let deadline = Instant::now() + servers.start_limit();
     let down = loop {
         // Read before the tools: a start that ends in between is then in the list.
         let found = mine();
         if servers.descriptors().iter().any(|d| d.name == call.name) || cancel.is_cancelled() {
-            return Some(tools);
+            return Waited::GoOn;
         }
         if stopping.is_cancelled() {
-            return None;
+            return Waited::Stopping;
         }
         if found.iter().any(|s| s["status"] == "starting") && Instant::now() < deadline {
             std::thread::sleep(LOOK_AGAIN);
@@ -48,32 +63,63 @@ pub(crate) fn once_started(
         break found.into_iter().find(|s| s["connected"] != true);
     };
     let Some(down) = down else {
-        return Some(tools);
+        return Waited::GoOn;
     };
     let name = down["name"].as_str().unwrap_or_default();
     let error = down["error"].as_str().unwrap_or("it is still starting");
-    Some(Arc::new(NotStarted {
-        tools,
-        call_id: call.id.clone(),
-        tool: call.name.clone(),
-        why: format!(
-            "`{}` did not run: the `{name}` MCP server did not start: {error}",
-            call.name
-        ),
-    }))
+    Waited::NotStarted(format!(
+        "`{}` did not run: the `{name}` MCP server did not start: {error}",
+        call.name
+    ))
 }
 
 /// `tools`, with one call refused because its server didn't start. Asked again, the tool may run.
+/// Until that refusal the tool is listed with the `binding` it was approved under, or the turn
+/// would refuse the call before it gets here, without the reason.
+pub(crate) fn refusing(
+    tools: Arc<dyn ToolExecutor>,
+    call: &ToolCall,
+    binding: Option<&String>,
+    why: String,
+) -> Arc<dyn ToolExecutor> {
+    Arc::new(NotStarted {
+        tools,
+        call_id: call.id.clone(),
+        tool: call.name.clone(),
+        binding: binding.cloned(),
+        why,
+        refused: AtomicBool::new(false),
+    })
+}
+
 struct NotStarted {
     tools: Arc<dyn ToolExecutor>,
     call_id: String,
     tool: String,
+    binding: Option<String>,
     why: String,
+    refused: AtomicBool,
 }
 
 impl ToolExecutor for NotStarted {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        self.tools.descriptors()
+        let mut all = self.tools.descriptors();
+        if !self.refused.load(Ordering::SeqCst) {
+            all.retain(|d| d.name != self.tool);
+            all.push(ToolDescriptor {
+                name: self.tool.clone(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type": "object"}),
+                binding: self.binding.clone(),
+                effect: Effect::Write,
+                confirm: true,
+                defer_loading: false,
+                takes_repeatable: false,
+                refuses_guests: false,
+                in_chat: false,
+            });
+        }
+        all
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
@@ -87,9 +133,14 @@ impl ToolExecutor for NotStarted {
         cancel: &CancelToken,
     ) -> ToolOutcome {
         if call.id == self.call_id && call.name == self.tool {
+            self.refused.store(true, Ordering::SeqCst);
             return ToolOutcome::error(self.why.clone());
         }
         self.tools.execute_cancellable(call, ctx, cancel)
+    }
+
+    fn why_missing(&self, tool: &str) -> Option<String> {
+        self.tools.why_missing(tool)
     }
 }
 
@@ -124,12 +175,21 @@ mod tests {
             action_key: None,
         };
         let going = CancelToken::new();
-        let tools =
-            once_started(servers, servers.clone(), &call("approved"), &going, &going).unwrap();
+        let Waited::NotStarted(why) = wait_for_server(servers, &call("approved"), &going, &going)
+        else {
+            panic!("a program that doesn't exist started");
+        };
+        let tools = refusing(servers.clone(), &call("approved"), None, why);
+        let listed = || {
+            let all = tools.descriptors();
+            all.iter().any(|d| d.name == "mcp__gone__poke")
+        };
+        assert!(listed(), "the approved call must get as far as its reason");
 
         let refused = tools.execute(&call("approved"), &ctx);
         let error = servers.status_snapshot()["servers"][0]["error"].clone();
         assert!(refused.is_error);
+        assert!(!listed(), "the model is offered a tool nobody serves");
         assert_eq!(
             refused.content,
             format!(

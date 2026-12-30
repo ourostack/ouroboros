@@ -2887,6 +2887,7 @@ impl Daemon {
         )
         .with_sampler(lane_sampler(self.bundle(), &lanes))
         .with_before_start(self.desk_restorer())
+        .waiting_for_starts()
         .without_stderr_files()
     }
 
@@ -8172,6 +8173,25 @@ impl Daemon {
         // The yes can come from anywhere, so the session says which chat goes on.
         let sense = req.session.split(':').next().unwrap_or_default();
         let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
+        let brief = history.get(opened).map(spoken_text).unwrap_or_default();
+        let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
+        // Before the answer is used up too, and before the tools are gathered: a server still
+        // starting lists none yet, so the call would be refused as unknown and a sub-agent would
+        // go without them.
+        let approved = checkpoint
+            .as_ref()
+            .filter(|cp| answer.approved && cp.stage.is_pending());
+        let mut not_started = None;
+        if let Some(cp) = approved {
+            let (servers, stopping) = (&self.mcp_tools, &self.stopping);
+            match hands::approved_call::wait_for_server(servers, &cp.tool_call, &cancel, stopping) {
+                hands::approved_call::Waited::GoOn => {}
+                hands::approved_call::Waited::NotStarted(why) => not_started = Some((cp, why)),
+                hands::approved_call::Waited::Stopping => {
+                    return early_err(DaemonError::ApprovalStillWaits);
+                }
+            }
+        }
         let mut tools = self.tools_with_subagents(
             habit_origin,
             shared,
@@ -8189,6 +8209,13 @@ impl Daemon {
             &req.session,
             Arc::new(CompositeTools::new(vec![rest.clone(), rest.watch(tools)])),
         );
+        let active_tools = match not_started {
+            Some((cp, why)) => {
+                let binding = cp.bindings().and_then(|all| all.get(&cp.tool_call.name));
+                hands::approved_call::refusing(active_tools, &cp.tool_call, binding, why)
+            }
+            None => active_tools,
+        };
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
         // `req` is the approval's own message, which may be in another place than the question.
@@ -8243,8 +8270,6 @@ impl Daemon {
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
         let rng = OsRng;
-        let brief = history.get(opened).map(spoken_text).unwrap_or_default();
-        let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
         let approvals = if listing.is_some()
             && let Some(key) = original_key.as_deref()
         {
@@ -8267,27 +8292,6 @@ impl Daemon {
             }
         } else {
             None
-        };
-        // Before the answer is used up too: a server still starting lists no tools yet, so the
-        // call would be refused as unknown.
-        let approved = checkpoint
-            .as_ref()
-            .filter(|cp| answer.approved && cp.stage.is_pending());
-        let active_tools = match approved {
-            Some(cp) => {
-                let ready = hands::approved_call::once_started(
-                    &self.mcp_tools,
-                    active_tools,
-                    &cp.tool_call,
-                    &cancel,
-                    &self.stopping,
-                );
-                match ready {
-                    Some(tools) => tools,
-                    None => return early_err(DaemonError::ApprovalStillWaits),
-                }
-            }
-            None => active_tools,
         };
         let deps = self.deps(
             &looped,

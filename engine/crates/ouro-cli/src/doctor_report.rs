@@ -2178,10 +2178,12 @@ fn desk_line(desk: &Value) -> Option<Line> {
         let says = format!("{has}, but the running daemon started without it");
         return Some(red(says, "run `ouro-v2 restart`"));
     }
-    // A server starts with the first turn that offers its tools, so one not started yet is fine.
+    // A server starts with the first turn that offers its tools, so one not started yet is fine,
+    // and so is one still starting, whatever its last start came to.
     if let Some(broken) = desks
         .iter()
-        .find(|s| s["connected"] != json!(true) && s["last_error"].is_string())
+        .filter(|s| s["connected"] != json!(true) && s["status"] != "starting")
+        .find(|s| s["last_error"].is_string())
     {
         let says = format!(
             "`{}` isn't working: {}",
@@ -2290,8 +2292,8 @@ fn package_line(server: &Value) -> Option<Line> {
 
 /// The `mcp` lines for the running daemon's MCP servers other than Desk's, which `desk` covers:
 /// one red line per server that isn't running and won't come back on a call, saying when Ouro
-/// tries again, and per server that says it is signed out, or one green line. None without a
-/// daemon or servers.
+/// tries again, and per server that says it is signed out, or one green line. One still starting
+/// is only slow, so it is named on the green line. None without a daemon or servers.
 fn mcp_lines(mcp: &Value) -> Vec<Line> {
     let Some(servers) = mcp["servers"].as_array() else {
         return Vec::new();
@@ -2371,15 +2373,36 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
             });
         }
     }
+    let starting: Vec<String> = servers
+        .iter()
+        .filter(|s| s["status"] == "starting")
+        .map(|s| {
+            let mut says = format!("`{}` is still starting", text(&s["name"]));
+            if let (Some(so_far), Some(limit)) = (
+                s["starting_for_secs"].as_u64(),
+                s["start_limit_secs"].as_u64(),
+            ) {
+                says.push_str(&format!(
+                    " after {so_far}s and may take up to {limit}s, so there is nothing to fix"
+                ));
+            }
+            says
+        })
+        .collect();
     if out.is_empty() {
         let mut says = format!("{connected} of {} servers connected", servers.len());
-        let waiting = servers.len() - connected;
+        for slow in &starting {
+            says.push_str(&format!("; {slow}"));
+        }
+        let waiting = servers.len() - connected - starting.len();
         if waiting > 0 {
             says.push_str(&format!(
                 "; {waiting} start or restart on the next turn or call that needs them"
             ));
         }
         out.push(Line::green("mcp", says));
+    } else {
+        unsaid.extend(starting.into_iter().map(|s| Line::green("mcp", s)));
     }
     out[0].unread = unread;
     out.extend(servers.iter().filter_map(|s| package_line(s)));
@@ -3885,6 +3908,20 @@ for line in sys.stdin:
                 .starts_with("run the `mcpServers.gh` command from agent.json by hand"),
             "{red:?}"
         );
+        // A slow start is not a fault, alone or beside one, whatever the last start came to.
+        let slow = json!({"name": "web", "status": "starting", "last_error": "it stopped",
+            "starting_for_secs": 20, "start_limit_secs": 300});
+        let words = "`web` is still starting after 20s and may take up to 300s, so there is nothing to fix";
+        let alone = mcp_lines(&json!({"servers": [slow]}));
+        assert!(alone.len() == 1 && alone[0].ok, "{alone:?}");
+        assert_eq!(
+            alone[0].says,
+            format!("0 of 1 servers connected; {words}")
+        );
+        let failed = json!({"name": "gh", "status": "failed", "error": "it kept stopping"});
+        let both = mcp_lines(&json!({"servers": [slow, failed]}));
+        assert!(!both[0].ok && both[0].says.contains("`gh`"), "{both:?}");
+        assert!(both[1].ok && both[1].says == words, "{both:?}");
         // What each server says about its own sign-in, with `--probe`.
         let asked = |status: &str, sign_ins: Value| {
             let servers = json!([{"name": "web", "status": status}]);
@@ -3985,6 +4022,9 @@ for line in sys.stdin:
             (ok, says.as_str()),
             (false, "`desk` isn't working: no node")
         );
+
+        let slow = json!([{"name": "desk", "connected": false, "status": "starting", "last_error": "it stopped"}]);
+        assert!(line(desk(slow)).unwrap().0, "a slow start is not a fault");
 
         let missing =
             |servers: Value| line(json!({"error": "not here yet", "servers": servers})).unwrap();

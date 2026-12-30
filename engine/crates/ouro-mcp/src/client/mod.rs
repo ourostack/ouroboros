@@ -158,6 +158,7 @@ struct Inner {
     stop: AtomicBool,
     closed: AtomicBool,
     reinit: Mutex<()>,
+    start_deadline: Mutex<Option<Instant>>,
 }
 
 pub struct Client {
@@ -170,6 +171,31 @@ impl Client {
         transport: Box<dyn Transport>,
         handler: Arc<dyn ClientHandler>,
         options: ClientOptions,
+    ) -> Result<Client> {
+        Self::open(transport, handler, options, None)
+    }
+
+    /// [`Self::connect`] for a server that may be slow to start: until
+    /// [`Self::finish_startup`], every request has until `deadline`, in place of
+    /// [`ClientOptions::request_timeout`].
+    pub fn connect_before(
+        transport: Box<dyn Transport>,
+        handler: Arc<dyn ClientHandler>,
+        options: ClientOptions,
+        deadline: Instant,
+    ) -> Result<Client> {
+        Self::open(transport, handler, options, Some(deadline))
+    }
+
+    pub fn finish_startup(&self) {
+        lock(&self.inner.start_deadline).take();
+    }
+
+    fn open(
+        transport: Box<dyn Transport>,
+        handler: Arc<dyn ClientHandler>,
+        options: ClientOptions,
+        start_deadline: Option<Instant>,
     ) -> Result<Client> {
         let inbound = transport
             .take_inbound()
@@ -190,6 +216,7 @@ impl Client {
             stop: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             reinit: Mutex::new(()),
+            start_deadline: Mutex::new(start_deadline),
         });
         let dispatcher = Arc::clone(&inner);
         std::thread::spawn(move || dispatcher.run(inbound));
@@ -603,7 +630,11 @@ impl Inner {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let started = Instant::now();
         // Only a tool call may go on for as long as it gets on.
-        let fixed = limit.or((method != "tools/call").then_some(self.options.request_timeout));
+        let starting = lock(&self.start_deadline)
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let fixed = limit
+            .or(starting)
+            .or((method != "tools/call").then_some(self.options.request_timeout));
         let limit = fixed.unwrap_or(self.options.call_timeout);
         let (answer, rx) = channel();
         let waiting = Pending {

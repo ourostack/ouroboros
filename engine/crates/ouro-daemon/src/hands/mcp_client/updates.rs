@@ -18,6 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::Duration;
 
+/// How long npm has to answer the hourly check.
+// 15 s: Copilot 2026-12-30, what it was while it shared a server's startup limit; kept, not measured
+const NPM_WAIT: Duration = Duration::from_secs(15);
 const REGISTRY: &str = "https://registry.npmjs.org";
 
 pub(super) fn read_config(root: &Path) -> Result<(String, Value), String> {
@@ -524,7 +527,7 @@ impl ServerSlot {
     }
 }
 
-impl McpClientTools {
+impl Servers {
     pub(crate) fn has_packages(&self) -> bool {
         self.lock_inner().slots.iter().any(|s| s.package.is_some())
     }
@@ -562,6 +565,14 @@ impl McpClientTools {
             // 2 min: Copilot 2026-12-28, a busy GitHub Mac took over 15 s to start a small Python script; guess, not measured
             Some(_) => self.timeout.max(Duration::from_secs(120)),
             None => self.timeout,
+        }
+    }
+
+    /// How long a turn waits for a start. Tests that set `registry` wait for all of it.
+    pub(super) fn turn_wait(&self) -> Duration {
+        match self.registry.get() {
+            Some(_) => self.start_limit(),
+            None => self.turn_wait.min(self.timeout),
         }
     }
 
@@ -660,9 +671,10 @@ impl McpClientTools {
 
     /// What npm says `saved` needs, if it answers in time.
     fn ask_before_start(&self, saved: &Version, startup: &Startup) -> Option<Release> {
-        // Slugger, 2026-12-27: half of what is left, so the server still has time to start when
-        // npm is slow. A judgement, not a measurement.
-        let patience = startup.remaining() / 2;
+        // Slugger, 2026-12-27: half of the time to start, so the server still has some when npm is
+        // slow. Copilot 2026-12-30: and half of what a turn waits, now that a start may take
+        // longer than that. Judgements, not measurements.
+        let patience = (startup.remaining() / 2).min(self.turn_wait() / 2);
         let registry = self.registry.get().map_or(REGISTRY, String::as_str);
         let (registry, saved) = (registry.to_string(), saved.clone());
         let (tx, rx) = mpsc::sync_channel(1);
@@ -739,7 +751,7 @@ impl McpClientTools {
             let name = &server.entry.name;
             let release = match latest.filter(|latest| latest.version == launch) {
                 Some(latest) => latest.clone(),
-                None => match published(registry, Some(&launch), super::DEFAULT_CONNECT_TIMEOUT) {
+                None => match published(registry, Some(&launch), NPM_WAIT) {
                     Ok(release) => release,
                     Err(_) => continue,
                 },
@@ -786,7 +798,7 @@ impl McpClientTools {
             }
             let release = match latest.filter(|latest| latest.version == saved) {
                 Some(latest) => Ok(latest.clone()),
-                None => published(registry, Some(&saved), super::DEFAULT_CONNECT_TIMEOUT),
+                None => published(registry, Some(&saved), NPM_WAIT),
             };
             if let Ok(release) = release {
                 self.keep_refused(&entry.name, &release);
@@ -794,8 +806,17 @@ impl McpClientTools {
         }
     }
 
-    fn try_release(&self, entry: &McpServerEntry, next: &Version) -> Result<Connection, String> {
-        let budget = Arc::new(Startup::new(self.start_limit(), self.call_timeout));
+    /// Starts `next` beside the running release, or, with `calls_wait`, in place of one that is
+    /// down, whose calls wait for the answer.
+    fn try_release(
+        &self,
+        entry: &McpServerEntry,
+        next: &Version,
+        calls_wait: bool,
+    ) -> Result<Connection, String> {
+        let wait = self.turn_wait();
+        let limit = if calls_wait { wait } else { self.start_limit() };
+        let budget = Arc::new(Startup::new(limit, wait, self.call_timeout));
         let mut conn = self
             .connect_before(entry, &budget)
             .result
@@ -816,7 +837,7 @@ impl McpClientTools {
         let Ok(_checking) = self.update_lock.try_lock() else {
             return;
         };
-        let latest = url.map(|url| published(url, None, super::DEFAULT_CONNECT_TIMEOUT));
+        let latest = url.map(|url| published(url, None, NPM_WAIT));
         self.take_updates(latest.as_ref(), turn, idle);
         if let Some(url) = url {
             let latest = latest.as_ref().and_then(|latest| latest.as_ref().ok());
@@ -872,7 +893,7 @@ impl McpClientTools {
                 continue;
             }
             let next = candidate.version;
-            let trial = self.try_release(&candidate.entry, &next);
+            let trial = self.try_release(&candidate.entry, &next, candidate.previous.is_none());
             let still_idle = idle();
             let mut inner = self.lock_inner();
             if inner.closed {

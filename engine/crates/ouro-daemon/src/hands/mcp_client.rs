@@ -6,9 +6,11 @@
 //!   entry declares `url`).
 //! - Bundle edits retire only changed or removed configurations. A turn keeps the routes it
 //!   saw, never a lease on a process: only calls already using a connection keep it alive.
-//! - The first turn starts servers in parallel. Each has one deadline from credential lookup
-//!   through discovery and startup retries. Other turns use the tools already connected. A
-//!   server that never started is tried again by the first turn after a wait that doubles with
+//! - The first turn starts servers in parallel, each in a thread of its own that outlives the
+//!   turn's wait. The turn waits a little (`TURN_WAIT`) and goes on with the tools already
+//!   connected, so a person is answered; a slower server's tools appear once it is up. Each start
+//!   has one deadline (`START_LIMIT`) from credential lookup through discovery and startup
+//!   retries. Other turns wait for no start but their own. A server that never started is tried again by the first turn after a wait that doubles with
 //!   each failure (1 minute up to 30 by default), and the end of a crashed start's stderr is kept
 //!   in the bundle's `state/mcp/<server>.stderr`, never quoted in status or logs.
 //! - Restarts a server that stopped: a call to one of its tools that finds its stdio process
@@ -51,7 +53,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 mod updates;
@@ -60,7 +62,12 @@ pub use updates::set_updates;
 /// What a server needs done each time it is about to start, or why that failed.
 pub type BeforeStart = Arc<dyn Fn(&McpServerEntry) -> Result<(), String> + Send + Sync>;
 
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a server may take to start, everything included.
+// 5 min: Copilot 2026-12-30, #5191 measured healthy servers taking up to 91 s on a Mac at load 300; about 3 times that, a guess
+const START_LIMIT: Duration = Duration::from_secs(300);
+/// How long a turn, or a call that restarts a server, waits for a start before it goes on without.
+// 15 s: Copilot 2026-12-30, what a turn has waited since servers got a startup deadline, when it was also the whole start's limit; kept, not measured
+const TURN_WAIT: Duration = Duration::from_secs(15);
 const MAX_MCP_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_TOOL_NAME: usize = 64;
 /// How long to wait for a stopped server's stderr to end before reading it. The wait ends as
@@ -639,12 +646,25 @@ impl InnerState {
 }
 
 /// Manages configured `agent.json` `mcpServers` and exposes discovered tools as
-/// `mcp__<server>__<tool>` through [`ToolExecutor`].
-pub struct McpClientTools {
+/// `mcp__<server>__<tool>` through [`ToolExecutor`]. Dropping it stops the servers, and the starts
+/// still going on, which share only its [`Servers`].
+pub struct McpClientTools(Arc<Servers>);
+
+impl std::ops::Deref for McpClientTools {
+    type Target = Servers;
+
+    fn deref(&self) -> &Servers {
+        &self.0
+    }
+}
+
+/// What a start needs while it runs beside the turn that began it.
+pub struct Servers {
     bundle_root: PathBuf,
     credentials: Arc<CredentialManager>,
     redactor: Arc<SecretRedactor>,
     timeout: Duration,
+    turn_wait: Duration,
     call_timeout: Duration,
     restart_policy: RestartPolicy,
     startup_log: Arc<dyn TelemetrySink>,
@@ -652,6 +672,8 @@ pub struct McpClientTools {
     /// Where [`updates`] asks about releases at a start, in place of public npm.
     registry: OnceLock<String>,
     inner: Mutex<InnerState>,
+    /// Told when a start of a server that has run ends, or its slot goes.
+    start_ended: Condvar,
     /// Answers `sampling/createMessage` for servers configured with `"sampling": true`.
     sampler: Option<Arc<dyn ClientHandler>>,
     before_start: Option<BeforeStart>,
@@ -1736,6 +1758,10 @@ struct StartFailure {
 }
 
 impl StartFailure {
+    fn no_thread() -> Self {
+        Self::plain("Ouro could not start a thread for it".into())
+    }
+
     fn plain(error: String) -> Self {
         Self {
             error,
@@ -1760,10 +1786,25 @@ struct BootOutcome {
     recovered_from: Option<StartFailure>,
 }
 
+impl BootOutcome {
+    fn no_thread() -> Self {
+        Self {
+            result: Err(StartFailure::no_thread()),
+            notes: Vec::new(),
+            restarts: 0,
+            recent_restarts: VecDeque::new(),
+            recovered_from: None,
+        }
+    }
+}
+
 /// One budget per server, including lookups and writes that have no RPC timeout.
 struct Startup {
+    began: Instant,
     deadline: Instant,
     timeout: Duration,
+    /// How long the server may take over anything but a tool call, once it has started.
+    message_timeout: Duration,
     /// For the connection it opens: [`ClientOptions::call_timeout`].
     call_timeout: Duration,
     // The supervisor owns the transport until handoff, even if the RPC worker exits first.
@@ -1777,10 +1818,13 @@ enum StartupChild {
 }
 
 impl Startup {
-    fn new(timeout: Duration, call_timeout: Duration) -> Self {
+    fn new(timeout: Duration, message_timeout: Duration, call_timeout: Duration) -> Self {
+        let began = Instant::now();
         Self {
-            deadline: Instant::now() + timeout,
+            began,
+            deadline: began + timeout,
             timeout,
+            message_timeout,
             call_timeout,
             child: Mutex::new(StartupChild::Pending),
         }
@@ -1880,7 +1924,7 @@ fn open_connection(
                     HttpTransportOptions {
                         headers,
                         read_timeout: call_timeout,
-                        message_timeout: startup.timeout,
+                        message_timeout: startup.message_timeout,
                         ..HttpTransportOptions::default()
                     },
                 )
@@ -1894,17 +1938,18 @@ fn open_connection(
     let options = ClientOptions {
         client_name: "ouroboros-v2".into(),
         client_version: ENGINE_VERSION.into(),
-        request_timeout: startup.timeout,
+        request_timeout: startup.message_timeout,
         call_timeout,
         roots: Vec::new(),
     };
-    let client = Client::connect(transport, handler, options)
+    let client = Client::connect_before(transport, handler, options, startup.deadline)
         .map_err(|e| start_failure("initialize", &e, stdio.as_deref()))?;
     startup.check()?;
     let tools = client
         .tools()
         .map_err(|e| start_failure("tools/list", &e, stdio.as_deref()))?;
     startup.check()?;
+    client.finish_startup();
     if let Some(http) = starting_http {
         http.finish_startup();
     }
@@ -2202,11 +2247,12 @@ impl McpClientTools {
         let bundle_root = bundle_root.into();
         let mut slots: Vec<_> = entries.into_iter().map(ServerSlot::new).collect();
         updates::identify(&bundle_root, &mut slots);
-        Self {
+        Self(Arc::new(Servers {
             bundle_root,
             credentials,
             redactor,
-            timeout: DEFAULT_CONNECT_TIMEOUT,
+            timeout: START_LIMIT,
+            turn_wait: TURN_WAIT,
             call_timeout: ClientOptions::default().call_timeout,
             restart_policy: RestartPolicy::default(),
             startup_log: Arc::new(NullSink),
@@ -2219,65 +2265,77 @@ impl McpClientTools {
                 routes: Arc::default(),
                 config_diagnostics,
             }),
+            start_ended: Condvar::new(),
             sampler: None,
             before_start: None,
             keeps_stderr: true,
+        }))
+    }
+
+    /// Changes the settings, which are fixed once a server has begun to start.
+    fn set(&mut self, change: impl FnOnce(&mut Servers)) {
+        if let Some(servers) = Arc::get_mut(&mut self.0) {
+            change(servers);
         }
     }
 
     /// Leaves the bundle's `state/mcp/<server>.stderr` files alone: they are about the running
     /// daemon's own servers, and a second process that starts the same servers would replace them.
     pub fn without_stderr_files(mut self) -> Self {
-        self.keeps_stderr = false;
+        self.set(|s| s.keeps_stderr = false);
         self
-    }
-
-    fn keep_stderr(&self, server: &str, stderr: Option<&str>) -> Option<PathBuf> {
-        self.keeps_stderr
-            .then(|| keep_stderr(&self.bundle_root, server, stderr))
-            .flatten()
     }
 
     /// Installs the handler that answers sampling for servers configured with `"sampling": true`.
     pub fn with_sampler(mut self, sampler: Arc<dyn ClientHandler>) -> Self {
-        self.sampler = Some(sampler);
+        self.set(|s| s.sampler = Some(sampler));
         self
     }
 
     /// Runs `ready` each time a server is about to start; its error is why that start failed.
     pub fn with_before_start(mut self, ready: BeforeStart) -> Self {
-        self.before_start = Some(ready);
+        self.set(|s| s.before_start = Some(ready));
         self
     }
 
+    /// [`Self::set_timeout`].
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.set_timeout(timeout);
         self
     }
 
+    /// Gives a start `timeout`, all of which a turn waits.
     pub fn set_timeout(&mut self, timeout: Duration) {
-        self.timeout = timeout;
+        self.set(|s| (s.timeout, s.turn_wait) = (timeout, timeout));
+    }
+
+    /// How long a turn waits for a start before it goes on without that server.
+    pub fn with_turn_wait(mut self, wait: Duration) -> Self {
+        self.set(|s| s.turn_wait = wait);
+        self
+    }
+
+    /// Waits for every start to end, for a caller that nobody is talking to.
+    pub fn waiting_for_starts(mut self) -> Self {
+        self.set(|s| s.turn_wait = s.timeout);
+        self
     }
 
     /// How long a call may go without a sign of progress ([`ClientOptions::call_timeout`]).
     pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
-        self.call_timeout = timeout;
+        self.set(|s| s.call_timeout = timeout);
         self
     }
 
     pub fn with_startup_log(mut self, log: Arc<dyn TelemetrySink>) -> Self {
-        self.startup_log = log;
+        self.set(|s| s.startup_log = log);
         self
     }
 
     /// Replaces the default [`RestartPolicy`] (3 restarts a minute, 2 seconds apart).
     pub fn with_restart_policy(mut self, policy: RestartPolicy) -> Self {
-        self.restart_policy = policy;
+        self.set(|s| s.restart_policy = policy);
         self
-    }
-
-    fn lock_inner(&self) -> MutexGuard<'_, InnerState> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn configured_count(&self) -> usize {
@@ -2319,6 +2377,7 @@ impl McpClientTools {
             .any(|s| !matches!(s.state, ServerState::Pending));
         inner.rebuild_routes();
         drop(inner);
+        self.start_ended.notify_all();
 
         // Dropping our Arc<Client> closes the connection only after its last call finishes.
         // Both that close and aborting a start can wait for a child; never hold the registry.
@@ -2338,7 +2397,8 @@ impl McpClientTools {
     /// `diagnostics()` and never crash the caller. A stdio server whose process exits during
     /// startup is started again under the restart policy, then left down at its cap. A server
     /// that never started is tried again by a later call once its wait is over (see
-    /// [`RestartPolicy`]), so the turn that makes that call waits for one start.
+    /// [`RestartPolicy`]). The call waits for the starts it began, no longer than a turn waits;
+    /// a slower one goes on, and its tools appear once it is up.
     pub fn ensure_connected(&self) {
         let starts: Vec<_> = {
             let mut guard = self.lock_inner();
@@ -2355,7 +2415,7 @@ impl McpClientTools {
                 })
                 .map(|slot| {
                     let first = matches!(slot.state, ServerState::Pending);
-                    let startup = Arc::new(Startup::new(self.start_limit(), self.call_timeout));
+                    let startup = self.new_startup();
                     slot.previous_start = Arc::downgrade(&startup);
                     slot.state = ServerState::Starting(Arc::clone(&startup));
                     (Arc::clone(&slot.server), startup, first)
@@ -2366,21 +2426,55 @@ impl McpClientTools {
             return;
         }
 
-        std::thread::scope(|scope| {
-            for (server, startup, first) in starts {
-                scope.spawn(move || {
-                    let entry = self.pick_release(&server, &startup);
-                    let outcome = if first {
-                        self.start_at_boot(&entry, &startup)
-                    } else {
-                        self.retry_boot(&entry, &startup)
-                    };
-                    drop(startup);
-                    self.publish_start(&server, outcome);
-                    self.remember_release(&server);
-                });
+        // Nothing is ever sent: each start holds a sender, and the last one to end drops the last.
+        let (going, ended) = mpsc::channel::<()>();
+        for (server, startup, first) in starts {
+            let going = going.clone();
+            let (servers, starting) = (Arc::clone(&self.0), Arc::clone(&server));
+            let began = std::thread::Builder::new().spawn(move || {
+                let entry = servers.pick_release(&starting, &startup);
+                let outcome = if first {
+                    servers.start_at_boot(&entry, &startup)
+                } else {
+                    servers.retry_boot(&entry, &startup)
+                };
+                drop(startup);
+                servers.publish_start(&starting, outcome);
+                servers.remember_release(&starting);
+                drop(servers);
+                drop(going);
+            });
+            if began.is_err() {
+                self.publish_start(&server, BootOutcome::no_thread());
             }
-        });
+        }
+        drop(going);
+        let wait = self.turn_wait();
+        if wait < self.start_limit() {
+            let _ = ended.recv_timeout(wait);
+        } else {
+            let _ = ended.recv();
+        }
+    }
+}
+
+impl Servers {
+    fn keep_stderr(&self, server: &str, stderr: Option<&str>) -> Option<PathBuf> {
+        self.keeps_stderr
+            .then(|| keep_stderr(&self.bundle_root, server, stderr))
+            .flatten()
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, InnerState> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn new_startup(&self) -> Arc<Startup> {
+        Arc::new(Startup::new(
+            self.start_limit(),
+            self.turn_wait(),
+            self.call_timeout,
+        ))
     }
 
     fn publish_start(&self, server: &Arc<Server>, outcome: BootOutcome) {
@@ -2497,20 +2591,21 @@ impl McpClientTools {
                 }
             }
         };
-        // A deliberate abort on removal must not report a failure for a replacement.
-        if let Err(failure) = &outcome.result
-            && !abandoned
-        {
-            self.startup_log.emit(
-                TelemetryEvent::new(
-                    "daemon",
-                    "mcp_server_error",
-                    Level::Error,
-                    SystemClock.now_ms(),
-                )
+        let took_ms = u64::try_from(startup.began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let ended = |name, level| {
+            TelemetryEvent::new("daemon", name, level, SystemClock.now_ms())
                 .attr("server", server)
-                .attr("error", failure.error.as_str()),
-            );
+                .attr("took_ms", took_ms)
+        };
+        match &outcome.result {
+            Ok(_) => self
+                .startup_log
+                .emit(ended("mcp_server_connected", Level::Info)),
+            // A deliberate abort on removal must not report a failure for a replacement.
+            Err(_) if abandoned => {}
+            Err(failure) => self.startup_log.emit(
+                ended("mcp_server_error", Level::Error).attr("error", failure.error.as_str()),
+            ),
         }
         outcome
     }
@@ -2556,12 +2651,63 @@ impl McpClientTools {
         }
     }
 
+    /// Starts again a server that has run, publishing how that ended.
+    fn restart(&self, server: &Arc<Server>, startup: Arc<Startup>) {
+        // Vault notes were reported when the server first started, so a restart drops them.
+        let entry = self.pick_release(server, &startup);
+        let result = self.connect_before(&entry, &startup).result;
+        drop(startup);
+        self.publish_restart(server, result);
+    }
+
+    fn publish_restart(&self, server: &Server, result: Result<Connection, StartFailure>) {
+        let mut inner = self.lock_inner();
+        if inner.closed {
+            return;
+        }
+        let Some(slot) = inner.slot(server) else {
+            return;
+        };
+        match result {
+            Ok(conn) => {
+                slot.tools = conn.tools;
+                slot.state = ServerState::Connected {
+                    client: conn.client,
+                    stdio: conn.stdio,
+                };
+                inner.rebuild_routes();
+            }
+            Err(failure) => slot.fail(failure.error, None),
+        }
+        drop(inner);
+        self.start_ended.notify_all();
+    }
+
+    /// The registry once `server` isn't starting, or a turn's wait is over.
+    fn once_start_ended(&self, server: &Server) -> MutexGuard<'_, InnerState> {
+        let starting = |inner: &mut InnerState| {
+            let slot = inner.slot(server);
+            slot.is_some_and(|slot| matches!(slot.state, ServerState::Starting(_)))
+        };
+        let (inner, wait) = (self.lock_inner(), self.turn_wait());
+        if wait < self.start_limit() {
+            let waited = self.start_ended.wait_timeout_while(inner, wait, starting);
+            waited.unwrap_or_else(PoisonError::into_inner).0
+        } else {
+            let waited = self.start_ended.wait_while(inner, starting);
+            waited.unwrap_or_else(PoisonError::into_inner)
+        }
+    }
+}
+
+impl McpClientTools {
     /// A connection to `server` that is up, with what its tool list says about `tool` (the
     /// tool's name on the server), read at the same moment so a call is checked against the
     /// list of the connection it is sent on. When the server is down (its process exited, its
     /// connection closed, or `lost` is the connection a call just saw fail), this retires the
     /// dead connection, reaping its process, and starts the server again once if the restart
-    /// policy allows, first waiting out the backoff.
+    /// policy allows, first waiting out the backoff. A call that finds it starting waits for that
+    /// start. Either waits no longer than a turn does; a slower start goes on, for a later call.
     fn live_client(
         &self,
         server: &Arc<Server>,
@@ -2572,8 +2718,8 @@ impl McpClientTools {
             down: "Ouro shut its MCP servers down".into(),
             outcome: String::new(),
         };
-        // Calls that find the server down at the same moment restart it once, one after another.
-        let _restarting = server
+        // Of the calls that find the server down at the same moment, one restarts it.
+        let restarting = server
             .restart
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -2623,7 +2769,7 @@ impl McpClientTools {
         }
 
         // Start it again if the policy allows, waiting out the backoff first.
-        let (down, startup, server) = loop {
+        let (down, startup) = loop {
             let mut inner = self.lock_inner();
             if inner.closed {
                 return Err(shut_down());
@@ -2634,6 +2780,9 @@ impl McpClientTools {
                 .last_error
                 .clone()
                 .unwrap_or_else(|| "it stopped".into());
+            if matches!(slot.state, ServerState::Starting(_)) {
+                break (down, None);
+            }
             match restart_gate(&slot.recent_restarts, now, &self.restart_policy) {
                 Gate::Go => {
                     if slot
@@ -2647,11 +2796,11 @@ impl McpClientTools {
                         });
                     }
                     slot.spend_restart(now, self.restart_policy.window);
-                    let startup = Arc::new(Startup::new(self.start_limit(), self.call_timeout));
+                    let startup = self.new_startup();
                     slot.previous_start = Arc::downgrade(&startup);
                     slot.state = ServerState::Starting(Arc::clone(&startup));
                     // An update may have moved it on since the caller found it.
-                    break (down, startup, Arc::clone(&slot.server));
+                    break (down, Some((startup, Arc::clone(&slot.server))));
                 }
                 Gate::Wait(delay) => {
                     drop(inner);
@@ -2672,47 +2821,55 @@ impl McpClientTools {
             }
         };
 
-        // Vault notes were reported when the server first started, so a restart drops them.
-        let entry = self.pick_release(&server, &startup);
-        let outcome = self.connect_before(&entry, &startup);
-        let revival = Revival::of(&entry);
-        let mut inner = self.lock_inner();
+        let mine = startup.is_some();
+        if let Some((startup, server)) = startup {
+            let (servers, starting) = (Arc::clone(&self.0), Arc::clone(&server));
+            let began =
+                std::thread::Builder::new().spawn(move || servers.restart(&starting, startup));
+            if began.is_err() {
+                self.publish_restart(&server, Err(StartFailure::no_thread()));
+            }
+        }
+        // The next call waits for this same start, not behind this one.
+        drop(restarting);
+
+        let mut inner = self.once_start_ended(server);
         if inner.closed {
             return Err(shut_down());
         }
-        let slot = inner.slot(&server).ok_or(NotLive::Retired)?;
-        match outcome.result {
-            Ok(conn) => {
-                slot.tools = conn.tools;
-                slot.state = ServerState::Connected {
-                    client: Arc::clone(&conn.client),
-                    stdio: conn.stdio,
-                };
-                // The restarted server may list different tools, so the call is checked
-                // against what it lists now.
-                let contract = slot.contract(tool);
-                inner.rebuild_routes();
-                Ok(Live {
-                    client: conn.client,
-                    restarted_because: Some(down),
-                    contract,
-                })
+        let slot = inner.slot(server).ok_or(NotLive::Retired)?;
+        let revival = Revival::of(&slot.server.entry);
+        let outcome = match &slot.state {
+            ServerState::Connected { client, .. } => {
+                return Ok(Live {
+                    client: Arc::clone(client),
+                    restarted_because: mine.then_some(down),
+                    // The restarted server may list different tools, so the call is checked
+                    // against what it lists now.
+                    contract: slot.contract(tool),
+                });
             }
-            Err(failure) => {
-                slot.fail(failure.error.clone(), None);
+            ServerState::Starting(startup) => format!(
+                "Ouro began to {} it {} ago and it is still starting, which can take up to {} on a busy machine. Call the tool again later.",
+                revival.act,
+                human_duration(startup.began.elapsed()),
+                human_duration(startup.timeout)
+            ),
+            ServerState::Pending | ServerState::Down => {
                 let next =
                     match restart_gate(&slot.recent_restarts, Instant::now(), &self.restart_policy)
                     {
                         Gate::Capped(after) => self.capped_text(revival, after),
                         _ => "The next call to one of its tools will try again.".into(),
                     };
-                let outcome = format!(
+                format!(
                     "Ouro tried to {} it, and that failed: {}. {next}",
-                    revival.act, failure.error
-                );
-                Err(NotLive::Down { down, outcome })
+                    revival.act,
+                    slot.last_error.as_deref().unwrap_or("it stopped")
+                )
             }
-        }
+        };
+        Err(NotLive::Down { down, outcome })
     }
 
     /// What happens next for a server whose restarts are used up for now.
@@ -2794,7 +2951,8 @@ impl McpClientTools {
         Some(line)
     }
 
-    /// [`Self::boot_line`] for the server that `tool`, a name as the model calls it, belongs to.
+    /// [`Self::boot_line`] for the server that `tool`, a name as the model calls it, belongs to, or
+    /// that it is still starting.
     fn never_started(&self, tool: &str) -> Option<String> {
         let guard = self.lock_inner();
         let views = self.views(&guard);
@@ -2807,6 +2965,14 @@ impl McpClientTools {
             .max_by_key(|(slot, _)| of(slot).len())?;
         if !slot.tools.is_empty() {
             return None;
+        }
+        if let ServerState::Starting(startup) = &slot.state {
+            return Some(format!(
+                "mcpServers.{}: still starting after {}, which can take up to {} on a busy machine. Its tools appear once it is up",
+                slot.server.entry.name,
+                human_duration(startup.began.elapsed()),
+                human_duration(startup.timeout)
+            ));
         }
         self.boot_line(slot, view)
     }
@@ -2887,6 +3053,10 @@ impl McpClientTools {
                 if let Some(pid) = view.pid {
                     server["pid"] = json!(pid);
                 }
+                if let ServerState::Starting(startup) = &slot.state {
+                    server["starting_for_secs"] = json!(startup.began.elapsed().as_secs());
+                    server["start_limit_secs"] = json!(startup.timeout.as_secs());
+                }
                 if let Some(package) = &slot.package {
                     server["package"] =
                         package.status(slot, view.status, config.as_ref().map(|(_, root)| root));
@@ -2938,6 +3108,7 @@ impl McpClientTools {
                 })
                 .collect()
         };
+        self.start_ended.notify_all();
         // Closing waits briefly for each process, so it runs outside the state lock.
         for server in servers {
             match server {
@@ -3034,7 +3205,7 @@ impl McpClientTools {
     /// Calls one tool on one configured server from the daemon itself, outside any model turn,
     /// with the owner's trust. `None` when no server by that name is configured; otherwise the
     /// tool's JSON result, or why the call failed (including a result the tool marked an error).
-    /// Turns wait for these calls, so one has only as long as a server's start, busy or not.
+    /// Turns wait for these calls, so one has only as long as a turn waits for a start.
     pub fn call(&self, server: &str, tool: &str, args: Value) -> Option<Result<Value, String>> {
         let target = self
             .lock_inner()
@@ -3064,7 +3235,7 @@ impl McpClientTools {
                 action_key: None,
             },
             &CancelToken::new(),
-            Some(self.start_limit()),
+            Some(self.turn_wait()),
             |name| self.direct_route(name).filter(|r| r.server.is(target)),
         );
         let parsed = serde_json::from_str::<Value>(&outcome.content);

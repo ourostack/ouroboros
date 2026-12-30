@@ -37,6 +37,9 @@ const DIE_MID_CALL: &str = "die_mid_call";
 /// The first four processes crash at startup like `CRASH_AT_STARTUP`, as a package that isn't
 /// published yet would; the fifth serves.
 const CRASH_UNTIL_FIFTH: &str = "crash_until_fifth";
+/// Like `EXIT_AFTER_FIRST_CALL`, and every later process is slow: it lists its tools once the test
+/// writes `release`.
+const SLOW_RESTART: &str = "slow_restart";
 /// Every tool answers with a picture, [`PNG`], after its text.
 const SCREENSHOT: &str = "screenshot";
 const PNG: &str = "iVBORw0KGgo=";
@@ -85,6 +88,7 @@ fn mock_mcp_server() {
         };
         let method = message["method"].as_str().unwrap_or_default();
         if (mode == "hold_list" && method == "tools/list")
+            || (mode == SLOW_RESTART && start > 1 && method == "tools/list")
             || (matches!(mode.as_str(), "hold_call" | "hold_then_exit") && method == "tools/call")
         {
             append_line(&dir.join("waiting"), method);
@@ -205,7 +209,8 @@ fn mock_mcp_server() {
             eventually("test releasing stdin", || dir.join("release").exists());
             return;
         }
-        let exits_now = mode == EXIT_AFTER_FIRST_CALL || mode == CRASH_ON_RESTART;
+        let exits_now =
+            [EXIT_AFTER_FIRST_CALL, CRASH_ON_RESTART, SLOW_RESTART].contains(&mode.as_str());
         if method == "tools/call" && start == 1 && exits_now {
             std::process::exit(0);
         }
@@ -465,6 +470,94 @@ fn startup_deadline_includes_secret_lookup_and_publishes_healthy_tools_first() {
         "echo #1: two"
     );
     assert_eq!(started_pids(root.path()).len(), 1);
+}
+
+/// What a turn waits in the tests of servers slower than that. The test ends each start itself.
+const SHORT_WAIT: Duration = Duration::from_millis(200);
+
+#[test]
+fn a_server_slower_than_a_turn_waits_comes_up_by_itself() {
+    let healthy = tempfile::tempdir().unwrap();
+    let slow = tempfile::tempdir().unwrap();
+    let log = Arc::new(MemorySink::default());
+    let entries = vec![
+        mock_entry("slow", slow.path(), "hold_list"),
+        mock_entry("healthy", healthy.path(), ""),
+    ];
+    let mcp = mcp_tools(healthy.path(), entries, quick_policy())
+        .with_turn_wait(SHORT_WAIT)
+        .with_startup_log(log.clone());
+
+    mcp.ensure_connected();
+    eventually("the healthy server", || {
+        server(&mcp, "healthy")["connected"] == true
+    });
+    let answer = call(&mcp, "mcp__healthy__echo", "one").content;
+    assert_eq!(answer, "echo #1: one");
+    let starting = server(&mcp, "slow");
+    assert_eq!(starting["status"], "starting", "{starting}");
+    assert_eq!(starting["start_limit_secs"], 20, "{starting}");
+    assert!(starting["starting_for_secs"].is_u64(), "{starting}");
+    let why = mcp.why_missing("mcp__slow__echo").unwrap();
+    assert!(why.contains("still starting"), "{why}");
+    assert!(mcp.diagnostics().is_empty(), "a slow start is not a fault");
+
+    append_line(&slow.path().join("release"), "go");
+    eventually("the slow server", || {
+        server(&mcp, "slow")["connected"] == true
+    });
+    let answer = call(&mcp, "mcp__slow__echo", "two").content;
+    assert_eq!(answer, "echo #1: two");
+    assert_eq!(started_pids(slow.path()).len(), 1);
+    assert_eq!(mcp.why_missing("mcp__slow__echo"), None);
+    assert!(log.events().iter().any(|e| {
+        let took = e.attrs.get("took_ms").and_then(Value::as_u64);
+        e.name == "mcp_server_connected" && e.attrs["server"] == "slow" && took.is_some()
+    }));
+}
+
+#[test]
+fn a_call_to_a_server_that_restarts_slowly_says_so_and_a_later_one_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = vec![mock_entry("mock", dir.path(), SLOW_RESTART)];
+    let mcp = mcp_tools(dir.path(), entries, quick_policy()).with_turn_wait(SHORT_WAIT);
+    mcp.ensure_connected();
+    eventually("the first start", || {
+        server(&mcp, "mock")["connected"] == true
+    });
+    assert_eq!(call(&mcp, "mcp__mock__echo", "one").content, "echo #1: one");
+    eventually("the server to exit", || {
+        server(&mcp, "mock")["connected"] != true
+    });
+
+    // The first call starts it again; the second finds that start going on.
+    for _ in 0..2 {
+        let told = call(&mcp, "mcp__mock__echo", "too soon");
+        assert!(told.is_error, "{told:?}");
+        assert!(told.content.contains("still starting"), "{told:?}");
+    }
+    assert_eq!(server(&mcp, "mock")["status"], "starting");
+
+    append_line(&dir.path().join("release"), "go");
+    eventually("the restart", || server(&mcp, "mock")["connected"] == true);
+    assert_eq!(call(&mcp, "mcp__mock__echo", "two").content, "echo #2: two");
+    assert_eq!(started_pids(dir.path()).len(), 2);
+    assert_eq!(calls(dir.path()), ["1 echo", "2 echo"]);
+}
+
+#[test]
+fn dropping_the_registry_stops_a_start_that_outlived_the_turns_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = vec![mock_entry("slow", dir.path(), "hold_list")];
+    let mcp = mcp_tools(dir.path(), entries, quick_policy()).with_turn_wait(SHORT_WAIT);
+    mcp.ensure_connected();
+    eventually("the server listing its tools", || {
+        dir.path().join("waiting").exists()
+    });
+    assert_eq!(server(&mcp, "slow")["status"], "starting");
+    drop(mcp);
+    let pid = started_pids(dir.path())[0];
+    eventually("the server to stop", || !ouro_sandbox::is_alive(pid));
 }
 
 #[test]

@@ -1,7 +1,10 @@
 //! An approval answered while its tool server is still starting, as right after the daemon
 //! restarts, waits for that start instead of being spent on a tool nobody lists yet.
 
-use ouro_core::{CancelToken, Trust};
+use ouro_core::{
+    CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    StopReason, Trust,
+};
 use ouro_daemon::{
     ControlConfig, ControlServer, Daemon, DaemonTurnRunner, SyntheticModel, TurnRequest,
 };
@@ -10,7 +13,7 @@ use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRunner};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Re-entered by these tests: an MCP server with one tool that needs approval. While its folder
@@ -77,12 +80,39 @@ fn calls(dir: &Path) -> usize {
     std::fs::read_to_string(dir.join("calls")).map_or(0, |log| log.lines().count())
 }
 
-fn runner(daemon: &Arc<Daemon>) -> DaemonTurnRunner {
-    DaemonTurnRunner::new(
-        Arc::clone(daemon),
-        Arc::new(SyntheticModel),
-        LaneName::Outward,
-    )
+fn runner(daemon: &Arc<Daemon>, model: Arc<dyn ModelExecutor>) -> DaemonTurnRunner {
+    DaemonTurnRunner::new(Arc::clone(daemon), model, LaneName::Outward)
+}
+
+/// Starts a sub-agent once the approved call has answered, and keeps the tools it was offered.
+#[derive(Default)]
+struct Spawns(Mutex<Option<Vec<String>>>);
+
+impl ModelExecutor for Spawns {
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let seen = format!("{:?}", request.messages);
+        let events = if !seen.contains("poked") {
+            let offered = request.tools.iter().map(|t| t.name.clone()).collect();
+            *self.0.lock().unwrap() = Some(offered);
+            vec![
+                ModelEvent::TextDelta("Done.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        } else if !seen.contains("Look into it") {
+            let input = json!({"task": "Look into it."});
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use("s", "subagent_spawn", input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            eventually("the sub-agent", || self.0.lock().unwrap().is_some());
+            vec![
+                ModelEvent::TextDelta("All done.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
 }
 
 /// Asks for approval, restarts the daemon, and answers while another thread is starting the
@@ -90,6 +120,15 @@ fn runner(daemon: &Arc<Daemon>) -> DaemonTurnRunner {
 /// long it took after `then`, and the answer.
 fn approve_during_a_start(
     dir: &Path,
+    then: impl FnOnce(&Arc<Daemon>, &CancelToken),
+) -> (TurnReply, Duration, ApprovalDecision) {
+    approve_with(dir, Arc::new(SyntheticModel), then)
+}
+
+/// [`approve_during_a_start`], with the `model` that goes on after the call.
+fn approve_with(
+    dir: &Path,
+    model: Arc<dyn ModelExecutor>,
     then: impl FnOnce(&Arc<Daemon>, &CancelToken),
 ) -> (TurnReply, Duration, ApprovalDecision) {
     let root = dir.join("mock.ouro");
@@ -144,7 +183,7 @@ fn approve_during_a_start(
     let (reply, took) = std::thread::scope(|scope| {
         scope.spawn(|| daemon.mcp_tools().ensure_connected());
         eventually("the server to be starting", || dir.join("listing").exists());
-        let resumed = scope.spawn(|| runner(&daemon).resume("approval", &answer, &cancel));
+        let resumed = scope.spawn(|| runner(&daemon, model).resume("approval", &answer, &cancel));
         std::thread::sleep(Duration::from_millis(500));
         let waited = !resumed.is_finished();
         let since = Instant::now();
@@ -174,13 +213,29 @@ fn an_approval_answered_while_its_server_starts_runs_once_the_server_is_up() {
 }
 
 #[test]
+fn a_sub_agent_started_after_the_wait_has_the_servers_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Spawns::default());
+    let (reply, ..) = approve_with(dir.path(), model.clone(), |_, _| {
+        std::fs::write(dir.path().join("release"), "").unwrap();
+    });
+    let offered = model.0.lock().unwrap().clone();
+    let offered = offered.unwrap_or_else(|| panic!("no sub-agent ran: {reply:?}"));
+    assert!(
+        offered.iter().any(|t| t == "mcp__slow_one__poke"),
+        "{offered:?}"
+    );
+}
+
+#[test]
 fn an_approved_call_whose_server_fails_to_start_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (reply, ..) = approve_during_a_start(dir.path(), |_, _| {
         std::fs::write(dir.path().join("broken"), "").unwrap();
     });
     assert_eq!(calls(dir.path()), 0, "{reply:?}");
-    let refused = "`mcp__slow_one__poke` did not run: ";
+    let refused =
+        "`mcp__slow_one__poke` did not run: the `slow_one` MCP server did not start: ";
     assert!(
         matches!(&reply, TurnReply::Text(text) if text.contains(refused)),
         "{reply:?}"
@@ -213,6 +268,6 @@ fn an_answer_the_daemon_stops_under_is_kept_for_the_next_daemon() {
     assert_eq!(calls(dir.path()), 0);
 
     let next = Arc::new(Daemon::open(dir.path().join("mock.ouro")).unwrap());
-    let reply = runner(&next).resume("approval", &answer, &CancelToken::new());
+    let reply = runner(&next, Arc::new(SyntheticModel)).resume("approval", &answer, &CancelToken::new());
     assert_eq!(calls(dir.path()), 1, "{reply:?}");
 }
