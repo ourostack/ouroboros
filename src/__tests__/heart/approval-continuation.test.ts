@@ -182,6 +182,20 @@ describe("approval terminal transcript projection", () => {
     },
   )
 
+  it("tells the turn that goes on what the paused one held, counting the approved call and its result", async () => {
+    const runAgent = vi.fn(async () => ({ outcome: "settled" as const }))
+    await core.resumeApprovalContinuation({
+      record: record("succeeded", "completed"), checkpoint: { ...checkpoint(), heldCalls: { messages: 1, answerOwed: true } }, currentSessionRevision: REVISION,
+      sessionMessages: checkpoint().preCallMessages, callbacks: {},
+      claimContinuation: () => continuationClaim(true),
+      ...continuationLifecycle(), runAgent, persist: vi.fn(), deliver: vi.fn(),
+      runAgentOptions: { toolChoiceRequired: true },
+    })
+    const [messages, , , , options] = runAgent.mock.calls[0] as unknown as [any[], unknown, unknown, unknown, core.RunAgentOptions]
+    expect(options).toEqual({ toolChoiceRequired: true, pausedHeldCalls: { messages: 3, answerOwed: true } })
+    expect(messages.slice(-3)[0]).toEqual({ role: "user", content: "restart calibre-web" })
+  })
+
   it("passes freshly rebuilt execution options to the sole authorized continuation", async () => {
     const currentOptions = { toolContext: { signin: async () => undefined, agentName: "owner-a", agentRoot: "/current/a.ouro" } }
     const staleOptions = { toolContext: { signin: async () => undefined, agentName: "other", agentRoot: "/stale/b.ouro" } }

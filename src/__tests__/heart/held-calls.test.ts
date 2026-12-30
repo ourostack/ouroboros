@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { heldCallsNotRun, heldCallsReminder, neverRan, turnBegan } from "../../heart/held-calls"
+import { heldCallsNotRun, heldCallsReminder, neverRan } from "../../heart/held-calls"
 
 const HELD = neverRan("held: they've had nothing from you for 20s (code: speak-first)")
 
@@ -55,18 +55,5 @@ describe("held calls that never ran", () => {
     expect(heldCallsReminder(heldCallsNotRun(messages), asked)).toBeNull()
     messages.push(...batch(["send_message", long, HELD]))
     expect(heldCallsReminder(heldCallsNotRun(messages), asked)).not.toBeNull()
-  })
-
-  it("finds where the turn began, through anything that came in the middle of it", () => {
-    const earlier: any[] = [{ role: "user", content: "earlier" }, ...batch(["set_priority", '{"tv":0}', HELD]), ...batch(["settle", '{"answer":"hi"}', "(delivered)"])]
-    const start: any[] = [...earlier, { role: "user", content: "now" }]
-    expect(turnBegan(start)).toBe(start.length)
-    expect(turnBegan([])).toBe(0)
-    const paused = [...start, ...batch(["set_priority", '{"tv":1}', HELD]), { role: "user", content: "and this" }, ...batch(["shell", "{}", "ok"])] as any[]
-    expect(turnBegan(paused)).toBe(earlier.length - 1)
-    expect(names(paused.slice(turnBegan(paused)))).toEqual(['set_priority {"tv":1}'])
-    const spoken: any[] = [{ role: "assistant", content: "hi" }, ...batch(["shell", "{}", "ok"])]
-    expect(turnBegan(spoken)).toBe(1)
-    expect(turnBegan(batch(["shell", "{}", "ok"]))).toBe(0)
   })
 })

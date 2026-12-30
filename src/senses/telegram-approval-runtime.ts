@@ -326,6 +326,7 @@ export function createTelegramApprovalRuntime(options: {
           ...(scenarioHandleDigest ? { scenarioHandleDigest } : {}),
         },
         preCallMessages: request.preCallMessages,
+        ...(request.heldCalls ? { heldCalls: request.heldCalls } : {}),
         hooks: telegramApprovalCommitBarrierHooks(effectBarrier),
       })
       const prompt = formatApprovalPrompt(request.toolCall.function.name, request.arguments, resolveTool(request.toolCall.function.name, request.liveToolContext?.toolSelection)?.ax?.confirm)
