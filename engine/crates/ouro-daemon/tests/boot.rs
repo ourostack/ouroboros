@@ -1302,6 +1302,7 @@ fn sense_bridge_forwards_transport_sender_name_and_friend_id_into_volatile_conte
         group: None,
         reply_to: None,
         clean_context: false,
+        answers: None,
         inbound_key: None,
     };
     let reply = runner.run(&sense_req, &mut |_| {});
@@ -1399,6 +1400,7 @@ fn sense_bridge_does_not_credit_a_stranger_record_for_admission() {
             group: None,
             reply_to: None,
             clean_context: false,
+            answers: None,
             inbound_key: None,
         };
         assert!(matches!(runner.run(&req, &mut |_| {}), TurnReply::Text(_)));
@@ -1462,6 +1464,7 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
             in_reply_to: None,
         }),
         clean_context: false,
+        answers: None,
         inbound_key: None,
     };
     runner.run(&sense_req, &mut |_| {});
@@ -1755,6 +1758,7 @@ fn sense_bridge_streams_live_deltas_and_embeds_staged_vlm_images() {
         group: None,
         reply_to: None,
         clean_context: false,
+        answers: None,
         inbound_key: None,
     };
 
@@ -1837,6 +1841,7 @@ fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
         group: None,
         reply_to: None,
         clean_context: false,
+        answers: None,
         inbound_key: None,
     };
 
@@ -2480,6 +2485,7 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
                 in_reply_to: None,
             }),
             clean_context: false,
+            answers: None,
             inbound_key: None,
         };
         runner.run(&request, &mut |_| {});
