@@ -2027,8 +2027,11 @@ fn a_retry_that_finds_its_answer_saved_still_says_what_ran() {
     };
     let dir = tempfile::tempdir().unwrap();
     let daemon = Arc::new(Daemon::open(bundle(dir.path())).unwrap());
-    let runner =
-        ouro_daemon::DaemonTurnRunner::new(daemon, Arc::new(SyntheticModel), LaneName::Outward);
+    let runner = ouro_daemon::DaemonTurnRunner::new(
+        Arc::clone(&daemon),
+        Arc::new(SyntheticModel),
+        LaneName::Outward,
+    );
     let attempt = |attempt| {
         let said = runner.run(
             &SenseTurnRequest {
@@ -2067,6 +2070,32 @@ fn a_retry_that_finds_its_answer_saved_still_says_what_ran() {
     let ran = "[harness: before this, its turn ran read_file]";
     assert!(first.ends_with(ran), "{first}");
     assert_eq!(attempt(2), first);
+
+    // The same when another turn ran a tool in the chat before the attempt that answered.
+    let store = daemon.arc_store().unwrap();
+    let session = format!("a2a:{PEER}");
+    let saved = store.session_history_blob(&session).unwrap().unwrap();
+    let mut history: Vec<ouro_core::Message> = serde_json::from_str(&saved).unwrap();
+    let answer = history.pop().unwrap();
+    let again = history[0].clone();
+    let mut other = again.clone();
+    other.id = Some("turn:other".into());
+    let shell = ouro_core::ContentBlock::tool_use("shell-1", "shell", json!({}));
+    let done = ouro_core::ContentBlock::tool_result("shell-1", "done", false);
+    history.extend([
+        other,
+        ouro_core::Message::assistant(vec![shell]),
+        ouro_core::Message::user(vec![done]),
+        ouro_core::Message::assistant_text("Done."),
+        again,
+        answer,
+    ]);
+    let generation = store.session_history_generation(&session).unwrap();
+    let saved = serde_json::to_string(&history).unwrap();
+    store
+        .put_session_history_blob_cas_if_no_active_approval(&session, &saved, generation)
+        .unwrap();
+    assert_eq!(attempt(3), first);
 }
 
 /// Another turn can run in the chat between two attempts, and an approval can stop the second.
