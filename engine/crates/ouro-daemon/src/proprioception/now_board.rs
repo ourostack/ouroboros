@@ -473,14 +473,17 @@ impl View<'_> {
                 }
             }
             // Its machine may lack the card, or be on a build that misses some names.
-            let named = desks.named(&watch.words());
+            let named = desks.named(&watch.words(), open.updated.keys());
             let live = named.iter().filter(|id| open.updated.contains_key(*id));
             watch.cards.extend(live.cloned());
             if watch.standing && watch.cards.is_empty() {
                 watch.cards.extend(named);
             }
         }
-        let named: Vec<_> = live.iter().map(|(_, words)| desks.named(words)).collect();
+        let named: Vec<_> = live
+            .iter()
+            .map(|(_, words)| desks.named(words, open.updated.keys()))
+            .collect();
         let mut assigned = HashSet::new();
         for ((task, _), cards) in live.iter().zip(&named) {
             let watch = watches.get(&task.id);

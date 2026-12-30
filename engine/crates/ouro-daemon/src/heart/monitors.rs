@@ -1076,7 +1076,10 @@ pub(crate) fn watched(
         Some(Watched {
             id: t.id.clone(),
             what: ouro_mind::now::gist(&t.prompt),
-            cards: desks.named(&words(t, Some(&monitor))).into_iter().collect(),
+            cards: desks
+                .named(&words(t, Some(&monitor)), [])
+                .into_iter()
+                .collect(),
             steps: assigned_steps(t)
                 .filter(|_| live)
                 .map(str::to_owned)
