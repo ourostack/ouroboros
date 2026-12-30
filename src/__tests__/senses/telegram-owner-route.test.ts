@@ -32,7 +32,7 @@ const WORDS = { name: "the Butler", from: "the Butler (Ada's house server)", own
 
 describe("the names the owner route uses", () => {
   it("come from the agent's own name when no product introduces it and no peer is named", () => {
-    expect(ownerRouteWords("scout")).toEqual({ name: "scout", from: "scout", owner: "the owner", why: "scout reports to the owner", peer: "your main agent", keyPrefix: "scout" })
+    expect(ownerRouteWords("scout")).toEqual({ name: "scout", from: "scout", owner: "the owner", peer: "your main agent", keyPrefix: "scout" })
   })
 
   it("come from the product, whose id keeps the dedupe keys the same under either name", () => {
@@ -95,6 +95,18 @@ describe("what Slugger is told", () => {
     ].join("\n"))
     expect(formatOwnerRouteMessage({ ...item, critical: true }, WORDS).split("\n")[1]).toBe("critical: yes")
     expect(formatOwnerRouteMessage({ ...item, text: `${"a".repeat(300)}` }, WORDS).split("\n")[1]).toBe(`ask: ${"a".repeat(199)}…`)
+  })
+
+  it("gives a message's own reason before the product's, and none when there is none", () => {
+    const item = ownerRouteItem("owner-notice:two-versions", "Which cut should I keep?", false, "butler")
+    expect(formatOwnerRouteMessage({ ...item, why: "both play, so it's a matter of taste" }, WORDS)).toContain("\nwhy only Ada: both play, so it's a matter of taste\n")
+    expect(formatOwnerRouteMessage(item, { ...WORDS, why: undefined })).toBe([
+      "from: the Butler (Ada's house server)",
+      "ask: Which cut should I keep?",
+      "steps: Which cut should I keep?",
+      "deadline: none",
+      "dedupe key: butler-two-versions",
+    ].join("\n"))
   })
 
   it("says plainly when it falls back to Telegram", () => {

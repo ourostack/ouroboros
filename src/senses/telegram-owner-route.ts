@@ -25,7 +25,7 @@ export interface OwnerRouteWords extends ProductIntroduction {
 }
 
 export function ownerRouteWords(agentName: string, peerName?: string): OwnerRouteWords {
-  const own = productIntroduction(agentName) ?? { name: agentName, from: agentName, owner: "the owner", why: `${agentName} reports to the owner` }
+  const own = productIntroduction(agentName) ?? { name: agentName, from: agentName, owner: "the owner" }
   return { ...own, peer: peerName ?? "your main agent", keyPrefix: productFor(agentName)?.id ?? agentName }
 }
 
@@ -42,6 +42,8 @@ export interface OwnerRouteItem {
    * part, and no text goes with it, so the token, code and action line never reach the peer's model.
    */
   approvalRequest?: ApprovalRequestPayload
+  /** What only the owner can give this one; without it the message gives the product's reason, or none. */
+  why?: string
 }
 
 export type OwnerRouteOutcome = { status: "delivered" } | { status: "unreachable"; detail: string }
@@ -125,11 +127,12 @@ export function ownerRouteItem(key: string, text: string, critical: boolean, pre
 export function formatOwnerRouteMessage(item: OwnerRouteItem, words: OwnerRouteWords): string {
   const firstLine = item.text.trim().split("\n")[0]!.trim()
   const ask = firstLine.length > 200 ? `${firstLine.slice(0, 199)}…` : firstLine
+  const why = item.why ?? words.why
   return [
     `from: ${words.from}`,
     ...(item.critical ? ["critical: yes"] : []),
     `ask: ${ask}`,
-    `why only ${words.owner}: ${words.why}`,
+    ...(why ? [`why only ${words.owner}: ${why}`] : []),
     `steps: ${item.text}`,
     "deadline: none",
     `dedupe key: ${item.dedupeKey}`,
