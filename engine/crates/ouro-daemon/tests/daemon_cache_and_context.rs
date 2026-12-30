@@ -1410,19 +1410,20 @@ fn a_skill_told_of_in_a_message_the_trim_drops_is_told_again_on_that_turn() {
         json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
     );
     let (d, _) = daemon(&root);
-    // Measured far over the target, so each turn after the first drops all but the last message.
+    // Measured far over the limit, and the message that tells of the skill is most of the chat, so
+    // the next turn drops it.
     let model = Scripted::new(|_, _| reply("Noted.", usage(60_000, 10, 0, 0)));
-    let ask = |key: &str| {
-        let report = d.run_turn(&turn("ledger", "Next?", key), model.as_ref());
+    let ask = |text: &str, key: &str| {
+        let report = d.run_turn(&turn("ledger", text, key), model.as_ref());
         assert_completed(&report.unwrap());
     };
-    ask("k1");
+    ask("Next?", "k1");
     let skill = root.join("skills/expenses");
     std::fs::create_dir_all(&skill).unwrap();
     let text = "---\nname: expenses\ndescription: Files receipts.\n---\nAttach each one.\n";
     std::fs::write(skill.join("SKILL.md"), text).unwrap();
-    ask("k2");
-    ask("k3");
+    ask(&"Look at this. ".repeat(3_000), "k2");
+    ask("Next?", "k3");
 
     let calls = model.requests(Call::Loop);
     let told = |at: usize| {
