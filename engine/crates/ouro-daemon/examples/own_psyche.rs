@@ -186,9 +186,11 @@ fn psyche(root: &Path) -> BTreeMap<String, String> {
     std::fs::read_dir(root.join("psyche"))
         .unwrap()
         .map(|entry| entry.unwrap())
+        // Something other than a page, such as a folder the model made, reads as empty.
         .map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            (name, std::fs::read_to_string(entry.path()).unwrap())
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            (name, text)
         })
         .collect()
 }

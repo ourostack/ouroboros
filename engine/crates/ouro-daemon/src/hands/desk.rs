@@ -394,6 +394,7 @@ mod tests {
             system.iter().any(|block| block.text.contains("mcp__desk"))
         };
         assert!(!told(ouro_core::Trust::Friend));
+        assert!(daemon.instructions.contains(PSYCHE));
         told(ouro_core::Trust::Family)
     }
 
