@@ -285,6 +285,8 @@ pub struct Unheard {
     /// It waits for an answer, rather than having ended.
     pub asks: bool,
     pub stopped: bool,
+    /// The agent gave up on a step it had, whatever became of the job itself.
+    pub gave_up: bool,
     /// The model refused it, so its brief isn't one to read again.
     pub refused: bool,
     /// Whether its chat got a fixed line about it; `None` when that isn't known or it has none.
@@ -537,6 +539,7 @@ impl NowBoard {
         }
         for u in self.unheard.iter().filter(|_| self.all_family) {
             let how = match (u.asks, u.stopped) {
+                _ if u.gave_up => "had a step that I have since given up on,",
                 (true, _) => "waits for an answer nobody was asked for",
                 (_, true) => "stopped before it was done",
                 (_, false) => "finished, and its result reached nobody",
@@ -548,6 +551,7 @@ impl NowBoard {
             };
             let id = clean(&u.id);
             let look = match u.refused {
+                _ if u.gave_up => "Don't repeat what a model refused.".into(),
                 true => {
                     "A model refused it: don't read its brief or its session, or retry it.".into()
                 }

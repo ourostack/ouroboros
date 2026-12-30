@@ -181,6 +181,7 @@ impl View<'_> {
                     wake: job.wake,
                     asks: job.asks,
                     stopped: job.stopped,
+                    gave_up: job.gave_up,
                     refused: job.refused,
                     told: match job.plain {
                         crate::heart::hand_off::Plain::Owed => Some(false),

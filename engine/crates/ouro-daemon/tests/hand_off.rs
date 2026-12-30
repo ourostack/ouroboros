@@ -1755,3 +1755,321 @@ fn a_try_that_finished_is_told_though_another_was_refused() {
     }
     assert!(!sent[0].contains("Tell them it stopped"), "{}", sent[0]);
 }
+
+/// A model for a promise's work: `job` does the first job, `next` the session that carries on, and
+/// each reminder about the job is refused.
+fn carried_on(
+    job: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
+    next: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
+) -> Arc<ScriptedModel> {
+    refuses_wakes(move |prompt, request| match prompt.contains(CARRIES_ON) {
+        true => next(request),
+        false => job(request),
+    })
+}
+
+type Job = Box<dyn Fn(&ModelRequest) -> Reply + Send + Sync>;
+
+const CARRIES_ON: &str = "Carry on from the existing result";
+
+/// Does Nora's step and ticks it.
+fn finishes(request: &ModelRequest) -> Reply {
+    Ok(match has_result(request) {
+        true => say("Done."),
+        false => call(
+            "tick",
+            "track_promise",
+            json!({"action": "step", "id": "trams", "step_number": 1, "note": "The fares are in."}),
+        ),
+    })
+}
+
+/// The comparison as a job that names `steps`.
+fn noras_job(steps: &str) -> Value {
+    let mut job = comparison();
+    job["job"] = json!(format!("{steps}Compare tram A and tram B."));
+    job
+}
+
+fn a_step_then(end: ModelError) -> impl Fn(&ModelRequest) -> Reply + Send + Sync {
+    move |request| match has_result(request) {
+        true => Err(end.clone()),
+        false => Ok(call("look", "list_scheduled_tasks", json!({}))),
+    }
+}
+
+impl World {
+    /// Keeps what Nora asked, with `steps` still to do.
+    fn asks(&self, steps: &[&str]) {
+        let steps = steps.iter().map(|s| json!({"step": s, "done": null}));
+        let ask = json!({
+            "status": "asked", "words": "Which tram is cheaper?",
+            "createdAt": "2026-12-27T16:00:00Z",
+            "origin": {"friendId": "nora", "channel": "teams", "key": "teams:conv-nora"},
+            "steps": steps.collect::<Vec<_>>(),
+        });
+        self.arc()
+            .put_record(KIND_OBLIGATIONS, "trams", &ask)
+            .unwrap();
+    }
+
+    /// Hands off the one step of what Nora asked.
+    fn hand_off_noras_step(&self) -> String {
+        self.asks(&["compare the fares"]);
+        self.hand_off(&noras_job("Promise-Step: trams#1\n"))
+            .remove(0)
+    }
+
+    fn step_is_done(&self) -> bool {
+        let ask = self.arc().get_record(KIND_OBLIGATIONS, "trams").unwrap();
+        !ask.unwrap().body["steps"][0]["done"].is_null()
+    }
+
+    /// The prompts of the turns that carried on, one for each time one was started.
+    fn carried_on(&self) -> Vec<String> {
+        let asked = self.model.requests();
+        let starts = asked.iter().filter(|request| !has_result(request));
+        let prompts = starts.map(newest_prompt);
+        prompts.filter(|p| p.contains(CARRIES_ON)).collect()
+    }
+}
+
+#[test]
+fn the_work_of_a_job_that_died_is_finished_by_another_session() {
+    let refused = || ModelError::Refused("safety".into());
+    let crashed = || ModelError::Invalid("the connection broke".into());
+    let ends: [Job; 3] = [
+        Box::new(a_step_then(refused())),
+        Box::new(move |_| Err(refused())),
+        Box::new(a_step_then(crashed())),
+    ];
+    for (n, job) in ends.into_iter().enumerate() {
+        let w = world(carried_on(job, finishes));
+        w.hand_off_noras_step();
+        for _ in 0..4 {
+            w.run_on();
+        }
+        assert!(w.step_is_done(), "case {n}");
+        let carried = w.carried_on();
+        assert_eq!(carried.len(), 1, "case {n}: one session took it up");
+        assert!(
+            carried[0].contains("Which tram is cheaper?")
+                && !carried[0].contains("Compare tram A and tram B."),
+            "from what was asked, not from the brief: {}",
+            carried[0]
+        );
+        assert_eq!(
+            w.sent(),
+            Vec::<String>::new(),
+            "case {n}: nothing to be told"
+        );
+    }
+}
+
+const GAVE_UP: &str = "Part of something you asked me for is still open, and I've stopped trying to \
+                       finish it by myself. Ask me where it stands.";
+
+const STOPPED: &str =
+    "Something you asked me for stopped before it was done, and it isn't running now.";
+
+fn refuses() -> Reply {
+    Err(ModelError::Refused("safety".into()))
+}
+
+#[test]
+fn work_that_is_refused_again_stops_and_its_chat_is_told_once() {
+    let refused = ModelError::Refused("safety".into());
+    let w = world(carried_on(a_step_then(refused), |_| refuses()));
+    let id = w.hand_off_noras_step();
+    for _ in 0..12 {
+        w.run_on();
+    }
+    assert!(!w.step_is_done());
+    assert_eq!(w.carried_on().len(), 1, "a refusal isn't tried again");
+    assert_eq!(w.sent(), [GAVE_UP]);
+    assert!(w.board().contains(&format!("- job {id} from ")));
+
+    // Handed off again by hand, it dies again: nobody carries on, so that is told too.
+    w.hand_off(&noras_job("Promise-Step: trams#1\n"));
+    for _ in 0..4 {
+        w.run_on();
+    }
+    assert_eq!(w.sent(), [GAVE_UP, STOPPED]);
+}
+
+#[test]
+fn a_chat_that_heard_the_job_end_hears_when_the_agent_gives_up() {
+    // Refused, or finished with its step never ticked: each try at one step, told of together.
+    for finishes in [false, true] {
+        let w = world(model(move |prompt, _| {
+            match finishes && !prompt.contains(CARRIES_ON) {
+                true => Ok(say("Tram A is 2 euros cheaper.")),
+                false => refuses(),
+            }
+        }));
+        w.asks(&["compare the fares"]);
+        let mut job = noras_job("Promise-Step: trams#1\n");
+        job["tries"] = json!(3);
+        w.hand_off(&job);
+        for _ in 0..4 {
+            w.run_on();
+        }
+        let sent = w.sent();
+        assert_eq!(sent.len(), 2, "{finishes}: {sent:#?}");
+        assert!(sent[0].contains("All 3 tries are over."), "{}", sent[0]);
+        assert_eq!(sent[1], GAVE_UP);
+    }
+}
+
+#[test]
+fn the_agent_giving_up_is_told_after_the_job_itself() {
+    let tries = AtomicUsize::new(0);
+    let sends = model(|_, _| refuses());
+    let w = world(ScriptedModel::new(move |n, request| {
+        // The job's own reminder fails once and is tried again minutes later.
+        let first = newest_prompt(request).contains(WAKE)
+            && !has_result(request)
+            && tries.fetch_add(1, Ordering::SeqCst) == 0;
+        match first {
+            true => Err(ModelError::Invalid("the connection broke".into())),
+            false => sends.script(n, request),
+        }
+    }));
+    w.asks(&["compare the fares"]);
+    let mut job = noras_job("Promise-Step: trams#1\n");
+    job["tries"] = json!(3);
+    w.hand_off(&job);
+    for _ in 0..6 {
+        w.run_on();
+    }
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[0].contains("All 3 tries are over."), "{}", sent[0]);
+    assert_eq!(sent[1], GAVE_UP);
+}
+
+#[test]
+fn a_step_done_or_with_a_newer_job_is_not_said_to_be_given_up_on() {
+    // The follow-up ticks the step, or hands it off again, and is refused after that.
+    for (handed_off, says) in [(false, vec![]), (true, vec!["The new job has it."])] {
+        let w = world(ScriptedModel::new(move |_, request| {
+            // Notes that join a turn come after its prompt.
+            let texts = request.messages.iter().map(Message::text);
+            let prompt = texts.collect::<Vec<_>>().join("\n");
+            if prompt.contains(WAKE) && prompt.contains("The new job has it.") {
+                return match has_result(request) {
+                    true => Ok(say("Told them.")),
+                    false => {
+                        let mut to = comparison()["answer_to"].clone();
+                        to["text"] = json!("The new job has it.");
+                        Ok(call("send", "send_message", to))
+                    }
+                };
+            }
+            if prompt.contains(WAKE) || (prompt.contains(CARRIES_ON) && has_result(request)) {
+                return refuses();
+            }
+            if prompt.contains(CARRIES_ON) {
+                return match handed_off {
+                    true => {
+                        let mut job = noras_job("Promise-Step: trams#1\n");
+                        job["done_when"] = json!("Second go.");
+                        Ok(call("again", "hand_off", job))
+                    }
+                    false => finishes(request),
+                };
+            }
+            match prompt.contains("Second go.") && !has_result(request) {
+                true => finishes(request),
+                false if prompt.contains("Second go.") => Ok(say("The new job has it.")),
+                false => refuses(),
+            }
+        }));
+        w.hand_off_noras_step();
+        for _ in 0..6 {
+            w.run_on();
+        }
+        assert!(w.step_is_done());
+        assert_eq!(w.sent(), says);
+    }
+}
+
+#[test]
+fn work_given_up_on_by_another_copy_does_not_hide_a_lost_reminder() {
+    let w = world(carried_on(|_| refuses(), |_| refuses()));
+    let id = w.hand_off_noras_step();
+    while w.carried_on().is_empty() {
+        w.clock.advance(1_000);
+        w.scheduler.tick();
+        assert!(w.model.requests().len() < 9);
+    }
+    // As another copy that refused it leaves things here: the job isn't marked.
+    let jobs = ouro_arc::KIND_HAND_OFFS;
+    let job = w.arc().get_record(jobs, &id).unwrap().unwrap();
+    let mut body = job.body.clone();
+    let wake = body["wake"].as_object_mut().unwrap();
+    assert!(wake.remove("gave_up").is_some());
+    wake["plain"] = json!("owed");
+    let before = w.sent().len();
+    w.arc()
+        .cas_update(jobs, &id, job.generation, &body)
+        .unwrap();
+    for _ in 0..4 {
+        w.run_on();
+    }
+    assert_eq!(w.sent()[before..], [STOPPED]);
+    assert!(w.board().contains(&format!("- job {id} from ")));
+}
+
+#[test]
+fn a_job_that_ticked_its_step_and_then_died_is_still_told_of() {
+    let w = world(carried_on(
+        |request| match has_result(request) {
+            true => refuses(),
+            false => finishes(request),
+        },
+        |_| refuses(),
+    ));
+    w.hand_off_noras_step();
+    for _ in 0..4 {
+        w.run_on();
+    }
+    assert!(w.step_is_done());
+    assert_eq!(w.carried_on(), Vec::<String>::new());
+    assert_eq!(w.sent(), [STOPPED]);
+}
+
+#[test]
+fn a_step_somebody_finished_hides_no_other_that_nobody_has() {
+    let w = world(carried_on(|_| refuses(), finishes));
+    w.asks(&["compare the fares", "tell her"]);
+    let mut ask = w
+        .arc()
+        .get_record(KIND_OBLIGATIONS, "trams")
+        .unwrap()
+        .unwrap();
+    ask.body["steps"][0]["done"] = json!("The fares are in.");
+    w.arc()
+        .cas_update(KIND_OBLIGATIONS, "trams", ask.generation, &ask.body)
+        .unwrap();
+    // Nobody carries on by itself what was handed off below the agent's own trust.
+    let job = noras_job("Promise-Step: trams#1\nPromise-Step: trams#2\n");
+    w.hand_off_from_noras_chat(Trust::Friend, &job);
+    for _ in 0..4 {
+        w.run_on();
+    }
+    assert_eq!(w.carried_on(), Vec::<String>::new());
+    assert_eq!(w.sent().len(), 1, "{:#?}", w.sent());
+}
+
+#[test]
+fn several_steps_given_up_on_are_told_in_one_line() {
+    let w = world(carried_on(|_| refuses(), |_| refuses()));
+    w.asks(&["compare the fares", "tell her"]);
+    w.hand_off(&noras_job("Promise-Step: trams#1\nPromise-Step: trams#2\n"));
+    for _ in 0..6 {
+        w.run_on();
+    }
+    assert_eq!(w.carried_on().len(), 2);
+    assert_eq!(w.sent(), [GAVE_UP]);
+}

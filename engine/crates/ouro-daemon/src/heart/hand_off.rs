@@ -11,6 +11,7 @@
 //! told of in fixed words, with no model turn ([`wake_lost`]).
 
 use crate::heart::monitors::{self, Scan, turn_key};
+use crate::heart::obligations::{self, carry};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
     ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
@@ -121,6 +122,18 @@ struct Wake {
     /// What came of telling the chat without a model.
     #[serde(default)]
     plain: Plain,
+    /// The steps the job had that the agent has given up on, and when it did on the first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    gave_up: Vec<String>,
+    #[serde(default)]
+    gave_up_ms: u64,
+}
+
+impl Wake {
+    /// Whether the agent gave up on a step that is still open.
+    fn left_open(&self, arc: &ArcStore) -> bool {
+        self.gave_up.iter().any(|key| !carry::is_over(arc, key))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1137,10 +1150,14 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
         wake.target_sense = text(to, "sense").map(Into::into);
         wake.target_conversation_id = text(to, "conversation_id").map(Into::into);
     }
+    let before = row.job.wake.take();
     row.job.wake = Some(Wake {
         id: wake.id.clone(),
         kind: news.kind,
         stopped: news.stopped,
+        // Its follow-ups can be over before this is made.
+        gave_up_ms: before.as_ref().map_or(0, |w| w.gave_up_ms),
+        gave_up: before.map(|w| w.gave_up).unwrap_or_default(),
         // With a result to give, there is something to read.
         refused: news.refused && news.stopped,
         lost_ms: 0,
@@ -1183,35 +1200,131 @@ pub(crate) struct Unheard {
     pub since_ms: u64,
     pub asks: bool,
     pub stopped: bool,
+    /// The agent gave up on a step it had.
+    pub gave_up: bool,
     pub refused: bool,
     pub plain: Plain,
+    /// The fixed line isn't sent before this.
+    pub not_before_ms: u64,
 }
 
-/// The jobs whose news was lost with the reminder that carried it, until each goes on or is
-/// cancelled.
+/// How long the chat of a job that left a step open isn't told that it stopped: a follow-up made
+/// meanwhile has the work. A guess (2026-12-30): one is looked for as each turn ends.
+const FOLLOWED_UP_WITHIN_MS: u64 = 60_000;
+
+/// The agent has given up on step `key`, so the chat it was for is told without a model: the one of
+/// the last job here that had it. A chat that has had such a line from that job gets no second one.
+pub(crate) fn gave_up(arc: &ArcStore, key: &str, now_ms: u64) -> ouro_arc::Result<()> {
+    let elsewhere = arc.elsewhere();
+    let mut last: Option<(u64, String, String)> = None;
+    for rec in arc.list(KIND_HAND_OFFS)? {
+        let Ok(job) = serde_json::from_value::<HandOff>(rec.body) else {
+            continue;
+        };
+        // One still to start is the newest there is.
+        let began_ms = match job.began_ms {
+            0 => u64::MAX,
+            at => at,
+        };
+        // Tries at one job begin together, and the first of them tells of all.
+        if last.as_ref().is_some_and(|(at, ..)| began_ms <= *at)
+            || !obligations::step_refs(&job.job).any(|named| named == key)
+        {
+            continue;
+        }
+        if let Some(task) = arc.get_scheduled_task(&rec.id)?
+            && task.body.status != "cancelled"
+            && !elsewhere(task.body.machine_id.as_deref())
+        {
+            last = Some((began_ms, rec.id, task.body.status));
+        }
+    }
+    // One that still has the work tells of its own end.
+    let over = |status: &str| matches!(status, "completed" | "failed" | "interrupted");
+    let Some((_, id, _)) = last.filter(|(.., status)| over(status)) else {
+        return Ok(());
+    };
+    let marked = update(arc, &id, |job, _| {
+        // One told in a running turn has no reminder, or an older one.
+        let ended = job.wake.take().filter(|w| w.kind == Kind::Ended);
+        let wake = job.wake.insert(ended.unwrap_or_else(|| Wake {
+            id: format!("wake-{id}-{}", job.news_n),
+            kind: Kind::Ended,
+            stopped: true,
+            refused: false,
+            lost_ms: 0,
+            plain: Plain::Owed,
+            gave_up: Vec::new(),
+            gave_up_ms: 0,
+        }));
+        if wake.gave_up.is_empty() {
+            wake.gave_up_ms = now_ms;
+        }
+        if !wake.gave_up.iter().any(|known| known == key) {
+            wake.gave_up.push(key.into());
+        }
+        Ok(())
+    });
+    marked.map_err(|detail| ouro_arc::ArcError::Invalid {
+        what: "job",
+        detail,
+    })
+}
+
+/// The jobs whose news was lost with the reminder that carried it, and those whose step the agent
+/// gave up on, until each goes on or is cancelled. One whose work a follow-up took isn't.
 pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
     let elsewhere = arc.elsewhere();
     let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
     let jobs = jobs.filter_map(|rec| {
         let job: HandOff = serde_json::from_value(rec.body).ok()?;
         // One that went quiet still works, and its end is told.
+        let done = job.done;
         let wake = job
             .wake
-            .filter(|w| w.lost_ms > 0 && w.kind != Kind::Quiet)?;
+            .filter(|w| (w.lost_ms > 0 || !w.gave_up.is_empty()) && w.kind != Kind::Quiet)?;
         let task = |id: &str| Some(arc.get_scheduled_task(id).ok()??.body);
         let of_job = task(&rec.id)?;
-        let lost = task(&wake.id)?.status == "failed"
-            && of_job.status != "cancelled"
-            && !elsewhere(of_job.machine_id.as_deref());
-        lost.then_some(Unheard {
+        if of_job.status == "cancelled" || elsewhere(of_job.machine_id.as_deref()) {
+            return None;
+        }
+        let reminder = task(&wake.id).map(|t| t.status);
+        let gave_up = wake.left_open(arc);
+        let mut not_before_ms = 0;
+        if gave_up {
+            // Its own reminder goes first.
+            if !done || matches!(reminder.as_deref(), Some("active" | "running")) {
+                not_before_ms = u64::MAX;
+            }
+        } else if reminder.as_deref() != Some("failed") {
+            return None;
+        } else if wake.stopped {
+            let named = obligations::step_refs(&job.job);
+            let open: Vec<&str> = named.filter(|key| !carry::is_over(arc, key)).collect();
+            let followed = |key: &str| carry::followed_up(arc, key, job.began_ms);
+            let mut all = obligations::step_refs(&job.job);
+            if open.iter().all(|key| followed(key)) && all.any(followed) {
+                return None;
+            }
+            if !open.is_empty() {
+                not_before_ms = wake.lost_ms.saturating_add(FOLLOWED_UP_WITHIN_MS);
+            }
+        }
+        Some(Unheard {
             id: rec.id,
             wake: wake.id,
             asker: job.asker,
-            since_ms: wake.lost_ms,
+            since_ms: if gave_up {
+                wake.gave_up_ms
+            } else {
+                wake.lost_ms
+            },
             asks: wake.kind == Kind::Asks,
             stopped: wake.stopped,
+            gave_up,
             refused: wake.refused,
             plain: wake.plain,
+            not_before_ms,
         })
     });
     jobs.collect()
@@ -1222,7 +1335,11 @@ pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
 pub(crate) fn plain_word(arc: &ArcStore, redactor: &SecretRedactor, id: &str) -> Option<PlainWord> {
     let job = of(arc, id)?;
     let wake = job.wake.as_ref()?;
-    let wake = Some(wake).filter(|w| w.lost_ms > 0 && w.plain == Plain::Owed)?;
+    let wake = Some(wake).filter(|w| w.plain == Plain::Owed)?;
+    let gave_up = wake.left_open(arc);
+    if !gave_up && wake.lost_ms == 0 {
+        return None;
+    }
     let task = arc.get_scheduled_task(id).ok()??.body;
     let to = job.answer_to.as_ref()?;
     let (sense, chat) = (text(to, "sense")?, text(to, "conversation_id")?);
@@ -1232,6 +1349,10 @@ pub(crate) fn plain_word(arc: &ArcStore, redactor: &SecretRedactor, id: &str) ->
         return None;
     }
     let mut says = String::from(match (wake.kind, wake.stopped) {
+        _ if gave_up => {
+            "Part of something you asked me for is still open, and I've stopped trying to finish it \
+             by myself. Ask me where it stands."
+        }
         (Kind::Asks, _) => {
             "Something you asked me for is waiting on a question I couldn't pass on. Ask me what \
              it is."
@@ -1256,7 +1377,10 @@ pub(crate) fn plain_word(arc: &ArcStore, redactor: &SecretRedactor, id: &str) ->
         chat: chat.into(),
         in_reply_to: text(to, "in_reply_to").map(Into::into),
         text: says,
-        key: format!("job_unheard:{}", wake.id),
+        key: match gave_up {
+            false => format!("job_unheard:{}", wake.id),
+            true => format!("job_gave_up:{}", wake.id),
+        },
     })
 }
 
@@ -1273,7 +1397,11 @@ pub(crate) struct PlainWord {
 pub(crate) fn told_plainly(arc: &ArcStore, id: &str, how: Plain) -> Result<(), String> {
     update(arc, id, |job, _| {
         // One made since speaks for itself.
-        if let Some(wake) = job.wake.as_mut().filter(|w| w.lost_ms > 0) {
+        if let Some(wake) = job
+            .wake
+            .as_mut()
+            .filter(|w| w.lost_ms > 0 || !w.gave_up.is_empty())
+        {
             wake.plain = how;
         }
         Ok(())
