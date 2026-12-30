@@ -478,7 +478,7 @@ pub fn is_os_pid_alive(pid: u32) -> bool {
                     return true;
                 };
                 let state = stat[end + 1..].split_whitespace().next();
-                !matches!(state, Some("Z"))
+                !matches!(state, Some("Z" | "X"))
             }
             Err(_) => !std::path::Path::new("/proc/self/stat").exists(),
         }
