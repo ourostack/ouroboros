@@ -1115,7 +1115,11 @@ impl BackgroundScheduler {
             match waits::record(&arc, &root, daemon.clock().now_ms()) {
                 Ok(true) => daemon.mark_snapshots_dirty(),
                 Ok(false) => {}
-                Err(e) => failed(e.to_string()),
+                Err(e) => {
+                    // It may have saved some before that.
+                    daemon.mark_snapshots_dirty();
+                    failed(e.to_string());
+                }
             }
         });
     }
