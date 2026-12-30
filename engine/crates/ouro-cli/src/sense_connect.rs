@@ -1396,33 +1396,32 @@ fn address_of(account: &Value) -> Option<String> {
 fn free_to_listen(at: SocketAddr, here: SocketAddr) -> Result<(), Stop> {
     let another_port = || "choose another port with `--port`, or stop what uses that one".into();
     let cant = |why: String| format!("this can't listen on {at}: {why}; nothing was changed");
-    std::net::TcpListener::bind(at)
-        .map(drop)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AddrNotAvailable => (
-                format!(
-                    "this Mac doesn't have the address {}; nothing was changed",
-                    at.ip()
-                ),
-                "give `--host` an address of this Mac, such as 127.0.0.1".into(),
-            ),
-            std::io::ErrorKind::AddrInUse => (
-                cant("another program already uses that port".into()),
-                another_port(),
-            ),
-            _ => (cant(e.to_string()), another_port()),
-        })?;
-    // macOS lets two programs share a port when one listens on every address.
-    if answers(here) {
-        return Err((
+    let in_use = || {
+        Err((
             cant("another program already uses that port".into()),
             another_port(),
-        ));
+        ))
+    };
+    // macOS lets two programs share a port when one listens on every address. This looks before it
+    // binds: a program started in between can hold a copy of the listener, which would answer.
+    let used = answers(here);
+    match std::net::TcpListener::bind(at).map_err(|e| (e.kind(), e)) {
+        Err((std::io::ErrorKind::AddrNotAvailable, _)) => Err((
+            format!(
+                "this Mac doesn't have the address {}; nothing was changed",
+                at.ip()
+            ),
+            "give `--host` an address of this Mac, such as 127.0.0.1".into(),
+        )),
+        Err((std::io::ErrorKind::AddrInUse, _)) => in_use(),
+        _ if used => in_use(),
+        Err((_, e)) => Err((cant(e.to_string()), another_port())),
+        Ok(_) => Ok(()),
     }
-    Ok(())
 }
 
-/// Whether a program may be listening on `at`.
+/// Whether a program may be listening on `at`: only a refused connection says that none is, and a
+/// busy one can take longer to answer than this waits.
 fn answers(at: SocketAddr) -> bool {
     // 1 s: Claude 12-24, for this Mac answering itself; guess, not measured.
     answers_with(at, |at| {
@@ -2155,6 +2154,29 @@ mod tests {
         assert_eq!(state, "done", "{said}");
         assert_eq!(texts.posts_to().len(), 2);
         assert_eq!(texts.posts_to()[0], hook);
+    }
+
+    #[test]
+    fn texts_a_busy_agent_gets_stay_with_it() {
+        let its = std::net::TcpListener::bind(free()).unwrap();
+        let at = its.local_addr().unwrap();
+        // It takes no connection, so once its short queue is full nobody gets an answer.
+        rustix::net::listen(&its, 1).unwrap();
+        let mut waiting = Vec::new();
+        // 100 ms: Claude 2026-12-30, this Mac answers itself in under one; guess.
+        let limit = Duration::from_millis(100);
+        while let Ok(one) = std::net::TcpStream::connect_timeout(&at, limit) {
+            waiting.push(one);
+            assert!(waiting.len() < 50, "its queue never fills");
+        }
+        let hook = format!("http://{at}/webhook?secret=its-own");
+        let texts = Texts::new(std::slice::from_ref(&hook));
+        let mac = Mac::new();
+        let (state, said) = mac.imessage(&texts, "right one", &free());
+        assert_eq!(state, "failed", "{said}");
+        assert!(said.contains(&format!("on port {}", at.port())), "{said}");
+        assert_eq!(texts.posts_to(), [hook]);
+        mac.untouched();
     }
 
     #[test]
