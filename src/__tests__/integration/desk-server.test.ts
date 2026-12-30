@@ -87,6 +87,129 @@ function syntheticBundle(): { bundle: string; desk: string; remote: string } {
 }
 
 describe("the built-in Desk", () => {
+  it.skipIf(process.platform === "win32")("files only the public report through the pinned Desk and finds the issue from another bundle", () => {
+    const home = temp("friction-gh-")
+    const adapter = fs.readFileSync(path.resolve(__dirname, "../../../engine/crates/ouro-daemon/src/hands/friction_issue.mjs"), "utf8")
+    // The only program on the child PATH is a fake gh. Its entire issue store is this test's temporary folder.
+    fs.writeFileSync(path.join(home, "gh"), `#!${process.execPath}
+      const fs = require("node:fs")
+      const args = process.argv.slice(2)
+      const file = process.env.HOME + "/issue"
+      const route = args.find(arg => arg.startsWith("repos/"))
+      const say = value => process.stdout.write(JSON.stringify(value))
+      const base = "repos/ourostack/shepherd"
+      const accounts = fs.existsSync(file + "-signed-out") ? ["old", "kit"] : ["kit"]
+      const works = accounts.length === 1 || process.env.GH_TOKEN === "fixture-kit"
+      if (args[0] === "--version") process.stdout.write("gh version 2.80.0")
+      else if (args[0] === "auth" && args[1] === "status") process.stdout.write(accounts.map((name, i) => "Logged in to github.com account " + name + " (fixture)\\n  - Active account: " + (i === 0)).join("\\n"))
+      else if (args[0] === "auth" && args[1] === "token") process.stdout.write("fixture-" + args[args.indexOf("--user") + 1])
+      else if (!works) {
+        process.stdout.write("HTTP/2.0 401 Unauthorized\\n\\n{}")
+        process.stderr.write("gh: Bad credentials (HTTP 401)")
+        process.exitCode = 1
+      }
+      else if (args.includes("graphql") && args.some(arg => arg.includes("issue(number:"))) {
+        const duplicateOf = fs.existsSync(file + "-duplicate") ? {state:"OPEN", url:"https://github.com/ourostack/shepherd/issues/9"} : null
+        say({data:{repository:{issue:{duplicateOf}}}})
+      }
+      else if (args.includes("graphql")) {
+        const duplicateOf = {number:22, state:"OPEN", repository:{nameWithOwner:"ourostack/desk"}, url:"https://github.com/ourostack/desk/issues/22"}
+        say({data:{search:{nodes:fs.existsSync(file + "-redirect") ? [{duplicateOf}] : []}}})
+      }
+      else if (args.some(arg => arg.startsWith("search/issues?"))) say({items:fs.existsSync(file + "-near") ? [JSON.parse(fs.readFileSync(file + "-near"))] : []})
+      else if (route === "repos/ourostack/desk/issues/22") say({state:fs.existsSync(file + "-elsewhere-open") ? "open" : "closed"})
+      else if (route === "repos/ourostack/desk/issues/22/comments") fs.writeFileSync(file + "-wrong-queue", fs.readFileSync(0))
+      else if (route === base) say({permissions:{push:!fs.existsSync(file + "-no-push")}})
+      else if (route.startsWith(base + "/issues?")) {
+        const label = new URLSearchParams(route.split("?")[1]).get("labels")
+        const issues = (fs.existsSync(file) ? [JSON.parse(fs.readFileSync(file))] : [])
+          .filter(issue => !label || issue.labels.some(({name}) => name === label))
+        if (!args.includes("--jq")) say(issues)
+        else for (const {number, title, html_url, body, labels} of issues) {
+          const marker = args[args.indexOf("--jq") + 1].match(/<!-- desk-tool-issue: [a-f0-9]+ -->/)[0]
+          say({number, title, url:html_url, marked:body.includes(marker), labelled:labels.length > 0})
+          process.stdout.write("\\n")
+        }
+      }
+      else if (route === base + "/issues" && args.includes("POST")) {
+        const sent = JSON.parse(fs.readFileSync(0))
+        // GitHub drops the labels of an account that can't push, and says nothing.
+        const labels = fs.existsSync(file + "-no-push") ? [] : sent.labels.map(name => ({name}))
+        const issue = {...sent, labels, number:17, html_url:"https://github.com/ourostack/shepherd/issues/17"}
+        fs.writeFileSync(file, JSON.stringify(issue), {flag:"wx"})
+        say(issue)
+      } else if (route === base + "/issues/17/comments" && args.includes("POST")) {
+        fs.writeFileSync(file + "-comment", fs.readFileSync(0))
+        say({})
+      } else if (route === base + "/issues/17") say({state:fs.existsSync(file + "-duplicate") ? "closed" : "open"})
+      else if (route.startsWith(base + "/issues/17/comments?")) {
+        say([[{body:"\\u0060\\u0060\\u0060\\n<!-- ouro-claim: example -->\\n\\u0060\\u0060\\u0060"}],
+          [{body:"<!-- ouro-claim: shepherd-worker -->", created_at:new Date().toISOString()}]])
+      } else process.exitCode = 1
+    `, { mode: 0o755 })
+    const run = (input: Record<string, string>) => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", adapter], {
+      cwd: bundledDeskDir(), env: { HOME: home, PATH: home }, encoding: "utf8",
+      input: JSON.stringify(input),
+    }))
+    const file = (body: string) => run({ product: "shepherd", title: "Review queue stalls", body })
+    expect(file("See /home/kit/private")).toMatchObject({ result: "not_filed" })
+    expect(run({ product: "shepherd", title: "Already linked", body: "No repeat", previous: "https://example.org/wrong" })).toMatchObject({ result: "not_filed" })
+    const places = ["/Volumes/Ada Backup/clients", ".claude/projects/-Users-ada-code", "D:/clients/acme/plan.md",
+      "/media/ada/USB/x", "/root/x", "-home-ada-code", "smb://nas/clients", "//server/share/x"]
+    for (const [i, place] of places.entries()) {
+      const text = `Fails on ${place}`
+      expect(i % 2 ? file(text) : run({ product: "shepherd", title: text, body: "Stops." }), place).toMatchObject({ result: "not_filed" })
+    }
+    expect(fs.readdirSync(home)).toEqual(["gh"])
+    const first = file("Pending reviews disappear after a restart.")
+    expect(first).toMatchObject({ result: "filed", url: "https://github.com/ourostack/shepherd/issues/17" })
+    expect(run({ check: first.url })).toMatchObject({ claim: "claimed", claimed_by: "shepherd-worker" })
+    expect(JSON.parse(fs.readFileSync(path.join(home, "issue"), "utf8"))).toMatchObject({
+      title: "Review queue stalls", body: expect.stringMatching(/^Pending reviews disappear after a restart\.\n\n<!-- desk-tool-issue: [a-f0-9]+ -->\n$/),
+    })
+    expect(file("Also happens when a worker exits.")).toMatchObject({ result: "known", url: first.url })
+    expect(JSON.parse(fs.readFileSync(path.join(home, "issue-comment"), "utf8")).body).toContain("Also happens when a worker exits.")
+    fs.rmSync(path.join(home, "issue-comment"))
+    expect(file(`Fails on ${places[0]}`)).toMatchObject({ result: "not_filed" })
+    expect(fs.existsSync(path.join(home, "issue-comment"))).toBe(false)
+
+    fs.rmSync(path.join(home, "issue"))
+    fs.writeFileSync(path.join(home, "issue-no-push"), "")
+    expect(file("Pending reviews disappear.")).toMatchObject({ result: "filed" })
+    expect(file("Again.")).toMatchObject({ result: "known", url: first.url })
+    fs.writeFileSync(path.join(home, "issue"), JSON.stringify({ number: 17, title: "review queue  stalls", html_url: first.url, body: "A person wrote this.", labels: [] }))
+    expect(file("Again.")).toMatchObject({ result: "known", url: first.url })
+
+    fs.writeFileSync(path.join(home, "issue-duplicate"), "")
+    expect(run({ product: "shepherd", title: "Reviews never resume", body: "Again.", previous: first.url }))
+      .toMatchObject({ result: "known", url: "https://github.com/ourostack/shepherd/issues/9" })
+    fs.rmSync(path.join(home, "issue-duplicate"))
+
+    fs.rmSync(path.join(home, "issue"))
+    const near = { number: 9, title: "Reviews get stuck", html_url: "https://github.com/ourostack/shepherd/issues/9", body: "", labels: [] }
+    fs.writeFileSync(path.join(home, "issue-near"), JSON.stringify(near))
+    expect(file("Pending reviews disappear.")).toMatchObject({ result: "filed", closest_issues: [{ title: near.title, url: near.html_url }], closest_next: expect.stringContaining("--duplicate-of") })
+
+    fs.rmSync(path.join(home, "issue"))
+    fs.writeFileSync(path.join(home, "issue-signed-out"), "")
+    expect(file("See https://example.org/media/x and state/ouro.db.")).toMatchObject({ result: "filed" })
+    expect(file("Again.")).toMatchObject({ result: "known", url: first.url })
+    expect(run({ check: first.url })).toMatchObject({ claim: "claimed" })
+    fs.rmSync(path.join(home, "issue-signed-out"))
+
+    fs.rmSync(path.join(home, "issue"))
+    const elsewhere = "https://github.com/ourostack/desk/issues/22"
+    const moved = () => run({ product: "shepherd", title: "Review queue stalls", body: "Again.", previous: elsewhere })
+    fs.writeFileSync(path.join(home, "issue-elsewhere-open"), "")
+    expect(moved()).toMatchObject({ result: "known", url: elsewhere })
+    expect(fs.existsSync(path.join(home, "issue"))).toBe(false)
+    fs.rmSync(path.join(home, "issue-elsewhere-open"))
+    expect(moved()).toMatchObject({ result: "filed", url: first.url })
+    fs.writeFileSync(path.join(home, "issue-redirect"), "")
+    expect(run({ product: "shepherd", title: "Worker disappears", body: "Worker exits on reload." })).toMatchObject({ result: "not_filed" })
+    expect(fs.existsSync(path.join(home, "issue-wrong-queue"))).toBe(false)
+  })
+
   it("keeps the bundle and remote for a late Git write even when the worker fails", async () => {
     const { bundle, remote } = syntheticBundle()
     const home = temp("home-")

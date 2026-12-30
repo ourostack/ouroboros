@@ -20,6 +20,7 @@ use crate::ENGINE_VERSION;
 use crate::SessionLocks;
 use crate::SessionMediaExecutor;
 use crate::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
+use crate::hands::friction_issue;
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
@@ -97,6 +98,9 @@ pub struct RuntimeIntrospection {
 /// The agent's other machines, filled once the daemon knows of them.
 pub type CopiesSlot = Arc<std::sync::OnceLock<Arc<Copies>>>;
 
+/// Desk can be turned off by an agent.json reload between two reports.
+pub type DeskHome = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
 /// The agent's other machines, for a call that may be passed on: one made for another machine goes
 /// no further.
 pub(crate) fn others<'c>(
@@ -119,6 +123,8 @@ pub struct DaemonTools {
     session_locks: SessionLocks,
     mcp_tools: Option<Arc<McpClientTools>>,
     runtime_info: RuntimeIntrospection,
+    desk_home: Option<DeskHome>,
+    builtins: Vec<String>,
     steering: Option<Arc<Steering>>,
     copies: CopiesSlot,
     /// By session and message, the copy it was told had already gone: its next call sends, unless
@@ -272,6 +278,8 @@ impl DaemonTools {
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             mcp_tools: None,
             runtime_info: RuntimeIntrospection::default(),
+            desk_home: None,
+            builtins: Vec::new(),
             steering: None,
             copies: Arc::default(),
             told_sent: Mutex::default(),
@@ -1855,6 +1863,15 @@ impl DaemonTools {
     }
 
     fn friction_receipt(&self, mut result: Value) -> String {
+        if result["issue"]["url"].is_string() {
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("issue_url");
+            }
+            if result["ownership"] == "unclaimed" {
+                result["receipt"] =
+                    json!("Nobody has accepted locally. See issue.claim for the repository claim.");
+            }
+        }
         if let Some(store) = &self.store
             && let Some(fp) = result["fingerprint"].as_str()
             && let Some(since) = result["open_since_ms"].as_u64()
@@ -1890,6 +1907,7 @@ impl DaemonTools {
             .filter(|_| self.family_board(ctx))
             .and_then(|s| s.machine());
         let now = self.clock.now_ms();
+        let desk = || self.desk_home.as_ref().and_then(|home| home());
         let text = |key: &str| {
             input
                 .get(key)
@@ -1907,13 +1925,20 @@ impl DaemonTools {
                 );
             }
             let taking = text("accept").is_some();
-            let result = crate::nerves::friction::respond(
+            let mut result = crate::nerves::friction::respond(
                 &self.bundle_root,
                 &machine,
                 id,
                 taking.then_some(ctx.session_id.as_str()),
                 now,
             )?;
+            if let Some(url) = result["issue_url"].as_str() {
+                result["issue"] = friction_issue::check(desk().as_deref(), url);
+            } else if let Some(issue) =
+                friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
+            {
+                result["issue"] = issue;
+            }
             return Ok(self.friction_receipt(result));
         }
         let component = text("component").ok_or("`component` (non-empty string) is required")?;
@@ -1946,8 +1971,47 @@ impl DaemonTools {
                 },
             }),
         };
-        crate::nerves::friction::record(&self.bundle_root, report, &ctx.session_id, now)
-            .map(|v| self.friction_receipt(v))
+        let mut result =
+            crate::nerves::friction::record(&self.bundle_root, report, &ctx.session_id, now)?;
+        let mut issue = match (text("public_title"), text("public_body")) {
+            (Some(title), Some(body)) if result["offer"].is_string() => {
+                if self.redactor.redact(title) != title || self.redactor.redact(body) != body {
+                    friction_issue::local("Remove secrets from public_title and public_body.")
+                } else {
+                    let product = friction_issue::product(component, &self.builtins);
+                    friction_issue::file(&self.bundle_root, &result, &desk, product, title, body)
+                }
+            }
+            (Some(_), Some(_)) => friction_issue::local(
+                "Use a top-level Family-only session on the machine offering this problem.",
+            ),
+            _ => {
+                friction_issue::local("To file publicly, supply both public_title and public_body.")
+            }
+        };
+        if issue["url"].is_string() {
+            result.as_object_mut().map(|r| r.remove("linked_issue"));
+        } else if let Some(earlier) =
+            friction_issue::returned(&self.bundle_root, &mut result, desk().as_deref())
+        {
+            if earlier["url"].is_string() {
+                issue = earlier;
+            } else {
+                let note = [&issue["note"], &earlier["note"]].map(|n| n.as_str().unwrap_or(""));
+                issue["note"] = json!(note.join(" "));
+            }
+        }
+        // A slow or failed lookup must never lose an already confirmed issue link.
+        if let Some(url) = issue["url"].as_str()
+            && issue["claim"].is_null()
+        {
+            let checked = friction_issue::check(desk().as_deref(), url);
+            if let (Some(issue), Value::Object(fields)) = (issue.as_object_mut(), checked) {
+                issue.extend(fields);
+            }
+        }
+        result["issue"] = issue;
+        Ok(self.friction_receipt(result))
     }
 
     fn resolve_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -2129,14 +2193,16 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "report_friction",
-                "Report a problem with component, severity and symptom. Repeats count once more or reopen the same record. A top-level Family-only session also offers it on this machine's private now board. The receipt says who accepted, if anyone. Send just `check` with the offer id to find existing work, or just `accept` with that id to take it yourself. Close with resolve_friction.",
+                "Report a problem with component, severity and symptom. Repeats count again or reopen it. A top-level Family-only session also offers it on the private now board. To file publicly with the broken product's team, add both public_title and public_body. Only those words go to the issue. The receipt distinguishes the repository claim from local acceptance. Send just `check` with the offer id to check both, or just `accept` to take it locally. Close with resolve_friction.",
                 json!({
                     "type": "object",
                     "properties": {
                         "check": {"type": "string", "description": "Offer id from the now board or receipt. Returns the local file and ownership without adding an occurrence."},
                         "accept": {"type": "string", "description": "Offer id you are taking responsibility for in this session. Does not replace another worker."},
                         "board_title": {"type": "string", "description": "Optional short, non-private name to show on the Family board. Otherwise only the type of problem is shown."},
-                        "component": {"type": "string", "description": "Affected subsystem or tool (for example `tool:shell`, `mcp:browser`, `sense:teams`, `skill:triage`, or `env:sandbox`)."},
+                        "component": {"type": "string", "description": "Name what's broken, not what ran it. Use `ouroboros` for the harness (also `tool:shell`, `sense:teams`, `doctor`), `desk` for Desk's tools, skills or guard, or the tool name such as `shepherd` or `housesitter`. Personal scripts, habits and outside products stay local."},
+                        "public_title": {"type": "string", "description": "Optional stable, public issue title. Desk looks for an open issue with this title for that tool."},
+                        "public_body": {"type": "string", "description": "Write a separate public description and reproduction. Leave out people's words, names, paths, private links and secrets. Omit to keep the report private."},
                         "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"], "description": "Operational impact level of the defect."},
                         "symptom": {"type": "string", "description": "Concrete, observable failure or unexpected behavior."},
                         "fingerprint": {"type": "string", "description": "Optional stable deduplication key; derived deterministically from component and symptom when omitted."},
@@ -2858,6 +2924,7 @@ fn outbound_files(value: &Value) -> Result<Vec<OutboundFile>, String> {
 
 pub struct BaseToolsSpec<'a> {
     pub bundle_root: &'a Path,
+    pub desk_home: Option<DeskHome>,
     pub workspace_root: &'a Path,
     pub store: Arc<ArcStore>,
     pub sandbox: Arc<Sandbox>,
@@ -3081,7 +3148,6 @@ pub fn build_base_tools_with_credentials(
     }
     let vision = VisionTools::new(place);
     let mut members: Vec<Arc<dyn ToolExecutor>> = vec![
-        Arc::new(daemon_tools),
         Arc::new(schedule_tools),
         Arc::new(memory_tools),
         Arc::new(skill_tools),
@@ -3091,8 +3157,18 @@ pub fn build_base_tools_with_credentials(
         Arc::new(shell),
         Arc::new(web),
         Arc::new(web_search),
-        spec.mcp_tools,
     ];
+    if spec.desk_home.is_some() {
+        daemon_tools.desk_home = spec.desk_home;
+        daemon_tools.builtins = daemon_tools
+            .descriptors()
+            .into_iter()
+            .chain(members.iter().flat_map(|tools| tools.descriptors()))
+            .map(|d| d.name)
+            .collect();
+    }
+    members.insert(0, Arc::new(daemon_tools));
+    members.push(spec.mcp_tools);
     if let Some(home) = spec.messages_home {
         members.push(Arc::new(MessagesTools {
             home,

@@ -279,13 +279,20 @@ fn hit_lines(hit: &Value, with_snippet: bool) -> Vec<String> {
         .as_str()
         .map(|day| format!(" (newer entry: {day})"))
         .unwrap_or_default();
-    let mut lines = vec![format!("  {cite} {title}{due}{to}{newer}")];
+    let found_as = hit["found_as"]
+        .as_str()
+        .map(|found_as| format!(" ({found_as})"))
+        .unwrap_or_default();
+    let mut lines = vec![format!("  {cite} {title}{due}{to}{newer}{found_as}")];
     let snippet = clip(hit["snippet"].as_str().unwrap_or_default(), LINE_CHARS);
     if with_snippet && !snippet.is_empty() && snippet != title {
         lines.push(format!("      {snippet}"));
     }
     lines
 }
+
+/// What a search from a shell has to go by.
+const WORDS_ONLY: &str = "only these words, so what was written in others may be missing";
 
 /// `ouro-v2 memory search <query...> [--kind <kind>] [--limit N]`.
 pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
@@ -331,6 +338,8 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     };
     let hits = reply["hits"].as_array().cloned().unwrap_or_default();
     let shown_query = reply["query"].as_str().unwrap_or_default().to_string();
+    // A shell search has no other wordings to offer, so it isn't told to call again with them.
+    reply["searched"] = json!(WORDS_ONLY);
     reply["kind"] = json!(kind);
     reply["limit"] = json!(limit);
     reply["db_present"] = json!(true);
@@ -357,13 +366,14 @@ pub(crate) fn search(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         for hit in &hits {
             lines.extend(hit_lines(hit, true));
         }
+        lines.push(format!("Searched {WORDS_ONLY}."));
     }
     let mut out = OutcomeBuilder::done("memory search", &summary);
     out.target = Some(agent_ref(agent));
     out.postcondition = Postcondition {
         checked: true,
         holds: Some(true),
-        how: "ranked state/ouro.db's memory index by FTS5 BM25 plus recency after refreshing it; open or closed state comes from each canonical record".into(),
+        how: "refreshed state/ouro.db's memory index, searched it for every word, then ranked its lines for warnings and close matches; open or closed state comes from each canonical record".into(),
     };
     out.data = Some(reply);
     out.next = Vec::new();

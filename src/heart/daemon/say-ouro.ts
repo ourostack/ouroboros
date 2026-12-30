@@ -34,16 +34,19 @@ const SAME = new Set(V2_COMMANDS.filter((command) => command.v2 === "agent").map
 
 const WORD = /(?:'[^']*'|\\.|[^\s'\\])+/g
 
+/** The agent ouro-v2's own examples name, such as `ouro-v2 cancel --agent me --session cli --json`. */
+const EXAMPLE_AGENT = "me"
+
 function asOuro(typed: string, agent: string): string | null {
   const words: string[] = typed.match(WORD) ?? []
-  // `ouro` puts other things in its JSON, so a line that says what to look for there would be wrong.
-  if (words.includes("--json")) return null
   let named = shellArg(agent)
   for (const flag of ["--agent", "--bundle"]) {
     const at = words.indexOf(flag)
     if (at < 0) continue
     const [, value] = words.splice(at, 2)
     if (value === undefined) return null
+    const example = value === EXAMPLE_AGENT || path.basename(value) === `${EXAMPLE_AGENT}.ouro`
+    if (example) continue
     if (flag === "--agent") named = value
     else if (path.basename(value.replaceAll("'", "")) !== `${agent}.ouro`) return null
   }
@@ -51,6 +54,8 @@ function asOuro(typed: string, agent: string): string | null {
   const name = SAME.has(two) ? two : words[0] ?? ""
   const rest = words.slice(name.split(" ").length).join(" ")
   if (SAME.has(name)) return `ouro ${name}${rest && ` ${rest}`} --agent ${named}`
+  // These put other things in their JSON than ouro-v2 does, so a line that says what to look for there would be wrong.
+  if (words.includes("--json")) return null
   return RENAMED[name]?.(rest, named) ?? null
 }
 
@@ -64,6 +69,20 @@ export function sayOuro(text: string, agent: string): string {
     return `${before}${instead}${after}`
   }
   const said = text
+    // A daemon that didn't start. `ouro` starts none in the foreground, and its doctor says what is wrong without JSON.
+    .replace(/`ouro-v2 (doctor --bundle [^`\n]+) --json` or `ouro-v2 up [^`\n]*--foreground` to inspect startup/g, (whole, typed: string) => {
+      const instead = asOuro(typed, agent)
+      if (instead === null) return whole
+      changed += 1
+      return `\`${instead}\` to see why`
+    })
+    .replace(/(?:sign in with `ouro auth [^`\n]+`, or )?(?:pipe (?:the|its) credential into|store the credential with) `(ouro-v2 auth [^`\n]+)`/g, (whole, command: string) => {
+      if (!/(?:^| )--provider github-copilot(?: |$)/.test(command) || !/(?:^| )--credential-stdin(?: |$)/.test(command)) return whole
+      const instead = asOuro(command.slice("ouro-v2 ".length).replace(/(?:^| )--credential-stdin(?= |$)/, ""), agent)
+      if (instead === null) return whole
+      changed += 1
+      return `sign in with \`${instead}\``
+    })
     // "`…` there" and "`…` on attic" are for another machine, which may be a container without `ouro`.
     .replace(/(`)ouro-v2 ([^`\n]+)(`)(?! (?:there|on)\b)/g, swap)
     .replace(/(: )ouro-v2 ([^`\n]+?)(\.?)$/gm, swap)

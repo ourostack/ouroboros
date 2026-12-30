@@ -417,6 +417,62 @@ describe("ouro-version-manager", () => {
     })
   })
 
+  describe("bytesFreedWithoutPrevious", () => {
+    it("counts what goes with the previous version, and only files whose every link goes", async () => {
+      const { bytesFreedWithoutPrevious, pruneOldVersions } = await import("../../../heart/versioning/ouro-version-manager")
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-frees-"))
+      const cli = path.join(home, ".ouro-cli")
+      const dir = (version: string) => path.join(cli, "versions", version)
+      const mib = 1024 ** 2
+      const fill = (file: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, Buffer.alloc(mib, 1)) }
+      const stamp = (version: string, tree: string) => {
+        const file = path.join(dir(version), "node_modules", "@ouro.bot", "cli", "vendor", "desk", ".ouro-desk.json")
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, JSON.stringify({ tree }))
+      }
+      const copy = (tree: string) => path.join(home, ".cache", "ouroboros", "desk", tree, "server.js")
+      const [oldTree, newTree] = ["a".repeat(40), "b".repeat(40)]
+      vi.stubEnv("NODE_COMPILE_CACHE", "")
+      const wholeMiB = (preserve: string[] = []) => Math.floor(bytesFreedWithoutPrevious(home, preserve) / mib)
+      try {
+        expect(bytesFreedWithoutPrevious(home, [])).toBe(0)
+        stamp("1", oldTree)
+        stamp("2", newTree)
+        fs.symlinkSync(dir("2"), path.join(cli, "CurrentVersion"))
+        fs.symlinkSync(dir("1"), path.join(cli, "previous"))
+        fill(path.join(dir("1"), "own"))
+        fs.linkSync(path.join(dir("1"), "own"), path.join(dir("1"), "own-again"))
+        fill(path.join(dir("2"), "shared"))
+        fs.linkSync(path.join(dir("2"), "shared"), path.join(dir("1"), "shared"))
+        expect(wholeMiB()).toBe(1)
+        fill(copy(oldTree))
+        fill(copy(newTree))
+        expect(wholeMiB()).toBe(2)
+        fill(path.join(cli, "cache", "node-compile", "entry"))
+        expect(wholeMiB()).toBe(3)
+        expect(wholeMiB(["1"])).toBe(0)
+
+        vi.stubEnv("NODE_COMPILE_CACHE", path.join(home, "elsewhere"))
+        const chosen = path.join(home, "elsewhere", "v22.24.0-arm64-0a1b2c3d-501", "0a1b2c3d")
+        fill(chosen)
+        fill(path.join(home, "elsewhere", "my-notes", "0a1b2c3d"))
+        expect(wholeMiB()).toBe(4)
+
+        const unreadable = path.join(dir("1"), "unreadable")
+        fs.mkdirSync(unreadable, { mode: 0 })
+        expect(wholeMiB()).toBe(4)
+        fs.chmodSync(unreadable, 0o700)
+
+        pruneOldVersions(0, { homeDir: home, releasePrevious: true })
+        expect([path.join(dir("1"), "own"), copy(oldTree), chosen, path.join(cli, "cache", "node-compile")].filter((file) => fs.existsSync(file))).toEqual([])
+        expect(fs.existsSync(copy(newTree))).toBe(true)
+      } finally {
+        vi.unstubAllEnvs()
+        fs.rmSync(home, { recursive: true, force: true })
+      }
+    })
+  })
+
   describe("pruneOldVersions", () => {
     it("deletes versions outside retention window via injected rmSync", async () => {
       const { pruneOldVersions } = await import("../../../heart/versioning/ouro-version-manager")

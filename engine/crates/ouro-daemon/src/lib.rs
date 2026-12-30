@@ -47,7 +47,7 @@ use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
-use crate::proprioception::related::{Desk, Topic};
+use crate::proprioception::related::{Desk, Shelf, Topic};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
@@ -1095,6 +1095,8 @@ pub struct Daemon {
     observe_commands: AtomicBool,
     /// The later releases of the lanes' models their providers last listed ([Self::check_for_newer_models]).
     newer_models: Mutex<Vec<models::Newer>>,
+    /// The desk's cards, parsed once for all the turns that look through them.
+    shelf: Shelf,
 }
 
 pub(crate) use ouro_arc::session_file_stem as sanitize;
@@ -2478,6 +2480,7 @@ impl Daemon {
             #[cfg(windows)]
             observe_commands: AtomicBool::new(false),
             newer_models: Mutex::default(),
+            shelf: Shelf::default(),
         })
     }
 
@@ -2897,6 +2900,11 @@ impl Daemon {
         let (built_tools, jobs) = build_base_tools_with_credentials(
             BaseToolsSpec {
                 bundle_root: self.bundle().root(),
+                desk_home: self.desk_home.clone().map(|home| {
+                    let versions = Arc::clone(&self.versions);
+                    Arc::new(move || versions.latest().bundle.agent.desk.then(|| home.clone()))
+                        as hands::tools::DeskHome
+                }),
                 workspace_root: &self.workspace_root,
                 store: Arc::clone(&arc),
                 sandbox: Arc::clone(self.sandbox()),
@@ -3093,25 +3101,10 @@ impl Daemon {
         trust: Trust,
         call: &ouro_core::ToolCall,
     ) -> Result<ouro_core::ToolOutcome> {
-        let tools = self.live_tools(self.ensure_state()?);
-        let desc = tools
-            .descriptors()
-            .into_iter()
-            .find(|d| d.name == call.name);
-        let decision = self
-            .policy
-            .evaluate(desc.as_ref(), call, trust, self.clock.now_ms());
-        let refused = match decision {
-            ouro_core::policy::PolicyDecision::Allow => None,
-            ouro_core::policy::PolicyDecision::RequireApproval => Some(format!(
-                "`{}` needs approval, and no one is here to give it",
-                call.name
-            )),
-            ouro_core::policy::PolicyDecision::Deny(why) => Some(why),
-        };
-        if let Some(why) = refused {
+        if let Some(why) = self.refuses_unattended(trust, call)? {
             return Ok(ouro_core::ToolOutcome::error(why));
         }
+        let tools = self.live_tools(self.ensure_state()?);
         let ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
             session_id: session.into(),
@@ -3121,6 +3114,30 @@ impl Daemon {
             action_key: None,
         };
         Ok(tools.execute(call, &ctx))
+    }
+
+    /// Why the policy won't let `call` run with no one here, if it won't.
+    pub(crate) fn refuses_unattended(
+        &self,
+        trust: Trust,
+        call: &ouro_core::ToolCall,
+    ) -> Result<Option<String>> {
+        let desc = self
+            .live_tools(self.ensure_state()?)
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == call.name);
+        let now_ms = self.clock.now_ms();
+        Ok(
+            match self.policy.evaluate(desc.as_ref(), call, trust, now_ms) {
+                ouro_core::policy::PolicyDecision::Allow => None,
+                ouro_core::policy::PolicyDecision::RequireApproval => Some(format!(
+                    "`{}` needs approval, and no one is here to give it",
+                    call.name
+                )),
+                ouro_core::policy::PolicyDecision::Deny(why) => Some(why),
+            },
+        )
     }
 
     /// Makes a call another of the agent's machines left for this one. The policy there let it
@@ -5223,6 +5240,9 @@ impl Daemon {
                         },
                     },
                 );
+                if let Some(copies) = self.copies() {
+                    copies.takeover_mailbox(session, &token);
+                }
                 let listing = OwnTurnListing {
                     daemon: self,
                     session: session.to_string(),
@@ -6790,7 +6810,7 @@ impl Daemon {
     ) -> Result<Option<TurnReport>> {
         self.refresh_bundle();
         self.check_ready_for_scheduled_lane(req.lane)?;
-        let canonical = self.canonical_request(req);
+        let mut canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
         let (model_name, pinned) = self.pin_turn(req.lane, model.as_ref())?;
         let model = pinned.unwrap_or(model);
@@ -6802,6 +6822,10 @@ impl Daemon {
         if self.is_session_in_doubt(&req.session) {
             return Ok(None);
         }
+        let _takeover = self
+            .copies()
+            .and_then(|copies| copies.taking_over(canonical.to_mut()));
+        let req: &TurnRequest = &canonical;
         self.adopt_turn_executor(req.lane, &model);
         let m_ref = Arc::clone(&model);
         self.run_journaled(
@@ -7025,7 +7049,7 @@ impl Daemon {
         let now_ms = self.clock.now_ms();
         // The board and the topic lookup share one reading of the desk for the whole turn.
         let desk = (!private_notice && req.transport.as_deref() != Some("subagent"))
-            .then(|| Desk::seen_by(&view, now_ms))
+            .then(|| Desk::seen_by(&view, now_ms, &self.shelf))
             .flatten();
         let view = view.for_board(req);
         // List the turn before it reads the board, so a named lane sees the
@@ -7133,7 +7157,13 @@ impl Daemon {
             push_line(&mut evidence, &injected.join("\n"));
         }
         let user_message = match cut_off {
-            Some((_, ask)) => Message::user_text(ask),
+            Some((_, mut ask)) => {
+                if let Some(notice) = self.copies().and_then(|c| c.takeover_notice(&req.session)) {
+                    // An `ask` that repeats the message has it already, further down.
+                    ask = notice.clone() + &ask.replace(&notice, "");
+                }
+                Message::user_text(ask)
+            }
             None => self.build_user_message(req),
         };
         let topic = Topic::opening(&user_message, &history);
@@ -7965,7 +7995,7 @@ impl Daemon {
                 }
             }
         };
-        let desk = Desk::seen_by(&view, self.clock.now_ms());
+        let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
         let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
@@ -8267,6 +8297,52 @@ mod approval_durability_tests {
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "Truthful and reversible.").unwrap();
         root
+    }
+
+    #[test]
+    fn a_later_turn_parses_only_the_cards_that_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let log = |slug: &str, text: &str| {
+            let card = root.join("desk/site").join(slug);
+            std::fs::create_dir_all(&card).unwrap();
+            let task = format!("---\ntitle: {slug}\nstatus: processing\n---\nbody\n");
+            std::fs::write(card.join("task.md"), task).unwrap();
+            std::fs::write(card.join("log.md"), text).unwrap();
+        };
+        log(
+            "harbour",
+            "- The harbour ferry leaves from the north quay.\n",
+        );
+        log("orchard", "- The plums are ripe by late August.\n");
+        let daemon = Daemon::open(&root).unwrap();
+        let ask = |session: &str| {
+            let model = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+                Ok(vec![
+                    ModelEvent::TextDelta("ok".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }));
+            let mut req =
+                TurnRequest::new(session, "Which quay does the harbour ferry leave from?");
+            req.trust = Trust::Family;
+            daemon.run_turn(&req, &model).unwrap();
+            let parsed = daemon.shelf.parsed.load(Ordering::SeqCst);
+            (parsed, serde_json::to_string(&model.requests()[0]).unwrap())
+        };
+        let (parsed, prompt) = ask("one");
+        assert_eq!(parsed, 2);
+        assert!(prompt.contains("leaves from the north quay"), "{prompt}");
+        let (parsed, prompt) = ask("two");
+        assert_eq!(parsed, 2);
+        assert!(prompt.contains("leaves from the north quay"), "{prompt}");
+        log(
+            "harbour",
+            "- The harbour ferry leaves from the south quay.\n",
+        );
+        let (parsed, prompt) = ask("three");
+        assert_eq!(parsed, 3);
+        assert!(prompt.contains("leaves from the south quay"), "{prompt}");
     }
 
     #[test]

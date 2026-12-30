@@ -7,8 +7,9 @@
 //!   and `friends/*.json`.
 //!
 //! Queries are sanitized against FTS5 syntax hazards (unbalanced quotes, hyphens, colons,
-//! operators, punctuation) with graceful fallback from exact AND -> prefix AND -> prefix OR,
-//! ranked by BM25 relevance combined with a smooth recency boost.
+//! operators, punctuation) with graceful fallback from exact AND -> prefix AND,
+//! ranked by BM25 relevance combined with a smooth recency boost. Entries with every word come first;
+//! the places left go to single lines that are close to the question ([`crate::lines`]).
 //!
 //! Every hit carries provenance read from the canonical record at query time, never from the
 //! index: lifecycle status, whether a promise-like record is still open, when it is due, and
@@ -18,6 +19,7 @@
 //! Jordan?") never lose matches that rank below the limit.
 
 use crate::error::{ArcError, Result};
+use crate::lines::{self, Line, Match};
 use crate::schedule::format_iso8601_utc;
 use crate::store::{
     ArcStore, KIND_CARES, KIND_EPISODES, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
@@ -34,7 +36,9 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 10;
-pub const MAX_MEMORY_LIMIT: usize = 25;
+/// 30 hits: slugger 12-27, the first thirty are what ourostack/ouroboros#4118 counts; guess, the reply's
+/// length was not measured.
+pub const MAX_MEMORY_LIMIT: usize = 30;
 
 pub const KIND_DIARY: &str = "diary";
 pub const KIND_NOTES: &str = "notes";
@@ -67,6 +71,9 @@ pub const MEMORY_KINDS: &[&str] = &[
 const MAX_INDEXED_BODY_BYTES: usize = 128 * 1024;
 const MAX_SNIPPET_CHARS: usize = 320;
 const MAX_TITLE_CHARS: usize = 180;
+/// 120 characters: slugger 12-27, enough of the line above to say who a line is about; guess, not
+/// measured.
+const MAX_ABOVE_CHARS: usize = 120;
 const RECENCY_HALF_LIFE_DAYS: f64 = 30.0;
 
 /// Upper bound on BM25 candidates ranked per query before provenance filtering.
@@ -242,6 +249,18 @@ pub struct MemoryHit {
     /// The day of the newest hit on the same subject, when that is a later day than this one's:
     /// this hit may be out of date.
     pub newer_entry: Option<String>,
+    /// What a hit was found as; `None` when it only has every word of the query.
+    pub found_as: Option<FoundAs>,
+}
+
+/// How a hit earned its place, beside having every word of the query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundAs {
+    /// It warns about somebody or something the query names.
+    Warning,
+    /// It is close to the query by its words, its day or the lines above it.
+    Close,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1160,6 +1179,7 @@ fn record_hit(kind: &str, id: &str, body: &Value, fallback_ms: u64) -> MemoryHit
         friend_ids,
         people,
         newer_entry: None,
+        found_as: None,
     }
 }
 
@@ -1190,6 +1210,7 @@ fn bundle_hit(kind: &str, id: &str, title: &str, updated_at_ms: u64) -> MemoryHi
         friend_ids,
         people,
         newer_entry: None,
+        found_as: None,
     }
 }
 
@@ -1337,22 +1358,56 @@ fn latest_line(fts_query: &str, name: &str, body: &str, file_ms: u64) -> Option<
     let (_, at_ms, line) = weighed
         .into_iter()
         .rfind(|(weight, ..)| weight * 2 > best)?;
-    // Keep the match in view on a long line, cutting between words so redaction still sees tokens.
+    Some((at_ms, around_match(line, &words)?))
+}
+
+/// A line as a snippet, cut to keep the longest word it has in view. `None` when it has none.
+fn around_match(line: &str, words: &[String]) -> Option<String> {
     let lower = line.to_lowercase();
     let longest = words.iter().filter(|w| lower.contains(w.as_str()));
     let start = lower.find(longest.max_by_key(|w| w.len())?.as_str())?;
-    let before = lower[..start].chars().count();
+    Some(around(line, lower[..start].chars().count()))
+}
+
+/// A line as a snippet with what is `before` characters into it in view, cut between words so
+/// redaction still sees tokens.
+fn around(line: &str, before: usize) -> String {
     let head: String = line.chars().take(before.saturating_sub(80)).collect();
     let shown = match head.rfind(char::is_whitespace) {
         Some(cut) if before > MAX_SNIPPET_CHARS / 2 => format!("...{}", line[cut..].trim_start()),
         _ => line.to_string(),
     };
-    Some((at_ms, clean_snippet(&shown, "", "")))
+    clean_snippet(&shown, "", "")
+}
+
+/// The start of a text, cut between words so redaction still sees tokens.
+fn whole_words(text: &str, max_chars: usize) -> String {
+    let text = collapse_ws(text);
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let head: String = text.chars().take(max_chars).collect();
+    let cut = head.rfind(char::is_whitespace).unwrap_or(0);
+    format!("{}...", &head[..cut])
+}
+
+/// Whether a snippet already shows a line.
+fn shows(snippet: &str, line: &str) -> bool {
+    let (line, shown) = (collapse_ws(line), snippet.trim_matches('.').trim());
+    let start: String = line.chars().take(MAX_SNIPPET_CHARS / 2).collect();
+    !shown.is_empty() && (line.contains(shown) || shown.contains(start.trim_matches('.').trim()))
 }
 
 /// Fills a hit's snippet from its indexed row: the latest matching line of a diary or notes file,
-/// with the time that line was written, else the FTS snippet around the match.
-fn fill_ranked_snippet(conn: &Connection, fts_query: &str, rowid: i64, hit: &mut MemoryHit) {
+/// with the time that line was written, else the FTS snippet around the match. False for a file that
+/// has no one line with every word.
+fn fill_ranked_snippet(
+    conn: &Connection,
+    fts_query: &str,
+    words: &[String],
+    rowid: i64,
+    hit: &mut MemoryHit,
+) -> bool {
     let (snip, body) = conn
         .query_row(
             "SELECT snippet(memory_fts, -1, '', '', '...', 32), body \
@@ -1361,14 +1416,209 @@ fn fill_ranked_snippet(conn: &Connection, fts_query: &str, rowid: i64, hit: &mut
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .unwrap_or_default();
-    let line = matches!(hit.kind.as_str(), KIND_DIARY | KIND_NOTES)
+    // FTS stems more than `lines::says` does; a word only it can see can't be placed on a line.
+    let seen: Vec<&String> = words
+        .iter()
+        .filter(|w| has_word(&hit.title, &body, w))
+        .collect();
+    if is_file(&hit.kind)
+        && !body
+            .lines()
+            .any(|line| seen.iter().all(|w| has_word(&hit.title, line, w)))
+    {
+        return false;
+    }
+    let line = is_file(&hit.kind)
         .then(|| latest_line(fts_query, &hit.id, &body, hit.updated_at_ms))
         .flatten();
     (hit.updated_at_ms, hit.snippet) =
         line.unwrap_or_else(|| (hit.updated_at_ms, clean_snippet(&snip, &body, &hit.title)));
+    true
 }
 
-fn ranked_recall(
+/// One indexed document as the line ranker reads it.
+struct IndexedText {
+    kind: String,
+    id: String,
+    title: String,
+    body: String,
+    at_ms: u64,
+}
+
+/// Whether a kind's documents are files of dated lines, not one record each.
+fn is_file(kind: &str) -> bool {
+    matches!(kind, KIND_DIARY | KIND_NOTES)
+}
+
+fn indexed_texts(conn: &Connection, kinds: &[String]) -> Result<Vec<IndexedText>> {
+    let mut stmt =
+        conn.prepare("SELECT doc_id, kind, title, body, updated_at_ms FROM memory_fts")?;
+    let rows = stmt.query_map([], |r| {
+        let doc_id: String = r.get(0)?;
+        let kind: String = r.get(1)?;
+        Ok(IndexedText {
+            id: doc_local_id(&doc_id, &kind).to_string(),
+            kind,
+            title: r.get(2)?,
+            body: r.get(3)?,
+            at_ms: sql_value_to_u64(r.get(4)?),
+        })
+    })?;
+    let mut texts = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    texts.retain(|t| kinds.is_empty() || kinds.contains(&t.kind));
+    Ok(texts)
+}
+
+fn query_words(query: &str) -> Vec<String> {
+    let mut words = extract_alnum_tokens(&query.to_lowercase());
+    if words.iter().any(|w| w.chars().count() > 1) {
+        words.retain(|w| w.chars().count() > 1);
+    }
+    words
+}
+
+/// Whether a text, or the title it is under, has a word.
+fn has_word(title: &str, text: &str, word: &str) -> bool {
+    [title, text]
+        .iter()
+        .any(|t| t.to_lowercase().contains(word) || lines::says(t, word))
+}
+
+/// Recall in three parts: entries that have every word, warnings about whoever or whatever the
+/// query names, then the closest lines. Warnings keep up to a third of the places.
+fn worded_recall(
+    tx: &Tx<'_>,
+    query: &str,
+    also: &[String],
+    kinds: &[String],
+    limit: usize,
+    now_ms: u64,
+    keep: &dyn Fn(&MemoryHit) -> bool,
+) -> Result<Vec<MemoryHit>> {
+    let texts = indexed_texts(tx.conn(), kinds)?;
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    let mut text_of: Vec<usize> = Vec::new();
+    for (at, text) in texts.iter().enumerate() {
+        let title = text.title.as_str();
+        if is_file(&text.kind) {
+            let mut last_ms = None;
+            for (at_ms, line) in dated_lines(&text.id, &text.body, text.at_ms) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                text_of.push(at);
+                lines.push(Line {
+                    title,
+                    text: line,
+                    at_ms,
+                    follows: last_ms == Some(at_ms),
+                });
+                last_ms = Some(at_ms);
+            }
+        } else {
+            text_of.push(at);
+            lines.push(Line {
+                title,
+                text: &text.body,
+                at_ms: text.at_ms,
+                follows: false,
+            });
+        }
+    }
+    let mut shown_words = query_words(query);
+    for offered in also {
+        shown_words.extend(extract_alnum_tokens(&offered.to_lowercase()));
+    }
+
+    let hit_of = |found: &Match, found_as: FoundAs| -> Result<Option<MemoryHit>> {
+        let (Some(line), Some(text)) = (
+            lines.get(found.line),
+            text_of.get(found.line).and_then(|at| texts.get(*at)),
+        ) else {
+            return Ok(None);
+        };
+        let mut hit = if is_bundle_kind(&text.kind) {
+            bundle_hit(&text.kind, &text.id, &text.title, line.at_ms)
+        } else {
+            match canonical_body(tx, &text.kind, &text.id)? {
+                Some(body) => record_hit(&text.kind, &text.id, &body, text.at_ms),
+                None => return Ok(None),
+            }
+        };
+        // A heading says what is under it, and nothing by itself.
+        let heading = is_file(&text.kind) && line.text.trim_start().starts_with('#');
+        if heading || !keep(&hit) {
+            return Ok(None);
+        }
+        hit.score = (found.score * 10_000.0).round() / 10_000.0;
+        hit.found_as = Some(found_as);
+        // A record's text is long, so its snippet starts near the first word that matched.
+        let whole = collapse_ws(line.text);
+        let alarm = found.alarm.as_deref();
+        hit.snippet = alarm
+            .and_then(|alarm| lines::position(&whole, alarm))
+            .map(|at| around(&whole, at))
+            .or_else(|| around_match(&whole, &shown_words))
+            .unwrap_or_else(|| clean_snippet(&whole, "", &text.title));
+        if let Some(above) = found.above.and_then(|at| lines.get(at)) {
+            let above = whole_words(above.text, MAX_ABOVE_CHARS);
+            hit.snippet = format!("{above} / {}", hit.snippet);
+        }
+        Ok(Some(hit))
+    };
+
+    let ranked = lines::rank(&lines, query, also, now_ms);
+    let mut warnings: Vec<(usize, MemoryHit)> = Vec::new();
+    for found in &ranked.warnings {
+        if warnings.len() >= (limit / 3).max(usize::from(limit > 1)) {
+            break;
+        }
+        if let Some(hit) = hit_of(found, FoundAs::Warning)? {
+            warnings.push((found.line, hit));
+        }
+    }
+    let mut hits = every_word_recall(tx, query, kinds, limit - warnings.len(), now_ms, keep)?;
+    // A record is one hit; a file has one for each line worth showing.
+    let same = |shown: &MemoryHit, hit: &MemoryHit, line: usize| {
+        shown.kind == hit.kind
+            && shown.id == hit.id
+            && (!is_file(&hit.kind) || shows(&shown.snippet, lines[line].text))
+    };
+    warnings.retain(|(line, warning)| {
+        match hits.iter_mut().find(|hit| same(hit, warning, *line)) {
+            Some(hit) => {
+                hit.found_as = Some(FoundAs::Warning);
+                hit.snippet.clone_from(&warning.snippet);
+                false
+            }
+            None => true,
+        }
+    });
+    let every_word = hits.len();
+    let warned: HashSet<usize> = warnings.iter().map(|(line, _)| *line).collect();
+    hits.extend(warnings.into_iter().map(|(_, warning)| warning));
+    for found in &ranked.close {
+        if hits.len() >= limit {
+            break;
+        }
+        if warned.contains(&found.line) {
+            continue;
+        }
+        let Some(hit) = hit_of(found, FoundAs::Close)? else {
+            continue;
+        };
+        if !hits[..every_word]
+            .iter()
+            .any(|shown| same(shown, &hit, found.line))
+        {
+            hits.push(hit);
+        }
+    }
+    Ok(hits)
+}
+
+/// Entries that have every word of the query, newest first.
+fn every_word_recall(
     tx: &Tx<'_>,
     query: &str,
     kinds: &[String],
@@ -1377,12 +1627,12 @@ fn ranked_recall(
     keep: &dyn Fn(&MemoryHit) -> bool,
 ) -> Result<Vec<MemoryHit>> {
     let conn = tx.conn();
-    for fts_query in build_fts_query_candidates(query) {
-        let Some(rows) = ranked_rows(conn, &fts_query, kinds, now_ms) else {
+    let words = query_words(query);
+    let all_words = build_fts_query_candidates(query);
+    for fts_query in all_words.iter().filter(|q| !q.contains("* OR \"")) {
+        let Some(rows) = ranked_rows(conn, fts_query, kinds, now_ms) else {
             continue;
         };
-        // Hits that match every word are about one subject; the prefix-OR fallback's may not be.
-        let same_subject = !fts_query.contains("* OR \"");
         let mut hits: Vec<MemoryHit> = Vec::new();
         // A profile's or habit's time is its last touch, not news on the subject.
         let is_news = |kind: &str| !matches!(kind, KIND_FRIENDS | KIND_HABITS);
@@ -1390,7 +1640,7 @@ fn ranked_recall(
         for row in rows {
             // Past the limit, only a newer entry on the subject still earns a place.
             let full = hits.len() >= limit;
-            if full && !(same_subject && is_news(&row.kind) && row.indexed_ms > newest_ms) {
+            if full && !(is_news(&row.kind) && row.indexed_ms > newest_ms) {
                 continue;
             }
             let mut hit = if is_bundle_kind(&row.kind) {
@@ -1407,7 +1657,10 @@ fn ranked_recall(
             if hit.kind != KIND_NOTES && !keep(&hit) {
                 continue;
             }
-            fill_ranked_snippet(conn, &fts_query, row.rowid, &mut hit);
+            // A day that has the words in different lines isn't about them together.
+            if !fill_ranked_snippet(conn, fts_query, &words, row.rowid, &mut hit) {
+                continue;
+            }
             if !keep(&hit) || (full && hit.updated_at_ms <= newest_ms) {
                 continue;
             }
@@ -1419,12 +1672,10 @@ fn ranked_recall(
             }
             hits.push(hit);
         }
-        if same_subject {
-            hits.sort_by_key(|hit| std::cmp::Reverse(hit.updated_at_ms));
-            let newest = day_from_ms(newest_ms);
-            for hit in &mut hits {
-                hit.newer_entry = (day_from_ms(hit.updated_at_ms) < newest).then(|| newest.clone());
-            }
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.updated_at_ms));
+        let newest = day_from_ms(newest_ms);
+        for hit in &mut hits {
+            hit.newer_entry = (day_from_ms(hit.updated_at_ms) < newest).then(|| newest.clone());
         }
         if !hits.is_empty() {
             return Ok(hits);
@@ -1688,10 +1939,11 @@ impl ArcStore {
 
     /// Recalls memories with provenance, keeping only hits `keep` accepts.
     ///
-    /// With a query, picks `memory_fts` matches by BM25 relevance with a recency boost, trying
-    /// exact AND, then prefix AND, then prefix OR until one keeps a hit. Matches on every word are
-    /// one subject: its newest entry always gets a place, they come newest first, and older days
-    /// carry `newer_entry`. Without a query (`None` or blank), lists records newest first:
+    /// With a query, entries with every word come first, by exact words and then by word starts:
+    /// they are one subject, so its newest entry always gets a place, they come newest first, and
+    /// older days carry `newer_entry`. Then come lines that warn about whoever or whatever the query
+    /// names, and then the lines closest to it; both say so in `found_as`.
+    /// Without a query (`None` or blank), lists records newest first:
     /// continuity records straight from their tables, diary, notes and friend profiles from the
     /// index. `keep` sees each hit's provenance before truncation to `options.limit`, and a hit
     /// whose canonical record is gone or unreadable is dropped. Call
@@ -1702,11 +1954,23 @@ impl ArcStore {
         options: &MemorySearchOptions,
         keep: &dyn Fn(&MemoryHit) -> bool,
     ) -> Result<Vec<MemoryHit>> {
+        self.recall_memory_worded(query, &[], options, keep)
+    }
+
+    /// [`ArcStore::recall_memory`], where `also` is other words the memory may have been written in.
+    /// They find warnings and close lines, and never count as words of the query itself.
+    pub fn recall_memory_worded(
+        &self,
+        query: Option<&str>,
+        also: &[String],
+        options: &MemorySearchOptions,
+        keep: &dyn Fn(&MemoryHit) -> bool,
+    ) -> Result<Vec<MemoryHit>> {
         let kinds = normalize_kinds(&options.kinds)?;
         let limit = effective_limit(options.limit);
         let query = query.map(str::trim).filter(|q| !q.is_empty());
         self.read_transaction(|tx| match query {
-            Some(q) => ranked_recall(tx, q, &kinds, limit, options.now_ms, keep),
+            Some(q) => worded_recall(tx, q, also, &kinds, limit, options.now_ms, keep),
             None => listed_recall(tx, &kinds, limit, keep),
         })
     }

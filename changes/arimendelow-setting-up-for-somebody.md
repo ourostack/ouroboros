@@ -1,0 +1,2 @@
+- An agent asked to set up another one on its own person's computer now gets that person's yes before anyone makes an account, pays or sends a key. If it can't message them, it says so and asks for them to write to it.
+- When `ouro-v2 hatch` or `ouro-v2 senses --connect` can't reach Telegram or BlueBubbles, it now says why, such as a refused connection or a certificate it doesn't trust. Before, it said only that there was no connection.

@@ -50,7 +50,7 @@ On ouro-v2 on a Mac, `ouro connect mail --agent <agent>` and `ouro account ensur
 
 mail validation answer shape: when a human asks for Agent Mail golden paths, answer with only these three named paths before claiming setup works:
 
-- golden path 1, native mail and Screener: send and receive agent-native mail, confirm unknown senders enter Screener, get family authorization for allow/discard, verify sender policy, and confirm discarded mail is recoverable.
+- golden path 1, native mail and Screener: send and receive agent-native mail, confirm mail from an address nobody has let in enters Screener, a friend's included, get family authorization for allow/discard, verify sender policy, and confirm discarded mail is recoverable.
 - golden path 2, cross-sense reaction: use a mail-derived update or decision to trigger another configured sense, such as texting the family member on iMessage when BlueBubbles is available.
 - golden path 3, mail audit: review inbound mail, Screener decisions, outbound draft/send records, and mail access logs through the mail tools.
 

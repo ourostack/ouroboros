@@ -2645,8 +2645,8 @@ async function runCountedTurn(
             callbacks.onError(new Error("request too large, sending less history and retrying..."), "transient");
             return callProviderTurnWithOverflowRecovery()
           }
-          // A provider may refuse an oversized request with a bare 400 (Copilot does): at half the window or more, treat it as one.
-          const refusedLarge = isRejectedRequest(error) && estimateTokensForMessages(attemptMessages) * 2 >= getContextConfig(providerRuntime.model).maxTokens
+          // A provider may refuse an oversized request with a bare 400 (Copilot does): at half the window or more, treat it as one unless it says why.
+          const refusedLarge = isRejectedRequest(error) && providerRuntime.classifyError(error as Error) === "unknown" && estimateTokensForMessages(attemptMessages) * 2 >= getContextConfig(providerRuntime.model).maxTokens
           if ((isContextOverflow(error) || refusedLarge) && !overflowRetried) {
             overflowRetried = true;
             const protectedStart = currentUserMessage ? Math.max(0, attemptMessages.indexOf(currentUserMessage)) : 0
@@ -2670,8 +2670,8 @@ async function runCountedTurn(
             callbacks.onError(new Error("context trimmed, retrying..."), "transient");
             return callProviderTurn()
           }
-          // A 400 for spent credit is not a malformed request: correcting history cannot fix it.
-          if (isRejectedRequest(error) && !rejectedRequestRetried && providerRuntime.classifyError(error as Error) !== "usage-limit") {
+          // A 400 for spent credit, a refused key or a busy provider is not a malformed request: correcting history cannot fix it.
+          if (isRejectedRequest(error) && !rejectedRequestRetried && providerRuntime.classifyError(error as Error) === "unknown") {
             // Never leave the agent unable to answer: correct what the runtime sent, tell the agent why, and let it carry on.
             rejectedRequestRetried = true;
             replayedReasoningDropped = true;

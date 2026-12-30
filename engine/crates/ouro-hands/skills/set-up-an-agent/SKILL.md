@@ -11,11 +11,17 @@ and can set one up for the next person.
 ## First, can you make it from here?
 
 Making one takes a command that reaches outside your workspace. That works in
-a chat with somebody you trust as family, such as your own person. With
-anybody else, talk it through and settle everything but the keys, then ask
-your own person whether they want to help. If it would live on your person's
-computer, that is theirs to agree to. Say this before anybody pays for an
-account or sends you a key.
+a chat with somebody you trust as family, such as your own person. For anybody
+else, your own person has to want to help.
+
+Ask early which computer it would live on. On a computer of their own, nobody
+else has to agree to that. On your own person's computer, your person does.
+
+If you need a yes from your person, get it before anybody makes an account,
+pays or sends you a key. It counts once they tell you themselves, in their own
+chat with you. Say you will ask them only if you can message them from here.
+Otherwise ask the one you're talking to to have them write to you. While you
+wait, you can settle what the agent is for, how it talks and its name.
 
 ## Ask, one thing at a time
 

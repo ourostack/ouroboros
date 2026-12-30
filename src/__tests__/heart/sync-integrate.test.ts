@@ -694,6 +694,10 @@ describe("repair never loses a stranded state's work (fix round 2)", () => {
     strandMerge(owner, agent)
     write(agent, "notes.md", "notes edit while stranded\n")
     write(agent, "ro/kept.md", "edit while stranded\n")
+    const recoveredPushes = [{ firstFailedAt: "2026-11-01T00:00:00.000Z", consecutiveFailures: 2, cause: "key", recoveredAt: Date.now() }]
+    write(agent, "state/pending-sync.json", JSON.stringify({
+      classification: "repair_restore_incomplete", repairRef: "refs/ouro-sync/repair/earlier", error: "earlier restore incomplete", recoveredPushes,
+    }))
     const ro = path.join(agent, "ro")
     fs.chmodSync(ro, 0o555)
     let result
@@ -705,7 +709,7 @@ describe("repair never loses a stranded state's work (fix round 2)", () => {
     const [ref] = repairRefs(agent)
     expect(result).toEqual({ ok: false, error: expect.stringContaining(ref) })
     expect(read(agent, "notes.md")).toBe("notes edit while stranded\n")
-    expect(pendingSync(agent)).toMatchObject({ classification: "repair_restore_incomplete", repairRef: ref })
+    expect(pendingSync(agent)).toMatchObject({ classification: "repair_restore_incomplete", repairRef: ref, recoveredPushes })
     await tick()
     const restoreNotices = notices.filter((n) => n.notice.noticeId.startsWith("sync-repair-restore:"))
     expect(restoreNotices).toHaveLength(1)

@@ -213,9 +213,10 @@ esac
   // One status and optional attempt number per look, then completed.
   fs.writeFileSync(path.join(base, "answers"), answers.map((answer) => `${answer}\n`).join(""))
   fs.writeFileSync(path.join(base, "used"), "0")
-  // Signal the launcher itself, not the shell running gh inside a command substitution.
+  // Signal the launcher itself, not the shell running gh inside a command substitution. 5 seconds of
+  // processor time (a guess, 2026-12-29) ends a loop that would otherwise hang the tests.
   const cargo = (args: string[], cwd = path.join(repo, "engine"), extra: NodeJS.ProcessEnv = {}) =>
-    childProcess.spawnSync("/bin/bash", ["-c", 'export LAUNCHER_PID=$$; exec "$@"', "bash", shim, ...args], {
+    childProcess.spawnSync("/bin/bash", ["-c", 'ulimit -t 5; export LAUNCHER_PID=$$; exec "$@"', "bash", shim, ...args], {
       cwd,
       encoding: "utf8",
       env: {
@@ -823,6 +824,16 @@ setTimeout(() => process.exit(1), ${watchdogMs})
     const run = setUp({ code: 101, ghLogs }).cargo(["test"])
     expect(run.status).toBe(101)
     expect(run.stdout).toContain("error at ")
+  })
+
+  it.each(["at", "inside"])("ends with cargo's output and exit code from a checkout %s the runner's own path", (where) => {
+    const { base, repo, cargo } = setUp({ code: 101 })
+    const far = where === "inside" ? path.dirname(repo) : repo
+    const log = fs.readFileSync(path.join(base, "log"), "utf8").replaceAll("/home/runner/work/w/w", far)
+    fs.writeFileSync(path.join(base, "log"), log.replace("error at", `${far}/a and`))
+    const run = cargo(["test"])
+    expect(run.stdout).toBe(`${repo}/a and ${repo}/engine/src/lib.rs\n`)
+    expect(run.status).toBe(101)
   })
 
   it("says so, and how to run it here, when the runner stops early", () => {

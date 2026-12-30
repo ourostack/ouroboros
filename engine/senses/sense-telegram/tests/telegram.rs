@@ -17,6 +17,29 @@ use std::time::Duration;
 
 type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
 
+#[path = "../../reset-tests.rs"]
+mod reset_tests;
+
+#[test]
+fn resets_leave_telegram_answering() {
+    reset_tests::check_resets("reset_fixture");
+}
+
+#[test]
+#[ignore = "runs in a subprocess with the fatal panic hook"]
+fn reset_fixture() {
+    ouro_sense_sdk::version_asked("sense-telegram", env!("OURO_BUILD_COMMIT"));
+    let (tg_addr, _) = start_mock_tg().unwrap();
+    let (_host, connector) = MockHost::new("reset-test", Limits::default(), true);
+    let mut cfg = TelegramConfig::webhook("123:BOTTOKEN", "127.0.0.1:0", "secret");
+    cfg.api_root = format!("http://{tg_addr}");
+    cfg.allow_loopback_http = true;
+    let sense =
+        TelegramSense::start(cfg, "reset-test", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    reset_tests::fixture_ready(sense.local_addr().unwrap());
+    sense.stop();
+}
+
 fn start_mock_tg() -> std::io::Result<(std::net::SocketAddr, CallLog)> {
     let server = tiny_http::Server::http("127.0.0.1:0").map_err(std::io::Error::other)?;
     let addr = server

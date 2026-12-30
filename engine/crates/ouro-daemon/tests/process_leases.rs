@@ -244,8 +244,9 @@ fn sibling_child(sibling: &mut Child) -> String {
 fn a_stopped_process() -> (u32, u64) {
     let mut process = helper("sibling_daemon_process").spawn().unwrap();
     let pid = process.id();
-    let start =
-        ouro_sandbox::inspect_process(pid).map_or(0, |info| info.start_token & ((1 << 53) - 1));
+    let start = ouro_sandbox::inspect_process(pid)
+        .unwrap()
+        .map_or(0, |info| info.start_token & ((1 << 53) - 1));
     // Closing its input may not end it: on macOS another test's process can hold the pipe open.
     writeln!(process.stdin.take().unwrap()).unwrap();
     process.wait().unwrap();

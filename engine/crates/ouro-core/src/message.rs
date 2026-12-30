@@ -912,8 +912,13 @@ impl ToolDescriptor {
 
     /// Whether a call with `input` waits for guidance that arrived before it ran.
     pub fn yields_to_guidance(&self, input: &Value) -> bool {
-        self.effect == Effect::Consequential
-            && !(self.takes_repeatable && input[REPEATABLE] == true)
+        self.effect == Effect::Consequential && self.yields_to_warning(input)
+    }
+
+    /// Whether a call with `input` waits for a warning ([`crate::CancelToken::steer_warning`])
+    /// that arrived before it ran.
+    pub fn yields_to_warning(&self, input: &Value) -> bool {
+        self.effect != Effect::Read && !(self.takes_repeatable && input[REPEATABLE] == true)
     }
 
     pub fn with_effect(mut self, effect: Effect, confirm: bool) -> Self {

@@ -8,7 +8,6 @@
   },
   "engine/crates/ouro-arc/src/fts.rs": {
     "DEFAULT_MEMORY_LIMIT": 1,
-    "MAX_MEMORY_LIMIT": 1,
     "MAX_INDEXED_BODY_BYTES": 1,
     "MAX_SNIPPET_CHARS": 1,
     "MAX_TITLE_CHARS": 1,
@@ -94,8 +93,7 @@
     "MAX_COMBINATOR_PREVIEW_BRANCHES": 1
   },
   "engine/crates/ouro-daemon/src/hands/memory_tools.rs": {
-    "MAX_MEMORY_TEXT_CHARS": 1,
-    "fallback MAX_MEMORY_LIMIT": 1
+    "MAX_MEMORY_TEXT_CHARS": 1
   },
   "engine/crates/ouro-daemon/src/hands/outbound_record.rs": {
     "MAX_CAS_RETRIES": 1

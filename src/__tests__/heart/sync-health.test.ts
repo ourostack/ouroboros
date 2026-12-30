@@ -233,6 +233,46 @@ describe("checkBundleSyncHealth", () => {
       expect(read()).toEqual([expect.stringContaining("recovered"), expect.stringContaining("SSH key")])
     })
 
+    it("does not infer a successful push from a restore or conflict record alone", () => {
+      const { row, failure, read, check } = fixture()
+      const restore = failure("incomplete", 0, "repair_restore_incomplete")
+      const push = { firstFailedAt: new Date(now - 60 * 60_000).toISOString(), consecutiveFailures: 2, cause: "unknown" as const, exitCode: 128 }
+      check({ ...row, failure: { ...restore, push } })
+      const notices = read()
+      expect(notices).toEqual([expect.stringContaining("exit code 128")])
+      expect(notices[0]).not.toContain("ouro status")
+      check({ ...row, failure: restore })
+      check({ ...row, failure: failure("conflict", 0, "pull_rebase_conflict") })
+      expect(read()).toEqual([])
+    })
+
+    it("ignores stale recoveries after publication, including when a newer push has already failed", () => {
+      const { row, failure, read, check } = fixture()
+      const restore = failure("incomplete", 0, "repair_restore_incomplete")
+      const ended = { firstFailedAt: new Date(now - 120_000).toISOString(), consecutiveFailures: 2, cause: "key", recoveredAt: now - 90_000 }
+      const interrupted = { ...restore, recoveredPushes: [null, { ...ended, consecutiveFailures: 1 }, ended] }
+      check({ ...row, failure: interrupted })
+      expect(read()).toEqual([expect.stringContaining("SSH key"), expect.stringContaining("pushes recovered")])
+      check({ ...row, failure: interrupted })
+      expect(read()).toEqual([])
+      check({ ...row, failure: failure(refusal) })
+      expect(read()).toEqual([expect.stringContaining("SSH key")])
+      check({ ...row, failure: interrupted })
+      expect(read()).toEqual([])
+    })
+
+    it("does not skip a queued recovery when a health check misses the remote and sees a new failure", () => {
+      const { root, row, failure, read, check } = fixture()
+      const restore = {
+        ...failure("incomplete", 0, "repair_restore_incomplete"),
+        recoveredPushes: [{ firstFailedAt: new Date(now - 3_600_000).toISOString(), consecutiveFailures: 2, cause: "network", recoveredAt: now - 120_000 }],
+        push: { firstFailedAt: new Date(now - 60_000).toISOString(), consecutiveFailures: 2, cause: "key" as const },
+      }
+      check({ ...row, remoteUrl: undefined, failure: restore })
+      queueBundleSyncNotices([{ ...row, failure: restore }], root)
+      expect(read()).toEqual([expect.stringContaining("couldn't reach"), expect.stringContaining("pushes recovered"), expect.stringContaining("SSH key")])
+    })
+
     it.each([
       ["push_rejected", "non-fast-forward", "branch moved ahead"],
       ["auth-failed", "Authentication failed", "refused authentication"],

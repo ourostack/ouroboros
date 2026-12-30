@@ -1272,6 +1272,20 @@ async function mcpFromV2(agent: string, command: McpCommand, deps: OuroCliDeps):
   const call = command.kind === "desk"
     ? { server: deskServer(command), tool: command.tool, args: JSON.stringify(command.toolArgs) }
     : command.kind === "mcp.call" ? command : undefined
+  // ouro-v2 reads how far the turn is trusted, and nothing else about it, so the rest is checked before it goes there.
+  const turn = process.env.OURO_TURN
+  if (call && turn !== undefined) {
+    let args: Record<string, unknown> = {}
+    try { args = JSON.parse(call.args ?? "{}") as Record<string, unknown> } catch { /* ouro-v2 says what is wrong with them */ }
+    const [{ mcpToolName }, { guardShellMcpCall }] = await Promise.all([import("../../repertoire/mcp-tools"), import("../../repertoire/mcp-write-guard")])
+    const surfacedName = mcpToolName(call.server, call.tool)
+    const { rejected } = await guardShellMcpCall({ turn, server: call.server, tool: call.tool, surfacedName, inputSchema: undefined, args })
+    if (rejected !== undefined) {
+      deps.writeStdout(rejected)
+      deps.setExitCode?.(1)
+      return rejected
+    }
+  }
   const words = call ? ["mcp", "call", call.server, call.tool] : ["mcp", "list"]
   const given = call?.args ? ["--args", call.args] : []
   const json = command.kind !== "desk" && command.json ? ["--json"] : []
@@ -2492,6 +2506,7 @@ function toDaemonCommand(command: Exclude<ResolvedOuroCliCommand, import("../she
   }
   if (command.kind === "habit.poke") return createSchedulerFireCommand(command) ?? command
   if (command.kind === "daemon.stop") return { kind: "daemon.stop" }
+  if (command.kind === "mcp.call") return { ...command, turn: process.env.OURO_TURN }
   return command
 }
 
@@ -3229,23 +3244,22 @@ async function executeVaultCreate(
   const progress = createHumanCommandProgress(deps, "vault create")
   let store: ReturnType<typeof storeVaultUnlockSecret> | undefined
   try {
-    const result = await runCommandProgressPhase(
+    await runCommandProgressPhase(
       progress,
       "creating vault account",
-      () => createVaultAccount("Ouro credential vault", serverUrl, email, unlockSecret),
-      (created) => created.success ? "created" : "failed",
+      async () => {
+        const result = await createVaultAccount("Ouro credential vault", serverUrl, email, unlockSecret)
+        if (!result.success) {
+          throw new Error([
+            `vault create failed for ${command.agent}: ${result.error}`,
+            "",
+            "If this vault account already exists, run:",
+            `  ouro vault unlock --agent ${command.agent}`,
+          ].join("\n"))
+        }
+      },
+      () => "created",
     )
-    if (!result.success) {
-      const message = [
-        `vault create failed for ${command.agent}: ${result.error}`,
-        "",
-        "If this vault account already exists, run:",
-        `  ouro vault unlock --agent ${command.agent}`,
-      ].join("\n")
-      progress.end()
-      deps.writeStdout(message)
-      return message
-    }
     store = await runCommandProgressPhase(
       progress,
       "saving local unlock",
@@ -9624,7 +9638,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     const devEntry = path.join(repoCwd, "dist", "heart", "daemon", "daemon-entry.js")
     const startDevDaemon = deps.startDaemonProcess === (await import("./cli-defaults")).defaultStartDaemonProcess
       ? async (sp: string) => {
-          const child = spawn("node", [devEntry, "--socket", sp], { detached: true, stdio: "ignore" })
+          const child = spawn("node", [devEntry, "--socket", sp], { detached: true, stdio: "ignore", env: { ...process.env, OURO_TURN: undefined } })
           child.unref()
           return { pid: child.pid ?? null }
         }

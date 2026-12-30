@@ -4,7 +4,8 @@
 
 use ouro_sense_sdk::transport::FrameWriter;
 use ouro_sense_sdk::{
-    Capabilities, DeliveryReceipt, Frame, HostMeta, Limits, OutboundParams, RpcError, code, method,
+    Capabilities, DeliveryReceipt, Frame, HostMeta, Limits, OutboundParams, PauseParams, RpcError,
+    code, method,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -92,6 +93,10 @@ pub struct SenseLink {
     born: Instant,
     /// When the plugin last sent a frame, in ms since `born`.
     heard_ms: AtomicU64,
+    /// The pause or resume the plugin was last told, starting with its handshake's.
+    told_paused: Mutex<bool>,
+    /// Told of a resume since [`Self::take_resumed`] last asked.
+    resumed: AtomicBool,
 }
 
 impl SenseLink {
@@ -102,6 +107,7 @@ impl SenseLink {
         nonce: String,
         out: FrameWriter,
         closer: Arc<dyn Fn() + Send + Sync>,
+        paused: bool,
     ) -> Self {
         Self {
             sense_id: sense_id.into(),
@@ -115,7 +121,38 @@ impl SenseLink {
             open: AtomicBool::new(true),
             born: Instant::now(),
             heard_ms: AtomicU64::new(0),
+            told_paused: Mutex::new(paused),
+            resumed: AtomicBool::new(false),
         }
+    }
+
+    /// Tells the plugin that sends are paused or resumed.
+    pub(crate) fn tell_pause(&self, paused: bool) {
+        let mut told = lock(&self.told_paused);
+        *told = paused;
+        self.notify_pause(paused);
+    }
+
+    /// Tells the plugin what `now` reads, if it was last told otherwise. `now` is read under the
+    /// lock [`Self::tell_pause`] takes, so an older reading never follows a newer choice.
+    pub(crate) fn catch_up_pause(&self, now: impl FnOnce() -> Option<bool>) {
+        let mut told = lock(&self.told_paused);
+        if let Some(paused) = now().filter(|paused| *paused != *told) {
+            *told = paused;
+            self.notify_pause(paused);
+        }
+    }
+
+    /// Whether the plugin was told of a resume since this was last asked, so what the pause held
+    /// can have its turn.
+    pub(crate) fn take_resumed(&self) -> bool {
+        self.resumed.swap(false, Ordering::SeqCst)
+    }
+
+    fn notify_pause(&self, paused: bool) {
+        self.resumed.store(!paused, Ordering::SeqCst);
+        let meta = Self::blank_meta();
+        let _ = self.notify(method::PAUSE, &PauseParams { meta, paused });
     }
 
     /// Notes that the plugin just sent a frame.
@@ -397,6 +434,7 @@ mod tests {
             "test".into(),
             FrameWriter::new(Box::new(std::io::sink())),
             Arc::new(|| {}),
+            false,
         );
         let (started, preparing) = mpsc::channel();
         let (release, wait) = mpsc::channel();
@@ -431,6 +469,7 @@ mod tests {
             "test".into(),
             FrameWriter::new(Box::new(std::io::sink())),
             Arc::new(|| {}),
+            false,
         );
         let send = serde_json::from_value(json!({
             "nonce":"test","seq":1,"idempotency_key":"text","transport":"imessage",

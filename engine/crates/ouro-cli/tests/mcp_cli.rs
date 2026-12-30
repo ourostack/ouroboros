@@ -429,3 +429,51 @@ fn waits_while_desk_says_it_is_starting() {
     assert_eq!(out.stdout.trim_end(), "echo: hi", "{}", out.stderr);
     assert_eq!(calls(dir.path()), "echo\necho\necho\n");
 }
+
+/// Runs a call from a shell whose `OURO_TURN` is `turn`, in the real binary.
+fn from_shell(root: &Path, turn: Option<&str>, tool: &str) -> Value {
+    let mut ouro = std::process::Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+    ouro.args(["mcp", "call", "mock", tool, "--json", "--bundle"])
+        .arg(root)
+        .env_remove("OURO_TURN");
+    if let Some(turn) = turn {
+        ouro.env("OURO_TURN", turn);
+    }
+    let out = ouro.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("{e}: {stdout} {}", String::from_utf8_lossy(&out.stderr)))
+}
+
+#[test]
+fn a_call_from_a_turns_shell_has_that_turns_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"mock": server(dir.path(), "")}));
+    let refused = |turn: &str| {
+        let error = from_shell(&root, Some(turn), "rest")["error"].clone();
+        assert_eq!(error["code"], "trust_needed", "{turn}: {error}");
+        error["problem"].as_str().unwrap().to_string()
+    };
+
+    for guest in ["friend", "acquaintance", "stranger"] {
+        let problem = refused(&json!({"trust": guest}).to_string());
+        assert!(problem.contains(&format!("here {guest}")), "{problem}");
+    }
+    for stale in [
+        "",
+        "not json",
+        "{}",
+        r#"{"trust":"root"}"#,
+        r#"{"trust":"family","until":1}"#,
+    ] {
+        let problem = refused(stale);
+        assert!(problem.contains("broken or out of date"), "{problem}");
+    }
+    assert_eq!(calls(dir.path()), "");
+
+    for turn in [None, Some(r#"{"trust":"family"}"#)] {
+        let outcome = from_shell(&root, turn, "rest");
+        assert!(outcome["error"].is_null(), "{outcome}");
+    }
+    assert_eq!(calls(dir.path()), "rest\nrest\n");
+}

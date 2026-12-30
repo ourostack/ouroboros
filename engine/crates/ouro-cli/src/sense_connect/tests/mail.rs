@@ -122,6 +122,10 @@ fn an_agent_gets_a_mailbox_it_alone_can_open() {
     assert_eq!(state, "done", "{said}");
     assert!(said.contains("ada@ouro.bot"), "{said}");
     assert!(said.contains("writes to nobody;"), "{said}");
+    assert!(
+        said.contains("Mail from a new address waits, yours and your friends' included, until `ada` lets it in: ask for that in `ouro chat ada`."),
+        "{said}"
+    );
     assert_eq!(mac.kept(&service.account()).as_deref(), Some(SERVICE_TOKEN));
     let key = mac.kept("senses/mail-key/mail_k1");
     assert_eq!(key.as_deref(), Some(ON_ONE_LINE));
@@ -496,4 +500,5 @@ fn a_busy_agent_takes_its_mail_after_the_restart() {
     let (state, said) = mac.mail(SERVICE_TOKEN, &at(&free()));
     assert_eq!(state, "queued", "{said}");
     assert!(said.contains("Its address is ada@ouro.bot."), "{said}");
+    assert!(said.contains("Mail from a new address waits"), "{said}");
 }
