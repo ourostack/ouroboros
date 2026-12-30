@@ -187,7 +187,7 @@ describe("nobody is left on read (keep in touch)", () => {
 
   const advance = (ms: number) => vi.setSystemTime(Date.now() + ms)
 
-  function harness(options: { context?: Record<string, unknown>; flushNow?: () => Promise<void>; toolMs?: number; run?: Record<string, unknown> } = {}) {
+  function harness(options: { context?: Record<string, unknown>; answerGates?: { brevity?: boolean }; flushNow?: () => Promise<void>; toolMs?: number; run?: Record<string, unknown> } = {}) {
     const visible: Visible[] = []
     const work: WorkRun[] = []
     let pending = ""
@@ -208,7 +208,7 @@ describe("nobody is left on read (keep in touch)", () => {
       return "ok"
     })
     const run = (channel = "bluebubbles") => runAgent([{ role: "user", content: ASK }], callbacks, channel, undefined, {
-      ...options.run, execTool, toolContext: { signin: async () => undefined, ...(options.context ? { context: options.context } : {}) },
+      ...options.run, execTool, toolContext: { signin: async () => undefined, ...(options.context ? { context: options.context } : {}), ...(options.answerGates ? { answerGates: options.answerGates } : {}) },
     })
     return { visible, work, run, callbacks }
   }
@@ -275,7 +275,7 @@ describe("nobody is left on read (keep in touch)", () => {
 
   it("sends only the speak's words on iMessage, never the model's unsent narration from a held batch", async () => {
     mockCreate.mockImplementationOnce(() => { advance(20_000); return makeStream([makeChunk("Let me look in the folder."), makeChunk(undefined, [call("read_1", "read_file", { path: "/tmp/a" })])]) })
-    mockCreate.mockImplementationOnce(() => { advance(5_000); return batch(call("speak_2", "speak", { message: ACK }), call("read_2", "read_file", { path: "/tmp/b" })) })
+    mockCreate.mockImplementationOnce(() => { advance(5_000); return batch(call("speak_2", "speak", { message: ACK }), call("read_2", "read_file", { path: "/tmp/a" })) })
     mockCreate.mockImplementationOnce(() => { advance(5_000); return batch(call("settle_3", "settle", { answer: "Done.", intent: "complete" })) })
     const { visible, callbacks, run } = harness()
 
@@ -501,8 +501,8 @@ describe("nobody is left on read (keep in touch)", () => {
 
       await run()
 
-      expect(lastSent(3)).toContain("/tmp/b")
-      expect(lastSent(3)).not.toContain("/tmp/a")
+      const listed = String(mockCreate.mock.calls[3]![0].messages.at(-1).content).split("\n").filter((line) => line.startsWith("- "))
+      expect(listed).toEqual(['- read_file {"path":"/tmp/b"}'])
     })
 
     it("goes back when the call was tried again and turned away with its neighbour", async () => {
@@ -556,24 +556,178 @@ describe("nobody is left on read (keep in touch)", () => {
       expect(nudges()).toBe(1)
     })
 
+    /** A turn that pauses for an approval, with an earlier one before it that was stopped while a call was held. */
+    async function pausedTurn(between: any[]) {
+      const messages: any[] = [
+        { role: "user", content: "earlier" },
+        { role: "assistant", content: null, tool_calls: [{ id: "old", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "/tmp/cancelled.txt", content: "x" }) } }] },
+        { role: "tool", tool_call_id: "old", content: "not run: held: they've had nothing from you for 20s (code: speak-first)" },
+        { role: "user", content: ASK },
+      ]
+      const propose = vi.fn(async (_request: any) => ({ approvalId: "approval-1", checkpointDigest: "a".repeat(64), suspendedSessionRevision: "b".repeat(64) }))
+      const options = { execTool: vi.fn(async () => "ok"), approvalCoordinator: { propose }, drainSteeringFollowUps: () => between.splice(0), toolContext: { signin: async () => undefined } }
+      const paused = await runAgent(messages, makeCallbacks(), "telegram", undefined, options)
+      expect(paused.outcome).toBe("suspended")
+      messages.push({ role: "tool", tool_call_id: "restart_9", content: "restarted" })
+      const { messages: count, answerOwed } = propose.mock.calls[0]![0].heldCalls
+      const callbacks = makeCallbacks()
+      const resume = () => runAgent(messages, callbacks, "telegram", undefined, { ...options, pausedHeldCalls: { messages: count + 2, answerOwed } })
+      return { resume, callbacks, answerOwed }
+    }
+    const RESTART = [call("restart_9", "shell", { command: "docker restart calibre-web" })]
+
     it.each([
       ["", []],
-      [", though a picture or a follow-up came between", [{ role: "user", content: "[image from a tool]" }]],
-    ])("remembers a hold from before the turn paused for an approval%s", async (_what, between) => {
-      script([2_000, settle("settle_1", FALSE_DONE)], [2_000, settle("settle_2", "Only the second one is done.")])
-      const callbacks = makeCallbacks()
+      [", though a follow-up came between", [{ text: "and hurry" }]],
+    ])("remembers a hold from before the turn paused for an approval%s, and none from an earlier turn that was stopped", async (_what, between) => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, [call("speak_2", "speak", { message: ACK })]],
+        [2_000, RESTART],
+        [2_000, settle("settle_4", FALSE_DONE)],
+        [2_000, settle("settle_5", "Only the second one is done.")],
+      )
+      const { resume, callbacks } = await pausedTurn([...between])
 
-      await runAgent([
-        { role: "user", content: ASK },
-        { role: "assistant", content: null, tool_calls: [{ id: "a", type: "function", function: { name: "write_file", arguments: JSON.stringify(CHANGE) } }] },
-        { role: "tool", tool_call_id: "a", content: "not run: held: they've had nothing from you for 20s (code: speak-first)" },
-        ...between,
-        { role: "assistant", content: null, tool_calls: [{ id: "b", type: "function", function: { name: "shell", arguments: JSON.stringify({ command: PUT }) } }] },
-        { role: "tool", tool_call_id: "b", content: "ok" },
-      ], callbacks, "bluebubbles", undefined, { execTool: vi.fn(), toolContext: { signin: async () => undefined } })
+      await resume()
 
-      expect(lastSent(1)).toContain("/tmp/priority.txt")
+      expect(lastSent(4)).toContain("/tmp/priority.txt")
+      expect(lastSent(4)).not.toContain("/tmp/cancelled.txt")
       expect(answered(callbacks)).toContain("Only the second one is done.")
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
+    })
+
+    it("still owes an answer after the approval when one went back before it", async () => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_2", FALSE_DONE)],
+        [2_000, [call("speak_3", "speak", { message: ACK }), call("write_3", "write_file", CHANGE)]],
+        [2_000, RESTART],
+        [2_000, [call("observe_5", "observe", {})]],
+        [2_000, settle("settle_6", TRUE_DONE)],
+      )
+      const { resume, callbacks, answerOwed } = await pausedTurn([])
+      expect(answerOwed).toBe(true)
+
+      expect((await resume()).outcome).toBe("settled")
+
+      expect(lastSent(5)).toContain("answer-still-owed")
+      expect(answered(callbacks)).toContain(TRUE_DONE)
+    })
+
+    const quietEnds: Array<[string, string | any[]]> = [
+      ["observe", [call("observe_9", "observe", {})]],
+      ["an empty reply", ""],
+      ["only thinking", "<think>I've told them.</think>"],
+    ]
+    it.each(quietEnds)("won't end with %s once an answer went back, and sends the one that follows", async (_what, quiet) => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_2", FALSE_DONE)],
+        [2_000, quiet],
+        [2_000, settle("settle_4", "It isn't changed yet.")],
+      )
+      const { callbacks, run } = harness()
+
+      expect((await run()).outcome).toBe("settled")
+
+      expect(lastSent(3)).toContain("answer-still-owed")
+      expect(answered(callbacks)).toContain("It isn't changed yet.")
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
+    })
+
+    it.each(quietEnds)("tells the person the work may not be done when the agent only ever ends with %s after that", async (_what, quiet) => {
+      let step = 0
+      mockCreate.mockImplementation(() => {
+        advance(step === 0 ? 20_000 : 2_000)
+        step += 1
+        if (step === 1) return batch(call("write_1", "write_file", CHANGE))
+        if (step === 2) return batch(...settle("settle_2", FALSE_DONE))
+        return typeof quiet === "string" ? makeStream([makeChunk(quiet)]) : batch(...quiet)
+      })
+      const { callbacks, run } = harness()
+
+      expect((await run()).outcome).toBe("blocked")
+
+      expect(mockCreate).toHaveBeenCalledTimes(5)
+      expect(answered(callbacks)).toContain("may not be done")
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
+    })
+
+    it("may end quietly once the agent has told them in a speak after its last piece of work", async () => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_2", FALSE_DONE)],
+        [2_000, [call("speak_3", "speak", { message: "It isn't changed yet." })]],
+        [2_000, [call("observe_4", "observe", {})]],
+      )
+      const { run } = harness()
+
+      expect((await run()).outcome).toBe("observed")
+    })
+
+    it("still owes the outcome when the work came after the speak", async () => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_2", FALSE_DONE)],
+        [2_000, [call("speak_3", "speak", { message: ACK }), call("write_3", "write_file", CHANGE)]],
+        [2_000, [call("observe_4", "observe", {})]],
+        [2_000, settle("settle_5", TRUE_DONE)],
+      )
+      const { callbacks, run } = harness({ toolMs: 1_000 })
+
+      expect((await run()).outcome).toBe("settled")
+
+      expect(lastSent(4)).toContain("answer-still-owed")
+      expect(answered(callbacks)).toContain(TRUE_DONE)
+    })
+
+    it.each([4, 5, 6, 7, 8])("leaves room to put right a badly written answer, with %i quick steps before the hold", async (steps) => {
+      script(
+        ...Array.from({ length: steps }, (_value, index): [number, any[]] => [500, [call(`bad_${index}`, "not_a_tool", {})]]),
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_1", FALSE_DONE)],
+        [2_000, [{ index: 0, id: "settle_2", function: { name: "settle", arguments: '{"answer":' } }]],
+        [2_000, settle("settle_3", "It isn't changed yet.")],
+      )
+      const { callbacks, run } = harness({ toolMs: 100 })
+
+      await run()
+
+      // When the budget runs out before the hold, the turn goes to its last report instead: either way an answer goes out.
+      expect(answered(callbacks)).not.toBe("")
+      if (holds() > 0) expect(answered(callbacks)).toContain("It isn't changed yet.")
+    })
+
+    it("never sends a draft the answer gates kept from before the hold", async () => {
+      const LONG = `**Status:** ${"The priority is changed and saved. ".repeat(30)}`
+      script(
+        [2_000, settle("settle_1", LONG)],
+        [20_000, [call("write_2", "write_file", CHANGE)]],
+        [2_000, settle("settle_3", FALSE_DONE)],
+        [2_000, settle("settle_4", "Got it, no markdown, settle again.")],
+      )
+      const { callbacks, run } = harness({ context: { friend: { toolPreferences: { communication: "keep it brief" } } }, answerGates: { brevity: true } })
+
+      await run()
+
+      expect(answered(callbacks)).not.toContain("The priority is changed and saved.")
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
+    })
+
+    it.each(["teams", "telegram"])("goes back on %s after the five-minute hold too", async (channel) => {
+      script(
+        [2_000, [call("speak_1", "speak", { message: ACK })]],
+        [6 * 60_000, [call("write_2", "write_file", CHANGE)]],
+        [2_000, settle("settle_3", FALSE_DONE)],
+        [2_000, settle("settle_4", "It isn't changed yet.")],
+      )
+      const { callbacks, run } = harness()
+
+      await run(channel)
+
+      expect(lastSent(3)).toContain("held-call-not-run")
+      expect(answered(callbacks)).toContain("It isn't changed yet.")
       expect(answered(callbacks)).not.toContain(FALSE_DONE)
     })
 
@@ -603,27 +757,41 @@ describe("nobody is left on read (keep in touch)", () => {
       expect(work.map(({ name }) => name)).toEqual(["write_file"])
     })
 
-    it("names the held calls when it asks for the last report, which then goes out", async () => {
-      let asked = ""
+    it.each([
+      ["", {}],
+      [", though it was told before", { toldBefore: true }],
+      [", though a report_failure comes first", { reportFirst: true }],
+      [", with what ran since, so work done in other words isn't denied", { otherWords: true }],
+    ])("names the held calls when it asks for the last report, which then goes out%s", async (_what, how: { toldBefore?: boolean; reportFirst?: boolean; otherWords?: boolean }) => {
       let step = 0
+      let reported = false
+      const atReport: string[] = []
       mockCreate.mockImplementation((request: any) => {
         advance(step === 0 ? 20_000 : 500)
         step += 1
         const last = JSON.stringify(request.messages.at(-1))
         if (step === 1) return batch(call("write_1", "write_file", CHANGE))
-        if (step === 2) return batch(call("speak_2", "speak", { message: ACK }))
-        if (last.includes("step budget") && last.includes("never ran")) {
-          asked = last
-          return batch(call("settle_9", "settle", { answer: "It isn't changed yet.", intent: "complete" }))
+        if (step === 2 && how.toldBefore) return batch(...settle("settle_2", FALSE_DONE))
+        if (step === 2) return batch(call("speak_2", "speak", { message: ACK }), ...(how.otherWords ? [call("write_2", "write_file", { ...CHANGE, content: "-100\n" })] : []))
+        if (last.includes("before you report")) {
+          atReport.push(last)
+          if (how.reportFirst && !reported) {
+            reported = true
+            return batch(call("report_9", "report_failure", { what: "the change won't go through", tried: "write_file" }))
+          }
+          return batch(...settle("settle_9", "It isn't changed yet."))
         }
-        return batch(call(`shell_${step}`, "not_a_tool", {}))
+        return batch(call(`bad_${step}`, "not_a_tool", {}))
       })
       const { callbacks, run } = harness({ toolMs: 100 })
 
       expect((await run()).outcome).toBe("settled")
 
-      expect(asked).toContain("/tmp/priority.txt")
+      expect(atReport).toHaveLength(how.reportFirst ? 2 : 1)
+      for (const asked of atReport) expect(asked).toContain("/tmp/priority.txt")
+      if (how.otherWords) expect(atReport[0]).toContain("since then you ran: write_file")
       expect(answered(callbacks)).toContain("It isn't changed yet.")
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
     })
   })
 })

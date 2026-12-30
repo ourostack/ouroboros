@@ -22,8 +22,13 @@ const SHOWN_ARGUMENTS = 300
 /** How many later calls to the same tool the agent is shown beside a held one: the latest are likeliest to have done its job, and history has the rest. */
 const SHOWN_SINCE = 3
 
-/** Calls that end a turn. A refused one isn't kept in the history. */
-const TURN_ENDS = new Set(["settle", "observe", "rest"])
+/** What a turn paused for an approval passes on to the turn that goes on after it, so neither forgets what was held. */
+export interface PausedHeldCalls {
+  /** How many of the messages saved with the approval belong to the paused turn. Earlier ones may hold an unfinished turn's calls. */
+  readonly messages: number
+  /** An answer was sent back over a held call, and the person hasn't had another. */
+  readonly answerOwed: boolean
+}
 
 interface OwedCall {
   readonly name: string
@@ -42,16 +47,6 @@ function parsedArguments(raw: string): Record<string, string> {
   } catch {
     return {}
   }
-}
-
-/**
- * Where in the history the turn that is starting began: at the end, or, when it goes on after an approval, after the turn before
- * it. A user message doesn't mark it, because a follow-up or a tool's image can add one in the middle of a turn.
- */
-export function turnBegan(messages: readonly OpenAI.ChatCompletionMessageParam[]): number {
-  if (messages.at(-1)?.role !== "tool") return messages.length
-  return 1 + messages.findLastIndex((message) => message.role === "assistant"
-    && (!message.tool_calls?.length || message.tool_calls.some((call) => call.type === "function" && TURN_ENDS.has(call.function.name))))
 }
 
 /**
@@ -84,6 +79,13 @@ export function heldCallsNotRun(messages: readonly OpenAI.ChatCompletionMessageP
   return owed
 }
 
+/** The held calls as the agent is shown them, each with what the same tool ran since. */
+export function listHeldCalls(owed: readonly OwedCall[]): string {
+  return owed
+    .map((entry) => `- ${entry.shown}${entry.ranSince.length > 0 ? `\n  since then you ran: ${entry.ranSince.slice(-SHOWN_SINCE).join("; ")}` : ""}`)
+    .join("\n")
+}
+
 /**
  * What the agent is told when its turn is about to end while calls held in it never ran, or null. An agent told "make these calls
  * again" can take the held call for one that ran, and answer "Reverted" with nothing changed (#5267, 2 of 33 tries with a small
@@ -95,7 +97,5 @@ export function heldCallsReminder(owed: readonly OwedCall[], asked: WeakSet<obje
   if (unasked.length === 0) return null
   for (const entry of unasked) asked.add(entry.answer)
   emitNervesEvent({ level: "warn", component: "engine", event: "engine.turn_end_skips_held_calls", message: "turn about to end with held calls that never ran; telling the agent once", meta: { held: unasked.length, tools: unasked.map((entry) => entry.name) } })
-  return unasked
-    .map((entry) => `- ${entry.shown}${entry.ranSince.length > 0 ? `\n  since then you ran: ${entry.ranSince.slice(-SHOWN_SINCE).join("; ")}` : ""}`)
-    .join("\n")
+  return listHeldCalls(unasked)
 }

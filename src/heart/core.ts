@@ -15,8 +15,8 @@ import { shellCommandOnlyReads } from "../repertoire/guardrails";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
-import { heldCallsNotRun, heldCallsReminder, neverRan, NEVER_RAN_RESULT, turnBegan } from "./held-calls";
-import { createKeepInTouch, offersMidTurnSpeech, type KeepInTouch } from "./keep-in-touch";
+import { heldCallsNotRun, heldCallsReminder, listHeldCalls, neverRan, NEVER_RAN_RESULT, type PausedHeldCalls } from "./held-calls";
+import { createKeepInTouch, isHeldWork, offersMidTurnSpeech, type KeepInTouch } from "./keep-in-touch";
 import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type ToolCallImages } from "./tool-images";
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
@@ -518,6 +518,8 @@ function createFinalOnlyTextBuffer(callbacks: ChannelCallbacks): HabitCallbackBu
 }
 
 export interface RunAgentOptions {
+  /** Set when this turn goes on after an approval: what the paused part of it passed on. `messages` counts back from the end of the history. */
+  pausedHeldCalls?: PausedHeldCalls;
   toolChoiceRequired?: boolean;
   /** Turn-local reads that must actually reach their handlers before any terminal response can complete. */
   requiredToolCalls?: {
@@ -611,6 +613,10 @@ export const STEP_BUDGET_EXTENSION = 4
 const DELIVERY_TOOLS = new Set(["report_failure", "speak", "surface", "send_message", "send_file", "mail_send", "teams_send_message"])
 /** 3: the butler-sanctuary lane, 2026-12-27, room for a mixed step and a badly filled-in try before the good one; guess, not measured. */
 const WRAP_UP_REPORT_TRIES = 3
+/** 2: this repo's #5267 lane, 2026-12-30, one step to make a held call and one to answer; reasoned, not measured. */
+const HELD_CALL_STEPS = 2
+/** 2: the same lane and day, copied from NO_TOOL_CALL_MAX_RETRIES, which bounds the same kind of empty reply; guess, not measured. */
+const HELD_ANSWER_MAX_RETRIES = 2
 const DELIVERIES_ONLY = "not executed: the step budget for this turn is used up, so only a report or a message still goes through. send that alone, without other calls beside it, or finish the turn."
 
 const STEP_BUDGET_REPORT_INSTRUCTION = "the step budget for this turn is used up: the last few steps brought nothing new. do not call any more work tools; none of the tool calls in your last message were executed. call settle now with a short progress report: what is done (with evidence from tool results above), what is still in flight, and what you will do next. say you can continue where you left off when the conversation resumes."
@@ -641,6 +647,8 @@ export interface ApprovalProposalRequest {
   actionClass: string
   /** Exact in-memory execution context used to classify this proposal. Never persisted. */
   liveToolContext?: ToolContext
+  /** Set when a call held in this turn hasn't run or an answer went back over one. Saved with the checkpoint. */
+  heldCalls?: PausedHeldCalls
 }
 
 export interface ApprovalCoordinator {
@@ -772,12 +780,14 @@ export async function resumeApprovalContinuation(options: ResumeApprovalContinua
   const outward = { value: "" }
   const callbacks = continuationCallbacks(options.callbacks, outward, options.deliver)
   await options.markContinuationAttempted()
+  const heldCalls = options.checkpoint.heldCalls
   const result = await options.runAgent(
     materialized.messages,
     callbacks,
     options.channel,
     options.signal,
-    currentOptions,
+    // The approved call and its result, 2 messages, follow the ones saved before it.
+    heldCalls ? { ...currentOptions, pausedHeldCalls: { ...heldCalls, messages: heldCalls.messages + 2 } } : currentOptions,
   )
   if (result.outcome === "suspended") {
     await options.completeContinuation()
@@ -2287,12 +2297,48 @@ async function runCountedTurn(
   }
   // The holds the agent has already been told about.
   const heldCallsAsked = new WeakSet<object>()
-  const heldCallsFrom = turnBegan(messages)
-  const heldCallsUnasked = (): string | null => heldCallsReminder(heldCallsNotRun(messages.slice(heldCallsFrom)), heldCallsAsked)
+  const heldCallsFrom = Math.max(0, messages.length - (options?.pausedHeldCalls?.messages ?? 0))
+  const heldCallsOwed = () => heldCallsNotRun(messages.slice(heldCallsFrom))
+  // An answer went back over a held call. Until another ends the turn, or a speak comes after the last piece of work, the person
+  // has been told nothing that takes its place.
+  let heldAnswerWentBack = options?.pausedHeldCalls?.answerOwed ?? false
+  let spokeAfterWork = false
+  let heldAnswerRetries = 0
+  const heldAnswerOwed = (): boolean => heldAnswerWentBack && !spokeAfterWork
+  // Asking mustn't cost the turn its answer: it leaves room to make the call and to answer, however late the turn is.
+  const leaveRoomToAnswer = (): void => { stepBudget = Math.max(stepBudget, providerIterations + HELD_CALL_STEPS) }
   /** Why a turn about to end goes back while calls held in it never ran, or null. The last progress report can't go back. */
   const heldCallNudge = (ending: "answer" | "silence"): string | null => {
-    const calls = stepReportIteration === null ? heldCallsUnasked() : null
-    return calls ? FLOW_TOOL_REFUSALS.heldCallsNotRun(calls, ending) : null
+    const calls = stepReportIteration === null ? heldCallsReminder(heldCallsOwed(), heldCallsAsked) : null
+    if (!calls) return null
+    if (ending === "answer") {
+      heldAnswerWentBack = true
+      spokeAfterWork = false
+      // Nor may a draft the answer gates kept from before go out in its place.
+      lastRealDraft = null
+    }
+    leaveRoomToAnswer()
+    return FLOW_TOOL_REFUSALS.heldCallsNotRun(calls, ending)
+  }
+  /** Why a turn can't end in silence yet, or null. */
+  const silentEndNudge = (): string | null => {
+    if (!heldAnswerOwed()) return heldCallNudge("silence")
+    if (stepReportIteration !== null || heldAnswerRetries >= HELD_ANSWER_MAX_RETRIES) return null
+    heldAnswerRetries += 1
+    leaveRoomToAnswer()
+    emitNervesEvent({ level: "warn", component: "engine", event: "engine.held_answer_still_owed", message: "turn about to end in silence after its answer went back; asking for one", meta: { attempt: heldAnswerRetries, cap: HELD_ANSWER_MAX_RETRIES } })
+    return FLOW_TOOL_REFUSALS.heldAnswerStillOwed
+  }
+  /** Ends a turn that stayed silent after its answer went back. The draft may be untrue, so it never goes out in place of one. */
+  const endWithoutHeldAnswer = (): void => {
+    const blockedAnswer = "I stopped before I'd finished, so what you asked for may not be done."
+    emitNervesEvent({ level: "error", component: "engine", event: "engine.held_answer_never_came", message: "the agent gave no answer after its first went back; telling the person the work may not be done", meta: { attempts: heldAnswerRetries } })
+    callbacks.onClearText?.()
+    pushGenerated({ role: "assistant", content: blockedAnswer })
+    callbacks.onTextChunk(blockedAnswer)
+    completion = { answer: blockedAnswer, intent: "blocked" }
+    outcome = "blocked"
+    done = true
   }
   // The tools this step offered, so a whole-batch rejection can carry the step-budget note too.
   let budgetNoteToolNames: ReadonlySet<string> = new Set()
@@ -2581,7 +2627,11 @@ async function runCountedTurn(
       // Sent with each request while it holds and never kept, so the history has no stale word about a server.
       const toolServerNote = toolServers.note(ordinaryDefinitionsByName)
       if (toolServerNote) attemptMessages.push({ role: "user", content: toolServerNote })
-      if (rejectedAttempt.length > 0 || canonicalBudget.status !== "within_budget" || replayedReasoningDropped || toolServerNote || toolServerNoteSent) providerRuntime.resetTurnState(attemptMessages)
+      // The last report can't go back, so each request for it names every held call that hasn't run, asked about before or not. A
+      // report_failure filed first drops the instruction that came with the stop.
+      const heldAtLastReport = stepReportIteration === null ? [] : heldCallsOwed()
+      if (heldAtLastReport.length > 0) attemptMessages.push({ role: "user", content: FLOW_TOOL_REFUSALS.heldCallsAtLastReport(listHeldCalls(heldAtLastReport)) })
+      if (rejectedAttempt.length > 0 || canonicalBudget.status !== "within_budget" || replayedReasoningDropped || toolServerNote || toolServerNoteSent || heldAtLastReport.length > 0) providerRuntime.resetTurnState(attemptMessages)
       const turnCallbackBufferRef: { current: HabitCallbackBuffer | null } = { current: null };
       const callProviderTurn = async (): Promise<TurnResult> => {
         callbacks.onModelStart();
@@ -2864,11 +2914,9 @@ async function runCountedTurn(
         streamCallbackBuffer?.discard()
         stepReportIteration = providerIterations + 1
         stepReportTool = wrapUpTool
-        // This report can't go back, so the agent hears now which held calls it mustn't report as done.
-        const heldAtStop = heldCallsUnasked()
         rejectAttempt(msg, [
           ...result.toolCalls.map((tc) => ({ role: "tool" as const, tool_call_id: tc.id, content: "not executed: the step budget for this turn is used up." })),
-          { role: "user", content: `${wrapUpTool === "settle" ? STEP_BUDGET_REPORT_INSTRUCTION : STEP_BUDGET_REST_INSTRUCTION}${candidateToolNames.has("report_failure") ? " if something is broken and you have not reported it, call report_failure first, alone; it still goes through." : ""}${heldAtStop ? ` these calls were held until you'd spoken and never ran, so don't say or imply they did:\n${heldAtStop}` : ""}` },
+          { role: "user", content: `${wrapUpTool === "settle" ? STEP_BUDGET_REPORT_INSTRUCTION : STEP_BUDGET_REST_INSTRUCTION}${candidateToolNames.has("report_failure") ? " if something is broken and you have not reported it, call report_failure first, alone; it still goes through." : ""}` },
         ])
         callbacks.onClearText?.()
         turnTally.stepBudgetExhausted()
@@ -3045,13 +3093,18 @@ async function runCountedTurn(
         // A plain-text reply reaches the person just as a settle answer does, so the answer gates hold it too.
         const textAnswer = isPrivateRuntimeChannel ? "" : stripThinkBlocksForViolationCheck(result.content).trim()
         // An empty reply ends the turn too, and what the agent said before it stands.
-        const textHeldNudge = isPrivateRuntimeChannel ? null : heldCallNudge(textAnswer ? "answer" : "silence")
+        const textHeldNudge = isPrivateRuntimeChannel ? null : textAnswer ? heldCallNudge("answer") : silentEndNudge()
         if (textHeldNudge) {
           // A provider refuses an assistant message with nothing in it.
           if (!msg.content) msg.content = "(nothing was sent)"
           streamCallbackBuffer?.discard();
           callbacks.onClearText?.();
           rejectAttempt(msg, [{ role: "user", content: textAnswer ? privateGateNote(textHeldNudge) : textHeldNudge }]);
+          continue;
+        }
+        if (!textAnswer && heldAnswerOwed()) {
+          streamCallbackBuffer?.discard();
+          endWithoutHeldAnswer();
           continue;
         }
         const textVerdict = textAnswer ? answerGateVerdict(textAnswer) : null
@@ -3433,6 +3486,7 @@ async function runCountedTurn(
               continue
             }
             callbacks.onToolEnd("settle", summarizeArgs("settle", settleArgs, toolSelection), true);
+            heldAnswerWentBack = false
             completion = {
               answer: finalAnswer,
               intent: validDirectReply ? "direct_reply" : intent === "blocked" ? "blocked" : "complete",
@@ -3471,10 +3525,15 @@ async function runCountedTurn(
           let reason: string | undefined;
           if (typeof observeArgs?.reason === "string") reason = observeArgs.reason;
           callbacks.onToolStart("observe", observeArgs);
-          const observeHeldNudge = heldCallNudge("silence")
+          const observeHeldNudge = silentEndNudge()
           if (observeHeldNudge) {
             callbacks.onToolEnd("observe", summarizeArgs("observe", observeArgs, toolSelection), false);
             rejectToolBatch(msg, [observeHeldNudge]);
+            continue;
+          }
+          if (heldAnswerOwed()) {
+            callbacks.onToolEnd("observe", summarizeArgs("observe", observeArgs, toolSelection), false);
+            endWithoutHeldAnswer();
             continue;
           }
           emitNervesEvent({
@@ -3697,6 +3756,10 @@ async function runCountedTurn(
             policyId: protectedCall.policy.policyId,
             actionClass: protectedCall.policy.actionClass,
             liveToolContext: augmentedToolContext,
+            // Counted as preCallMessages is, without the system prompt.
+            ...(heldAnswerOwed() || heldCallsOwed().length > 0
+              ? { heldCalls: { messages: messages.slice(heldCallsFrom).filter((message) => message.role !== "system").length, answerOwed: heldAnswerOwed() } }
+              : {}),
           })
           pushGenerated(msg)
           suspension = {
@@ -3825,6 +3888,7 @@ async function runCountedTurn(
               continue;
             }
             keepInTouch?.spoke();
+            spokeAfterWork = true
             callbacks.onToolEnd("speak", argSummary, true);
             const ack = withBudgetNote("(spoken)", isLastCall(tc), candidateToolNames);
             pushGenerated({ role: "tool", tool_call_id: tc.id, content: ack });
@@ -4054,6 +4118,7 @@ async function runCountedTurn(
           }
           if (invoked && requiredToolCallNames.includes(tc.name) && !options?.requiredToolCalls?.requireSuccessfulResults) dispatchedRequiredToolCalls.add(tc.name);
           turnToolRecords.push({ name: tc.name, args, result: toolResult });
+          if (isHeldWork(tc.name)) spokeAfterWork = false
           searchLeftUnused = false;
           for (const saved of surfacesReachedLater(turnToolRecords)) {
             try { withdrawDeferredReturn(getAgentName(), saved.friendId, saved.content) } catch { /* a stale saved copy only repeats the news */ }

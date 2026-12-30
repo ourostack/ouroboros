@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 
+import type { PausedHeldCalls } from "./held-calls"
 import type OpenAI from "openai"
 
 import {
@@ -26,6 +27,8 @@ export interface ApprovalSuspensionCheckpoint {
   preCallDigest: string
   preCallMessages: OpenAI.ChatCompletionMessageParam[]
   frozenAssistantMessage: JsonObject
+  /** Only for reminding the agent after the approval. It authorizes nothing, so no digest covers it. */
+  heldCalls?: PausedHeldCalls
 }
 
 export type ApprovalSuspensionCheckpointDraft = Omit<
@@ -56,6 +59,7 @@ export interface CommitApprovalProposalOptions {
   tokenStore: ApprovalTokenStore
   proposal: PrepareApprovalInput
   preCallMessages: OpenAI.ChatCompletionMessageParam[]
+  heldCalls?: PausedHeldCalls
   hooks?: {
     afterJournalPrepare?: () => void
     afterTokenPersist?: () => void
@@ -275,6 +279,7 @@ export function commitApprovalProposal(options: CommitApprovalProposalOptions): 
     preCallDigest,
     preCallMessages: structuredClone(options.preCallMessages),
     frozenAssistantMessage: structuredClone(prepared.record.frozenAssistantMessage),
+    ...(options.heldCalls ? { heldCalls: options.heldCalls } : {}),
   })
   options.hooks?.afterCheckpointWrite?.()
 

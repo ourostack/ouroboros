@@ -148,6 +148,7 @@ describe("approval proposal commit recovery", () => {
       tokenStore: tokens,
       proposal: proposal(),
       preCallMessages,
+      heldCalls: { messages: 1, answerOwed: false },
     })
 
     expect(committed.record.state).toBe("awaiting_prompt_binding")
@@ -158,6 +159,7 @@ describe("approval proposal commit recovery", () => {
       baseSessionRevision: "d".repeat(64),
       suspendedSessionRevision: "f".repeat(64),
       preCallMessages,
+      heldCalls: { messages: 1, answerOwed: false },
       frozenAssistantMessage: proposal().frozenAssistantMessage,
       argumentDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
       schemaDigest: "a".repeat(64),
