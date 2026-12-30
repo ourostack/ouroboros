@@ -2074,17 +2074,17 @@ impl Breach {
 }
 
 /// The contract a call is sent under: `listed`, what the connection it would go to lists for
-/// its tool (`None` when it leaves the tool out), unless that refuses a call planned under
-/// `planned` with `args`. The two differ only when the server came back with a new tool
-/// list since the call was planned.
+/// its tool (`None` when it leaves the tool out), unless that refuses a call with `args`.
+/// `cleared` says the call was approved, or a standing grant covers it. Without that, the policy
+/// let it run because its tool needed no approval then, and the server may have come back with a
+/// new tool list since, for this call or for one before it.
 fn recheck(
-    planned: &ToolContract,
     listed: Option<ToolContract>,
     args: &Value,
-    approved: bool,
+    cleared: bool,
 ) -> Result<ToolContract, Breach> {
     let listed = listed.ok_or(Breach::Gone)?;
-    if listed.needs_approval && !planned.needs_approval && !approved {
+    if listed.needs_approval && !cleared {
         return Err(Breach::NeedsApproval);
     }
     let problems = argument_problems(&listed.input_schema, args);
@@ -2970,7 +2970,8 @@ impl McpClientTools {
                 subagent_depth: 0,
                 action_key: None,
             },
-            &CancelToken::new(),
+            // Ouro's own code chose this call, so there is nobody to ask.
+            &CancelToken::new().for_call(true),
             Some(self.start_limit()),
         );
         let parsed = serde_json::from_str::<Value>(&outcome.content);
@@ -3115,6 +3116,7 @@ impl McpClientTools {
             ));
         }
         let planned = route.contract;
+        let cleared = ctx.approved || cancel.is_granted();
 
         let first = match self.live_client(route.server_idx, &planned.name, None) {
             Ok(live) => live,
@@ -3127,7 +3129,7 @@ impl McpClientTools {
         };
         // A server that came back since the call was planned may list the tool differently,
         // or not at all: the call is sent only under what this connection lists.
-        let contract = match recheck(&planned, first.contract, &args, ctx.approved) {
+        let contract = match recheck(first.contract, &args, cleared) {
             Ok(contract) => contract,
             Err(breach) => {
                 return self.failure(&not_sent(
@@ -3220,7 +3222,7 @@ impl McpClientTools {
                     revival.done, call.name
                 ));
             }
-            listed => match recheck(&contract, listed, &args, ctx.approved) {
+            listed => match recheck(listed, &args, cleared) {
                 Ok(again) => again,
                 Err(breach) => {
                     return self.failure(&not_run_again(&head, &call.name, revival, &breach));
@@ -4070,7 +4072,7 @@ mod tests {
         let args = json!({"id": "a"});
         // Unchanged, or changed in ways the call still fits: sent under what is listed now.
         assert_eq!(
-            recheck(&planned, Some(planned.clone()), &args, false),
+            recheck(Some(planned.clone()), &args, false),
             Ok(planned.clone())
         );
         let unsafe_now = ToolContract {
@@ -4078,28 +4080,24 @@ mod tests {
             ..planned.clone()
         };
         assert_eq!(
-            recheck(&planned, Some(unsafe_now.clone()), &args, false),
+            recheck(Some(unsafe_now.clone()), &args, false),
             Ok(unsafe_now)
         );
 
-        assert_eq!(recheck(&planned, None, &args, false), Err(Breach::Gone));
+        assert_eq!(recheck(None, &args, false), Err(Breach::Gone));
 
         let guarded = ToolContract {
             needs_approval: true,
             ..planned.clone()
         };
         assert_eq!(
-            recheck(&planned, Some(guarded.clone()), &args, false),
+            recheck(Some(guarded.clone()), &args, false),
             Err(Breach::NeedsApproval)
         );
-        // Not when a person approved the call, or the policy already asked when it was planned.
+        // Not when a person approved the call, or a standing grant covers it.
         assert_eq!(
-            recheck(&planned, Some(guarded.clone()), &args, true),
+            recheck(Some(guarded.clone()), &args, true),
             Ok(guarded.clone())
-        );
-        assert_eq!(
-            recheck(&guarded, Some(guarded.clone()), &args, false),
-            Ok(guarded)
         );
 
         let stricter = ToolContract {
@@ -4107,14 +4105,13 @@ mod tests {
             ..planned.clone()
         };
         assert_eq!(
-            recheck(&planned, Some(stricter.clone()), &args, false),
+            recheck(Some(stricter.clone()), &args, false),
             Err(Breach::Arguments(vec![
                 "$.version: missing required field".into()
             ]))
         );
         assert_eq!(
             recheck(
-                &planned,
                 Some(stricter.clone()),
                 &json!({"id": "a", "version": 2}),
                 false
