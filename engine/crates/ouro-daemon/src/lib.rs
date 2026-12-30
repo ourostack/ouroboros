@@ -8142,11 +8142,11 @@ impl Daemon {
             log.as_ref(),
             self.clock.as_ref(),
         );
+        if let Some(asked) = original_key.as_deref() {
+            cfg.goes_on = self.goes_on(&history, asked, Some(asked), history.len());
+        }
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
-        if let Some(asked) = original_key.as_deref() {
-            cfg.goes_on = self.goes_on(&history, asked, Some(asked), turn_start);
-        }
         let answers = recent_exchange::room_of(req);
         let (_, _, budget) = self.measure(
             &cfg,
