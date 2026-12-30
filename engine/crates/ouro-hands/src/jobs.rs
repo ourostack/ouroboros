@@ -192,7 +192,7 @@ impl JobManager {
         // keeps the daemon's mask when it writes the exit file.
         const RUN: &str = r#"umask 022 && exec /bin/sh -c "$1""#;
         let mut cmd = if cfg!(windows) {
-            CommandSpec::new("cmd", &["/C", command], cwd)
+            CommandSpec::new("cmd", &["/S", "/C", command], cwd)
         } else if let Some(exit) = exit {
             CommandSpec::new(
                 "/bin/sh",
