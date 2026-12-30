@@ -737,7 +737,8 @@ fn a_line_told_before_a_turn_stood_still_stays_told() {
                 false => TurnReply::Silent,
             }
         });
-        let rig = rig_with(runner, |c| c.stall_ms = 500);
+        // Its runner asks no model, so to the host its turns are always getting ready.
+        let rig = rig_with(runner, |c| c.ready_stall_ms = 500);
         let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
         assert!(client.wait_connected(T));
         let person = inbound("chat-dm", "c1", "alice-ext", "ask", "When is the van?");
