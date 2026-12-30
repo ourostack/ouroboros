@@ -443,7 +443,9 @@ pub(crate) fn reach(
 pub(crate) fn changes_files(tool: ToolDescriptor) -> ToolDescriptor {
     let owners = OWNERS.map(|name| format!("`{name}`")).join(", ");
     tool.needing_for(
-        format!("a file outside the workspace or in your bundle's {owners}"),
+        format!(
+            "a file outside the workspace or in your bundle's {owners} (this chat's own folder aside)"
+        ),
         Trust::Family,
     )
     .needing_for("any other private file", Trust::Own)

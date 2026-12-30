@@ -803,7 +803,7 @@ fn a_refusal_names_the_trust_that_would_let_the_call_through() {
         (
             "append_file",
             json!({"path": "desk/a.md", "content": "x"}),
-            "`vault`, and Own or Family trust for any other private file",
+            "`vault` (this chat's own folder aside), and Own or Family trust for any other private file",
         ),
         (
             "edit_file",
@@ -818,7 +818,7 @@ fn a_refusal_names_the_trust_that_would_let_the_call_through() {
         (
             "shell",
             json!({"command": "ls", "cwd": "desk"}),
-            "and Family trust for reading a vault item or a `cwd` outside the workspace, and Own or Family trust for a private `cwd`",
+            "and Family trust for reading a vault item or a `cwd` outside the workspace, and Own or Family trust for a private `cwd` other than this chat's own folder",
         ),
         (
             "fetch_url",

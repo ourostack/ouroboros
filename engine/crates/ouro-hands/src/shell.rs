@@ -432,7 +432,7 @@ impl ToolExecutor for ShellTools {
                 "reading a vault item or a `cwd` outside the workspace",
                 Trust::Family,
             )
-            .needing_for("a private `cwd`", Trust::Own)
+            .needing_for("a private `cwd` other than this chat's own folder", Trust::Own)
             .with_repeatable(),
             ToolDescriptor::new(
                 "job_status",
