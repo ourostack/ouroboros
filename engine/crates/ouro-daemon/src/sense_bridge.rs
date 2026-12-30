@@ -504,6 +504,10 @@ impl TurnRunner for DaemonTurnRunner {
         self.daemon.leave_turn_behind(session);
     }
 
+    fn model_refused(&self) -> bool {
+        self.daemon.sign_in_refused(self.lane)
+    }
+
     fn already_sent(&self, session: &str, key: &str, to: &ReplyTo) -> Result<bool, String> {
         let history = self
             .daemon
@@ -1413,6 +1417,7 @@ pub(crate) fn senses_with_pauses(
     paused: bool,
     is_sense_paused: impl Fn(&str) -> bool,
 ) -> Value {
+    let refused = host.is_some_and(Host::model_refused);
     let mut entries = Vec::new();
     for (name, sc) in &daemon.bundle().agent.senses {
         let connected = host.is_some_and(|h| h.is_connected(name));
@@ -1446,6 +1451,7 @@ pub(crate) fn senses_with_pauses(
             "enabled": sc.enabled,
             "connected": connected,
             "health": health,
+            "model_login_rejected": refused,
         }));
     }
     json!({

@@ -85,7 +85,8 @@ pub enum Unready {
     AddressUnproved,
     /// Its sense-teams serves another bot.
     OtherBot,
-    /// Its sense-teams isn't linked to the daemon, or its sends to Teams fail.
+    /// Its sense-teams isn't linked to the daemon, its sends to Teams fail, or the model provider
+    /// refuses the agent's sign-in there ([`Word::model_login_rejected`]).
     SenseUnhealthy,
     /// Its sense-teams' health can't be read.
     HealthUnreadable,
@@ -171,6 +172,12 @@ pub struct Word {
     /// Why that check failed, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unproved: Option<Unready>,
+    /// The model provider refuses the agent's sign-in there, so Teams messages that reach it
+    /// go unanswered. Its address may work all the same.
+    // Beside `why` rather than a code of its own there, which a copy too old to know it could not
+    // read, and with it the whole note.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub model_login_rejected: bool,
     /// A digest of where it read the bot pointing, when its last read worked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points_at: Option<String>,
@@ -214,6 +221,15 @@ impl Word {
             word
         };
         uncounted(self) == uncounted(other)
+    }
+
+    /// Whether it can tell that another copy's address stopped: it proved its own and nothing here
+    /// moves the bot. What its model does makes no difference to that, only to [`Self::ready`].
+    fn may_judge(&self) -> bool {
+        let only_the_model = self.model_login_rejected
+            && self.why == Some(Unready::SenseUnhealthy)
+            && self.proves_address();
+        self.ready() || only_the_model
     }
 
     /// Whether it can take Teams for `bot`: ready, and it reads that bot.
@@ -443,6 +459,8 @@ pub trait Look: Send + Sync {
     fn probe(&self, url: &str) -> Probe;
     /// Whether launchd here runs another job that moves the bot.
     fn controller(&self) -> Controller;
+    /// Whether the model provider refuses the agent's sign-in here.
+    fn model_refused(&self) -> bool;
     /// Where `bot` points now, as its registration says.
     fn read(&self, bot: &Bot) -> Result<String, Unread>;
 }
@@ -450,6 +468,7 @@ pub trait Look: Send + Sync {
 /// This machine.
 struct Machine {
     stop: Arc<AtomicBool>,
+    model_refused: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 fn agent() -> ureq::Agent {
@@ -490,6 +509,10 @@ impl Look for Machine {
             return Controller::None;
         }
         controller_in(launchd::system("launchctl", &["list"]).ok().as_deref())
+    }
+
+    fn model_refused(&self) -> bool {
+        (self.model_refused)()
     }
 
     fn read(&self, bot: &Bot) -> Result<String, Unread> {
@@ -554,7 +577,8 @@ fn endpoint_in(said: &str, app_id: &str) -> Result<String, Unread> {
 }
 
 /// Whether sense-teams' health `report` proves the probe `nonce` came through to it, and that it
-/// serves `app_id` and works.
+/// serves `app_id` and works. What the model does is no part of that: `teams_ok` leaves it out,
+/// and a sense too old to have it leaves it out of `ok`.
 fn proof_in(report: &Value, nonce: &str, app_id: &str) -> Result<(), Unready> {
     let probes = report["probes"].as_array();
     if !probes.is_some_and(|p| p.iter().any(|n| n == nonce)) {
@@ -564,7 +588,7 @@ fn proof_in(report: &Value, nonce: &str, app_id: &str) -> Result<(), Unready> {
     if !serves.eq_ignore_ascii_case(app_id) {
         return Err(Unready::OtherBot);
     }
-    if report["ok"] != true {
+    if *report.get("teams_ok").unwrap_or(&report["ok"]) != true {
         return Err(Unready::SenseUnhealthy);
     }
     Ok(())
@@ -605,12 +629,12 @@ pub fn controller_in(listed: Option<&str>) -> Controller {
 }
 
 /// Why a copy can't take Teams now, if it can't: another job that may move the bot comes first,
-/// however well its own address works.
-fn unready(controller: Controller, proof: Result<(), Unready>) -> Option<Unready> {
+/// however well its own address works. A copy whose model refuses it would answer nobody.
+fn unready(controller: Controller, proof: Result<(), Unready>, refused: bool) -> Option<Unready> {
     match controller {
         Controller::V1 | Controller::Other => Some(Unready::OtherController),
         Controller::Unknown => Some(Unready::ControllerUnknown),
-        Controller::None => proof.err(),
+        Controller::None => (proof.err()).or(refused.then_some(Unready::SenseUnhealthy)),
     }
 }
 
@@ -680,10 +704,12 @@ impl Endpoint {
         name: &str,
         clock: Arc<dyn Clock>,
         log: Arc<dyn TelemetrySink>,
+        model_refused: Box<dyn Fn() -> bool + Send + Sync>,
     ) -> Arc<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let look = Machine {
             stop: Arc::clone(&stop),
+            model_refused,
         };
         let bundle = bundle.to_path_buf();
         let agent = bundle.file_stem().map(|s| s.to_string_lossy().into_owned());
@@ -763,10 +789,12 @@ impl Endpoint {
         let proof = self
             .look
             .prove(&setup.url, &setup.health, &setup.bot.app_id);
+        let refused = self.look.model_refused();
         let mut word = Word {
             bot: Some(bot_digest(&setup.bot)),
             offers: Some(digest("address", &setup.url)),
-            why: unready(controller, proof),
+            why: unready(controller, proof, refused),
+            model_login_rejected: refused,
             proved: Some(proof.is_ok()),
             unproved: proof.err(),
             ..Word::default()
@@ -872,7 +900,7 @@ impl Endpoint {
         if looks < FAILS {
             return doubted(Doubt::Few);
         }
-        if !observing || !word.ready() {
+        if !observing || !word.may_judge() {
             return doubted(Doubt::Unsure);
         }
         let bot = bot.as_deref();
@@ -1149,6 +1177,12 @@ mod tests {
         assert_eq!(other_bot, Err(Unready::OtherBot));
         let unlinked = proof_in(&report(json!(["n2"]), app, false), "n2", app);
         assert_eq!(unlinked, Err(Unready::SenseUnhealthy));
+        // What the model does is no part of the address's proof.
+        let mut refused = report(json!(["n2"]), app, false);
+        refused["teams_ok"] = json!(true);
+        assert_eq!(proof_in(&refused, "n2", app), Ok(()));
+        refused["teams_ok"] = json!(false);
+        assert_eq!(proof_in(&refused, "n2", app), Err(Unready::SenseUnhealthy));
         let none = proof_in(&json!({"ok": true}), "n2", app);
         assert_eq!(none, Err(Unready::AddressUnproved));
     }
