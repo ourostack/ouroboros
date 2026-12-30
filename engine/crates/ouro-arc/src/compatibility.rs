@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-// #5030, 2026-12-30: all releases v2-2.0.0..50 predate tracking and use schema 7.
+// #5030, 2026-12-30: all releases v2-2.0.0..51 predate tracking and use schema 7.
 // This is the upper bound for unregistered legacy databases, not a release schema.
 const LEGACY_SCHEMA: u32 = 7;
 const PREFIX: &[u8] = b"\x1eouro-v2-schema:";

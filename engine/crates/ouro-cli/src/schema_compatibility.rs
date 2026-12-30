@@ -33,12 +33,12 @@ fn support(program: &Path) -> Result<Option<u32>, String> {
     if schema.is_some() {
         return Ok(schema);
     }
-    // #5030's release census, 2026-12-30: exactly these 51 releases all use schema 7.
+    // #5030's release census, 2026-12-30: exactly these 52 releases all use schema 7.
     // No inference from the version of an untagged, alpha, or later unstamped build.
     let tag = Record::read(program).and_then(|r| r.tag);
     Ok(tag.and_then(|tag| {
         let patch = tag.strip_prefix("v2-2.0.")?.parse::<u32>().ok()?;
-        (patch <= 50 && tag == format!("v2-2.0.{patch}")).then_some(7)
+        (patch <= 51 && tag == format!("v2-2.0.{patch}")).then_some(7)
     }))
 }
 
@@ -300,7 +300,7 @@ mod tests {
     fn a_recent_legacy_release_can_roll_back_and_keep_saved_work_and_the_hold() {
         let dir = tempfile::tempdir().unwrap();
         let db = prepare(dir.path(), true);
-        let current_tag = "v2-2.0.51";
+        let current_tag = "v2-2.0.52";
         install(dir.path(), current_tag, SCHEMA_VERSION).unwrap();
         let binary = main(dir.path());
         let current = std::fs::read(&binary).unwrap();
@@ -310,7 +310,7 @@ mod tests {
         );
         assert_readable(&db, SCHEMA_VERSION);
         let previous = crate::previous::folder(dir.path()).join(binary.file_name().unwrap());
-        let mut legacy = crate::previous::fixture::build("v2-2.0.50");
+        let mut legacy = crate::previous::fixture::build("v2-2.0.51");
         legacy.truncate(legacy.len() - ouro_arc::compatibility::stamp().len());
         std::fs::write(&previous, &legacy).unwrap();
 
@@ -319,7 +319,7 @@ mod tests {
         assert_eq!(std::fs::read(&binary).unwrap(), legacy);
         assert_eq!(
             Record::read(&binary).unwrap().tag.as_deref(),
-            Some("v2-2.0.50")
+            Some("v2-2.0.51")
         );
         assert_eq!(
             crate::previous::hold(dir.path(), 1).unwrap().from,
@@ -347,7 +347,8 @@ mod tests {
             ("v2-2.0.47", Some(7)),
             ("v2-2.0.48", Some(7)),
             ("v2-2.0.50", Some(7)),
-            ("v2-2.0.51", None),
+            ("v2-2.0.51", Some(7)),
+            ("v2-2.0.52", None),
             ("v2-2.0.047", None),
             ("v2-alpha.47", None),
             ("v2-2.0.47-extra", None),
