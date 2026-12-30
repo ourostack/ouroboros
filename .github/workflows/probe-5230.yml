@@ -1,0 +1,30 @@
+name: probe-5230
+on:
+  push:
+    branches: [probe/5230-mac]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+        working-directory: engine
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-macos-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-macos-latest-
+      - run: cargo test -p ouro-sandbox --locked
+        working-directory: engine
+      - run: |
+          cargo test -p ouro-cli --locked --test ouro-cli --no-run
+          for n in 1 2 3 4 5 6 7 8; do cargo test -p ouro-cli --locked --test ouro-cli stop_ends_commands || exit 1; done
+        working-directory: engine
