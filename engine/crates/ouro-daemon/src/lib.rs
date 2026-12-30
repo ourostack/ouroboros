@@ -1905,6 +1905,36 @@ impl<'a> SessionMediaExecutor<'a> {
         }
     }
 
+    fn materialized_request<'r>(&self, request: &'r ModelRequest) -> (Cow<'r, ModelRequest>, bool) {
+        let mut request = Cow::Borrowed(request);
+        // Completed effects remain in the audit history, not in the provider's refused span.
+        if request
+            .messages
+            .iter()
+            .any(|m| m.removed.as_deref() == Some(resume::REFUSED))
+        {
+            request
+                .to_mut()
+                .messages
+                .retain(|m| m.removed.as_deref() != Some(resume::REFUSED));
+        }
+        let has_pictures = request
+            .messages
+            .iter()
+            .flat_map(Message::media_handles)
+            .next()
+            .is_some();
+        if has_pictures {
+            request
+                .to_mut()
+                .messages
+                .iter_mut()
+                .flat_map(Message::media_blocks_mut)
+                .for_each(|block| self.materialize(block));
+        }
+        (request, has_pictures)
+    }
+
     /// Leaves the oldest inline images out of `messages` once they add up to more than `limit`
     /// bytes, and returns what the rest add up to. Half of `limit` goes at a time, so a new image
     /// seldom changes the cached prompt before it. The newest stays, whatever its size, unless
@@ -1945,33 +1975,22 @@ impl<'a> SessionMediaExecutor<'a> {
 }
 
 impl ModelExecutor for SessionMediaExecutor<'_> {
+    fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
+        // A size-limited picture can fit again after another is omitted.
+        let (request, _) = self.materialized_request(request);
+        self.inner.picture_handles(&request)
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
-        // Keep completed effects in the audit history without exposing a refused span to
-        // media materialization, a different executor, or a new turn in the same session.
-        let filtered = request
-            .messages
-            .iter()
-            .any(|m| m.removed.as_deref() == Some(resume::REFUSED))
-            .then(|| {
-                let mut sent = request.clone();
-                sent.messages
-                    .retain(|m| m.removed.as_deref() != Some(resume::REFUSED));
-                sent
-            });
-        let request = filtered.as_ref().unwrap_or(request);
-        let mut handles = request.messages.iter().flat_map(Message::media_handles);
-        if handles.next().is_none() {
-            return self.inner.complete(request, cancel);
+        let (request, has_pictures) = self.materialized_request(request);
+        if !has_pictures {
+            return self.inner.complete(&request, cancel);
         }
-        let mut request = request.clone();
-        let blocks = request.messages.iter_mut();
-        blocks
-            .flat_map(Message::media_blocks_mut)
-            .for_each(|block| self.materialize(block));
+        let mut request = request.into_owned();
         let mut limit = self.image_bytes.load(Ordering::SeqCst);
         let mut sent = self.fit(&mut request.messages, limit);
         loop {
@@ -2249,6 +2268,18 @@ impl<'a> TrimmingExecutor<'a> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn heard<'h>(&self, guarded: &'h [Message]) -> Cow<'h, [Message]> {
+        let (trust, room, sends) = &self.viewer;
+        recent_exchange::left_in(
+            *trust,
+            *room,
+            guarded,
+            self.guard.start,
+            sends,
+            &self.guard.attempts,
+        )
+    }
+
     /// `history` as it should be checkpointed and saved: defused, without what a step trimmed.
     fn saved<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
         let state = self.state();
@@ -2316,9 +2347,12 @@ impl<'a> TrimmingExecutor<'a> {
         state.refused = match &result {
             Err(ModelError::InvalidRequest(detail)) => ouro_core::message::pointed_message(detail)
                 .and_then(|n| ouro_core::message::sendable_with_sources(sent).get(n)?.0)
-                .map(|i| {
+                .and_then(|i| {
                     let whole = stored.and_then(|h| h.get(first + i));
-                    (whole.unwrap_or(&sent[i]).clone(), first + i)
+                    let message = whole.unwrap_or(&sent[i]).clone();
+                    // Looked up in saved history, which carries no cache marks.
+                    let message = without_cache_marks(vec![message]).pop()?;
+                    Some((message, first + i))
                 }),
             _ => None,
         };
@@ -2376,6 +2410,16 @@ impl<'a> TrimmingExecutor<'a> {
 }
 
 impl ModelExecutor for TrimmingExecutor<'_> {
+    fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
+        let guarded = self.guard.apply(&request.messages);
+        let heard = self.heard(&guarded);
+        let visible = ModelRequest {
+            messages: self.trimmed(&self.state(), &heard),
+            ..request.clone()
+        };
+        self.inner.picture_handles(&visible)
+    }
+
     fn complete(
         &self,
         request: &ModelRequest,
@@ -2385,19 +2429,11 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // The loop's history with the sender's look-alike tags defused and what an earlier step
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
-        let (trust, room, sends) = &self.viewer;
-        let mut heard = recent_exchange::left_in(
-            *trust,
-            *room,
-            &guarded,
-            self.guard.start,
-            sends,
-            &self.guard.attempts,
-        );
+        let mut heard = self.heard(&guarded);
         // A hidden name leaves nothing out, so such a request still measures the history.
         state.partial = matches!(heard, Cow::Owned(_));
-        if trust.is_guest() {
-            outbound_record::hide_sessions(&mut heard, *room);
+        if self.viewer.0.is_guest() {
+            outbound_record::hide_sessions(&mut heard, self.viewer.1);
         }
         let heard = match heard {
             Cow::Owned(heard) => Some(heard),
