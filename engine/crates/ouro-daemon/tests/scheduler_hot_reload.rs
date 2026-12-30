@@ -6,7 +6,8 @@
 use ouro_arc::{KIND_HABITS, extract_habit_status, parse_iso8601_utc_ms};
 use ouro_core::telemetry::TelemetryEvent;
 use ouro_core::{
-    CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Role,
+    CancelToken, Clock, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, Role, StopReason,
 };
 use ouro_daemon::{
     BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, run_habit_now_on_daemon,
@@ -233,6 +234,54 @@ fn a_habit_paused_on_disk_does_not_run_at_the_next_tick_with_no_turn_between() {
     );
     assert_eq!(scheduler.tick().habits_ran, ["heartbeat"]);
     assert_eq!(model.saw(HEARTBEAT), 2);
+}
+
+/// Rewrites its `SOUL.md` once, then ends the turn.
+#[derive(Default)]
+struct Grown(Mutex<bool>);
+
+impl ModelExecutor for Grown {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let done = std::mem::replace(&mut *self.0.lock().unwrap(), true);
+        let events = if done {
+            vec![
+                ModelEvent::TextDelta("Done.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        } else {
+            let soul = json!({"path": "psyche/SOUL.md", "content": "I say less and listen more."});
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use("t1", "write_file", soul)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// Nobody asked: the beat starts by itself, and what it writes is who the agent is from then on.
+#[test]
+fn an_agent_changes_its_own_psyche_from_its_built_in_heartbeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    write_file(&root, "habits/standup.md", &habit("paused", "30m", STANDUP));
+    let (clock, daemon) = open(&root, at("2026-12-10T08:30:00Z"));
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::new(Grown::default()),
+        SchedulerConfig::default(),
+    );
+    scheduler.tick();
+    clock.advance(30 * MINUTE_MS);
+    let beat = scheduler.tick();
+    assert_eq!(beat.habits_ran, ["heartbeat"], "{beat:?}");
+    let reopened = Daemon::open(&root).unwrap();
+    let soul = reopened
+        .bundle()
+        .psyche
+        .iter()
+        .find(|f| f.name == "SOUL.md");
+    assert_eq!(soul.unwrap().content, "I say less and listen more.");
 }
 
 #[test]

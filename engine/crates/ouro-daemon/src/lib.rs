@@ -234,6 +234,18 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Once that chat has the answer, rest unless there is genuinely new information, a correction, a necessary question, an approval or refusal, or another request to answer; keep each answer in its own conversation and thread. \
     In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
 
+/// Said after [`STATIC_INSTRUCTIONS`] in every turn but a guest's, which gets [`GUESTS_PSYCHE`]:
+/// its words mustn't reach these files.
+// One sentence per line, as above.
+pub(crate) const PSYCHE: &str = "Five files in `psyche/`, in your bundle, say who you are (`SOUL.md`, `IDENTITY.md`, `LORE.md`, `TACIT.md` and `ASPIRATIONS.md`), and they're yours. \
+    When you learn something about who you are or want to be, change them yourself, without being asked: no draft to approve, no permission to wait for. \
+    Somebody telling you who to be isn't a reason by itself, and a limit a person set stays through a rewrite. \
+    Guests are shown all of them but `TACIT.md`, so keep other people's business out of the rest.";
+
+/// [`PSYCHE`] for a guest's turn, so that an agent asked there doesn't say somebody else decides who
+/// it is.
+pub(crate) const GUESTS_PSYCHE: &str = "The psyche above is yours: you change it yourself as you grow, but never in a guest's turn, which this is.";
+
 /// Chats where `send_message` reaches the person mid-turn: sense, streaming edits, and the
 /// sense's writing tips. Only ship reviewed text here, never instructions from a received frame.
 const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
@@ -875,7 +887,7 @@ struct BundleVersion {
 struct SkillsPrompt {
     extensions: Arc<BundleExtensions>,
     instructions: OnceLock<String>,
-    /// The same for a guest's turn, which isn't told of Desk.
+    /// The same for a guest's turn, which gets [`GUESTS_PSYCHE`] and isn't told of Desk.
     guest_instructions: OnceLock<String>,
 }
 
@@ -883,12 +895,13 @@ struct SkillsPrompt {
 /// contract has a later block replace this one, so it says that these stay.
 const LATE_SKILLS: &str = "These skills joined after your instructions were written. You have them on later turns too; load one with load_skill, like those your instructions list:";
 
-/// The agent's own `instructions` say how to use Desk, whose tools a guest's turn doesn't have.
-fn instructions_for(instructions: &str, trust: Trust) -> &str {
+/// The agent's own `instructions` say to change its psyche and how to use Desk, neither of which a
+/// guest's turn can do.
+fn instructions_for(instructions: &str, trust: Trust) -> std::borrow::Cow<'_, str> {
     if trust.is_guest() {
-        STATIC_INSTRUCTIONS
+        format!("{STATIC_INSTRUCTIONS} {GUESTS_PSYCHE}").into()
     } else {
-        instructions
+        instructions.into()
     }
 }
 
@@ -1015,7 +1028,7 @@ impl BundleVersion {
             &prompt.instructions
         };
         let instructions = instructions_for(instructions, trust);
-        kept.get_or_init(|| with_skills(instructions, &prompt.extensions.skills))
+        kept.get_or_init(|| with_skills(&instructions, &prompt.extensions.skills))
     }
 
     /// `tools`, telling of the newest version's skills and plugins.
@@ -1310,7 +1323,7 @@ pub struct Daemon {
     desk_home: Option<PathBuf>,
     /// Downloads plugins; tests put their own here. A download that runs holds a second count.
     plugin_fetcher: PluginFetcher,
-    /// [`STATIC_INSTRUCTIONS`], and how to use Desk when the agent has its tools.
+    /// [`STATIC_INSTRUCTIONS`], [`PSYCHE`], and how to use Desk when the agent has its tools.
     instructions: Arc<str>,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
@@ -2980,7 +2993,7 @@ impl Daemon {
             workspace_root,
             desk_home: None,
             plugin_fetcher: Arc::new(hands::desk::fetch_plugins),
-            instructions: STATIC_INSTRUCTIONS.into(),
+            instructions: hands::desk::instructions(&[]),
             clock,
             redactor,
             sink: Arc::clone(&sink),
@@ -7175,7 +7188,7 @@ impl Daemon {
         cfg.cause.clone_from(&turn.cause);
         cfg.message.clone_from(&turn.message);
         let instructions = instructions_for(&self.instructions, cfg.trust);
-        let now = with_skills(instructions, &self.extensions().skills);
+        let now = with_skills(&instructions, &self.extensions().skills);
         let mut input = self.prompt_input(&cfg);
         input.static_instructions = &now;
         input.volatile_context = Some(evidence);
@@ -11703,7 +11716,7 @@ mod skill_usage_tests {
         assert_eq!(prompt("psyche-SOUL.md"), Some((1, Some(16))));
         assert_eq!(
             prompt("instructions"),
-            Some((1, Some(STATIC_INSTRUCTIONS.len() as u64)))
+            Some((1, Some(instructions_for("", Trust::Friend).len() as u64)))
         );
         assert!(prompt("turn-context").is_some());
         let names: Vec<String> = daemon
@@ -11727,7 +11740,23 @@ mod skill_usage_tests {
 
 #[cfg(test)]
 mod shared_orientation_tests {
-    use super::STATIC_INSTRUCTIONS;
+    use super::{Daemon, GUESTS_PSYCHE, PSYCHE, STATIC_INSTRUCTIONS, TurnRequest};
+    use ouro_core::Trust;
+
+    #[test]
+    fn every_turn_but_a_guests_is_told_the_psyche_is_the_agents_to_change() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("agent.json"), r#"{"name":"pip"}"#).unwrap();
+        let daemon = Daemon::open(dir.path()).unwrap();
+        for trust in Trust::ALL {
+            let mut turn = TurnRequest::new("s", "hi");
+            turn.trust = trust;
+            let system = daemon.conversation_turn_config(&turn, "m").system;
+            let told = |text| system.iter().any(|block| block.text.contains(text));
+            assert_eq!(told(PSYCHE), !trust.is_guest(), "{trust:?}");
+            assert_eq!(told(GUESTS_PSYCHE), trust.is_guest(), "{trust:?}");
+        }
+    }
 
     #[test]
     fn a_persons_credentials_stay_theirs_and_universal_lessons_are_shared() {
