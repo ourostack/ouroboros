@@ -437,7 +437,7 @@ fn one_of_two_chats_with_the_same_name_and_people_is_not_joined_to_another_place
     homes.imsg("pat", answers);
     homes.open_door(homes.me);
     let login = &offered(&homes.home("agent"), || None, 0, false)[0].login;
-    let from = format!("{} on this Mac", login.as_deref().unwrap());
+    let from = format!("{login} on this Mac");
     let said = homes.read(json!({"chat": 3, "from": from})).unwrap();
     assert!(said.contains("see you there"), "{said}");
     assert!(said.contains("goes back only to "), "{said}");
@@ -519,6 +519,20 @@ fn letting_a_login_in_adds_a_door_beside_the_private_socket_and_leaving_it_out_r
     // Again, as an update does: it stays open meanwhile.
     assert_eq!(shut_out(&run, &pat, Some(&login)).unwrap(), "");
     let_in(&run, &pat, Some(&login), &program).unwrap();
+
+    // Letting it in works before this login's own Messages can be read, and the error says so.
+    let imsg = folder(&pat).join("imsg");
+    std::fs::write(&imsg, "").unwrap();
+    let newer = |program: &str, args: &[&str]| match args[0] {
+        "-u" => Ok("777".to_string()),
+        "--version" => Ok("999.0.0".to_string()),
+        _ => run(program, args),
+    };
+    let why = install(&newer, &pat, || None, 0, Some("agent"), &program).unwrap_err();
+    assert!(why.contains("`agent` may read them too"), "{why}");
+    assert!(why.contains("--from"), "{why}");
+    assert!(made.exists());
+    std::fs::remove_file(&imsg).unwrap();
 
     // Another login instead, or none, first shuts the one before out. What comes after can fail.
     let fails = |program: &str, args: &[&str]| match program {

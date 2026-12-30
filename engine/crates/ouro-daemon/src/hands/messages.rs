@@ -1003,7 +1003,9 @@ pub fn install(
         start(run, home)?;
         let others = let_in(run, home, named.as_ref(), program)?;
         let own = Reader::own(home);
-        Ok((others, Chats::read(&own, kvm)?, own))
+        // The other login is let in by now, even when this one's Messages can't be read yet.
+        let chats = Chats::read(&own, kvm).map_err(|why| format!("{why}{others}"))?;
+        Ok((others, chats, own))
     };
     let (others, chats, own) = rest().map_err(|why| format!("{why}{shut}"))?;
     Ok(format!(
