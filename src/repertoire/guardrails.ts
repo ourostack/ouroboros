@@ -20,7 +20,7 @@ export interface GuardContext {
   channel?: string
   /** For first-class MCP tools: the server this tool belongs to. */
   mcpServerName?: string
-  /** The agent started this turn itself, such as a heartbeat: no person, peer or outside event did. */
+  /** A habit of the agent's own, such as its heartbeat; see `isOwnTurn`. */
   ownTurn?: boolean
 }
 
@@ -126,9 +126,9 @@ export function insideAgentFolder(p: string, agentRoot: string, folder: "psyche"
 
 // --- the psyche belongs to the agent ---
 // Every agent writes its own TACIT.md: what it learns about how its house works. The rest of its psyche (who it is) it changes
-// too, unprompted, in a turn it starts itself, or with a family human, one to one, on a channel that proves who they are.
+// too, unprompted, in a habit such as its heartbeat, or with a family human, one to one, on a channel that proves who they are.
 
-export const PSYCHE_REFUSAL = "that file is part of me and mine to change, but not in this turn: i change it in a turn of my own, such as my heartbeat, or in my owner's own chat with me."
+export const PSYCHE_REFUSAL = "that file is part of me and mine to change, but not in this turn: i change it at my heartbeat or in another habit, or one to one with my owner on Telegram, iMessage or Teams."
 
 /** A friend's turn reads TACIT but cannot write it, so no friend steers the owner's turns through it. */
 export const TACIT_REFUSAL = "TACIT is written from my family's turns and my own; what I learn from this person goes in their friend record (save_friend_note)."
@@ -156,7 +156,7 @@ function lstatIfPresent(p: string): fs.Stats | null {
   }
 }
 
-/** Whether the person in this conversation may have the agent write this psyche file. */
+/** Whether this turn may write this psyche file. */
 export function psycheWriteAllowed(fileClass: "tacit" | "identity", _filePath: string, context: GuardContext): boolean {
   const agentRoot = context.agentRoot
   /* v8 ignore next -- a file is only classed as psyche when there is an agent root @preserve */
@@ -639,7 +639,7 @@ function checkProtectedPaths(toolName: string, args: Record<string, string>, con
 
 // The agent's home is its own: it works there with the shell and the file tools the way a person would, and the tools'
 // descriptions say what each place is for. What stays guarded is authority: secrets, its own policy and permissions, and
-// who may ask it to change who it is.
+// which turns may change who it is.
 function checkStructuralGuardrails(toolName: string, args: Record<string, string>, context: GuardContext): GuardResult {
   return checkProtectedPaths(toolName, args, context)
 }

@@ -34,11 +34,11 @@ export function isGuest(friend: Person | undefined): boolean {
 }
 
 /**
- * Whether the agent started this turn itself, such as a heartbeat, for nobody else. An outside event, a turn that wakes for
- * somebody's request and one asked for over the daemon's socket, whose caller names any friend it likes, aren't its own.
+ * Whether this turn is a habit of the agent's, its heartbeat included, which starts by the clock. Its other private turns can be
+ * woken by a person, a peer, the daemon's socket or an outside event and carry their words, so they don't count.
  */
 export function isOwnTurn(ctx: Pick<ToolContext, "context" | "autonomousTurnKind" | "relationshipAuthorization" | "turnOrigin"> | undefined): boolean {
-  return ctx?.context?.friend.id === SELF_FRIEND_ID && ctx.autonomousTurnKind !== undefined && ctx.autonomousTurnKind !== "external-event"
+  return ctx?.autonomousTurnKind === "habit" && ctx.context?.friend.id === SELF_FRIEND_ID
     && ctx.relationshipAuthorization === undefined && ctx.turnOrigin === undefined
 }
 
