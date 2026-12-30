@@ -1126,6 +1126,66 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
     assert!(seen.contains("0 done, paused: #1 hire;"), "{seen}");
 }
 
+#[test]
+fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
+    for (prompt, names_one) in [
+        ("Call Sam about trips/open", true),
+        ("Call Sam about trips/paused", true),
+        ("Call Sam about trips/done.", true),
+        ("Call Sam about trips/archived", true),
+        ("Call Sam\nPromise-Step: boat#1", true),
+        ("Read desk/trips/_archive/open/task.md", true),
+        ("Run cat \"${D:-~/desk}/trips/open/log\"", true),
+        ("Keep an eye on trips/open… then rest", true),
+        ("看trips/船的记录", true),
+        ("Call Sam about trips/photos", false),
+        ("Run sh /work/trips/open.sh", false),
+        ("Call Sam", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let d = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::new(ManualClock::new(T1430)));
+        let arc = d.arc_store().unwrap();
+        for (card, status) in [
+            ("ferry", "processing"),
+            ("open", "processing"),
+            ("paused", "paused"),
+            ("done", "done"),
+            ("船", "done"),
+            ("_archive/archived", "done"),
+        ] {
+            let card = format!("desk/trips/{card}/task.md");
+            write(&root, &card, &format!("---\nstatus: {status}\n---\n"));
+        }
+        let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
+            "words":"tell Sam", "keptBy":"trips/paused", "steps":[{"step":"tell"}]});
+        arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
+            .unwrap();
+        let watch = json!({"id":"crew", "title":"Crew", "prompt":prompt, "schedule":"once",
+            "status":ouro_arc::TASK_WATCHING, "enabled":true, "one_shot":true});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &watch)
+            .unwrap();
+        let monitor = json!({"job_id":"", "command":"", "cwd":"/", "wake_on":"event",
+            "pattern":"^crew", "expires_at_ms":T1430 + 60 * MIN, "max_wakes":3});
+        arc.put_record(ouro_arc::KIND_JOB_MONITORS, "crew", &monitor)
+            .unwrap();
+        let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+        assert!(seen.contains("trips/ferry"), "{prompt}: {seen}");
+        assert_eq!(
+            seen.contains("name no card and may cover some"),
+            !names_one,
+            "{prompt}: {seen}"
+        );
+        assert_eq!(
+            seen.contains("trips/open"),
+            !(names_one && prompt.contains("open")),
+            "{prompt}: {seen}"
+        );
+    }
+}
+
 /// On 2026-12-27, 13 of one agent's 30 open promises had a part whose wait was already over. Each
 /// still had something set, so none was listed as having nobody (#4074).
 #[test]
