@@ -1430,11 +1430,11 @@ impl BackgroundScheduler {
                 claimed.task.id, claimed.task.title, claimed.task.prompt
             )),
         };
-        let woke = words.map_or(Ok(false), |words| {
+        let woke = words.map_or(Ok(None), |words| {
             hand_off::woke(arc, &claimed.task, &self.daemon.redactor().redact(&words))
         });
         match woke {
-            Ok(true) => {
+            Ok(Some(summary)) => {
                 let receipt = HabitReceipt::new(
                     format!(
                         "rcpt-{}-{now_ms}-{}",
@@ -1446,7 +1446,7 @@ impl BackgroundScheduler {
                     now_ms,
                     "completed",
                     0,
-                    "Given to the handed-off job that waits for it.",
+                    summary,
                     false,
                 );
                 let key = occurrence_key(arc, &run_session, occurrence_ms);
@@ -1461,7 +1461,7 @@ impl BackgroundScheduler {
                 report.tasks_ran.push(claimed.task.id);
                 return true;
             }
-            Ok(false) => {}
+            Ok(None) => {}
             Err(e) => report.errors.push(e),
         }
         // Each wake of a monitor is delivered afresh: only its own runs count as attempts.

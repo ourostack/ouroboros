@@ -467,6 +467,29 @@ fn a_job_whose_watch_is_cancelled_while_it_waits_is_over() {
 
 #[cfg(unix)]
 #[test]
+fn cancelling_a_job_that_waits_cancels_what_it_waits_for() {
+    let watch = json!({"command": "sleep 60", "wake_on": "exit", "expires_in_minutes": 60});
+    let task = json!({"title": "Check CI", "prompt": "Look.", "in_minutes": 60});
+    for (tool, input) in [("shell", watch), ("schedule_task", task)] {
+        let w = world(waiter(tool, input, "nothing says this"));
+        let id = w.hand_off(&comparison()).remove(0);
+        w.settle();
+        assert_eq!(w.status(&id), TASK_WATCHING);
+        let turns = w.model.requests().len();
+        let (text, is_error) = w.tool(Trust::Family, "cancel_scheduled_task", &json!({"id": id}));
+        assert!(!is_error, "{text}");
+        w.settle();
+        let left = w.arc().list_scheduled_tasks().unwrap();
+        assert!(left.iter().all(|t| t.status == "cancelled"), "{left:#?}");
+        w.clock.advance(61 * MINUTE);
+        w.settle();
+        assert_eq!(w.model.requests().len(), turns, "{tool}: nothing goes on");
+        assert_eq!(w.sent(), Vec::<String>::new());
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_job_still_at_work_reads_at_its_next_step_that_its_task_is_due() {
     const WOKE: &str = "what this job waited for woke it";
     let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>)>::new());

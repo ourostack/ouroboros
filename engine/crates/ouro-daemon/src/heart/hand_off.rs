@@ -13,7 +13,7 @@ use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
     ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
-    TASK_WATCHING,
+    TASK_PAUSED, TASK_WATCHING,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -24,7 +24,7 @@ use ouro_hands::CompositeTools;
 use ouro_mind::now::{NEWS_PREFIX, gist};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -235,26 +235,47 @@ pub(crate) fn scheduled(arc: &ArcStore, session: &str, task_id: &str) -> Result<
     })
 }
 
-/// Gives what woke `task` to the unfinished job that set it up, which goes on with `words`. False
-/// when no job waits for it, and the task runs a turn of its own.
-pub(crate) fn woke(arc: &ArcStore, task: &ScheduledTask, words: &str) -> Result<bool, String> {
-    let jobs = arc.list(KIND_HAND_OFFS).map_err(|e| e.to_string())?;
-    let owner = jobs.into_iter().find_map(|rec| {
+/// The job that set `task` up to go on by, if one did.
+fn owner(arc: &ArcStore, task: &ScheduledTask) -> ouro_arc::Result<Option<(String, HandOff)>> {
+    Ok(arc.list(KIND_HAND_OFFS)?.into_iter().find_map(|rec| {
         let job: HandOff = serde_json::from_value(rec.body).ok()?;
         is_own(&rec.id, &job, task).then_some((rec.id, job))
-    });
-    let Some((id, job)) = owner else {
-        return Ok(false);
+    }))
+}
+
+/// Which of `tasks` a job here set up to go on by.
+pub(crate) fn owned(arc: &ArcStore, tasks: &[ScheduledTask]) -> ouro_arc::Result<HashSet<String>> {
+    let mut owned = HashSet::new();
+    for rec in arc.list(KIND_HAND_OFFS)? {
+        let Ok(job) = serde_json::from_value::<HandOff>(rec.body) else {
+            continue;
+        };
+        let own = tasks.iter().filter(|task| is_own(&rec.id, &job, task));
+        owned.extend(own.map(|task| task.id.clone()));
+    }
+    Ok(owned)
+}
+
+/// Gives what woke `task` to the unfinished job that set it up, which goes on with `words`, and
+/// says what became of it. `None` when no job waits for it, and the task runs a turn of its own.
+pub(crate) fn woke(
+    arc: &ArcStore,
+    task: &ScheduledTask,
+    words: &str,
+) -> Result<Option<&'static str>, String> {
+    let Some((id, job)) = owner(arc, task).map_err(|e| e.to_string())? else {
+        return Ok(None);
     };
     let task = arc.get_scheduled_task(&id).map_err(|e| e.to_string())?;
+    if task.as_ref().is_some_and(|t| t.body.status == "cancelled") {
+        return Ok(Some("The handed-off job that set it up was cancelled."));
+    }
     let over = job.done
         || job.ended.is_some_and(|e| e.stopped.is_some())
         || job.news.is_some_and(|n| n.kind == Kind::Ended)
-        || task.is_none_or(|t| {
-            t.body.status == "cancelled" || arc.elsewhere()(t.body.machine_id.as_deref())
-        });
+        || task.is_none_or(|t| arc.elsewhere()(t.body.machine_id.as_deref()));
     if over {
-        return Ok(false);
+        return Ok(None);
     }
     update(arc, &id, |job, _| {
         job.said_n += 1;
@@ -264,7 +285,7 @@ pub(crate) fn woke(arc: &ArcStore, task: &ScheduledTask, words: &str) -> Result<
             tried: false,
             woke: true,
         });
-        Ok(true)
+        Ok(Some("Given to the handed-off job that waits for it."))
     })
 }
 
@@ -304,9 +325,14 @@ pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
     resolve_task_trust(task) <= trust || !is_of_one(&task.id)
 }
 
-/// Whether scheduled task `id` stays with the machine it was made on: a watch, whose job runs
-/// there, or a handed-off job, which only that machine tells the asker of.
-pub(crate) fn stays(arc: &ArcStore, id: &str) -> bool {
+/// Whether `task` stays with the machine it was made on: a watch, whose job runs there, a
+/// handed-off job, which only that machine tells the asker of, or what such a job goes on by.
+pub(crate) fn stays(arc: &ArcStore, task: &ScheduledTask) -> ouro_arc::Result<bool> {
+    Ok(keeps_record(arc, &task.id) || owner(arc, task)?.is_some())
+}
+
+/// Whether task `id` is a watch or a handed-off job of this machine's.
+pub(crate) fn keeps_record(arc: &ArcStore, id: &str) -> bool {
     monitors::of(arc, id).is_some() || of(arc, id).is_some()
 }
 
@@ -844,6 +870,16 @@ fn step(
     let session = format!("scheduled:{}", row.id);
     let job = &mut row.job;
     let Some(rec) = row.task.as_mut().filter(|t| t.body.status != "cancelled") else {
+        // What it would have gone on by would carry on the work that was stopped.
+        let tasks = arc.list_scheduled_tasks()?;
+        for task in tasks.iter().filter(|task| is_own(&row.id, job, task)) {
+            if matches!(
+                task.status.as_str(),
+                "active" | "running" | TASK_WATCHING | TASK_PAUSED
+            ) {
+                arc.cancel_scheduled_task(&task.id)?;
+            }
+        }
         // Whoever cancelled it knows. A try keeps its place beside the others.
         job.news = None;
         job.question = None;
