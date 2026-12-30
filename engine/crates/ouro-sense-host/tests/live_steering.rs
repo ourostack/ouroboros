@@ -946,6 +946,8 @@ fn a_dead_turn_with_no_place_free_goes_on_before_the_chats_that_wait() {
             config.settle_ms = 0;
             // Long enough for the side turn to start first.
             config.stall_ms = 4_000;
+            // This scripted runner never asks a model, so it stays in readiness.
+            config.ready_stall_ms = config.stall_ms;
         });
         let caps = Capabilities {
             typing: true,
