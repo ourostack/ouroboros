@@ -41,7 +41,7 @@ function isolation() {
   return { HOME: home, USERPROFILE: home, TMPDIR: tmp, TEMP: tmp, TMP: tmp };
 }
 
-async function minimax() {
+async function minimax(selected) {
   const file = await fixture("fd66f1595169bb6f423c6ff6d2329ec3fa2e125a", "case.mjs");
   let source = fs.readFileSync(file, "utf8");
   source = source.replace('  exact: { parts: [EXACT], bad: true },', `  exact: { parts: [EXACT], bad: true },
@@ -51,7 +51,7 @@ async function minimax() {
   fs.writeFileSync(file, source);
   const rows = [];
   for (const setup of ["telegram", "mcp", "telegram-fallback", "telegram-notools"]) {
-    for (const text of ["exact", "bare-invoke", "bare-split", "inside-settle", "inside-speak", "one-char-chunks", "ok-prose", "ok-inline", "ok-fenced"]) {
+    for (const text of selected || ["exact", "bare-invoke", "bare-split", "inside-settle", "inside-speak", "one-char-chunks", "ok-prose", "ok-inline", "ok-fenced"]) {
       if (setup.includes("notools") && text.startsWith("inside-")) continue;
       const result = await run(process.execPath, [file, pkg, setup, "corrected", text], isolation());
       const line = result.stdout.split("\n").find((value) => value.startsWith("@@"));
@@ -61,7 +61,7 @@ async function minimax() {
       console.log(scrub(JSON.stringify(row)));
     }
   }
-  for (const text of ["exact", "bare-invoke", "inside-settle"]) {
+  for (const text of selected || ["exact", "bare-invoke", "inside-settle"]) {
     const result = await run(process.execPath, [file, pkg, "telegram", "repeat", text], isolation());
     const line = result.stdout.split("\n").find((value) => value.startsWith("@@"));
     if (!line) throw new Error("Retry-exhaustion scenario did not finish");
@@ -234,6 +234,12 @@ docker rm -f vw >/dev/null
 }
 
 async function invalid() {
+  const sourceSha = version.endsWith(".3479") ? "bda6dc756e9a651a1b6db5e625ecd1262cc47bd2" : "a7339a4c1958a8e737548e260338e4fc88c0fc0d";
+  const ownerDir = path.join(work, "owner");
+  fs.mkdirSync(ownerDir);
+  for (const name of ["npm-owner-browser.cjs", "github-owner-browser.cjs", "edge-devtools.cjs", ...(version.endsWith(".3479") ? [] : ["vault-json.cjs"])]) {
+    await fixture(sourceSha, `scripts/${name}`, path.join("owner", name));
+  }
   const sha = "4584714a5be7b7aa9b22f73d0d23b4bee9790402";
   const setup = await fixture(sha, "setup.sh");
   await fixture(sha, "put.cjs");
@@ -252,6 +258,7 @@ for value in SYNTHETIC-NOT-JSON-4704 '!'; do
   if grep -Fq "$value" answer.txt; then echo "RECORD_TEXT_LEAKED=true"; else echo "RECORD_TEXT_LEAKED=false"; fi
   echo "invalid-provider exit $code"
 done
+node "${path.join(__dirname, "verify-credentials-5336.cjs")}" "$P" invalid-doors "${ownerDir}"
 node "${path.join(__dirname, "verify-credentials-5336.cjs")}" "$P" invalid-runtime
 docker rm -f vw >/dev/null
 `;
@@ -316,5 +323,5 @@ docker rm -f vw >/dev/null
   if (result.code !== 0) process.exitCode = 1;
 }
 
-({ minimax, daemon, mcp, vault, credentials, invalid, guide, habits }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
+({ minimax, minimaxCutoff: () => minimax(["cut-off"]), daemon, mcp, vault, credentials, invalid, guide, habits }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
   .catch((error) => { console.error(scrub(String(error))); process.exitCode = 1; });

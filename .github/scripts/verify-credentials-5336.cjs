@@ -9,6 +9,47 @@ const version = JSON.parse(fs.readFileSync(path.join(pkg, "package.json"), "utf8
 identity.setAgentName("pip");
 
 async function main() {
+  if (mode === "invalid-doors") {
+    const { spawnSync } = require("node:child_process");
+    const { loadContainerCredentialBootstrap } = require(path.join(pkg, "dist/heart/daemon/container-credential-bootstrap.js"));
+    const store = getCredentialStore("pip");
+    const owners = ["npm", "github"].map((name) => ({ name, reader: require(path.join(process.argv[4], name + "-owner-browser.cjs")) }));
+    const binding = path.join(process.cwd(), "synthetic-dns.json");
+    const dnsItem = "ops/registrars/synthetic-5336";
+    fs.writeFileSync(binding, JSON.stringify({
+      workflow: "dns", domain: "synthetic.invalid", driver: "porkbun", credentialItem: dnsItem,
+      resources: { records: [{ type: "A", name: "test" }] },
+      desired: { records: [{ type: "A", name: "test", content: "192.0.2.1", ttl: 600 }] },
+    }));
+    async function rejected(kind, operation) {
+      try { await operation(); } catch (error) {
+        console.log(JSON.stringify({ version, mode, kind, rejected: true, error: String(error.message) }));
+        return;
+      }
+      throw new Error("A malformed credential was accepted by " + kind);
+    }
+    let index = 0;
+    for (const raw of ["SYNTHETIC_INVALID_DOOR_JSON", "!"]) {
+      const file = path.join(process.cwd(), `container-${index++}.json`);
+      fs.writeFileSync(file, raw, { mode: 0o600 });
+      await rejected("container", () => loadContainerCredentialBootstrap([], { path: file }));
+      await store.store(dnsItem, { username: dnsItem, password: raw });
+      const dns = spawnSync(process.execPath, [path.join(pkg, "dist/heart/daemon/ouro-entry.js"), "dns", "plan", "--agent", "pip", "--binding", binding], { encoding: "utf8", timeout: 30000 });
+      if (dns.error || dns.signal || dns.status === 0) throw new Error("The DNS rejection did not finish normally");
+      console.log(JSON.stringify({ version, mode, kind: "dns-cli", exit: dns.status, output: dns.stdout + dns.stderr }));
+      for (const { name, reader } of owners) {
+        const options = { vault: () => store, load: () => ({ getCredentialStore: () => store }) };
+        await store.store(reader.VAULT_ITEM, { username: "synthetic", password: raw });
+        await rejected(name + "-outer", () => reader.readOwner(options));
+        const field = name === "npm" ? "securityKey" : "passkey";
+        await store.store(reader.VAULT_ITEM, { username: "synthetic", password: JSON.stringify({
+          publicFields: { username: "synthetic" }, secretFields: { password: "SYNTHETIC_UNUSED", [field]: raw },
+        }) });
+        await rejected(name + "-nested", () => reader.readOwner(options));
+      }
+    }
+    return;
+  }
   if (mode === "invalid-runtime") {
     const runtime = require(path.join(pkg, "dist/heart/runtime-credentials.js"));
     for (const raw of ["SYNTHETIC_INVALID_RUNTIME_JSON", "!"]) {
