@@ -349,7 +349,6 @@ impl Job {
 struct Conv {
     turn: Turn,
     queue: VecDeque<Job>,
-    unheard: side::Unheard,
     left_out: Vec<LeftOut>,
 }
 
@@ -546,7 +545,6 @@ impl Conv {
         Self {
             turn: Turn::new(job, ck, now_ms),
             queue: VecDeque::new(),
-            unheard: Default::default(),
             left_out: Vec::new(),
         }
     }
@@ -2596,16 +2594,12 @@ impl Host {
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
-        let owed = (self.owes_a_word(&job, &ck)).then(|| (job.clone(), self.side_told(&job)));
         let (start, joined) = {
             let mut convs = lock(&self.inner.convs);
             let (conv, first) = match convs.entry(ck.clone()) {
                 Entry::Occupied(conv) => (conv.into_mut(), false),
                 Entry::Vacant(at) => (at.insert(Conv::new(&job, &ck, now)), true),
             };
-            if let Some((owed, told)) = owed {
-                conv.unheard.owe(owed, told, now);
-            }
             match first {
                 true => (Some(job), 0),
                 false => (None, conv.admit(job, &ck)),
@@ -2835,14 +2829,6 @@ impl Host {
             }
             let absorbed = std::mem::take(&mut conv.turn.absorbed);
             let following = conv.queue.pop_front();
-            // It answered, or chose not to answer, everything else.
-            let still = |job: &Job| {
-                following
-                    .iter()
-                    .chain(&conv.queue)
-                    .any(|q| q.key == job.key)
-            };
-            conv.unheard.retain(still);
             match &following {
                 Some(job) => {
                     conv.turn = Turn::new(job, ck, now);
@@ -3012,13 +2998,11 @@ impl Host {
                 let _ = store.note_turn_alive(&job.key, self.now());
             },
             || {
-                self.beside(ck, || {
-                    self.run_job(
-                        &mut ctx,
-                        #[cfg(windows)]
-                        decided,
-                    )
-                })
+                self.run_job(
+                    &mut ctx,
+                    #[cfg(windows)]
+                    decided,
+                )
             },
         );
         ctx.refusal_settled
@@ -3361,7 +3345,6 @@ impl Host {
         if let Some(still) = died {
             self.leave_behind(&job.key, ctx.attempt, session_id, &cancel, still);
         }
-        self.note_writing(job, false, false);
         if *lock(&typing) {
             self.typing(link, &job.params, TypingState::Stop);
         }
@@ -3451,11 +3434,7 @@ impl Host {
         } else {
             delta
         };
-        let starts = stream.buffer.is_empty() && !delta.is_empty();
         stream.buffer.push_str(delta);
-        if starts {
-            self.note_writing(ctx.job, true, false);
-        }
         // A sense that only sends the final answer can never show pre-tool words. They
         // might be followed by rest, so they must not start typing in a group either.
         if !ctx.link.capabilities.streaming_edits
@@ -3474,10 +3453,7 @@ impl Host {
             OutboundKind::StreamUpdate
         };
         // Streamed pieces are display only: the journaled final carries the whole text.
-        let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
-        if sent.is_ok() {
-            self.note_writing(ctx.job, true, true);
-        }
+        let _ = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
     }
 
     /// What the agent wrote before calling tools is a finished message in a chat: it is closed
@@ -3489,7 +3465,6 @@ impl Host {
         stream: &mut StreamState,
         group_typing: Option<&Mutex<bool>>,
     ) {
-        self.note_writing(ctx.job, false, false);
         let shows = &ctx.link.capabilities;
         if !shows.typing || !shows.streaming_edits {
             return;
@@ -3686,7 +3661,6 @@ impl Host {
                     ctx.wrote = true;
                     return true;
                 }
-                self.rested(ck, &ctx.job.key);
                 if owed::is_owed_replay(&ctx.job.key) {
                     self.settle_judged(&ctx.job.params, &ctx.job.key);
                 }

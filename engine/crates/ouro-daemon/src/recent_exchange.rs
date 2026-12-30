@@ -68,23 +68,6 @@ pub fn recent_exchange(daemon: &Daemon, session: &str, viewer: Trust, now_ms: u6
     daemon.redactor().redact(&text)
 }
 
-/// The tool the turn running in `session` called last, redacted, when a turn of trust `viewer`
-/// may hear it. Calls are saved before they run.
-pub(crate) fn last_tool(daemon: &Daemon, session: &str, viewer: Trust) -> Option<String> {
-    let arc = daemon.arc_store().ok()?;
-    let history = chat_history(&arc, daemon.bundle().root(), session).ok()?;
-    let heard = heard_by(
-        viewer,
-        room_in(session).as_ref(),
-        &history,
-        history.len(),
-        &TakenSends::of(&history),
-    );
-    let turn = &heard[crate::resume::opened(&history)..];
-    let (_, tool, input) = turn.iter().rev().find_map(|m| m.tool_uses().pop())?;
-    Some(shown(daemon, tool, input))
-}
-
 /// The tools turn `key` called in `session`, in order and redacted. `None` when its steps can't be
 /// read.
 pub(crate) fn calls_of(daemon: &Daemon, session: &str, key: &str) -> Option<Vec<String>> {
