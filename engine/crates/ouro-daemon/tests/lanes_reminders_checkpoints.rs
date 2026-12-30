@@ -287,6 +287,10 @@ pub(crate) struct TeamsSense {
 
 impl TeamsSense {
     pub(crate) fn connect(daemon: &Arc<Daemon>, root: &Path) -> Self {
+        Self::with_threading(daemon, root, false)
+    }
+
+    pub(crate) fn with_threading(daemon: &Arc<Daemon>, root: &Path, threading: bool) -> Self {
         let host = build_sense_host(
             Arc::clone(daemon),
             Arc::new(SyntheticModel),
@@ -301,7 +305,7 @@ impl TeamsSense {
                 "teams",
                 token.trim(),
                 Capabilities {
-                    threading: true,
+                    threading,
                     ..Default::default()
                 },
             ),

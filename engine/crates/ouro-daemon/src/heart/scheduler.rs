@@ -1588,7 +1588,7 @@ impl BackgroundScheduler {
         let verdict = target.as_ref().map(|(sense, conv)| {
             // The turn may still name it by the DID its notes hold.
             let there = |d: &Delivered| {
-                d.is_to(sense, conv)
+                d.answers(sense, conv)
                     || address(&d.conversation_id)
                         .is_some_and(|now| d.sense == *sense && now == *conv)
             };

@@ -3541,6 +3541,24 @@ fn a_sense_without_threads_reports_the_main_chat_it_used() {
     assert_eq!(sent["session"], "teams:a:chat");
 }
 
+#[test]
+fn a_thread_answer_that_falls_back_to_main_is_not_sent_twice() {
+    let w = World::new();
+    let friend = json!({"id":"pat", "name":"Pat", "trustLevel":"friend",
+        "externalIds":[{"provider":"aad","externalId":"aad-pat"}]});
+    std::fs::write(w.root("mini").join("friends/pat.json"), friend.to_string()).unwrap();
+    let a = w.start("mini");
+    let teams = w.teams_on(&a);
+    let input = json!({"sense":"teams", "conversation_id":"teams:a:chat#topic", "text":"Ready."});
+    *w.tool.lock().unwrap() = Some(("send_message", input));
+    let mut question = w.in_teams();
+    question.sender_external_id = "aad-pat".into();
+    question.thread_id = Some("topic".into());
+    assert!(teams.sense.send_inbound(&question).unwrap().accepted);
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(*teams.sent.lock().unwrap(), ["Ready."]);
+}
+
 /// Said once for a kind of work, it holds for a card made later, and for a lesson or a limit about
 /// the same thing; the message itself always goes.
 #[test]

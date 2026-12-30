@@ -539,6 +539,8 @@ impl TurnReport {
 pub struct Delivered {
     pub sense: String,
     pub conversation_id: String,
+    /// The thread session this send answered in the main chat, only on explicit fallback.
+    pub fallback_for: Option<String>,
     pub message_id: Option<String>,
     /// The words that went, without its files.
     pub text: String,
@@ -575,9 +577,19 @@ impl Delivered {
                 receipt["thread_id"].as_str(),
             )
         };
+        let fallback_for = if receipt["thread_fallback"].is_string()
+            && let Some(session) = receipt["session"].as_str()
+            && let Ok(to) = hands::tools::destination(input)
+            && let Some(thread) = to.thread_id
+        {
+            Some(ouro_arc::with_thread(&sense, session.into(), Some(thread)))
+        } else {
+            None
+        };
         Some(Self {
             sense,
             conversation_id,
+            fallback_for,
             message_id: (receipt["message_id"].as_str())
                 .filter(|id| !id.trim().is_empty())
                 .map(str::to_string),
@@ -609,6 +621,17 @@ impl Delivered {
             conversation_id.trim()
         };
         self.sense == sense.trim() && self.conversation_id == conversation_id
+    }
+
+    /// An explicit fallback settles the request without putting the send in the thread's history.
+    fn answers(&self, sense: &str, conversation_id: &str) -> bool {
+        self.is_to(sense, conversation_id)
+            || self.sense == sense
+                && self
+                    .fallback_for
+                    .as_deref()
+                    .and_then(|session| session.split_once(':'))
+                    .is_some_and(|(_, chat)| chat == conversation_id)
     }
 
     fn to_json(&self) -> Value {
@@ -10118,6 +10141,26 @@ mod waiting_tests {
             Message::user(vec![ContentBlock::tool_result("id", answer, false)]),
         ];
         assert_eq!(sent_to(&turn, &dm("a2a").reply_to.unwrap()), ["Hi"]);
+    }
+
+    #[test]
+    fn a_fallback_answers_only_the_requested_thread_and_records_main_as_the_destination() {
+        let input = json!({"sense":"teams","conversation_id":"teams:club#fares ","text":"Hi"});
+        let receipt = json!({"external_message_id":"m1","delivered_at":42});
+        let payload = json!({"transport":"teams","conversation_id":"club"});
+        let to = crate::hands::tools::destination(&input).unwrap();
+        let answer = crate::hands::tools::said_receipt(to, &receipt, Some(&payload));
+        let replay: Value = serde_json::from_str(&answer).unwrap();
+        let sent = Delivered::from_receipt(&input, &replay).unwrap();
+        assert!(sent.is_to("teams", "club"));
+        assert!(!sent.is_to("teams", "club#fares "));
+        assert!(sent.answers("teams", "club#fares "));
+        assert!(!sent.answers("teams", "club#fares"));
+        assert!(!sent.answers("teams", "another#fares "));
+        assert!(!sent.answers("telegram", "club#fares "));
+        let main = json!({"sense":"teams","conversation_id":"club","text":"Hi"});
+        let sent = Delivered::from_receipt(&main, &replay).unwrap();
+        assert!(!sent.answers("teams", "club#fares "));
     }
 
     #[test]
