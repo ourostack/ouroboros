@@ -367,6 +367,75 @@ fn listener_resumes_with_last_event_id() {
     });
 }
 
+/// A server that lists no tools, gives out the session `sess1`, and answers GET as `get` says for
+/// the n-th one.
+fn streaming(get: impl Fn(usize) -> Response + Send + Sync + 'static) -> Script {
+    let gets = AtomicUsize::new(0);
+    Script::start(move |req| {
+        if req.method == "GET" {
+            return get(gets.fetch_add(1, Ordering::SeqCst));
+        }
+        let body = req.json();
+        let id = &body["id"];
+        match body["method"].as_str() {
+            Some("initialize") => {
+                Response::json(200, &init_result(id)).header("Mcp-Session-Id", "sess1")
+            }
+            Some("tools/list") => {
+                Response::json(200, &json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}}))
+            }
+            Some("tools/call") => Response::empty(404),
+            _ => Response::empty(202),
+        }
+    })
+}
+
+#[test]
+fn a_lost_message_stream_is_tried_until_it_is_back_and_the_tools_read_again() {
+    let script = streaming(|n| match n {
+        0 => Response::sse(&["retry: 10\n\n"]),
+        1..=6 => Response::empty(503),
+        7 => Response::sse(&[
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}\n\n",
+        ]),
+        _ => Response::empty(405),
+    });
+    let client = connect(&script.url("/mcp"), HttpTransportOptions::default()).unwrap();
+    let events = client.events();
+    let event = events.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(event, ClientEvent::ResourcesChanged);
+    // It opened twice, and either time a change may have been announced before.
+    assert_eq!(client.tools_generation(), 2);
+}
+
+#[test]
+fn a_client_that_keeps_to_one_session_is_gone_when_the_server_ends_it() {
+    let script = streaming(|_| Response::empty(405));
+    let options = ClientOptions {
+        renew_sessions: false,
+        ..ClientOptions::default()
+    };
+    let transport = HttpTransport::new(&script.url("/mcp"), quiet());
+    let client = Client::connect(Box::new(transport), Arc::new(DefaultHandler), options).unwrap();
+    assert_eq!(client.gone(), None);
+    for _ in 0..2 {
+        let error = client.call_tool("build", json!({})).unwrap_err();
+        assert!(matches!(error, McpError::SessionExpired), "{error}");
+        assert_eq!(client.gone().as_deref(), Some(ouro_mcp::SESSION_ENDED));
+    }
+    client.close();
+    script.with_requests(|reqs| {
+        let asked = |method: &str| reqs.iter().filter(|r| r.body.contains(method)).count();
+        assert_eq!(asked("\"initialize\""), 1);
+        let calls = reqs.iter().filter(|r| r.body.contains("tools/call"));
+        assert!(
+            calls
+                .into_iter()
+                .all(|r| r.header("mcp-session-id") == Some("sess1"))
+        );
+    });
+}
+
 struct Rotating {
     refreshes: AtomicUsize,
     can_refresh: bool,

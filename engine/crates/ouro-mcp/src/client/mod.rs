@@ -49,7 +49,14 @@ pub struct ClientOptions {
     /// As long as a silent shell command may run, unless set.
     pub call_timeout: Duration,
     pub roots: Vec<Root>,
+    /// Whether to start a new session when the server ends one, and send the request again. The new
+    /// session may list other tools. Off, the client is [`Client::gone`] once its session ends, so
+    /// no request reaches a server whose tools its caller hasn't seen.
+    pub renew_sessions: bool,
 }
+
+/// What [`Client::gone`] says when the server ended the session.
+pub const SESSION_ENDED: &str = "the server ended the session";
 
 impl Default for ClientOptions {
     fn default() -> Self {
@@ -59,6 +66,7 @@ impl Default for ClientOptions {
             request_timeout: Duration::from_secs(30),
             call_timeout: Duration::from_millis(MAX_SHELL_TIMEOUT_MS),
             roots: Vec::new(),
+            renew_sessions: true,
         }
     }
 }
@@ -68,6 +76,8 @@ struct Cache<T> {
     loaded: bool,
     stale: bool,
     generation: u64,
+    /// The [`Transport::unheard`] that `generation` counts in.
+    unheard: u64,
 }
 
 impl<T> Default for Cache<T> {
@@ -77,6 +87,7 @@ impl<T> Default for Cache<T> {
             loaded: false,
             stale: false,
             generation: 0,
+            unheard: 0,
         }
     }
 }
@@ -215,8 +226,13 @@ impl Client {
     }
 
     /// Why the server can no longer be reached, or `None` while it may still be: a stdio
-    /// server's process exited (asking reaps it), or the connection closed.
+    /// server's process exited (asking reaps it), the connection closed, or the server ended a
+    /// session that isn't to be renewed.
     pub fn gone(&self) -> Option<String> {
+        let ended = !self.inner.options.renew_sessions && self.inner.transport.session_ended();
+        if ended {
+            return Some(SESSION_ENDED.into());
+        }
         self.inner.transport.gone().or_else(|| {
             self.inner
                 .closed
@@ -254,24 +270,53 @@ impl Client {
     }
 
     pub fn list_tools(&self) -> Result<Vec<Tool>> {
-        self.inner.list("tools/list", "tools")
+        self.inner.list("tools/list", "tools", None, None)
+    }
+
+    /// Asks the server for its tool list, whatever is cached, for at most `limit`, or until `cancel`.
+    pub fn read_tools(&self, cancel: &CancelToken, limit: Duration) -> Result<Vec<Tool>> {
+        self.inner.heard_tools();
+        self.inner.fetch_list(
+            &self.inner.tools,
+            "tools/list",
+            "tools",
+            Some(cancel),
+            Some(limit),
+        )
+    }
+
+    /// The cached tool list with its [`Self::tools_generation`], without asking the server; `None`
+    /// when the list may have changed since it was read.
+    pub fn known_tools(&self) -> Option<(Vec<Tool>, u64)> {
+        self.inner.heard_tools();
+        let c = lock(&self.inner.tools);
+        (c.loaded && !c.stale).then(|| (c.items.clone(), c.generation))
+    }
+
+    /// Whether the server may be announcing a change that isn't heard, because its message stream
+    /// is down: only a list read now is current then.
+    pub fn deaf(&self) -> bool {
+        self.inner.transport.deaf()
     }
 
     /// Cached tool list; refetched first when a `list_changed` notification marked it stale.
     pub fn tools(&self) -> Result<Vec<Tool>> {
+        self.inner.heard_tools();
         self.inner
             .cached_list(&self.inner.tools, "tools/list", "tools")
     }
 
     pub fn tools_stale(&self) -> bool {
+        self.inner.heard_tools();
         let c = lock(&self.inner.tools);
         c.stale || !c.loaded
     }
 
-    /// Counts the server's tool list: it goes up when the server announces a change or starts a new
-    /// session. A list fetched after reading this is current for as long as this stays the same.
+    /// Counts the server's tool list: it goes up when the server announces a change, may have done so
+    /// unheard, or starts a new session. A list fetched after reading this is current for as long as
+    /// this stays the same and the client isn't [`Self::deaf`].
     pub fn tools_generation(&self) -> u64 {
-        lock(&self.inner.tools).generation
+        self.inner.heard_tools()
     }
 
     pub fn call_tool(&self, name: &str, arguments: Value) -> Result<ToolResult> {
@@ -303,17 +348,11 @@ impl Client {
         if let Some(key) = key {
             params["_meta"] = json!({"bot.ouroboros/idempotency-key": key});
         }
-        let answer = self
-            .inner
-            .request_once("tools/call", &params, cancel, limit);
-        if matches!(answer, Err(McpError::SessionExpired)) {
-            self.inner.renew_session()?;
-        }
-        decode(answer?)
+        decode(self.inner.request("tools/call", params, cancel, limit)?)
     }
 
     pub fn list_resources(&self) -> Result<Vec<Resource>> {
-        self.inner.list("resources/list", "resources")
+        self.inner.list("resources/list", "resources", None, None)
     }
 
     pub fn resources(&self) -> Result<Vec<Resource>> {
@@ -323,7 +362,7 @@ impl Client {
 
     pub fn list_resource_templates(&self) -> Result<Vec<ResourceTemplate>> {
         self.inner
-            .list("resources/templates/list", "resourceTemplates")
+            .list("resources/templates/list", "resourceTemplates", None, None)
     }
 
     pub fn read_resource(&self, uri: &str) -> Result<Vec<ResourceContents>> {
@@ -342,7 +381,7 @@ impl Client {
     }
 
     pub fn list_prompts(&self) -> Result<Vec<Prompt>> {
-        self.inner.list("prompts/list", "prompts")
+        self.inner.list("prompts/list", "prompts", None, None)
     }
 
     pub fn prompts(&self) -> Result<Vec<Prompt>> {
@@ -511,6 +550,18 @@ impl Inner {
         self.handler.on_notification(method, params);
     }
 
+    /// Marks the tool list stale if a change may have gone unheard, and returns its generation.
+    fn heard_tools(&self) -> u64 {
+        let unheard = self.transport.unheard();
+        let mut c = lock(&self.tools);
+        if c.unheard < unheard {
+            c.unheard = unheard;
+            c.stale = true;
+            c.generation += 1;
+        }
+        c.generation
+    }
+
     fn mark_stale(&self, kind: ListKind) {
         fn mark<T>(c: &Mutex<Cache<T>>) {
             let mut c = lock(c);
@@ -544,14 +595,25 @@ impl Inner {
         method: &str,
         key: &str,
     ) -> Result<Vec<T>> {
-        let generation = {
+        {
             let c = lock(cache);
             if c.loaded && !c.stale {
                 return Ok(c.items.clone());
             }
-            c.generation
-        };
-        let items: Vec<T> = self.list(method, key)?;
+        }
+        self.fetch_list(cache, method, key, None, None)
+    }
+
+    fn fetch_list<T: DeserializeOwned + Clone>(
+        self: &Arc<Self>,
+        cache: &Mutex<Cache<T>>,
+        method: &str,
+        key: &str,
+        cancel: Option<&CancelToken>,
+        limit: Option<Duration>,
+    ) -> Result<Vec<T>> {
+        let generation = lock(cache).generation;
+        let items: Vec<T> = self.list(method, key, cancel, limit)?;
         let mut c = lock(cache);
         c.items = items.clone();
         c.loaded = true;
@@ -560,8 +622,15 @@ impl Inner {
         Ok(items)
     }
 
-    /// Follows `nextCursor` pagination to the end.
-    fn list<T: DeserializeOwned>(self: &Arc<Self>, method: &str, key: &str) -> Result<Vec<T>> {
+    /// Follows `nextCursor` pagination to the end. `limit` is for all the pages together.
+    fn list<T: DeserializeOwned>(
+        self: &Arc<Self>,
+        method: &str,
+        key: &str,
+        cancel: Option<&CancelToken>,
+        limit: Option<Duration>,
+    ) -> Result<Vec<T>> {
+        let started = Instant::now();
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
@@ -569,7 +638,8 @@ impl Inner {
                 Some(c) => json!({"cursor": c}),
                 None => Value::Null,
             };
-            let page = self.request(method, params, None, None)?;
+            let left = limit.map(|limit| limit.saturating_sub(started.elapsed()));
+            let page = self.request(method, params, cancel, left)?;
             out.extend(decode_field::<T>(&page, key)?);
             match page.get("nextCursor").and_then(Value::as_str) {
                 Some(next) if !next.is_empty() => cursor = Some(next.to_string()),
@@ -590,7 +660,7 @@ impl Inner {
         limit: Option<Duration>,
     ) -> Result<Value> {
         match self.request_once(method, &params, cancel, limit) {
-            Err(McpError::SessionExpired) => {
+            Err(McpError::SessionExpired) if self.options.renew_sessions => {
                 self.renew_session()?;
                 self.request_once(method, &params, cancel, limit)
             }

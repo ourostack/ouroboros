@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -441,40 +441,86 @@ struct HttpMock {
     hides_new_list: bool,
     /// Takes `do_thing` and never answers.
     hangs: bool,
+    /// Announces a change with every answer to `tools/list`, though nothing changes.
+    always_announces: bool,
+    /// Offers a message stream that ends at once and doesn't open again in the same session.
+    loses_stream: bool,
+    /// What `tools/list` meets in the first session after [`MockHttpServer::change`].
+    list_after_change: AfterChange,
+    /// Takes `do_thing` in the first session and drops the connection's answer, and answers 404 to it
+    /// in the second.
+    cuts_then_expires: bool,
+    /// Gives out one session and refuses any other.
+    refuses_renewal: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum AfterChange {
+    #[default]
+    Answered,
+    SessionEnded,
+    Held,
+}
+
+/// What the test and the server tell each other.
+#[derive(Default)]
+struct HttpState {
+    stop: AtomicBool,
+    executed: Mutex<Vec<String>>,
+    /// Version 2 is listed from now on, unannounced.
+    changed: AtomicBool,
+    /// How often the current session's lost stream was asked for again.
+    refused_streams: AtomicUsize,
+    /// Whether a `tools/list` waits for its answer.
+    list_held: AtomicBool,
 }
 
 struct MockHttpServer {
     url: String,
-    stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
-    executed: Arc<Mutex<Vec<String>>>,
+    state: Arc<HttpState>,
 }
 
 impl MockHttpServer {
     fn start(mock: HttpMock) -> Self {
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", server.server_addr().to_ip().unwrap());
-        let stop = Arc::new(AtomicBool::new(false));
-        let executed = Arc::new(Mutex::new(Vec::new()));
-        let (stopping, log) = (Arc::clone(&stop), Arc::clone(&executed));
-        let worker = std::thread::spawn(move || mock.serve(&server, &stopping, &log));
+        let state = Arc::new(HttpState::default());
+        let shared = Arc::clone(&state);
+        let worker = std::thread::spawn(move || mock.serve(&server, &shared));
         Self {
             url,
-            stop,
             worker: Some(worker),
-            executed,
+            state,
         }
+    }
+
+    /// Changes the tools without a word, once the client has lost the stream it would hear it on.
+    fn change_unheard(&self) {
+        wait_for(|| self.state.refused_streams.load(Ordering::SeqCst) > 0);
+        self.state.changed.store(true, Ordering::SeqCst);
     }
 
     /// The calls that ran; one answered with 404 did not.
     fn executed(&self) -> Vec<String> {
-        self.executed.lock().unwrap().clone()
+        self.state.executed.lock().unwrap().clone()
+    }
+}
+
+fn wait_for(done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the server"
+        );
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
 impl Drop for MockHttpServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.state.stop.store(true, Ordering::SeqCst);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -482,29 +528,52 @@ impl Drop for MockHttpServer {
 }
 
 impl HttpMock {
-    fn serve(self, server: &Server, stop: &AtomicBool, executed: &Mutex<Vec<String>>) {
+    fn serve(self, server: &Server, state: &HttpState) {
+        let event_stream = || Header::from_bytes("Content-Type", "text/event-stream").unwrap();
         let mut sessions = 0;
+        let mut streamed = 0;
         let mut announced = false;
         let mut unanswered: Vec<Request> = Vec::new();
-        while !stop.load(Ordering::SeqCst) {
+        while !state.stop.load(Ordering::SeqCst) {
             let Ok(Some(mut request)) = server.recv_timeout(Duration::from_millis(20)) else {
                 continue;
             };
+            let session = request
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Mcp-Session-Id"))
+                .and_then(|h| h.value.as_str().strip_prefix("sess")?.parse().ok())
+                .unwrap_or(0);
+            if request.method() == &Method::Get && self.loses_stream {
+                let _ = if session == sessions && streamed < session {
+                    streamed = session;
+                    request
+                        .respond(Response::from_string("retry: 10\n\n").with_header(event_stream()))
+                } else {
+                    if session == sessions {
+                        state.refused_streams.fetch_add(1, Ordering::SeqCst);
+                    }
+                    request.respond(Response::empty(503))
+                };
+                continue;
+            }
             if request.method() != &Method::Post {
                 let _ = request.respond(Response::empty(405));
                 continue;
             }
             let message: Value = serde_json::from_reader(request.as_reader()).unwrap();
-            let first_session = request
-                .headers()
-                .iter()
-                .any(|h| h.field.equiv("Mcp-Session-Id") && h.value.as_str() == "sess1");
+            let first_session = session == 1;
+            let changed = state.changed.load(Ordering::SeqCst);
             let answer = |result: Value| {
                 json!({"jsonrpc": "2.0", "id": message["id"], "result": result}).to_string()
             };
             let _ = match message["method"].as_str().unwrap_or_default() {
+                "initialize" if self.refuses_renewal && sessions > 0 => {
+                    request.respond(Response::empty(503))
+                }
                 "initialize" => {
                     sessions += 1;
+                    state.refused_streams.store(0, Ordering::SeqCst);
                     let id = format!("sess{sessions}");
                     request.respond(
                         Response::from_string(answer(json!({
@@ -518,22 +587,53 @@ impl HttpMock {
                 "tools/list" if announced && self.hides_new_list => {
                     request.respond(Response::empty(500))
                 }
+                "tools/list"
+                    if changed
+                        && first_session
+                        && self.list_after_change != AfterChange::Answered =>
+                {
+                    if self.list_after_change == AfterChange::SessionEnded {
+                        let _ = request.respond(Response::empty(404));
+                    } else {
+                        unanswered.push(request);
+                        state.list_held.store(true, Ordering::SeqCst);
+                    }
+                    continue;
+                }
                 "tools/list" => {
-                    let changed = announced || (self.renewed_changes && !first_session);
+                    let changed = changed || announced || (self.renewed_changes && !first_session);
                     let tools = if changed {
                         v2_tools(DESTRUCTIVE)
                     } else {
                         v1_tools()
                     };
-                    request.respond(Response::from_string(answer(json!({"tools": tools}))))
+                    let listed = answer(json!({"tools": tools}));
+                    if self.always_announces {
+                        let notice =
+                            json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+                        request.respond(
+                            Response::from_string(format!("data: {notice}\n\ndata: {listed}\n\n"))
+                                .with_header(event_stream()),
+                        )
+                    } else {
+                        request.respond(Response::from_string(listed))
+                    }
                 }
                 "tools/call" => {
                     let tool = message["params"]["name"].as_str().unwrap_or_default();
-                    if self.expires_on == Some(tool) && (first_session || self.keeps_expiring) {
+                    let cuts = self.cuts_then_expires && tool == "do_thing";
+                    if self.expires_on == Some(tool) && (first_session || self.keeps_expiring)
+                        || cuts && session == 2
+                    {
                         let _ = request.respond(Response::empty(404));
                         continue;
                     }
-                    executed.lock().unwrap().push(tool.to_owned());
+                    state.executed.lock().unwrap().push(tool.to_owned());
+                    if cuts && first_session {
+                        let _ = request
+                            .respond(Response::from_string(": \n\n").with_header(event_stream()));
+                        continue;
+                    }
                     if self.hangs && tool == "do_thing" {
                         unanswered.push(request);
                         continue;
@@ -547,10 +647,7 @@ impl HttpMock {
                             json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
                         request.respond(
                             Response::from_string(format!("data: {notice}\n\ndata: {result}\n\n"))
-                                .with_header(
-                                    Header::from_bytes("Content-Type", "text/event-stream")
-                                        .unwrap(),
-                                ),
+                                .with_header(event_stream()),
                         )
                     } else {
                         request.respond(Response::from_string(result))
@@ -1332,7 +1429,7 @@ fn turn_with_ping_and_do_thing(
     (ended, answers)
 }
 
-const NOW_NEEDS_APPROVAL: &str = "`mcp__guarded__do_thing` did not run, because the `guarded` MCP server now marks it destructive, so calling it needs approval. Its tools changed after this call was planned. Call `mcp__guarded__do_thing` again to ask for approval.";
+const NOW_NEEDS_APPROVAL: &str = "`mcp__guarded__do_thing` did not run, because the `guarded` MCP server now marks it destructive, so calling it needs approval. Call `mcp__guarded__do_thing` again to ask for approval.";
 
 #[test]
 fn a_running_server_that_announces_a_change_gets_its_newly_destructive_call_approved_first() {
@@ -1429,7 +1526,7 @@ fn a_call_is_not_sent_while_its_servers_changed_list_cannot_be_read() {
         assert!(refused.is_error, "{}", refused.content);
         assert_starts_and_ends(
             &refused.content,
-            "`mcp__guarded__do_thing` did not run, because the `guarded` MCP server changed its tools and Ouro couldn't read the new list: ",
+            "`mcp__guarded__do_thing` did not run, because Ouro couldn't read the current tool list of the `guarded` MCP server: ",
             "Call `mcp__guarded__do_thing` again to have Ouro try the list again.",
         );
     }
@@ -1460,7 +1557,7 @@ fn a_call_sent_again_on_a_new_session_that_times_out_is_not_said_to_have_not_run
         hangs: true,
         ..HttpMock::default()
     });
-    let mcp = http_tools(dir.path(), &server).with_timeout(Duration::from_secs(2));
+    let mcp = http_tools(dir.path(), &server).with_call_timeout(Duration::from_secs(2));
     let out = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
     assert!(out.is_error, "{}", out.content);
     assert!(
@@ -1469,6 +1566,139 @@ fn a_call_sent_again_on_a_new_session_that_times_out_is_not_said_to_have_not_run
         out.content
     );
     assert_eq!(server.executed(), ["do_thing"]);
+}
+
+#[test]
+fn a_change_nobody_heard_of_is_found_before_a_call_is_sent() {
+    // On the first connection, on the one after its session ended, and when reading the list is what
+    // finds the session ended.
+    let lossy = HttpMock {
+        loses_stream: true,
+        ..HttpMock::default()
+    };
+    let renewed = HttpMock {
+        expires_on: Some("ping"),
+        ..lossy
+    };
+    let ends_at_list = HttpMock {
+        list_after_change: AfterChange::SessionEnded,
+        ..lossy
+    };
+    for mock in [lossy, renewed, ends_at_list] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockHttpServer::start(mock);
+        let mcp = http_tools(dir.path(), &server);
+        assert_eq!(
+            call(&mcp, "mcp__guarded__ping", json!({}), false).content,
+            "ping"
+        );
+        server.change_unheard();
+        let refused = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+        assert_eq!(refused.content, NOW_NEEDS_APPROVAL);
+        assert_eq!(server.executed(), ["ping"]);
+    }
+}
+
+#[test]
+fn a_call_waiting_for_its_servers_list_ends_with_its_turn_or_its_time_and_never_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        loses_stream: true,
+        list_after_change: AfterChange::Held,
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server).with_timeout(Duration::from_secs(3));
+    assert!(!call(&mcp, "mcp__guarded__ping", json!({}), false).is_error);
+    server.change_unheard();
+
+    let own = mcp.call("guarded", "do_thing", json!({"id": "a"}));
+    let why = own.unwrap().unwrap_err();
+    assert!(
+        why.contains("`mcp__guarded__do_thing` did not run, because its "),
+        "{why}"
+    );
+
+    server.state.list_held.store(false, Ordering::SeqCst);
+    let cancel = CancelToken::new();
+    let out = std::thread::scope(|scope| {
+        let calling = scope.spawn(|| {
+            mcp.execute_cancellable(
+                &ToolCall {
+                    id: "call".into(),
+                    name: "mcp__guarded__do_thing".into(),
+                    input: json!({"id": "a"}),
+                },
+                &ToolContext {
+                    bundle_id: "mock".into(),
+                    session_id: "cli:contract".into(),
+                    trust: Trust::Own,
+                    approved: false,
+                    subagent_depth: 0,
+                    action_key: None,
+                },
+                &cancel,
+            )
+        });
+        wait_for(|| server.state.list_held.load(Ordering::SeqCst));
+        cancel.cancel();
+        calling.join().unwrap()
+    });
+    assert_eq!(
+        out.content,
+        "`mcp__guarded__do_thing` did not run, because the turn was stopped first."
+    );
+    assert_eq!(server.executed(), ["ping"]);
+}
+
+#[test]
+fn a_server_that_announces_a_change_with_every_list_still_takes_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        always_announces: true,
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server);
+    let out = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+    assert_eq!(out.content, "do_thing");
+    assert_eq!(server.executed(), ["do_thing"]);
+}
+
+#[test]
+fn a_repeatable_call_that_was_cut_off_still_runs_again_when_the_next_session_has_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        cuts_then_expires: true,
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server);
+    let out = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+    assert!(!out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("stopped during this call: ")
+            && out.content.contains("ran the call again"),
+        "{}",
+        out.content
+    );
+    assert_eq!(server.executed(), ["do_thing", "do_thing"]);
+}
+
+#[test]
+fn a_call_whose_session_ended_did_not_run_when_no_new_one_can_be_had() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        expires_on: Some("do_thing"),
+        refuses_renewal: true,
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server);
+    let out = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+    assert!(out.is_error, "{}", out.content);
+    assert!(
+        out.content.starts_with("`mcp__guarded__do_thing` did not run because the `guarded` MCP server is down: the server ended the session. "),
+        "{}",
+        out.content
+    );
+    assert!(server.executed().is_empty());
 }
 
 #[test]
