@@ -212,7 +212,7 @@ fn wrote_to(sent: &[crate::Delivered], req: &TurnRequest) -> bool {
             || req
                 .reply_to
                 .as_ref()
-                .is_some_and(|to| d.is_to(&to.sense, &to.conversation_id))
+                .is_some_and(|to| d.answers(&to.sense, &to.conversation_id))
     })
 }
 

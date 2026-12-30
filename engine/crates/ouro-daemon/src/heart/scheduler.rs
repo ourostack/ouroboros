@@ -24,7 +24,6 @@ use crate::Delivered;
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
-use crate::hands::tools::session_chat;
 use crate::heart::copies::turn_of;
 use crate::heart::hand_off::{self, InTurn, Went};
 use crate::heart::monitors::OwnJobs;
@@ -43,6 +42,7 @@ use ouro_arc::{
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
 use ouro_core::redact::SecretRedactor;
+use ouro_core::session::session_chat;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, run_turn_observed,
@@ -1598,7 +1598,8 @@ impl BackgroundScheduler {
                 if threaded != d.thread_session.is_some() {
                     return false;
                 }
-                d.answers(sense, conv)
+                d.is_to(sense, conv)
+                    || (threaded && d.answers(sense, conv))
                     || address(&d.conversation_id)
                         .is_some_and(|now| d.sense == *sense && now == *conv)
             };

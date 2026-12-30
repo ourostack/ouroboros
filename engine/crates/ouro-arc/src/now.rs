@@ -92,9 +92,7 @@ pub struct Answer {
     pub reaction: Option<String>,
 }
 
-/// Transports where a reply in a thread stays in the chat's one session. Everywhere else a thread
-/// is its own session, `<transport>:<conversation>#<thread>`.
-pub const UNIFIED_THREAD_TRANSPORTS: &[&str] = &["imessage"];
+pub use ouro_core::session::{UNIFIED_THREAD_TRANSPORTS, split_thread};
 
 /// The session named on the board and in the conversation's history.
 pub fn chat_session(transport: &str, conversation: &str, thread: Option<&str>) -> String {
@@ -108,23 +106,6 @@ pub fn with_thread(transport: &str, mut chat: String, thread: Option<&str>) -> S
         chat.push_str(id);
     }
     chat
-}
-
-/// Reads the part after `<transport>:` in a session name. A thread can itself contain `#`,
-/// and a mail address can contain it before the `@`.
-pub fn split_thread<'a>(transport: &str, chat: &'a str) -> (&'a str, Option<&'a str>) {
-    if UNIFIED_THREAD_TRANSPORTS.contains(&transport) {
-        return (chat, None);
-    }
-    let start = if transport == "mail" {
-        chat.find('@').unwrap_or(0)
-    } else {
-        0
-    };
-    match chat[start..].find('#') {
-        Some(i) => (&chat[..start + i], Some(&chat[start + i + 1..])),
-        None => (chat, None),
-    }
 }
 
 /// Every moment in the span `?1` (session) `?2`-`?5` (since, until) `?6` (own); `?8` is

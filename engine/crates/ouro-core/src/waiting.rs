@@ -9,6 +9,7 @@
 //! ([`NOT_SENT`]), so an answer written there is sent rather than lost.
 
 use crate::exec::ToolCall;
+use crate::session::{send_target, split_thread};
 use serde::{Deserialize, Serialize};
 
 /// What the model is told when it ends with text in a chat it already wrote to with
@@ -93,15 +94,7 @@ impl Waiting {
         call.name == "send_message"
             && call.input["sense"].as_str().map(str::trim) == Some(self.sense.as_str())
             && call.input["conversation_id"].as_str().is_some_and(|id| {
-                // `send_message` also takes the session id, `<sense>:<conversation>`.
-                let id = id.trim_start();
-                let bare = id
-                    .strip_prefix(&self.sense)
-                    .and_then(|b| b.strip_prefix(':'));
-                match bare {
-                    Some(chat) if chat.contains('#') => chat == self.conversation_id,
-                    _ => bare.unwrap_or(id).trim_end() == self.conversation_id,
-                }
+                send_target(&self.sense, id) == split_thread(&self.sense, &self.conversation_id)
             })
     }
 
@@ -216,7 +209,14 @@ mod tests {
             ..ari()
         };
         assert!(topic.reaches_them(&send("a2a", "a2a:did:key:p#topic ")));
+        assert!(topic.reaches_them(&send("a2a", " a2a: did:key:p #topic ")));
         assert!(!topic.reaches_them(&send("a2a", "a2a:did:key:p#topic")));
+        let bare = Waiting {
+            conversation_id: "chat#topic".into(),
+            ..ari()
+        };
+        assert!(!bare.reaches_them(&send("teams", "chat#topic")));
+        assert!(bare.reaches_them(&send("teams", "teams: chat#topic")));
         assert!(!ari().reaches_them(&send("teams", "chat-2")));
         assert!(!ari().reaches_them(&send("telegram", "chat-1")));
         let mut shell = send("teams", "chat-1");

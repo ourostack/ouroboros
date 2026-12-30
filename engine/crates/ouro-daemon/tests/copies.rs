@@ -3543,25 +3543,33 @@ fn a_sense_without_threads_reports_the_main_chat_it_used() {
 
 #[test]
 fn a_thread_answer_that_falls_back_to_main_is_not_sent_twice() {
-    check_thread_fallback(false);
-    check_thread_fallback(true);
+    assert_eq!(thread_answer("teams:a:chat#topic", false), ["Ready."]);
+    assert_eq!(thread_answer("teams: a:chat#topic", true), ["Ready."]);
 }
 
-fn check_thread_fallback(streaming_edits: bool) {
+#[test]
+fn a_send_to_a_native_id_with_a_hash_does_not_answer_a_thread() {
+    let sent = thread_answer("a:chat#topic", false);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], "Ready.");
+    assert!(sent[1].contains("synthetic:"), "{sent:?}");
+}
+
+fn thread_answer(chat: &str, streaming_edits: bool) -> Vec<String> {
     let w = World::new();
     let friend = json!({"id":"pat", "name":"Pat", "trustLevel":"friend",
         "externalIds":[{"provider":"aad","externalId":"aad-pat"}]});
     std::fs::write(w.root("mini").join("friends/pat.json"), friend.to_string()).unwrap();
     let a = w.start("mini");
     let teams = w.teams_with_streaming(&a, false, streaming_edits);
-    let input = json!({"sense":"teams", "conversation_id":"teams:a:chat#topic", "text":"Ready."});
+    let input = json!({"sense":"teams", "conversation_id":chat, "text":"Ready."});
     *w.tool.lock().unwrap() = Some(("send_message", input));
     let mut question = w.in_teams();
     question.sender_external_id = "aad-pat".into();
     question.thread_id = Some("topic".into());
     assert!(teams.sense.send_inbound(&question).unwrap().accepted);
     assert!(a.host.wait_idle(Duration::from_secs(30)));
-    assert_eq!(*teams.sent.lock().unwrap(), ["Ready."]);
+    teams.sent.lock().unwrap().clone()
 }
 
 /// Said once for a kind of work, it holds for a card made later, and for a lesson or a limit about

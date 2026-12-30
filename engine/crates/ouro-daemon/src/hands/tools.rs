@@ -2859,21 +2859,6 @@ pub(crate) fn said_receipt(
     out.to_string()
 }
 
-/// The chat part of a session id, including its exact thread. Native chat ids are opaque.
-pub(crate) fn session_chat<'a>(sense: &str, id: &'a str) -> Option<&'a str> {
-    let chat = id
-        .trim_start()
-        .strip_prefix(sense)?
-        .strip_prefix(':')?
-        .trim_start();
-    let chat = if ouro_arc::split_thread(sense, chat).1.is_some() {
-        chat
-    } else {
-        chat.trim_end()
-    };
-    (!chat.is_empty()).then_some(chat)
-}
-
 pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
     let sense = input["sense"]
         .as_str()
@@ -2885,12 +2870,7 @@ pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
         .map(str::trim_start)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "`conversation_id` (non-empty string) is required".to_string())?;
-    // Only a session name gives `#` a meaning. A native chat id is opaque.
-    let (conversation_id, thread_id) = session_chat(sense, conversation_id)
-        .map_or((conversation_id, None), |chat| {
-            ouro_arc::split_thread(sense, chat)
-        });
-    let conversation_id = conversation_id.trim_end();
+    let (conversation_id, thread_id) = ouro_core::session::send_target(sense, conversation_id);
     if conversation_id.is_empty() || thread_id.is_some_and(|t| t.trim().is_empty()) {
         return Err("Use a session id from `peek_session` or the bare conversation id.".into());
     }

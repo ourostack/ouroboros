@@ -627,13 +627,15 @@ impl Delivered {
 
     /// An explicit fallback settles the request without putting the send in the thread's history.
     fn answers(&self, sense: &str, conversation_id: &str) -> bool {
-        self.is_to(sense, conversation_id)
-            || self.sense == sense
-                && self
-                    .thread_session
-                    .as_deref()
-                    .and_then(|session| session.split_once(':'))
-                    .is_some_and(|(_, chat)| chat == conversation_id)
+        if ouro_arc::split_thread(sense, conversation_id).1.is_none() {
+            return self.is_to(sense, conversation_id);
+        }
+        self.sense == sense
+            && self
+                .thread_session
+                .as_deref()
+                .and_then(|session| session.split_once(':'))
+                .is_some_and(|(_, chat)| chat == conversation_id)
     }
 
     fn to_json(&self) -> Value {
@@ -10163,6 +10165,14 @@ mod waiting_tests {
         let main = json!({"sense":"teams","conversation_id":"club","text":"Hi"});
         let sent = Delivered::from_receipt(&main, &replay).unwrap();
         assert!(!sent.answers("teams", "club#fares "));
+        let bare = json!({"sense":"teams","conversation_id":"club#fares","text":"Hi"});
+        let native = json!({"delivered":true,"sense":"teams","conversation_id":"club#fares",
+            "session":"teams:club#fares"});
+        assert!(
+            !Delivered::from_receipt(&bare, &native)
+                .unwrap()
+                .answers("teams", "club#fares")
+        );
     }
 
     #[test]
