@@ -709,26 +709,20 @@ mod tests {
         let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
         let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
         // Its helper moves to a group of its own, as under `timeout`, and closes all it was given.
-        let command = "/usr/bin/perl -e 'setpgrp(0, 0) or die; sleep 60' >/dev/null 2>&1 9>&- & \
+        let command = "/usr/bin/perl -e 'setpgrp(0, 0) or die; mkdir \"moved\"; sleep 60' >/dev/null 2>&1 9>&- & \
                        echo up; wait";
         let started = || {
             let spec = SandboxSpec::unsandboxed("owner");
             let id = jobs.start(&spec, command, dir.path(), "s").unwrap();
             let job = store.get_job(&id).unwrap().unwrap();
-            soon(|| {
-                let left = members(job.pid).unwrap();
-                #[allow(unsafe_code)]
-                // SAFETY: `getpgid` takes and returns plain integers.
-                let moved = |pid: &u32| unsafe { libc::getpgid(*pid as i32) } == *pid as i32;
-                left.iter().any(|pid| *pid != job.pid && moved(pid))
-            });
+            soon(|| std::fs::remove_dir(dir.path().join("moved")).is_ok());
             job
         };
         for name in ["-KILL", "-TERM", "-HUP"] {
             let job = started();
             signal(name, job.pid);
             soon(|| jobs.status(&job.job_id).unwrap().status == JobStatus::Dead);
-            assert_eq!(members(job.pid).unwrap(), [], "{name}");
+            assert!(members(job.pid).unwrap().is_empty(), "{name}");
         }
         let job = started();
         assert_eq!(jobs.kill(&job.job_id).unwrap().status, JobStatus::Killed);

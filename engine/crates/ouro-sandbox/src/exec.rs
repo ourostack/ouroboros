@@ -123,13 +123,10 @@ pub(crate) fn remove_container(c: &ContainerHandle) {
         .status();
 }
 
+#[cfg(unix)]
 pub(crate) fn start(command: &mut Command) -> std::io::Result<Child> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    command.spawn()
+    use std::os::unix::process::CommandExt;
+    command.process_group(0).spawn()
 }
 
 pub fn run(

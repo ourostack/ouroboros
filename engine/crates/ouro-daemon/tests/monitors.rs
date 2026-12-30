@@ -3264,7 +3264,8 @@ fn a_shell_lost_while_no_daemon_ran_never_makes_two_copies() {
             w.clock.advance(60 * 60 * 1_000);
         }
         assert_eq!(w.scheduler.tick().monitors_fired, [id.as_str()], "{case}");
-        let told = w.model.all().pop().unwrap();
+        // The heartbeat is due after an hour as well.
+        let told = w.model.all().join("\n");
         assert!(told.contains("no second copy was started"), "{told}");
         let starts = std::fs::read_to_string(w.root.join("starts")).unwrap();
         assert_eq!((starts.as_str(), left()), ("up\n", 1), "{case}");
