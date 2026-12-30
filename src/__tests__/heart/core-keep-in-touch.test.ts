@@ -377,6 +377,7 @@ describe("nobody is left on read (keep in touch)", () => {
       expect((await run()).outcome).toBe("settled")
 
       expect(lastSent(2)).toContain("held-call-not-run")
+      expect(lastSent(2)).toContain("your answer wasn't sent")
       expect(lastSent(2)).toContain("/tmp/priority.txt")
       expect(lastSent(2)).toContain("speak first: in the same batch")
       expect(work.map(({ name }) => name)).toEqual(["write_file"])
@@ -437,7 +438,6 @@ describe("nobody is left on read (keep in touch)", () => {
 
     it.each([
       ["the same change", call("write_1", "write_file", CHANGE), call("write_2", "write_file", { content: "-100", path: "/tmp/priority.txt" })],
-      ["a reworded lookup", call("search_1", "web_search", { query: "soup" }), call("search_2", "web_search", { query: "soup recipes" })],
       ["the same command", call("shell_1", "shell", { command: PUT }), call("shell_2", "shell", { command: PUT })],
     ])("goes out as before when the agent makes %s", async (_what, held, again) => {
       script(
@@ -455,6 +455,7 @@ describe("nobody is left on read (keep in touch)", () => {
     })
 
     it.each([
+      ["read another file", call("read_1", "read_file", { path: "/tmp/a" }), call("read_2", "read_file", { path: "/tmp/z" })],
       ["read the file it meant to change", call("write_1", "write_file", CHANGE), call("read_2", "read_file", { path: "/tmp/priority.txt" })],
       ["read the setting with the same tool", call("shell_1", "shell", { command: PUT }), call("shell_2", "shell", { command: "curl -s http://app.example.invalid/servers/1" })],
     ])("goes back when the agent only %s", async (_what, held, look) => {
@@ -551,11 +552,14 @@ describe("nobody is left on read (keep in touch)", () => {
 
       expect((await run()).outcome).toBe("observed")
 
-      expect(lastSent(3)).toContain("held-call-not-run")
+      expect(lastSent(3)).toContain("the turn isn't over yet")
       expect(nudges()).toBe(1)
     })
 
-    it("remembers a hold from before the turn paused for an approval", async () => {
+    it.each([
+      ["", []],
+      [", though a picture or a follow-up came between", [{ role: "user", content: "[image from a tool]" }]],
+    ])("remembers a hold from before the turn paused for an approval%s", async (_what, between) => {
       script([2_000, settle("settle_1", FALSE_DONE)], [2_000, settle("settle_2", "Only the second one is done.")])
       const callbacks = makeCallbacks()
 
@@ -563,6 +567,7 @@ describe("nobody is left on read (keep in touch)", () => {
         { role: "user", content: ASK },
         { role: "assistant", content: null, tool_calls: [{ id: "a", type: "function", function: { name: "write_file", arguments: JSON.stringify(CHANGE) } }] },
         { role: "tool", tool_call_id: "a", content: "not run: held: they've had nothing from you for 20s (code: speak-first)" },
+        ...between,
         { role: "assistant", content: null, tool_calls: [{ id: "b", type: "function", function: { name: "shell", arguments: JSON.stringify({ command: PUT }) } }] },
         { role: "tool", tool_call_id: "b", content: "ok" },
       ], callbacks, "bluebubbles", undefined, { execTool: vi.fn(), toolContext: { signin: async () => undefined } })
@@ -572,18 +577,53 @@ describe("nobody is left on read (keep in touch)", () => {
       expect(answered(callbacks)).not.toContain(FALSE_DONE)
     })
 
-    it("never sends the untrue draft in place of a later answer", async () => {
-      script(
-        [20_000, [call("write_1", "write_file", CHANGE)]],
-        [2_000, settle("settle_2", FALSE_DONE)],
-        [2_000, settle("settle_3", "It isn't changed yet. The notes are in markdown if you want them.")],
-      )
-      const { callbacks, run } = harness({ context: {} })
+    it.each([
+      ["an empty reply", ""],
+      ["a reply that is only thinking", "<think>I've already done that.</think>"],
+    ])("asks once before %s ends the turn", async (_what, reply) => {
+      let changed = false
+      let step = 0
+      mockCreate.mockImplementation((request: any) => {
+        advance(step === 0 ? 20_000 : 2_000)
+        step += 1
+        if (step === 1) return batch(call("write_1", "write_file", CHANGE))
+        if (step === 2) return batch(call("speak_2", "speak", { message: FALSE_DONE }))
+        if (changed) return batch(call("settle_9", "settle", { answer: TRUE_DONE, intent: "complete" }))
+        if (JSON.stringify(request.messages.at(-1)).includes("held-call-not-run")) {
+          changed = true
+          return batch(call("write_3", "write_file", CHANGE))
+        }
+        return makeStream([makeChunk(reply)])
+      })
+      const { work, run } = harness({ toolMs: 1_000 })
 
       await run()
 
+      expect(nudges()).toBe(1)
+      expect(work.map(({ name }) => name)).toEqual(["write_file"])
+    })
+
+    it("names the held calls when it asks for the last report, which then goes out", async () => {
+      let asked = ""
+      let step = 0
+      mockCreate.mockImplementation((request: any) => {
+        advance(step === 0 ? 20_000 : 500)
+        step += 1
+        const last = JSON.stringify(request.messages.at(-1))
+        if (step === 1) return batch(call("write_1", "write_file", CHANGE))
+        if (step === 2) return batch(call("speak_2", "speak", { message: ACK }))
+        if (last.includes("step budget") && last.includes("never ran")) {
+          asked = last
+          return batch(call("settle_9", "settle", { answer: "It isn't changed yet.", intent: "complete" }))
+        }
+        return batch(call(`shell_${step}`, "not_a_tool", {}))
+      })
+      const { callbacks, run } = harness({ toolMs: 100 })
+
+      expect((await run()).outcome).toBe("settled")
+
+      expect(asked).toContain("/tmp/priority.txt")
       expect(answered(callbacks)).toContain("It isn't changed yet.")
-      expect(answered(callbacks)).not.toContain(FALSE_DONE)
     })
   })
 })

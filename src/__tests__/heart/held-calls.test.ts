@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest"
-import { heldCallsNotRun, heldCallsReminder, neverRan } from "../../heart/held-calls"
+import { heldCallsNotRun, heldCallsReminder, neverRan, turnBegan } from "../../heart/held-calls"
 
 const HELD = neverRan("held: they've had nothing from you for 20s (code: speak-first)")
-const isLookup = (name: string): boolean => name === "read_file"
 
 /** One batch and its answers. Call ids repeat between batches, as some models send them. */
 function batch(...calls: Array<[name: string, args: string, result: string]>): any[] {
@@ -11,7 +10,7 @@ function batch(...calls: Array<[name: string, args: string, result: string]>): a
     ...calls.map(([, , result], index) => ({ role: "tool", tool_call_id: `call_${index}`, content: result })),
   ]
 }
-const names = (messages: any[]) => heldCallsNotRun(messages, isLookup).map((entry) => entry.shown)
+const names = (messages: any[]) => heldCallsNotRun(messages).map((entry) => entry.shown)
 
 describe("held calls that never ran", () => {
   it("counts a change made again only with the same arguments, whatever their order or version", () => {
@@ -21,9 +20,9 @@ describe("held calls that never ran", () => {
     expect(names([...held, ...batch(["set_priority", '{"news":3,"tv":1}', "ok"])])).toHaveLength(1)
   })
 
-  it("lets each reworded lookup account for one held lookup", () => {
+  it("keeps each held call on its own: making one again, or another like it, leaves the rest", () => {
     const held = batch(["read_file", '{"path":"a"}', HELD], ["read_file", '{"path":"b"}', HELD])
-    expect(names([...held, ...batch(["read_file", '{"path":"c"}', "text"])])).toEqual(['read_file {"path":"b"}'])
+    expect(names([...held, ...batch(["read_file", '{"path":"c"}', "text"])])).toHaveLength(2)
     expect(names([...held, ...batch(["read_file", '{"path":"b"}', "text"])])).toEqual(['read_file {"path":"a"}'])
   })
 
@@ -49,12 +48,25 @@ describe("held calls that never ran", () => {
     const long = JSON.stringify({ text: "x".repeat(400) })
     const messages = [...batch(["send_message", long, HELD]), ...batch(["send_message", '{"text":"hi"}', "sent"])]
     const asked = new WeakSet<object>()
-    const reminder = heldCallsReminder(heldCallsNotRun(messages, isLookup), asked)!
+    const reminder = heldCallsReminder(heldCallsNotRun(messages), asked)!
     expect(reminder).toContain("x…")
     expect(reminder).not.toContain(long)
     expect(reminder).toContain('since then you ran: send_message {"text":"hi"}')
-    expect(heldCallsReminder(heldCallsNotRun(messages, isLookup), asked)).toBeNull()
+    expect(heldCallsReminder(heldCallsNotRun(messages), asked)).toBeNull()
     messages.push(...batch(["send_message", long, HELD]))
-    expect(heldCallsReminder(heldCallsNotRun(messages, isLookup), asked)).not.toBeNull()
+    expect(heldCallsReminder(heldCallsNotRun(messages), asked)).not.toBeNull()
+  })
+
+  it("finds where the turn began, through anything that came in the middle of it", () => {
+    const earlier: any[] = [{ role: "user", content: "earlier" }, ...batch(["set_priority", '{"tv":0}', HELD]), ...batch(["settle", '{"answer":"hi"}', "(delivered)"])]
+    const start: any[] = [...earlier, { role: "user", content: "now" }]
+    expect(turnBegan(start)).toBe(start.length)
+    expect(turnBegan([])).toBe(0)
+    const paused = [...start, ...batch(["set_priority", '{"tv":1}', HELD]), { role: "user", content: "and this" }, ...batch(["shell", "{}", "ok"])] as any[]
+    expect(turnBegan(paused)).toBe(earlier.length - 1)
+    expect(names(paused.slice(turnBegan(paused)))).toEqual(['set_priority {"tv":1}'])
+    const spoken: any[] = [{ role: "assistant", content: "hi" }, ...batch(["shell", "{}", "ok"])]
+    expect(turnBegan(spoken)).toBe(1)
+    expect(turnBegan(batch(["shell", "{}", "ok"]))).toBe(0)
   })
 })
