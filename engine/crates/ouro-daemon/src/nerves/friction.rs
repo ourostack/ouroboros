@@ -80,11 +80,20 @@ fn is_open(entry: &Value) -> bool {
 
 // Renaming a file protects readers, not two writers that read the same occurrence or offer.
 // The lock belongs to this bundle on this machine, not to its synced desk.
-fn writer(root: &Path) -> Result<File, String> {
+pub(crate) struct FrictionLock(File);
+
+impl Drop for FrictionLock {
+    fn drop(&mut self) {
+        // A fork can retain a copy of the description after this scope ends.
+        let _ = self.0.unlock();
+    }
+}
+
+fn writer(root: &Path) -> Result<FrictionLock, String> {
     lock(root, "friction.lock")
 }
 
-fn lock(root: &Path, name: &str) -> Result<File, String> {
+fn lock(root: &Path, name: &str) -> Result<FrictionLock, String> {
     let state = root.join("state");
     let lock = std::fs::create_dir_all(&state)
         .and_then(|()| {
@@ -97,7 +106,7 @@ fn lock(root: &Path, name: &str) -> Result<File, String> {
         .map_err(|e| format!("cannot open the friction queue lock: {e}"))?;
     lock.lock()
         .map_err(|e| format!("cannot lock the friction queue: {e}"))?;
-    Ok(lock)
+    Ok(FrictionLock(lock))
 }
 
 fn write_entry(dir: &Path, file_name: &str, entry: &Value) -> Result<(), String> {
@@ -330,7 +339,10 @@ fn open_offer(root: &Path, recorded: &Value) -> Result<(String, Value), String> 
 
 /// Two sessions can report the same problem with different public titles. Wait only for
 /// this offer's filer, then read its link again before deciding whether to post.
-pub(crate) fn filing(root: &Path, recorded: &Value) -> Result<(File, Option<String>), String> {
+pub(crate) fn filing(
+    root: &Path,
+    recorded: &Value,
+) -> Result<(FrictionLock, Option<String>), String> {
     let id = recorded["offer"].as_str().ok_or("missing offer")?;
     let filer = lock(root, &format!("friction-issue-{id}.lock"))?;
     let (_, entry) = open_offer(root, recorded)?;
@@ -541,6 +553,98 @@ impl Backlog {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    fn observer(root: &Path, name: &str) -> File {
+        File::options()
+            .write(true)
+            .open(root.join("state").join(name))
+            .unwrap()
+    }
+
+    fn assert_excluded(file: &File) {
+        assert!(matches!(
+            file.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    #[test]
+    fn writer_lock_releases_with_a_copied_file_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = writer(dir.path()).unwrap();
+        let copy = owner.0.try_clone().unwrap();
+        let next = observer(dir.path(), "friction.lock");
+        assert_excluded(&next);
+        let refused = observer(dir.path(), "friction.lock");
+        assert_excluded(&refused);
+        drop(refused);
+        assert_excluded(&next);
+        let independent = tempfile::tempdir().unwrap();
+        let other = writer(independent.path()).unwrap();
+        drop(other);
+        drop(owner);
+        next.try_lock().unwrap();
+        drop(copy);
+        let contender = observer(dir.path(), "friction.lock");
+        assert_excluded(&contender);
+        next.unlock().unwrap();
+        // Only call the blocking acquisition after a nonblocking observer proved release.
+        let successor = writer(dir.path()).unwrap();
+        assert_excluded(&contender);
+        drop(successor);
+        contender.try_lock().unwrap();
+        contender.unlock().unwrap();
+    }
+
+    #[test]
+    fn filing_lock_releases_with_a_copied_file_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        write_raw(
+            dir.path(),
+            "one.json",
+            r#"{"status":"open","offer":{"id":"1111111111111111","issue_url":"synthetic-link"}}"#,
+        );
+        write_raw(
+            dir.path(),
+            "two.json",
+            r#"{"status":"open","offer":{"id":"2222222222222222"}}"#,
+        );
+        let recorded = json!({"fingerprint":"one","offer":"1111111111111111"});
+        let (owner, link) = filing(dir.path(), &recorded).unwrap();
+        assert_eq!(link.as_deref(), Some("synthetic-link"));
+        let copy = owner.0.try_clone().unwrap();
+        let next = observer(dir.path(), "friction-issue-1111111111111111.lock");
+        assert_excluded(&next);
+        let other = filing(
+            dir.path(),
+            &json!({"fingerprint":"two","offer":"2222222222222222"}),
+        )
+        .unwrap();
+        let queue_writer = writer(dir.path()).unwrap();
+        drop(queue_writer);
+        drop(other);
+        drop(owner);
+        next.try_lock().unwrap();
+        drop(copy);
+        let contender = observer(dir.path(), "friction-issue-1111111111111111.lock");
+        assert_excluded(&contender);
+        next.unlock().unwrap();
+        let (successor, _) = filing(dir.path(), &recorded).unwrap();
+        assert_excluded(&contender);
+        drop(successor);
+        contender.try_lock().unwrap();
+        contender.unlock().unwrap();
+
+        assert!(
+            filing(
+                dir.path(),
+                &json!({"fingerprint":"missing","offer":"1111111111111111"})
+            )
+            .is_err()
+        );
+        contender.try_lock().unwrap();
+        contender.unlock().unwrap();
+    }
 
     fn report(component: &str, severity: &str, symptom: &str) -> Report {
         Report {
