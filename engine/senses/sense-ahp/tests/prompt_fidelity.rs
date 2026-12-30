@@ -739,6 +739,55 @@ fn repeated_video_is_heard_again_when_the_preview_tool_arrives() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn repeated_photo_waiting_twice_follows_each_message_once() {
+    static READY: AtomicBool = AtomicBool::new(false);
+    let runner = Arc::new(core_runner(echo_model(), Arc::new(NoTools)));
+    let rig = Rig::start_in(tempfile::tempdir().unwrap(), runner, |media| {
+        media.set_up_retry = Duration::from_millis(10);
+        media.get_ffmpeg = Some(|| Err("offline".into()));
+        media.ffmpeg = || {
+            if !READY.load(Ordering::SeqCst) {
+                return Err("offline".into());
+            }
+            Ok(ouro_sense_host::preview::Ffmpeg {
+                ffmpeg: PathBuf::new(),
+                ffprobe: PathBuf::new(),
+                timeout: T,
+            })
+        };
+    });
+    let mut app = Ws::client(rig.addr());
+    let photo = inline_file("photo.heic", "image/heic", b"\0\0\0\x18ftypheic\0\0\0\0");
+    for (seq, id) in [(1, "p1"), (2, "p2")] {
+        let reply = send_file(&rig, &mut app, seq, id, photo.clone());
+        assert!(
+            reply.contains("[image:") && reply.contains("will follow"),
+            "{reply}"
+        );
+    }
+    let first = rig.journaled("p1").unwrap();
+    assert_eq!(first.attachments, rig.journaled("p2").unwrap().attachments);
+    assert!(
+        rig.sense
+            .as_ref()
+            .unwrap()
+            .client()
+            .send_inbound(&first)
+            .unwrap()
+            .duplicate
+    );
+    let pending = follow_ups(&rig);
+    READY.store(true, Ordering::SeqCst);
+    for _ in &pending {
+        app.action("chat/turnComplete");
+    }
+    assert_eq!(pending, [json!({"item": "p1"}), json!({"item": "p2"})]);
+    assert!(rig.host.wait_idle(T));
+    rig.shutdown();
+}
+
+#[test]
 fn repeated_voice_note_waiting_twice_follows_each_message_once_even_on_redelivery() {
     let ear = Arc::new(Ear::default());
     let rig = voice_rig(tempfile::tempdir().unwrap(), &ear);

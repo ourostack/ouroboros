@@ -184,6 +184,12 @@ The first two also give `provider`, `why`, `for_ms` and `last_ms_ago`. Reading t
 
 `data.detached_turns` lists the turns whose client has gone. Each has a `state`: `running`, `queued` behind the turn that has its session (`waits_for_session`), or `waiting` to start. The last two give `waiting_ms` in place of `running_ms`. `since_progress_ms` is there only once a turn has made a model step.
 
+### iPhone photos on Linux
+
+With a sense enabled, the daemon looks for `ffmpeg` and `ffprobe` 7.1 or later together on its search path. On x86-64 and ARM64 Linux with glibc, if either program is missing or too old, it uses `curl`, `tar` and `xz` to get a [pinned FFmpeg build](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45) under `~/.ouro-cli/tools`. It checks the archive's SHA-256 and runs both programs before using them. The system installation stays in place and can still open videos.
+
+If a photo arrives during setup, its message goes ahead and the photo follows when the decoder is ready. `ouro-v2 doctor` shows progress or the last error under `tools`. It uses the daemon's last check when available, since a shell can have different programs on its `PATH`. The running daemon retries every minute. On other Linux targets, put both programs together on the daemon's `PATH`.
+
 ### Updates at a lull
 
 `ouro update` updates `ouro` and then runs `ouro-v2 update`, so both are current without waiting for a lull; `ouro update --check` changes nothing.

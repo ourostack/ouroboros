@@ -1151,6 +1151,19 @@ class HelperTests(unittest.TestCase):
         for gone in ("HTTPS_PROXY", "http_proxy", "OURO_AGENT", "GITHUB_TOKEN", "XDG_CONFIG_HOME"):
             self.assertNotIn(gone, env)
 
+    def test_the_world_has_a_photo_pair_without_downloading_it(self) -> None:
+        with li.World("R", li.Context(Path("."))) as world:
+            for tool in ("ffmpeg", "ffprobe"):
+                program = world.home / ".local/bin" / tool
+                version = subprocess.check_output([program, "-version"], env=world.env, text=True)
+                self.assertRegex(version, rf"^{tool} version 7\.1\b")
+                self.assertEqual(subprocess.check_output([program, "input"], env=world.env), b"")
+        with li.World("photo", li.Context(Path(".")), stub_ffmpeg=False) as world:
+            tools = world.home / ".local/bin"
+            self.assertTrue((tools / "whisper-cli").is_file())
+            for tool in ("ffmpeg", "ffprobe"):
+                self.assertFalse((tools / tool).exists())
+
     def test_temp_roots_fit_a_unix_socket_path(self) -> None:
         with li.World("t", li.Context(Path("."))) as world:
             sock = world.state / "sense.sock"
