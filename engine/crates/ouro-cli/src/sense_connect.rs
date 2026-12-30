@@ -254,16 +254,16 @@ fn on_this<T>(
             false => restart_cli::start_again(bundle, ready.busy),
         },
         copies: &|| copies::report(bundle, daemon.clock().now_ms()),
-        claim: &|sense, only_recorded| match Place::of(bundle) {
-            Some(place) if !only_recorded || copies::recorded(&place, sense)? => {
-                copies::claim(&place, sense, daemon.clock().now_ms()).map(Some)
-            }
-            _ => Ok(None),
+        claim: &|sense| {
+            let place = Place::of(bundle);
+            let claim = |place| copies::claim(&place, sense, daemon.clock().now_ms());
+            place.map(claim).transpose()
         },
         give_back: &|claimed| {
             Place::of(bundle).map_or(Ok(()), |place| copies::give_back(&place, claimed))
         },
         theirs: &RefCell::default(),
+        unrecorded: &RefCell::default(),
         senses: &|| {
             let (_, client) = live_client_for(bundle).ok_or("the daemon does not answer")?;
             client.senses()
@@ -277,12 +277,10 @@ fn on_this<T>(
         hears_limit: HEARS,
         holds: HOLDS,
         bringing: None,
+        brought: false,
     };
     what(&here)
 }
-
-/// Claims a sense's channel, or only one that has a record already when told so.
-type Claims<'a> = &'a dyn Fn(&str, bool) -> Result<Option<Claim>, String>;
 
 struct Connect<'a> {
     channel: &'a Channel,
@@ -310,11 +308,13 @@ struct Connect<'a> {
     /// What the agent's copies on other machines last said, as [`copies::report`] gives it.
     copies: &'a dyn Fn() -> Value,
     /// Makes this computer the one that has a sense's channel ([`copies::claim`]); `None` without
-    /// other computers to ask, or without a record when only one that has one is to be claimed.
-    claim: Claims<'a>,
+    /// other computers to ask.
+    claim: &'a dyn Fn(&str) -> Result<Option<Claim>, String>,
     give_back: &'a dyn Fn(&Claimed) -> Result<(), String>,
     /// The computer that took the channel just before this one tried to.
     theirs: &'a RefCell<Option<String>>,
+    /// Why a channel that works here has no record that it is this computer's.
+    unrecorded: &'a RefCell<Option<String>>,
     senses: &'a dyn Fn() -> Result<Value, String>,
     pause: Duration,
     /// Whether the daemon has read lately what its copies on other machines are doing.
@@ -324,6 +324,8 @@ struct Connect<'a> {
     holds: Duration,
     /// Set while [`bring`] sets up several channels: what the one restart they share needs.
     bringing: Option<&'a RefCell<Option<Ready>>>,
+    /// [`bring`] asked for this, even where `bringing` was cleared.
+    brought: bool,
 }
 
 /// What holds once nothing stands in the way of setting a channel up.
@@ -1282,17 +1284,19 @@ impl Connect<'_> {
     }
 
     /// Makes this computer the one that has the channel. One whose address picks the computer may
-    /// be set up on several, until it was brought to one.
+    /// be set up on several, so it is only claimed when it is brought.
     fn claimed(&self, ready: &Ready) -> Result<Option<Claimed>, String> {
-        if self.channel.id == AGENTS.id {
+        if self.channel.id == AGENTS.id || (self.channel.one_address && !self.brought) {
             return Ok(None);
         }
-        let only_recorded = self.channel.one_address && self.bringing.is_none();
         let name = self.channel.name;
-        match (self.claim)(self.channel.id, only_recorded) {
+        match (self.claim)(self.channel.id) {
             Ok(None) => Ok(None),
             // It works here already, so a remote out of reach is no reason to leave it as it was.
-            Err(_) if ready.bound => Ok(None),
+            Err(e) if ready.bound => {
+                self.unrecorded.replace(Some(e));
+                Ok(None)
+            }
             Ok(Some(Claim::Ours(claimed))) => Ok(Some(claimed)),
             Ok(Some(Claim::Theirs(machine))) => {
                 let problem = format!("{machine} has just taken {name}, so it stays there");
@@ -1424,7 +1428,15 @@ impl Connect<'_> {
         reply(self.refusal(stop), String::new())
     }
 
-    fn outcome(&self, state: OutcomeState, data: Value, text: String) -> ExecResult {
+    fn outcome(&self, state: OutcomeState, mut data: Value, mut text: String) -> ExecResult {
+        if let Some(why) = self.unrecorded.take() {
+            let warning = format!(
+                "The agent's other computers couldn't be told that {} is here, so one that has it too may answer the same person: {why}. Once this computer can read and push to the bundle's git remote, run this again.",
+                self.channel.name
+            );
+            text = format!("{text} {warning}");
+            data["warning"] = json!(warning);
+        }
         let mut out = OutcomeBuilder::done("senses", &text);
         out.target = Some(AxRef {
             kind: "agent".into(),
@@ -1917,14 +1929,14 @@ mod tests {
                 hears: &|| self.hears,
                 hears_limit: Duration::from_millis(5),
                 copies: &|| self.copies.clone(),
-                claim: &|sense, only_recorded| match &self.place {
-                    Some(place) if !only_recorded || copies::recorded(place, sense)? => {
-                        copies::claim(place, sense, 1_800_000_000_000).map(Some)
-                    }
-                    _ => Ok(None),
+                claim: &|sense| {
+                    let place = self.place.as_ref();
+                    let claim = |place| copies::claim(place, sense, 1_800_000_000_000);
+                    place.map(claim).transpose()
                 },
                 give_back: &|claimed| copies::give_back(self.place.as_ref().unwrap(), claimed),
                 theirs: &RefCell::default(),
+                unrecorded: &RefCell::default(),
                 senses: &|| {
                     let mut says = self.says.borrow_mut();
                     let mut now = if says.len() > 1 {
@@ -1939,6 +1951,7 @@ mod tests {
                 limit: Duration::from_millis(60),
                 holds: Duration::from_millis(5),
                 bringing: None,
+                brought: false,
             };
             let out = how(&here).unwrap_or_else(|stop| here.failed(stop));
             let ExecResult::Outcome { outcome, .. } = out else {

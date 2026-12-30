@@ -9,9 +9,9 @@
 //! A copy that was away long enough for another to have taken its channels turns them away until it
 //! has read the records again. One that ran all through an outage carries on.
 //!
-//! Teams and Voice deliver to one address, so several computers may run them on purpose: they get a
-//! record only once they are brought, and one that was away keeps them unless it knows of one. A2A
-//! never moves.
+//! Teams and Voice deliver to one address, which picks the computer, so several may run them on
+//! purpose and none is turned away: their record only settles which of two that bring one at once
+//! gets it, and says where it went. A2A never moves.
 
 use super::{Copies, MINUTE, Note, Place, SILENT, lock, read_notes};
 use ouro_sense_host::host::Refusal;
@@ -54,6 +54,14 @@ impl Owner {
             name => name.into(),
         }
     }
+}
+
+/// The senses whose record names `machine`.
+pub(super) fn of<'a>(owners: &'a Owners, machine: &str) -> Vec<&'a str> {
+    let its = owners.iter().filter(|(_, owner)| owner.machine == machine);
+    let mut its: Vec<&str> = its.map(|(sense, _)| sense.as_str()).collect();
+    its.sort_unstable();
+    its
 }
 
 /// What became of a claim.
@@ -104,13 +112,6 @@ fn fetch(place: &Place) -> Result<(), String> {
     let refs = format!("+{CHANNELS}*:{CLAIMING}*");
     let args = ["fetch", "-q", "--prune", "--no-tags", "--no-filter"];
     git(place, &[&args[..], &[&place.remote, &refs]].concat(), None).map(drop)
-}
-
-/// Whether `sense` has a record, whichever computer it names.
-pub fn recorded(place: &Place, sense: &str) -> Result<bool, String> {
-    place.open()?;
-    fetch(place)?;
-    Ok(record(place, sense)?.is_some())
 }
 
 /// Takes the channel `sense` for this computer, unless another took it lately. The caller has
@@ -186,7 +187,7 @@ fn replace(place: &Place, sense: &str, old: &str, new: &str) -> Result<(), Strin
 }
 
 /// The records as this computer last read them.
-fn owners(place: &Place) -> Option<Owners> {
+pub(super) fn owners(place: &Place) -> Option<Owners> {
     let format = "--format=%(refname) %(contents:subject)";
     let said = git(place, &["for-each-ref", format, CHANNELS], None).ok()?;
     let one = |line: &str| {
@@ -299,6 +300,9 @@ impl Copies {
     }
 
     pub(super) fn refusal(&self, sense: &str) -> Option<Refusal> {
+        if !COLLECTED.contains(&sense) {
+            return None;
+        }
         let now = self.clock.now_ms();
         let state = lock(&self.state);
         let channels = &state.channels;
@@ -307,8 +311,6 @@ impl Copies {
         {
             return Some(Refusal::Has(owner.name()));
         }
-        // One with a record was brought here, so it can be brought elsewhere.
-        let moves = COLLECTED.contains(&sense) || channels.owners.contains_key(sense);
-        (moves && (channels.unsure || channels.up.was_away(now))).then_some(Refusal::Unsure)
+        (channels.unsure || channels.up.was_away(now)).then_some(Refusal::Unsure)
     }
 }

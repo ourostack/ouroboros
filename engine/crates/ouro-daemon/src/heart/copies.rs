@@ -56,7 +56,7 @@ pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) mod cancels;
 mod channels;
-pub use channels::{Claim, Claimed, claim, give_back, recorded};
+pub use channels::{Claim, Claimed, claim, give_back};
 pub(crate) mod loss;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
@@ -2118,6 +2118,7 @@ pub fn report_at(place: &Place, now: u64) -> Value {
     unread.retain(|(m, at)| *m != place.machine && now.saturating_sub(*at) < FORGOTTEN);
     notes.retain(|n| n.machine == place.machine || now.saturating_sub(n.at_ms) < FORGOTTEN);
     let ago = |at: u64| now.saturating_sub(at) / 1000;
+    let owners = channels::owners(place).unwrap_or_default();
     let mut copies: Vec<Value> = notes
         .iter()
         .map(|n| {
@@ -2139,6 +2140,7 @@ pub fn report_at(place: &Place, now: u64) -> Value {
                 "seen_s_ago": ago(n.at_ms),
                 "acted_s_ago": n.acted_ms.map(ago),
                 "senses": n.senses,
+                "channels": channels::of(&owners, &n.machine),
                 "answers": n.answers,
                 "given_up": n.given_up.iter().map(|g| {
                     json!({"what": g.what, "due": format_iso8601_utc(g.due_ms)})

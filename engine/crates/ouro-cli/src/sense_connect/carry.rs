@@ -238,6 +238,7 @@ pub(super) fn bring_to(
             what(&Connect {
                 asked: String::new(),
                 bringing: Some(&later),
+                brought: true,
                 ..*here
             });
         });

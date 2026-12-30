@@ -7260,30 +7260,55 @@ fn an_outage_or_a_quick_restart_leaves_a_computer_its_channel() {
     assert!(a.takes_in(&w.message("two")));
 }
 
-/// Teams may be on several computers on purpose, until it was brought to one.
+/// Its address picks the computer, so another may stand by, and one that was away has lost nothing.
 #[test]
-fn a_channel_with_one_address_is_turned_away_only_once_it_was_brought() {
+fn a_channel_with_one_address_is_never_turned_away() {
     let w = World::new();
     let a = w.start("mini");
     w.pass(3 * MINUTE, &[&a]);
-    drop(a);
-    w.clock.advance(25 * MINUTE);
-    let a = w.start("mini");
-    assert_eq!(a.host.refuses("teams"), None);
     // Its name comes from the record, for one that never wrote a note.
     let mut place = w.place("studio", "id-of-studio", "host-studio");
     place.name = "Ari's  studio".into();
-    let brought = claim(&place, "teams", w.clock.now_ms()).unwrap();
-    assert!(matches!(brought, Claim::Ours(_)));
+    for sense in ["teams", "imessage"] {
+        let brought = claim(&place, sense, w.clock.now_ms()).unwrap();
+        assert!(matches!(brought, Claim::Ours(_)));
+    }
     w.pass(MINUTE, &[&a]);
     let studio = "Ari's studio".to_string();
-    assert_eq!(a.host.refuses("teams"), Some(Refusal::Has(studio.clone())));
-    assert_eq!(a.host.refuses("a2a"), None);
+    assert_eq!(a.refusal(), Some(Refusal::Has(studio.clone())));
+    assert_eq!(a.host.refuses("teams"), None);
     let lost = w.claims("mini", "teams");
     assert!(
         matches!(&lost, Claim::Theirs(name) if *name == studio),
         "{lost:?}"
     );
+    drop(a);
+    w.cut_off();
+    w.clock.advance(25 * MINUTE);
+    let a = w.start("mini");
+    assert_eq!(a.host.refuses("teams"), None);
+}
+
+/// Both had it before there were records, and it was set up again on one.
+#[test]
+fn of_two_computers_that_both_have_a_channel_the_one_that_claims_it_keeps_it() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!((a.refusal(), b.refusal()), (None, None));
+    w.takes("mini");
+    w.pass(MINUTE, &[&a, &b]);
+    assert_eq!(b.refusal(), Some(Refusal::Has("mini".into())));
+    let copies = report_at(
+        &w.place("studio", "studio", "host-studio"),
+        w.clock.now_ms(),
+    );
+    let copies = copies.as_array().unwrap();
+    let mini = copies.iter().find(|c| c["machine"] == "mini").unwrap();
+    assert_eq!(mini["channels"], json!(["imessage"]));
+    let message = w.message("one");
+    assert!(a.takes_in(&message));
+    assert!(!b.takes_in(&message));
 }
 
 #[test]

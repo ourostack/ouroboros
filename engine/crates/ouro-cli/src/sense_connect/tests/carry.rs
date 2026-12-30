@@ -189,6 +189,12 @@ fn a_phone_line_another_computer_takes_at_the_same_moment_stays_there() {
     let mut new = Phones::new(vec![number(1, json!({"voice_url": ANSWER}))]);
     new.mac = new.mac.alone();
     loses(&mut new.mac, &VOICE, &[old.mac.record(&VOICE)]);
+
+    // So does one that still has the line's job from before.
+    let mut back = Phones::new(vec![number(1, json!({}))]);
+    assert_eq!(back.connect(&both(), &line(&listen)).0, "done");
+    back.mac = back.mac.alone();
+    loses(&mut back.mac, &VOICE, &[old.mac.record(&VOICE)]);
 }
 
 #[test]
@@ -200,6 +206,25 @@ fn a_channel_from_before_there_were_records_gets_one_when_it_is_set_up_again() {
     assert_eq!(mac.connect(TOKEN).0, "done");
     let other = copies::claim(&place("Other"), "telegram", 1_800_000_000_000).unwrap();
     assert!(matches!(other, Claim::Theirs(_)), "{other:?}");
+
+    // It works on without its remote, and says that the others weren't told.
+    let remote = mac.bundle().with_extension("remote");
+    std::fs::rename(&remote, remote.with_extension("away")).unwrap();
+    let (state, said) = mac.connect(TOKEN);
+    assert_eq!(state, "done", "{said}");
+    assert!(said.contains("couldn't be told"), "{said}");
+}
+
+/// Its address picks the computer, so it may be set up on several and needs no remote.
+#[test]
+fn a_phone_line_set_up_by_hand_asks_no_other_computer() {
+    let mut phones = Phones::new(vec![number(1, json!({}))]);
+    let place = sharing(&phones.mac);
+    let remote = phones.mac.bundle().with_extension("remote");
+    std::fs::rename(&remote, remote.with_extension("away")).unwrap();
+    phones.mac.place = Some(place("New"));
+    let (state, said) = phones.connect(&both(), &line(&free()));
+    assert_eq!(state, "done", "{said}");
 }
 
 #[test]

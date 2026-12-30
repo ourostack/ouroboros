@@ -190,6 +190,15 @@ pub fn copy_with(copies: &Value, id: &str) -> Option<(String, bool)> {
     Some((found["name"].as_str()?.into(), found["alive"] == true))
 }
 
+/// The copy on another machine that the record of channel `id` names. By its machine's id, since
+/// a name can change or be on two.
+fn owner_of<'a>(copies: &'a Value, id: &str) -> Option<&'a Value> {
+    copies.as_array()?.iter().find(|c| {
+        let channels = c["channels"].as_array();
+        c["here"] == false && channels.is_some_and(|all| all.iter().any(|s| s == id))
+    })
+}
+
 /// [`check_senses`] on its parts. `copies` reads the agent's copies, when a sense isn't here.
 pub fn check(
     bundle: &Bundle,
@@ -216,7 +225,19 @@ pub fn check(
                 live["paused"] != true && entry["connected"] != true
             });
             if !off_here {
-                return found;
+                // Several machines may run these, and their address picks one.
+                let one_address = live.is_some() && ["teams", "voice"].contains(&id.as_str());
+                let brought = one_address.then(|| owner_of(&copies, id)).flatten();
+                return match brought.and_then(|c| c["name"].as_str()) {
+                    None => found,
+                    Some(machine) => SenseVerdict {
+                        says: format!(
+                            "{}; it was last brought to {machine}, and only the machine its address leads to gets what people send",
+                            found.says
+                        ),
+                        ..found
+                    },
+                };
             }
             let entry = live.and_then(|live| live_entry(live, id));
             let entry = entry.unwrap_or(&Value::Null);
@@ -225,10 +246,13 @@ pub fn check(
                 && !running.as_ref().is_some_and(|(_, alive)| *alive)
             {
                 let word = agent_word(bundle.root());
-                let heard = copies.as_array().into_iter().flatten();
-                let heard = heard
-                    .filter(|c| c["here"] == false && c["name"] == machine)
-                    .any(|c| c["alive"] == true || c["stopped"] == true);
+                let owner = owner_of(&copies, id);
+                let machine = owner.and_then(|c| c["name"].as_str()).unwrap_or(machine);
+                // One that said it stopped may be back by now, where this one can't hear it.
+                // 20 min: Claude 12-30, as long as a channel's claim keeps others off; a guess.
+                let lately = |c: &Value| c["seen_s_ago"].as_u64().is_some_and(|s| s < 20 * 60);
+                let heard = owner
+                    .is_some_and(|c| c["alive"] == true || (c["stopped"] == true && lately(c)));
                 let (says, fix) = match heard {
                     true => (
                         format!("moved to {machine}, where it isn't connected now"),
@@ -1348,10 +1372,14 @@ mod tests {
             })
             .remove(0)
         };
-        let to = |alive: bool, senses: Value| {
-            let copy = json!({"name": "new-mac", "here": false, "alive": alive, "senses": senses});
-            refused("moved_to", json!("new-mac"), copy)
+        // It was called something else when it took the channel.
+        let from = |alive: bool, stopped_s_ago: Option<u64>, senses: Value| {
+            let copy = json!({"name": "new-mac", "here": false, "alive": alive, "senses": senses,
+                "channels": ["imessage"], "stopped": stopped_s_ago.is_some(),
+                "seen_s_ago": stopped_s_ago.unwrap_or(5)});
+            refused("moved_to", json!("its-old-name"), copy)
         };
+        let to = |alive: bool, senses: Value| from(alive, None, senses);
         assert_eq!(
             to(true, json!(["imessage"])).says,
             "runs on new-mac, not here"
@@ -1364,12 +1392,20 @@ mod tests {
             ),
             (to(false, json!(["imessage"])), silent),
             (to(false, json!([])), silent),
+            (
+                from(false, Some(300), json!([])),
+                "moved to new-mac, where it isn't connected now",
+            ),
+            (from(false, Some(86_400), json!([])), silent),
         ] {
             assert_eq!(moved.says, says);
             assert_eq!(moved.runs_on.as_deref(), Some("new-mac"));
             let fix = moved.problem.unwrap().fix;
             assert_eq!(fix.contains("two copies could answer"), says == silent);
         }
+        // Another machine with the owner's name says nothing about the owner.
+        let namesake = json!({"name": "new-mac", "here": false, "alive": true, "senses": []});
+        assert_eq!(refused("moved_to", json!("new-mac"), namesake).says, silent);
         let unsure = refused("may_have_moved", json!(true), json!({}));
         assert!(unsure.says.contains("has read whether another"));
         assert!(!unsure.ok());
@@ -1400,6 +1436,20 @@ mod tests {
         );
         let down = run(None, false, true, json!(["imessage"]));
         assert_eq!(down.problem.unwrap().code, codes::DAEMON_NOT_RUNNING);
+    }
+
+    #[test]
+    fn a_phone_line_that_was_brought_elsewhere_works_here_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"voice": {"enabled": true}}));
+        let on = live(json!([connected("voice")]), false);
+        let copies = json!([{"name": "new-mac", "here": false, "channels": ["voice"]}]);
+        let db = bundle_db_path(b.root());
+        let found = check(&b, Some(&on), &db, NOW, &SecretRedactor::new(), &|| {
+            copies.clone()
+        });
+        assert!(found[0].ok());
+        assert!(found[0].says.contains("last brought to new-mac"));
     }
 
     #[test]
