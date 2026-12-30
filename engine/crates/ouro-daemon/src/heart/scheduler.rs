@@ -384,6 +384,7 @@ pub(crate) fn check_habits(
     let running_here = live
         .and_then(|s| s["running_habits"].as_array())
         .unwrap_or(&empty);
+    let process_waits = live.and_then(|s| s["habit_process_waits"].as_array());
     let running_elsewhere = live
         .and_then(|s| s["running_habits_elsewhere"].as_array())
         .cloned()
@@ -515,7 +516,10 @@ pub(crate) fn check_habits(
                 "the agent is paused".to_string()
             } else if let Some(wait) = wait {
                 format!("waiting for its model: {}", wait["why"])
-            } else if daemon.is_session_taken(&format!("habit:{}", rec.id)) {
+            } else if process_waits
+                .map(|waits| waits.iter().any(|id| id.as_str() == Some(rec.id.as_str())))
+                .unwrap_or_else(|| daemon.is_session_taken(&format!("habit:{}", rec.id)))
+            {
                 "waiting for its previous process to finish".to_string()
             } else if let Some(stage) = stage {
                 format!("waiting for {stage}")
@@ -2828,100 +2832,128 @@ mod tests {
 
     #[test]
     fn a_habit_held_by_its_previous_process_leaves_the_pass_slot_for_other_due_work() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::create_dir(root.join("habits")).unwrap();
-        std::fs::write(
+        for held_id in ["alpha", "heartbeat"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::create_dir(root.join("habits")).unwrap();
+            std::fs::write(
             root.join("agent.json"),
             r#"{"name":"synthetic","outward":{"provider":"synthetic","model":"synthetic-1"},"inner":{"provider":"synthetic","model":"synthetic-1"}}"#,
         ).unwrap();
-        for id in ["alpha", "beta"] {
-            std::fs::write(
-                root.join(format!("habits/{id}.md")),
-                format!("---\ncadence: 1h\n---\nRun {id}.\n"),
+            for id in [held_id, "beta"] {
+                std::fs::write(
+                    root.join(format!("habits/{id}.md")),
+                    format!("---\ncadence: 1h\n---\nRun {id}.\n"),
+                )
+                .unwrap();
+            }
+            let now = 1_800_000;
+            let clock = Arc::new(ouro_core::ManualClock::new(now));
+            let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
+            let arc = daemon.arc_store().unwrap();
+            let session = format!("habit:{held_id}");
+            let key = format!("{session}:{now}");
+            let mut req = TurnRequest::new(session.clone(), format!("Run {held_id}."));
+            req.lane = LaneName::Inner;
+            req.trust = Trust::Family;
+            req.inbound_key = Some(key.clone());
+            let mut payload = serde_json::to_value(req).unwrap();
+            payload["owner"] = json!({"boot":"synthetic", "owner_pid":0, "owner_start":0});
+            arc.record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "scheduler",
+                    idempotency_key: &key,
+                    payload: &payload,
+                },
+                now,
             )
             .unwrap();
-        }
-        let now = 1_800_000;
-        let daemon = Arc::new(
-            Daemon::open(root)
-                .unwrap()
-                .with_clock(Arc::new(ouro_core::ManualClock::new(now))),
-        );
-        let arc = daemon.arc_store().unwrap();
-        let key = "habit:alpha:1800000";
-        let mut req = TurnRequest::new("habit:alpha", "Run alpha.");
-        req.lane = LaneName::Inner;
-        req.trust = Trust::Family;
-        req.inbound_key = Some(key.into());
-        let mut payload = serde_json::to_value(req).unwrap();
-        payload["owner"] = json!({"boot":"synthetic", "owner_pid":0, "owner_start":0});
-        arc.record_inbound(
-            &ouro_arc::InboundEvent {
-                transport: "scheduler",
-                idempotency_key: key,
-                payload: &payload,
-            },
-            now,
-        )
-        .unwrap();
-        arc.begin_turn(key, 9, now).unwrap();
-        assert!(daemon.recover_turns(|_| false).unwrap().is_empty());
-        assert!(daemon.is_session_taken("habit:alpha"));
-        let scheduler = BackgroundScheduler::new(
-            daemon.clone(),
-            Arc::new(SyntheticModel),
-            SchedulerConfig {
-                max_runs_per_tick: 1,
-                ..SchedulerConfig::default()
-            },
-        );
-        let queued = RefCell::new(Vec::new());
-        let mut report = TickReport::default();
-        {
-            let start = |arc: &ArcStore,
-                         rec: &Record,
-                         req: &TurnRequest,
-                         run: HabitRun,
-                         remaining: Arc<AtomicUsize>| {
-                queued
-                    .borrow_mut()
-                    .push((arc.clone(), rec.clone(), req.clone(), run, remaining));
-                Ok(())
-            };
-            scheduler.run_habits(&arc, now, Some(&start), &mut report);
-        }
-        // No worker runs until admission has finished, so refunds cannot rescue this pass.
-        for (arc, rec, req, run, remaining) in queued.into_inner() {
-            let _run = run;
-            scheduler.run_habit(&arc, &rec, &req, &remaining, &mut report);
-        }
-        assert!(report.errors.is_empty(), "{report:?}");
-        assert_eq!(report.skipped_session_busy, 1);
-        assert_eq!(report.habits_ran, ["beta"]);
-        assert!(arc.list_habit_receipts(Some("alpha")).unwrap().is_empty());
-        assert_eq!(
-            arc.turn_attempt(key).unwrap().unwrap().status,
-            ouro_arc::TurnStatus::Running
-        );
-        assert!(daemon.is_session_taken("habit:alpha"));
+            arc.begin_turn(&key, 9, now).unwrap();
+            assert!(daemon.recover_turns(|_| false).unwrap().is_empty());
+            assert!(daemon.is_session_taken(&session));
+            let scheduler = BackgroundScheduler::new(
+                daemon.clone(),
+                Arc::new(SyntheticModel),
+                SchedulerConfig {
+                    max_runs_per_tick: 1,
+                    ..SchedulerConfig::default()
+                },
+            );
+            let queued = RefCell::new(Vec::new());
+            let mut report = TickReport::default();
+            {
+                let start = |arc: &ArcStore,
+                             rec: &Record,
+                             req: &TurnRequest,
+                             run: HabitRun,
+                             remaining: Arc<AtomicUsize>| {
+                    queued.borrow_mut().push((
+                        arc.clone(),
+                        rec.clone(),
+                        req.clone(),
+                        run,
+                        remaining,
+                    ));
+                    Ok(())
+                };
+                scheduler.run_habits(&arc, now, Some(&start), &mut report);
+            }
+            // No worker runs until admission has finished, so refunds cannot rescue this pass.
+            for (arc, rec, req, run, remaining) in queued.into_inner() {
+                let _run = run;
+                scheduler.run_habit(&arc, &rec, &req, &remaining, &mut report);
+            }
+            assert!(report.errors.is_empty(), "{report:?}");
+            assert_eq!(report.skipped_session_busy, usize::from(held_id == "alpha"));
+            assert_eq!(report.habits_ran, ["beta"]);
+            assert!(arc.list_habit_receipts(Some(held_id)).unwrap().is_empty());
+            assert_eq!(
+                arc.turn_attempt(&key).unwrap().unwrap().status,
+                ouro_arc::TurnStatus::Running
+            );
+            assert!(daemon.is_session_taken(&session));
 
-        assert!(daemon.recover_turns(|_| true).unwrap().is_empty());
-        assert!(!daemon.is_session_taken("habit:alpha"));
-        assert_eq!(
-            arc.turn_attempt(key).unwrap().unwrap().status,
-            ouro_arc::TurnStatus::Pending
-        );
-        let mut after = TickReport::default();
-        scheduler.run_habits(&arc, now, None, &mut after);
-        assert!(after.errors.is_empty(), "{after:?}");
-        assert_eq!(after.habits_ran, ["alpha"]);
-        assert_eq!(
-            arc.turn_attempt(key).unwrap().unwrap().status,
-            ouro_arc::TurnStatus::Completed
-        );
-        assert_eq!(arc.turn_attempt(key).unwrap().unwrap().attempts, 2);
-        assert_eq!(arc.list_habit_receipts(Some("alpha")).unwrap().len(), 1);
-        assert_eq!(arc.list_habit_receipts(Some("beta")).unwrap().len(), 1);
+            clock.advance(120_000);
+            let live = daemon.status().unwrap();
+            assert_eq!(live["habit_process_waits"], json!([held_id]));
+            let observer = Daemon::open(root).unwrap().with_clock(clock.clone());
+            for report in [daemon.doctor(), observer.doctor_with_status(Some(&live))] {
+                let fault = report["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|fault| {
+                        fault["code"] == HABIT_LATE
+                            && fault["message"]
+                                .as_str()
+                                .is_some_and(|says| says.contains(&format!("`{held_id}`")))
+                    })
+                    .unwrap();
+                let says = fault["message"].as_str().unwrap();
+                assert!(
+                    says.contains("2 min late") && says.contains("previous process"),
+                    "{report}"
+                );
+            }
+
+            assert!(daemon.recover_turns(|_| true).unwrap().is_empty());
+            assert!(!daemon.is_session_taken(&session));
+            assert_eq!(daemon.status().unwrap()["habit_process_waits"], json!([]));
+            assert_eq!(
+                arc.turn_attempt(&key).unwrap().unwrap().status,
+                ouro_arc::TurnStatus::Pending
+            );
+            let mut after = TickReport::default();
+            scheduler.run_habits(&arc, daemon.clock.now_ms(), None, &mut after);
+            assert!(after.errors.is_empty(), "{after:?}");
+            assert_eq!(after.habits_ran, [held_id]);
+            assert_eq!(
+                arc.turn_attempt(&key).unwrap().unwrap().status,
+                ouro_arc::TurnStatus::Completed
+            );
+            assert_eq!(arc.turn_attempt(&key).unwrap().unwrap().attempts, 2);
+            assert_eq!(arc.list_habit_receipts(Some(held_id)).unwrap().len(), 1);
+            assert_eq!(arc.list_habit_receipts(Some("beta")).unwrap().len(), 1);
+        }
     }
 }

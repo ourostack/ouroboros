@@ -3450,6 +3450,19 @@ impl Daemon {
             )
         };
         let running_habits = self.running_habits();
+        let habit_process_waits = match &store {
+            Some(arc) => arc
+                .list(KIND_HABITS)?
+                .into_iter()
+                .filter(|habit| {
+                    self.is_session_in_doubt(
+                        &self.canonical_session(&format!("habit:{}", habit.id)),
+                    )
+                })
+                .map(|habit| habit.id)
+                .collect::<Vec<_>>(),
+            None => Vec::new(),
+        };
         let mut status = json!({
             "status": status_label,
             "message": message,
@@ -3483,6 +3496,7 @@ impl Daemon {
             "habit_workers": self.habit_runs.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             "running_habits": running_habits,
             "running_habits_elsewhere": self.copies().map(|c| c.running_habits()).unwrap_or_default(),
+            "habit_process_waits": habit_process_waits,
             "scheduler_tick_ms": self.scheduler_tick_ms.load(Ordering::Relaxed),
             "recent_turn_failures": imessage_health::recent_turn_failures(
                 &db,
