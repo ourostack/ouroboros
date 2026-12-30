@@ -80,16 +80,7 @@ impl Ask {
     /// A restarted task can claim a new run or recover an old receipt today. Only
     /// the receipt's own delivery time tells us when the person heard it.
     pub fn told_by(&self, arc: &ArcStore, message: &Moment) -> bool {
-        let Some(request) = self.request().and_then(|d| d.source.as_ref()) else {
-            return false;
-        };
-        if message.kind != MomentKind::Sent || request.session != message.session {
-            return false;
-        }
-        let Ok(Some(send)) = arc.get_side_effect(&message.key) else {
-            return false;
-        };
-        let Some(at) = send.receipt.and_then(|r| r["delivered_at"].as_u64()) else {
+        let Some(at) = self.delivered_at(arc, message) else {
             return false;
         };
         self.ready_since_ms.is_some_and(|since| at > since)
@@ -98,6 +89,17 @@ impl Ask {
                 .iter()
                 .filter_map(|d| d.source.as_ref())
                 .all(|s| at > s.at_ms)
+    }
+
+    /// Actual delivery in the original return chat since the request, independent of work authority.
+    pub fn delivered_at(&self, arc: &ArcStore, message: &Moment) -> Option<u64> {
+        let request = self.request()?.source.as_ref()?;
+        if message.kind != MomentKind::Sent || request.session != message.session {
+            return None;
+        }
+        let send = arc.get_side_effect(&message.key).ok()??;
+        let at = send.receipt?["delivered_at"].as_u64()?;
+        (at > request.at_ms).then_some(at)
     }
 
     /// The latest word of each owner since discussion, deferral or stop resumed.
@@ -249,6 +251,8 @@ impl Ask {
         {
             line = format!(
                 "Discussion scope: answering questions and explaining the proposal are permitted without a go. \
+                 An explanation says what people would do and what would happen, not just the parts, \
+                 build status, or a request for a go. \
                  A go is needed to do the proposed work. {line}"
             );
         }

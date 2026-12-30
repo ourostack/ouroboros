@@ -441,7 +441,9 @@ The original unbound handoffs remain separate from **discussion, recipient**, wh
 
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
-- `engine/crates/ouro-daemon/examples/on_a_call.rs`: the quiet choice on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken. `Phone trace` separates raw model calls, the forced mute opening, actual handler attempts/results, words heard and line state. Scripted controls contrast a rejected hang-up with a best-effort reaction failure that still lets goodbye finish.
+- `engine/crates/ouro-daemon/examples/on_a_call.rs`: `rest` on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken.
+
+The phone's model-facing quiet choice is `leave_without_reply`, mapped to the same runtime `rest`. `Phone trace` separates raw model calls, the forced mute opening, actual handler attempts/results, words heard and line state. Scripted controls contrast a rejected hang-up with a best-effort reaction failure that still lets goodbye finish.
 
 For the fictional shared-login check, run `gh workflow run moments.yml --ref <branch> -f play=shared-login -f rounds=10`. This selects only `shared_lookup.rs`. Each configured model chooses its first call on v2-2.0.29 (`before`) and the branch (`now`). The job summary gives the engine commit. Both use that version's real prompt and `shared_login` description with a list-only stand-in. It cannot check a transaction. These results describe each model with one tool, not the full tool set.
 

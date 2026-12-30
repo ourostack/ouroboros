@@ -202,6 +202,12 @@ pub(crate) fn is_of_one(id: &str) -> bool {
     id.strip_prefix("wake-").unwrap_or(id).starts_with(PREFIX)
 }
 
+/// Whether task `id` is a handed-off job itself. From its start to its end, questions included, it
+/// has the work.
+pub(crate) fn is_job(id: &str) -> bool {
+    id.starts_with(PREFIX)
+}
+
 /// Whether a turn with `trust` may see `task`: a handed-off job and its wake, only with the trust
 /// it was handed off with.
 pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {

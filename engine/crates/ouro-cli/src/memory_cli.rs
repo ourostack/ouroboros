@@ -279,7 +279,11 @@ fn hit_lines(hit: &Value, with_snippet: bool) -> Vec<String> {
         .as_str()
         .map(|day| format!(" (newer entry: {day})"))
         .unwrap_or_default();
-    let mut lines = vec![format!("  {cite} {title}{due}{to}{newer}")];
+    let found_as = hit["found_as"]
+        .as_str()
+        .map(|found_as| format!(" ({found_as})"))
+        .unwrap_or_default();
+    let mut lines = vec![format!("  {cite} {title}{due}{to}{newer}{found_as}")];
     if let Some(decision) = hit["decision"].as_str() {
         lines.push(labelled("Decision", decision));
     }
@@ -1351,4 +1355,26 @@ pub(crate) fn friction_add(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResu
     };
     out.data = Some(reply);
     finish(out, &summary, &redactor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recalled_ask_keeps_its_decision_beside_match_provenance() {
+        let hit = json!({
+            "cite":"[obligation:shop]", "title":"The shop proposal",
+            "decision":"Still talking; no go to build", "found_as":"matched wording"
+        });
+        let shown = hit_lines(&hit, true).join("\n");
+        assert!(
+            shown.contains("The shop proposal (matched wording)"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Decision: Still talking; no go to build"),
+            "{shown}"
+        );
+    }
 }

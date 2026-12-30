@@ -145,6 +145,7 @@ fn an_idea_being_talked_through_says_so_to_the_next_strand() {
 #[test]
 fn answering_a_discussion_is_not_permission_to_build_or_an_instruction_on_closed_history() {
     let guidance = "Discussion scope: answering questions and explaining the proposal are permitted without a go";
+    let explanation = "An explanation says what people would do and what would happen";
     for (state, words, sourced) in [
         ("talking", IDEA, true),
         ("talking", "my inference about the shop", false),
@@ -177,7 +178,13 @@ fn answering_a_discussion_is_not_permission_to_build_or_an_instruction_on_closed
         );
         assert_eq!(lookup["decision"], detail["decision"]);
         assert_eq!(lookup["decision"], opened["decision"]);
-        assert_eq!(c.next_turn().contains(guidance), expected);
+        let board = c.next_turn();
+        assert_eq!(board.contains(guidance), expected);
+        assert_eq!(board.contains(explanation), expected);
+        assert_eq!(
+            detail["decision"].as_str().unwrap().contains(explanation),
+            expected
+        );
         assert_eq!(
             detail["decision"].as_str().unwrap().starts_with(guidance),
             expected,
@@ -198,6 +205,7 @@ fn answering_a_discussion_is_not_permission_to_build_or_an_instruction_on_closed
         assert_eq!(closed["state"], "closed");
         assert_eq!(closed["covers"], json!([]));
         assert!(!closed["decision"].as_str().unwrap().contains(guidance));
+        assert!(!closed["decision"].as_str().unwrap().contains(explanation));
     }
 }
 
@@ -669,6 +677,142 @@ fn questions_wait_for_answers_and_lookup_does_not_send_or_grant_anything() {
     c.track(json!({"action":"decide","id":id,"needs":[]}))
         .unwrap();
     assert_eq!(step().unwrap()["status"], "kept");
+}
+
+#[test]
+fn an_agreed_step_compares_original_chat_promises_without_granting_other_steps() {
+    let c = Chat::new();
+    c.nora("start", "Build the basket.");
+    c.clock.advance(MIN);
+    let promised = "The basket from the old agreement.";
+    delivered(&c.daemon, "old", "shop", promised);
+    c.clock.advance(MIN);
+    let opened = c
+        .track(
+            json!({"action":"open","friend":"Nora","words":"Build the basket.",
+            "owners":["Nora"],"state":"go","covers":["basket"],"steps":["basket","collection"]}),
+        )
+        .unwrap();
+    let id = &opened["id"];
+    c.nora("again", "Build the basket.");
+    c.track(json!({"action":"decide","id":id,"state":"go",
+        "words":"Build the basket.","covers":["basket"]}))
+        .unwrap();
+    c.clock.advance(MIN);
+    inbound(
+        &c.daemon,
+        "other-chat",
+        "elsewhere",
+        "+15550100300",
+        None,
+        "Hello.",
+    );
+    delivered(&c.daemon, "wrong", "elsewhere", "A different basket.");
+    c.clock.advance(MIN);
+    let fresh = "Your basket is ready in the agreed place.";
+    delivered(&c.daemon, "fresh", "shop", fresh);
+    let step = || c.track(json!({"action":"step","id":id,"step":"basket","note":"built"}));
+    let held = step().unwrap();
+    assert_eq!(held["still_open"], "basket", "{held}");
+    let told = held["you_told_them"].as_array().unwrap();
+    assert_eq!(told.len(), 2, "{held}");
+    assert_eq!(told[0]["text"], promised);
+    assert_eq!(told[1]["text"], fresh);
+    let same_time = "The basket also includes a collection option.";
+    delivered(&c.daemon, "same-time", "shop", same_time);
+    let held_again = step().unwrap();
+    assert_eq!(held_again["still_open"], "basket", "{held_again}");
+    assert!(
+        held_again["you_told_them"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["text"] == same_time),
+        "{held_again}"
+    );
+    let done = step().unwrap();
+    assert_eq!(done["done"], "basket", "{done}");
+    assert_eq!(done["status"], "asked");
+    assert_eq!(done["left"], 1);
+    assert!(
+        c.track(json!({"action":"step","id":id,"step":"collection","note":"not agreed"}))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_step_compares_every_receipt_in_bounded_batches() {
+    let c = Chat::new();
+    c.nora("start", "Build the basket.");
+    let opened = c
+        .track(
+            json!({"action":"open","friend":"Nora","words":"Build the basket.",
+            "owners":["Nora"],"state":"go","covers":["basket"],"steps":["basket","collection"]}),
+        )
+        .unwrap();
+    let id = &opened["id"];
+    for n in 1..=6 {
+        c.clock.advance(MIN);
+        delivered(
+            &c.daemon,
+            &format!("basket-{n}"),
+            "shop",
+            &format!("Basket promise {n}."),
+        );
+    }
+    let step = || {
+        c.track(json!({"action":"step","id":id,"step":"basket","note":"built"}))
+            .unwrap()
+    };
+    let first = step();
+    assert_eq!(first["still_open"], "basket", "{first}");
+    let shown = first["you_told_them"].as_array().unwrap();
+    assert_eq!(shown.len(), 5);
+    assert!(shown.iter().all(|m| m["text"] != "Basket promise 1."));
+    let second = step();
+    assert_eq!(second["still_open"], "basket", "{second}");
+    let shown = second["you_told_them"].as_array().unwrap();
+    assert!(shown.len() <= 5, "{second}");
+    assert!(
+        shown.iter().any(|m| m["text"] == "Basket promise 1."),
+        "{second}"
+    );
+    let done = step();
+    assert_eq!(done["done"], "basket", "{done}");
+    assert_eq!(done["status"], "asked");
+    assert_eq!(done["left"], 1);
+}
+
+#[test]
+fn card_rows_preserve_agreed_scope_and_do_not_count_blocked_steps_as_done() {
+    let c = Chat::new();
+    let rows = STEPS
+        .iter()
+        .map(|step| format!("| {step} | - | - | pending | {step} evidence |\n"))
+        .collect::<String>();
+    write(
+        c.daemon.bundle().root(),
+        "desk/shops/demo/task.md",
+        &format!(
+            "---\nstatus: processing\n---\n## Steps\n\
+            | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n{rows}"
+        ),
+    );
+    let id = c.idea();
+    c.track(json!({"action":"link","id":id,"kept_by":"shops/demo"}))
+        .unwrap();
+    let talking = c.next_turn();
+    assert!(!talking.contains("shops/demo#catalogue:"), "{talking}");
+    c.nora("go", "Build the catalogue.");
+    c.track(json!({"action":"decide","id":id,"state":"go",
+        "words":"Build the catalogue.","covers":["catalogue"]}))
+        .unwrap();
+    let ready = c.next_turn();
+    assert!(ready.contains("0 done"), "{ready}");
+    assert!(ready.contains("shops/demo#catalogue: pending"), "{ready}");
+    for step in ["basket", "collection", "delivery"] {
+        assert!(!ready.contains(&format!("shops/demo#{step}:")), "{ready}");
+    }
 }
 
 #[test]
