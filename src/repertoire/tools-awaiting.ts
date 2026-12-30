@@ -340,9 +340,8 @@ async function askOwnerTool(name: string, observation: string, question: unknown
       ask_question: parsed.question,
       ask_choices: parsed.choices.join(" | "),
       resolution_observation: observation.trim(),
-    })
-    /* v8 ignore next -- defensive: archiveAwait only fails on the file-disappears-mid-call race already covered by v8 ignore inside archiveAwait @preserve */
-    if (!archive.ok) return JSON.stringify({ error: archive.error })
+    }, existing)
+    if (!archive.ok) return JSON.stringify({ error: `I already asked the owner. ${archive.error}`, code: "await-changed" })
     recordAsk(agentRoot, { filer: filerId, owner: filer.isOwner, name, at: askedAt, question: parsed.question })
     if (!tellsFriend || delivered(friendNotice)) fulfillAwaitObligation(agentRoot, archive.file)
 
@@ -464,7 +463,7 @@ function fileAwait(args: FileAwaitArgs, agentRoot: string, agentName: string, se
   })
 }
 
-function archiveAwait(agentRoot: string, name: string, updates: Record<string, unknown>, expected?: AwaitFile): { ok: true; file: AwaitFile } | { ok: false; error: string } {
+function archiveAwait(agentRoot: string, name: string, updates: Record<string, unknown>, expected: AwaitFile): { ok: true; file: AwaitFile } | { ok: false; error: string } {
   const source = awaitFilePath(agentRoot, name)
   /* v8 ignore start -- defensive: callers (resolve/cancel) already verify the file exists via readAwaitDefinition; this guards the file-disappears-between-calls race @preserve */
   if (!fs.existsSync(source)) {
@@ -474,8 +473,8 @@ function archiveAwait(agentRoot: string, name: string, updates: Record<string, u
 
   const content = fs.readFileSync(source, "utf-8")
   const current = parseAwaitFile(content, source)
-  if (expected && !isDeepStrictEqual(current, expected)) {
-    return { ok: false, error: "The await changed before cancellation. I left it alone. Confirm which watch is still needed." }
+  if (!isDeepStrictEqual(current, expected)) {
+    return { ok: false, error: "The await changed before I could close it. I left the current watch alone. Check it before acting." }
   }
 
   // merge frontmatter from the parsed file with updates
@@ -504,7 +503,7 @@ function archiveAwait(agentRoot: string, name: string, updates: Record<string, u
   fs.mkdirSync(awaitingDoneDir(agentRoot), { recursive: true })
   fs.writeFileSync(awaitDoneFilePath(agentRoot, name), rendered, "utf-8")
   // A replacement from outside the tool (e.g. bundle sync) must stay visible, even during cancellation.
-  if (!expected || fs.readFileSync(source, "utf8") === content) fs.unlinkSync(source)
+  if (fs.readFileSync(source, "utf8") === content) fs.unlinkSync(source)
 
   const archivedContent = fs.readFileSync(awaitDoneFilePath(agentRoot, name), "utf-8")
   const archived = parseAwaitFile(archivedContent, awaitDoneFilePath(agentRoot, name))
@@ -660,9 +659,8 @@ async function resolveAwaitTool(name: string, verdict: string, observation: stri
     status: "resolved",
     resolved_at: new Date().toISOString(),
     resolution_observation: observation.trim(),
-  })
-  /* v8 ignore next -- defensive: archiveAwait only fails on the file-disappears-mid-call race already covered by v8 ignore inside archiveAwait @preserve */
-  if (!archive.ok) return JSON.stringify({ error: archive.error })
+  }, existing)
+  if (!archive.ok) return JSON.stringify({ error: archive.error, code: "await-changed", sent: delivered(alert) })
   fulfillAwaitObligation(agentRoot, archive.file)
   if (existing.request_id) clearAwaitAlertContent(agentRoot, name)
 
@@ -720,6 +718,7 @@ export function cancelAwaitTool(name: string, reason: string | undefined, agentR
   const archive = archiveAwait(agentRoot, name, updates, existing)
   if (!archive.ok) return JSON.stringify({ error: archive.error, code: "await-changed" })
   fulfillAwaitObligation(agentRoot, archive.file)
+  if (existing.request_id) clearAwaitAlertContent(agentRoot, name)
 
   emitNervesEvent({
     component: "repertoire",
@@ -998,7 +997,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       { code: "missing-observation", means: "observation was empty.", fix: "Call again with one line saying what you saw on this check." },
       { code: "correction-too-long", means: "The note and correction together exceed the await's storage limit.", fix: "Keep the observation brief. If the note is full, leave the watch for its own check." },
       { code: "event-inactive", means: "The event no longer schedules this check, so no correction was added.", fix: "Leave the old watch alone. Check the current event before acting." },
-      { code: "await-changed", means: "The await changed while preparing the question. Nothing was sent.", fix: "Check the latest note before deciding whether the owner still needs to answer." },
+      { code: "await-changed", means: "The watch changed during this check. The reply says what was sent.", fix: "Check the current watch before acting. Don't repeat a message that already went out." },
       { code: "house-care-only-no", means: "The daily house-care sweep never resolves; it takes only verdict no.", fix: "Resolve it with verdict no and a one-line observation; send any owner digest with house_digest_send." },
       { code: "outside-request", means: "This turn can't make that decision for this await.", fix: "Leave it for its own check. If the reply offers correction, put the facts in observation with verdict correction." },
       { code: "await-binding-inactive", means: "The request or event this await served is gone, expired or no longer matches, so I closed the await; the reason is the error text.", fix: "Stop checking it; file a new await only if someone still needs the answer." },

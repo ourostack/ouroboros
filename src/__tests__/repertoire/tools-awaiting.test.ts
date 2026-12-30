@@ -742,6 +742,30 @@ describe("tools-awaiting", () => {
       }
     })
 
+    it.each(["yes", "ask_owner"])("a late %s delivery cannot close a new friend's same-name watch", async (verdict) => {
+      const request = (friendId: string): ToolContext => ({
+        ...chat({ id: friendId }),
+        currentSession: { friendId, channel: "a2a", key: "conv", sessionPath: "" },
+        relationshipAuthorization: { requestId: `for-${friendId}`, authorizedContextScopes: [], advertisedToolNames: ["await_condition", "resolve_await", "cancel_await"], authorizeTool: vi.fn() },
+      })
+      const started = Promise.withResolvers<void>()
+      const sent = Promise.withResolvers<void>()
+      mockDeliverAwaitAlert.mockImplementationOnce(async () => {
+        started.resolve()
+        await sent.promise
+        return { attempted: true, delivery: { status: "delivered_now" } }
+      })
+      await fileAwaitDef.handler({ name, condition: "ready", cadence: "5m" }, request("peer"))
+      const resolving = resolveAwaitDef.handler({ name, verdict, observation: "ready", question: "Reset?", choices: ["yes", "no"] }, request("peer"))
+      await started.promise
+      await cancelAwaitDef.handler({ name }, request("peer"))
+      await fileAwaitDef.handler({ name, condition: "different", cadence: "5m" }, request("other"))
+      sent.resolve()
+      expect(parse(await resolving as string).code).toBe("await-changed")
+      expect(readAwaitDefinition(agentRoot, name)?.filed_for_friend_id).toBe("other")
+      expect(readVerifiedPendingObligations(agentRoot).map((entry) => entry.requestId)).toEqual(["for-other"])
+    })
+
     it("does not unlink a new watch filed while the old one is being archived", async () => {
       await fileAwaitDef.handler({ name, condition: "ready", cadence: "5m" }, chat())
       const active = path.join(agentRoot, "awaiting", `${name}.md`)
