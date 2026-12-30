@@ -1,0 +1,61 @@
+name: published build, three promises of 4134
+# For #4134. No secret, no live model and nobody real: every token here is made up.
+on: { push: { branches: ["probe/4134-published"] } }
+permissions: { contents: read }
+env: { TAG: v2-2.0.64 }
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          set -euo pipefail
+          D="ouro-v2-$TAG-aarch64-apple-darwin"
+          gh release download "$TAG" -R ourostack/ouroboros -p "$D.tar.gz" -p SHA256SUMS.txt
+          grep -F "$D.tar.gz" SHA256SUMS.txt | shasum -a 256 -c -
+          tar xzf "$D.tar.gz"; mkdir -p "$HOME/.local/bin"; cp "$D"/* "$HOME/.local/bin/"
+          "$HOME/.local/bin/ouro-v2" --version
+          python3 -m venv v; v/bin/pip -q install cryptography certifi
+      - run: v/bin/python -u check.py
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults: { run: { shell: pwsh } }
+    steps:
+      - name: Get the published build and check it against its checksums
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          $f = "ouro-v2-$env:TAG-x86_64-pc-windows-msvc.zip"
+          gh release download $env:TAG -R ourostack/ouroboros -p $f -p SHA256SUMS.txt; if ($LASTEXITCODE) { exit 1 }
+          $want = ((Select-String -Path SHA256SUMS.txt -SimpleMatch $f).Line -split '\s+')[0]
+          $got = (Get-FileHash $f -Algorithm SHA256).Hash; "checksum matches: $($got -eq $want)"; if ($got -ne $want) { exit 1 }
+          Expand-Archive $f out; $exe = (Get-ChildItem out -Recurse -Filter ouro-v2.exe).DirectoryName
+          mkdir "$env:USERPROFILE\.local\bin" -Force | Out-Null; Copy-Item "$exe\*" "$env:USERPROFILE\.local\bin" -Recurse -Force
+          & "$env:USERPROFILE\.local\bin\ouro-v2.exe" --version
+      - name: Up, stop, and have Windows run its startup list
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $o = "$env:USERPROFILE\.local\bin\ouro-v2.exe"
+          $b = "$env:USERPROFILE\AgentBundles\Ada B.ouro"; mkdir "$b\psyche" | Out-Null
+          '{"name":"Ada B","desk":false,"outward":{"provider":"anthropic","model":"m"},"inner":{"provider":"anthropic","model":"m"}}' | Set-Content -NoNewline "$b\agent.json"
+          '{"engine":"rust-v2"}' | Set-Content -NoNewline "$b\bundle-meta.json"; 'x' | Set-Content "$b\psyche\SOUL.md"
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          function Up { $j = & $o status --bundle $b --json | ConvertFrom-Json; [bool]$j.data.daemon_running }
+          "== up"; & $o up --bundle $b; "exit $LASTEXITCODE"
+          "in the list:"; $v = (Get-ItemProperty $run).'ouro-v2.Ada B'; $v; if (!$v) { exit 1 }
+          "== down"; & $o down --bundle $b; "running: $(Up)"; if (Up) { exit 1 }
+          "== The desktop starts again, as at sign-in, and reads its startup list"
+          $mark = "$env:USERPROFILE\control.txt"
+          Set-ItemProperty $run 'control' "cmd.exe /c echo ran > `"$mark`""
+          $id = (Get-Process -Id $PID).SessionId
+          Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+          Remove-Item "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\SessionInfo\$id" -Recurse -Force -ErrorAction SilentlyContinue
+          Start-Sleep 3; if (!(Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process "$env:SystemRoot\explorer.exe" }
+          foreach ($i in 1..90) { Start-Sleep 2; if ((Test-Path $mark) -and (Up)) { break } }
+          $control = Test-Path $mark; $byList = Up
+          "after $($i * 2) s: the control entry ran: $control; the agent is running: $byList"
+          & $o down --bundle $b; Remove-ItemProperty $run 'ouro-v2.Ada B' -ErrorAction SilentlyContinue; Remove-ItemProperty $run 'control'
+          if (!$byList) { exit 1 }
