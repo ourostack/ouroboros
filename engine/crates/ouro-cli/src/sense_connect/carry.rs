@@ -532,11 +532,13 @@ impl Connect<'_> {
                 let kept = |name: &str| here(name).or_else(|| option(name).map(str::to_string));
                 let account = kept("--twilio-account-sid");
                 let at = kept("--listen").unwrap_or_default();
-                let (public, voice) = (kept("--public-base-url"), kept("--voice"));
-                let speech = match set_up {
-                    true => here("--speech-model"),
-                    false => kept("--speech-model"),
+                let public = kept("--public-base-url");
+                // A job without one of these has the usual voice, or no speech model.
+                let chosen = |name: &str| match set_up {
+                    true => here(name),
+                    false => kept(name),
                 };
+                let (voice, speech) = (chosen("--voice"), chosen("--speech-model"));
                 let line = Line {
                     account: account.as_deref(),
                     listen: &at,

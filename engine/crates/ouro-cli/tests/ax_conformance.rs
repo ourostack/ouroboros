@@ -575,7 +575,7 @@ fn errors_follow_deterministic_exit_codes_and_one_line_fix_format() {
 
     // Conflicting flags (--pause --resume) -> exit 2.
     let unused = call(&["senses", "--bundle", b, "--bring", "--speech-model", "none"]);
-    assert_eq!(unused.0, 2, "{unused:?}");
+    assert_eq!(unused.exit, 2, "{unused:?}");
     assert!(
         format!("{unused:?}").contains("does not take it"),
         "{unused:?}"

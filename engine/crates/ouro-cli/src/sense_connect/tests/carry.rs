@@ -285,7 +285,10 @@ fn an_openai_outage_while_bringing_a_line_asks_for_no_keys() {
     let (said, states) = new.mac.bring(&[&VOICE], &[record]);
     assert_eq!(states, ["voice needs_you"], "{said}");
     assert!(said.contains("OpenAI could not be used"), "{said}");
-    assert!(said.contains("--bring` again"), "{said}");
+    assert!(
+        said.contains("goes on from here") && said.contains("--bring"),
+        "{said}"
+    );
     assert!(!said.contains("--api-key-file"), "{said}");
     new.mac.untouched();
 }
@@ -294,10 +297,14 @@ fn an_openai_outage_while_bringing_a_line_asks_for_no_keys() {
 fn a_line_set_up_here_since_keeps_what_was_chosen_here() {
     let old = Phones::new(vec![number(1, json!({}))]);
     let (before, now) = (free(), free());
-    assert_eq!(old.connect(&both(), &line(&before)).0, "done");
-    let mut here = Phones::new(vec![number(1, json!({}))]);
-    let chosen = Line {
+    let had = Line {
         voice: Some("ash"),
+        ..line(&before)
+    };
+    assert_eq!(old.connect(&both(), &had).0, "done");
+    let mut here = Phones::new(vec![number(1, json!({}))]);
+    // Without a voice named, it has the usual one.
+    let chosen = Line {
         speech_model: Some("none"),
         ..line(&now)
     };

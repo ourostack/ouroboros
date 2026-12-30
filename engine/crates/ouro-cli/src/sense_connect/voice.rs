@@ -389,7 +389,10 @@ impl Connect<'_> {
                         };
                         let then = match self.bringing {
                             Some(_) => format!("then run `{}` again", carry::command(self.bundle)),
-                            None => "then run this again; name another model with `--speech-model` or another voice with `--voice`".into(),
+                            None => format!(
+                                "then run this again; give `{}` another `--speech-model` or `--voice`",
+                                self.command()
+                            ),
                         };
                         return Err((
                             problem,
