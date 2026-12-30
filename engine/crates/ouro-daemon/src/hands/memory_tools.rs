@@ -23,6 +23,7 @@ use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecut
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -461,7 +462,7 @@ impl MemoryTools {
             .session_id
             .split_once(':')
             .map_or("session", |(channel, _)| channel);
-        let body = json!({
+        let mut body = json!({
             "id": id,
             "origin": {"friendId": friend.id, "channel": channel, "key": ctx.session_id},
             "sourceProvenance": {
@@ -478,6 +479,7 @@ impl MemoryTools {
             "dueAt": due,
             "keptBy": kept_by,
         });
+        let named = self.name_parts(&id, &mut body, true)?;
         let source = match quoted {
             Some(source) => source,
             None => self
@@ -500,22 +502,85 @@ impl MemoryTools {
                 "nothing yet, so it is on every turn's now board until I `link` the card or task doing it or `close` it"
             ),
         });
-        self.card_updates(&mut payload, &body);
+        self.card_updates(&mut payload, &body, &named);
         Ok(self.redacted_json(&payload))
     }
 
-    fn card_updates(&self, reply: &mut Value, body: &Value) {
+    /// The card rows that open asks other than `id` have.
+    fn taken_rows(&self, id: &str) -> Result<HashSet<String>, String> {
+        let asks = self.store.list(KIND_OBLIGATIONS);
+        let mut taken = HashSet::new();
+        for ask in asks.map_err(|e| e.to_string())? {
+            if ask.id == id || !unfinished_ask(&ask.body) {
+                continue;
+            }
+            let card = ask.body["keptBy"].as_str().unwrap_or_default();
+            let steps = ask.body["steps"].as_array().map_or(&[][..], Vec::as_slice);
+            for step in steps.iter().filter(|s| s["done"].is_null()) {
+                taken.extend(match (step["keptBy"].as_str(), step["step"].as_str()) {
+                    (Some(row), _) => Some(row.to_string()),
+                    (None, Some(row)) => Some(format!("{card}#{row}")),
+                    (None, None) => None,
+                });
+            }
+        }
+        Ok(taken)
+    }
+
+    /// Gives the parts of the ask `id` that are only in words rows of their own on its card. `new`
+    /// says it has never had a card.
+    fn name_parts(&self, id: &str, body: &mut Value, new: bool) -> Result<rows::Named, String> {
+        if !unfinished_ask(body) {
+            return Ok(rows::Named::default());
+        }
+        let taken = self.taken_rows(id)?;
+        Ok(rows::Cards::default().name_parts(&self.bundle_root, body, &taken, new))
+    }
+
+    fn card_updates(&self, reply: &mut Value, body: &Value, named: &rows::Named) {
         if !unfinished_ask(body) {
             return;
         }
-        let updates = rows::Cards::default().updates(&self.bundle_root, body);
+        let mut cards = rows::Cards::default();
+        let updates = cards.updates(&self.bundle_root, body);
+        let mut next: Vec<String> = reply["next"]
+            .as_str()
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        if !named.others.is_empty() {
+            next.push(
+                "First look at other_rows, which are on the card already. If one of them is a step \
+                 here, `link` that step to it by step_number, and run the card_updates that reply \
+                 gives instead of these"
+                    .into(),
+            );
+            let others = named.others.iter();
+            let others = others.map(|(row, state)| json!({"row": row, "state": state}));
+            reply["other_rows"] = others.collect();
+        }
+        next.extend(named.notes.iter().cloned());
+        if cards.says_words(&self.bundle_root, body) {
+            next.push(
+                "Rows these card_updates add are named after your words for the steps. If the card's \
+                 readers shouldn't see those, first `link` the step to a name of your own"
+                    .into(),
+            );
+        }
+        if !named.rows.is_empty() {
+            let new = named.rows.iter();
+            let new = new.map(|(number, row)| json!({"step_number": number, "row": row}));
+            reply["new_rows"] = new.collect();
+        }
         if !updates.is_empty() {
-            let next = reply["next"]
-                .as_str()
-                .map_or_else(String::new, |s| format!("{s}. "));
-            reply["next"] = json!(format!(
-                "{next}Run the card_updates through Desk so whoever reads the card knows to tell the requester. The card hasn't changed yet."
-            ));
+            next.push(
+                "Run the card_updates through Desk so whoever reads the card knows to tell the \
+                 requester. The card hasn't changed yet."
+                    .into(),
+            );
+        }
+        if !next.is_empty() {
+            reply["next"] = json!(next.join(". "));
         }
         reply["card_updates"] = json!(updates);
     }
@@ -637,6 +702,7 @@ impl MemoryTools {
                 "you_told_them": told.said, "next": told.next,
             })));
         }
+        let on_card = rows::Cards::default().unfinished(&self.bundle_root, &body, number);
         let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
         steps[number - 1]["done"] = json!(bounded_text(done));
         let open = steps.iter().filter(|s| left(s)).count();
@@ -651,13 +717,27 @@ impl MemoryTools {
         } else {
             Value::Null
         };
+        let named = self.name_parts(&id, &mut body, false)?;
         self.store
             .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
         self.after_write();
-        Ok(self.redacted_json(&json!({
+        let mut reply = json!({
             "done": wanted, "step_number": number, "left": open, "status": body["status"], "id": id, "told": told,
-        })))
+        });
+        if let Some((row, state)) = on_card {
+            let shared = if self.taken_rows(&id)?.contains(&row) {
+                ", and another open ask has it too"
+            } else {
+                ""
+            };
+            reply["next"] = json!(format!(
+                "{row} still says `{state}`{shared}. If all its work is finished, set it to \
+                 `delivered` through Desk, with the proof as its evidence"
+            ));
+        }
+        self.card_updates(&mut reply, &body, &named);
+        Ok(self.redacted_json(&reply))
     }
 
     /// The `kept_by` in `input`, once it names work that can still keep a promise or has.
@@ -685,6 +765,8 @@ impl MemoryTools {
             ));
         }
         let mut body = record.body;
+        let on_a_card = body["keptBy"].as_str().is_some_and(|by| by.contains('/'));
+        let new = !on_a_card && body["movedFrom"].is_null();
         let mut reply = json!({"linked": id, "kept_by": kept_by});
         if !input["step_number"].is_null()
             || optional_str(input, "step")?.is_some()
@@ -692,12 +774,17 @@ impl MemoryTools {
         {
             let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
             let number = step_number(input, &id, steps)?;
-            let Some((card, _)) = kept_by
+            let Some((card, row)) = kept_by
                 .split_once('#')
                 .filter(|(card, row)| card.contains('/') && rows::row_id(row))
             else {
                 return Err("link a step with `kept_by` as track/slug#row, using the card's kebab-case row id".into());
             };
+            if rows::Cards::default().refuses(&self.bundle_root, card, row) {
+                return Err(format!(
+                    "`kept_by`: {card} has no row `{row}`, and Desk takes at most 40 characters for a new one"
+                ));
+            }
             match keeper(&self.store, &self.bundle_root, card) {
                 Keeper::Gone(why) => {
                     return Err(format!(
@@ -722,15 +809,28 @@ impl MemoryTools {
                     "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
                 }));
             }
+            // Its parts come along once it's on a card that can hold them; see `name_parts`.
+            let was_on = body["keptBy"]
+                .as_str()
+                .filter(|by| by.contains('/') && *by != kept_by && unfinished_ask(&body));
+            if let Some(was_on) = was_on.map(|by| json!(by)) {
+                rows::Cards::default().keep_links(&self.bundle_root, &mut body);
+                match body["movedFrom"].as_array_mut() {
+                    Some(cards) if cards.contains(&was_on) => {}
+                    Some(cards) => cards.push(was_on),
+                    None => body["movedFrom"] = json!([was_on]),
+                }
+            }
             body["keptBy"] = json!(kept_by);
             reply["next"] = json!(unkept(&self.store, &self.bundle_root, &body));
         }
+        let named = self.name_parts(&id, &mut body, new)?;
         body["updatedAt"] = json!(format_iso8601_utc(self.clock.now_ms()));
         self.store
             .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
         self.after_write();
-        self.card_updates(&mut reply, &body);
+        self.card_updates(&mut reply, &body, &named);
         Ok(self.redacted_json(&reply))
     }
 
@@ -1211,7 +1311,7 @@ impl ToolExecutor for MemoryTools {
                         "friend": {"type": "string", "description": "For `open`: who the promise is to, as a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence; optional with `words`."},
                         "words": {"type": "string", "description": "For `open`: what the person asked, copied exactly from a message they sent me."},
-                        "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in order. With a card in `kept_by`, use its exact Steps row ids, e.g. [\"book-boat\", \"tell-sam\"]; otherwise a few words each. To show who has a step, put `Promise-Step: id#number` on its own line in the session brief or task/watch prompt."},
+                        "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in order. A few words each, or the exact id of a row that is already on the card in `kept_by`, e.g. [\"book-boat\", \"tell Sam\"]. Each one in words gets its own row there; the reply has the `card_updates` that add them. To show who has a step, put `Promise-Step: id#number` on its own line in the session brief or task/watch prompt."},
                         "step_number": {"type": "integer", "minimum": 1, "description": "For `step` or `link`: its original number, starting at 1, not its place among the steps left. For `step`, give the promise `id` and a `note` saying what was done."},
                         "step": {"type": "string", "description": "For `step` or `link`, instead of `step_number`: the exact words of a step with a unique name."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
