@@ -6714,6 +6714,10 @@ impl Host {
                 break;
             }
             match link.imessage_receipt(&params, left) {
+                // A permanent ID proves acceptance, but the chat still lacks a delivery verdict.
+                Ok(receipt) if receipt["delivered_at"] == ouro_sense_sdk::DELIVERY_UNCONFIRMED => {
+                    continue;
+                }
                 Ok(receipt) => {
                     store.record_receipt(key, &receipt, self.now())?;
                     if params.composed_ui.is_none() {
