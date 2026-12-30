@@ -542,15 +542,16 @@ enum NotStarted {
     Now(String),
 }
 
-/// Opens the [`ToolContext::action_key`] of a command that is started again, before its watch's id.
+/// Opens the [`ToolContext::action_key`] of a command that is started again, before who its watch
+/// was made for.
 const RELAUNCH: &str = "relaunch:";
 
 /// Who `ctx`'s call is made for: a command started again is still its watch's, whoever the chat's
 /// turn runs for now.
-pub(crate) fn runs_for(arc: &ArcStore, ctx: &ToolContext) -> Option<MadeFor> {
-    let watch = (ctx.action_key.as_deref()).and_then(|key| key.strip_prefix(RELAUNCH));
-    match watch {
-        Some(id) => arc.get_scheduled_task(id).ok()??.body.made_for,
+pub(crate) fn runs_for(ctx: &ToolContext) -> Option<MadeFor> {
+    let again = (ctx.action_key.as_deref()).and_then(|key| key.strip_prefix(RELAUNCH));
+    match again {
+        Some(made_for) => serde_json::from_str(made_for).ok()?,
         None => steering::runs_for(&ctx.session_id),
     }
 }
@@ -580,7 +581,7 @@ fn relaunch(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("scheduled:{}", task.id));
     let trust = crate::heart::scheduler::resolve_task_trust(task);
-    let key = format!("{RELAUNCH}{}", task.id);
+    let key = format!("{RELAUNCH}{}", json!(task.body.made_for));
     let now = |e: crate::DaemonError| NotStarted::Now(e.to_string());
     if daemon
         .refuses_unattended(trust, &call)

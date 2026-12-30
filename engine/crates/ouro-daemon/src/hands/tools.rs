@@ -3164,10 +3164,8 @@ impl HostedSearch for DaemonCopilotSearch {
 /// Where a turn's file tools and commands work, which knows who the turn runs for: all of them go
 /// by the same one, or a file one of them makes is out of another's reach.
 pub(crate) fn place(workspace: &Path, bundle: &Path, store: Arc<ArcStore>) -> Place {
-    Place::new(workspace, bundle, Some(Arc::clone(&store)))
-        .with_runs_for(Arc::new(move |ctx| {
-            crate::heart::monitors::runs_for(&store, ctx)
-        }))
+    Place::new(workspace, bundle, Some(store))
+        .with_runs_for(Arc::new(crate::heart::monitors::runs_for))
         .with_in_own_name(Arc::new(crate::heart::monitors::in_own_name))
 }
 

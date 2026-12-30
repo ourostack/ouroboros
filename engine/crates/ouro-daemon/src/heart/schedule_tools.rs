@@ -1317,7 +1317,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. If that machine can't be heard, the cancel is saved for it, except a guest's, and `job` says the job isn't confirmed stopped. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
+                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. If that machine can't be heard, the cancel is saved for it (a guest's only when this machine has the watch's record), and `job` says the job isn't confirmed stopped. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],
