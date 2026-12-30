@@ -1,0 +1,1 @@
+A Telegram chat saved by an older version now leaves `query_active_work` once the agent answers a new message there. Messages it had already dealt with no longer count as waiting, and a new message still does until it is answered.

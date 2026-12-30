@@ -3,7 +3,7 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import { emitNervesEvent } from "../nerves/runtime"
 import { bindPrivilegedFailsafeArtifact, ExternalEventScanCache, type ExternalEventRecord } from "../heart/external-events/router"
-import { loadSessionEnvelopeFile, projectedSessionEventIds, selectEffectiveSessionEvents, type SessionEnvelope, type SessionEvent, type SessionIngressRelations } from "../heart/session-events"
+import { inboundProvenance, loadSessionEnvelopeFile, projectedSessionEventIds, selectEffectiveSessionEvents, type SessionEnvelope, type SessionEvent, type SessionIngressRelations } from "../heart/session-events"
 import { currentSessionTurnLease, readSessionTransaction, withSessionTurnLease, writeSessionTransaction, type SessionTurnLease } from "../mind/session-transaction"
 import { escapeTelegramHtml, sendTelegramText, splitTelegramText, TelegramApiError, type TelegramBotApi } from "./telegram-client"
 import { renderTelegramMarkdown, renderTelegramMarkdownSafe, splitTelegramMarkdown } from "./telegram-markdown"
@@ -827,7 +827,7 @@ export function appendTelegramInboundEvent(envelope: SessionEnvelope, input: { t
       supersedesEventId: null,
       redactsEventId: null,
     },
-    provenance: { captureKind: "live", legacyVersion: null, sourceMessageIndex: null },
+    provenance: { captureKind: "live", legacyVersion: null, sourceMessageIndex: null, ...inboundProvenance({ references: [input.reference] }) },
   }
   const priorIds = projectedSessionEventIds(envelope)
   return {
