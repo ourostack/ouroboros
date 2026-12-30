@@ -581,7 +581,7 @@ fn relaunch(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("scheduled:{}", task.id));
     let trust = crate::heart::scheduler::resolve_task_trust(task);
-    let key = format!("{RELAUNCH}{}", json!(task.body.made_for));
+    let key = format!("{RELAUNCH}{}", json!(task.made_for));
     let now = |e: crate::DaemonError| NotStarted::Now(e.to_string());
     if daemon
         .refuses_unattended(trust, &call)
