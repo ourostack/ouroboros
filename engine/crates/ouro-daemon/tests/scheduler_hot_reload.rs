@@ -255,16 +255,17 @@ impl ModelExecutor for Grown {
 fn an_agent_changes_its_own_psyche_from_its_built_in_heartbeat() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path());
+    write_file(&root, "habits/standup.md", &habit("paused", "30m", STANDUP));
     let (clock, daemon) = open(&root, at("2026-12-10T08:30:00Z"));
     let scheduler = BackgroundScheduler::new(
         Arc::clone(&daemon),
         Arc::new(Grown::default()),
         SchedulerConfig::default(),
     );
-    let mut ran = scheduler.tick().habits_ran;
-    clock.advance(31 * MINUTE_MS);
-    ran.extend(scheduler.tick().habits_ran);
-    assert!(ran.contains(&"heartbeat".to_string()), "{ran:?}");
+    scheduler.tick();
+    clock.advance(30 * MINUTE_MS);
+    let beat = scheduler.tick();
+    assert_eq!(beat.habits_ran, ["heartbeat"], "{beat:?}");
     let reopened = Daemon::open(&root).unwrap();
     let soul = reopened
         .bundle()
