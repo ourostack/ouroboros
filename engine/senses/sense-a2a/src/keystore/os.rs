@@ -6,10 +6,10 @@
 //! exit-code handling is tested everywhere with a scripted tool instead of the real keychain.
 
 use super::{A2AKeyStore, KeyCustody, KeyStoreError, decode_seed_b64, encode_seed_b64};
+use ouro_core::exec::OutputOnceEnded;
 use ouro_core::macos_keychain as mac;
 pub use ouro_core::macos_keychain::Reply as ToolOutput;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -88,24 +88,11 @@ impl KeychainTool for SystemKeychainTool {
         args: &[&str],
         stdin: Option<&[u8]>,
     ) -> std::io::Result<ToolOutput> {
-        let mut child = Command::new(program)
+        // A tool that exits without reading its input still reports why through its status.
+        let input = stdin.map(|input| Zeroizing::new(input.to_vec()));
+        let out = Command::new(program)
             .args(args)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            // A tool that exits without reading its input still reports why through its status.
-            match pipe.write_all(input) {
-                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e),
-                _ => {}
-            }
-        }
-        let out = child.wait_with_output()?;
+            .output_fed_once_ended(input)?;
         Ok(ToolOutput {
             code: out.status.code(),
             stdout: Zeroizing::new(out.stdout),

@@ -102,12 +102,13 @@ fn ancestors() -> Vec<u32> {
     let mut out = Vec::new();
     #[cfg(unix)]
     {
+        use ouro_core::exec::OutputOnceEnded;
         let mut pid = std::os::unix::process::parent_id();
         while pid > 1 && out.len() < 10 {
             out.push(pid);
             let parent = std::process::Command::new("ps")
                 .args(["-o", "ppid=", "-p", &pid.to_string()])
-                .output()
+                .output_once_ended()
                 .ok()
                 .and_then(|o| String::from_utf8(o.stdout).ok())
                 .and_then(|s| s.trim().parse::<u32>().ok());

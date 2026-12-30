@@ -9,6 +9,8 @@
 //! - Talks to a live `ouro-daemon` over its bearer-authenticated loopback Control API when
 //!   running, or operates directly on the local `.ouro` bundle otherwise.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod acp;
 mod auto_update;
 pub mod ax;

@@ -1,6 +1,8 @@
 //! `sense-mail`: Mail sense binary. Zero embedded SMTP listener; configured by CLI arguments
 //! and files only (zero environment variables).
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 use ouro_sense_sdk::keychain::keychain_secret;
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};

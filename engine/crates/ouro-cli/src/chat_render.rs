@@ -6,7 +6,7 @@
 
 use super::tokens;
 use serde_json::Value;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -765,12 +765,17 @@ static PANIC_HOOK: OnceLock<()> = OnceLock::new();
 
 /// Runs `stty` on the controlling terminal; its output, or `None` without one.
 fn stty(args: &[&str]) -> Option<String> {
-    let tty = std::fs::File::open("/dev/tty").ok()?;
+    use ouro_core::exec::OutputOnceEnded;
+    // GNU's name for the option that says which terminal, and BSD's.
+    let on = if cfg!(target_os = "linux") {
+        "-F"
+    } else {
+        "-f"
+    };
     let out = Command::new("stty")
+        .args([on, "/dev/tty"])
         .args(args)
-        .stdin(Stdio::from(tty))
-        .stderr(Stdio::null())
-        .output()
+        .output_once_ended()
         .ok()?;
     out.status
         .success()

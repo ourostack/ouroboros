@@ -16,6 +16,8 @@
 //!   outbound delivery judged by the peer's own JSON-RPC answer: a refusal is an error, never
 //!   a receipt, and only an unreached peer's message goes to the relay.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod attachments;
 pub mod crypto;
 pub mod handoff;

@@ -301,26 +301,24 @@ fn a_hung_hook_times_out_without_stalling_and_its_policy_settles_it() {
 
 #[cfg(unix)]
 #[test]
-fn a_hook_whose_child_holds_its_output_open_is_killed_with_the_child() {
+fn a_hook_is_over_when_it_exits_and_what_it_left_running_is_killed() {
     let dir = tempdir().unwrap();
     let marker = dir.path().join("still-running");
     let set = hooks(json!({"hooks": [{
         "event": "postToolUse",
-        "timeout_ms": 200,
+        "timeout_ms": 20_000,
         "fail_policy": "fail_open",
         "action": {"command": "/bin/sh", "args": [
-            "-c", "(sleep 1; touch \"$0\") & echo '{}'", marker.to_string_lossy()
+            "-c", "(sleep 2; touch \"$0\") & echo '{}'", marker.to_string_lossy()
         ]}
     }]}));
     let started = Instant::now();
     let out = set.run(HookEvent::PostToolUse, "search", &json!({}));
-    assert!(started.elapsed() < Duration::from_secs(5));
-    assert_eq!(out.runs[0].result, HookResult::TimedOut);
-    let detail = out.runs[0].detail.clone().unwrap_or_default();
-    assert!(detail.contains("kept its output open"), "{detail}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(out.runs[0].result, HookResult::Allowed);
     // The background child was killed with the hook's process group.
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(!marker.exists(), "the hook's child outlived its timeout");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(!marker.exists(), "the hook's child outlived it");
 }
 
 #[cfg(unix)]

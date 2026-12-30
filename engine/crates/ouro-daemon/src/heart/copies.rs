@@ -652,6 +652,7 @@ fn os_machine_id() -> Option<String> {
 
 #[cfg(windows)]
 fn os_machine_id() -> Option<String> {
+    use ouro_core::exec::OutputOnceEnded;
     let out = std::process::Command::new("reg")
         .args([
             "query",
@@ -659,7 +660,7 @@ fn os_machine_id() -> Option<String> {
             "/v",
             "MachineGuid",
         ])
-        .output()
+        .output_once_ended()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     // `    MachineGuid    REG_SZ    0a1b…`

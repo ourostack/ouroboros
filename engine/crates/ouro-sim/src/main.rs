@@ -3,6 +3,8 @@
 //! Usage:
 //!   ouro-sim [--seed <u64>] [--seeds <count>] [--scenario <name>] [--json]
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 use ouro_sim::{ALL_SCENARIOS, DEFAULT_SEEDS, Scenario, run_matrix};
 use std::process::ExitCode;
 

@@ -5,6 +5,7 @@
 //! verdict, and pages written out per second, which says it is paying for the shortage now.
 
 use crate::doctor_report::Line;
+use ouro_core::exec::OutputOnceEnded;
 use serde_json::{Value, json};
 use std::process::Command;
 
@@ -12,7 +13,7 @@ use std::process::Command;
 /// second to count the pages written out.
 pub(crate) fn read() -> Option<Value> {
     let run = |program: &str, args: &[&str]| {
-        let out = Command::new(program).args(args).output().ok()?;
+        let out = Command::new(program).args(args).output_once_ended().ok()?;
         String::from_utf8(out.stdout).ok()
     };
     from(run)

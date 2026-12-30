@@ -4,6 +4,8 @@
 //! (sense host, sandbox); `Clock` and `Rng` are here because the turn loop, approvals and
 //! sub-agent deadlines already depend on deterministic time and entropy.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod accept;
 pub mod breaker;
 pub mod build;

@@ -13,6 +13,8 @@
 //!   is iMessage, the same words plain on SMS), typing keepalives while the agent works, tapback reactions,
 //!   attachments (images, with or without a caption) and idempotency-key deduplication.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod api;
 pub mod balloon;
 pub mod catch_up;

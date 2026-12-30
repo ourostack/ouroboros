@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
 /// still be working, so `scheduler.detachedTurnIdleMinutes` starts above it.
@@ -75,50 +76,134 @@ pub fn find_program(cmd: &mut std::process::Command) {
 
 /// [`std::process::Command::output`] for a program that may run beside others.
 pub trait OutputOnceEnded {
-    /// The program's exit status and all it wrote. It reads until the program ends, not until its
-    /// output closes: macOS can't make a pipe or socket that new processes never inherit, so an
-    /// unrelated process started at that moment can hold it open for as long as it lives. What
-    /// something the program left running writes later is not read. Standard input is empty.
-    fn output_once_ended(&mut self) -> std::io::Result<std::process::Output>;
+    /// The program's exit status and all it wrote, read as [`Started`] reads it. Standard input
+    /// is empty.
+    fn output_once_ended(&mut self) -> std::io::Result<std::process::Output> {
+        self.output_fed_once_ended(None)
+    }
+
+    /// [`Self::output_once_ended`], with `input` on its standard input (wiped once written).
+    fn output_fed_once_ended(
+        &mut self,
+        input: Option<Zeroizing<Vec<u8>>>,
+    ) -> std::io::Result<std::process::Output>;
 }
 
 impl OutputOnceEnded for std::process::Command {
-    #[cfg(not(unix))]
-    fn output_once_ended(&mut self) -> std::io::Result<std::process::Output> {
-        self.stdin(std::process::Stdio::null()).output()
+    fn output_fed_once_ended(
+        &mut self,
+        input: Option<Zeroizing<Vec<u8>>>,
+    ) -> std::io::Result<std::process::Output> {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let ended = Started::new(self, input)?.finish(&mut stdout, &mut stderr, &|| false)?;
+        Ok(std::process::Output {
+            status: ended.status,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+/// A running program whose output is read until the program ends, not until its output closes:
+/// macOS can't make a pipe that new processes never inherit, so an unrelated process started at
+/// that moment can hold it open for as long as it lives. What something the program left running
+/// writes later is not read. Windows has no such gap, so there it is read until it closes.
+pub struct Started {
+    child: std::process::Child,
+    out: Stream,
+    err: Stream,
+}
+
+/// How a [`Started`] program ended.
+pub struct Ended {
+    pub status: std::process::ExitStatus,
+    /// Whether another process still had the program's output open.
+    pub held: bool,
+}
+
+impl Started {
+    /// Starts `cmd` with `input` on its standard input (wiped once written), or with none.
+    pub fn new(
+        cmd: &mut std::process::Command,
+        input: Option<Zeroizing<Vec<u8>>>,
+    ) -> std::io::Result<Self> {
+        use std::process::Stdio;
+        let mut child = cmd
+            .stdin(match input {
+                Some(_) => Stdio::piped(),
+                None => Stdio::null(),
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+            // A program that exits without reading gets a broken pipe here; its status says why.
+            std::thread::spawn(move || {
+                let _ = std::io::Write::write_all(&mut pipe, &input);
+            });
+        }
+        let streams = Stream::new(child.stdout.take())
+            .and_then(|out| Ok((out, Stream::new(child.stderr.take())?)));
+        match streams {
+            Ok((out, err)) => Ok(Self { child, out, err }),
+            Err(e) => {
+                crate::hooks::stop_process_group(&mut child);
+                Err(e)
+            }
+        }
     }
 
-    #[cfg(unix)]
-    fn output_once_ended(&mut self) -> std::io::Result<std::process::Output> {
-        use std::os::{fd::OwnedFd, unix::net::UnixStream};
-        use std::process::Stdio;
-        let (mut out, its_out) = UnixStream::pair()?;
-        let (mut err, its_err) = UnixStream::pair()?;
-        out.set_nonblocking(true)?;
-        err.set_nonblocking(true)?;
-        self.stdin(Stdio::null())
-            .stdout(OwnedFd::from(its_out))
-            .stderr(OwnedFd::from(its_err));
-        let child = self.spawn();
-        // Lets go of the program's ends, which `self` would keep.
-        self.stdout(Stdio::null()).stderr(Stdio::null());
-        let mut child = child?;
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Hands what the program writes to `out` and `err` until it ends. Stops it, and its process
+    /// group if it has its own, when either can't take more or once `stop` says so (`TimedOut`).
+    pub fn finish(
+        mut self,
+        out: &mut dyn std::io::Write,
+        err: &mut dyn std::io::Write,
+        stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<Ended> {
+        let ended = self.read(out, err, stop);
+        if ended.is_err() {
+            crate::hooks::kill_group(self.child.id());
+            let _ = self.child.kill();
+            // The second `ouro_cli::output_fed_until` has long given it: a kernel that can't stop
+            // it at once must not hold the caller.
+            let by = Instant::now() + Duration::from_secs(1);
+            while matches!(self.child.try_wait(), Ok(None)) {
+                if Instant::now() >= by {
+                    std::thread::spawn(move || self.child.wait());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        ended
+    }
+
+    fn read(
+        &mut self,
+        out: &mut dyn std::io::Write,
+        err: &mut dyn std::io::Write,
+        stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<Ended> {
         let mut pause = Duration::from_millis(1);
         loop {
             // Looked at before reading, so all the program wrote is there to read.
-            let ended = child.try_wait()?;
-            let before = stdout.len() + stderr.len();
-            read_waiting(&mut out, &mut stdout)?;
-            read_waiting(&mut err, &mut stderr)?;
-            if let Some(status) = ended {
-                return Ok(std::process::Output {
+            if let Some(status) = self.child.try_wait()? {
+                let out_held = self.out.rest(out, stop)?;
+                let err_held = self.err.rest(err, stop)?;
+                return Ok(Ended {
                     status,
-                    stdout,
-                    stderr,
+                    held: out_held || err_held,
                 });
             }
-            if stdout.len() + stderr.len() > before {
+            if stop() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            if self.out.some(out)? + self.err.some(err)? > 0 {
                 pause = Duration::from_millis(1);
                 continue;
             }
@@ -128,15 +213,105 @@ impl OutputOnceEnded for std::process::Command {
     }
 }
 
-/// Adds what waits in `stream` to `kept`.
+/// One of a program's outputs. Reading it never waits. `None` once it closed.
 #[cfg(unix)]
-fn read_waiting(
-    stream: &mut std::os::unix::net::UnixStream,
-    kept: &mut Vec<u8>,
-) -> std::io::Result<()> {
-    match std::io::Read::read_to_end(stream, kept) {
-        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => Err(e),
-        _ => Ok(()),
+struct Stream(Option<Box<dyn Pipe>>);
+
+#[cfg(unix)]
+trait Pipe: std::io::Read + std::os::fd::AsFd + Send {}
+
+#[cfg(unix)]
+impl<T: std::io::Read + std::os::fd::AsFd + Send> Pipe for T {}
+
+#[cfg(unix)]
+impl Stream {
+    fn new(pipe: Option<impl Pipe + 'static>) -> std::io::Result<Self> {
+        if let Some(pipe) = &pipe {
+            rustix::io::ioctl_fionbio(pipe, true)?;
+        }
+        Ok(Self(pipe.map(|pipe| Box::new(pipe) as _)))
+    }
+
+    /// Hands on some of what waits here, and says how much.
+    fn some(&mut self, to: &mut dyn std::io::Write) -> std::io::Result<usize> {
+        use std::io::ErrorKind;
+        let mut buf = [0; 16 * 1024];
+        let Some(pipe) = &mut self.0 else {
+            return Ok(0);
+        };
+        match pipe.read(&mut buf) {
+            Ok(0) => self.0 = None,
+            Ok(n) => return to.write_all(&buf[..n]).map(|()| n),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(0)
+    }
+
+    /// Hands on what an ended program left here, and says whether another process has it open.
+    fn rest(
+        &mut self,
+        to: &mut dyn std::io::Write,
+        _stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<bool> {
+        let Some(pipe) = &mut self.0 else {
+            return Ok(false);
+        };
+        // No more than waits now: a process that holds it open could go on writing for ever.
+        let left = rustix::io::ioctl_fionread(&*pipe)?;
+        std::io::copy(&mut std::io::Read::take(&mut *pipe, left), to)?;
+        Ok(!matches!(pipe.read(&mut [0]), Ok(0)))
+    }
+}
+
+/// One of a program's outputs, read on its own thread. `None` once it closed.
+#[cfg(not(unix))]
+struct Stream(Option<std::sync::mpsc::Receiver<Vec<u8>>>);
+
+#[cfg(not(unix))]
+impl Stream {
+    fn new(pipe: Option<impl std::io::Read + Send + 'static>) -> std::io::Result<Self> {
+        Ok(Self(pipe.map(|mut pipe| {
+            // A few chunks, so a program that writes faster than its reader waits for it.
+            let (tx, rx) = std::sync::mpsc::sync_channel(4);
+            std::thread::spawn(move || {
+                let mut buf = [0; 16 * 1024];
+                while let Ok(n @ 1..) = pipe.read(&mut buf) {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        return;
+                    }
+                }
+            });
+            rx
+        })))
+    }
+
+    /// Hands on some of what waits here, and says how much.
+    fn some(&mut self, to: &mut dyn std::io::Write) -> std::io::Result<usize> {
+        use std::sync::mpsc::TryRecvError;
+        match self.0.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+            Some(Ok(chunk)) => return to.write_all(&chunk).map(|()| chunk.len()),
+            Some(Err(TryRecvError::Disconnected)) => self.0 = None,
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+        Ok(0)
+    }
+
+    /// Hands on the rest until it closes, so no other process has it open then.
+    fn rest(
+        &mut self,
+        to: &mut dyn std::io::Write,
+        stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<bool> {
+        while self.0.is_some() {
+            if self.some(to)? == 0 {
+                if stop() {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -203,6 +378,50 @@ mod tool_path_tests {
         assert_eq!(said.stderr, b"why\n");
         let missing = std::process::Command::new("/no/such/program").output_once_ended();
         assert!(missing.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_program_is_fed_and_says_who_holds_its_output() {
+        use super::{OutputOnceEnded, Started};
+        let sh = |script: &str| {
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.args(["-c", script]);
+            sh
+        };
+        let fed = sh("cat; echo done").output_fed_once_ended(Some(b"in,".to_vec().into()));
+        assert_eq!(fed.unwrap().stdout, b"in,done\n");
+        // Scripts write to these by name, which Linux refuses when they are sockets.
+        let named = sh("echo a > /dev/stdout; echo b > /dev/stderr").output_once_ended();
+        let named = named.unwrap();
+        assert_eq!((&*named.stdout, &*named.stderr), (&b"a\n"[..], &b"b\n"[..]));
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let started = Started::new(&mut sh("sleep 30 & echo hi"), None).unwrap();
+        let ended = started.finish(&mut out, &mut err, &|| false).unwrap();
+        assert_eq!((ended.held, &*out), (true, &b"hi\n"[..]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_program_is_stopped_when_asked_and_when_its_output_has_nowhere_to_go() {
+        use super::Started;
+        let began = std::time::Instant::now();
+        let mut long = std::process::Command::new("/bin/sleep");
+        let mut void = std::io::sink();
+        let stopped = (Started::new(long.arg("30"), None).unwrap())
+            .finish(&mut void, &mut std::io::sink(), &|| true)
+            .err();
+        assert_eq!(stopped.unwrap().kind(), std::io::ErrorKind::TimedOut);
+        let mut endless = std::process::Command::new("/usr/bin/yes");
+        // A slice takes no more than its length.
+        let full = (Started::new(&mut endless, None).unwrap())
+            .finish(&mut &mut [0; 10][..], &mut void, &|| false)
+            .err();
+        assert_eq!(full.unwrap().kind(), std::io::ErrorKind::WriteZero);
+        assert!(began.elapsed() < std::time::Duration::from_secs(20));
     }
 
     #[cfg(unix)]

@@ -12,6 +12,8 @@
 //! goes down mid-run, taken over by another copy. It drives `ouro-daemon`, which this library may
 //! not depend on.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod prng;
 pub mod scenarios;
 

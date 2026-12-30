@@ -5,6 +5,8 @@
 //! The SDK owns authentication, reconnection, heartbeats, backpressure, replay protection and
 //! the authorize-before-execute gate for consequential actions.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod client;
 pub mod gate;
 pub mod health_publisher;
@@ -21,6 +23,7 @@ pub mod waiting;
 pub use client::{ClientConfig, ClientError, ReconnectPolicy, SenseClient, SenseHandler, now_ms};
 pub use health_publisher::HealthPublisher;
 pub use offset::OffsetFile;
+pub use ouro_core::exec::OutputOnceEnded;
 pub use ouro_core::telemetry::{self, MemorySink, NullSink, TelemetrySink};
 pub use ouro_core::turn::{read_local_machine_id, read_local_machine_name};
 pub use protocol::*;

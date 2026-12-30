@@ -18,6 +18,8 @@
 //!
 //! The crate never writes to stdout or stderr; every failure is a typed [`McpError`].
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod acp;
 pub mod client;
 pub mod error;

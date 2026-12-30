@@ -1,11 +1,11 @@
 //! Programs v2 needs that a new Mac lacks. One a person installed is used as it is; a missing one
 //! is downloaded, so an agent works on a Mac it just moved to with nobody installing anything.
 
-use crate::exec::OutputOnceEnded;
+use crate::exec::{OutputOnceEnded, Started};
 use sha2::{Digest, Sha256};
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -30,6 +30,22 @@ fn node() -> Download {
     Download {
         url: format!("https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-{arch}.tar.gz"),
         sha256: sha256.into(),
+    }
+}
+
+/// Runs `curl` and puts what it writes in `file`. It is over when `curl` ends, whatever other
+/// process has its output open by then: a turn waits for this, with no deadline of its own.
+fn save_output(curl: &mut Command, file: &mut std::fs::File) -> Result<(), String> {
+    let mut why = Vec::new();
+    let ended = Started::new(curl, None)
+        .map_err(|e| format!("curl could not start: {e}"))?
+        .finish(file, &mut why, &|| false)
+        // On the disk before it gets its name, so losing power leaves no broken program.
+        .and_then(|ended| file.sync_all().map(|()| ended))
+        .map_err(|e| e.to_string())?;
+    match ended.status.success() {
+        true => Ok(()),
+        false => Err(String::from_utf8_lossy(&why).trim().into()),
     }
 }
 
@@ -215,25 +231,10 @@ impl Download {
                 .map_err(io)?;
             let have = file.seek(SeekFrom::End(0)).map_err(io)?.to_string();
             // A connection that brings nothing for a minute is dead: without this, curl waits on.
-            let mut curl = Command::new("curl")
-                .args(["-fsSL", "--speed-limit", "1", "--speed-time", "60", "-C"])
-                .args([&have, &self.url])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| fail(format!("curl could not start: {e}")))?;
-            let copied = match curl.stdout.take() {
-                Some(mut bytes) => std::io::copy(&mut bytes, &mut file),
-                None => Ok(0),
-            }
-            // On the disk before it gets its name, so losing power leaves no broken program.
-            .and_then(|_| file.sync_all());
-            let out = curl.wait_with_output().map_err(io)?;
-            copied.map_err(io)?;
-            if !out.status.success() {
-                return Err(fail(String::from_utf8_lossy(&out.stderr).trim().into()));
-            }
+            let mut curl = Command::new("curl");
+            curl.args(["-fsSL", "--speed-limit", "1", "--speed-time", "60", "-C"])
+                .args([&have, &self.url]);
+            save_output(&mut curl, &mut file).map_err(fail)?;
             if !self.is(&part) {
                 if to.is_file() {
                     return Ok(());
@@ -296,6 +297,28 @@ impl Download {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// What `curl` leaves running stands in for a process macOS let inherit its output.
+    #[test]
+    fn a_download_is_over_when_curl_ends_whatever_else_has_its_output_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("tool");
+        let mut file = std::fs::File::create(&to).unwrap();
+        let began = std::time::Instant::now();
+        let mut curl = Command::new("/bin/sh");
+        // More than a pipe holds, so it is read while `curl` runs too.
+        curl.args(["-c", "sleep 30 & printf '%0300000d' 7"]);
+        save_output(&mut curl, &mut file).unwrap();
+        let mut refused = Command::new("/bin/sh");
+        refused.args(["-c", "sleep 30 & echo 'not found' >&2; exit 22"]);
+        assert_eq!(
+            save_output(&mut refused, &mut file).unwrap_err(),
+            "not found"
+        );
+        assert!(began.elapsed() < Duration::from_secs(20));
+        let got = std::fs::read(&to).unwrap();
+        assert_eq!((got.len(), got.ends_with(b"07")), (300_000, true));
+    }
 
     #[test]
     fn a_program_that_comes_in_an_archive_is_unpacked_whole_or_not_at_all() {

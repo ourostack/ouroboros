@@ -295,7 +295,9 @@ fn communicate(
     } else {
         Ok(())
     };
-    // Do not reap the leader while a descendant can still have one of the pipes open.
+    // Do not reap the leader while a descendant can still have one of the pipes open. An unrelated
+    // process can hold one too (see `exec::Started`). The deadline is enough for that here:
+    // saves are rare, and one that timed out says so and can be made again.
     let stdout = Zeroizing::new(receive(out, deadline)?);
     let stderr = receive(err, deadline)?;
     let status = loop {

@@ -9,6 +9,7 @@
 //!   atomically with `.bak` rollback on error.
 
 use crate::previous::{self, Hold};
+use ouro_core::exec::OutputOnceEnded;
 use ouro_core::{Clock, OsRng, SystemClock, random_hex};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -21,6 +22,11 @@ use zeroize::Zeroizing;
 
 #[path = "build_source.rs"]
 mod source;
+
+/// How [`source`] runs `git` here. The build script has its own, without `ouro-core`.
+fn output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    cmd.output_once_ended()
+}
 
 pub const DEFAULT_REPO: &str = "ourostack/ouroboros";
 pub(crate) const NOT_INSTALLED: &str = "not_installed";
@@ -918,7 +924,7 @@ fn extract_tar_gz(archive_path: &Path, staging_dir: &Path) -> Result<(), String>
     let list_out = Command::new(&tar)
         .arg("-tzf")
         .arg(archive_path)
-        .output()
+        .output_once_ended()
         .map_err(|e| format!("failed to inspect release archive with tar: {e}"))?;
     if !list_out.status.success() {
         return Err(format!(
@@ -936,7 +942,7 @@ fn extract_tar_gz(archive_path: &Path, staging_dir: &Path) -> Result<(), String>
         .arg(archive_path)
         .arg("-C")
         .arg(staging_dir)
-        .output()
+        .output_once_ended()
         .map_err(|e| format!("failed to extract release archive with tar: {e}"))?;
     if !extract_out.status.success() {
         return Err(format!(
@@ -965,7 +971,7 @@ fn extract_zip(archive_path: &Path, staging_dir: &Path) -> Result<(), String> {
         );
         let list_out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &list_script])
-            .output()
+            .output_once_ended()
             .map_err(|e| format!("failed to inspect zip archive via powershell: {e}"))?;
         if !list_out.status.success() {
             return Err(format!(
@@ -984,7 +990,7 @@ fn extract_zip(archive_path: &Path, staging_dir: &Path) -> Result<(), String> {
         );
         let ext_out = Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &extract_script])
-            .output()
+            .output_once_ended()
             .map_err(|e| format!("failed to extract zip archive via powershell: {e}"))?;
         if !ext_out.status.success() {
             return Err(format!(
@@ -1447,7 +1453,7 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
         .env("CARGO_TARGET_DIR", &output)
         .env("CARGO_BUILD_BUILD_DIR", &output)
         .env_remove("OURO_V2_VERSION")
-        .output()
+        .output_once_ended()
         .map_err(|e| format!("could not start Cargo: {e}"))?;
     if !result.status.success() {
         return Err(format!(

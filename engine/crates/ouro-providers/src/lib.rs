@@ -2,6 +2,8 @@
 //! `ouro_core::exec::ModelExecutor`, really streams (`stream: true`) over a blocking
 //! [`transport::HttpTransport`], and converts its wire format to `ModelEvent`s.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod anthropic;
 pub mod catalog;
 pub mod chat;

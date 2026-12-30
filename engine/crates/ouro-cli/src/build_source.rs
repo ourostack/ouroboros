@@ -15,13 +15,14 @@ pub const INPUTS: &[&str] = &[
 ];
 
 pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(["--no-optional-locks", "--no-replace-objects"])
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
+    let out = super::output(
+        Command::new("git")
+            .current_dir(dir)
+            .args(["--no-optional-locks", "--no-replace-objects"])
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0"),
+    )
+    .ok()?;
     if !out.status.success() {
         return None;
     }

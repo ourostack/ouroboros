@@ -3,6 +3,8 @@
 //! `ouro-mcp`/`acp`, provider failover + Copilot token exchange, OS keychain/vault credentials,
 //! debounced git-sync snapshot export, and the authenticated loopback HTTP/WebSocket Control API.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod agent_json;
 pub mod composed_ui;
 pub mod control_api;

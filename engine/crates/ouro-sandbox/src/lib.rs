@@ -14,12 +14,16 @@
 //! * [`SandboxSpec::unsandboxed`] is the owner's own commands: they run as their terminal would
 //!   run them, and the result's backend is [`BackendKind::Unsandboxed`].
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod canary;
 mod container;
 mod exec;
 mod landlock;
 mod paths;
 mod probe;
+// Its reads of `ps` go with #5196, which asks the kernel instead.
+#[allow(clippy::disallowed_methods)]
 mod procinfo;
 mod seatbelt;
 mod seccomp;

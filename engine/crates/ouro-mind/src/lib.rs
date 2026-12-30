@@ -4,6 +4,8 @@
 //! Depends on `ouro-core` only: models are reached through `ModelExecutor`, tools through
 //! `ToolExecutor`, so this crate stays below the provider and tool layers.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod budget;
 pub mod bundle;
 pub mod context;

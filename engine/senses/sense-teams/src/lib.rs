@@ -82,6 +82,8 @@
 //! The plugin is configured only by arguments and files (see the `sense-teams` binary); it
 //! reads no environment variables.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod activity;
 pub mod card;
 pub mod connector;

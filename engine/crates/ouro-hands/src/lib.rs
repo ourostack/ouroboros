@@ -2,6 +2,8 @@
 //! restart-surviving background jobs, filesystem, web, search, vision, sub-agent tools) and the
 //! Agent Plugins 1.0 loader with its embedded skills.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod alarms;
 mod amazon;
 mod diagnose;

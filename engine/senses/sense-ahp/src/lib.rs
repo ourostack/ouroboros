@@ -67,6 +67,8 @@
 //!   queued and pending steering messages are not kept. Each chat keeps its last 200
 //!   finished turns. Without a state file nothing is saved.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod conn;
 mod envelope;
 mod error;

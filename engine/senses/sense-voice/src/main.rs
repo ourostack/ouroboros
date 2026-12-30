@@ -8,6 +8,8 @@
 //! at startup it reports `error`; once that changes it exits non-zero so its supervisor starts it
 //! again.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 use ouro_sense_sdk::keychain::keychain_secret;
 use ouro_sense_sdk::now_ms;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};

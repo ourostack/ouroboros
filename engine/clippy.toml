@@ -1,3 +1,13 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+# Each crate turns this on for all but its tests, with
+# `#![cfg_attr(not(test), warn(clippy::disallowed_methods))]` at the top of its lib.rs or main.rs.
+[[disallowed-methods]]
+path = "std::process::Command::output"
+reason = "on macOS it can wait for an unrelated process; use `ouro_core::exec::OutputOnceEnded`"
+
+[[disallowed-methods]]
+path = "std::process::Child::wait_with_output"
+reason = "on macOS it can wait for an unrelated process; use `ouro_core::exec::Started`"

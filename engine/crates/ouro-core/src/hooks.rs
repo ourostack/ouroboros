@@ -47,19 +47,20 @@
 //! `ask` blocks as well, because a hook cannot ask a person: the model is told the call needs
 //! confirmation. `allow` means only "no objection": a hook never widens what policy allows.
 //! A command hook runs in its own process group, and the whole group is killed when it runs out
-//! of time, so a hung hook costs at most its timeout.
+//! of time, so a hung hook costs at most its timeout. It is over when it exits: what it left
+//! running with its output still open is killed too, and what it said by then is its answer.
 
 use crate::Trust;
+use crate::exec::Started;
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -204,10 +205,6 @@ const MAX_HOOK_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_HOOK_STDERR_BYTES: usize = 16 * 1024;
 /// Longest stderr excerpt a failure message quotes.
 const STDERR_EXCERPT_CHARS: usize = 400;
-/// How long stderr may stay open after the hook exited before it is read as empty.
-const STDERR_GRACE: Duration = Duration::from_millis(50);
-/// Longest pause between two checks on a running hook.
-const MAX_POLL: Duration = Duration::from_millis(10);
 /// The reason a block gives when the hook gave none.
 const DEFAULT_BLOCK_REASON: &str = "blocked by hook";
 
@@ -1067,8 +1064,6 @@ impl Finished {
     }
 }
 
-type Pipe = Receiver<Result<Vec<u8>, String>>;
-
 fn run_command(
     entry: &Entry,
     command: &str,
@@ -1077,10 +1072,7 @@ fn run_command(
     timeout_ms: u64,
 ) -> Result<Finished, Failure> {
     let mut cmd = Command::new(entry.program(command));
-    cmd.args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(args);
     if let Some(dir) = &entry.cwd {
         cmd.current_dir(dir);
     }
@@ -1088,100 +1080,64 @@ fn run_command(
         cmd.env(key, value);
     }
     own_process_group(&mut cmd);
-    let mut child = cmd
-        .spawn()
+    let payload = envelope.to_string().into_bytes();
+    let started = Started::new(&mut cmd, Some(payload.into()))
         .map_err(|e| Failure::failed(format!("cannot start `{command}`: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let payload = envelope.to_string().into_bytes();
-        // A hook that never reads stdin is fine: the write fails once it exits.
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&payload);
-        });
-    }
-    let stdout = read_pipe(child.stdout.take(), MAX_HOOK_OUTPUT_BYTES, true);
-    let stderr = read_pipe(child.stderr.take(), MAX_HOOK_STDERR_BYTES, false);
+    let group = started.id();
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut early = None;
-    let mut pause = Duration::from_millis(1);
-    let status = loop {
-        if early.is_none()
-            && let Ok(read) = stdout.try_recv()
-        {
-            if let Err(why) = read {
-                stop_process_group(&mut child);
-                return Err(Failure::failed(why));
+    let mut stdout = Capped::new(MAX_HOOK_OUTPUT_BYTES, true);
+    let mut stderr = Capped::new(MAX_HOOK_STDERR_BYTES, false);
+    let ended = started
+        .finish(&mut stdout, &mut stderr, &|| Instant::now() >= deadline)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::TimedOut => {
+                Failure::timed_out(format!("timed out after {timeout_ms} ms"))
             }
-            early = Some(read);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(e) => {
-                stop_process_group(&mut child);
-                return Err(Failure::failed(format!("cannot wait for `{command}`: {e}")));
-            }
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            stop_process_group(&mut child);
-            return Err(Failure::timed_out(format!(
-                "timed out after {timeout_ms} ms"
-            )));
-        }
-        std::thread::sleep(pause.min(deadline - now));
-        pause = (pause * 2).min(MAX_POLL);
-    };
-    let out = match early {
-        Some(read) => read,
-        None => match stdout.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(read) => read,
-            Err(_) => {
-                kill_group(child.id());
-                return Err(Failure::timed_out(format!(
-                    "timed out after {timeout_ms} ms: the hook exited, but a process it started kept its output open"
-                )));
-            }
-        },
+            _ => Failure::failed(e.to_string()),
+        })?;
+    if ended.held {
+        // Something the hook left running, which must not outlive it, or an unrelated process,
+        // which isn't in its group.
+        kill_group(group);
     }
-    .map_err(Failure::failed)?;
-    let stdout = String::from_utf8(out).map_err(|_| Failure::failed("hook output is not UTF-8"))?;
-    let stderr = stderr
-        .recv_timeout(STDERR_GRACE)
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    let stdout =
+        String::from_utf8(stdout.kept).map_err(|_| Failure::failed("hook output is not UTF-8"))?;
     Ok(Finished {
-        status,
+        status: ended.status,
         stdout,
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr.kept).into_owned(),
     })
 }
 
-/// Reads a pipe to its end on its own thread. Past `cap` bytes a `strict` pipe is an error;
-/// any other keeps the first `cap` bytes and drains the rest so the writer never stalls.
-fn read_pipe<R: Read + Send + 'static>(pipe: Option<R>, cap: usize, strict: bool) -> Pipe {
-    let (tx, rx) = mpsc::channel();
-    let Some(mut pipe) = pipe else {
-        let _ = tx.send(Ok(Vec::new()));
-        return rx;
-    };
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let read = (&mut pipe).take(cap as u64 + 1).read_to_end(&mut buf);
-        let result = match read {
-            Err(e) => Err(format!("cannot read hook output: {e}")),
-            Ok(_) if buf.len() > cap && strict => Err(format!("hook output exceeded {cap} bytes")),
-            Ok(_) => {
-                if buf.len() > cap {
-                    buf.truncate(cap);
-                    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-                }
-                Ok(buf)
-            }
-        };
-        let _ = tx.send(result);
-    });
-    rx
+/// Keeps the first `cap` bytes written to it. More is an error when `strict`, else dropped, so
+/// the writer never stalls.
+struct Capped {
+    kept: Vec<u8>,
+    cap: usize,
+    strict: bool,
+}
+
+impl Capped {
+    fn new(cap: usize, strict: bool) -> Self {
+        let kept = Vec::new();
+        Self { kept, cap, strict }
+    }
+}
+
+impl Write for Capped {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let room = self.cap - self.kept.len();
+        if self.strict && bytes.len() > room {
+            let why = format!("hook output exceeded {} bytes", self.cap);
+            return Err(std::io::Error::other(why));
+        }
+        self.kept.extend(&bytes[..bytes.len().min(room)]);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Stops a child launched with [`own_process_group`] and everything it started, then reaps it.

@@ -35,6 +35,10 @@ use std::{env, path::Path};
 #[path = "crates/ouro-cli/src/build_source.rs"]
 mod source;
 
+fn output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    cmd.output()
+}
+
 // A shallow boundary older than the common history doesn't affect the result. If either
 // divergent side ends early we cannot prove a negative.
 fn complete_range(commit: &str, tip: &str) -> bool {

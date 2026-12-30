@@ -15,6 +15,8 @@
 //! callers on this machine: its link to the daemon, sends and mailbox reads failing in a row,
 //! and when mail last arrived, as counts and times only.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod adapters;
 pub mod contract;
 pub mod crypto;

@@ -17,6 +17,8 @@
 //! * [`outage_replay`]: replaying a turn the model could not answer once a backoff wait is
 //!   over, while its sense stays connected.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod auth;
 pub mod compose;
 pub mod config;

@@ -1,5 +1,7 @@
 //! Thin CLI shell around the `sense_ahp` library. Arguments only; no environment variables.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 use ouro_sense_sdk::NullSink;
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_ahp::{AhpSense, AhpSenseConfig, ServerConfig, TlsConfig};

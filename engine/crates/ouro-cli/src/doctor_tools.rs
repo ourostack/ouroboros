@@ -2,6 +2,7 @@
 //! Mac an agent just moved to says what is missing before something needs it.
 
 use crate::doctor_report::Line;
+use ouro_core::exec::OutputOnceEnded;
 use ouro_core::tools::{Tools, Waiting};
 use ouro_daemon::ActionName;
 use ouro_daemon::Daemon;
@@ -228,7 +229,7 @@ fn has_git(tools: &Tools) -> bool {
     tools.find("git").is_ok_and(|git| git != apples)
         || std::process::Command::new("/usr/bin/xcode-select")
             .arg("-p")
-            .output()
+            .output_once_ended()
             .is_ok_and(|out| out.status.success())
 }
 

@@ -12,6 +12,8 @@
 //!   live database taken while the daemon keeps writing, with SHA-256, `PRAGMA integrity_check`
 //!   and retention under `state/backups/`.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod backoff;
 mod backup;
 mod bundle;

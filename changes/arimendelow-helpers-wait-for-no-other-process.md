@@ -1,0 +1,2 @@
+- On a Mac, an unrelated process can no longer hold up a tool download, a hook, a check of mail, iMessage or a key, or an `ouro-v2` command. Each now ends when the program it runs ends.
+- A hook is over when it exits. If it leaves something running that still has its output open, what the hook said counts and the leftover is stopped. Before, the hook counted as timed out.

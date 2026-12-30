@@ -13,6 +13,8 @@
 //! - Single-use HMAC-SHA256 call admission tokens, and typed call-control dispatch
 //!   (`voice_place_call`, `voice_pass`, `voice_send_dtmf`, `voice_end_call`, `response.cancel`).
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod auth;
 pub mod control;
 pub mod floor;

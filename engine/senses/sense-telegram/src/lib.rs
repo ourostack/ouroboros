@@ -1,6 +1,8 @@
 //! Telegram Bot API sense (`sense-telegram`): thin webhook / long-polling transport adapter
 //! built strictly on `ouro-sense-sdk` and `ouro-chat-sense` with zero internal core imports.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod api;
 pub mod outbound;
 pub mod update;

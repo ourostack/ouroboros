@@ -73,6 +73,8 @@ unsafe_code = "forbid"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+# Tests may; each crate forbids it for the rest (see clippy.toml).
+disallowed_methods = "allow"
 
 [profile.release]
 lto = "thin"

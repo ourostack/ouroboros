@@ -1,5 +1,7 @@
 //! `sense-teams`: the Teams sense plugin process. Configured only by arguments and files.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 use ouro_sense_sdk::keychain::keychain_secret;
 use ouro_sense_sdk::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};

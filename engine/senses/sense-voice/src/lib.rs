@@ -13,6 +13,8 @@
 //! `error` when a service is out of reach, naming what is wrong, refuses incoming calls, and
 //! answers speech and call control with `unavailable`.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod bridge;
 pub mod dial;
 pub mod echo;

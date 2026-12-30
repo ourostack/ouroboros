@@ -8,6 +8,7 @@
 //! who fixes it.
 
 use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
+use ouro_core::exec::OutputOnceEnded;
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::heart::launchd;
@@ -552,7 +553,7 @@ fn keychain_has_vault_unlock(account: &str) -> bool {
     cfg!(target_os = "macos")
         && std::process::Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", "ouro.vault", "-a", account])
-            .output()
+            .output_once_ended()
             .is_ok_and(|out| out.status.success())
 }
 
@@ -683,7 +684,7 @@ fn login_custody() -> Option<Diagnostic> {
     let read = |program: &str, args: &[&str]| {
         let out = std::process::Command::new(program)
             .args(args)
-            .output()
+            .output_once_ended()
             .ok()?;
         out.status.success().then_some(out.stdout)
     };

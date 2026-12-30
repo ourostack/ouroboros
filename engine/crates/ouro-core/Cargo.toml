@@ -24,6 +24,10 @@ rusqlite.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# Reading a program's output without waiting for it.
+rustix.workspace = true
+
 [lints]
 workspace = true
 

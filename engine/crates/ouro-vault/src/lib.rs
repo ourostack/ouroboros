@@ -5,6 +5,8 @@
 //! with, the agent's A2A key, copies of its tools' sign-ins, and the account its people share logins
 //! with.
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 mod client;
 mod crypto;
 mod error;

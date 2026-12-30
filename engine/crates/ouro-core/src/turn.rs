@@ -502,7 +502,7 @@ pub fn is_os_pid_alive(pid: u32) -> bool {
     {
         let Ok(out) = std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-            .output()
+            .output_once_ended()
         else {
             return true;
         };

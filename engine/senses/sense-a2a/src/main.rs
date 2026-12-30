@@ -8,6 +8,8 @@
 //! `~/.ouro-cli/a2a/client-identity.json`, is moved into the keychain with
 //! `sense-a2a identity --move-key-file <path>` (`#1692`).
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{Connector, stdio_connector};
 use sense_a2a::crypto::A2AIdentity;

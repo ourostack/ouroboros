@@ -39,10 +39,11 @@ const SOURCES: &[(&str, &str)] = if cfg!(target_os = "macos") {
 
 fn host_machine_id(source: &str) -> Option<String> {
     if source == "io-platform-uuid" {
+        use ouro_core::exec::OutputOnceEnded;
         let ask = || {
             let out = std::process::Command::new("/usr/sbin/ioreg")
                 .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-                .output()
+                .output_once_ended()
                 .ok()?;
             platform_uuid(&String::from_utf8_lossy(&out.stdout))
         };
