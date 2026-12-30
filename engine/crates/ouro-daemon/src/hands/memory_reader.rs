@@ -134,19 +134,24 @@ fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
             .all(only)
             .then(|| digits.map(|n| n.parse().unwrap_or(0)).collect())
     };
-    // A later mark replaces an earlier list when a list, "none" or nothing at all follows it, even
-    // when that can't be read. "PICKS are ordered by risk" and "Those PICKS cover both days"
-    // replace nothing.
+    // A later mark replaces an earlier list, even when what it says can't be read. Only prose about
+    // the picks replaces nothing: "PICKS are ordered by risk", "Those PICKS cover both days".
     let marked = answer.rmatch_indices(MARK).find_map(|(at, _)| {
-        let after = answer[at + MARK.len()..].trim_start_matches([' ', ':', '*', '`', '\n']);
+        let said = &answer[at + MARK.len()..];
         let before = answer[..at].trim_end_matches([' ', '*', '`', '#', '-']);
         let own_line = before.is_empty() || before.ends_with('\n');
-        let word = after.split(|c: char| !c.is_alphanumeric()).next();
-        if word.is_some_and(|word| word.eq_ignore_ascii_case("none")) {
+        let prose = said
+            .trim_start_matches([' ', '\t', '*', '`'])
+            .starts_with(char::is_alphabetic);
+        let list = said.trim_start_matches(|c: char| c.is_whitespace() || ":=-*`_\"'(".contains(c));
+        let word = list.split(|c: char| !c.is_alphanumeric()).next();
+        let none = word.is_some_and(|word| word.eq_ignore_ascii_case("none"));
+        let line = list.lines().next().unwrap_or_default();
+        if none && line.chars().filter(|c| c.is_alphanumeric()).count() == "none".len() {
             return Some("[]");
         }
-        let listed = after.starts_with(|c: char| c == '[' || c.is_ascii_digit());
-        (listed || (own_line && after.is_empty())).then_some(after)
+        let listed = list.starts_with(|c: char| c == '[' || c.is_ascii_digit());
+        (none || listed || (own_line && !prose)).then_some(list)
     });
     let in_marked = |after: &str| numbers(after.strip_prefix('[')?.split_once(']')?.0);
     let unmarked = || {
@@ -587,6 +592,9 @@ mod tests {
             "PICKS [3, 1]\n\nPICKS are ordered by risk.",
             "PICKS [3, 1]\n\n**PICKS** explained: 5 is a repeat.",
             "## PICKS\n[3, 1]",
+            "PICKS [5, 2]\n\nOn reflection:\nPICKS = [3, 1]",
+            "PICKS [5, 2]\n\nOn reflection:\nPICKS:\t[3, 1]",
+            "PICKS [5, 2]\r\n\r\nPICKS\r\n[3, 1]",
             "I end with PICKS [number, number].\nPICKS [3, 1]\nNot [5].",
             // Unmarked, but nothing else is said.
             "[3, 1]",
@@ -606,6 +614,8 @@ mod tests {
             "PICKS [5, 2]\n\n- PICKS none",
             "PICKS [5, 2]\n\nFinal PICKS: None",
             "PICKS [5, 2]\n\n## PICKS\n\nnone",
+            "PICKS [5, 2]\n\nPICKS (none)",
+            "PICKS [5, 2]\n\nPICKS - _none_.",
         ] {
             assert_eq!(named(answer, 5), Some(Vec::new()), "{answer}");
         }
@@ -622,6 +632,13 @@ mod tests {
             "PICKS [5, 2]\n\nOn reflection:\nPICKS [3, 1",
             "PICKS [5, 2]\n\nOn reflection:\nPICKS 3, 1",
             "PICKS [5, 2]\n\nOn reflection:\n## PICKS",
+            "PICKS [5, 2]\n\nOn reflection:\nPICKS (revised): [3, 1]",
+            "PICKS [5, 2]\n\nOn reflection:\nPICKS:\n- 3\n- 1",
+            "PICKS [5, 2]\n\nOn reflection:\nPICKS: lines 3 and 1",
+            "PICKS [5, 2]\n\nOn reflection:\nPICKS: nothing",
+            // "None" of something isn't "none matters".
+            "PICKS: None of the lines names the interview, but [3, 1] matter.",
+            "## PICKS\n\nNone of these is urgent, but:\n[3, 1]",
             "",
         ] {
             assert_eq!(named(answer, 50), None, "{answer}");
