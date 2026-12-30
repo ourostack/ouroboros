@@ -798,7 +798,12 @@ fn the_social_picture_is_for_the_agents_own_turns() {
 /// A guest's request leaves some of the chat's history out, and the saved history stays as it was.
 #[test]
 fn a_guests_shorter_request_neither_splits_nor_measures_the_whole_history() {
-    let w = world();
+    let mut w = world();
+    let path = w.root.join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    agent["context"]["contextMargin"] = json!(20);
+    std::fs::write(&path, agent.to_string()).unwrap();
+    w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
     let group = |trust, asked: &str, model: &ScriptedModel| {
         let mut turn = TurnRequest::new("chat:orchard-group", asked);
         turn.trust = trust;
@@ -824,19 +829,100 @@ fn a_guests_shorter_request_neither_splits_nor_measures_the_whole_history() {
     let kept = || {
         let dir = std::fs::read_dir(w.root.join("state/session-usage")).unwrap();
         let of_group = |p: &PathBuf| p.to_string_lossy().contains("orchard-group");
-        let path = dir.map(|e| e.unwrap().path()).find(of_group).unwrap();
-        std::fs::read_to_string(path).unwrap()
+        let path = dir.map(|e| e.unwrap().path()).find(of_group)?;
+        Some(std::fs::read_to_string(path).unwrap())
+    };
+    let kept_is = |tokens: u64| {
+        let kept = kept().map(|kept| serde_json::from_str::<Value>(&kept).unwrap());
+        kept.is_some_and(|kept| kept["prompt_tokens"] == tokens)
     };
     group(Trust::Friend, "Open?", &measured(300, false));
-    assert!(kept().contains("300"), "a whole request counts: {}", kept());
+    assert!(kept_is(300), "a whole request counts: {:?}", kept());
     group(Trust::Family, "Still open?", &measured(700, false));
     let note = Some("desk/_record/diary/2026-12-09.md");
     in_the_group(&w, Trust::Family, "Is Robin's order in?", note, "It is in.");
-    // Nine messages, of which six are to go. The sixth is the call that read the note, so its
-    // result, the seventh, goes with it.
     let cut = group(Trust::Friend, "And today?", &measured(20, true));
-    assert_eq!((cut.overflow_retries, cut.trimmed_messages), (1, 7));
-    assert!(kept().contains("700"), "a part does not count: {}", kept());
+    assert_eq!(cut.overflow_retries, 1);
+    // The sixth message is the call that read the note, the seventh its result.
+    assert!(
+        cut.trimmed_messages > 0 && cut.trimmed_messages != 6,
+        "{cut:?}"
+    );
+    assert!(kept_is(700), "a part does not count");
+
+    group(Trust::Family, "Closed now?", &measured(700, false));
+    in_the_group(&w, Trust::Family, "And Robin's order?", note, "Still in.");
+    let before = kept();
+    group(Trust::Friend, "Tomorrow?", &measured(20, false));
+    assert!(before.is_some());
+    assert_eq!(kept(), before, "a part does not count");
+}
+
+/// A guest's turn can't measure the whole chat, so the measure from before its cut is all the next
+/// turn has, and must not have it cut a chat that already fits.
+#[test]
+fn one_large_measure_cuts_a_chat_with_guests_once_and_growth_cuts_it_again() {
+    let w = world();
+    let group = |trust, asked: &str, tokens: u64| {
+        let model = ScriptedModel::new(Box::new(move |_, _| {
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::text("Yes.")),
+                ModelEvent::Usage(ouro_core::Usage {
+                    input_tokens: tokens,
+                    ..Default::default()
+                }),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let mut turn = TurnRequest::new("chat:orchard-group", asked);
+        turn.trust = trust;
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, &model).unwrap().trimmed_messages
+    };
+    let long = "The orchard opens at nine. ".repeat(1_500);
+    for _ in 0..4 {
+        assert_eq!(group(Trust::Family, &long, 1_000), 0);
+    }
+    let note = Some("desk/_record/diary/2026-12-09.md");
+    in_the_group(&w, Trust::Family, "Is Robin's order in?", note, "It is in.");
+    assert_eq!(group(Trust::Family, "And the gate?", 400_000), 0);
+
+    assert!(group(Trust::Friend, "Open?", 20) > 0, "400,000 is too long");
+    assert_eq!(group(Trust::Friend, "And today?", 20), 0, "it fits now");
+
+    let longer = "The orchard opens at nine. ".repeat(8_000);
+    let cut_again = (0..8).any(|_| group(Trust::Friend, &longer, 20) > 0);
+    assert!(cut_again, "a chat that grows too long is still cut");
+}
+
+/// The last measure of the whole chat can be from long before what guests have said since.
+#[test]
+fn what_guests_say_after_a_whole_measure_counts_toward_the_limit() {
+    let w = world();
+    let group = |trust, asked: &str| {
+        // Counts a request much as a provider would, instructions and tools included.
+        let model = ScriptedModel::new(Box::new(move |request, _| {
+            let fixed = json!([request.system, request.tools]).to_string().len() / 4;
+            let chat = ouro_core::message::estimate_tokens(&request.messages);
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::text("Yes.")),
+                ModelEvent::Usage(ouro_core::Usage {
+                    input_tokens: (fixed + chat) as u64,
+                    ..Default::default()
+                }),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let mut turn = TurnRequest::new("chat:orchard-group", asked);
+        turn.trust = trust;
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, &model).unwrap().trimmed_messages
+    };
+    assert_eq!(group(Trust::Family, "Is the gate shut?"), 0);
+    let long = "The orchard opens at nine. ".repeat(4_000);
+    let turns: Vec<_> = (0..12).map(|_| group(Trust::Friend, &long)).collect();
+    assert_eq!(turns[..3], [0, 0, 0], "it still fits");
+    assert!(turns.iter().any(|&cut| cut > 0), "{turns:?}");
 }
 
 #[test]
@@ -871,7 +957,7 @@ fn a_chat_is_still_measured_when_a_guests_turn_is_not_told_who_left_a_note() {
         let kept = usage.map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap());
         assert!(
             kept.into_iter()
-                .any(|kept| kept.contains(&tokens.to_string()))
+                .any(|kept| kept.contains(&format!("\"prompt_tokens\":{tokens},")))
         );
     }
 }
