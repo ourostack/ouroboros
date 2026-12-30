@@ -1472,13 +1472,18 @@ fn listener_of(url: &str) -> Listener {
 fn listener(at: SocketAddr) -> Listener {
     // 1 s: Claude 12-24, for this Mac answering itself; guess, not measured.
     let limit = Duration::from_secs(1);
+    judge(at, std::net::TcpStream::connect_timeout(&at, limit))
+}
+
+/// What a test connection to `at` that ended as `tried` says.
+fn judge(at: SocketAddr, tried: std::io::Result<std::net::TcpStream>) -> Listener {
     // Its own port, since asking for any port fails the same way once the Mac has none to spare. UDP,
     // since a listener here, however brief, could take what is sent to a busy one.
     let missing = || {
         let bound = std::net::UdpSocket::bind(at);
         bound.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrNotAvailable)
     };
-    match std::net::TcpStream::connect_timeout(&at, limit) {
+    match tried {
         Ok(_) => Listener::There,
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Listener::Gone,
         // Nothing listens on an address this Mac doesn't have.
@@ -2191,6 +2196,15 @@ mod tests {
         assert_eq!(texts.posts_to()[0], hook);
     }
 
+    /// A Mac with no port to spare for the test connection says the same as for an address it lacks.
+    #[test]
+    fn a_listener_is_not_gone_when_the_mac_has_no_port_left_to_ask_it_from() {
+        let its = std::net::TcpListener::bind(free()).unwrap();
+        let no_port = std::io::ErrorKind::AddrNotAvailable.into();
+        let said = judge(its.local_addr().unwrap(), Err(no_port));
+        assert!(matches!(said, Listener::Unclear(_)), "{said:?}");
+    }
+
     /// A listener that takes no connection, with its short queue full, so nobody gets an answer.
     fn busy() -> (std::net::TcpListener, Vec<std::net::TcpStream>) {
         let its = std::net::TcpListener::bind(free()).unwrap();
@@ -2256,7 +2270,7 @@ mod tests {
     fn an_address_this_mac_lacks_is_named_beside_a_webhook_left_behind() {
         let texts = Texts::new(&[format!("http://{}/webhook?secret=its-own", free())]);
         let mac = Mac::new();
-        let lacks: SocketAddr = free().replace("127.0.0.1", "127.0.0.2").parse().unwrap();
+        let lacks: SocketAddr = free().replace("127.0.0.1", "127.83.214.9").parse().unwrap();
         assert_eq!(listener(lacks), Listener::Gone);
         let (state, said) = mac.imessage(&texts, "right one", &lacks.to_string());
         assert_eq!(state, "failed", "{said}");
