@@ -173,8 +173,13 @@ pub fn kill_tree(pid: u32, container: Option<&ContainerHandle>) {
 }
 
 pub(crate) fn remove_container(c: &ContainerHandle) {
+    on_container(c, &["rm", "-f"]);
+}
+
+pub(crate) fn on_container(c: &ContainerHandle, verb: &[&str]) {
     let _ = Command::new(c.runtime.binary())
-        .args(["rm", "-f", &c.name])
+        .args(verb)
+        .arg(&c.name)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -227,7 +232,8 @@ pub fn run(
     let _within = cancel.within(limit, Alive::Command);
     #[cfg(not(windows))]
     let deadline = Instant::now() + limit;
-    let (mut timed_out, mut cancelled) = (false, false);
+    let (mut timed_out, mut cancelled, mut frozen) = (false, false, false);
+    let paused_before = cancel.paused_for();
     loop {
         #[cfg(unix)]
         let ended = procinfo::exited(&mut child);
@@ -236,9 +242,18 @@ pub fn run(
         if !matches!(ended, Ok(false)) {
             break;
         }
-        if cancel.is_cancelled() {
+        let pause = cancel.is_paused();
+        if pause != frozen && !cancel.call_stopped() {
+            foreground.freeze(pause);
+            frozen = pause;
+        }
+        if frozen {
+            cancel.beat();
+        }
+        let paused = cancel.paused_for().saturating_sub(paused_before);
+        if cancel.is_cancelled() || cancel.call_stopped() {
             cancelled = true;
-        } else if Instant::now() >= deadline {
+        } else if !frozen && Instant::now() >= deadline + paused {
             timed_out = true;
         }
         if cancelled || timed_out {
@@ -441,6 +456,41 @@ mod tests {
             assert!(ends(pid), "{pid} survived: {out:?}");
         }
         assert_eq!(lines.next(), Some("cleaned"), "{out:?}");
+    }
+
+    #[test]
+    fn a_paused_command_they_stop_cleans_up_and_leaves_nothing_frozen() {
+        let turn = CancelToken::new();
+        let cancel = turn.clone();
+        // Its worker has a group of its own and goes on after it is told, so it must be killed.
+        let script = r#"
+            trap 'echo cleaned; exit 0' TERM
+            /usr/bin/perl -e '$SIG{TERM} = sub { print "told\n" }; setpgrp(0, 0); $| = 1; print "$$\n"; sleep 1 for 1..30' &
+            wait
+        "#;
+        let thread = std::thread::spawn(move || {
+            let _call = turn.in_call();
+            worker(script, &turn, 10_000)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // The call beats, then the command starting; the next is the worker reporting readiness.
+        while cancel.beats() < 3 && !thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancel.pause();
+        std::thread::sleep(Duration::from_millis(500));
+        cancel.stop_calls();
+        let stopped = Instant::now();
+        let out = thread.join().unwrap();
+        assert!(stopped.elapsed() < Duration::from_secs(15), "{out:?}");
+        assert!(out.cancelled, "{out:?}");
+        let mut lines = out.stdout.lines();
+        assert!(ends(lines.next().unwrap()), "{out:?}");
+        let said: Vec<_> = lines.collect();
+        assert!(
+            said.contains(&"cleaned") && said.contains(&"told"),
+            "{out:?}"
+        );
     }
 
     #[test]

@@ -419,7 +419,7 @@ impl SubagentTools {
         names
     }
 
-    fn spawn(&self, a: &Value, ctx: &ToolContext) -> ToolOutcome {
+    fn spawn(&self, a: &Value, ctx: &ToolContext, cancel: &CancelToken) -> ToolOutcome {
         let Some(task) = a.get("task").and_then(Value::as_str) else {
             return ToolOutcome::error("`task` is required");
         };
@@ -466,14 +466,24 @@ impl SubagentTools {
                 .to_string(),
         };
         match self.spawner.spawn(spec, ctx) {
-            Ok(h) => ToolOutcome::ok(
-                json!({
-                    "id": h.id,
-                    "tools": allowed,
-                    "next": "call subagent_wait with this id to get the result",
-                })
-                .to_string(),
-            ),
+            Ok(h) => {
+                // They said wait while it was being started.
+                if cancel.is_paused() {
+                    self.spawner.hold(&h, true);
+                    // They may have said carry on since.
+                    if !cancel.is_paused() {
+                        self.spawner.hold(&h, false);
+                    }
+                }
+                ToolOutcome::ok(
+                    json!({
+                        "id": h.id,
+                        "tools": allowed,
+                        "next": "call subagent_wait with this id to get the result",
+                    })
+                    .to_string(),
+                )
+            }
             Err(e) => ToolOutcome::error(e.to_string()),
         }
     }
@@ -598,7 +608,7 @@ impl ToolExecutor for SubagentTools {
                 .ok_or_else(|| ToolOutcome::error("`id` (string) is required"))
         };
         match call.name.as_str() {
-            "subagent_spawn" => self.spawn(&call.input, ctx),
+            "subagent_spawn" => self.spawn(&call.input, ctx, cancel),
             "subagent_wait" => match handle() {
                 Ok(h) => self.wait(&h, &call.input, cancel),
                 Err(e) => e,

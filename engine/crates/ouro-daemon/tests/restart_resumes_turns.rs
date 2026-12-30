@@ -1650,6 +1650,7 @@ fn friends_hears_what_a_side_turn_delivered_before_it_stopped_or_failed() {
         let beside = Beside {
             chat: "imessage:sam".into(),
             takes: true,
+            paused: None,
         };
         std::thread::scope(|scope| {
             let ran = scope.spawn(|| runner.run_beside(&asked, &beside));

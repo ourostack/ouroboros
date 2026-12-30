@@ -7,7 +7,8 @@ use ouro_sense_host::host::{Host, HostParts, Said};
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::runner::{
-    ApprovalDecision, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner,
+    ApprovalDecision, FrictionNote, Hold, ReplyTo, Running, RunningJob, TurnReply, TurnRequest,
+    TurnRunner, Wait,
 };
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
@@ -353,6 +354,7 @@ pub fn inbound(transport: &str, conv: &str, sender: &str, key: &str, text: &str)
 }
 
 type RunFn = dyn Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync;
+type JudgeFn = dyn Fn(&Running) -> Wait + Send + Sync;
 type ResumeFn = dyn Fn(&ApprovalDecision) -> TurnReply + Send + Sync;
 
 /// A handed message the agent was woken about, what the person got instead, and whether it may
@@ -373,6 +375,20 @@ pub struct FnRunner {
     pub wrote: std::sync::atomic::AtomicBool,
     /// The one turn that did, when it matters which.
     pub wrote_as: Mutex<Option<String>>,
+    /// Says whether what runs should wait, and what it was asked about.
+    pub judge: Mutex<Arc<JudgeFn>>,
+    pub judged: Mutex<Vec<Running>>,
+    /// The background jobs that run, and which of them were held.
+    pub jobs: Mutex<Vec<RunningJob>>,
+    pub held: Mutex<Vec<Hold>>,
+    /// How often they were told to go on.
+    pub let_go: std::sync::atomic::AtomicUsize,
+    /// Where holding them waits, when the test sets it.
+    pub holding: Mutex<Option<Arc<Gate>>>,
+    /// Where listing them waits, when the test sets it.
+    pub listing: Mutex<Option<Arc<Gate>>>,
+    /// The tool calls its side turns made, when that is known.
+    pub did: Mutex<Option<Vec<String>>>,
 }
 
 impl FnRunner {
@@ -388,6 +404,14 @@ impl FnRunner {
             arrived_read: Mutex::default(),
             wrote: false.into(),
             wrote_as: Mutex::default(),
+            judge: Mutex::new(Arc::new(|_| Wait::No)),
+            judged: Mutex::default(),
+            jobs: Mutex::default(),
+            held: Mutex::default(),
+            let_go: 0.into(),
+            holding: Mutex::default(),
+            listing: Mutex::default(),
+            did: Mutex::default(),
         })
     }
 }
@@ -427,6 +451,32 @@ impl TurnRunner for FnRunner {
         let told = (handed.text.to_string(), got.to_vec(), unsure);
         self.left_out.lock().unwrap().push(told);
         Ok(())
+    }
+    fn jobs(&self, _: &str) -> Vec<RunningJob> {
+        let listing = self.listing.lock().unwrap().clone();
+        if let Some(gate) = listing {
+            gate.pass();
+        }
+        self.jobs.lock().unwrap().clone()
+    }
+    fn did_beside(&self, _: &str, _: &str) -> Option<Vec<String>> {
+        self.did.lock().unwrap().clone()
+    }
+    fn should_wait(&self, running: &Running) -> Wait {
+        self.judged.lock().unwrap().push(running.clone());
+        let judge = self.judge.lock().unwrap().clone();
+        judge(running)
+    }
+    fn pause_jobs(&self, _: &str, which: Hold) -> bool {
+        let holding = self.holding.lock().unwrap().clone();
+        if let Some(gate) = holding {
+            gate.pass();
+        }
+        self.held.lock().unwrap().push(which);
+        !self.jobs.lock().unwrap().is_empty()
+    }
+    fn carry_on_jobs(&self, _: &str) {
+        (self.let_go).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     fn report_friction(&self, note: &FrictionNote) {
         self.friction.lock().unwrap().push(note.clone());
