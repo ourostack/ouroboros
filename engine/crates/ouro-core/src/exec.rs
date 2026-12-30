@@ -1486,6 +1486,9 @@ pub trait ToolExecutor: Send + Sync {
     fn descriptors(&self) -> Vec<ToolDescriptor>;
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome;
 
+    /// Build descriptions that name other tools only after the caller's list is filtered.
+    fn describe_offered(&self, _tools: &mut [ToolDescriptor]) {}
+
     /// Runs a call with the turn's [`CancelToken`], so long-running work can stop when the turn
     /// is cancelled. The turn loop always calls this. Executors with nothing to interrupt keep
     /// the default, which runs [`ToolExecutor::execute`]; wrappers forward it to their members.
@@ -1516,6 +1519,7 @@ pub fn offered_tools(tools: &dyn ToolExecutor, trust: Trust) -> Vec<ToolDescript
             trust >= Trust::Friend && d.effect == Effect::Consequential && d.confirm;
         !d.refuses_guests || !trust.is_guest() || owner_can_approve
     });
+    tools.describe_offered(&mut offered);
     offered
 }
 

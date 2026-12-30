@@ -27,7 +27,7 @@ use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use crate::waiting::{NOT_SENT, Wait, Waiting};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -1596,6 +1596,11 @@ pub fn resume_turn_durable_with_liveness(
                         .or(checkpoint.assistant_message_id.as_deref());
                     let batch = CallBatch {
                         calls: &calls,
+                        found: untried_matches(
+                            history,
+                            current_turn_start(history),
+                            &checkpoint.completed,
+                        ),
                         start: checkpoint.call_index,
                         results: checkpoint.completed.clone(),
                         forced: Some((checkpoint.tool_call.clone(), answer.approved)),
@@ -6190,6 +6195,7 @@ fn drive(
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         let batch = CallBatch {
             calls: &calls,
+            found: untried_matches(history, dctx.turn_start, &[]),
             start: 0,
             results: Vec::new(),
             forced: None,
@@ -6589,6 +6595,80 @@ fn execute_group(
         .collect())
 }
 
+/// Only a previous model step could have shown a search result. Read the paired
+/// calls and answers, so an approval can resume in another process. The last
+/// assistant message is the current batch; its completed calls can consume, but
+/// cannot introduce, matches for their siblings.
+fn untried_matches(
+    history: &[Message],
+    mut start: usize,
+    completed: &[ContentBlock],
+) -> HashSet<String> {
+    // Approval recovery starts at the last user-role message. A harness
+    // continuation is still part of the same turn, never a new request.
+    while start > 0 && history[start].id.is_none()
+        && history[start].content.iter().any(|block| matches!(block,
+            ContentBlock::Text { text, .. } if [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, GO_ON, NOT_SENT]
+                .iter().any(|prefix| text.starts_with(*prefix))))
+    {
+        start = current_turn_start(&history[..start]);
+    }
+    let history = &history[start..];
+    let mut used = HashSet::new();
+    for (index, message) in history.iter().enumerate().rev() {
+        if message.role != Role::Assistant {
+            continue;
+        }
+        let results = history.get(index + 1).map_or(completed, |m| &m.content[..]);
+        let calls = message.tool_uses();
+        let paired = |id: &str| {
+            results.iter().find(|b| {
+                matches!(
+                    b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id
+                )
+            })
+        };
+        if index + 1 < history.len()
+            && let Some((id, _, _)) = calls
+                .iter()
+                .rev()
+                .find(|(_, name, _)| *name == "find_tools")
+        {
+            let Some(ContentBlock::ToolResult {
+                media,
+                is_error: false,
+                ..
+            }) = paired(id)
+            else {
+                return HashSet::new();
+            };
+            return media
+                .iter()
+                .filter_map(|part| match part {
+                    ContentBlock::ToolReference { tool_name }
+                        if !used.contains(tool_name.as_str()) =>
+                    {
+                        Some(tool_name.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        for (id, name, _) in calls {
+            if matches!(
+                paired(id),
+                Some(ContentBlock::ToolResult {
+                    is_error: false,
+                    ..
+                })
+            ) {
+                used.insert(name);
+            }
+        }
+    }
+    HashSet::new()
+}
+
 /// Redacts a finished call's output, runs the post-tool hook, records telemetry and appends
 /// the result, with any context the call's hooks added after it.
 fn settle(
@@ -6598,6 +6678,7 @@ fn settle(
     out: ToolOutcome,
     pre_context: &[String],
     results: &mut Vec<ContentBlock>,
+    found: &mut HashSet<String>,
 ) {
     let ToolOutcome {
         content,
@@ -6621,11 +6702,13 @@ fn settle(
     let mut context = pre_context.to_vec();
     context.extend(post.injected_context);
     let content = with_hook_context(content, &context);
-    deps.telemetry.emit(
-        event(deps, cfg, "tool_call", Level::Debug)
-            .attr("tool", call.name.as_str())
-            .attr("is_error", is_error),
-    );
+    let mut usage = event(deps, cfg, "tool_call", Level::Debug)
+        .attr("tool", call.name.as_str())
+        .attr("is_error", is_error);
+    if !is_error && found.remove(&call.name) {
+        usage = usage.attr("after_search", true);
+    }
+    deps.telemetry.emit(usage);
     results.push(ContentBlock::tool_result_with_media(
         &call.id, content, is_error, media,
     ));
@@ -6663,6 +6746,7 @@ fn note_repeat(
 
 struct CallBatch<'a> {
     calls: &'a [ToolCall],
+    found: HashSet<String>,
     start: usize,
     results: Vec<ContentBlock>,
     forced: Option<(ToolCall, bool)>,
@@ -6697,6 +6781,7 @@ fn process_calls(
 ) -> CallStep {
     let CallBatch {
         calls,
+        mut found,
         start,
         mut results,
         mut forced,
@@ -6848,7 +6933,15 @@ fn process_calls(
             // redact model-visible output and mutate `is_error = true`: a succeeded side effect
             // whose output was redacted by a hook still executed and MUST record `Executed`.
             let raw_executor_failed = out.is_error;
-            settle(deps, cfg, &member.call, out, &member.context, &mut results);
+            settle(
+                deps,
+                cfg,
+                &member.call,
+                out,
+                &member.context,
+                &mut results,
+                &mut found,
+            );
             // Redacting the receipt in a post hook doesn't undo a successful rest or tapback.
             if is_rest(&member.call) && !raw_executor_failed {
                 skipped(calls, i + 1, &mut results, "the turn already rested");
@@ -6937,7 +7030,7 @@ fn process_calls(
         }
         if let Err(e) = deps.approvals.put(&cp) {
             let out = ToolOutcome::error(format!("approval could not be recorded: {e}"));
-            settle(deps, cfg, &call, out, &[], &mut results);
+            settle(deps, cfg, &call, out, &[], &mut results, &mut found);
             i += 1;
             if let Some(reason) = note_repeat(breaker, &call, Duration::ZERO, &mut results) {
                 skipped(calls, i, &mut results, "tool loop broken");
