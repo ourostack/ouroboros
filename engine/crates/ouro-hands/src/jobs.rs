@@ -413,7 +413,7 @@ impl JobManager {
 impl JobManager {
     /// Runs `command` to its end with the daemon's own rights and environment, and `env` added. No
     /// sandbox confines it, so it must be one the owner set up. What it leaves running can't hold
-    /// this up by keeping its output open.
+    /// this up by keeping its output open, and keeps the owner's trust after the command ends.
     pub fn run_as_owner(
         &self,
         command: &str,
@@ -423,10 +423,18 @@ impl JobManager {
         cancel: &ouro_core::CancelToken,
     ) -> Result<ouro_sandbox::RunOutput, JobError> {
         let mut spec = SandboxSpec::unsandboxed("owner");
+        let ctx = ToolContext {
+            bundle_id: String::new(),
+            session_id: session.into(),
+            trust: Trust::Family,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        };
         // The caller reads the output whole, or it couldn't parse it.
         spec.limits.max_output_chars = spec.limits.max_capture_bytes;
         if cfg!(windows) {
-            let mut cmd = self.shell_command(session, command, cwd, None)?;
+            let mut cmd = self.shell_command(&ctx, None, command, cwd, None)?;
             cmd.env.extend(env);
             return Ok(self.sandbox.run(&spec, &cmd, cancel, None)?);
         }
@@ -442,7 +450,7 @@ impl JobManager {
         let to_files =
             format!("exec >\"$OURO_OUT\" 2>\"$OURO_ERR\"; unset OURO_OUT OURO_ERR\n{command}");
         let ran = self
-            .shell_command(session, &to_files, cwd, None)
+            .shell_command(&ctx, None, &to_files, cwd, None)
             .and_then(|mut cmd| {
                 cmd.env.extend(env);
                 for (key, file) in [("OURO_OUT", &out), ("OURO_ERR", &err)] {
