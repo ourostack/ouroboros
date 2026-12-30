@@ -6636,6 +6636,24 @@ impl Daemon {
             Ok(r) if r.status == "refused" => Ok(r),
             Ok(r) => {
                 arc.complete_turn(&key)?;
+                // The journal also closes cancelled and timed-out attempts. Only an
+                // actual answer (including rest) settles a fleet warning for other copies.
+                if req.session == "mcp:local:doctor"
+                    && r.status == "completed"
+                    && key.starts_with("doctor:")
+                    && let Err(error) =
+                        senses::peers::fleet_finished(self.bundle().root(), arc, &key)
+                {
+                    self.sink.emit(
+                        TelemetryEvent::new(
+                            "daemon",
+                            "peer_warnings_unrecorded",
+                            Level::Warn,
+                            self.clock.now_ms(),
+                        )
+                        .attr("error", error.to_string()),
+                    );
+                }
                 self.after_turn();
                 Ok(r)
             }
