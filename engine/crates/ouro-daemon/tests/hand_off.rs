@@ -841,6 +841,14 @@ struct Lamps {
     shop: tempfile::TempDir,
 }
 
+/// The job a prompt is about. The rest of the prompt can name others: every turn is told what the
+/// agent's other sessions are doing.
+fn its_job(prompt: &str) -> &str {
+    let job = prompt.split_once("\nThe job: ").map(|(_, rest)| rest);
+    let job = job.and_then(|rest| rest.split_once("\nDone means: "));
+    job.map_or("", |(job, _)| job)
+}
+
 /// The results of the shop's tool in `request`.
 fn from_shop(request: &ModelRequest) -> Vec<String> {
     let blocks = request.messages.iter().flat_map(|m| m.content.iter());
@@ -867,10 +875,12 @@ fn lamps() -> Lamps {
         Ok(call("buy", "mcp__shop__place_order", chair))
     };
     let does = replies(move |prompt, request| {
-        if prompt.contains("Only look") && !prompt.contains("word 1)") {
+        let job = its_job(prompt);
+        let told_more = prompt.contains("word 1)");
+        if job.contains("Only look") && !told_more {
             return Ok(say("There is a lamp."));
         }
-        if prompt.contains("Ask first") {
+        if job.contains("Ask first") {
             return Ok(if has_result(request) {
                 say("I asked.")
             } else {
@@ -878,19 +888,19 @@ fn lamps() -> Lamps {
             });
         }
         let results = from_shop(request);
-        let another = prompt.contains("whatever came before")
+        let another = job.contains("whatever came before")
             && !results.iter().any(|r| r.starts_with("ordered"));
-        if prompt.contains("a chair") && (results.is_empty() || another) {
+        if job.contains("a chair") && (results.is_empty() || another) {
             return orders_a_chair();
         }
         if results.is_empty() || another {
             return orders();
         }
-        if prompt.contains("badly") {
+        if job.contains("badly") {
             return Err(ModelError::Invalid("the tram site is down".into()));
         }
         // Told to go on, it orders and then asks.
-        Ok(if prompt.contains("word 1)") && !asked(request) {
+        Ok(if told_more && !asked(request) {
             call("ask", "hand_off", json!({"ask": "Another?"}))
         } else {
             say("Done.")
@@ -900,7 +910,7 @@ fn lamps() -> Lamps {
     let model = ScriptedModel::new(move |step, request| {
         let prompt = newest_prompt(request);
         if prompt.contains("[Scheduled Task: A job you handed off") {
-            if prompt.contains("the wake orders") && from_shop(request).is_empty() {
+            if its_job(&prompt).contains("the wake orders") && from_shop(request).is_empty() {
                 return orders();
             }
             if no_wake.load(Ordering::SeqCst) {
@@ -949,7 +959,11 @@ impl Lamps {
             .iter()
             .filter(|r| newest_prompt(r).contains(prompt));
         let told = its.map(from_shop).find(|r| !r.is_empty());
-        told.expect("it never called the shop").remove(0)
+        let mut told = told.unwrap_or_else(|| {
+            let prompts: Vec<_> = requests.iter().map(newest_prompt).collect();
+            panic!("no turn on {prompt:?} called the shop: {prompts:#?}")
+        });
+        told.remove(0)
     }
 
     fn order(&self, job: &str) -> String {

@@ -1084,6 +1084,32 @@ fn a_turn_left_behind_has_not_told_the_attempt_in_its_place() {
     }
 }
 
+/// A job whose turn fails after a yes goes on in another turn, on a message of its own.
+#[test]
+fn a_job_that_goes_on_after_a_yes_is_shown_what_its_failed_turn_ordered() {
+    let job = "scheduled:dinner";
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let approved = goes_on(&shop, on(Answering::new("m1").for_job("dinner")));
+    let made = orders_in(&shop, &approved, job, "k1", "lamp");
+    assert_eq!(made.content, "ordered #1");
+    drop(approved);
+    let turn = |round: &str| on(Answering::new(round).for_job("dinner"));
+    // So is the one after that, when the first to go on fails too.
+    for shop in [&shop, &agent(dir.path(), "", "looks")] {
+        for round in ["asks_owed:c:0", "asks_owed:c:1"] {
+            let shown = orders_in(shop, &turn(round), job, "k2", "lamp");
+            says(&shown, true, &["was not sent yet", "order #1"]);
+        }
+    }
+    assert_eq!(orders(dir.path()).len(), 1);
+    // Shown it, a turn can still mean another one.
+    let next = turn("asks_owed:c:2");
+    orders_in(&shop, &next, job, "k3", "lamp");
+    let made = orders_in(&shop, &next, job, "k3", "lamp");
+    assert_eq!(made.content, "ordered #2");
+}
+
 /// The next message in the chat may ask for the same thing, and nobody was told of the first.
 #[test]
 fn a_later_message_is_shown_what_a_turn_that_was_cut_off_ordered() {
