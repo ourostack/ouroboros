@@ -392,6 +392,11 @@ struct Turn {
     /// Prefix it had read when it last said something on the way to its answer
     /// ([`Host::turn_spoke`]).
     spoken_through: usize,
+    /// Whether this attempt has written to its chat yet, with `send_message` or on the way.
+    spoke: bool,
+    /// Messages other sessions handed the chat that an earlier attempt had read when it was cut
+    /// off. They wait in the queue for how this one ends, by key.
+    read_before: Vec<String>,
     notes: ouro_core::SteerNotes,
     /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
     opening: Job,
@@ -468,6 +473,8 @@ impl Turn {
             absorbed: Vec::new(),
             written_through: 0,
             spoken_through: 0,
+            spoke: false,
+            read_before: Vec::new(),
             goes_on: false,
             carries_on: false,
             talked_over: false,
@@ -2033,7 +2040,9 @@ impl Host {
     pub fn turn_wrote(&self, ck: &str) {
         if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
             self.had_its_say(conv);
+            self.told_handed(&conv.turn);
             conv.turn.written_through = conv.turn.absorbed.len();
+            conv.turn.spoke = true;
         }
     }
 
@@ -2042,8 +2051,56 @@ impl Host {
     fn turn_spoke(&self, ck: &str) {
         if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
             self.had_its_say(conv);
+            self.told_handed(&conv.turn);
             conv.turn.spoken_through = conv.turn.absorbed.len();
+            conv.turn.spoke = true;
         }
+    }
+
+    /// Notes that `turn` just wrote to its chat, for every handed message it or an earlier attempt
+    /// had read: another attempt that says nothing doesn't make it untold.
+    fn told_handed(&self, turn: &Turn) {
+        let said = turn.written_through.max(turn.spoken_through);
+        let read = turn.absorbed.iter().skip(said);
+        let read = read.filter(|job| relay::chat_owned(&job.params));
+        let opener = Some(&turn.opening).filter(|job| relay::chat_owned(&job.params));
+        for key in (read.chain(opener).map(|job| &job.key)).chain(&turn.read_before) {
+            let _ = self.inner.store.mark_handed_told(key, self.now());
+        }
+    }
+
+    /// Lets go of what an earlier attempt of the turn `turn_key` had read, when this one ended
+    /// without asking the model: each untold line gets a turn of its own.
+    fn drop_untold(&self, ck: &str, turn_key: &str) {
+        let store = &self.inner.store;
+        let before = match lock(&self.inner.convs).get_mut(ck) {
+            Some(conv) => std::mem::take(&mut conv.turn.read_before),
+            None => return,
+        };
+        for key in before {
+            let told = store.handed_told(&key).unwrap_or(false);
+            if !told && !store.handed_answered(&key).unwrap_or(false) {
+                let _ = store.leave_turn(turn_key, &key);
+            }
+        }
+    }
+
+    /// Whether the turn in `ck`, or an earlier attempt of it, has written there on the way to its
+    /// end. When a handed message opened it, that told it. What a person wrote meanwhile still has
+    /// no answer.
+    fn spoke(&self, ck: &str) -> bool {
+        let convs = lock(&self.inner.convs);
+        let Some(turn) = convs.get(ck).map(|conv| &conv.turn) else {
+            return false;
+        };
+        let told = |key: &str| self.inner.store.handed_told(key).unwrap_or(false);
+        if !turn.spoke && !told(&turn.opening.key) {
+            return false;
+        }
+        for job in turn.absorbed.iter().filter(|job| !job.is_handed()) {
+            let _ = self.inner.store.mark_unanswered(&job.key, self.now());
+        }
+        true
     }
 
     /// Takes what the open turn has read out of its mailbox, and joins to it what it was handed.
@@ -3267,6 +3324,10 @@ impl Host {
                 .unwrap_or(false);
             for steer in absorbed {
                 // `close_mailbox` marked the handed ones, by what the turn wrote after each.
+                let silent = silent
+                    || store
+                        .flag(&format!("unanswered:{}", steer.key))
+                        .unwrap_or(false);
                 if silent && !steer.is_handed() {
                     let _ = store.mark_unanswered(&steer.key, self.now());
                 }
@@ -3393,7 +3454,12 @@ impl Host {
                     let done = turn
                         .as_ref()
                         .is_some_and(|t| t.status == TurnStatus::Completed);
-                    if done || self.answered(&parent) {
+                    // One its turn told before an outage isn't told again: whether those words
+                    // arrived is read from that turn.
+                    if done
+                        || self.answered(&parent)
+                        || store.handed_told(&job.key).unwrap_or(false)
+                    {
                         // An error of its own is from before the turn that dealt with it.
                         let _ = store.clear_turn_error(&job.key);
                         return store.complete_turn(&job.key).is_ok();
@@ -3486,8 +3552,13 @@ impl Host {
             }
             Ok(_) => return false,
         };
+        let read_before = match attempt {
+            0 | 1 => Vec::new(),
+            _ => self.handed_before(&job.key),
+        };
         if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
             conv.turn.attempt = Some(attempt);
+            conv.turn.read_before = read_before;
         }
         #[cfg(not(windows))]
         let Some(link) = lock(&self.inner.links).get(&job.sense_id).cloned() else {
@@ -3520,6 +3591,7 @@ impl Host {
                 if relay::chat_owned(p) {
                     let _ = store.note_turn_error(&job.key, &why.to_string());
                 }
+                self.drop_untold(ck, &job.key);
                 return store.complete_turn(&job.key).is_ok();
             }
         };
@@ -3559,6 +3631,7 @@ impl Host {
                 }
                 return false;
             }
+            self.drop_untold(ck, &job.key);
             return self.hold_stranger(job, ck, unchecked.map(|e| e.message));
         }
         let mut ctx = Ctx {
@@ -3604,6 +3677,9 @@ impl Host {
                 })
             },
         );
+        if finished {
+            self.drop_untold(ck, &job.key);
+        }
         let settled = ctx.refusal_settled
             || (finished && store.complete_turn(&job.key).is_ok())
             || (job.sense_id == "voice"
@@ -3627,6 +3703,31 @@ impl Host {
             self.book_replay(job, attempt);
         }
         settled
+    }
+
+    /// The messages other sessions handed the chat that the turn `turn_key` had read when it was
+    /// cut off, and that nothing has settled since.
+    fn handed_before(&self, turn_key: &str) -> Vec<String> {
+        let store = &self.inner.store;
+        let mut read = match store.joined_to(turn_key) {
+            Ok(read) => read,
+            Err(why) => {
+                self.alert("handoff_join_unread", turn_key, &why.to_string());
+                return Vec::new();
+            }
+        };
+        read.retain(|key| {
+            // One an earlier failure left its error on still waits for this turn.
+            let waits = store.turn_attempt(key).ok().flatten().is_some_and(|turn| {
+                matches!(turn.status, TurnStatus::Pending | TurnStatus::Running)
+            });
+            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+            waits
+                && (self.recall_payload(sql, &[key]))
+                    .and_then(|p| serde_json::from_value(p["params"].clone()).ok())
+                    .is_some_and(|p: InboundParams| relay::chat_owned(&p))
+        });
+        read
     }
 
     /// Asks a sense that can check its senders whether it knows this one. `Err` says why it
@@ -4364,6 +4465,9 @@ impl Host {
                 ctx.rested = true;
                 if owed::is_owed_replay(&ctx.job.key) {
                     self.settle_judged(&ctx.job.params, &ctx.job.key);
+                }
+                if ctx.job.is_handed() && self.spoke(ck) {
+                    return true;
                 }
                 self.inner
                     .store
@@ -5711,7 +5815,7 @@ impl Host {
         let answers = heard && matches!(reply, TurnReply::Text(_));
         let asks = matches!(reply, TurnReply::NeedsApproval(_));
         let refused = matches!(reply, TurnReply::Refused { .. });
-        let rests = heard && matches!(reply, TurnReply::Silent);
+        let rests = heard && matches!(reply, TurnReply::Silent | TurnReply::Sent);
         let unconfirmed = matches!(reply, TurnReply::RefusalUnconfirmed | TurnReply::Deferred);
         let closed = lock(&self.inner.convs).get_mut(ck).map(|conv| {
             let written = conv.turn.written_through;
@@ -5724,12 +5828,36 @@ impl Host {
             // sent while the card waits does. The burst it opened with is part of what it asks
             // about.
             let said = written.max(conv.turn.spoken_through);
+            // One an earlier attempt told stays told, though this one read it again.
+            let told = |job: &Job| {
+                relay::chat_owned(&job.params)
+                    && self.inner.store.handed_told(&job.key).unwrap_or(false)
+            };
             let absorbed = conv.turn.absorbed.iter().enumerate();
-            let wrote = absorbed.filter(|(at, job)| job.is_handed() && (answers || *at < said));
+            let wrote = absorbed
+                .filter(|(at, job)| job.is_handed() && (answers || *at < said || told(job)));
             let mut joined: Vec<_> = wrote.map(|(_, job)| job.key.clone()).collect();
             let unsaid = conv.turn.absorbed.iter().skip(said);
-            let unsaid = unsaid.filter(|job| rests && relay::chat_owned(&job.params));
-            let unsaid: Vec<_> = unsaid.map(|job| job.key.clone()).collect();
+            let unsaid = unsaid.filter(|job| rests && relay::chat_owned(&job.params) && !told(job));
+            let mut unsaid: Vec<_> = unsaid.map(|job| job.key.clone()).collect();
+            // What an earlier attempt had read goes by whether either wrote anything after it.
+            let mut before = std::mem::take(&mut conv.turn.read_before);
+            let mut dropped = Vec::new();
+            if answers {
+                let opener = &conv.turn.opening;
+                let opener = relay::chat_owned(&opener.params).then_some(&opener.key);
+                for key in joined.iter().chain(&before).chain(opener) {
+                    let _ = self.inner.store.mark_handed_answered(key, self.now());
+                }
+            } else {
+                before.retain(|key| !self.inner.store.handed_told(key).unwrap_or(false));
+                match rests {
+                    true => unsaid.extend(before),
+                    // The saved step goes on after the restart, and reads them again.
+                    false if matches!(reply, TurnReply::Deferred) => {}
+                    false => dropped = before,
+                }
+            }
             let burst = Some(conv.turn.key.clone());
             conv.give_back(|at, job| match unconfirmed {
                 // While a card waits, what came in after its last words has not been dealt with.
@@ -5753,9 +5881,9 @@ impl Host {
             });
             let handed = joined.len();
             joined.extend(conv.turn.absorbed.iter().map(|job| job.key.clone()));
-            (unseen, read, joined, handed, unsaid)
+            (unseen, read, joined, handed, unsaid, dropped)
         });
-        if let Some((unseen, read, joined, handed, unsaid)) = closed {
+        if let Some((unseen, read, joined, handed, unsaid, dropped)) = closed {
             // The guarded transaction owns the joins. A late callback must not
             // remove a replacement attempt's joins or answer its saved inputs.
             if stop.is_some() {
@@ -5765,6 +5893,9 @@ impl Host {
             // Before the turn is settled, so that a restart in between can't call them told.
             for key in &unsaid {
                 let _ = self.inner.store.mark_unanswered(key, self.now());
+            }
+            for key in &dropped {
+                let _ = self.inner.store.leave_turn(&unseen.turn_key, key);
             }
             let failed = unconfirmed || matches!(reply, TurnReply::Failed { .. });
             // `turn_saved` joined them while the turn ran. What a failed turn wrote after reading

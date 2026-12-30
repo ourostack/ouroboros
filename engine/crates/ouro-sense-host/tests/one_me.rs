@@ -518,6 +518,381 @@ fn a_quiet_end_leaves_a_line_told_only_by_words_written_after_it() {
     }
 }
 
+/// A turn reads a handed line, saves its steps and dies. The line is told only if the attempt that
+/// carries on says something, and otherwise it isn't lost with that turn.
+#[test]
+fn a_line_read_before_a_restart_is_not_called_told_by_a_turn_that_said_nothing() {
+    use ouro_arc::ReminderRelay::{Delivered, Unconfirmed};
+    use ouro_sense_sdk::Capabilities;
+    let ends = |detail: &str| match detail {
+        "rests" => TurnReply::Silent,
+        "refuses" => TurnReply::Refused {
+            reason: "safety".into(),
+            already_sent: false,
+        },
+        "fails" => TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: "the model is gone".into(),
+        },
+        _ => TurnReply::Text("The van comes at nine.".into()),
+    };
+    // `told` is whether the first attempt wrote to the chat after reading the line.
+    for (end, told, says, own_turns, expected) in [
+        ("rests", false, false, 0, Unconfirmed),
+        ("rests", false, true, 0, Delivered),
+        ("answers", false, false, 0, Delivered),
+        ("refuses", false, false, 1, Delivered),
+        ("fails", false, false, 1, Delivered),
+        ("rests", true, false, 0, Delivered),
+        ("refuses", true, false, 0, Delivered),
+        ("fails", true, false, 0, Delivered),
+    ] {
+        let (started, read) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+        let (reads, dies) = (Arc::clone(&started), Arc::clone(&read));
+        let (attempts, own) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+        let (tries, alone) = (Arc::clone(&attempts), Arc::clone(&own));
+        let runner = FnRunner::new(move |req, on_delta| {
+            if req.text.contains("Checked: nine.") {
+                *alone.lock().unwrap() += 1;
+                return TurnReply::Text("It comes at nine.".into());
+            }
+            let attempt = {
+                let mut tries = tries.lock().unwrap();
+                *tries += 1;
+                *tries
+            };
+            if attempt == 1 {
+                reads.pass();
+                assert_eq!(req.cancel.take_steering().len(), 1);
+                dies.pass();
+                panic!("the daemon died");
+            }
+            if says {
+                on_delta("The van comes at nine.");
+                on_delta(ouro_core::turn::STEP_END);
+            }
+            ends(end)
+        });
+        let rig = rig_with(runner, |_| {});
+        let caps = || Capabilities {
+            streaming_edits: true,
+            typing: true,
+            ..text_caps()
+        };
+        let (client, _) = connect(&rig.host, "chat", "tok-chat", caps());
+        assert!(client.wait_connected(T));
+        let person = inbound("chat-dm", "c1", "alice-ext", "ask", "When is the van?");
+        client.send_inbound(&person).unwrap();
+        started.wait_reached(1);
+        let h = Handed {
+            from: "scheduled:van",
+            text: "Checked: nine.",
+            in_reply_to: None,
+            key: "van-result",
+        };
+        assert_eq!(
+            rig.host.relay("chat", "c1", &h, Trust::Family).unwrap(),
+            Relayed::Handed
+        );
+        started.release();
+        read.wait_reached(1);
+        let line = "chat:chat-dm:relay:van-result";
+        let turn = "chat:chat-dm:ask";
+        rig.host.turn_saved(turn);
+        if told {
+            rig.host.turn_wrote("chat-dm:c1");
+        }
+        assert_eq!(rig.store.joined_turn(line).unwrap().as_deref(), Some(turn));
+        read.release();
+        assert!(rig.host.wait_idle(T));
+
+        // The sense comes back, and with it the turn and the line that waits for its end.
+        client.shutdown();
+        wait_for("the sense to go", || !rig.host.is_connected("chat"));
+        let (client, _) = connect(&rig.host, "chat", "tok-chat", caps());
+        wait_for("the line to be settled", || {
+            let turn = rig.store.turn_attempt(line).unwrap();
+            turn.is_some_and(|t| t.status == TurnStatus::Completed)
+        });
+        assert!(rig.host.wait_idle(T));
+        let case = format!("{end}, told before: {told}, says something first: {says}");
+        // A turn that failed for good is answered for by another run.
+        assert!(*attempts.lock().unwrap() >= 2, "{case}");
+        assert_eq!(*own.lock().unwrap(), own_turns, "{case}");
+        let stands = rig.store.handed_line(line, "van-result").unwrap();
+        assert_eq!(stands, (expected, None), "{case}");
+        client.shutdown();
+    }
+}
+
+#[test]
+fn a_line_that_opens_a_turn_is_told_by_what_it_says_on_the_way() {
+    use ouro_arc::ReminderRelay::{Delivered, Unconfirmed};
+    use ouro_sense_sdk::Capabilities;
+    for (says, dies, expected) in [
+        (true, false, Delivered),
+        (true, true, Delivered),
+        (false, true, Unconfirmed),
+        (false, false, Unconfirmed),
+    ] {
+        let died = std::sync::atomic::AtomicBool::new(!dies);
+        let runner = FnRunner::new(move |req, on_delta| {
+            if req.text == "Hello" {
+                return TurnReply::Text("Hi!".into());
+            }
+            let again = died.swap(true, std::sync::atomic::Ordering::SeqCst);
+            if says && again != dies {
+                on_delta("The van comes at nine.");
+                on_delta(ouro_core::turn::STEP_END);
+            }
+            assert!(again, "the daemon died");
+            TurnReply::Silent
+        });
+        let rig = rig_with(runner, |_| {});
+        let caps = Capabilities {
+            streaming_edits: true,
+            typing: true,
+            ..text_caps()
+        };
+        let (client, _) = connect(&rig.host, "chat", "tok-chat", caps.clone());
+        assert!(client.wait_connected(T));
+        let person = inbound("chat-dm", "c1", "alice-ext", "hello", "Hello");
+        client.send_inbound(&person).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let h = Handed {
+            from: "scheduled:van",
+            text: "Checked: nine.",
+            in_reply_to: None,
+            key: "van-result",
+        };
+        assert_eq!(
+            rig.host.relay("chat", "c1", &h, Trust::Family).unwrap(),
+            Relayed::Handed
+        );
+        assert!(rig.host.wait_idle(T));
+        let line = "chat:chat-dm:relay:van-result";
+        client.shutdown();
+        wait_for("the sense to go", || !rig.host.is_connected("chat"));
+        let (client, _) = connect(&rig.host, "chat", "tok-chat", caps);
+        wait_for("the line to be settled", || {
+            let turn = rig.store.turn_attempt(line).unwrap();
+            turn.is_some_and(|t| t.status == TurnStatus::Completed)
+        });
+        assert!(rig.host.wait_idle(T));
+        let stands = rig.store.handed_line(line, "van-result").unwrap();
+        assert_eq!(stands, (expected, None), "says: {says}, dies: {dies}");
+        client.shutdown();
+    }
+}
+
+/// A turn that stands still goes on at once and reads the handed line again. If it had told the
+/// line, it stays told however the next attempt ends.
+#[test]
+fn a_line_told_before_a_turn_stood_still_stays_told() {
+    use ouro_arc::ReminderRelay::{Delivered, Unconfirmed};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    for (told, fails, expected) in [
+        (true, false, Delivered),
+        (true, true, Delivered),
+        (false, false, Unconfirmed),
+    ] {
+        let stuck = Arc::new(Gate::default());
+        let sticks = Arc::clone(&stuck);
+        let flag = || Arc::new(AtomicBool::new(false));
+        let (started, read, wrote) = (flag(), flag(), flag());
+        let (starts, reads, writes) = (Arc::clone(&started), Arc::clone(&read), Arc::clone(&wrote));
+        let (tries, own) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+        let alone = Arc::clone(&own);
+        let runner = FnRunner::new(move |req, _| {
+            if req.text.contains("Checked: nine.") {
+                alone.fetch_add(1, SeqCst);
+                return TurnReply::Text("It comes at nine.".into());
+            }
+            let attempt = tries.fetch_add(1, SeqCst) + 1;
+            if attempt == 1 {
+                starts.store(true, SeqCst);
+                while req.cancel.steering_len() == 0 {
+                    req.cancel.beat();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(req.cancel.take_steering().len(), 1);
+                reads.store(true, SeqCst);
+                while !writes.load(SeqCst) {
+                    req.cancel.beat();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                sticks.pass();
+                return TurnReply::Silent;
+            }
+            if attempt == 2 {
+                assert_eq!(req.cancel.take_steering().len(), 1);
+            }
+            match fails {
+                true => TurnReply::Failed {
+                    retryable: false,
+                    outage: false,
+                    detail: "the model is gone".into(),
+                },
+                false => TurnReply::Silent,
+            }
+        });
+        let rig = rig_with(runner, |c| c.stall_ms = 500);
+        let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
+        assert!(client.wait_connected(T));
+        let person = inbound("chat-dm", "c1", "alice-ext", "ask", "When is the van?");
+        client.send_inbound(&person).unwrap();
+        wait_for("the turn to start", || started.load(SeqCst));
+        let h = Handed {
+            from: "scheduled:van",
+            text: "Checked: nine.",
+            in_reply_to: None,
+            key: "van-result",
+        };
+        assert_eq!(
+            rig.host.relay("chat", "c1", &h, Trust::Family).unwrap(),
+            Relayed::Handed
+        );
+        wait_for("the line to be read", || read.load(SeqCst));
+        if told {
+            rig.host.turn_wrote("chat-dm:c1");
+        }
+        wrote.store(true, SeqCst);
+        let line = "chat:chat-dm:relay:van-result";
+        wait_for("the line to be settled", || {
+            let turn = rig.store.turn_attempt(line).unwrap();
+            turn.is_some_and(|t| t.status == TurnStatus::Completed)
+        });
+        assert!(rig.host.wait_idle(T));
+        stuck.release();
+        let case = format!("told: {told}, then fails: {fails}");
+        assert_eq!(own.load(SeqCst), 0, "{case}");
+        let stands = rig.store.handed_line(line, "van-result").unwrap();
+        assert_eq!(stands, (expected, None), "{case}");
+        client.shutdown();
+    }
+}
+
+#[test]
+fn a_line_told_before_an_outage_is_not_told_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    for (told, turns) in [(true, 0), (false, 1)] {
+        let (reading, read) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+        let (reads, goes) = (Arc::clone(&reading), Arc::clone(&read));
+        let own = Arc::new(AtomicUsize::new(0));
+        let alone = Arc::clone(&own);
+        let runner = FnRunner::new(move |req, _| {
+            if req.text.contains("Checked: nine.") {
+                alone.fetch_add(1, SeqCst);
+                return TurnReply::Text("It comes at nine.".into());
+            }
+            reads.pass();
+            assert_eq!(req.cancel.take_steering().len(), 1);
+            goes.pass();
+            TurnReply::Failed {
+                retryable: true,
+                outage: true,
+                detail: "the provider is down".into(),
+            }
+        });
+        let rig = rig_with(runner, |_| {});
+        let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
+        assert!(client.wait_connected(T));
+        let person = inbound("chat-dm", "c1", "alice-ext", "ask", "When is the van?");
+        client.send_inbound(&person).unwrap();
+        reading.wait_reached(1);
+        let h = Handed {
+            from: "scheduled:van",
+            text: "Checked: nine.",
+            in_reply_to: None,
+            key: "van-result",
+        };
+        assert_eq!(
+            rig.host.relay("chat", "c1", &h, Trust::Family).unwrap(),
+            Relayed::Handed
+        );
+        reading.release();
+        read.wait_reached(1);
+        if told {
+            rig.host.turn_wrote("chat-dm:c1");
+        }
+        read.release();
+        wait_for("the line to be settled", || {
+            let turn = rig.store.turn_attempt("chat:chat-dm:relay:van-result");
+            (turn.unwrap()).is_some_and(|t| t.status == TurnStatus::Completed)
+        });
+        assert_eq!(own.load(SeqCst), turns, "told: {told}");
+        client.shutdown();
+    }
+}
+
+/// A turn that had read a handed line can end after a restart without asking the model. The line
+/// then gets a turn of its own.
+#[test]
+fn a_line_read_before_a_restart_outlives_a_turn_that_ends_without_the_model() {
+    use ouro_arc::ReminderRelay::Delivered;
+    use ouro_sense_sdk::protocol::ContentBlock;
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&heard);
+    let runner = FnRunner::new(move |req, _| {
+        seen.lock().unwrap().push(req.text.clone());
+        TurnReply::Text("The van comes at nine.".into())
+    });
+    let rig = rig_with(runner.clone(), |_| {});
+    let mut heart = inbound("chat-dm", "c1", "alice-ext", "heart", "");
+    heart.content_blocks = vec![ContentBlock::Reaction {
+        target_external_id: "m1".into(),
+        name: "heart".into(),
+    }];
+    let turn = "chat:chat-dm:heart";
+    let payload = json!({"sense_id": "chat", "key": turn, "params": heart});
+    let event = ouro_arc::InboundEvent {
+        transport: "chat-dm",
+        idempotency_key: turn,
+        payload: &payload,
+    };
+    let person = inbound("chat-dm", "c1", "alice-ext", "hello", "Hello");
+    let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    client.send_inbound(&person).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+
+    let now = ouro_sense_sdk::now_ms();
+    rig.store.record_inbound(&event, now).unwrap();
+    rig.store.begin_turn(turn, 3, now).unwrap();
+    ouro_arc::save_pause_beside_db(rig.dir.path(), true, 1).unwrap();
+    let h = Handed {
+        from: "scheduled:van",
+        text: "Checked: nine.",
+        in_reply_to: None,
+        key: "van-result",
+    };
+    assert_eq!(
+        rig.host.relay("chat", "c1", &h, Trust::Family).unwrap(),
+        Relayed::Handed
+    );
+    assert!(rig.host.wait_idle(T));
+    let line = "chat:chat-dm:relay:van-result";
+    rig.host.shutdown();
+    rig.store.join_turn(turn, line, now).unwrap();
+    ouro_arc::save_pause_beside_db(rig.dir.path(), false, 2).unwrap();
+
+    let rig = reopen(rig, runner);
+    let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    wait_for("the line to be settled", || {
+        let turn = rig.store.turn_attempt(line).unwrap();
+        turn.is_some_and(|t| t.status == TurnStatus::Completed)
+    });
+    assert!(rig.host.wait_idle(T));
+    let heard = heard.lock().unwrap();
+    let own = heard.iter().filter(|text| text.contains("Checked: nine."));
+    assert_eq!(own.count(), 1, "{heard:?}");
+    let stands = rig.store.handed_line(line, "van-result").unwrap();
+    assert_eq!(stands, (Delivered, None));
+    client.shutdown();
+}
+
 #[test]
 fn different_trust_gets_a_turn_of_its_own() {
     let gate = Arc::new(Gate::default());
