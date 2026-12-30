@@ -210,11 +210,12 @@ impl Shelf {
         };
         let mut folders = Arc::new(folders);
         let mut held = self.held();
+        let (mut double, mut double_folders) = (None, None);
         if held.index.holds(&index.cards) {
-            index = Arc::clone(&held.index);
+            double = Some(std::mem::replace(&mut index, Arc::clone(&held.index)));
         }
         if held.folders == folders {
-            folders = Arc::clone(&held.folders);
+            double_folders = Some(std::mem::replace(&mut folders, Arc::clone(&held.folders)));
         }
         // A slow reading that began before the one held here doesn't replace it.
         let old = (held.reading < reading).then(|| {
@@ -227,7 +228,7 @@ impl Shelf {
         held.cards.retain(|_, card| card.strong_count() > 0);
         drop(held);
         // Freeing a whole desk takes a while, so nobody waits on the lock for it.
-        drop(old);
+        drop((old, double, double_folders));
         (index, folders)
     }
 }
