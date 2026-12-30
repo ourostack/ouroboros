@@ -89,6 +89,8 @@ pub struct SenseActivity {
     /// joined: `pending`, `running`, `completed`, `abandoned`,
     /// or `failed` (it completed with an error, so nothing was said).
     pub latest_turn: Option<String>,
+    /// Why the rest couldn't be read. Its empty values then mean unknown, not none.
+    pub unread: Option<String>,
 }
 
 impl SenseActivity {
@@ -141,9 +143,10 @@ impl SenseVerdict {
             "usual_gap_ms": a.usual_gap_ms,
             "incoming": incoming,
             "last_reply_ms": a.last_reply_ms,
-            "unconfirmed_sends": a.unconfirmed_sends,
-            "call_ended_replies": a.call_ended_replies,
+            "unconfirmed_sends": a.unread.is_none().then_some(a.unconfirmed_sends),
+            "call_ended_replies": a.unread.is_none().then_some(a.call_ended_replies),
             "latest_turn": a.latest_turn,
+            "activity_error": a.unread,
             "runs_on": self.runs_on,
         })
     }
@@ -359,6 +362,9 @@ fn verdict(
         );
     }
     let mut says = connected_says(&activity, now_ms);
+    if live.get("paused") == Some(&Value::Null) || entry.get("paused") == Some(&Value::Null) {
+        says += "; whether it is paused couldn't be read";
+    }
     if let Some(detail) = entry["health"]["detail"].as_str() {
         says += &format!("; {}", redactor.redact(detail));
     }
@@ -372,6 +378,9 @@ fn verdict(
 }
 
 fn connected_says(a: &SenseActivity, now_ms: u64) -> String {
+    if let Some(why) = &a.unread {
+        return format!("connected; its recent messages couldn't be read: {why}");
+    }
     let reply = a.last_reply_ms.map_or_else(
         || "no replies yet".into(),
         |r| format!("last reply {} ago", age(now_ms.saturating_sub(r))),
@@ -413,8 +422,8 @@ pub fn age(ms: u64) -> String {
     }
 }
 
-/// Reads what `db` records about sense `id`. A missing or unreadable database, or a sense id
-/// that isn't a plain name, reads as no activity.
+/// Reads what `db` records about sense `id`. A missing database, or a sense id that isn't a plain
+/// name, reads as no activity; a database that can't be read says why in `unread`.
 pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
     let plain = !id.is_empty()
         && id
@@ -504,8 +513,14 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         max_rows: 1,
         max_bytes: 16 * 1024,
     };
-    let Ok(rows) = query_readonly_sql(db, &sql, opts).map(|r| r.rows) else {
-        return SenseActivity::default();
+    let rows = match query_readonly_sql(db, &sql, opts) {
+        Ok(result) => result.rows,
+        Err(why) => {
+            return SenseActivity {
+                unread: Some(why.to_string()),
+                ..SenseActivity::default()
+            };
+        }
     };
     let Some(row) = rows.first() else {
         return SenseActivity::default();
@@ -519,6 +534,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         unconfirmed_sends: ms("unconfirmed_sends").unwrap_or(0),
         call_ended_replies: ms("call_ended_replies").unwrap_or(0),
         latest_turn: row["latest_turn"].as_str().map(str::to_string),
+        unread: None,
     }
 }
 
@@ -1312,6 +1328,39 @@ mod tests {
         );
         let down = run(None, false, true, json!(["imessage"]));
         assert_eq!(down.problem.unwrap().code, codes::DAEMON_NOT_RUNNING);
+    }
+
+    #[test]
+    fn activity_and_pauses_that_were_not_read_are_named_not_shown_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"mail": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        inbound(&arc, "mail", "mail:known", "text", NOW - MIN);
+        let mut l = live(json!([connected("mail")]), false);
+        l["paused"] = Value::Null;
+        let v = {
+            let _budget = ouro_arc::ReadBudget::enter(std::time::Duration::ZERO, || false);
+            run(&b, &db, Some(&l)).remove(0)
+        };
+        let shown = v.to_json();
+        assert_eq!(shown["ok"], true, "connected, so not a fault: {shown}");
+        assert!(shown["unconfirmed_sends"].is_null(), "{shown}");
+        assert!(
+            shown["activity_error"]
+                .as_str()
+                .unwrap()
+                .contains("deadline")
+        );
+        assert!(
+            v.says.contains("couldn't be read") && v.says.contains("paused"),
+            "{}",
+            v.says
+        );
+        assert!(!v.says.contains("nothing in or out"), "{}", v.says);
+
+        let read = run(&b, &db, Some(&l)).remove(0);
+        assert_eq!(read.activity.last_inbound_ms, Some(NOW - MIN));
+        assert_eq!(read.to_json()["unconfirmed_sends"], 0);
     }
 
     #[test]

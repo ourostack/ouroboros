@@ -116,6 +116,20 @@ fn status_says_it_runs_and_does_not_wait_long() {
 }
 
 #[test]
+fn status_reads_a_healthy_database_after_waiting_longer_than_its_read_limit() {
+    let limit = Duration::from_secs(2);
+    let (_, v, took) = ask_with(
+        0,
+        &["status"],
+        |_| ouro_arc::ReadBudget::enter(limit, || false),
+        |_, budget| drop(budget),
+    );
+    assert!(took > limit, "the daemon was waited for: {took:?}");
+    assert!(v["data"]["state"]["read_error"].is_null(), "{v}");
+    assert_eq!(v["data"]["pending_approvals"], 0, "{v}");
+}
+
+#[test]
 fn senses_says_what_it_cannot_know() {
     let (_, v, _) = ask(&["senses"]);
     let summary = v["summary"].as_str().unwrap();

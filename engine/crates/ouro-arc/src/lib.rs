@@ -31,6 +31,7 @@ mod owed;
 mod pause;
 mod places;
 mod query;
+mod read_budget;
 mod retention;
 mod runtime;
 mod schedule;
@@ -92,6 +93,7 @@ pub use query::{
     TableLookupFilter, database_footprint, inspect_db_stats, preview_flight_events,
     query_readonly_sql, query_readonly_table, resolve_queryable_table,
 };
+pub use read_budget::{ReadBudget, STATUS_READ_LIMIT};
 pub use retention::{HistoryCompaction, history_writer, scheduled_history, session_file_stem};
 pub use runtime::{
     ChatNote, FencedHistoryCommit, NoticeDecision, NoticePolicy, OutboundHistoryCommit,
