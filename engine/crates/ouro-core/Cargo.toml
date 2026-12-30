@@ -24,6 +24,13 @@ rusqlite.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }
+
 [lints]
 workspace = true
 

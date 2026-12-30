@@ -1,7 +1,7 @@
 //! A sense's own secrets in the login keychain, where `ouro-v2 senses --connect` saves them, so
 //! no job or file holds them.
 
-use ouro_core::exec::OutputOnceEnded;
+use crate::OutputOnceEnded;
 use std::process::Command;
 
 /// The secret saved for `account` under `service`, or `None` when there is none.

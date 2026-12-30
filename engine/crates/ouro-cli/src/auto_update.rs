@@ -18,6 +18,7 @@ use crate::ax::{AxRef, OutcomeBuilder, OutcomeState};
 use crate::doctor_report::Line;
 use crate::previous::{self, Hold};
 use crate::{ExecResult, TOOL_NAME, failure, updater};
+use ouro_core::exec::OutputOnceEnded;
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::ControlClient;
 use ouro_daemon::heart::launchd;
@@ -968,7 +969,7 @@ impl Host for Mac {
         let root = agent.root.to_string_lossy();
         let out = std::process::Command::new(self.main_binary())
             .args(["doctor", "--bundle", &root, "--json"])
-            .output()
+            .output_once_ended()
             .ok()?;
         let report: Value = serde_json::from_slice(&out.stdout).ok()?;
         let lines = report["data"]["lines"].as_array()?;

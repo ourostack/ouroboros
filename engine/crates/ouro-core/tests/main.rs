@@ -3,5 +3,6 @@
 mod agent_loop_overhaul;
 mod core_behavior;
 mod friend_files;
+mod helper_output;
 mod panics;
 mod waiting;

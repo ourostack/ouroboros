@@ -4,6 +4,7 @@ use super::{App, Shown};
 use accessibility::{AXAttribute, AXUIElement, AXUIElementAttributes};
 use accessibility_sys::kAXErrorCannotComplete;
 use core_foundation::string::CFString;
+use ouro_sense_sdk::OutputOnceEnded;
 use std::cell::RefCell;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ impl FindMy {
 }
 
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(program).args(args).output();
+    let out = Command::new(program).args(args).output_once_ended();
     let out = out.map_err(|e| format!("`{program}` didn't run: {e}"))?;
     match out.status.success() {
         true => Ok(String::from_utf8_lossy(&out.stdout).trim().into()),
