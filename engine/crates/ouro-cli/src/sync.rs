@@ -89,6 +89,10 @@ fn settings(root: &Path) -> Option<Settings> {
     })
 }
 
+pub(crate) fn remote(root: &Path) -> Option<String> {
+    settings(root).map(|s| s.remote)
+}
+
 /// A daemon's sync, to stop it with.
 pub(crate) struct Syncing {
     stopped: Arc<AtomicBool>,
@@ -2024,6 +2028,7 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
         // Cut short, not failed: the next daemon says how it stands.
         return false;
     }
+    let done = done.map_err(|why| ouro_daemon::heart::git::safe_problem(&why));
     let ok = done.is_ok();
     let mut now = match done {
         Ok(now) => now,
@@ -2036,6 +2041,12 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     };
     if now["pushed"].is_null() {
         now["pushed"] = before["pushed"].clone();
+    }
+    if !ok {
+        let since = before["failed_since_ms"]
+            .as_u64()
+            .or_else(|| before["problem"].as_str().and(before["at_ms"].as_u64()));
+        now["failed_since_ms"] = json!(since.unwrap_or_else(|| SystemClock.now_ms()));
     }
     // Also after a failure: a deletion waits from when it was first seen.
     now["unfinished"] = json!(unfinished.into_inner());
@@ -2075,7 +2086,21 @@ pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
         }, "stopped": true});
     }
     last["kept"] = json!(fs::read_dir(kept_path(root)).is_ok_and(|mut d| d.next().is_some()));
+    if let Some(why) = last["problem"].as_str() {
+        // A record from an older build can hold a sign-in.
+        last["problem"] = json!(ouro_daemon::heart::git::safe_problem(why));
+        last["failed_since_ms"] = self::last(root)["failed_since_ms"].take();
+    }
     Some(last)
+}
+
+/// Since when no try has worked, and what that means for whoever reads here.
+fn since(report: &Value) -> String {
+    let Some(at) = report["failed_since_ms"].as_u64() else {
+        return String::new();
+    };
+    let at = ouro_arc::format_iso8601_utc(at);
+    format!(" since {at}; changes on other machines may be missing")
 }
 
 fn size(bytes: &Value) -> String {
@@ -2098,7 +2123,10 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
         };
         return (
             false,
-            format!("the bundle is not reaching its git remote: {why}"),
+            format!(
+                "the bundle is not reaching its git remote{}: {why}",
+                since(report)
+            ),
             Some(fix.into()),
         );
     }
@@ -2225,6 +2253,56 @@ mod tests {
             assert_eq!(self.sh("git -C remote.git show main:b.md"), "remote");
             assert_eq!(self.sh("git -C twin.ouro status --porcelain"), "");
         }
+    }
+
+    #[test]
+    fn a_failure_keeps_the_time_of_the_first_one_until_sync_works() {
+        let w = World::new();
+        w.sh("touch twin.ouro/.git/MERGE_HEAD");
+        assert!(!w.sync());
+        let first = last(&w.bundle());
+        assert!(first["failed_since_ms"].as_u64() <= first["at_ms"].as_u64());
+        // An older build's record says only when it last tried.
+        for record in [
+            json!({"problem": "no", "failed_since_ms": 1_000, "at_ms": 2_000}),
+            json!({"problem": "no", "at_ms": 1_000}),
+        ] {
+            fs::write(record_path(&w.bundle()), record.to_string()).unwrap();
+            assert!(!w.sync());
+            let at = last(&w.bundle())["at_ms"].as_u64().unwrap();
+            for now in [at, at + SYNC_STALE_MS + 1] {
+                let (ok, said, _) = says(&report(&w.bundle(), now).unwrap());
+                assert!(!ok && said.contains("since 1970-01-01T00:00:01Z"), "{said}");
+            }
+        }
+        w.sh("rm twin.ouro/.git/MERGE_HEAD");
+        assert!(w.sync(), "{:?}", w.line());
+        assert!(last(&w.bundle())["failed_since_ms"].is_null());
+        assert!(
+            w.line().0 && !w.line().1.contains("since"),
+            "{:?}",
+            w.line()
+        );
+    }
+
+    #[test]
+    fn a_sync_failure_never_repeats_a_sign_in() {
+        let w = World::new();
+        let old = json!({"problem": "git: could not reach https://fixture-user@example.invalid/",
+            "at_ms": SystemClock.now_ms()});
+        fs::write(record_path(&w.bundle()), old.to_string()).unwrap();
+        assert!(
+            !w.line().0 && !w.line().1.contains("fixture-user"),
+            "{:?}",
+            w.line()
+        );
+        w.sh(r#"cd remote.git && printf '#!/bin/sh\necho "no: https://fixture-user@example.invalid/" >&2\nexit 1\n' \
+                > hooks/pre-receive && chmod +x hooks/pre-receive
+                echo mine > ../twin.ouro/diary.md"#);
+        assert!(!w.sync());
+        let kept = last(&w.bundle())["problem"].as_str().unwrap().to_string();
+        assert!(kept.contains("no: https://example.invalid/"), "{kept}");
+        assert!(!kept.contains("fixture-user"), "{kept}");
     }
 
     // Another writer can commit even while checkout holds the bundle's index.

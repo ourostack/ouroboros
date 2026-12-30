@@ -54,6 +54,8 @@ pub mod updater;
 #[cfg(unix)]
 pub use messages_door::messages_door;
 
+mod copy_inventory;
+
 use ax::{
     Audience, AxEffect, AxErrorShape, AxRef, NextStep, OutcomeBuilder, OutcomeHuman, OutcomeState,
     Postcondition, Receipt, TOOL_NAME, did_you_mean, error_line, exit_codes_manifest, next_step,
@@ -315,6 +317,7 @@ const COMMANDS: &[Command] = &[
             "credential_required",
             "provider_unsupported",
             "control_api_error",
+            "inventory_error",
         ],
         example: "ouro-v2 up --bundle ~/AgentBundles/me.ouro --synthetic --json",
     },
@@ -326,13 +329,21 @@ const COMMANDS: &[Command] = &[
         read_only: false,
         protocol: false,
         args: &[],
-        flags: &[BUNDLE, AGENT],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_opt(
+                "confirm-gone",
+                "After verifying a silent remote copy is gone, record the observation ID from doctor. Stops nothing here or there",
+            ),
+        ],
         refusals: &[
             "bundle_unreadable",
             "control_api_error",
             "stop_failed",
             "still_running",
             "sense_socket_unconfirmed",
+            "inventory_error",
         ],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
     },
@@ -2208,6 +2219,17 @@ pub(crate) const SOON: Duration = Duration::from_secs(2);
 /// longer than one health check allows, and a person is told within a minute or so.
 const ANSWERS_WITHIN: Duration = Duration::from_secs(60);
 
+/// Whether the daemon of the bundle at `root` runs, however slow it is to answer.
+pub(crate) fn runs(root: &Path) -> bool {
+    read_descriptor(root).is_some_and(|desc| {
+        #[cfg(windows)]
+        if !desc.may_contact(root) {
+            return false;
+        }
+        still_runs(&desc)
+    })
+}
+
 /// [`live_client_for`] for a command that would do the daemon's work itself: `None` only when no
 /// daemon runs. One that runs and is slow is waited for, and an error if it stays silent.
 pub(crate) fn daemon_for(
@@ -2246,6 +2268,46 @@ fn wait_for_daemon(
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+/// One daemon's process id and start time, so the next one isn't taken for it.
+type DaemonId = (u32, u64);
+
+fn daemon_id(desc: &ouro_daemon::DaemonDescriptor) -> DaemonId {
+    (desc.pid, desc.started_at_ms)
+}
+
+/// Waits for a daemon that was told to stop and still answers, so a new one never runs beside it.
+/// `leaving` already said so, and may be too slow to say it again here.
+fn wait_until_stopped(
+    root: &Path,
+    mut leaving: Option<DaemonId>,
+) -> std::result::Result<(), String> {
+    let give_up = Instant::now() + ANSWERS_WITHIN;
+    while let Some(desc) = read_descriptor(root) {
+        // Another folder's daemon, or a port that may be another program's by now.
+        #[cfg(windows)]
+        if !desc.may_contact(root) {
+            break;
+        }
+        let id = daemon_id(&desc);
+        let client = ControlClient::from_descriptor(&desc).with_read_timeout(SOON);
+        leaving = match client.health() {
+            Ok(health) => (health["stopping"] == true).then_some(id),
+            Err(_) => leaving.filter(|old| *old == id && still_runs(&desc)),
+        };
+        if leaving.is_none() {
+            break;
+        }
+        if Instant::now() >= give_up {
+            let pid = desc.pid;
+            return Err(format!(
+                "the daemon (pid {pid}) was told to stop and still runs"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 /// Whether `addr` refuses a connection. A daemon that is only slow doesn't.
@@ -2629,25 +2691,48 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             String::new()
         }
     };
-    // Never a second daemon beside one that is only slow.
-    let running = if previous_daemon_exited(&root) {
-        None
-    } else if has(p, "foreground") {
-        match Reached::look(&root, SOON) {
-            Reached::Silent(_, why) => {
-                return refused(Box::new(failure(
-                    "up",
-                    "daemon_not_answering",
-                    why,
-                    format!("check `{TOOL_NAME} status` before starting another daemon"),
-                )));
-            }
-            reached => reached.live(),
+    let mut leaving = None;
+    let running = loop {
+        if !previous_daemon_exited(&root)
+            && let Err(why) = wait_until_stopped(&root, leaving)
+        {
+            return refused(Box::new(failure(
+                "up",
+                "daemon_not_answering",
+                why,
+                format!("try again once `{TOOL_NAME} status` says it stopped"),
+            )));
         }
-    } else {
-        match daemon_for(p, &root) {
-            Ok(running) => running,
-            Err(silent) => return *silent,
+        // Never a second daemon beside one that is only slow.
+        let running = if previous_daemon_exited(&root) {
+            None
+        } else if has(p, "foreground") {
+            match Reached::look(&root, SOON) {
+                Reached::Silent(_, why) => {
+                    return refused(Box::new(failure(
+                        "up",
+                        "daemon_not_answering",
+                        why,
+                        format!("check `{TOOL_NAME} status` before starting another daemon"),
+                    )));
+                }
+                reached => reached.live(),
+            }
+        } else {
+            match daemon_for(p, &root) {
+                Ok(running) => running,
+                Err(silent) => return *silent,
+            }
+        };
+        // One too slow to say so at first may be stopping, or gone since: look again. It gets as
+        // long as it had to be found, or one that is always slow would be asked forever.
+        let Some((desc, client)) = &running else {
+            break running;
+        };
+        match client.clone().with_read_timeout(ANSWERS_WITHIN).health() {
+            Ok(health) if health["stopping"] == true => leaving = Some(daemon_id(desc)),
+            Ok(_) => break running,
+            Err(_) => {}
         }
     };
     if running.is_none()
@@ -2670,8 +2755,11 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         let said = backup.as_ref().map_or("", |b| b.message.as_str());
         (format!("{startup_message}{minder}{said}"), backup)
     };
-    if let Some((desc, _)) = running {
+    if let Some((desc, client)) = running {
+        let warning = copy_inventory::Start::observed(&daemon, &desc, &client)
+            .unwrap_or_else(|e| Some(copy_inventory::unrecorded(&e)));
         let (how, backup) = finish();
+        let how = format!("{}{how}", copy_inventory::unsaid(warning.as_deref()));
         let mut out = OutcomeBuilder::done(
             "up",
             format!(
@@ -2699,6 +2787,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             "systemd_unit": systemd_unit,
             "startup": startup_message.trim(),
             "first_backup": backup,
+            "start_warning": warning,
         }));
         out.next = vec![
             next_step(
@@ -2732,6 +2821,15 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 )));
             }
         };
+        let mut inventory = match copy_inventory::Start::register(&daemon) {
+            Ok(record) => Some(record),
+            // The record only informs. An agent that can't keep one still answers people.
+            Err(e) => {
+                eprintln!("copy start: {}", copy_inventory::unrecorded(&e));
+                None
+            }
+        };
+        let mut unkept = None;
         let mut daemon = daemon;
         daemon.watch_for_exit();
         if !uses_synthetic {
@@ -2897,7 +2995,14 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             ouro_daemon::stop_if_told(|| {
                 daemon.finish_run();
                 drop(daemon.flush_snapshots_now());
+                // The signal then ends the process at once, so its stop is recorded here.
+                drop(inventory.take());
             });
+            if let Some(inventory) = inventory.as_mut() {
+                inventory.pulse(&daemon);
+            } else {
+                copy_inventory::log_unkept(&daemon, &mut unkept);
+            }
             let _ = daemon.flush_snapshots_if_due();
             daemon.seen_running();
         }
@@ -2914,6 +3019,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         syncing.stop();
         drop(beating);
         let _stopped = ouro_daemon::stop_foreground();
+        drop(inventory);
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
         out.data = Some(json!({"agent": agent, "stopped": true}));
         return ExecResult::Outcome {
@@ -3048,9 +3154,11 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
     let mut watch = early_end::Watch::new(&root, asked_ms, child);
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
-        if let Some((desc, _)) = live_client_for(&root) {
+        if let Some((desc, client)) = live_client_for(&root) {
+            let warning = copy_inventory::Start::observed(&daemon, &desc, &client)
+                .unwrap_or_else(|e| Some(copy_inventory::unrecorded(&e)));
             let (setup, backup) = finish();
-            let how = format!("{how}{setup}");
+            let how = format!("{how}{}{setup}", copy_inventory::unsaid(warning.as_deref()));
             let mut out = OutcomeBuilder::done(
                 "up",
                 format!("Started daemon for `{agent}` at http://{}.{how}", desc.addr),
@@ -3072,6 +3180,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 "url": desc.base_url(),
                 "sense_socket": desc.sense_socket,
                 "already_running": false,
+                "start_warning": warning,
                 "launch_agent": launch_agent,
                 "systemd_unit": systemd_unit,
                 "startup": startup_message.trim(),
@@ -5219,6 +5328,31 @@ fn execute(
     if p.command == "undo-later keep" {
         return Ok(undo::keep_cli(&bundle_dir, arg(p, "number")));
     }
+    if p.command == "down"
+        && !has(p, "confirm-gone")
+        && has(p, "bundle")
+        && matches!(bundle_dir.try_exists(), Ok(false))
+    {
+        match copy_inventory::stopped(
+            &bundle_dir,
+            None,
+            ouro_core::Clock::now_ms(&ouro_core::SystemClock),
+        ) {
+            Ok(stop) if stop.confirmed || stop.warning.is_some() => {
+                let text = format!(
+                    "Confirmed the removed copy at {} is stopped.{}",
+                    bundle_dir.display(),
+                    copy_inventory::unsaid(stop.warning.as_deref())
+                );
+                return Ok(ExecResult::Outcome {
+                    outcome: Box::new(OutcomeBuilder::done("down", &text)),
+                    text,
+                });
+            }
+            Err(e) => return Ok(copy_inventory::stop_error("down", e)),
+            Ok(_) => {}
+        }
+    }
     let daemon = match Daemon::open(&bundle_dir) {
         Ok(d) => d,
         Err(e) => {
@@ -5261,6 +5395,27 @@ fn execute_for_bundle(
     let lane = parse_lane(p);
     let trust = parse_trust(p);
     let agent = daemon.bundle().agent.name.clone();
+    if let Some(oid) = flag(p, "confirm-gone") {
+        return Ok(
+            match copy_inventory::confirm_gone(daemon.bundle().root(), oid, daemon.clock().now_ms())
+            {
+                Ok(()) => {
+                    let text =
+                        format!("Recorded observation {oid} as gone. No daemon was stopped.");
+                    ExecResult::Outcome {
+                        outcome: Box::new(OutcomeBuilder::done("down", &text)),
+                        text,
+                    }
+                }
+                Err(why) => refused(Box::new(failure(
+                    "down",
+                    "inventory_error",
+                    format!("{why}; no daemon was stopped"),
+                    "check the current observation with `ouro-v2 doctor`".into(),
+                ))),
+            },
+        );
+    }
     if p.command == "status" && Startup::in_progress(daemon.bundle().root()) {
         return Ok(starting_status(&daemon, agent));
     }
@@ -5463,7 +5618,7 @@ fn execute_for_bundle(
             }
         }
         "up" => run_up(p, daemon, lane, stdin),
-        "down" => run_down(&daemon),
+        "down" => copy_inventory::down(&daemon),
         "restart" => restart_cli::run(p, &daemon),
         "cancel" => cancel_cli::run(p, &daemon),
         "flight" => flight_cli::run(p, &daemon, stdout),
@@ -8326,6 +8481,24 @@ pub(crate) mod tests {
         let resume = "ouro-v2 approvals --bundle /agents/aria.ouro --session orca-worker --checkpoint cp1 --digest d1 --json";
         assert_eq!(paused.next[0].command, resume);
         assert_eq!(paused.human.unwrap().resume.command, resume);
+    }
+}
+
+#[cfg(test)]
+mod stopping_daemon_tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_daemon_is_not_taken_for_the_one_that_was_stopping_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let desc: ouro_daemon::DaemonDescriptor = serde_json::from_value(json!({
+            "pid": std::process::id(), "addr": silent.local_addr().unwrap().to_string(),
+            "token": "t", "agent": "a", "started_at_ms": 2}))
+        .unwrap();
+        ouro_daemon::write_descriptor(dir.path(), &desc).unwrap();
+        let before = Some((desc.pid, 1));
+        assert_eq!(wait_until_stopped(dir.path(), before), Ok(()));
     }
 }
 

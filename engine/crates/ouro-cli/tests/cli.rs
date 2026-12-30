@@ -1638,15 +1638,18 @@ fn status_keeps_the_socket_from_up_when_the_running_daemon_stops_answering() {
                     assert!(paths.contains(&request.url()), "{}", request.url());
                     request
                 };
-                let answer = |path| {
-                    next(&[path])
+                let answer = |paths: &[&str]| {
+                    let request = next(paths);
+                    let last = request.url() == "/v1/usage";
+                    request
                         .respond(tiny_http::Response::from_string(r#"{"ok":true}"#))
                         .unwrap();
+                    last
                 };
-                answer("/v1/health");
-                answer("/v1/usage");
+                // `up` asks after its health a few times, then notes the command's use.
+                while !answer(&["/v1/health", "/v1/usage"]) {}
                 if hang_up_on == "/v1/status" {
-                    answer("/v1/health");
+                    answer(&["/v1/health"]);
                 }
                 // Drop the reply, not the listener: the daemon still runs. A machine that stalled past
                 // the health check's two seconds skips the status request, owes the same answer, and

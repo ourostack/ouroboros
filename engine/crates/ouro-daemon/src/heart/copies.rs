@@ -19,8 +19,8 @@
 //! is kept in the agent's vault, where the first copy puts it and each new one gets it. With `sync` off in
 //! `agent.json`, or no remote, there are no copies and none of this runs.
 //!
-//! Doctor lists the copies from their notes ([`report`]) and judges them ([`health`]): the agent
-//! is safe from losing a machine only while two copies are alive on two hosts.
+//! Doctor keeps silent copies visible ([`doctor_report`]) separately from the recent notes
+//! used to judge cover ([`health`]). Local starts are recorded by `up` even without notes.
 
 use crate::Daemon;
 use crate::canonical_session;
@@ -106,6 +106,8 @@ const TIDY_FIRST: u32 = 10;
 struct Note {
     machine: String,
     name: String,
+    #[serde(default)]
+    build: Option<String>,
     /// The machine it runs on ([`host_id`]). Empty when it can't tell, or from a build before
     /// notes said.
     #[serde(default)]
@@ -584,6 +586,10 @@ struct State {
     unread: Unread,
     /// Since when the notes can't be read.
     blind_since: Option<u64>,
+    /// What git said of that last.
+    blind_why: String,
+    /// Publishing can fail even when fetching succeeds. This is diagnostic only.
+    publish_failure: Option<(String, u64)>,
     /// It has been logged that this copy acts all the same.
     acts_blind: bool,
     /// Work this copy is on, with its chat and when it began.
@@ -1198,6 +1204,7 @@ impl Copies {
         Ok(Note {
             machine: self.place.machine.clone(),
             name: self.place.name.clone(),
+            build: Some(ouro_core::build::describe("ouro-v2")),
             host: self.place.host.clone(),
             at_ms: now,
             acted_ms,
@@ -1248,8 +1255,46 @@ impl Copies {
         })
     }
 
-    /// Publishes this copy's note.
+    /// Publishes this copy's note, and keeps why when that fails.
     fn publish(&self, stopped: bool) -> Result<(), String> {
+        let result = self.push_note(stopped);
+        if !stopped {
+            self.unpublished(result.as_ref().err().map(|why| {
+                if key(&self.place.bundle).is_none() {
+                    NO_KEY.into()
+                } else {
+                    format!("{CANT_PUBLISH}: {}", crate::heart::git::reason(why))
+                }
+            }));
+        }
+        result
+    }
+
+    /// Keeps why the last note didn't go out, with since when none has, or that it did.
+    fn unpublished(&self, why: Option<String>) {
+        // A push cut off because this copy stops says nothing of the remote.
+        if why.is_some() && self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = self.clock.now_ms();
+        let mut state = lock(&self.state);
+        let since = state.publish_failure.as_ref().map_or(now, |(_, at)| *at);
+        state.publish_failure = why.map(|why| (why, since));
+    }
+
+    /// Keeps why a copy that never got as far as publishing has no note.
+    fn keep_why_no_note(&self) {
+        if let Err(why) = self.open() {
+            self.unpublished(Some(format!(
+                "{CANT_PUBLISH}: {}",
+                crate::heart::git::reason(&why)
+            )));
+        } else if key(&self.place.bundle).is_none() {
+            self.unpublished(Some(NO_KEY.into()));
+        }
+    }
+
+    fn push_note(&self, stopped: bool) -> Result<(), String> {
         let _git = lock(&self.git);
         let now = self.clock.now_ms();
         let claims = lock(&self.state).claims_at(Stage::Untold);
@@ -1428,6 +1473,10 @@ impl Copies {
         } else if !self.stop.load(Ordering::SeqCst) {
             // A read cut off because this copy stops says nothing of the remote.
             state.blind_since = state.blind_since.or(Some(now));
+            state.blind_why = fetched
+                .as_ref()
+                .err()
+                .map_or_else(String::new, |why| crate::heart::git::reason(why));
         }
         // Only a read started with the sense back can release it. Time asleep alone
         // isn't an outage, and a failed push mustn't strand a returning listener.
@@ -1741,6 +1790,24 @@ impl Copies {
         } else {
             Turn::Later
         }
+    }
+
+    /// What the local inventory can say without a successful note or a working remote.
+    /// Nothing here decides whether to answer.
+    pub fn note_problem(&self) -> Option<(String, u64)> {
+        let state = lock(&self.state);
+        let read = state
+            .blind_since
+            .map(|at| (format!("{CANT_FETCH}: {}", state.blind_why), at));
+        match (state.publish_failure.clone(), read) {
+            (Some((why, at)), Some((_, since))) => Some((why, at.min(since))),
+            (publish, read) => publish.or(read),
+        }
+    }
+
+    /// A restart isn't evidence that a previous note failure has cleared.
+    pub fn has_published(&self) -> bool {
+        lock(&self.state).noted_ms != 0
     }
 
     /// Has the note go out now.
@@ -2124,6 +2191,7 @@ impl Copies {
         let first = lock(&self.state).noted_ms == 0;
         if first {
             if !self.first_read() {
+                self.keep_why_no_note();
                 return;
             }
         } else {
@@ -2356,9 +2424,41 @@ pub fn report(bundle: &Path, now: u64) -> Value {
 /// [`report`]'s list for a place given by hand, as a test or the simulator makes one. Empty when
 /// this machine has never kept the notes.
 pub fn report_at(place: &Place, now: u64) -> Value {
+    report_notes(place, now, &mut Vec::new())
+}
+
+/// Old notes aren't evidence of cover and must not influence routing. Doctor still names
+/// those machines until their last word is an explicit stop or their note is removed.
+pub fn doctor_report(bundle: &Path, now: u64) -> (Value, Vec<Value>) {
+    let mut silent = Vec::new();
+    let copies = match Place::find(bundle) {
+        Ok(place) => report_notes(&place, now, &mut silent),
+        Err(why) => json!({"off": why}),
+    };
+    (copies, silent)
+}
+
+fn report_notes(place: &Place, now: u64, silent: &mut Vec<Value>) -> Value {
     let (mut notes, mut unread) = read_notes(place).unwrap_or_default();
-    unread.retain(|(m, at)| *m != place.machine && now.saturating_sub(*at) < FORGOTTEN);
-    notes.retain(|n| n.machine == place.machine || now.saturating_sub(n.at_ms) < FORGOTTEN);
+    unread.retain(|(m, at)| {
+        if *m == place.machine {
+            return false;
+        }
+        if now.saturating_sub(*at) >= FORGOTTEN {
+            silent.push(json!({"machine": m, "last_seen_ms": at, "unreadable": true}));
+            return false;
+        }
+        true
+    });
+    notes.retain(|n| {
+        if n.machine == place.machine || now.saturating_sub(n.at_ms) < FORGOTTEN {
+            return true;
+        }
+        if !n.stopped {
+            silent.push(json!({"machine": n.machine, "name": n.name, "build": n.build, "last_seen_ms": n.at_ms}));
+        }
+        false
+    });
     let ago = |at: u64| now.saturating_sub(at) / 1000;
     let mut copies: Vec<Value> = notes
         .iter()
@@ -2374,10 +2474,12 @@ pub fn report_at(place: &Place, now: u64) -> Value {
             json!({
                 "machine": n.machine,
                 "name": n.name,
+                "build": n.build,
                 "host": Some(&n.host).filter(|h| !h.is_empty()),
                 "here": here,
                 "alive": alive,
                 "stopped": n.stopped,
+                "last_seen_ms": n.at_ms,
                 "seen_s_ago": ago(n.at_ms),
                 "acted_s_ago": n.acted_ms.map(ago),
                 "senses": n.senses,
@@ -2393,7 +2495,7 @@ pub fn report_at(place: &Place, now: u64) -> Value {
         })
         .collect();
     copies.extend(unread.iter().map(|(machine, at)| {
-        json!({"machine": machine, "name": "another copy", "here": false, "unreadable": true,
+        json!({"machine": machine, "name": "another copy", "here": false, "unreadable": true, "last_seen_ms": at,
             "seen_s_ago": ago(*at)})
     }));
     json!(copies)
@@ -2454,6 +2556,12 @@ pub fn home_name<'a>(home: &str, machines: &'a [(String, String)]) -> Option<&'a
         .map(|(_, name)| name.as_str())
 }
 
+/// How [`Copies::note_problem`] starts: this machine has no key for the notes.
+pub const NO_KEY: &str = "no key to read or write notes";
+/// This copy's note doesn't go out. `: ` and the reason follow.
+pub const CANT_PUBLISH: &str = "can't publish its note";
+/// The others' notes can't be fetched. `: ` and the reason follow.
+pub const CANT_FETCH: &str = "can't fetch the other copies' notes";
 /// Another copy's note can't be read with this machine's key.
 pub const COPY_UNREADABLE: &str = "copy_unreadable";
 /// The other copies' notes can't be fetched from the bundle's remote.
