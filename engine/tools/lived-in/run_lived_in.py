@@ -3922,19 +3922,21 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         w.model.add_rule("noted", when_tool_returns(note), Reply(text=answer))
         w.model.add_rule("copied", lambda _: True, Reply(
             tool_name="read_file", tool_args={"path": "notes/van.md"}))
+        def said() -> List[str]:
+            return [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
         w.start()
         w.deliver("li-n-1", ask)
         asked = wait_until(lambda: w.model.asked(ask), 30)
         w.deliver("li-n-2", second)
         time.sleep(BUSY_SECONDS)
-        meanwhile = [b.text for b in w.bb.agent_bubbles_after("li-n-1")]
+        meanwhile = said()
         asked_meanwhile = [q.rule for q in w.model.requests_where(lambda _: True)]
         busy = w.turn_status(imessage_turn_key("li-n-1"))
         copied.touch()
         done = wait_until(lambda: w.bb.agent_bubbles_with(answer), 45)
         settled = [w.wait_turn_settled(imessage_turn_key(guid)) for guid in ("li-n-1", "li-n-2")]
         time.sleep(GRACE_SECONDS)
-        sees = [b.text for b in w.bb.agent_bubbles_after("li-n-1")]
+        sees = said()
         rules = [q.rule for q in w.model.requests_where(lambda _: True)]
         told = [q for q in w.model.requests_where(lambda q: q.rule == "copied")
                 if any(second in text for text in q.all_texts())]
