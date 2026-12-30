@@ -66,8 +66,8 @@ pub use spec::*;
 pub use stop::{note_foreground, stop_foreground, stop_if_told, stop_left_behind, watch_for_stop};
 #[cfg(windows)]
 pub use winfile::{
-    WindowsFile, WindowsProcess, WindowsProcessIdentity, remove_windows_socket, windows_file,
-    windows_process,
+    WindowsFile, WindowsProcess, WindowsProcessIdentity, inspect_job_process,
+    remove_windows_socket, windows_file, windows_process,
 };
 
 #[cfg(target_os = "linux")]
