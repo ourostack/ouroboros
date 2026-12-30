@@ -288,7 +288,7 @@ describe("tools-awaiting", () => {
         currentSession: { friendId: "sibling", channel: "telegram", key: "telegram:777:888", sessionPath: "/tmp/session.json" },
         relationshipAuthorization: { requestId: "request-write-fail", authorizedContextScopes: ["own_requests"], advertisedToolNames: ["await_condition"], authorizeTool: vi.fn() },
       }
-      expect(() => fileAwaitDef.handler({ name: "write_fail", condition: "c", cadence: "5m" }, ctx as any)).toThrow()
+      await expect(fileAwaitDef.handler({ name: "write_fail", condition: "c", cadence: "5m" }, ctx as any)).rejects.toThrow()
       fs.chmodSync(awaiting, 0o700)
       expect(readVerifiedPendingObligations(agentRoot)).toEqual([])
     })
@@ -297,7 +297,7 @@ describe("tools-awaiting", () => {
       const awaiting = path.join(agentRoot, "awaiting")
       fs.mkdirSync(awaiting, { recursive: true })
       fs.chmodSync(awaiting, 0o500)
-      expect(() => fileAwaitDef.handler({ name: "unbound_write_fail", condition: "c", cadence: "5m" }, undefined)).toThrow()
+      await expect(fileAwaitDef.handler({ name: "unbound_write_fail", condition: "c", cadence: "5m" }, undefined)).rejects.toThrow()
       fs.chmodSync(awaiting, 0o700)
       expect(readVerifiedPendingObligations(agentRoot)).toEqual([])
     })
@@ -609,7 +609,7 @@ describe("tools-awaiting", () => {
 
     it("cancels with reason", async () => {
       await file("hey_export")
-      const result = parse(cancelAwaitDef.handler({ name: "hey_export", reason: "nevermind" }, undefined) as string)
+      const result = parse(await cancelAwaitDef.handler({ name: "hey_export", reason: "nevermind" }, undefined) as string)
       expect(result.canceled).toBe("hey_export")
       const content = readDoneFile(agentRoot, "hey_export")
       expect(content).toContain("status: canceled")
@@ -618,7 +618,7 @@ describe("tools-awaiting", () => {
 
     it("cancels without reason", async () => {
       await file("hey_export")
-      const result = parse(cancelAwaitDef.handler({ name: "hey_export" }, undefined) as string)
+      const result = parse(await cancelAwaitDef.handler({ name: "hey_export" }, undefined) as string)
       expect(result.canceled).toBe("hey_export")
       const content = readDoneFile(agentRoot, "hey_export")
       expect(content).toContain("status: canceled")
@@ -627,18 +627,18 @@ describe("tools-awaiting", () => {
 
     it("cancels with whitespace reason (treated as no reason)", async () => {
       await file("hey_export")
-      cancelAwaitDef.handler({ name: "hey_export", reason: "   " }, undefined)
+      await cancelAwaitDef.handler({ name: "hey_export", reason: "   " }, undefined)
       const content = readDoneFile(agentRoot, "hey_export")
       expect(content).not.toContain("cancel_reason:")
     })
 
-    it("rejects unknown await", () => {
-      const result = parse(cancelAwaitDef.handler({ name: "nope" }, undefined) as string)
+    it("rejects unknown await", async () => {
+      const result = parse(await cancelAwaitDef.handler({ name: "nope" }, undefined) as string)
       expect(result.error).toMatch(/not found/)
     })
 
-    it("rejects invalid name", () => {
-      const result = parse(cancelAwaitDef.handler({ name: "bad name!" }, undefined) as string)
+    it("rejects invalid name", async () => {
+      const result = parse(await cancelAwaitDef.handler({ name: "bad name!" }, undefined) as string)
       expect(result.error).toMatch(/alphanumeric/)
     })
 
@@ -649,14 +649,14 @@ describe("tools-awaiting", () => {
         ["---", "condition: c", "cadence: 5m", "status: resolved", "---", "", ""].join("\n"),
         "utf-8",
       )
-      const result = parse(cancelAwaitDef.handler({ name: "weird" }, undefined) as string)
+      const result = parse(await cancelAwaitDef.handler({ name: "weird" }, undefined) as string)
       expect(result.error).toMatch(/not pending/)
     })
 
     it("rejects double-cancel", async () => {
       await file("hey_export")
-      cancelAwaitDef.handler({ name: "hey_export" }, undefined)
-      const result = parse(cancelAwaitDef.handler({ name: "hey_export" }, undefined) as string)
+      await cancelAwaitDef.handler({ name: "hey_export" }, undefined)
+      const result = parse(await cancelAwaitDef.handler({ name: "hey_export" }, undefined) as string)
       expect(result.error).toMatch(/not found/)
     })
 
@@ -668,12 +668,12 @@ describe("tools-awaiting", () => {
       await fileAwaitDef.handler({ name: "stall_check", condition: "stalled", cadence: "1h" }, turn("peer", "turn-a") as any)
       await fileAwaitDef.handler({ name: "owner_watch", condition: "c", cadence: "5m" }, undefined)
 
-      expect(parse(cancelAwaitDef.handler({ name: "stall_check" }, turn("cousin", "turn-b") as any) as string)).toEqual({
+      expect(parse(await cancelAwaitDef.handler({ name: "stall_check" }, turn("cousin", "turn-b") as any) as string)).toEqual({
         error: expect.stringMatching(/someone else's conversation.*can't cancel or correct/u), code: "not-yours",
       })
-      expect(parse(cancelAwaitDef.handler({ name: "owner_watch" }, turn("peer", "turn-b") as any) as string).code).toBe("not-yours")
-      expect(parse(cancelAwaitDef.handler({ name: "stall_check" }, turn("peer", "turn-b", "a2a:new-conversation") as any) as string).canceled).toBe("stall_check")
-      expect(parse(cancelAwaitDef.handler({}, turn("peer", "turn-b") as any) as string).code).toBe("invalid-await-name")
+      expect(parse(await cancelAwaitDef.handler({ name: "owner_watch" }, turn("peer", "turn-b") as any) as string).code).toBe("not-yours")
+      expect(parse(await cancelAwaitDef.handler({ name: "stall_check" }, turn("peer", "turn-b", "a2a:new-conversation") as any) as string).canceled).toBe("stall_check")
+      expect(parse(await cancelAwaitDef.handler({}, turn("peer", "turn-b") as any) as string).code).toBe("invalid-await-name")
     })
   })
 
@@ -700,7 +700,7 @@ describe("tools-awaiting", () => {
     it("keeps the original note and quotes the correction without changing the binding, even without a profile", async () => {
       await file("self")
       const original = readAwaitDefinition(agentRoot, name)!
-      expect(parse(cancelAwaitDef.handler({ name }, chat()) as string).error).toMatch(/for myself.*correction/u)
+      expect(parse(await cancelAwaitDef.handler({ name }, chat()) as string).error).toMatch(/for myself.*correction/u)
       expect(parse(await resolveAwaitDef.handler({ ...correction, verdict: "yes" }, chat()) as string).code).toBe("outside-request")
       expect(await correct(chat())).toMatchObject({ recorded: true, status: "pending" })
       const updated = readAwaitDefinition(agentRoot, name)!
@@ -712,7 +712,7 @@ describe("tools-awaiting", () => {
     it("leaves another friend's watch alone, even without a profile", async () => {
       await file("another")
       const original = readAwaitDefinition(agentRoot, name)
-      expect(parse(cancelAwaitDef.handler({ name }, chat()) as string).code).toBe("not-yours")
+      expect(parse(await cancelAwaitDef.handler({ name }, chat()) as string).code).toBe("not-yours")
       expect(parse(await resolveAwaitDef.handler({ ...correction, verdict: "yes" }, chat()) as string).code).toBe("outside-request")
       expect((await correct(chat())).code).toBe("outside-request")
       expect(readAwaitDefinition(agentRoot, name)).toEqual(original)
@@ -722,7 +722,7 @@ describe("tools-awaiting", () => {
       await file("another")
       const read = vi.spyOn(awaitFiles, "readAwaitDefinition").mockReturnValueOnce(null)
       try {
-        expect(parse(cancelAwaitDef.handler({ name }, chat()) as string).code).toBe("await-not-found")
+        expect(parse(await cancelAwaitDef.handler({ name }, chat()) as string).code).toBe("await-not-found")
         expect(readAwaitDefinition(agentRoot, name)?.status).toBe("pending")
       } finally {
         read.mockRestore()
@@ -734,7 +734,7 @@ describe("tools-awaiting", () => {
       const replacement = readAwaitDefinition(agentRoot, name)!
       const read = vi.spyOn(awaitFiles, "readAwaitDefinition").mockReturnValueOnce({ ...replacement, filed_for_friend_id: "peer" })
       try {
-        expect(parse(cancelAwaitDef.handler({ name }, chat()) as string).code).toBe("await-changed")
+        expect(parse(await cancelAwaitDef.handler({ name }, chat()) as string).code).toBe("await-changed")
         expect(readAwaitDefinition(agentRoot, name)).toEqual(replacement)
         expect(awaitFiles.readAwaitDoneDefinition(agentRoot, name)).toBeNull()
       } finally {
@@ -757,7 +757,7 @@ describe("tools-awaiting", () => {
         if (source === active) throw new Error("interrupted while moving the replacement")
       })
       try {
-        expect(parse(cancelAwaitDef.handler({ name }, chat()) as string).canceled).toBe(name)
+        expect(parse(await cancelAwaitDef.handler({ name }, chat()) as string).canceled).toBe(name)
         expect(readAwaitDefinition(agentRoot, name)?.filed_for_friend_id).toBe("another")
         expect(awaitFiles.readAwaitDoneDefinition(agentRoot, name)?.status).toBe("canceled")
       } finally {
@@ -766,16 +766,13 @@ describe("tools-awaiting", () => {
       }
     })
 
-    it("keeps a recoverable record if cancellation stops at the move", async () => {
+    it("keeps a recoverable record if cancellation stops before removing the pending file", async () => {
       await fileAwaitDef.handler({ name, condition: "ready", cadence: "5m" }, chat())
-      const rename = fs.renameSync
-      const interruption = vi.spyOn(fs, "renameSync").mockImplementationOnce((source, target) => {
-        rename(source, target)
-        throw new Error("stopped at the move")
-      })
+      const interruption = vi.spyOn(fs, "unlinkSync").mockImplementationOnce(() => { throw new Error("interrupted cancellation") })
       try {
-        expect(() => cancelAwaitDef.handler({ name }, chat())).toThrow("stopped at the move")
-        expect(readAwaitDefinition(agentRoot, name)?.status === "pending" || awaitFiles.readAwaitDoneDefinition(agentRoot, name)?.status === "canceled").toBe(true)
+        await expect(cancelAwaitDef.handler({ name }, chat())).rejects.toThrow("interrupted cancellation")
+        expect(readAwaitDefinition(agentRoot, name)?.status).toBe("pending")
+        expect(awaitFiles.readAwaitDoneDefinition(agentRoot, name)?.status).toBe("canceled")
       } finally {
         interruption.mockRestore()
       }
@@ -784,7 +781,7 @@ describe("tools-awaiting", () => {
     it("lets the original filer cancel a watch with a long valid name", async () => {
       const longName = "x".repeat(220)
       await fileAwaitDef.handler({ name: longName, condition: "ready", cadence: "5m" }, chat())
-      expect(parse(cancelAwaitDef.handler({ name: longName }, chat()) as string).canceled).toBe(longName)
+      expect(parse(await cancelAwaitDef.handler({ name: longName }, chat()) as string).canceled).toBe(longName)
       expect(awaitFiles.readAwaitDoneDefinition(agentRoot, longName)?.status).toBe("canceled")
     })
 
@@ -824,7 +821,7 @@ describe("tools-awaiting", () => {
           ...chat({ id: "self" }), currentExternalEvent: { ...event, schemaVersion: 1, claimOwner: "fixture" },
         })
         const original = readAwaitDefinition(agentRoot, name)
-        const refused = parse(cancelAwaitDef.handler({ name }, chat()) as string)
+        const refused = parse(await cancelAwaitDef.handler({ name }, chat()) as string)
         expect(refused.error).toMatch(/for myself.*no longer/iu)
         expect(refused.error).not.toContain("resolve_await")
         expect((await correct(chat())).code).toBe("event-inactive")
@@ -845,7 +842,7 @@ describe("tools-awaiting", () => {
       const authorization = { authorizedContextScopes: [], advertisedToolNames: ["cancel_await"], authorizeTool: vi.fn() }
       const tick = { awaitName: "other", friendId: "peer", channel: "a2a", key: "conv", requestId: null }
       const limited = { ...chat(), relationshipAuthorization: authorization }
-      expect(parse(cancelAwaitDef.handler({ name }, limited) as string).error).toMatch(/for myself.*own check/u)
+      expect(parse(await cancelAwaitDef.handler({ name }, limited) as string).error).toMatch(/for myself.*own check/u)
       for (const ctx of [undefined, chat({ trustLevel: "friend" }), chat({ admissionState: "revoked" }), chat({ id: "another" }),
         chat({ kind: "human" }), { ...chat(), awaitTick: tick }, { ...chat(), turnOrigin: "socket" as const },
         { ...chat(), relationshipAuthorization: { ...authorization, relayed: true } }, limited]) {
@@ -906,13 +903,13 @@ describe("tools-awaiting", () => {
 
       // The tick covers exactly its own await: an unrelated pending await in the same turn is still refused.
       expect(parse(await resolveAwaitDef.handler({ name: "bystander", verdict: "yes", observation: "x" }, tick("ticked", "request-tick") as any) as string).error).toMatch(/current relationship request/u)
-      expect(parse(cancelAwaitDef.handler({ name: "bystander" }, tick("ticked", "request-tick") as any) as string).code).toBe("not-yours")
+      expect(parse(await cancelAwaitDef.handler({ name: "bystander" }, tick("ticked", "request-tick") as any) as string).code).toBe("not-yours")
       expect(fs.existsSync(path.join(agentRoot, "awaiting", "bystander.md"))).toBe(true)
       // A tick whose request does not match the await's filed request is refused too.
       expect(parse(await resolveAwaitDef.handler({ name: "ticked", verdict: "yes", observation: "x" }, tick("ticked", "request-other") as any) as string).error).toMatch(/current relationship request/u)
 
       expect(parse(await resolveAwaitDef.handler({ name: "ticked", verdict: "no", observation: "still downloading" }, tick("ticked", "request-tick") as any) as string)).toMatchObject({ verdict: "no", recorded: true })
-      expect(parse(cancelAwaitDef.handler({ name: "ticked" }, tick("ticked", "request-tick") as any) as string).canceled).toBe("ticked")
+      expect(parse(await cancelAwaitDef.handler({ name: "ticked" }, tick("ticked", "request-tick") as any) as string).canceled).toBe("ticked")
     })
 
     describe("plain peer awaits", () => {
@@ -951,7 +948,7 @@ describe("tools-awaiting", () => {
         expect(parse(await resolveAwaitDef.handler({ name: "other", verdict: "yes", observation: "x" }, tick() as any) as string).error).toMatch(/current relationship request/u)
         expect(fs.existsSync(path.join(agentRoot, "awaiting", "plain.md"))).toBe(true)
         expect(fs.existsSync(path.join(agentRoot, "awaiting", "other.md"))).toBe(true)
-        expect(parse(cancelAwaitDef.handler({ name: "plain" }, tick() as any) as string).canceled).toBe("plain")
+        expect(parse(await cancelAwaitDef.handler({ name: "plain" }, tick() as any) as string).canceled).toBe("plain")
       })
 
       it("ends an await whose conversation no longer matches, and one that outlived its max age", async () => {
@@ -1286,7 +1283,7 @@ describe("tools-awaiting", () => {
       const authorization = { requestId: "request", authorizedContextScopes: [], advertisedToolNames: [], authorizeTool: vi.fn() }
       expect(parse(await resolveAwaitDef.handler({ name: "missing", verdict: "yes", observation: "x" }, { relationshipAuthorization: authorization } as any) as string).error).toMatch(/limited/u)
       expect(parse(await resolveAwaitDef.handler({ verdict: "yes", observation: "x" }, { relationshipAuthorization: authorization } as any) as string).error).toMatch(/limited/u)
-      expect(parse(cancelAwaitDef.handler({ name: "missing" }, { relationshipAuthorization: authorization } as any) as string).code).toBe("await-not-found")
+      expect(parse(await cancelAwaitDef.handler({ name: "missing" }, { relationshipAuthorization: authorization } as any) as string).code).toBe("await-not-found")
       expect(parse(await resolveAwaitDef.handler({ name: "missing", verdict: "yes", observation: "x" }, { currentSession: { ...route, sessionPath: "" }, relationshipAuthorization: { ...authorization, requestId: undefined } } as any) as string).error).toMatch(/limited/u)
     })
 
