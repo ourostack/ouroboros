@@ -272,7 +272,10 @@ fn rest_does_not_invent_delivery_from_wait_timing_or_streaming() {
             .unwrap()
             .description;
         assert!(door.starts_with(expected), "{door}");
-        assert!(!door.contains("not written") && !door.contains("has waited"), "{door}");
+        assert!(
+            !door.contains("not written") && !door.contains("has waited"),
+            "{door}"
+        );
     }
 }
 

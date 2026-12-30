@@ -458,7 +458,7 @@ impl ToolExecutor for Rest {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut args = json!({"type":"object","additionalProperties":false,
         "properties":{
-            "reason":{"type":"string","description":"Why the person needs no further reply, in a few words your other sessions see. Already answered means they actually received it, not that you drafted or intend it. Lack of work approval does not answer a question. This field is private."},
+            "reason":{"type":"string","description":"Why no further reply is needed, in a few words your other sessions see. Already answered means they actually received it, not that you drafted or intend it. Lack of work approval does not answer a question. This field is private."},
             "react":{"type":"string","description":"Optional tapback, such as heart, thumbs_up or laugh. No text fallback."},
             "react_to":{"type":"string","description":"The message the tapback goes on, by its id. Left out, it is the turn's `message_id`, not one that arrived later."}
         }});

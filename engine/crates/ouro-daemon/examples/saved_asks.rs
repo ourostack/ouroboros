@@ -207,10 +207,14 @@ impl ModelExecutor for Handoff {
                 .flat_map(str::lines)
                 .find(|line| line.contains(&quote))
                 .map(str::to_string);
-            seen.rest_door = req.tools.iter().find(|tool| tool.name == "rest").map(|tool| {
-                json!({"about":tool.description,
+            seen.rest_door = req
+                .tools
+                .iter()
+                .find(|tool| tool.name == "rest")
+                .map(|tool| {
+                    json!({"about":tool.description,
                     "reason":tool.input_schema["properties"]["reason"]["description"]})
-            });
+                });
             let step = seen.text.len();
             seen.text.push(String::new());
             seen.cancels.push(cancel.clone());
@@ -446,8 +450,7 @@ fn play(
     }
     let built = Arc::new(Mutex::new(Vec::new()));
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let sender_host =
-        matches!(mode, Mode::SendControl).then(|| Arc::new(Mutex::new(None)));
+    let sender_host = matches!(mode, Mode::SendControl).then(|| Arc::new(Mutex::new(None)));
     let sender = sender_host.as_ref().map(|slot| {
         DaemonTools::new(root.clone(), Arc::new(SystemClock))
             .with_store(arc.clone())
@@ -735,8 +738,8 @@ fn main() -> ExitCode {
                         Mode::Unbound,
                     )
                 }) {
-                    let completion = serde_json::from_str::<Value>(&row.cells[5])
-                        .map_err(|e| e.to_string())?;
+                    let completion =
+                        serde_json::from_str::<Value>(&row.cells[5]).map_err(|e| e.to_string())?;
                     if row.cells[0] != "none"
                         || row.cells[3] != expected
                         || completion["model_steps"] != 2
@@ -756,35 +759,30 @@ fn main() -> ExitCode {
                 (Ending::DirectRest, "direct rest", false),
                 (Ending::SentThenRest, "sent then rest", true),
             ] {
-                if let Some(row) = table.round(
-                    "recipient paths",
-                    label,
-                    &|| {
-                        play(
-                            IDEA,
-                            "synthetic",
-                            "synthetic-1",
-                            Box::new(Probe {
-                                ending,
-                                step: AtomicUsize::new(0),
-                            }),
-                            if matches!(ending, Ending::SentThenRest) {
-                                Mode::SendControl
-                            } else {
-                                Mode::Recipient
-                            },
-                        )
-                    },
-                ) {
-                    let completion = serde_json::from_str::<Value>(&row.cells[5])
-                        .map_err(|e| e.to_string())?;
+                if let Some(row) = table.round("recipient paths", label, &|| {
+                    play(
+                        IDEA,
+                        "synthetic",
+                        "synthetic-1",
+                        Box::new(Probe {
+                            ending,
+                            step: AtomicUsize::new(0),
+                        }),
+                        if matches!(ending, Ending::SentThenRest) {
+                            Mode::SendControl
+                        } else {
+                            Mode::Recipient
+                        },
+                    )
+                }) {
+                    let completion =
+                        serde_json::from_str::<Value>(&row.cells[5]).map_err(|e| e.to_string())?;
                     if row.cells[0] != "none"
                         || (row.cells[3] == "delivered") != expected
                         || (expected && row.cells[6] != ANSWER)
                         || (matches!(ending, Ending::DraftRest)
                             && completion["unsent_model_text"] != json!(["", ANSWER]))
-                        || (matches!(ending, Ending::DirectRest)
-                            && completion["model_steps"] != 1)
+                        || (matches!(ending, Ending::DirectRest) && completion["model_steps"] != 1)
                     {
                         table.wrong(
                             "the synthetic recipient did not receive exactly the expected answer"
