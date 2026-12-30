@@ -519,10 +519,17 @@ fn start(
              done.\n\nThe job: {job}\nDone means: {done_when}\n"
         );
         if let Some(part_of) = part_of {
-            prompt.push_str(&format!(
-                "Part of: {part_of}\nIf that names a plan, read it first and do this as part of it, not \
-                 beside it.\n"
-            ));
+            let how = match &tool {
+                None => {
+                    "If that names a plan, read it first and do this as part of it, not beside it."
+                }
+                // The plan is on the agent's desk, which the tool has no way to look up.
+                Some(_) => {
+                    "If that names a plan, it is kept where this job came from. Do this as part of \
+                     it, and ask when you need more of it than you were given."
+                }
+            };
+            prompt.push_str(&format!("Part of: {part_of}\n{how}\n"));
         }
         if let Some(words) = words {
             prompt.push_str(&format!("What they asked, in their words:\n{words}\n"));

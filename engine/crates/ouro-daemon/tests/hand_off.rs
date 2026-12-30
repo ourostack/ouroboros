@@ -1146,10 +1146,18 @@ impl Kit {
 #[test]
 fn a_coding_tool_does_the_job_asks_and_hands_back_its_result() {
     let mut kit = Kit::new();
-    let id = kit.w.hand_off(&kit.job()).remove(0);
+    let mut job = kit.job();
+    job["part_of"] = json!("trips/lisbon, getting about");
+    let id = kit.w.hand_off(&job).remove(0);
     let brief = kit.read(&id, "brief");
     assert!(
         brief.contains(&format!("in their words:\n{WORDS}\n")),
+        "{brief}"
+    );
+    // The tool can't look up the agent's plan, so it isn't told to read it.
+    assert!(
+        brief.contains("Part of: trips/lisbon, getting about\n")
+            && !brief.contains("read it first"),
         "{brief}"
     );
     kit.shows(&id, &json!({"state": "asking", "text": "Which year?"}));
