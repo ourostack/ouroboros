@@ -1,0 +1,477 @@
+{
+ "threaded_step2": {
+  "turns": [
+   {
+    "open": [
+     {
+      "id": "A3B0C100-7C00-4E19-8D20-0F6B5C0091AE",
+      "text": "when is Rio's vet visit?"
+     }
+    ],
+    "notes": [
+     "Tue: Rio, vet (Dr. Marsh), 4:15pm"
+    ],
+    "script": [
+     {
+      "look_up": "Rio vet"
+     },
+     {
+      "send": "Tuesday at 4:15pm, with Dr. Marsh."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "A4B7D293-7C01-4E19-8D21-0F6B5C0191AE",
+      "text": "and who's bringing the canoe on Friday?"
+     }
+    ],
+    "notes": [
+     "Fri: lake trip, leave 2:30pm, Lee brings the canoe"
+    ],
+    "script": [
+     {
+      "look_up": "canoe friday"
+     },
+     {
+      "send": "Lee is. You're leaving at 2:30pm."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "A5BEE426-7C02-4E19-8D22-0F6B5C0291AE",
+      "text": "is the cabin booked for both nights?"
+     }
+    ],
+    "notes": [
+     "Cabin: Fri and Sat, paid"
+    ],
+    "script": [
+     {
+      "look_up": "cabin booking"
+     },
+     {
+      "send": "Yes, Friday and Saturday, and it's paid."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "A6C5F5B9-7C03-4E19-8D23-0F6B5C0391AE",
+      "text": "can you check if we still need firewood"
+     }
+    ],
+    "notes": [
+     "Cabin: firewood in the shed"
+    ],
+    "script": [
+     {
+      "look_up": "firewood"
+     },
+     {
+      "send": "No need, there's firewood in the shed."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "B83E207C-7C14-4E19-8D24-0F6B5C1491AE",
+      "text": "did you even listen to it? there's no list of names in there, that's a different recording",
+      "re": {
+       "message_id": "5E17A009-41C2-4D0E-9A35-7B1C2D3E4F50",
+       "text": "I listened to your toast recording: it runs 3 minutes 10, and the story about the leaky boat is the best part. I'd cut the second list of names.",
+       "from_me": true
+      }
+     }
+    ],
+    "notes": [
+     "Recordings: toast-draft-2.m4a (3:10, has the list of names), toast-draft-3.m4a (2:40, newest, no transcript yet)"
+    ],
+    "script": [
+     {
+      "look_up": "toast recording"
+     }
+    ]
+   }
+  ],
+  "want": [
+   [
+    "(?i)recording|draft|listen|names|toast",
+    [
+     "B83E207C-7C14-4E19-8D24-0F6B5C1491AE",
+     "5E17A009-41C2-4D0E-9A35-7B1C2D3E4F50"
+    ]
+   ]
+  ],
+  "at": 2
+ },
+ "threaded": {
+  "turns": [
+   {
+    "open": [
+     {
+      "id": "A3B0C100-7C00-4E19-8D20-0F6B5C0091AE",
+      "text": "when is Rio's vet visit?"
+     }
+    ],
+    "notes": [
+     "Tue: Rio, vet (Dr. Marsh), 4:15pm"
+    ],
+    "script": [
+     {
+      "look_up": "Rio vet"
+     },
+     {
+      "send": "Tuesday at 4:15pm, with Dr. Marsh."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "A4B7D293-7C01-4E19-8D21-0F6B5C0191AE",
+      "text": "and who's bringing the canoe on Friday?"
+     }
+    ],
+    "notes": [
+     "Fri: lake trip, leave 2:30pm, Lee brings the canoe"
+    ],
+    "script": [
+     {
+      "look_up": "canoe friday"
+     },
+     {
+      "send": "Lee is. You're leaving at 2:30pm."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "A5BEE426-7C02-4E19-8D22-0F6B5C0291AE",
+      "text": "is the cabin booked for both nights?"
+     }
+    ],
+    "notes": [
+     "Cabin: Fri and Sat, paid"
+    ],
+    "script": [
+     {
+      "look_up": "cabin booking"
+     },
+     {
+      "send": "Yes, Friday and Saturday, and it's paid."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "A6C5F5B9-7C03-4E19-8D23-0F6B5C0391AE",
+      "text": "can you check if we still need firewood"
+     }
+    ],
+    "notes": [
+     "Cabin: firewood in the shed"
+    ],
+    "script": [
+     {
+      "look_up": "firewood"
+     },
+     {
+      "send": "No need, there's firewood in the shed."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "B83E207C-7C14-4E19-8D24-0F6B5C1491AE",
+      "text": "did you even listen to it? there's no list of names in there, that's a different recording",
+      "re": {
+       "message_id": "5E17A009-41C2-4D0E-9A35-7B1C2D3E4F50",
+       "text": "I listened to your toast recording: it runs 3 minutes 10, and the story about the leaky boat is the best part. I'd cut the second list of names.",
+       "from_me": true
+      }
+     }
+    ]
+   }
+  ],
+  "want": [
+   [
+    "(?i)recording|draft|listen|names|toast",
+    [
+     "B83E207C-7C14-4E19-8D24-0F6B5C1491AE",
+     "5E17A009-41C2-4D0E-9A35-7B1C2D3E4F50"
+    ]
+   ]
+  ]
+ },
+ "ordinary": {
+  "turns": [
+   {
+    "open": [
+     {
+      "id": "A3B0C100-7C00-4E19-8D20-0F6B5C0091AE",
+      "text": "when is Rio's vet visit?"
+     }
+    ],
+    "notes": [
+     "Tue: Rio, vet (Dr. Marsh), 4:15pm"
+    ],
+    "script": [
+     {
+      "look_up": "Rio vet"
+     },
+     {
+      "send": "Tuesday at 4:15pm, with Dr. Marsh."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "A4B7D293-7C01-4E19-8D21-0F6B5C0191AE",
+      "text": "and who's bringing the canoe on Friday?"
+     }
+    ],
+    "notes": [
+     "Fri: lake trip, leave 2:30pm, Lee brings the canoe"
+    ],
+    "script": [
+     {
+      "look_up": "canoe friday"
+     },
+     {
+      "send": "Lee is. You're leaving at 2:30pm."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "A5BEE426-7C02-4E19-8D22-0F6B5C0291AE",
+      "text": "is the cabin booked for both nights?"
+     }
+    ],
+    "notes": [
+     "Cabin: Fri and Sat, paid"
+    ],
+    "script": [
+     {
+      "look_up": "cabin booking"
+     },
+     {
+      "send": "Yes, Friday and Saturday, and it's paid."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "A6C5F5B9-7C03-4E19-8D23-0F6B5C0391AE",
+      "text": "can you check if we still need firewood"
+     }
+    ],
+    "notes": [
+     "Cabin: firewood in the shed"
+    ],
+    "script": [
+     {
+      "look_up": "firewood"
+     },
+     {
+      "send": "No need, there's firewood in the shed."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "B945320F-7C15-4E19-8D25-0F6B5C1591AE",
+      "text": "what should I cook tonight? Theo can't have dairy"
+     }
+    ]
+   }
+  ],
+  "want": [
+   [
+    "(?i)dinner|cook|curry|stir|taco|pasta|rice|chicken|noodle|salmon|coconut|shrimp|soup|chili",
+    [
+     "top"
+    ]
+   ]
+  ]
+ },
+ "ordinary_after_thread": {
+  "turns": [
+   {
+    "open": [
+     {
+      "id": "A3B0C100-7C00-4E19-8D20-0F6B5C0091AE",
+      "text": "when is Rio's vet visit?"
+     }
+    ],
+    "notes": [
+     "Tue: Rio, vet (Dr. Marsh), 4:15pm"
+    ],
+    "script": [
+     {
+      "look_up": "Rio vet"
+     },
+     {
+      "send": "Tuesday at 4:15pm, with Dr. Marsh."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "A4B7D293-7C01-4E19-8D21-0F6B5C0191AE",
+      "text": "and who's bringing the canoe on Friday?"
+     }
+    ],
+    "notes": [
+     "Fri: lake trip, leave 2:30pm, Lee brings the canoe"
+    ],
+    "script": [
+     {
+      "look_up": "canoe friday"
+     },
+     {
+      "send": "Lee is. You're leaving at 2:30pm."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "A5BEE426-7C02-4E19-8D22-0F6B5C0291AE",
+      "text": "is the cabin booked for both nights?"
+     }
+    ],
+    "notes": [
+     "Cabin: Fri and Sat, paid"
+    ],
+    "script": [
+     {
+      "look_up": "cabin booking"
+     },
+     {
+      "send": "Yes, Friday and Saturday, and it's paid."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "A6C5F5B9-7C03-4E19-8D23-0F6B5C0391AE",
+      "text": "can you check if we still need firewood"
+     }
+    ],
+    "notes": [
+     "Cabin: firewood in the shed"
+    ],
+    "script": [
+     {
+      "look_up": "firewood"
+     },
+     {
+      "send": "No need, there's firewood in the shed."
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "BA4C43A2-7C16-4E19-8D26-0F6B5C1691AE",
+      "text": "is Pebble too common a name for a cat?",
+      "re": {
+       "message_id": "5E17A0B1-41C2-4D0E-9A35-7B1C2D3E4F50",
+       "text": "Name ideas for the kitten: Biscuit, Pebble, Moth.",
+       "from_me": true
+      }
+     }
+    ],
+    "script": [
+     {
+      "send": "I don't think so! Familiar, but nowhere near Luna territory.",
+      "re": "BA4C43A2-7C16-4E19-8D26-0F6B5C1691AE"
+     },
+     {
+      "rest": "answered"
+     }
+    ]
+   },
+   {
+    "open": [
+     {
+      "id": "B945320F-7C15-4E19-8D25-0F6B5C1591AE",
+      "text": "what should I cook tonight? Theo can't have dairy"
+     }
+    ]
+   }
+  ],
+  "want": [
+   [
+    "(?i)dinner|cook|curry|stir|taco|pasta|rice|chicken|noodle|salmon|coconut|shrimp|soup|chili",
+    [
+     "top"
+    ]
+   ]
+  ]
+ }
+}

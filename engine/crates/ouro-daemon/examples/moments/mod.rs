@@ -17,7 +17,7 @@ use std::time::Duration;
 
 // One-minute waits for a rate limit in a whole run; a round still limited after them is listed as
 // not counted. 10: ax-and-harness-show 12-27, leaves most of the job's 40 min; guess, not measured
-pub const MAX_WAITS: u32 = 10;
+pub const MAX_WAITS: u32 = 40;
 
 pub type Model = Box<dyn ModelExecutor>;
 
@@ -59,7 +59,8 @@ pub fn live_targets(file: &str) -> Result<(Vec<live::Target>, usize), String> {
     std::fs::remove_file(file).map_err(|e| format!("{file}: {e}"))?;
     let secrets: Value =
         serde_json::from_str(&raw).map_err(|_| "the secrets file is not JSON".to_string())?;
-    let (targets, _) = live::targets(&secrets);
+    let (mut targets, _) = live::targets(&secrets);
+    targets.retain(|t| t.model.contains("sonnet"));
     if targets.is_empty() {
         return Err("the secrets file names no provider the engine can use".into());
     }
