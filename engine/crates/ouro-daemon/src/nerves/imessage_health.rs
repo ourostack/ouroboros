@@ -641,6 +641,9 @@ impl ArrivedTexts {
 pub struct RuntimeCounters {
     pub state_db: StateDb,
     pub turns: TurnCounters,
+    /// The daemon runs but didn't say what its turns are doing, so one in `turns.stuck` may still
+    /// be working.
+    pub turns_unasked: bool,
     pub failed_turns: FailedTurns,
     pub refused_turns: u64,
     pub sends: SendCounters,
@@ -696,6 +699,7 @@ fn read_counters(
     };
     let mut out = RuntimeCounters {
         state_db: StateDb::Present,
+        turns_unasked: live.is_some_and(|live| !live["active_turns"].is_array()),
         ..RuntimeCounters::default()
     };
 
@@ -1093,9 +1097,15 @@ pub fn runtime_diagnostics(
                 oldest(turns.oldest_sense_received_ms)
             ),
             RepairActor::AgentRunnable,
-            format!(
-                "run {restart}; each sense reconnects on its own, and on reconnect the host replays that sense's incomplete turns (up to 3 attempts) and abandons the rest"
-            ),
+            if counters.turns_unasked {
+                format!(
+                    "run `ouro-v2 doctor` again in a few minutes: the daemon didn't say whether these are still working, and a restart now would cut off one that is. Only if it says the same then and the machine isn't busy, run {restart}"
+                )
+            } else {
+                format!(
+                    "run {restart}; each sense reconnects on its own, and on reconnect the host replays that sense's incomplete turns (up to 3 attempts) and abandons the rest"
+                )
+            },
         ));
     }
     if counters.refused_turns > 0 {
@@ -1388,6 +1398,7 @@ impl SelfHealingScorecard {
                 "Apple push connection retrying without incoming data".into()
             }
             sense_codes::DAEMON_NOT_RUNNING => "daemon not running".into(),
+            sense_codes::DAEMON_NOT_ANSWERING => "daemon not answering".into(),
             sense_codes::SENSE_PAUSED => format!("{} paused", senses()),
             sense_codes::SENSE_DISCONNECTED => format!("{} not connected", senses()),
             sense_codes::SENSE_REPORTS_ERROR => format!("{} reporting a problem", senses()),
@@ -2238,8 +2249,26 @@ mod tests {
         assert_eq!(read(json!(15 * MIN)), (4, Some(NOW - 22 * MIN)));
         // So is everything when the daemon can't say.
         assert_eq!(read(Value::Null).0, 4);
-        let down = read_runtime_counters(&db, None, NOW, &thresholds);
-        assert_eq!(down.turns.stuck, 4);
+        let fix = |live: Option<&Value>| {
+            let counters = read_runtime_counters(&db, live, NOW, &thresholds);
+            assert_eq!(counters.turns.stuck, 4);
+            let redactor = SecretRedactor::new();
+            runtime_diagnostics(&counters, dir.path(), NOW, &thresholds, &redactor)
+                .remove(0)
+                .repair
+        };
+        let restart = crate::heart::launchd::restart_command(dir.path());
+        assert!(fix(None).starts_with(&format!("run {restart}")));
+        // One that runs but was too slow to say may still be working on them.
+        for slow in [
+            json!({"senses": {"daemon_silent": true}}),
+            json!({"engine": {}, "senses": {"senses": []}}),
+        ] {
+            let fix = fix(Some(&slow));
+            let (look, then) = fix.split_once("Only if").expect("a second step");
+            assert!(look.contains("again in a few minutes"), "{fix}");
+            assert!(!look.contains(&restart) && then.contains(&restart), "{fix}");
+        }
     }
 
     #[test]
