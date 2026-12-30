@@ -736,6 +736,7 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
             continue;
         };
         if let Some(says) = answer["says"].as_str() {
+            s["tried"] = json!(true);
             if s["ok"] == false {
                 continue;
             }
@@ -2294,8 +2295,7 @@ fn stderr_tail(kept: &std::path::Path, file: &std::path::Path) -> Option<String>
     Some(format!("…{}", &tail[cut..]))
 }
 
-fn is_desk_server(server: &Value) -> bool {
-    let name = text(&server["name"]);
+pub(crate) fn is_desk_server(name: &str) -> bool {
     name == "desk" || name.starts_with("desk-")
 }
 
@@ -2363,7 +2363,7 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
     };
     let servers: Vec<&Value> = servers
         .iter()
-        .filter(|s| s.get("package").is_some() || !is_desk_server(s))
+        .filter(|s| s.get("package").is_some() || !is_desk_server(&text(&s["name"])))
         .collect();
     if servers.is_empty() {
         return Vec::new();
@@ -2464,8 +2464,9 @@ const FAILED_TURN_RED_MS: u64 = 3 * 60 * 60 * 1_000;
 /// The area of the heartbeat, and of each habit that can't run, which the agent is told of once.
 pub(crate) const HABITS: &str = "habits";
 
-const RUNTIME_CODES: [&str; 6] = [
+const RUNTIME_CODES: [&str; 7] = [
     "waiting_for_machine",
+    "machine_work_unchecked",
     imessage_health::codes::TURN_STUCK,
     imessage_health::codes::TURN_FAILED_RECENTLY,
     imessage_health::codes::OUTBOUND_SEND_UNRESOLVED,

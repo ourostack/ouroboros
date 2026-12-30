@@ -2761,6 +2761,15 @@ impl McpClientTools {
         self.diagnostics_from(&guard, &views)
     }
 
+    /// Each server set up, and whether it is connected now. Starts none.
+    pub fn connected(&self) -> Vec<(String, bool)> {
+        let guard = self.lock_inner();
+        let views = self.views(&guard);
+        let all = guard.slots.iter().zip(views);
+        all.map(|(slot, view)| (slot.entry.name.clone(), view.status == Status::Connected))
+            .collect()
+    }
+
     /// Returns a safe read-only JSON status snapshot without triggering cold process spawns.
     /// It checks each stdio server's process as it reads, so a server whose process exited
     /// reads `"connected": false`, with the exit as its `error`.
