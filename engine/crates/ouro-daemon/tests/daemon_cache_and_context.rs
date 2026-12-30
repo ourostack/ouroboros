@@ -1573,6 +1573,38 @@ fn a_refused_chat_is_cut_by_its_known_size_and_then_hard() {
     assert!((10..14).contains(&dropped[1]), "{dropped:?}");
 }
 
+/// A chat with no size from an earlier turn is cut by what this turn's first step was counted at,
+/// whether the refusal of the next one is the call's own error or comes inside the stream.
+#[test]
+fn a_refusal_inside_the_stream_keeps_the_size_the_turn_already_has() {
+    let dropped = [false, true].map(|in_stream| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path(), json!({}));
+        let earlier = [
+            earlier_turns(33_000),
+            earlier_turns(33_000),
+            earlier_turns(33_000),
+        ];
+        seed_history(&root, "ledger", &earlier.concat());
+        let (d, _) = daemon(&root);
+        let d = d.with_tools(Box::new(ReportTool { len: 200 }));
+        let model = Scripted::new(move |n, _| match n {
+            0 => tool_call("call-1", "fetch_report", usage(130_000, 10, 0, 0)),
+            1 if in_stream => stream(vec![Err(overflow())]),
+            1 => Err(overflow()),
+            _ => reply("Here.", usage(60_000, 10, 0, 0)),
+        });
+        let report = d
+            .run_turn(&turn("ledger", "Fetch it.", "k1"), model.as_ref())
+            .unwrap();
+        assert_completed(&report);
+        assert_eq!(report.overflow_retries, 1);
+        report.trimmed_messages
+    });
+    assert_eq!(dropped[0], dropped[1]);
+    assert!((1..=8).contains(&dropped[1]), "{dropped:?}");
+}
+
 /// With a known size the step is sent again twice, and a provider that refuses both has the last
 /// word. The chat is left as it was.
 #[test]
