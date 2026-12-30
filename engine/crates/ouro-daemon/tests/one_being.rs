@@ -1013,9 +1013,9 @@ fn lf_and_crlf_cards_show_the_same_watch_rows_and_unassigned_parts_without_ticki
             | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
             | book | - | - | delivered | receipt-42 |\n\
             | tell | book | - | pending | - |\n\
-            | past | - | - | waiting | waits for 2026-01-01 |\n\
-            | future | - | - | waiting | waits for 2030-01-01 |\n\
-            | colour | - | - | waiting | Waiting for Nora to like the colour |\n\
+            | past | - | - | in progress | waits for 2026-01-01 |\n\
+            | future | - | - | in progress | waits for 2030-01-01 |\n\
+            | colour | - | - | in progress | Waiting for Nora to like the colour |\n\
             | tell-crew | - | - | pending | - |\n"
             .replace('\n', ending);
         write(&root, "desk/trips/boat/task.md", &raw);
