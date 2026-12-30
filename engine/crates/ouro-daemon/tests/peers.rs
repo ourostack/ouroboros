@@ -52,6 +52,33 @@ fn recorded_notices(daemon: &Daemon) -> Vec<ouro_arc::ScheduledTask> {
 }
 
 #[test]
+fn slow_observer_does_not_wake_for_peers_that_answer_a_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(
+        dir.path(),
+        json!([
+            {"name": "Fern", "did": "did:key:synthetic-fern", "url": "http://fern.example.invalid:9"},
+            {"name": "Moss", "did": "did:key:synthetic-moss", "url": "http://moss.example.invalid:9"},
+        ]),
+    );
+    let calls = RefCell::new(std::collections::BTreeMap::<String, u32>::new());
+    let probe = |peer: &Peer| {
+        let mut calls = calls.borrow_mut();
+        let count = calls.entry(peer.name.clone()).or_default();
+        *count += 1;
+        if *count > DARK_AFTER {
+            Ok(json!({}))
+        } else {
+            Err("synthetic connection timeout".into())
+        }
+    };
+    for _ in 0..DARK_AFTER {
+        check(&daemon, &probe, &unasked, &idle, &no_kvm, &no_doctor).unwrap();
+    }
+    assert!(recorded_notices(&daemon).is_empty());
+}
+
+#[test]
 fn one_local_tailscale_fault_wakes_once_without_blame_and_rearms_after_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(1_000_000));
