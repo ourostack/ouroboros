@@ -62,7 +62,7 @@ REPO_DIR = ENGINE_DIR.parent
 # A two-second QuickTime clip with sound, as an iPhone sends video.
 MOV = (ENGINE_DIR / "crates/ouro-sense-host/tests/fixtures/IMG_0524.mov").read_bytes()
 BINARIES = ("ouro-v2", "sense-imessage", "sense-ahp", "sense-a2a", "sense-teams")
-BUILD_COMMAND = ("cargo build --manifest-path engine/Cargo.toml "
+BUILD_COMMAND = ("cargo build --config engine/.cargo/config.toml --manifest-path engine/Cargo.toml "
                  + " ".join(f"--bin {name}" for name in BINARIES))
 
 AGENT_NAME = "synthetic-slugger"
