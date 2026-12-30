@@ -31,9 +31,10 @@ struct Shared {
     session_ended: AtomicBool,
     /// Whether a thread reads the GET stream, or tries to.
     listening: AtomicBool,
-    /// How often the GET stream opened: what the server announced before that went unheard.
+    /// How often the GET stream opened, or turned out not to be offered after answers that left it
+    /// open: what changed before that went unheard.
     opened: AtomicU64,
-    /// The GET stream is offered, and lost for now.
+    /// The GET stream isn't open, and the server hasn't said that it offers none.
     deaf: AtomicBool,
     /// The last event id of the GET stream.
     last_event_id: Mutex<Option<String>>,
@@ -505,17 +506,24 @@ fn run_listener(shared: &Shared) {
                 shared.end_session(session.as_deref());
             }
             // Once offered, a stream is missed whatever the answer: a proxy may give any in an outage.
-            // Before that, only a proxy's own errors leave open whether there is one, and every
-            // other status, 404 included, says that there isn't.
+            // Before that, a passing error leaves open whether there is one, and every other
+            // status, 404 included, says that there isn't.
             reply => {
-                let proxy_error = matches!(reply, Err(ureq::Error::Status(502..=504, _)));
-                let unreached = matches!(reply, Err(ureq::Error::Transport(_)));
-                if !offered && !proxy_error && !unreached {
+                let passing = match reply {
+                    Err(ureq::Error::Status(code, _)) => {
+                        matches!(code, 408 | 425 | 429 | 500 | 502..=599)
+                    }
+                    Err(ureq::Error::Transport(_)) => true,
+                    Ok(_) => false,
+                };
+                if !offered && !passing {
+                    if shared.deaf.load(Ordering::SeqCst) {
+                        shared.opened.fetch_add(1, Ordering::SeqCst);
+                        shared.deaf.store(false, Ordering::SeqCst);
+                    }
                     return;
                 }
-                if offered || proxy_error {
-                    shared.deaf.store(true, Ordering::SeqCst);
-                }
+                shared.deaf.store(true, Ordering::SeqCst);
                 failures = failures.saturating_add(1);
             }
         }

@@ -21,13 +21,13 @@ pub trait Transport: Send + Sync {
     fn session_ended(&self) -> bool {
         false
     }
-    /// How often the server may have announced something while nobody heard it: once each time its
-    /// message stream opens.
+    /// How often the server may have changed something while nobody heard of it: once each time its
+    /// message stream opens, or turns out not to be offered after all.
     fn unheard(&self) -> u64 {
         0
     }
-    /// Whether the server offers a message stream that is not open now, so an announcement would
-    /// not be heard.
+    /// Whether the server offers a message stream, or may offer one, that is not open now, so an
+    /// announcement would not be heard.
     fn deaf(&self) -> bool {
         false
     }

@@ -80,6 +80,8 @@ struct Cache<T> {
     unheard: u64,
     /// How many reads of the list are under way.
     reading: usize,
+    /// Read again after an announcement, and not used since.
+    unused: bool,
 }
 
 impl<T> Default for Cache<T> {
@@ -91,6 +93,7 @@ impl<T> Default for Cache<T> {
             generation: 0,
             unheard: 0,
             reading: 0,
+            unused: false,
         }
     }
 }
@@ -279,6 +282,7 @@ impl Client {
     /// Asks the server for its tool list, whatever is cached, for at most `limit`, or until `cancel`.
     pub fn read_tools(&self, cancel: &CancelToken, limit: Duration) -> Result<Vec<Tool>> {
         self.inner.heard_tools();
+        lock(&self.inner.tools).unused = false;
         self.inner.fetch_list(
             &self.inner.tools,
             "tools/list",
@@ -536,8 +540,9 @@ impl Inner {
         if let Some((kind, event)) = kind {
             let reading = self.mark_stale(kind);
             self.emit(event);
-            // A server may announce a change whenever its list is read: reading it again for that
-            // would never end. The next use of the list reads it.
+            // A server may announce a change whenever its list is read: reading it again each time
+            // would never end. While it is being read, and once it was read again without anyone
+            // using it, the next use reads it.
             if !reading {
                 let me = Arc::clone(self);
                 std::thread::spawn(move || me.refresh(kind));
@@ -585,17 +590,29 @@ impl Inner {
     }
 
     fn refresh(self: &Arc<Self>, kind: ListKind) {
-        let _ = match kind {
-            ListKind::Tools => self
-                .cached_list(&self.tools, "tools/list", "tools")
-                .map(|_| ()),
-            ListKind::Resources => self
-                .cached_list(&self.resources, "resources/list", "resources")
-                .map(|_| ()),
-            ListKind::Prompts => self
-                .cached_list(&self.prompts, "prompts/list", "prompts")
-                .map(|_| ()),
-        };
+        match kind {
+            ListKind::Tools => self.refresh_list(&self.tools, "tools/list", "tools"),
+            ListKind::Resources => {
+                self.refresh_list(&self.resources, "resources/list", "resources");
+            }
+            ListKind::Prompts => self.refresh_list(&self.prompts, "prompts/list", "prompts"),
+        }
+    }
+
+    /// Reads a stale list ahead of its next use, once per use.
+    fn refresh_list<T: DeserializeOwned + Clone>(
+        self: &Arc<Self>,
+        cache: &Mutex<Cache<T>>,
+        method: &str,
+        key: &str,
+    ) {
+        {
+            let mut c = lock(cache);
+            if (c.loaded && !c.stale) || std::mem::replace(&mut c.unused, true) {
+                return;
+            }
+        }
+        let _ = self.fetch_list(cache, method, key, None, None);
     }
 
     fn cached_list<T: DeserializeOwned + Clone>(
@@ -605,7 +622,8 @@ impl Inner {
         key: &str,
     ) -> Result<Vec<T>> {
         {
-            let c = lock(cache);
+            let mut c = lock(cache);
+            c.unused = false;
             if c.loaded && !c.stale {
                 return Ok(c.items.clone());
             }

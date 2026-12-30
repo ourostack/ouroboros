@@ -393,8 +393,10 @@ fn streaming(get: impl Fn(usize) -> Response + Send + Sync + 'static) -> Script 
 
 #[test]
 fn a_lost_message_stream_is_tried_until_it_is_back_and_the_tools_read_again() {
-    // Lost after it had opened, whatever the server or its proxy answers then, and lost before.
-    for opened_before in [true, false] {
+    // Lost after it had opened, whatever the server or its proxy answers then, and before, by an error
+    // that says nothing of whether it is offered. 0 is no HTTP status, so that answer can't be read.
+    for first_error in [None, Some(0), Some(429), Some(500), Some(520)] {
+        let opened_before = first_error.is_none();
         let (back, refused) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicUsize::new(0)),
@@ -413,7 +415,7 @@ fn a_lost_message_stream_is_tried_until_it_is_back_and_the_tools_read_again() {
             match n % 3 {
                 1 if opened_before => Response::empty(405),
                 2 if opened_before => Response::json(200, &json!({"maintenance": true})),
-                _ => Response::empty(503),
+                _ => Response::empty(first_error.unwrap_or(503)),
             }
         });
         let client = connect(&script.url("/mcp"), HttpTransportOptions::default()).unwrap();
@@ -433,6 +435,50 @@ fn a_lost_message_stream_is_tried_until_it_is_back_and_the_tools_read_again() {
         // A change may have been announced before it opened again.
         assert!(client.known_tools().is_none());
     }
+}
+
+#[test]
+fn a_server_that_turns_out_to_offer_no_message_stream_has_its_tools_read_once_more() {
+    let script = streaming(|n| Response::empty(if n == 0 { 503 } else { 405 }));
+    let client = connect(&script.url("/mcp"), HttpTransportOptions::default()).unwrap();
+    let wait = |deaf: bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while client.deaf() != deaf {
+            assert!(Instant::now() < deadline, "still deaf: {}", !deaf);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(true);
+    client.tools().unwrap();
+    wait(false);
+    // They may have changed since.
+    assert!(client.known_tools().is_none());
+    client.tools().unwrap();
+    assert!(client.known_tools().is_some());
+}
+
+#[test]
+fn a_server_that_keeps_announcing_changes_is_asked_for_its_tools_once_until_they_are_used() {
+    let script = streaming(|_| {
+        Response::sse(&[
+            "retry: 10\n\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+        ])
+    });
+    let client = connect(&script.url("/mcp"), HttpTransportOptions::default()).unwrap();
+    let events = client.events();
+    client.tools().unwrap();
+    for _ in 0..20 {
+        let event = events.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(event, ClientEvent::ToolsChanged);
+    }
+    let requests = script.requests.lock().unwrap();
+    let lists = requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.json()["method"] == "tools/list")
+        .count();
+    // One for each announcement would be 20.
+    assert!((1..=3).contains(&lists), "asked {lists} times");
 }
 
 #[test]

@@ -437,12 +437,7 @@ impl ServerSlot {
     /// the list leaves it out. While the server is connected, the list is that connection's.
     /// A name listed twice reads as its last listing, as the routes keep it.
     fn contract(&self, tool: &str) -> Option<ToolContract> {
-        self.contract_in(&self.tools, tool)
-    }
-
-    /// [`Self::contract`], by another list of the server.
-    fn contract_in(&self, tools: &[Tool], tool: &str) -> Option<ToolContract> {
-        tools
+        self.tools
             .iter()
             .rfind(|t| t.name == tool)
             .map(|t| ToolContract::of(t, self.entry.require_approval))
@@ -478,6 +473,12 @@ impl ServerSlot {
             .retain(|t| now.saturating_duration_since(*t) < window);
         self.recent_restarts.push_back(now);
         self.restarts = self.restarts.saturating_add(1);
+    }
+
+    /// Takes back the restart just spent.
+    fn return_restart(&mut self) {
+        self.recent_restarts.pop_back();
+        self.restarts = self.restarts.saturating_sub(1);
     }
 
     /// Reads the server's state without changing it. Checking a stdio process reaps it if it
@@ -2767,6 +2768,11 @@ impl McpClientTools {
                 let next = match inner.slots.get_mut(idx) {
                     Some(slot) => {
                         slot.fail(failure.error.clone(), None);
+                        // The call's time cut this start short, so it says nothing of the server,
+                        // and the calls after it keep the restart.
+                        if within.is_over() && !failure.crashed && !session_ended {
+                            slot.return_restart();
+                        }
                         match restart_gate(
                             &slot.recent_restarts,
                             Instant::now(),
@@ -3261,10 +3267,14 @@ impl McpClientTools {
                 let mut inner = self.lock_inner();
                 let slot = inner.slots.get_mut(idx).filter(|slot| slot.is_on(client));
                 let slot = slot.ok_or(McpError::Closed)?;
-                let contract = slot.contract_in(&tools, tool);
-                if slot.tools_generation <= generation && slot.read_kept < read {
+                // A list that another call asked for later and already has is the newer one.
+                let newest = slot.tools_generation <= generation && slot.read_kept < read;
+                if newest {
                     slot.list(tools, generation);
                     slot.read_kept = read;
+                }
+                let contract = slot.contract(tool);
+                if newest {
                     inner.rebuild_routes();
                 }
                 contract
