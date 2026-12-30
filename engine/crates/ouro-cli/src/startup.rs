@@ -220,7 +220,23 @@ fn linux_job(
     ))
 }
 
-/// Only the unit we installed for this exact bundle. Leave it enabled for the next boot.
+/// The bundle a unit written from [`definition`] runs, whichever copy of `ouro-v2` wrote it.
+fn unit_bundle(text: &str) -> Option<PathBuf> {
+    let (_, rest) = text.split_once("\" up --foreground --bundle \"")?;
+    let (escaped, _) = rest.split_once("\" --lane outward\n")?;
+    let mut path = String::new();
+    let mut chars = escaped.chars();
+    while let Some(c) = chars.next() {
+        // `unit_path` puts one of these before each character it escapes.
+        path.push(match c {
+            '\\' | '%' | '$' => chars.next()?,
+            c => c,
+        });
+    }
+    Some(path.into())
+}
+
+/// Only the unit we installed for this bundle. Leave it enabled for the next boot.
 pub(crate) fn stop(agent: &str, bundle: &Path) -> Result<Option<String>, String> {
     if !cfg!(target_os = "linux") || !valid_name(agent) {
         return Ok(None);
@@ -232,8 +248,9 @@ pub(crate) fn stop(agent: &str, bundle: &Path) -> Result<Option<String>, String>
     if !file.try_exists().map_err(|e| e.to_string())? {
         return Ok(None);
     }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    if fs::read_to_string(&file).map_err(|e| e.to_string())? != definition(bundle, &exe)? {
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
+    if unit_bundle(&text).is_none_or(|theirs| real(&theirs) != real(bundle)) {
         return Ok(None);
     }
     stop_unit(&launchd::system, &name, &file)
@@ -242,12 +259,22 @@ pub(crate) fn stop(agent: &str, bundle: &Path) -> Result<Option<String>, String>
 /// The unit, if it was running or on its way to. One that failed waits a moment before systemd
 /// starts it again, and that wait isn't `active`.
 fn stop_unit(run: Runner<'_>, name: &str, file: &Path) -> Result<Option<String>, String> {
-    let Ok(state) = run(
+    let state = match run(
         "systemctl",
         &["--user", "show", "--property=ActiveState", "--value", name],
-    ) else {
-        // An interrupted install may have left only a file and a detached daemon.
-        return Ok(None);
+    ) {
+        Ok(state) => state,
+        Err(why) => {
+            // A shell from `su` or cron may not know where this user's systemd is.
+            let folder = format!("/run/user/{}", run("id", &["-u"])?.trim());
+            if Path::new(&folder).join("systemd/private").exists() {
+                return Err(format!(
+                    "this shell can't reach systemd, which may start {name} again: {why}. If XDG_RUNTIME_DIR isn't set, run `export XDG_RUNTIME_DIR={folder}`"
+                ));
+            }
+            // An interrupted install may have left only a file and a detached daemon.
+            return Ok(None);
+        }
     };
     let idle = matches!(state.trim(), "" | "inactive" | "failed");
     match check_unit(run, name, file) {
