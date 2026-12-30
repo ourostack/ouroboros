@@ -277,9 +277,14 @@ function sessionRefForFlightRecorder(session: { friendId: string; channel: Chann
   return `${session.friendId}/${session.channel}/${session.key}`
 }
 
+/** A turn whose last word only answered a follow-up on the way leaves the job it was asked for open. */
+function settledItsJob(outcome: RunAgentOutcome, completion?: CompletionMetadata): boolean {
+  return outcome === "settled" && completion?.intent !== "direct_reply"
+}
+
 /** A turn that ended in one of these finished what it was asked: it replied, chose not to, or rested. */
-function turnHandledItsAsk(outcome: RunAgentOutcome): boolean {
-  return outcome === "settled" || outcome === "observed" || outcome === "rested"
+function turnHandledItsAsk(outcome: RunAgentOutcome, completion?: CompletionMetadata): boolean {
+  return settledItsJob(outcome, completion) || outcome === "observed" || outcome === "rested"
 }
 
 function isTerminalWithoutContinuation(outcome: RunAgentOutcome, hasActiveContinuation: boolean): boolean {
@@ -293,6 +298,7 @@ function isTerminalWithoutContinuation(outcome: RunAgentOutcome, hasActiveContin
 
 function selectPostTurnContinuityState(input: {
   outcome: RunAgentOutcome
+  completion?: CompletionMetadata
   mustResolveBeforeHandoff: boolean
   lastFriendActivityAt?: string
 }): SessionContinuityState | undefined {
@@ -300,7 +306,7 @@ function selectPostTurnContinuityState(input: {
     ...(input.mustResolveBeforeHandoff ? { mustResolveBeforeHandoff: true } : {}),
     ...(typeof input.lastFriendActivityAt === "string" ? { lastFriendActivityAt: input.lastFriendActivityAt } : {}),
   }
-  const clearsMustResolveBeforeHandoff = input.outcome === "settled"
+  const clearsMustResolveBeforeHandoff = settledItsJob(input.outcome, input.completion)
     || input.outcome === "blocked"
     || input.outcome === "superseded"
     || input.outcome === "observed"
@@ -339,6 +345,7 @@ function recordTurnFlightRecorderCheckpoint(input: {
   currentAsk: string | null | undefined
   nextSafeAction: string | null
   outcome: RunAgentOutcome
+  completion?: CompletionMetadata
   sessionPersisted: boolean
   mustResolveBeforeHandoff: boolean
   activeObligationIds: string[]
@@ -371,7 +378,7 @@ function recordTurnFlightRecorderCheckpoint(input: {
       ? `persisted ${input.currentSession.channel}/${input.currentSession.key} turn with outcome ${input.outcome}`
       : `runAgent threw before session persistence for ${input.currentSession.channel}/${input.currentSession.key}`,
     currentAsk: input.currentAsk,
-    ...(input.currentAsk && turnHandledItsAsk(input.outcome) ? { currentAskHandled: true } : {}),
+    ...(input.currentAsk && turnHandledItsAsk(input.outcome, input.completion) ? { currentAskHandled: true } : {}),
     nextSafeAction,
     blockedBecause,
     stopBefore: blockedBecause.length > 0 ? ["acting on stale context"] : [],
@@ -1669,6 +1676,7 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   // Step 6: postTurn
   const nextState = selectPostTurnContinuityState({
     outcome: result.outcome,
+    completion: result.completion,
     mustResolveBeforeHandoff,
     lastFriendActivityAt,
   })
@@ -1685,6 +1693,7 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
         ?? activeWorkFrame.primaryObligation?.nextAction?.trim()
         ?? null,
       outcome: result.outcome ?? "observed",
+      completion: result.completion,
       sessionPersisted: true,
       mustResolveBeforeHandoff,
       activeObligationIds: postTurnArc.activeObligationIds,

@@ -2803,6 +2803,7 @@ async function runCountedTurn(
       toolServerNoteSent = toolServerNote !== null
       toolServers.told()
       let reportNotAlone = false
+      let calledClosedTool = false
       nextAttemptControls = [];
       providerIterations += 1
       turnTally.step(result.usage, providerRuntime.id, providerRuntime.model)
@@ -2815,9 +2816,15 @@ async function runCountedTurn(
           if (telling.some((name) => name !== "report_failure")) deliverySteps += 1
           stepReportIteration = providerIterations + 1
           reportNotAlone = telling.length < result.toolCalls.length || (telling.length > 1 && telling.includes("report_failure"))
+          // The step that spends the last message says so, or the agent would go on sending what no longer goes through.
+          if (mayMessageInWrapUp && deliverySteps >= STEP_BUDGET_EXTENSION && telling.some((name) => name !== "report_failure")) {
+            nextAttemptControls = [{ role: "user", content: `no more messages go through this turn; whatever is still held stays held for the next one. ${lastReportOnly(stepReportTool, [])}` }]
+          }
         }
         const settledReport = reports || closesTurn(result.toolCalls)
-        if (providerIterations > stepReportIteration || (result.toolCalls.length > 0 && !settledReport)) {
+        // A refusal can itself ask for more work, so once one closed the tools, calling one costs a try and not the whole report.
+        calledClosedTool = mayMessageInWrapUp && result.toolCalls.length > 0 && !settledReport
+        if (providerIterations > stepReportIteration || (result.toolCalls.length > 0 && !settledReport && !calledClosedTool)) {
           throw new Error(`provider iteration limit exhausted at response ${providerIterations} before the progress report settled`)
         }
       }
@@ -2919,6 +2926,12 @@ async function runCountedTurn(
         streamCallbackBuffer?.discard();
         queueRequiredCorrection(msg, `settle was not delivered: its arguments did not parse (${result.settleFinalization.errorCode}). Call settle again with valid JSON arguments.`, "after an unparseable settle");
         continue;
+      }
+      if (calledClosedTool) {
+        streamCallbackBuffer?.discard()
+        rejectToolBatch(msg, result.toolCalls.map(() => "not executed: the step budget for this turn is used up, and this tool is closed until the next turn."))
+        callbacks.onClearText?.()
+        continue
       }
       if (reportNotAlone) {
         streamCallbackBuffer?.discard()

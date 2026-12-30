@@ -2598,7 +2598,7 @@ describe("runAgent tool loop guard", () => {
       const result = await run(vi.fn().mockResolvedValue("ok"), makeCallbacks(), "think privately and report back to me")
       expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I probed once and got no further." } })
       for (const [request] of mockCreate.mock.calls.slice(-2)) {
-        expect(request.tools.map((tool: any) => tool.function.name)).toEqual(["settle"])
+        expect(request.tools.map((tool: any) => tool.function.name)).toEqual(["settle", "speak"])
         expect(JSON.stringify(request.messages)).toContain("your last call was turned down")
       }
     })
@@ -2657,7 +2657,7 @@ describe("runAgent tool loop guard", () => {
     it("still sends the message a refused rest on the last step asked for", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       const execTool = vi.fn(async (name: string) => name === "shell" ? "ACT: lane-a is back -> tell Sam" : "sent")
-      always((step) => step < MAX_PROVIDER_ITERATIONS ? rawCall("shell", JSON.stringify({ command: "check-lanes" })) : step === MAX_PROVIDER_ITERATIONS + 1 ? messageCall() : restCall("done"))
+      always((step) => step < MAX_PROVIDER_ITERATIONS ? rawCall("shell", JSON.stringify({ command: step % 2 ? "check-lanes" : "check-lanes --all" })) : step === MAX_PROVIDER_ITERATIONS + 1 ? messageCall() : restCall("done"))
       const result = await runWith("inner", { tools: [shellTool, messageTool], execTool })
       expect(result.outcome).toBe("rested")
       expect(timesRun(execTool, "send_message")).toBe(1)
@@ -2689,7 +2689,8 @@ describe("runAgent tool loop guard", () => {
       const result = await runWith("inner", { tools: [probeTool, surfaceTool], execTool, toolContext: { signin: async () => undefined, delegatedOrigins } })
       expect(result.outcome).toBe("rested")
       expect(timesRun(execTool, "surface")).toBe(1)
-      expect(timesRun(execTool, "probe")).toBe(MAX_PROVIDER_ITERATIONS - 1)
+      // The loop guard refuses a fifth identical call, so the refused one here would be the fifth to run.
+      expect(timesRun(execTool, "probe")).toBe(4)
       expect(JSON.stringify(mockCreate.mock.calls.at(-2)![0].messages)).toContain("not executed: send the message without other calls beside it, then rest")
     })
 
@@ -2702,6 +2703,57 @@ describe("runAgent tool loop guard", () => {
       expect(timesRun(execTool, "surface")).toBe(4)
       expect(toolsAsked(-2)).toContain("surface")
       expect(toolsAsked(-1)).toEqual(["rest"])
+    })
+
+    it.each([
+      ["cli", "settled"],
+      ["inner", "rested"],
+    ] as const)("still takes a %s turn's report when it called a closed tool after a refused close", async (channel, outcome) => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const delegatedOrigins = [{ delegationId: "held-1" }]
+      const execTool = vi.fn(async () => "ok")
+      const close = (last: boolean) => channel === "inner" ? restCall("one probe done") : settleCall(last ? "I probed and got no further." : "stale")
+      always((step) => step < MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : step === MAX_PROVIDER_ITERATIONS + 1 ? probeCall("late", "new") : close(step > MAX_PROVIDER_ITERATIONS))
+      const result = await runWith(channel, {
+        execTool,
+        ...(channel === "inner"
+          ? { toolContext: { signin: async () => undefined, delegatedOrigins } }
+          : { requiredToolCalls: { names: [], retryMessage: "unused", validateTerminalAnswer: (answer: string) => answer === "stale" ? "Use current evidence." : undefined } }),
+      })
+      expect(result.outcome).toBe(outcome)
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 2)
+      expect(execTool.mock.calls.filter((call: any[]) => call[1].value === "new")).toHaveLength(0)
+      expect(JSON.stringify(mockCreate.mock.calls.at(-1)![0].messages)).toContain("this tool is closed until the next turn")
+      expect(delegatedOrigins).toEqual([{ delegationId: "held-1" }])
+    })
+
+    it("ends a turn that keeps calling closed tools after a refused close", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const callbacks = makeCallbacks()
+      always((step) => step === MAX_PROVIDER_ITERATIONS ? restCall("done") : probeCall(`call_${step}`, "same"))
+      const result = await runWith("inner", { toolContext: { signin: async () => undefined, delegatedOrigins: [{ delegationId: "held-1" }] } }, callbacks)
+      expect(result.outcome).toBe("errored")
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 3)
+      expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/turned down 3 times/) }), "terminal")
+    })
+
+    it("rests with the rest still held when it holds more items than messages it may send", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const delegatedOrigins = Array.from({ length: 6 }, (_, i) => ({ delegationId: `held-${i + 1}` }))
+      const sent: string[] = []
+      const execTool = vi.fn(async (name: string, args: Record<string, string>) => {
+        if (name === "surface") { sent.push(args.delegationId); delegatedOrigins.splice(delegatedOrigins.findIndex((held) => held.delegationId === args.delegationId), 1) }
+        return "ok"
+      })
+      always((step) => {
+        const item = step - MAX_PROVIDER_ITERATIONS
+        return item < 0 ? probeCall(`call_${step}`, "same") : item === 0 || item > 6 ? restCall("done") : surfaceHeld(`held-${item}`)
+      })
+      const result = await runWith("inner", { tools: [probeTool, surfaceTool], execTool, toolContext: { signin: async () => undefined, delegatedOrigins } })
+      expect(result.outcome).toBe("rested")
+      expect(sent).toEqual(["held-1", "held-2", "held-3", "held-4"])
+      expect(delegatedOrigins).toEqual([{ delegationId: "held-5" }, { delegationId: "held-6" }])
+      expect(JSON.stringify(mockCreate.mock.calls[MAX_PROVIDER_ITERATIONS + 4]![0].messages)).toContain("no more messages go through this turn")
     })
 
     it("hands an item left by a turn that ended this way to the next turn", async () => {
@@ -2785,7 +2837,7 @@ describe("runAgent tool loop guard", () => {
       expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I probed once and got no further." } })
       expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 1)
       const last = mockCreate.mock.calls.at(-1)![0]
-      expect(last.tools.map((tool: any) => tool.function.name)).toEqual(["settle"])
+      expect(last.tools.map((tool: any) => tool.function.name)).toEqual(["settle", "speak"])
       expect(JSON.stringify(last.messages)).toContain("so the tools for more work are closed. call settle now")
       expect(JSON.stringify(last.messages)).not.toContain("keep working until")
     })
