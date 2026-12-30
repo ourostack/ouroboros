@@ -25,7 +25,8 @@ const FILE: &str = "state/waits.json";
 /// The parts [`record`] last looked at, and when.
 const LOOKED: &str = "state/waits-looked.json";
 /// A wait first seen longer than this after the look before it may have begun at any time in
-/// between, so its start isn't known. 2 h: this lane's agent 12-30, one missed hourly sweep; a guess
+/// between, so its start isn't known. 2 h: this lane's agent 12-30, for an hourly sweep that runs
+/// late or waits for GitHub; a guess
 const KNOWN_WITHIN_MS: u64 = 2 * 60 * 60 * 1000;
 
 /// One wait: a reference, a commit's release or a day. Its repository has to be named in full.
@@ -368,8 +369,9 @@ fn goes_on(was: &Value, state: &str, reason: &str) -> bool {
 
 /// Saves on each part left of an open ask how its wait stands: `wait: {state, reason, since}`, with
 /// `state` one of `waiting`, `ready` (what it waited for has happened, which doesn't mean the part
-/// is done) or `unknown`. `since` is when that began, to the hour for one first seen by a sweep,
-/// or null when that isn't known. A part that says no wait has none. Says whether anything changed.
+/// is done) or `unknown`. `since` is when that began, or when a sweep first saw it if that was within
+/// [`KNOWN_WITHIN_MS`], else null. A part that says no wait has none, nor does one that is done.
+/// Says whether anything changed.
 pub(crate) fn record(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> ouro_arc::Result<bool> {
     let answers = Answers::read(bundle_root);
     let last = std::fs::read_to_string(bundle_root.join(LOOKED)).unwrap_or_default();
@@ -382,11 +384,14 @@ pub(crate) fn record(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> ouro_ar
     let mut cards = Cards::default();
     let mut changed = false;
     for mut ask in arc.list(KIND_OBLIGATIONS)? {
-        while unfinished_ask(&ask.body) {
+        loop {
             let made = ask.body["createdAt"].as_str();
             let made = made.and_then(|at| parse_iso8601_utc_ms(at).ok());
             let new = made.is_some_and(|at| at >= last.at_ms);
-            let left = cards.steps(bundle_root, &ask.body);
+            let left = match unfinished_ask(&ask.body) {
+                true => cards.steps(bundle_root, &ask.body),
+                false => Vec::new(),
+            };
             let mut body = ask.body.clone();
             let mut seen = Vec::new();
             for (i, step) in (body["steps"].as_array_mut().into_iter().flatten()).enumerate() {
@@ -399,11 +404,9 @@ pub(crate) fn record(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> ouro_ar
                     continue;
                 };
                 let part = format!("{}#{} {}", ask.id, i + 1, row.id);
-                let known = recent && (new || last.parts.contains(&part));
-                // A row that can't be read, or that had a wait and is gone, may come back with it.
-                if matches!(row.state, RowState::Recorded(_))
-                    || (row.state == RowState::Missing && was.is_null())
-                {
+                let before = last.parts.contains(&part);
+                // A card that can't be read may come back with a wait it had all along.
+                if cards.could_read(row) {
                     seen.push(part);
                 }
                 let Some((state, reason, at_ms)) = answers.to_record(row, now_ms) else {
@@ -411,8 +414,8 @@ pub(crate) fn record(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> ouro_ar
                 };
                 let since = match at_ms {
                     Some(at_ms) => json!(at_ms),
-                    None if goes_on(&was, state, &reason) => was["since"].clone(),
-                    None => json!(known.then_some(now_ms)),
+                    None if before && goes_on(&was, state, &reason) => was["since"].clone(),
+                    None => json!((recent && (new || before)).then_some(now_ms)),
                 };
                 let wait = json!({"state": state, "reason": reason, "since": since});
                 step.insert("wait".into(), wait);
@@ -1159,7 +1162,7 @@ mod tests {
         assert_eq!(wait(1), is("unknown", "waits for Sam's answer", None));
         assert_eq!(
             wait(2),
-            is("ready", "2026-12-27 has begun, a/tool#3 closed", Some(NOW))
+            is("ready", "a/tool#3 closed, 2026-12-27 has begun", Some(NOW))
         );
         // Neither a row without a wait nor a part without a row reads as waiting.
         assert_eq!((wait(3), wait(4)), (None, None));
@@ -1217,6 +1220,10 @@ mod tests {
         .unwrap();
         record(&arc, root, NOW + 32 * HOUR).unwrap();
         assert_eq!(wait(0), None);
+        // The same when the whole card is away, however often that is seen.
+        std::fs::remove_file(root.join("desk/trips/boat/task.md")).unwrap();
+        record(&arc, root, NOW + 32 * HOUR + 1).unwrap();
+        record(&arc, root, NOW + 32 * HOUR + 2).unwrap();
         card(&[both, sam]);
         record(&arc, root, NOW + 33 * HOUR).unwrap();
         assert_eq!(wait(0), is("waiting", rest, None));
@@ -1234,6 +1241,24 @@ mod tests {
             body("new")["steps"][0].get("wait").cloned(),
             is("waiting", rest, Some(NOW + 34 * HOUR))
         );
+
+        // A part moved to another row doesn't take over the first one's start.
+        card(&[both, ("other", "waits for a/tool#4")]);
+        let mut now = arc.get_record(KIND_OBLIGATIONS, "new").unwrap().unwrap();
+        now.body["steps"][0]["keptBy"] = json!("trips/boat#other");
+        arc.cas_update(KIND_OBLIGATIONS, "new", now.generation, &now.body)
+            .unwrap();
+        record(&arc, root, NOW + 35 * HOUR).unwrap();
+        let moved = body("new")["steps"][0].get("wait").cloned();
+        assert_eq!(moved, is("waiting", rest, None));
+
+        // Nothing is left on an ask that closed.
+        let mut now = arc.get_record(KIND_OBLIGATIONS, "new").unwrap().unwrap();
+        now.body["status"] = json!("moot");
+        arc.cas_update(KIND_OBLIGATIONS, "new", now.generation, &now.body)
+            .unwrap();
+        assert!(record(&arc, root, NOW + 36 * HOUR).unwrap());
+        assert_eq!(body("new")["steps"][0].get("wait"), None);
     }
 
     /// The tests above call `check` themselves; this one sees that the daemon does.
