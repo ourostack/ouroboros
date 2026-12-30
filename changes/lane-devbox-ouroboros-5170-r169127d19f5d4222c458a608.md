@@ -1,0 +1,1 @@
+Recover the Copilot vault-backup reporting change on current main, retaining login-keychain and BlueBubbles checks. Doctor reports a refused backup even when local model lanes work; `auth --check` describes a credential lookup rather than claiming provider verification. Automatic credential replacement remains separate.
