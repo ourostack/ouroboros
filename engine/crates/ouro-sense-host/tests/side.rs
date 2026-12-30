@@ -1,7 +1,7 @@
 //! While a chat's turn is busy or stuck, a side turn answers a person who has heard nothing for
 //! 30 seconds. It stays away when they have heard something, when the turn chose to say nothing,
 //! while the model is out, while they are still writing, and from group talk that isn't for the
-//! agent. There is one per chat, and the busy turn is told what it said.
+//! agent. There is one per reply destination, and the busy turn is told what it said.
 
 use crate::common::*;
 use ouro_arc::InboundEvent;
@@ -45,10 +45,21 @@ impl Chat {
         held: bool,
         busy: impl Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync + 'static,
     ) -> Self {
+        Self::with_side(caps, held, busy, |_, nth| {
+            TurnReply::Text(format!("side: {nth}"))
+        })
+    }
+
+    fn with_side(
+        caps: Capabilities,
+        held: bool,
+        busy: impl Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync + 'static,
+        answer: impl Fn(&TurnRequest, usize) -> TurnReply + Send + Sync + 'static,
+    ) -> Self {
         let (side, beside) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Gate::default()));
         let (asked, wait) = (side.clone(), beside.clone());
         let runner = FnRunner::new(move |req, on_delta| {
-            if req.session_id != SIDE {
+            if req.session_id == "chat-dm:c1" {
                 return busy(req, on_delta);
             }
             let nth = {
@@ -59,7 +70,7 @@ impl Chat {
             if held {
                 wait.pass();
             }
-            TurnReply::Text(format!("side: {nth}"))
+            answer(req, nth)
         });
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
         let rig = rig_on(clock.clone(), runner.clone(), |c| c.settle_ms = 0);
@@ -99,6 +110,14 @@ impl Chat {
 
     fn nora(&self, key: &str, text: &str) {
         self.send("alice-ext", key, text, Value::Null);
+    }
+
+    fn in_chat(&self, id: &str, thread: Option<&str>, text: &str) {
+        let mut meta = json!({"message_id": id});
+        if let Some(root) = thread {
+            meta["reply_to"] = json!({"message_id": root});
+        }
+        self.send("alice-ext", id, text, meta);
     }
 
     fn pass(&self, secs: u64) {
@@ -186,6 +205,10 @@ fn a_word_from_the_busy_turn_stops_the_clock() {
     chat.nora("k2", "what time's the van?");
     chat.pass(30);
     let asked = chat.side(1);
+    assert!(
+        asked.contains("was asked: \"can you make the album?\""),
+        "{asked}"
+    );
     assert!(asked.contains("what time's the van?"), "{asked}");
     wait_for("the side's words", || chat.rec.texts() == [said, "side: 1"]);
     chat.end(&gate);
@@ -237,7 +260,7 @@ fn a_rest_that_says_listening_keeps_the_side_strand_away() {
 }
 
 #[test]
-fn there_is_one_side_strand_per_chat() {
+fn there_is_one_side_strand_per_destination() {
     let gate = Arc::new(Gate::default());
     let busy = gate.clone();
     let chat = Chat::new(typing(), true, move |_, _| {
@@ -365,6 +388,277 @@ fn in_a_group_only_a_message_for_me_starts_the_clock() {
 }
 
 #[test]
+fn a_pleasantry_in_another_thread_cannot_move_the_answer() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::with_side(
+        typing(),
+        false,
+        move |_, _| {
+            busy.pass();
+            TurnReply::Silent
+        },
+        |req, _| {
+            if wrote(&req.text).contains("same van") {
+                TurnReply::Text("Yes, the same one.".into())
+            } else {
+                TurnReply::Silent
+            }
+        },
+    );
+    chat.in_chat("m1", Some("van"), "same van as last year?");
+    gate.wait_reached(1);
+    chat.pass(11);
+    chat.in_chat("m2", Some("photos"), "oh that's lovely");
+    chat.pass(19);
+    let asked = chat.side(1);
+    assert!(wrote(&asked).contains("same van"), "{asked}");
+    assert!(!asked.contains("lovely"), "{asked}");
+    wait_for("the van answer", || ended(&chat.rig) == ["said"]);
+    chat.pass(11);
+    let photos = chat.side(2);
+    assert!(
+        wrote(&photos).contains("lovely") && !photos.contains("same van"),
+        "{photos}"
+    );
+    wait_for("no reply to the pleasantry", || {
+        ended(&chat.rig) == ["said", "said nothing"]
+    });
+    let rec = chat.rec.clone();
+    chat.end(&gate);
+    let sent = rec.outbound.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].text, "Yes, the same one.");
+    assert_eq!(sent[0].in_reply_to.as_deref(), Some("m1"));
+}
+
+#[test]
+fn two_places_get_separate_answers_even_while_the_first_is_still_being_written() {
+    for (first, second) in [
+        (Some("van"), Some("photos")),
+        (Some("van"), None),
+        (None, Some("photos")),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let busy = gate.clone();
+        let chat = Chat::new(typing(), true, move |_, _| {
+            busy.pass();
+            TurnReply::Silent
+        });
+        chat.in_chat("m1", first, "when is the van?");
+        gate.wait_reached(1);
+        chat.pass(1);
+        chat.in_chat("m2", second, "where are the photos?");
+        chat.pass(29);
+        chat.beside.wait_reached(1);
+        let van = chat.side(1);
+        assert!(
+            wrote(&van).contains("van") && !van.contains("photos"),
+            "{van}"
+        );
+        chat.pass(1);
+        chat.beside.wait_reached(2);
+        let photos = chat.side(2);
+        assert!(
+            wrote(&photos).contains("photos") && !photos.contains("van"),
+            "{photos}"
+        );
+        chat.pass(16);
+        chat.beside.release();
+        wait_for("the first answer", || chat.rec.texts() == ["side: 1"]);
+        chat.beside.release();
+        wait_for("both answers", || chat.rec.texts().len() == 2);
+        let rec = chat.rec.clone();
+        chat.end(&gate);
+        let sent = rec.outbound.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].in_reply_to.as_deref(), first.map(|_| "m1"));
+        assert_eq!(sent[1].in_reply_to.as_deref(), second.map(|_| "m2"));
+        assert_eq!(sent[0].idempotency_key, "side:chat:chat-dm:m1");
+        assert_eq!(sent[1].idempotency_key, "side:chat:chat-dm:m2");
+    }
+}
+
+#[test]
+fn a_side_reply_does_not_restart_another_threads_clock_or_overtake_its_answer() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.in_chat("m1", Some("van"), "when is the van?");
+    gate.wait_reached(1);
+    chat.pass(11);
+    chat.in_chat("m2", Some("photos"), "where are the photos?");
+    chat.pass(19);
+    chat.beside.wait_reached(1);
+    chat.rig
+        .host
+        .send_proactive("chat", "c1", "Hello.", "w1")
+        .unwrap();
+    chat.beside.release();
+    wait_for("the van answer", || ended(&chat.rig) == ["said"]);
+    chat.pass(11);
+    chat.beside.wait_reached(2);
+    chat.beside.release();
+    wait_for("the photos answer", || ended(&chat.rig) == ["said", "said"]);
+    let rec = chat.rec.clone();
+    chat.end(&gate);
+    let sent = rec.outbound.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1].in_reply_to.as_deref(), Some("m1"));
+    assert_eq!(sent[2].in_reply_to.as_deref(), Some("m2"));
+}
+
+#[test]
+fn quoting_a_pending_message_does_not_let_its_side_reply_answer_the_quote() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.in_chat("m1", Some("van"), "when is the van?");
+    gate.wait_reached(1);
+    chat.pass(10);
+    chat.in_chat("m2", Some("m1"), "who is driving?");
+    chat.pass(20);
+    wait_for("the first answer", || ended(&chat.rig) == ["said"]);
+    chat.pass(10);
+    let second = chat.side(2);
+    assert!(wrote(&second).contains("who is driving?"), "{second}");
+    wait_for("the second answer", || ended(&chat.rig).len() == 2);
+    assert_eq!(
+        chat.rec.outbound.lock().unwrap()[1].in_reply_to.as_deref(),
+        Some("m2")
+    );
+    chat.end(&gate);
+}
+
+#[test]
+fn a_tool_send_for_a_taken_message_does_not_clear_an_unseen_quote() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::with_side(
+        typing(),
+        true,
+        move |_, _| {
+            busy.pass();
+            TurnReply::Silent
+        },
+        |_, nth| {
+            if nth == 1 {
+                TurnReply::Sent
+            } else {
+                TurnReply::Text("Sam.".into())
+            }
+        },
+    );
+    chat.nora("busy", "make the album");
+    gate.wait_reached(1);
+    chat.pass(1);
+    let host = &chat.rig.host;
+    host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+    chat.pass(1);
+    chat.in_chat("m1", Some("van"), "when is the van?");
+    chat.pass(30);
+    chat.beside.wait_reached(1);
+    assert!(!chat.side(1).contains("start nothing"));
+    chat.in_chat("m2", Some("m1"), "who is driving?");
+    let session = ouro_core::waiting::beside_session("chat-dm:c1", Some("van"));
+    let tool = format!("tool:send_message:{session}:call-1:digest");
+    host.send_proactive_with_attachments("chat", "c1", Some("m1"), "At two.", &[], &tool)
+        .unwrap();
+    chat.beside.release();
+    wait_for("the tool send", || ended(&chat.rig) == ["said"]);
+    chat.pass(30);
+    chat.beside.wait_reached(2);
+    assert!(wrote(&chat.side(2)).contains("who is driving?"));
+    chat.beside.release();
+    wait_for("the quote's answer", || ended(&chat.rig).len() == 2);
+    assert_eq!(
+        chat.rec.outbound.lock().unwrap()[2].in_reply_to.as_deref(),
+        Some("m2")
+    );
+    chat.end(&gate);
+}
+
+#[test]
+fn a_word_in_one_thread_leaves_the_other_waiting_on_its_own_clock() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.in_chat("m1", Some("van"), "when is the van?");
+    gate.wait_reached(1);
+    chat.in_chat("m2", Some("photos"), "where are the photos?");
+    chat.pass(15);
+    chat.rig
+        .host
+        .send_proactive_with_attachments("chat", "c1", Some("m2"), "In the album.", &[], "w1")
+        .unwrap();
+    chat.pass(15);
+    let asked = chat.side(1);
+    assert!(
+        wrote(&asked).contains("van") && !asked.contains("photos"),
+        "{asked}"
+    );
+    wait_for("the van answer", || chat.rec.texts().len() == 2);
+    chat.pass(60);
+    assert_eq!(chat.asked().len(), 1);
+    assert_eq!(
+        chat.rec.outbound.lock().unwrap()[1].in_reply_to.as_deref(),
+        Some("m1")
+    );
+    chat.end(&gate);
+}
+
+#[test]
+fn a_reply_to_an_earlier_message_in_the_thread_still_counts() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.in_chat("m1", Some("van"), "can you check the van?");
+    gate.wait_reached(1);
+    chat.pass(30);
+    wait_for("the first side turn", || ended(&chat.rig) == ["said"]);
+    chat.pass(1);
+    chat.in_chat("m2", Some("van"), "what time does it come?");
+    chat.pass(1);
+    chat.rig
+        .host
+        .send_proactive_with_attachments("chat", "c1", Some("m1"), "At two.", &[], "w1")
+        .unwrap();
+    chat.pass(30);
+    assert_eq!(chat.asked().len(), 1);
+    assert_eq!(chat.rec.texts(), ["side: 1", "At two."]);
+    chat.end(&gate);
+}
+
+#[test]
+fn a_busy_reply_in_flight_when_the_side_starts_can_still_overtake_it() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.in_chat("m1", Some("van"), "when is the van?");
+    gate.wait_reached(1);
+    chat.pass(29);
+    let sending = Arc::new(Gate::default());
+    let held = sending.clone();
+    *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+    let host = chat.rig.host.clone();
+    let reply = std::thread::spawn(move || {
+        host.send_proactive_with_attachments("chat", "c1", Some("van"), "At two.", &[], "w1")
+    });
+    sending.wait_reached(1);
+    chat.pass(1);
+    chat.beside.wait_reached(1);
+    sending.release();
+    reply.join().unwrap().unwrap();
+    chat.beside.release();
+    wait_for("the side turn's end", || ended(&chat.rig) == ["overtaken"]);
+    assert_eq!(chat.rec.texts(), ["At two."]);
+    chat.end(&gate);
+}
+
+#[test]
 fn six_texts_in_forty_seconds_are_answered_together_once_she_is_done() {
     let gate = Arc::new(Gate::default());
     let chat = Chat::stuck(&gate);
@@ -380,7 +674,7 @@ fn six_texts_in_forty_seconds_are_answered_together_once_she_is_done() {
         if nth > 0 {
             chat.pass(8);
         }
-        chat.nora(&format!("k{nth}"), text);
+        chat.in_chat(&format!("k{nth}"), Some("van"), text);
         gate.wait_reached(1);
     }
     chat.pass(29);
@@ -388,7 +682,14 @@ fn six_texts_in_forty_seconds_are_answered_together_once_she_is_done() {
     chat.pass(1);
     let asked = chat.side(1);
     assert!(texts.iter().all(|text| asked.contains(text)), "{asked}");
+    wait_for("one answer in the thread", || {
+        chat.rec.texts() == ["side: 1"]
+    });
+    let rec = chat.rec.clone();
     chat.end(&gate);
+    let sent = rec.outbound.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].in_reply_to.as_deref(), Some("k5"));
 }
 
 #[test]
@@ -506,9 +807,19 @@ fn takes_what_is_unread(second: Value) {
     chat.pass(30);
     let asked = chat.side(2);
     assert!(!asked.contains("start nothing"), "{asked}");
-    assert!(asked.contains("was asked: \"make the album\""), "{asked}");
+    assert!(
+        wrote(&asked).contains("and turn the porch light on"),
+        "{asked}"
+    );
     let both = ["side: 1", "side: 2"];
     wait_for("the side's words", || chat.rec.texts() == both);
+    // The album request opened in the main chat. It belongs only in a brief for that chat.
+    let in_main = chat.rec.outbound.lock().unwrap()[1].in_reply_to.is_none();
+    assert_eq!(
+        asked.contains("was asked: \"make the album\""),
+        in_main,
+        "{asked}"
+    );
     // The busy turn reads the message only now, and that it was taken.
     gate.release();
     gate.wait_reached(2);
@@ -928,6 +1239,81 @@ fn a_recovery_turn_reads_the_side_answer_and_may_leave_it_there() {
 }
 
 #[test]
+fn a_replayed_hand_back_finds_its_tool_send_in_the_thread_or_the_legacy_session() {
+    for (session, told) in [
+        (
+            ouro_core::waiting::beside_session("chat-dm:c1", Some("van")),
+            true,
+        ),
+        (SIDE.to_string(), true),
+        (
+            ouro_core::waiting::beside_session("chat-dm:c1", Some("photos")),
+            false,
+        ),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let busy = gate.clone();
+        let briefs = Arc::new(Mutex::new(Vec::new()));
+        let read = briefs.clone();
+        let runner = FnRunner::new(move |req, _| {
+            if req.session_id != "chat-dm:c1" {
+                return TurnReply::Silent;
+            }
+            if req.clean_context {
+                read.lock().unwrap().push(req.text.clone());
+                return TurnReply::Silent;
+            }
+            busy.pass();
+            broke()
+        });
+        let side = format!("side:{FIRST}");
+        *runner.sent_by.lock().unwrap() = Some((session, side.clone()));
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+        let mut said = inbound("chat-dm", "c1", "alice-ext", "k1", "what time's the van?");
+        said.transport_meta = json!({"message_id": "m1", "reply_to": {"message_id": "van"}});
+        // A side turn took the unread message and wrote with a tool just before restart.
+        rig.store.answer_beside(&side, FIRST, 1).unwrap();
+        for (key, turn) in [
+            (FIRST.to_string(), None),
+            (format!("back:{FIRST}"), Some(&side)),
+        ] {
+            let payload = json!({
+                "sense_id": "chat", "key": key, "params": said, "bound_approval": null,
+                "side_turn": turn,
+            });
+            let event = InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: &key,
+                payload: &payload,
+            };
+            rig.store.record_inbound(&event, 1).unwrap();
+        }
+        let (client, _) = connect(&rig.host, "chat", "tok-chat", typing());
+        assert!(client.wait_connected(T));
+        gate.wait_reached(1);
+        if told {
+            clock.advance(31 * SEC);
+            std::thread::sleep(Duration::from_millis(1_500));
+            assert!(
+                ended(&rig).is_empty(),
+                "the tool send was followed up too soon"
+            );
+        }
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+        client.shutdown();
+        let briefs = briefs.lock().unwrap();
+        assert_eq!(briefs.len(), 1);
+        assert_eq!(
+            briefs[0].contains("It wrote to them with `send_message`."),
+            told,
+            "{briefs:?}"
+        );
+    }
+}
+
+#[test]
 fn a_side_answer_that_may_not_have_arrived_is_not_called_an_answer() {
     let (gate, briefs) = (Arc::new(Gate::default()), Arc::default());
     let chat = failing(&gate, &briefs, broke());
@@ -1168,6 +1554,53 @@ fn a_message_the_busy_turn_read_is_followed_up_too() {
     chat.end(&gate);
 }
 
+#[test]
+fn each_thread_follows_up_its_own_promise_since_its_last_word() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.in_chat("m1", Some("van"), "book the van");
+    gate.wait_reached(1);
+    chat.pass(30);
+    wait_for("the van answer", || ended(&chat.rig) == ["said"]);
+    chat.pass(10);
+    chat.in_chat("m2", Some("photos"), "print the photos");
+    chat.pass(30);
+    wait_for("the photos answer", || ended(&chat.rig).len() == 2);
+
+    // Only the photos clock starts again, five minutes after the van answer.
+    chat.pass(260);
+    chat.rig
+        .host
+        .send_proactive_with_attachments("chat", "c1", Some("m2"), "Printing.", &[], "w1")
+        .unwrap();
+    chat.pass(301);
+    let van = chat.side(3);
+    assert!(
+        wrote(&van).contains("book the van") && van.contains("side: 1"),
+        "{van}"
+    );
+    assert!(!van.contains("photos") && !van.contains("side: 2"), "{van}");
+    wait_for("the van follow-up", || ended(&chat.rig).len() == 3);
+    chat.pass(298);
+    assert_eq!(chat.asked().len(), 3);
+    chat.pass(2);
+    let photos = chat.side(4);
+    assert!(
+        wrote(&photos).contains("print the photos") && photos.contains("side: 2"),
+        "{photos}"
+    );
+    assert!(
+        !photos.contains("van") && !photos.contains("side: 1"),
+        "{photos}"
+    );
+    wait_for("the photos follow-up", || ended(&chat.rig).len() == 4);
+    let rec = chat.rec.clone();
+    chat.end(&gate);
+    let sent = rec.outbound.lock().unwrap();
+    assert_eq!(sent[3].in_reply_to.as_deref(), Some("m1"));
+    assert_eq!(sent[4].in_reply_to.as_deref(), Some("m2"));
+}
+
 /// A turn that is over leaves nothing to follow up.
 #[test]
 fn a_promise_is_not_followed_up_once_its_turn_is_over() {
@@ -1231,6 +1664,26 @@ fn a_follow_up_gives_way_to_whoever_writes() {
     wait_for("the side's words", || {
         chat.rec.texts() == ["side: 1", "side: 3"]
     });
+    chat.end(&gate);
+}
+
+#[test]
+fn writing_in_a_thread_does_not_cancel_a_main_chat_follow_up() {
+    let gate = Arc::new(Gate::default());
+    let chat = following_up(&gate);
+    chat.in_chat("m2", Some("van"), "when is the van?");
+    chat.beside.release();
+    wait_for("the main chat follow-up", || ended(&chat.rig).len() == 2);
+    assert_eq!(ended(&chat.rig), ["said", "said"]);
+    assert_eq!(chat.rec.outbound.lock().unwrap()[1].in_reply_to, None);
+    chat.pass(30);
+    assert!(wrote(&chat.side(3)).contains("when is the van?"));
+    chat.beside.release();
+    wait_for("the van answer", || ended(&chat.rig).len() == 3);
+    assert_eq!(
+        chat.rec.outbound.lock().unwrap()[2].in_reply_to.as_deref(),
+        Some("m2")
+    );
     chat.end(&gate);
 }
 

@@ -361,6 +361,8 @@ pub struct FnRunner {
     pub arrived_read: Mutex<Vec<Option<Vec<String>>>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
+    /// A tool send saved under one session and turn key.
+    pub sent_by: Mutex<Option<(String, String)>>,
 }
 
 impl FnRunner {
@@ -375,6 +377,7 @@ impl FnRunner {
             arrived: Mutex::default(),
             arrived_read: Mutex::default(),
             wrote: false.into(),
+            sent_by: Mutex::default(),
         })
     }
 }
@@ -382,11 +385,13 @@ impl FnRunner {
 impl TurnRunner for FnRunner {
     fn already_sent(
         &self,
-        _: &str,
-        _: &str,
+        session: &str,
+        key: &str,
         _: &ouro_sense_host::runner::ReplyTo,
     ) -> Result<bool, String> {
-        Ok(self.wrote.load(std::sync::atomic::Ordering::SeqCst))
+        let sent = self.sent_by.lock().unwrap();
+        Ok(self.wrote.load(std::sync::atomic::Ordering::SeqCst)
+            || sent.as_ref().is_some_and(|(s, k)| s == session && k == key))
     }
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         (self.run)(req, on_delta)

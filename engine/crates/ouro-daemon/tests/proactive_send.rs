@@ -2408,15 +2408,14 @@ fn a_question_nothing_confirmed_is_answered_by_its_number() {
 
 #[test]
 fn a_job_made_beside_a_busy_chat_asks_in_that_chat() {
-    let (world, clock) = World::at_send_time();
-    jobs_made_in(
-        "imessage:ari#side",
-        &["dinner"],
-        &world,
-        &clock,
-        Arc::default(),
-    );
-    assert_eq!(world.outbox.wait_for(1)[0].0, "ari");
+    for session in [
+        "imessage:ari#side".to_string(),
+        ouro_core::waiting::beside_session("imessage:ari", Some("van")),
+    ] {
+        let (world, clock) = World::at_send_time();
+        jobs_made_in(&session, &["dinner"], &world, &clock, Arc::default());
+        assert_eq!(world.outbox.wait_for(1)[0].0, "ari");
+    }
 }
 
 #[test]
