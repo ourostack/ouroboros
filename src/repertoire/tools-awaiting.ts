@@ -1,6 +1,8 @@
 import * as fs from "fs"
 import * as path from "path"
+import { randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
+import { withFileLock } from "../heart/file-lock"
 import { getAgentRoot, getAgentName } from "../heart/identity"
 import { capStructuredRecordString } from "../heart/session-events"
 import { emitNervesEvent } from "../nerves/runtime"
@@ -249,6 +251,12 @@ function recentAskCount(agentRoot: string, filer: string | null | undefined, now
 
 const askOwnerInFlight = new Set<string>()
 
+// The peer chat and the private wake can be in different processes. Once an owner send
+// starts, a correction must wait to see whether there is still a pending watch to amend.
+function withAwaitDecision(agentRoot: string, name: string, decide: () => string | Promise<string>): Promise<string> {
+  return withFileLock(path.join(agentRoot, "state", "awaits", ".locks"), name, decide)
+}
+
 type Filer = { isOwner: boolean; name: string | null }
 
 /** A friend store that cannot be read makes the filer unknown, which is never the owner; it must not fail the ask. */
@@ -280,9 +288,8 @@ async function askOwnerTool(name: string, observation: string, question: unknown
   const inFlightKey = `${agentRoot}\0${name}`
   if (askOwnerInFlight.has(inFlightKey)) return JSON.stringify({ error: `await "${name}" is already being asked; wait for the owner's reply instead of asking again`, code: "ask-in-flight" })
   askOwnerInFlight.add(inFlightKey)
-  try {
-    const filerId = existing.filed_for_friend_id ?? null
-    const filer = await lookupFiler(agentRoot, filerId)
+  const filerId = existing.filed_for_friend_id ?? null
+  const send = async (filer: Filer) => {
     if (selfFiled(existing) && !isDeepStrictEqual(existing, readAwaitDefinition(agentRoot, name))) {
       return JSON.stringify({ error: "My await changed while I was preparing the question. I sent nothing. Recheck the latest note before deciding.", code: "await-changed" })
     }
@@ -353,6 +360,10 @@ async function askOwnerTool(name: string, observation: string, question: unknown
       alert: summary(alert),
       ...(tellsFriend ? { filerNotice: summary(friendNotice) } : {}),
     })
+  }
+  try {
+    const filer = await lookupFiler(agentRoot, filerId)
+    return await (selfFiled(existing) ? withAwaitDecision(agentRoot, name, () => send(filer)) : send(filer))
   } finally {
     askOwnerInFlight.delete(inFlightKey)
   }
@@ -460,12 +471,32 @@ function archiveAwait(agentRoot: string, name: string, updates: Record<string, u
   }
   /* v8 ignore stop */
 
-  const content = fs.readFileSync(source, "utf-8")
-  const current = parseAwaitFile(content, source)
-  if (expected && !isDeepStrictEqual(current, expected)) {
-    return { ok: false, error: "The await changed before cancellation. I left it alone. Confirm which watch is still needed." }
+  // Claim the exact file before cancelling. A new watch can take its name while the archive is written.
+  const claimed = expected ? `${source}.${randomUUID()}.closing` : source
+  if (expected) fs.renameSync(source, claimed)
+  let saved = false
+  try {
+    const current = parseAwaitFile(fs.readFileSync(claimed, "utf-8"), source)
+    if (expected && !isDeepStrictEqual(current, expected)) {
+      return { ok: false, error: "The await changed before cancellation. I left it alone. Confirm which watch is still needed." }
+    }
+    writeAwaitArchive(agentRoot, name, current, updates)
+    saved = true
+  } finally {
+    // Restore without overwriting a replacement. If the name was taken, keep the claimed file and surface the error.
+    if (expected && !saved) {
+      fs.linkSync(claimed, source)
+      fs.unlinkSync(claimed)
+    }
   }
+  fs.unlinkSync(claimed)
 
+  const archivedContent = fs.readFileSync(awaitDoneFilePath(agentRoot, name), "utf-8")
+  const archived = parseAwaitFile(archivedContent, awaitDoneFilePath(agentRoot, name))
+  return { ok: true, file: archived }
+}
+
+function writeAwaitArchive(agentRoot: string, name: string, current: AwaitFile, updates: Record<string, unknown>): void {
   // merge frontmatter from the parsed file with updates
   const merged: Record<string, unknown> = {
     condition: current.condition,
@@ -491,12 +522,6 @@ function archiveAwait(agentRoot: string, name: string, updates: Record<string, u
   const rendered = renderAwaitFile(cappedMerged, capStructuredRecordString(current.body))
   fs.mkdirSync(awaitingDoneDir(agentRoot), { recursive: true })
   fs.writeFileSync(awaitDoneFilePath(agentRoot, name), rendered, "utf-8")
-  fs.unlinkSync(source)
-
-  // re-parse the archived file so callers see merged fields (e.g. resolution_observation)
-  const archivedContent = fs.readFileSync(awaitDoneFilePath(agentRoot, name), "utf-8")
-  const archived = parseAwaitFile(archivedContent, awaitDoneFilePath(agentRoot, name))
-  return { ok: true, file: archived }
 }
 
 function fulfillAwaitObligation(agentRoot: string, awaitFile: AwaitFile): void {
@@ -535,13 +560,16 @@ function selfAwaitRefusal(ctx: ToolContext, agentRoot: string, file: AwaitFile, 
   return JSON.stringify({ error: `I filed await "${file.name}" for myself. I can't close it or record a check here. ${next}`, code })
 }
 
-function correctAwait(name: string, observation: string, ctx: ToolContext | undefined, agentRoot: string): string {
+function correctAwait(name: string, observation: string, ctx: ToolContext | undefined, agentRoot: string): string | Promise<string> {
   const nameError = validateName(name)
   if (nameError) return JSON.stringify({ error: nameError, code: "invalid-await-name" })
   const peer = correctionPeer(ctx, agentRoot)
   if (!peer) return JSON.stringify({ error: "Only a direct chat with an active family peer can add a correction to my own await. Leave it for my own check.", code: "outside-request" })
   if (!observation?.trim()) return JSON.stringify({ error: "Put the facts to check in observation.", code: "missing-observation" })
+  return withAwaitDecision(agentRoot, name, () => appendCorrection(name, observation, peer, agentRoot))
+}
 
+function appendCorrection(name: string, observation: string, peer: string, agentRoot: string): string {
   // Check and append through the same handle. Never create a closed watch or write to a replacement with the same name.
   const filePath = awaitFilePath(agentRoot, name)
   let fd: number
@@ -687,7 +715,7 @@ export function cancelAwaitTool(name: string, reason: string | undefined, agentR
     const { session } = relationshipScopeFor(ctx, name)
     if (!session || existing.filed_for_friend_id !== session.friendId) {
       if (selfFiled(existing)) return selfAwaitRefusal(ctx, agentRoot, existing, "not-yours")
-      return JSON.stringify({ error: `await "${name}" was filed in someone else's conversation, so I can't cancel it here`, code: "not-yours" })
+      return JSON.stringify({ error: `await "${name}" was filed in someone else's conversation. I can't cancel or correct it here. Leave their watch unchanged.`, code: "not-yours" })
     }
   }
   if (existing.status !== "pending") {
