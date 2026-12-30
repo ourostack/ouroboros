@@ -497,6 +497,10 @@ const COMMANDS: &[Command] = &[
                 "Also have this one sense, such as imessage, try the service it stands for, and call no model",
             ),
             Flag::bool_opt(
+                "moved",
+                "After a move to this machine: try each thing the agent could do before (senses, models, tool servers, Mac-only readers, sign-ins), and list what works here, what doesn't and how to bring it, and what couldn't be tried. Calls the models and starts the tool servers",
+            ),
+            Flag::bool_opt(
                 "all",
                 "Check every agent in ~/.ouro-cli/fleet.json where it lives (this machine, or its own ouro-v2 doctor over ssh)",
             ),
@@ -529,10 +533,6 @@ const COMMANDS: &[Command] = &[
             Flag::str_req(
                 "provider",
                 "Provider name (e.g. anthropic, openai, github-copilot)",
-            ),
-            Flag::bool_opt(
-                "moved",
-                "After a move to this machine: try each thing the agent could do before (senses, models, tool servers, Mac-only readers, sign-ins), and list what works here, what doesn't and how to bring it, and what couldn't be tried. Calls the models and starts the tool servers",
             ),
             Flag::bool_opt(
                 "check",

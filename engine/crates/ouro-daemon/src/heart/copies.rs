@@ -202,6 +202,12 @@ struct Note {
     /// The machine that had this one's id before it, when its home folder was copied here.
     #[serde(default)]
     before: Option<Before>,
+    /// An earlier build's note, which didn't say, may have had tool servers `worked` lacks.
+    #[serde(default)]
+    older: bool,
+    /// So may one written with a key that has been replaced, with anything else.
+    #[serde(default)]
+    lost: bool,
 }
 
 /// A sign-in's end the agent was told of ([`peers::Ending`]).
@@ -221,6 +227,9 @@ struct Before {
     worked: BTreeMap<String, u64>,
     /// Its build didn't say which tool servers worked.
     older: bool,
+    /// What it said before its key was replaced can't be known.
+    #[serde(default)]
+    lost: bool,
 }
 
 impl From<&Note> for Before {
@@ -238,7 +247,8 @@ impl From<&Note> for Before {
             name: note.name.clone(),
             at_ms: note.at_ms,
             worked: note.worked.clone().unwrap_or_else(then),
-            older: note.worked.is_none(),
+            older: note.worked.is_none() || note.older,
+            lost: note.lost,
         }
     }
 }
@@ -305,6 +315,8 @@ pub struct Elsewhere {
     pub unreadable: usize,
     /// Those of `machines` whose build didn't say which tool servers worked.
     pub older: Vec<String>,
+    /// Those that lost their own record when the key for the notes was replaced.
+    pub lost: Vec<String>,
     /// Why no machine leaves notes ([`report`]).
     pub off: Option<String>,
 }
@@ -648,6 +660,10 @@ struct State {
     before: Option<Before>,
     /// What this machine's last note said worked has been taken over from it.
     recalled: bool,
+    /// For [`Note::older`].
+    older: bool,
+    /// For [`Note::lost`].
+    lost: bool,
 }
 
 /// Where the notes go.
@@ -1065,15 +1081,21 @@ impl Copies {
         }
         let working = here.working().into_iter();
         state.worked.extend(working.map(|key| (key, now)));
+        if let Some(servers) = &here.servers {
+            let known =
+                |(s, _): &(String, bool)| state.worked.contains_key(&Had::key(Kind::Server, s));
+            state.older &= !servers.iter().all(known);
+        }
         state.worked.clone()
     }
 
     /// Takes over what this machine's last note said worked, which a restart would forget. `fetched`
     /// says that the notes were just brought from the remote.
     fn recall_working(&self, fetched: bool) {
-        let (notes, _) = read_notes(&self.place).unwrap_or_default();
+        let (notes, unread) = read_notes(&self.place).unwrap_or_default();
         let own = notes.into_iter().find(|n| n.machine == self.place.machine);
         let mut state = lock(&self.state);
+        state.lost = unread.iter().any(|(m, _)| *m == self.place.machine);
         // Unless the remote was read, it may have a later note than the one here.
         state.recalled |= fetched || state.read_ms > 0;
         let Some(own) = own else {
@@ -1083,7 +1105,10 @@ impl Copies {
         if !own.host.is_empty() && own.host != self.place.host {
             return;
         }
-        for (key, at) in own.worked.into_iter().flatten() {
+        let last = Before::from(&own);
+        state.older = last.older;
+        state.lost = last.lost;
+        for (key, at) in last.worked {
             let kept = state.worked.entry(key).or_insert(at);
             *kept = at.max(*kept);
         }
@@ -1313,6 +1338,8 @@ impl Copies {
                 .collect(),
             worked: Some(worked),
             before: lock(&self.state).before.clone(),
+            older: lock(&self.state).older,
+            lost: lock(&self.state).lost,
         })
     }
 
@@ -2384,9 +2411,11 @@ pub fn had_elsewhere_at(place: &Place, now: u64) -> Elsewhere {
         }
     }
     let older = others.iter().filter(|(n, _)| n.older);
+    let lost = others.iter().filter(|(n, _)| n.lost);
     Elsewhere {
         had,
         older: older.map(|(n, _)| n.name.clone()).collect(),
+        lost: lost.map(|(n, _)| n.name.clone()).collect(),
         machines: others.iter().map(|(n, _)| n.name.clone()).collect(),
         unreadable: unread.len(),
         off: None,
