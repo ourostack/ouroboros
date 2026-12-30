@@ -547,15 +547,27 @@ fn failed_status_does_not_count_after_daemon_exits() {
     let desc = json!({"pid": child.id(), "addr": server.server_addr().to_string(),
         "token": "t", "agent": "slow-daemon-test", "started_at_ms": 1});
     std::fs::write(root.join("state/daemon.json"), desc.to_string()).unwrap();
+    let (exited, wait_for_exit) = std::sync::mpsc::channel();
     let daemon = std::thread::spawn(move || {
-        while let Some(request) = server.recv_timeout(Duration::from_millis(500)).unwrap() {
+        while let Some(request) = server.recv_timeout(Duration::from_secs(5)).unwrap() {
             match request.url() {
                 "/v1/health" => request
                     .respond(tiny_http::Response::from_string(r#"{"ok":true}"#))
                     .unwrap(),
-                "/v1/status" => request
-                    .respond(tiny_http::Response::from_string("{}").with_status_code(500))
-                    .unwrap(),
+                "/v1/status" => {
+                    request
+                        .respond(tiny_http::Response::from_string("{}").with_status_code(500))
+                        .unwrap();
+                    wait_for_exit.recv_timeout(Duration::from_secs(5)).unwrap();
+                    assert!(
+                        server
+                            .recv_timeout(Duration::from_millis(500))
+                            .unwrap()
+                            .is_none(),
+                        "the exited daemon was asked to count"
+                    );
+                    break;
+                }
                 other => panic!("unexpected request after exit: {other}"),
             }
         }
@@ -564,6 +576,7 @@ fn failed_status_does_not_count_after_daemon_exits() {
     let out = run_printing(&args, &mut Cursor::new(Vec::new()), None, |_| {
         child.kill().unwrap();
         child.wait().unwrap();
+        exited.send(()).unwrap();
     });
     assert_eq!(out.exit, ouro_cli::EXIT_ERROR);
     daemon.join().unwrap();
