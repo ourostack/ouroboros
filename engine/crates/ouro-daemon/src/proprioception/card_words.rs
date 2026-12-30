@@ -27,7 +27,10 @@ impl CardDesks {
         // An archived card's path has a folder that its id leaves out.
         let text = text.replace('\\', "/").to_lowercase();
         let text = text.replace("/_archive/", "/");
-        let found_at = |id: &String| places(&text, id).into_iter().map(|at| (at, id.clone()));
+        let found_at = |id: &String| -> Vec<(Range<usize>, String)> {
+            let all = places(&text, id).into_iter();
+            all.map(|at| (at, id.clone())).collect()
+        };
         let mut found: Vec<_> = read.into_iter().flat_map(found_at).collect();
         // Most text names no card, so only the tracks it mentions are listed.
         if text.contains('/') {
@@ -41,10 +44,8 @@ impl CardDesks {
                         for dir in [track_dir.join("_archive"), track_dir] {
                             for slug in folders(&dir) {
                                 let id = format!("{track}/{slug}");
-                                let mut places = found_at(&id).peekable();
-                                if places.peek().is_some()
-                                    && dir.join(slug).join("task.md").exists()
-                                {
+                                let places = found_at(&id);
+                                if !places.is_empty() && dir.join(slug).join("task.md").exists() {
                                     found.extend(places);
                                 }
                             }
