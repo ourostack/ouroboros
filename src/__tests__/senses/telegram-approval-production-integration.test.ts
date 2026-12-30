@@ -20,7 +20,7 @@ import { createProductionTelegramRelationshipComposition, createTelegramSenseApp
 import { telegramApprovalEvidenceMac } from "../../senses/telegram-evidence"
 import { createTelegramApprovalRuntime as createNativeTelegramApprovalRuntime } from "../../senses/telegram-approval-runtime"
 import { approvalRelayToken } from "../../a2a/approval-relay"
-import { FileApprovalTokenStore } from "../../heart/approval-files"
+import { FileApprovalCheckpointStore, FileApprovalTokenStore } from "../../heart/approval-files"
 import { digestApprovalToolDefinition } from "../../heart/tool-approval"
 import { createMinimaxProviderRuntime } from "../../heart/providers/minimax"
 import { TelegramApiError, type TelegramBotApi, type TelegramUpdate } from "../../senses/telegram-client"
@@ -402,7 +402,9 @@ describe("production-composed Telegram approval lifecycle", { timeout: 20_000 },
     })
     const store = openApprovalStore({ databasePath: path.join(agentRoot, "state", "approvals", "approvals.sqlite") })
     try {
-      const suspension = await runtime.coordinator(owner).propose(proposalRequest(owner.requestContext))
+      const heldCalls = { messages: 1, answerOwed: true }
+      const suspension = await runtime.coordinator(owner).propose({ ...proposalRequest(owner.requestContext), heldCalls })
+      expect(new FileApprovalCheckpointStore(path.join(agentRoot, "state", "approvals", "checkpoints.json")).read(suspension.approvalId)).toMatchObject({ heldCalls })
       const bound = pending(agentRoot)[0]!
       await expect(runtime.transport.handleUpdate(callback(String(bound.approveCallbackData)))).resolves.toMatchObject({ accepted: false })
       expect(store.read(suspension.approvalId)).toMatchObject({ state: "drifted", attemptedAt: null })

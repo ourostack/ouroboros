@@ -2305,7 +2305,7 @@ async function runCountedTurn(
   let spokeAfterWork = false
   let heldAnswerRetries = 0
   // A draft from before a held call was dealt with may be untrue by the time another answer comes, so it never replaces one.
-  let callsWereHeld = false
+  let callsWereHeld = options?.pausedHeldCalls !== undefined
   let noteEchoAsked = false
   const dropDraftFromBeforeHold = (): void => { if (callsWereHeld) lastRealDraft = null }
   /** With no draft left to send instead, a reply that talks about the runtime's note goes back once. An honest one can be sent again. */
@@ -2894,7 +2894,11 @@ async function runCountedTurn(
       if (printedCall) {
         streamCallbackBuffer?.discard();
         callbacks.onClearText?.();
-        if (noToolCallRetries >= NO_TOOL_CALL_MAX_RETRIES) throw new Error("the model kept writing its tool calls out as text instead of making them")
+        if (noToolCallRetries >= NO_TOOL_CALL_MAX_RETRIES) {
+          if (!heldAnswerWentBack) throw new Error("the model kept writing its tool calls out as text instead of making them")
+          endWithoutHeldAnswer();
+          continue;
+        }
         noToolCallRetries++;
         // A provider refuses an assistant message with nothing in it.
         if (!msg.content && !msg.tool_calls) msg.content = "(nothing was sent)";
