@@ -44,14 +44,14 @@ impl Progress {
     }
 
     pub(crate) fn answered(&self, now_ms: u64) {
-        self.answered_ms.store(now_ms, Ordering::Relaxed);
+        self.answered_ms.store(now_ms, Ordering::Release);
         self.moved();
     }
 
     /// The scheduler went round, or got through a step of a round. Only its own thread may say so,
     /// or another that still moves would hide that it is stuck.
     pub(crate) fn ticked(&self, now_ms: u64) {
-        self.ticked_ms.store(now_ms, Ordering::Relaxed);
+        self.ticked_ms.store(now_ms, Ordering::Release);
     }
 
     /// How long ago the scheduler last went round, for `/v1/health`; `None` when none runs here.
@@ -60,19 +60,20 @@ impl Progress {
         (at > 0).then(|| now_ms.saturating_sub(at))
     }
 
-    /// Writes it whole or not at all, so a reader never finds half of it.
+    /// Writes it whole or not at all, so a reader never finds half of it. `now_ms` is read last:
+    /// an answer later than the writing would look like a clock set back, which stops the daemon.
     pub(crate) fn write(
         &self,
         bundle: &Path,
         started_at_ms: u64,
-        now_ms: u64,
+        now_ms: impl FnOnce() -> u64,
     ) -> std::io::Result<()> {
         let now = Written {
             started_at_ms,
             moves: self.moves.load(Ordering::Relaxed),
-            answered_ms: self.answered_ms.load(Ordering::Relaxed),
-            ticked_ms: self.ticked_ms.load(Ordering::Relaxed),
-            written_ms: now_ms,
+            answered_ms: self.answered_ms.load(Ordering::Acquire),
+            ticked_ms: self.ticked_ms.load(Ordering::Acquire),
+            written_ms: now_ms(),
         };
         let (path, new) = (bundle.join(FILE), bundle.join("state/progress.json.new"));
         std::fs::write(&new, serde_json::to_vec(&now)?)?;
@@ -98,7 +99,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let progress = Progress::default();
         assert!(
-            progress.write(dir.path(), 7, 50).is_err(),
+            progress.write(dir.path(), 7, || 50).is_err(),
             "no state folder"
         );
         std::fs::create_dir(dir.path().join("state")).unwrap();
@@ -108,7 +109,13 @@ mod tests {
         progress.answered(30);
         progress.ticked(40);
         assert_eq!(progress.ticked_ms_ago(50), Some(10));
-        progress.write(dir.path(), 7, 50).unwrap();
+        // An answer and a step that come once the time is read wait for the next writing.
+        let late = || {
+            progress.answered(51);
+            progress.ticked(52);
+            50
+        };
+        progress.write(dir.path(), 7, late).unwrap();
         let written = Written {
             started_at_ms: 7,
             moves: 2,
