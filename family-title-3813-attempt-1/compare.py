@@ -39,7 +39,7 @@ def call(**args):
 def main():
     version = subprocess.run([BIN / "ouro-v2", "--version"], check=True, capture_output=True, text=True).stdout.strip()
     print("VERSION", version, flush=True)
-    home = OUT / "synthetic-home"
+    home = pathlib.Path("/tmp/family-title-3813-attempt-1")
     home.mkdir(exist_ok=True)
     agent = Agent(name="synthetic-kiln", senses=False, home=home)
     try:
