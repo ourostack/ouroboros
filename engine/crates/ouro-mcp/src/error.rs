@@ -16,7 +16,8 @@ pub enum McpError {
     Timeout { method: String },
     #[error("request cancelled")]
     Cancelled,
-    /// The server forgot our session (HTTP 404); the client re-initializes and retries once.
+    /// The server forgot our session (HTTP 404); the client re-initializes and retries once, except a
+    /// tool call: that did not run, and its caller checks the new session's tool list first.
     #[error("server session expired")]
     SessionExpired,
     #[error("unauthorized")]

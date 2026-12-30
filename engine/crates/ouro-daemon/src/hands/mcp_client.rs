@@ -347,6 +347,11 @@ struct ServerSlot {
     /// Tools from the server's last good connection. They stay listed while it is down: calling
     /// one is what restarts it, and the model's tool list doesn't change under it.
     tools: Vec<Tool>,
+    /// The connection's [`Client::tools_generation`] that `tools` is current for.
+    tools_generation: u64,
+    /// The last generation the model's tool list tried to read, so a server that can't answer
+    /// holds up one step per change, not every step.
+    tools_tried: u64,
     /// Restarts since the daemon started, failed ones included.
     restarts: u32,
     /// When the restarts inside the policy window happened, oldest first.
@@ -375,6 +380,8 @@ impl ServerSlot {
             entry,
             state: ServerState::Pending,
             tools: Vec::new(),
+            tools_generation: 0,
+            tools_tried: 0,
             restarts: 0,
             recent_restarts: VecDeque::new(),
             last_error: None,
@@ -423,6 +430,18 @@ impl ServerSlot {
             .iter()
             .rfind(|t| t.name == tool)
             .map(|t| ToolContract::of(t, self.entry.require_approval))
+    }
+
+    /// Whether `client` is the connection it has now.
+    fn is_on(&self, client: &Arc<Client>) -> bool {
+        matches!(&self.state, ServerState::Connected { client: now, .. } if Arc::ptr_eq(now, client))
+    }
+
+    /// Keeps `tools`, current for the connection's `generation`.
+    fn list(&mut self, tools: Vec<Tool>, generation: u64) {
+        self.tools = tools;
+        self.tools_generation = generation;
+        self.tools_tried = generation;
     }
 
     /// Spends one restart.
@@ -1689,6 +1708,7 @@ struct Connection {
     client: Arc<Client>,
     stdio: Option<Arc<StdioTransport>>,
     tools: Vec<Tool>,
+    tools_generation: u64,
 }
 
 /// Startup diagnostics never quote the command, server response, or child stderr: a crashed
@@ -1865,6 +1885,7 @@ fn open_connection(
     let client = Client::connect(transport, handler, options)
         .map_err(|e| start_failure("initialize", &e, stdio.as_deref()))?;
     startup.check()?;
+    let tools_generation = client.tools_generation();
     let tools = client
         .tools()
         .map_err(|e| start_failure("tools/list", &e, stdio.as_deref()))?;
@@ -1879,6 +1900,7 @@ fn open_connection(
         client: Arc::new(client),
         stdio,
         tools,
+        tools_generation,
     })
 }
 
@@ -2027,11 +2049,22 @@ struct Lost<'a> {
 /// A connection to call on. `restarted_because` is set when getting it took a restart, and
 /// says why the server had been down. `contract` is what the connection's tool list says
 /// about the tool being called, read with the connection, or `None` when the list leaves the
-/// tool out.
+/// tool out. `unread` says why the server's changed list couldn't be read.
 struct Live {
     client: Arc<Client>,
     restarted_because: Option<String>,
     contract: Option<ToolContract>,
+    unread: Option<String>,
+}
+
+impl Live {
+    /// [`recheck`] against this connection's list, which must be one Ouro could read.
+    fn recheck(&self, args: &Value, cleared: bool) -> Result<ToolContract, Breach> {
+        match &self.unread {
+            Some(why) => Err(Breach::Unread(why.clone())),
+            None => recheck(self.contract.clone(), args, cleared),
+        }
+    }
 }
 
 /// No connection: why the server is down, and what Ouro did about it.
@@ -2049,6 +2082,9 @@ enum Breach {
     NeedsApproval,
     /// The arguments don't fit the tool's input schema there.
     Arguments(Vec<String>),
+    /// The server's tools changed and the new list couldn't be read, so what the call needs now
+    /// is unknown.
+    Unread(String),
 }
 
 impl Breach {
@@ -2064,6 +2100,9 @@ impl Breach {
                     "{server} changed what {tool} takes: {}",
                     problems.join("; ")
                 )
+            }
+            Breach::Unread(why) => {
+                format!("{server} changed its tools and Ouro couldn't read the new list: {why}")
             }
         }
     }
@@ -2091,8 +2130,8 @@ fn recheck(
 }
 
 /// The reply to a call Ouro did not send, because the server it would go to came back listing
-/// its tool differently. `restarted_because` says why the server was down when this call
-/// restarted it; `None` when an earlier call did.
+/// its tool differently, or changed its tools while it ran. `restarted_because` says why the server
+/// was down when this call restarted it.
 fn not_sent(
     call: &str,
     server: &str,
@@ -2105,7 +2144,7 @@ fn not_sent(
             "Ouro {} the server for this call because it was down: {why}.",
             revival.done
         ),
-        None => format!("Its tools changed when Ouro {} it.", revival.done),
+        None => "Its tools changed after this call was planned.".to_string(),
     };
     let next = match breach {
         Breach::Gone => "Your tool list shows what the server offers now.".to_string(),
@@ -2113,6 +2152,7 @@ fn not_sent(
         Breach::Arguments(_) => {
             format!("Call `{call}` again with arguments that fit its new input schema.")
         }
+        Breach::Unread(_) => format!("Call `{call}` again to have Ouro try the list again."),
     };
     format!(
         "`{call}` did not run, because {}. {restart} {next}",
@@ -2131,6 +2171,7 @@ fn not_run_again(head: &str, call: &str, revival: Revival, breach: &Breach) -> S
         Breach::Arguments(_) => {
             "Check whether it took effect before you call it again with arguments that fit its new input schema."
         }
+        Breach::Unread(_) => "Check whether it took effect before you call it again.",
     };
     format!(
         "{head} Ouro {} it and it is running again, but did not run the call again, because {}. {next}",
@@ -2319,7 +2360,7 @@ impl McpClientTools {
                 slot.boot_failures = 0;
                 slot.boot_retry_at = None;
                 slot.stderr_file = self.keep_stderr(&slot.entry.name, None);
-                slot.tools = conn.tools;
+                slot.list(conn.tools, conn.tools_generation);
                 slot.state = ServerState::Connected {
                     client: conn.client,
                     stdio: conn.stdio,
@@ -2507,6 +2548,7 @@ impl McpClientTools {
                                 client: live,
                                 restarted_because: None,
                                 contract: slot.contract(tool),
+                                unread: None,
                             });
                         }
                         gone => {
@@ -2595,7 +2637,7 @@ impl McpClientTools {
                 let Some(slot) = inner.slots.get_mut(idx) else {
                     return Err(shut_down());
                 };
-                slot.tools = conn.tools;
+                slot.list(conn.tools, conn.tools_generation);
                 slot.state = ServerState::Connected {
                     client: Arc::clone(&conn.client),
                     stdio: conn.stdio,
@@ -2608,6 +2650,7 @@ impl McpClientTools {
                     client: conn.client,
                     restarted_because: Some(down),
                     contract,
+                    unread: None,
                 })
             }
             Err(failure) => {
@@ -3024,9 +3067,87 @@ impl McpClientTools {
     }
 }
 
+impl McpClientTools {
+    /// [`Self::live_client`], under the tool list its server has now: one that announced a change
+    /// or started a new session is asked for its list again first.
+    fn live_now(&self, idx: usize, tool: &str, lost: Option<Lost<'_>>) -> Result<Live, NotLive> {
+        let mut live = self.live_client(idx, tool, lost)?;
+        if let Err(e) = self.refresh_tools(idx, &live.client) {
+            if let Some(reason) = lost_connection(&live.client, &e) {
+                // It stopped before it could say; starting it again reads its list.
+                let lost = Lost {
+                    client: &live.client,
+                    reason,
+                };
+                return self.live_client(idx, tool, Some(lost));
+            }
+            live.unread = Some(e.to_string());
+            return Ok(live);
+        }
+        if let Some(slot) = self.lock_inner().slots.get(idx)
+            && slot.is_on(&live.client)
+        {
+            live.contract = slot.contract(tool);
+        }
+        Ok(live)
+    }
+
+    /// Reads server `idx`'s tool list again if it changed since Ouro last read it. `client` is the
+    /// connection to read it on; once another one has replaced it there is nothing to read.
+    fn refresh_tools(&self, idx: usize, client: &Arc<Client>) -> Result<(), McpError> {
+        // Reading can itself find that the session ended, and a list can change while it is read:
+        // either takes another look.
+        for _ in 0..4 {
+            let generation = client.tools_generation();
+            let current = |inner: &InnerState| {
+                (inner.slots.get(idx))
+                    .is_none_or(|slot| !slot.is_on(client) || slot.tools_generation >= generation)
+            };
+            if current(&self.lock_inner()) {
+                return Ok(());
+            }
+            let tools = client.tools()?;
+            let mut inner = self.lock_inner();
+            if !current(&inner) {
+                inner.slots[idx].list(tools, generation);
+                inner.rebuild_routes();
+            }
+        }
+        Err(McpError::Protocol(
+            "it kept changing while Ouro read it".into(),
+        ))
+    }
+
+    /// Reads the changed tool lists of running servers for the model. One that can't be read stays
+    /// as it was: a call is checked again before it is sent.
+    fn refresh_listed(&self) {
+        let changed: Vec<_> = {
+            let mut inner = self.lock_inner();
+            let slots = inner.slots.iter_mut().enumerate();
+            slots
+                .filter_map(|(idx, slot)| {
+                    let ServerState::Connected { client, .. } = &slot.state else {
+                        return None;
+                    };
+                    let generation = client.tools_generation();
+                    if slot.tools_tried >= generation || client.gone().is_some() {
+                        return None;
+                    }
+                    slot.tools_tried = generation;
+                    Some((idx, Arc::clone(client)))
+                })
+                .collect()
+        };
+        for (idx, client) in changed {
+            let _ = self.refresh_tools(idx, &client);
+        }
+    }
+}
+
 impl ToolExecutor for McpClientTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.ensure_connected();
+        self.refresh_listed();
         let guard = self.lock_inner();
         let mut out = Vec::new();
         // Two tools can share an exposed name (`a.b` and `a_b`). A call reaches the last listed, as
@@ -3123,41 +3244,54 @@ impl McpClientTools {
         let planned = route.contract;
         let cleared = ctx.approved || cancel.is_granted();
 
-        let first = match self.live_client(route.server_idx, &planned.name, None) {
-            Ok(live) => live,
-            Err(not) => {
-                return self.failure(&format!(
-                    "`{}` did not run because the `{server}` MCP server is down: {}. {}",
-                    call.name, not.down, not.outcome
-                ));
+        let mut renewed = false;
+        let mut restarted_because = None;
+        let (first, contract, answer) = loop {
+            let live = match self.live_now(route.server_idx, &planned.name, None) {
+                Ok(live) => live,
+                Err(not) => {
+                    return self.failure(&format!(
+                        "`{}` did not run because the `{server}` MCP server is down: {}. {}",
+                        call.name, not.down, not.outcome
+                    ));
+                }
+            };
+            restarted_because = live.restarted_because.clone().or(restarted_because);
+            // A server that came back or changed its tools since the call was planned may list the
+            // tool differently, or not at all: the call is sent only under what it lists now.
+            let contract = match live.recheck(&args, cleared) {
+                Ok(contract) => contract,
+                Err(breach) => {
+                    return self.failure(&not_sent(
+                        &call.name,
+                        &server,
+                        revival,
+                        restarted_because.as_deref(),
+                        &breach,
+                    ));
+                }
+            };
+            if let Some(why) = contract.below_family(&call.name, &args, ctx.trust) {
+                return self.failure(&why);
             }
-        };
-        // A server that came back since the call was planned may list the tool differently,
-        // or not at all: the call is sent only under what this connection lists.
-        let contract = match recheck(first.contract, &args, cleared) {
-            Ok(contract) => contract,
-            Err(breach) => {
-                return self.failure(&not_sent(
-                    &call.name,
-                    &server,
-                    revival,
-                    first.restarted_because.as_deref(),
-                    &breach,
-                ));
+            let answer = live.client.call_tool_keyed(
+                &contract.name,
+                args.clone(),
+                ctx.action_key.as_deref(),
+                Some(cancel),
+                limit,
+            );
+            // The server had ended the session, so the call did not run. It is sent once more on the
+            // new session, which may list other tools.
+            if matches!(answer, Err(McpError::SessionExpired)) && !renewed {
+                renewed = true;
+                continue;
             }
+            break (live, contract, answer);
         };
-        if let Some(why) = contract.below_family(&call.name, &args, ctx.trust) {
-            return self.failure(&why);
-        }
-        let lost = match first.client.call_tool_keyed(
-            &contract.name,
-            args.clone(),
-            ctx.action_key.as_deref(),
-            Some(cancel),
-            limit,
-        ) {
+        let lost = match answer {
             Ok(result) => {
-                let note = first.restarted_because.map(|why| {
+                let note = restarted_because.map(|why| {
                     format!(
                         "[Ouro {} the `{server}` MCP server for this call because it was down: {why}. {}]",
                         revival.done, revival.lost
@@ -3186,13 +3320,19 @@ impl McpClientTools {
                         call.name
                     ));
                 }
+                None if matches!(e, McpError::SessionExpired) => {
+                    return self.failure(&format!(
+                        "`{}` did not run: the `{server}` MCP server ended its session twice in a row. Call it again to try a new one.",
+                        call.name
+                    ));
+                }
                 None => return self.failure(&format!("MCP call failed: {e}")),
             },
         };
 
         // The server stopped while the call was running, so whether the call took effect is
         // unknown: it runs again only when the tool says repeating it is safe.
-        let second = self.live_client(
+        let second = self.live_now(
             route.server_idx,
             &contract.name,
             Some(Lost {
@@ -3220,14 +3360,14 @@ impl McpClientTools {
         }
         // Repeating is safe only if the server still says so as it lists the tool now, and the
         // call still fits what it lists.
-        let again = match second.contract {
+        let again = match &second.contract {
             Some(listed) if !listed.repeatable => {
                 return self.failure(&format!(
                     "{head} Ouro {} it and it is running again, but did not run the call again, because it no longer marks `{}` read-only or idempotent. Check whether it took effect before you call it again.",
                     revival.done, call.name
                 ));
             }
-            listed => match recheck(listed, &args, cleared) {
+            _ => match second.recheck(&args, cleared) {
                 Ok(again) => again,
                 Err(breach) => {
                     return self.failure(&not_run_again(&head, &call.name, revival, &breach));
@@ -4119,11 +4259,11 @@ mod tests {
                 None,
                 &Breach::NeedsApproval
             ),
-            "`mcp__mock__do_thing` did not run, because the `mock` MCP server now marks it destructive, so calling it needs approval. Its tools changed when Ouro reconnected to it. Call `mcp__mock__do_thing` again to ask for approval."
+            "`mcp__mock__do_thing` did not run, because the `mock` MCP server now marks it destructive, so calling it needs approval. Its tools changed after this call was planned. Call `mcp__mock__do_thing` again to ask for approval."
         );
         assert_eq!(
             not_sent("mcp__mock__read_item", "mock", restart, None, &arguments),
-            "`mcp__mock__read_item` did not run, because the `mock` MCP server changed what it takes: $.version: missing required field; $.id: expected a string, got an integer. Its tools changed when Ouro restarted it. Call `mcp__mock__read_item` again with arguments that fit its new input schema."
+            "`mcp__mock__read_item` did not run, because the `mock` MCP server changed what it takes: $.version: missing required field; $.id: expected a string, got an integer. Its tools changed after this call was planned. Call `mcp__mock__read_item` again with arguments that fit its new input schema."
         );
 
         let head = "`mcp__mock__x` may not have finished, because the `mock` MCP server stopped during the call: the connection closed.";

@@ -268,6 +268,12 @@ impl Client {
         c.stale || !c.loaded
     }
 
+    /// Counts the server's tool list: it goes up when the server announces a change or starts a new
+    /// session. A list fetched after reading this is current for as long as this stays the same.
+    pub fn tools_generation(&self) -> u64 {
+        lock(&self.inner.tools).generation
+    }
+
     pub fn call_tool(&self, name: &str, arguments: Value) -> Result<ToolResult> {
         self.call_tool_keyed(name, arguments, None, None, None)
     }
@@ -297,7 +303,13 @@ impl Client {
         if let Some(key) = key {
             params["_meta"] = json!({"bot.ouroboros/idempotency-key": key});
         }
-        decode(self.inner.request("tools/call", params, cancel, limit)?)
+        let answer = self
+            .inner
+            .request_once("tools/call", &params, cancel, limit);
+        if matches!(answer, Err(McpError::SessionExpired)) {
+            self.inner.renew_session()?;
+        }
+        decode(answer?)
     }
 
     pub fn list_resources(&self) -> Result<Vec<Resource>> {
@@ -579,18 +591,24 @@ impl Inner {
     ) -> Result<Value> {
         match self.request_once(method, &params, cancel, limit) {
             Err(McpError::SessionExpired) => {
-                {
-                    let _guard = lock(&self.reinit);
-                    self.transport.reset_session();
-                    self.handshake()?;
-                }
-                for kind in [ListKind::Tools, ListKind::Resources, ListKind::Prompts] {
-                    self.mark_stale(kind);
-                }
+                self.renew_session()?;
                 self.request_once(method, &params, cancel, limit)
             }
             other => other,
         }
+    }
+
+    /// Opens a new session in place of one the server forgot. The new one may list other tools.
+    fn renew_session(self: &Arc<Self>) -> Result<()> {
+        {
+            let _guard = lock(&self.reinit);
+            self.transport.reset_session();
+            self.handshake()?;
+        }
+        for kind in [ListKind::Tools, ListKind::Resources, ListKind::Prompts] {
+            self.mark_stale(kind);
+        }
+        Ok(())
     }
 
     fn request_once(
