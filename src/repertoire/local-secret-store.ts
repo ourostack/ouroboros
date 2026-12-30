@@ -161,14 +161,14 @@ function keychainClosed(deps: LocalSecretDeps): Ran | null {
 }
 
 function security(deps: LocalSecretDeps, args: string[], haveCopy: boolean, input?: string): Ran {
-  // The password dialog belongs to macOS. On macOS 26 ending the command that raised it, by any signal, left it on screen,
+  // The password dialog belongs to macOS. On macOS 26 ending the command that raised it (KILL, TERM, INT or HUP) left it on screen,
   // and so did `killall SecurityAgent` without root. So it is raised only when the caller has no copy, and once.
   const closed = haveCopy || keychainRefused ? keychainClosed(deps) : null
   if (closed) return closed
   const ran = run(deps, "security", args, input, haveCopy || keychainRefused ? KEYCHAIN_SHORT_WAIT_MS : KEYCHAIN_WAIT_MS)
-  // Only success shows it is open: a locked keychain still says that an item isn't there.
   const canceled = ran.status === SECURITY_CANCELED
   if (ran.timedOut || canceled) keychainRefused = true
+  // Only success shows it is open: a locked keychain still says that an item isn't there.
   else if (ran.status === 0) keychainRefused = false
   return canceled ? { ...ran, detail: CANCELED } : ran
 }
