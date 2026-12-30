@@ -1340,7 +1340,7 @@ impl BackgroundScheduler {
             ),
         };
         if relay == ReminderRelay::Waiting {
-            arc.record_habit_receipt(&receipt)?;
+            arc.record_scheduled_receipt(&run, &receipt)?;
             return Ok(true);
         }
         let delivered = relay == ReminderRelay::Delivered;

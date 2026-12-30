@@ -1419,13 +1419,22 @@ impl DaemonTools {
                             format!("could not save the iMessage turn before sending: {e}")
                         })?;
                 }
-                let (message_id, replayed) = host.send_proactive_with_receipt(
+                let sender_chat = (sense == "a2a").then(|| {
+                    if made_here {
+                        ctx.session_id.as_str()
+                    } else {
+                        crate::heart::copies::abroad_origin(&ctx.session_id)
+                            .unwrap_or(&ctx.session_id)
+                    }
+                });
+                let (message_id, replayed) = host.send_proactive_with_receipt_in_chat(
                     sense,
                     conversation_id,
                     to.in_reply_to,
                     goes,
                     &attachments,
                     &idempotency_key,
+                    sender_chat,
                 )?;
                 Ok(Sent {
                     said: sent_text(
@@ -1515,16 +1524,8 @@ impl DaemonTools {
             .as_deref()
             .or_else(|| host.as_ref().map(Host::store))
             .ok_or_else(invalid)?;
-        let local = match delegated {
-            None => Host::a2a_sent_receipt(store, id),
-            Some(owner)
-                if session == owner
-                    && store.flag(&crate::heart::copies::a2a_forwarded_flag(key))? =>
-            {
-                Host::a2a_sent_receipt(store, id)
-            }
-            Some(_) => Err(A2aSentStatusError::MissingReceipt),
-        };
+        let legacy_sender = delegated.is_none().then_some(original_session);
+        let local = Host::a2a_sent_receipt(store, id, session, legacy_sender);
         let status = match local {
             Ok(params) => host
                 .ok_or_else(|| {
@@ -2376,8 +2377,7 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Read, false)
-            .refusing_guests(),
+            .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "voice_call",
                 "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",

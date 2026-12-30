@@ -510,7 +510,7 @@ fn a_guest_child_spawned_without_allowed_tools_gets_the_guests_read_only_tools()
     read_only.dedup();
     assert!(read_only.iter().any(|name| name == "sense_status"));
     assert!(!read_only.iter().any(|name| name == "desk_record_write"));
-    assert!(!read_only.iter().any(|name| name == "sent_message_status"));
+    assert!(read_only.iter().any(|name| name == "sent_message_status"));
 
     let spawned = call(
         &daemon,

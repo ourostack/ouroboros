@@ -1411,8 +1411,14 @@ impl ArcStore {
             }
             if let Some(receipt) = handed {
                 let key = &receipt.id;
-                let body = serde_json::to_value(receipt)?;
+                let mut body = serde_json::to_value(receipt)?;
+                if let Some(due) = task.next_run_ms {
+                    body["scheduled_key"] = Value::String(format!("scheduled:{}:{due}", task.id));
+                }
                 if let Some(old) = tx.get_record(KIND_HABIT_RECEIPTS, key)? {
+                    if let Some(scheduled_key) = old.body.get("scheduled_key") {
+                        body["scheduled_key"] = scheduled_key.clone();
+                    }
                     tx.cas_update(KIND_HABIT_RECEIPTS, key, old.generation, &body)?;
                 } else {
                     tx.put_record(KIND_HABIT_RECEIPTS, key, &body)?;

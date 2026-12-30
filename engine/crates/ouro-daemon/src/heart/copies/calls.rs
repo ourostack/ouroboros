@@ -293,10 +293,6 @@ pub(crate) fn abroad_origin(session: &str) -> Option<&str> {
     session.strip_suffix(ABROAD)
 }
 
-pub(crate) fn a2a_forwarded_flag(key: &str) -> String {
-    format!("a2a-forwarded:{key}")
-}
-
 /// The same whichever machine asks, even after a different one takes over the turn.
 fn call_id(session: &str, key: &str) -> String {
     let id = Sha256::digest(format!("{session}\n{key}"));

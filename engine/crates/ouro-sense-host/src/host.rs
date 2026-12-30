@@ -5971,7 +5971,15 @@ impl Host {
     /// Tells the runner that a turn's own words reached their chat. Goes by what the journal keeps
     /// of the message they answer, since a receipt can come after a restart.
     fn answer_arrived(&self, sense_id: &str, params: &OutboundParams, receipt: &Value) {
-        if hosts_words(&params.text) {
+        if hosts_words(&params.text)
+            || (params.transport == "a2a"
+                && matches!(
+                    receipt["external_message_id"]
+                        .as_str()
+                        .and_then(A2aSubmission::from_receipt),
+                    Some((A2aSubmission::Relay, _))
+                ))
+        {
             return;
         }
         let Some((turn, answered)) = answered_by(&params.idempotency_key) else {
@@ -6203,6 +6211,30 @@ impl Host {
         attachments: &[OutboundMedia],
         idempotency_key: &str,
     ) -> Result<(String, bool), String> {
+        self.send_proactive_with_receipt_in_chat(
+            sense_id,
+            conversation_id,
+            in_reply_to,
+            text,
+            attachments,
+            idempotency_key,
+            None,
+        )
+    }
+
+    /// Like the unprompted send, but binds A2A status to its originating chat in the same journal
+    /// transaction as the first send attempt. The sense never receives this local authorization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_proactive_with_receipt_in_chat(
+        &self,
+        sense_id: &str,
+        conversation_id: &str,
+        in_reply_to: Option<&str>,
+        text: &str,
+        attachments: &[OutboundMedia],
+        idempotency_key: &str,
+        sender_chat: Option<&str>,
+    ) -> Result<(String, bool), String> {
         if sense_id.trim().is_empty() {
             return Err("sense_id must not be empty".into());
         }
@@ -6221,9 +6253,10 @@ impl Host {
         let kept = self
             .inner
             .store
-            .get_side_effect_and_payload(idempotency_key);
-        let kept = kept.ok().and_then(|(_, sent)| sent);
-        let conversation_id = match kept {
+            .get_side_effect_and_payload(idempotency_key)
+            .map_err(|e| format!("could not read outbound journal: {e}"))?
+            .1;
+        let conversation_id = match &kept {
             Some(sent) if sent.payload["conversation_id"] == conversation_id => {
                 conversation_id.into()
             }
@@ -6255,7 +6288,11 @@ impl Host {
                 .map(OutboundMedia::attachment_ref)
                 .collect(),
         };
-        self.send_unprompted(&link, &params)
+        let sender_chat = match kept.as_ref() {
+            Some(sent) => sent.payload["a2a_sender_chat"].as_str(),
+            None => sender_chat.filter(|_| params.transport == "a2a"),
+        };
+        self.send_unprompted(&link, &params, sender_chat)
     }
 
     /// The message id of the same text delivered to the same chat, answering the same message
@@ -6479,6 +6516,7 @@ impl Host {
         &self,
         link: &SenseLink,
         params: &OutboundParams,
+        sender_chat: Option<&str>,
     ) -> Result<(String, bool), String> {
         let sense_id = link.sense_id.as_str();
         let idempotency_key = params.idempotency_key.as_str();
@@ -6488,7 +6526,10 @@ impl Host {
             .config
             .binding(sense_id)
             .is_some_and(|b| b.idempotent_outbound);
-        let payload = serde_json::to_value(params).unwrap_or(Value::Null);
+        let mut payload = serde_json::to_value(params).map_err(|e| e.to_string())?;
+        if let Some(chat) = sender_chat {
+            payload["a2a_sender_chat"] = json!(chat);
+        }
         let digest = digest_of(&payload);
         let store = &self.inner.store;
         let imessage = sense_id == "imessage" && params.transport == "imessage";
@@ -7671,6 +7712,8 @@ impl Host {
     pub fn a2a_sent_receipt(
         store: &ArcStore,
         id: &str,
+        caller: &str,
+        legacy_sender: Option<&str>,
     ) -> Result<OutboundParams, A2aSentStatusError> {
         use A2aSentStatusError::MissingReceipt;
         let (_, key) = A2aSubmission::from_receipt(id).ok_or(MissingReceipt)?;
@@ -7685,7 +7728,11 @@ impl Host {
         {
             return Err(MissingReceipt);
         }
-        let params: OutboundParams = serde_json::from_value(payload.ok_or(MissingReceipt)?.payload)
+        let payload = payload.ok_or(MissingReceipt)?.payload;
+        if payload["a2a_sender_chat"].as_str().or(legacy_sender) != Some(caller) {
+            return Err(MissingReceipt);
+        }
+        let params: OutboundParams = serde_json::from_value(payload)
             .map_err(|_| A2aSentStatusError::Unavailable("The saved A2A receipt is unreadable. Check the sending daemon with `ouro-v2 doctor`.".into()))?;
         if params.transport != "a2a" || params.idempotency_key != key {
             return Err(MissingReceipt);

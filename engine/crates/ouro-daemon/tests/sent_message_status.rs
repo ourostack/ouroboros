@@ -518,9 +518,19 @@ fn sent_message_status_uses_the_tool_receipt_and_distinguishes_running_completed
 
 #[test]
 fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_receipts() {
-    struct Sending(Value);
+    struct Sending {
+        input: Value,
+        expect_status_tool: bool,
+    }
     impl ModelExecutor for Sending {
         fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            if self.expect_status_tool {
+                assert!(
+                    req.tools
+                        .iter()
+                        .any(|tool| tool.name == "sent_message_status")
+                );
+            }
             let result =
                 req.messages
                     .iter()
@@ -549,7 +559,7 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
                     ModelEvent::Block(ContentBlock::tool_use(
                         "relay-send",
                         "send_message",
-                        self.0.clone(),
+                        self.input.clone(),
                     )),
                     ModelEvent::Stop(StopReason::ToolUse),
                 ]
@@ -614,9 +624,15 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
         });
         let input = json!({"sense":" a2a ", "conversation_id":receiver.did, "text":"Synthetic relay submission"});
         let mut req = TurnRequest::new("cli:relay-fixture", "Submit once.");
-        req.trust = Trust::Own;
+        req.trust = Trust::Friend;
         let report = daemon
-            .run_turn(&req, &Sending(input.clone()))
+            .run_turn(
+                &req,
+                &Sending {
+                    input: input.clone(),
+                    expect_status_tool: true,
+                },
+            )
             .unwrap()
             .to_json();
         assert_eq!(report["delivered"], json!([]));
@@ -674,12 +690,22 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
         task.target_sense = Some("a2a".into());
         task.target_conversation_id = Some(receiver.did.clone());
         let store = daemon.arc_store().unwrap();
+        let target = format!("a2a:{}", receiver.did);
+        assert!(
+            !store
+                .session_history_blob(&target)
+                .unwrap()
+                .is_some_and(|history| history.contains("Synthetic relay submission"))
+        );
         store.create_scheduled_task(&task).unwrap();
         let mut scheduled_input = input;
         scheduled_input["text"] = json!("Scheduled relay submission");
         let scheduler = BackgroundScheduler::new(
             daemon.clone(),
-            Arc::new(Sending(scheduled_input)),
+            Arc::new(Sending {
+                input: scheduled_input,
+                expect_status_tool: false,
+            }),
             SchedulerConfig::default(),
         )
         .with_events(api.events());
@@ -725,11 +751,18 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
             .record_inbound_for_reminder(
                 &ouro_arc::InboundEvent {
                     transport: "a2a",
-                    idempotency_key: "a2a:a2a:synthetic-busy-relay",
+                    idempotency_key: "a2a:a2a:relay:synthetic-busy-relay",
                     payload: &json!({"sense_id":"a2a","params":{"conversation_id":receiver.did}}),
                 },
                 RECEIVED_AT,
                 Some((&run, send_key)),
+            )
+            .unwrap();
+        store
+            .set_flag(
+                "relay-sent:a2a:a2a:relay:synthetic-busy-relay",
+                true,
+                RECEIVED_AT,
             )
             .unwrap();
         store.complete_turn(&run).unwrap();
@@ -756,6 +789,17 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
             .unwrap();
         assert_eq!(settled["data"]["submission"], "relay_queued");
         assert_eq!(settled["data"]["delivered"], false);
+        assert_eq!(
+            store
+                .get_record(
+                    "habit_receipts",
+                    &format!("rcpt-busy-relay-{RECEIVED_AT}-relay")
+                )
+                .unwrap()
+                .unwrap()
+                .body["scheduled_key"],
+            run
+        );
         assert_eq!(
             store
                 .get_scheduled_task("busy-relay")

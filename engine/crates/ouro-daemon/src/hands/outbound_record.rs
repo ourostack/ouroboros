@@ -58,6 +58,7 @@ pub enum SessionRecord {
     Deferred,
     AlreadyRecorded,
     SkippedCurrentSession,
+    QueuedAtRelay,
     Failed(String),
 }
 
@@ -349,7 +350,14 @@ impl OutboundRecorder {
         let mut steered = false;
         let record = match (&conversation, session.as_deref()) {
             (Some((transport, conversation_id)), Some(target)) => {
-                if replayed {
+                if transport == "a2a"
+                    && matches!(
+                        A2aSubmission::from_receipt(&delivered.message_id),
+                        Some((A2aSubmission::Relay, _))
+                    )
+                {
+                    SessionRecord::QueuedAtRelay
+                } else if replayed {
                     SessionRecord::AlreadyRecorded
                 } else if current_session == Some(target) {
                     SessionRecord::SkippedCurrentSession

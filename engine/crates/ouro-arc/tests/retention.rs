@@ -76,7 +76,7 @@ fn seed_with_outcome(
     } else {
         store.create_local_task(&task, None).unwrap();
     }
-    store
+    let claimed = store
         .claim_due_scheduled_task(2000, "claim", false, &[])
         .unwrap()
         .unwrap();
@@ -127,22 +127,25 @@ fn seed_with_outcome(
         .put_session_history_blob_cas(&session, &history, 0)
         .unwrap();
     store.complete_turn(&key).unwrap();
-    store
-        .record_scheduled_receipt(
-            &key,
-            &HabitReceipt::new(
-                receipt,
-                id,
-                "scheduled_task",
-                3000,
-                outcome,
-                3,
-                "done",
-                true,
-            ),
-        )
-        .unwrap();
-    store.complete_scheduled_task(id, "claim", outcome).unwrap();
+    let mut receipt = HabitReceipt::new(
+        receipt,
+        id,
+        "scheduled_task",
+        3000,
+        outcome,
+        3,
+        "done",
+        true,
+    );
+    if outcome == "submitted" {
+        receipt.outcome = "handed".into();
+        store.record_scheduled_receipt(&key, &receipt).unwrap();
+        receipt.outcome = "submitted".into();
+        assert!(store.finish_handed_reminder(&claimed, &receipt).unwrap());
+    } else {
+        store.record_scheduled_receipt(&key, &receipt).unwrap();
+        store.complete_scheduled_task(id, "claim", outcome).unwrap();
+    }
     let stem = ouro_arc::session_file_stem(&session);
     let path = root
         .join("state/sessions")

@@ -4418,6 +4418,15 @@ fn a_handed_reminder_on_another_copy_waits_past_takeover_and_settles_once() {
 
 #[test]
 fn a_handed_reminder_asked_about_before_the_other_copy_processes_it_waits() {
+    forwarded_reminder_status("synthetic", "completed");
+}
+
+#[test]
+fn a_forwarded_relay_submission_is_not_a_completed_reminder() {
+    forwarded_reminder_status("relay:synthetic", "submitted");
+}
+
+fn forwarded_reminder_status(message_id: &str, expected: &str) {
     let (w, first, second, _teams) = teams_on_the_first();
     let up = [&first, &second];
     w.pass(5 * MINUTE, &up);
@@ -4454,7 +4463,7 @@ fn a_handed_reminder_asked_about_before_the_other_copy_processes_it_waits() {
         .store
         .record_receipt(
             "early-send",
-            &json!({"external_message_id":"synthetic"}),
+            &json!({"external_message_id":message_id}),
             w.clock.now_ms(),
         )
         .unwrap();
@@ -4467,7 +4476,7 @@ fn a_handed_reminder_asked_about_before_the_other_copy_processes_it_waits() {
             .unwrap()
             .body
             .status,
-        "completed"
+        expected
     );
     assert_eq!(total(&up, "remember early"), 0);
 }
@@ -4811,13 +4820,65 @@ fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
     assert_eq!(replayed["replayed"], true);
     let id = json!({"message_id":original["message_id"]});
     let local = value(call(&resumed, &ctx, "sent_message_status", id.clone()));
-    let after_takeover = value(until_sent(
-        &w,
-        &up,
-        std::thread::spawn(move || call(&tools, &ctx, "sent_message_status", id)),
-    ));
+    let after_takeover = value(until_sent(&w, &up, {
+        let ctx = ctx.clone();
+        std::thread::spawn(move || call(&tools, &ctx, "sent_message_status", id))
+    }));
     assert_eq!(after_takeover, local);
     assert_eq!(model.0.load(SeqCst), attempts_before_read);
+    let literal = sending_chat("cli:receipt-owner on another machine");
+    let owned = value(call(
+        &resumed,
+        &literal,
+        "send_message",
+        json!({"sense":"a2a", "conversation_id": receiver.did, "text":"From the literal chat"}),
+    ));
+    let request = json!({"message_id": owned["message_id"]});
+    assert_eq!(
+        value(call(
+            &resumed,
+            &literal,
+            "sent_message_status",
+            request.clone()
+        ))["message_id"],
+        owned["message_id"]
+    );
+    assert!(call(&resumed, &ctx, "sent_message_status", request).is_error);
+    // The host committed the send, but its caller stopped before returning a copy answer.
+    let interrupted = format!(
+        "tool:send_message:{}:interrupted:fixture",
+        literal.session_id
+    );
+    let (id, replayed) = b
+        .host
+        .send_proactive_with_receipt_in_chat(
+            "a2a",
+            &receiver.did,
+            None,
+            "Copy answer interrupted after submission",
+            &[],
+            &interrupted,
+            Some(&ctx.session_id),
+        )
+        .unwrap();
+    assert!(!replayed);
+    assert!(receiver_host.wait_idle(Duration::from_secs(30)));
+    let reopened = DaemonTools::new(b_root.clone(), w.clock.clone())
+        .with_store(Arc::new(ArcStore::open_bundle(&b_root).unwrap()))
+        .with_sense_host(Arc::new(Mutex::new(Some(b.host.clone()))));
+    let requests = model.0.load(SeqCst);
+    let request = json!({"message_id":id});
+    assert_eq!(
+        value(call(
+            &reopened,
+            &ctx,
+            "sent_message_status",
+            request.clone()
+        ))["message_id"],
+        id
+    );
+    assert!(call(&reopened, &literal, "sent_message_status", request).is_error);
+    assert_eq!(model.0.load(SeqCst), requests);
     sense.stop();
     receiver_sense.stop();
     receiver_host.shutdown();
