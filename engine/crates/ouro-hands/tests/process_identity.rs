@@ -1,4 +1,5 @@
 use ouro_arc::{ArcStore, JobStatus};
+use ouro_core::{ToolContext, Trust};
 use ouro_hands::JobManager;
 use ouro_sandbox::{Sandbox, SandboxSpec, inspect_process, kill_tree, parse_ps};
 use std::path::Path;
@@ -103,7 +104,14 @@ fn identity_fixture() {
                 // generously beyond the few restart checks; guess.
                 "printf 'started\\n' >> launches; remaining=600; while [ ! -f release ] && [ \"$remaining\" -gt 0 ]; do /bin/sleep 0.1; remaining=$((remaining - 1)); done",
                 dir,
-                "synthetic-identity",
+                &ToolContext {
+                    bundle_id: "synthetic-identity".into(),
+                    session_id: "synthetic-identity".into(),
+                    trust: Trust::Family,
+                    approved: false,
+                    subagent_depth: 0,
+                    action_key: None,
+                },
             )
             .unwrap();
         let job = jobs.store().get_job(&id).unwrap().unwrap();
