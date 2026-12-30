@@ -1,6 +1,6 @@
 set -eu
 export PROBE_DIR="$RUNNER_TEMP/probe-$1"
-step() { PROBE_PHASE=$1 cargo test -q -p ouro-hands --test main clock_probe -- --ignored --nocapture; }
+step() { PROBE_PHASE=$1 cargo test -q -p ouro-hands --test ouro-hands clock_probe -- --ignored --nocapture; }
 forward() {
   if [ "$(uname)" = Darwin ]; then sudo date -u "$(date -u -v+20d +%m%d%H%M%Y.%S)"; else sudo date -u -s "$(date -u -d '+20 days' '+%F %T')"; fi
 }

@@ -18,8 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: rustup show active-toolchain || rustup toolchain install
-      - run: cargo test -p ouro-hands --test main --no-run
+      - run: cargo test -p ouro-hands --test ouro-hands --no-run
       - name: Jobs across real clock steps and new processes
         run: bash ../.github/probe-5346.sh clock
       - name: Jobs across a real change of time zone
+        if: always()
         run: bash ../.github/probe-5346.sh zone
