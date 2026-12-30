@@ -1327,12 +1327,15 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                 .clone()
                 .or_else(|| state.daemon.sense_host());
             let method = format!("sense.{verb}");
-            let answer = host.map_or(Ok(None), |h| h.ask(&percent_decode(id), &method));
+            let answer = host.map_or(Ok((None, false)), |h| {
+                h.ask_if_it_can(&percent_decode(id), &method)
+            });
             HttpResp::json(
                 200,
                 "OK",
                 &match answer {
-                    Ok(says) => json!({"ok": true, "says": says}),
+                    Ok((says, false)) => json!({"ok": true, "says": says}),
+                    Ok((says, true)) => json!({"ok": true, "says": says, "has_none": true}),
                     Err(error) => json!({"ok": false, "error": error}),
                 },
             )
@@ -2770,7 +2773,7 @@ impl ControlClient {
     }
 
     /// The sense's live round trip (`verb` "probe", for `doctor --probe`) or its own repair
-    /// ("repair", for `doctor --fix`), or a "restart" of its process, answered once under way: `{ok, says}` (`says` null when it has none or repaired nothing) or
+    /// ("repair", for `doctor --fix`), or a "restart" of its process, answered once under way: `{ok, says}` (`says` null when it has none, which `has_none` then says, when it couldn't be asked or when it repaired nothing) or
     /// `{ok: false, error}`.
     pub fn ask_sense(&self, sense_id: &str, verb: &str) -> std::result::Result<Value, String> {
         expect_200(self.post(

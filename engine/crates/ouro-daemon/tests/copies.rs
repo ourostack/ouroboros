@@ -1767,7 +1767,7 @@ fn a_first_note_waits_until_the_last_one_was_read() {
 fn a_copy_on_its_own_says_at_once_what_newly_works() {
     let w = World::new();
     let b = w.start("studio");
-    let servers = Arc::new(Mutex::new(vec![("notes".to_string(), false)]));
+    let servers = Arc::new(Mutex::new(vec![("notes".to_string(), Some(false))]));
     let up = Arc::clone(&servers);
     let copies = Copies::new(
         w.place("studio", "studio", "host-studio"),
@@ -1784,7 +1784,7 @@ fn a_copy_on_its_own_says_at_once_what_newly_works() {
     copies.beat();
     assert!(copies.alone());
     copies.beat();
-    servers.lock().unwrap()[0].1 = true;
+    servers.lock().unwrap()[0].1 = Some(true);
     w.clock.advance(MINUTE);
     copies.beat();
 
@@ -1836,7 +1836,10 @@ fn a_new_build_keeps_what_the_old_builds_note_said() {
     b.copies.beat();
     let whereabouts = For::Whereabouts.tool();
     as_an_older_build_wrote_it(&w, "studio", json!(["imessage"]), json!([whereabouts]));
-    let servers = Arc::new(Mutex::new(vec![("notes".to_string(), false)]));
+    let servers = Arc::new(Mutex::new(vec![
+        ("notes".to_string(), None),
+        ("bank".to_string(), None),
+    ]));
     let up = Arc::clone(&servers);
     let again = Copies::new(
         w.place("studio", "studio", "host-studio"),
@@ -1860,8 +1863,14 @@ fn a_new_build_keeps_what_the_old_builds_note_said() {
     assert!(found.find(Kind::Reader, whereabouts).is_some(), "{found:?}");
     assert_eq!(found.older, ["studio"]);
 
-    // Once its tool servers have run, it has said which work.
-    servers.lock().unwrap()[0].1 = true;
+    // Once each tool server was started, it has said which work, also when one can't be.
+    servers.lock().unwrap()[0].1 = Some(true);
+    w.clock.advance(MINUTE);
+    again.beat();
+    a.copies.beat();
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert_eq!(found.older, ["studio"], "one wasn't tried");
+    servers.lock().unwrap()[1].1 = Some(false);
     w.clock.advance(MINUTE);
     again.beat();
     a.copies.beat();
@@ -1901,6 +1910,31 @@ fn a_machine_that_was_off_when_the_key_was_replaced_says_that_it_lost_its_record
         (found.unreadable, &found.lost[..]),
         (0, &["studio".to_string()][..])
     );
+}
+
+/// As above, and the machine that was off is then replaced by one its home folder was copied to.
+#[test]
+fn a_machine_copied_from_one_whose_note_cannot_be_read_says_so() {
+    let w = World::new();
+    w.start_as("studio", "studio", "host-studio").copies.beat();
+    w.bundle("laptop");
+    for machine in ["studio", "mini", "laptop"] {
+        let new = format!("{}A=", "B".repeat(42));
+        std::fs::write(w.root(machine).join("state/copies.key"), new).unwrap();
+    }
+    w.start("laptop").copies.beat();
+    let place = w.place("mini", "studio", "host-mini");
+    let lost = || {
+        let found = had_elsewhere_at(&place, w.clock.now_ms());
+        assert_eq!(found.machines, ["laptop"], "{found:?}");
+        found.lost.len()
+    };
+    let new = w.start_as("mini", "studio", "host-mini");
+    for _ in 0..3 {
+        w.clock.advance(MINUTE);
+        new.copies.beat();
+        assert_eq!(lost(), 1);
+    }
 }
 
 /// Migration Assistant copies the home folder, so both Macs have the same machine id.

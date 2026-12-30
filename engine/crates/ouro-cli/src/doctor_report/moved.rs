@@ -318,8 +318,12 @@ fn bring_sense(name: &str, command: Option<&str>, mac: bool) -> String {
         Some(command) => {
             format!("run `{command}` here, which sets it up from what the agent's vault keeps")
         }
+        None if name == "a2a" => {
+            "set it up here with `ouro connect a2a`: its address belongs to the machine it was on"
+                .into()
+        }
         None if mac => format!(
-            "set it up here with `ouro connect {name}`: its address belongs to the machine it was on"
+            "make a launchd job that runs sense-{name} here, as docs/migrations/v1-to-v2-cutover.md in ourostack/ouroboros says"
         ),
         None => format!(
             "have this system's own service manager run sense-{name} here, as docs/migrations/v1-to-v2-cutover.md in ourostack/ouroboros says"
@@ -745,7 +749,7 @@ mod tests {
             for (key, value) in more.as_object().unwrap() {
                 data["senses"][0][key] = value.clone();
             }
-            let command = (mac && name != "a2a").then(|| BRING.to_string());
+            let command = (mac && !["a2a", "ahp"].contains(&name)).then(|| BRING.to_string());
             let facts = Facts {
                 not_set_up: absent
                     .then(|| (name.to_string(), command))
@@ -762,6 +766,8 @@ mod tests {
         );
         // One that is set up here and broken has its own fix.
         assert_eq!(sense("mail", false, true, json!({})), "restart its job");
+        let ahp = sense("ahp", true, true, json!({}));
+        assert!(ahp.contains("launchd job that runs sense-ahp"), "{ahp}");
         // A2A stays with its machine, and nothing is brought to Linux.
         let a2a = sense("a2a", true, true, json!({}));
         assert!(
@@ -792,7 +798,22 @@ mod tests {
     fn a_sense_without_a_live_test_says_that_it_stays_on_the_list() {
         let mut data = report();
         data["senses"][0] = json!({"sense": "mail", "ok": true, "says": "connected"});
-        super::super::probe_senses(&mut data, "twin", |_| Ok(json!({"ok": true, "says": null})));
+        // Off its connection just then, or too old to know the question: it may have one.
+        let mut unknown = data.clone();
+        super::super::probe_senses(&mut unknown, "twin", |_| {
+            Ok(json!({"ok": true, "says": null}))
+        });
+        let all = abilities(&unknown, &facts(false, true));
+        let mail = one(&all, "mail");
+        assert_eq!(mail.state, State::Untried);
+        assert!(
+            !mail.fix.as_ref().unwrap().contains("either way"),
+            "{mail:?}"
+        );
+
+        super::super::probe_senses(&mut data, "twin", |_| {
+            Ok(json!({"ok": true, "says": null, "has_none": true}))
+        });
         let all = abilities(&data, &facts(false, true));
         let mail = one(&all, "mail");
         assert_eq!(mail.state, State::Untried);

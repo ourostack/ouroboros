@@ -1374,7 +1374,7 @@ fn sense_socket_proactive_send_message_tool_and_control_api_work_end_to_end() {
     for verb in ["probe", "repair"] {
         assert_eq!(
             client.ask_sense("teams", verb).unwrap(),
-            json!({"ok": true, "says": null})
+            json!({"ok": true, "says": null, "has_none": true})
         );
     }
     assert_eq!(

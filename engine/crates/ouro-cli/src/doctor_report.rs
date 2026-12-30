@@ -741,7 +741,7 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
                 continue;
             }
             s["says"] = json!(format!("{}; {says}", text(&s["says"])));
-        } else if answer["ok"] == json!(true) {
+        } else if answer["has_none"] == json!(true) {
             s["has_no_test"] = json!(true);
         } else if answer["ok"] == json!(false) {
             failed = true;

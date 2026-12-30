@@ -359,8 +359,9 @@ pub struct Here {
     pub addresses: Vec<String>,
     /// The home of the person whose Messages can be read here.
     pub messages_home: Option<PathBuf>,
-    /// Each tool server set up here and whether it is connected. `None` when that can't be told.
-    pub servers: Option<Vec<(String, bool)>>,
+    /// Each tool server set up here and whether it is connected, which isn't known of one that
+    /// nothing has started yet. `None` when none of it can be told.
+    pub servers: Option<Vec<(String, Option<bool>)>>,
 }
 
 impl Here {
@@ -395,7 +396,11 @@ impl Here {
     /// The [`Had::key`] of each thing that works here now.
     fn working(&self) -> Vec<String> {
         let senses = self.senses.iter().map(|s| Had::key(Kind::Sense, s));
-        let servers = self.servers.iter().flatten().filter(|(_, up)| *up);
+        let servers = self
+            .servers
+            .iter()
+            .flatten()
+            .filter(|(_, up)| *up == Some(true));
         // Every machine lists its own tasks.
         let everywhere = For::ListScheduledTasks.tool();
         let readers = self.answers.iter().filter(|t| *t != everywhere);
@@ -1082,9 +1087,8 @@ impl Copies {
         let working = here.working().into_iter();
         state.worked.extend(working.map(|key| (key, now)));
         if let Some(servers) = &here.servers {
-            let known =
-                |(s, _): &(String, bool)| state.worked.contains_key(&Had::key(Kind::Server, s));
-            state.older &= !servers.iter().all(known);
+            // Any that never connected here has now been tried.
+            state.older &= !servers.iter().all(|(_, up)| up.is_some());
         }
         state.worked.clone()
     }
@@ -1168,6 +1172,10 @@ impl Copies {
         }));
         let here = (self.here)();
         let worked = self.see_working(&here, now);
+        let (before, older, lost) = {
+            let state = lock(&self.state);
+            (state.before.clone(), state.older, state.lost)
+        };
         for turn in turns.iter_mut().filter(|t| t.state == "running") {
             let progress = if let Some((session, progress)) = here.sessions.get(&turn.key) {
                 let kept = store.session_history_blob_with_generation(session);
@@ -1337,9 +1345,9 @@ impl Copies {
                 })
                 .collect(),
             worked: Some(worked),
-            before: lock(&self.state).before.clone(),
-            older: lock(&self.state).older,
-            lost: lock(&self.state).lost,
+            before,
+            older,
+            lost,
         })
     }
 
@@ -2373,9 +2381,12 @@ pub fn had_elsewhere(bundle: &Path, now: u64) -> Elsewhere {
 /// [`had_elsewhere`] for a place given by hand, as [`report_at`].
 pub fn had_elsewhere_at(place: &Place, now: u64) -> Elsewhere {
     let (mut notes, mut unread) = read_notes(place).unwrap_or_default();
+    let mine = unread.iter().any(|(m, _)| *m == place.machine);
     unread.retain(|(m, _)| *m != place.machine);
     let own = notes.iter().position(|n| n.machine == place.machine);
     let own = own.map(|at| notes.remove(at));
+    // It may have been another machine's, whose home folder this one is a copy of.
+    let mine = mine || own.as_ref().is_some_and(|own| own.lost);
     let copied = own.and_then(|own| before(&own, &place.host));
     let mut others: Vec<(Before, bool)> = copied.into_iter().map(|b| (b, false)).collect();
     others.extend(notes.iter().map(|note| {
@@ -2415,7 +2426,11 @@ pub fn had_elsewhere_at(place: &Place, now: u64) -> Elsewhere {
     Elsewhere {
         had,
         older: older.map(|(n, _)| n.name.clone()).collect(),
-        lost: lost.map(|(n, _)| n.name.clone()).collect(),
+        lost: (mine
+            .then(|| "this machine, or the one it was copied from,".into())
+            .into_iter())
+        .chain(lost.map(|(n, _)| n.name.clone()))
+        .collect(),
         machines: others.iter().map(|(n, _)| n.name.clone()).collect(),
         unreadable: unread.len(),
         off: None,
