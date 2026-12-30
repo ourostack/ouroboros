@@ -611,7 +611,7 @@ fn shorten(raw: &str, turns: &BTreeSet<String>) -> Result<Option<String>> {
                             .ok()
                             .is_none_or(|result| {
                                 result["delivered"] != true
-                                    && !(result["sense"] == "a2a"
+                                    && !(result["sense"].as_str().map(str::trim) == Some("a2a")
                                         && matches!(
                                             result["submission"].as_str(),
                                             Some("receiver_accepted" | "relay_queued")

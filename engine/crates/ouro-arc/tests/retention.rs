@@ -101,16 +101,14 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
             ContentBlock::tool_result("e", "sent as 8 ".repeat(64), false),
         ]),
         Message::user_text("keep this instruction"),
-        Message::assistant(vec![ContentBlock::tool_use(
-            "b",
-            "send_message",
-            json!({"sense":"a2a","conversation_id":"peer","text":"sent"}),
-        )]),
-        Message::user(vec![ContentBlock::tool_result(
-            "b",
-            r#"{"sense":"a2a","submission":"receiver_accepted","message_id":"direct:accepted"}"#,
-            false,
-        )]),
+        Message::assistant(vec![
+            ContentBlock::tool_use("b", "send_message", json!({"sense":"a2a","conversation_id":"peer","text":"sent"})),
+            ContentBlock::tool_use("f", "send_message", json!({"sense":" a2a ","conversation_id":"peer","text":"queued"})),
+        ]),
+        Message::user(vec![
+            ContentBlock::tool_result("b", r#"{"sense":"a2a","submission":"receiver_accepted","message_id":"direct:accepted"}"#, false),
+            ContentBlock::tool_result("f", r#"{"sense":" a2a ","submission":"relay_queued","message_id":"relay:queued"}"#, false),
+        ]),
         Message::assistant_text("complete reply"),
     ])
     .unwrap();

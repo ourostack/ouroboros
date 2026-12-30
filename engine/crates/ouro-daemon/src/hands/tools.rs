@@ -25,7 +25,8 @@ use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{
-    OutboundRecorder, Sent, SessionRecord, is_unconfirmed, note_read, say_unconfirmed, sent_text,
+    OutboundRecorder, Sent, SessionRecord, is_unconfirmed, note_read, report_a2a_submission,
+    say_unconfirmed, sent_text,
 };
 use crate::hands::self_facts::{self, LanesNow};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
@@ -1354,11 +1355,22 @@ impl DaemonTools {
             let call = (ctx.session_id.clone(), sent_content(&to, text));
             let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
             if told.remove(&call).as_ref() != Some(&message_id) {
+                let age = ago_ms / 1000;
+                let earlier = match A2aSubmission::from_receipt(&message_id)
+                    .filter(|_| sense == "a2a")
+                {
+                    Some((A2aSubmission::Relay, _)) => format!(
+                        "these exact words were queued by the relay {age}s ago (message {message_id}); that receipt does not say they arrived"
+                    ),
+                    Some((A2aSubmission::Receiver, _)) => format!(
+                        "the receiver accepted these exact words {age}s ago (message {message_id})"
+                    ),
+                    None => format!(
+                        "these exact words went to this chat {age}s ago (message {message_id}), so they have them"
+                    ),
+                };
                 let note = format!(
-                    "not sent yet: these exact words went to this chat {}s ago (message \
-                     {message_id}), so they have them. To send them again anyway, make the same \
-                     call again.",
-                    ago_ms / 1000
+                    "not sent yet: {earlier}. To send them again anyway, make the same call again."
                 );
                 told.insert(call, message_id);
                 return Err(note);
@@ -1451,7 +1463,12 @@ impl DaemonTools {
         if sent.confirmed
             && let Some(first) = journaled.ok().flatten().and_then(|row| row.receipt)
         {
-            receipt["delivered_at"] = first["delivered_at"].clone();
+            let at = if receipt["submission"].is_string() {
+                "submitted_at"
+            } else {
+                "delivered_at"
+            };
+            receipt[at] = first["delivered_at"].clone();
         }
         if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
             receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
@@ -1462,7 +1479,6 @@ impl DaemonTools {
                 .map(|m| json!({"name": m.name, "mime": m.mime, "bytes": m.bytes, "sha256": m.sha256}))
                 .collect();
         }
-        report_a2a_submission(&mut receipt);
         Ok(receipt.to_string())
     }
 
@@ -1488,32 +1504,43 @@ impl DaemonTools {
                 submission.as_str()
             ))
         };
-        if !sessions.contains(&original_session) {
-            let session = sessions
-                .into_iter()
-                .find(|session| crate::heart::copies::abroad(session) == original_session)
-                .ok_or_else(invalid)?;
-            let recorded = self
-                .store
-                .as_ref()
-                .ok_or_else(invalid)?
-                .a2a_sent_elsewhere(session, id)?
-                .ok_or_else(invalid)?;
-            let copies = self.copies.get().ok_or_else(|| {
-                unknown("The copy that sent this message cannot be reached.".into())
-            })?;
-            let answer = copies
-                .sent_message_status(&recorded, session, ctx.trust, input, cancel)
-                .map_err(unknown)?;
-            return serde_json::from_str(&answer)
-                .map_err(|e| unknown(format!("The sending copy returned unreadable status: {e}")));
+        let forwarded = sessions
+            .into_iter()
+            .find(|session| crate::heart::copies::abroad(session) == original_session);
+        if !sessions.contains(&original_session) && forwarded.is_none() {
+            return Err(invalid());
         }
-        let host = self.host().ok_or_else(|| {
-            unknown(
-                "This machine's A2A sense is disconnected. Check again when it reconnects.".into(),
-            )
-        })?;
-        let status = host.a2a_sent_status(id).map_err(unknown)?;
+        use ouro_sense_host::host::A2aSentStatusError;
+        let local = self.host().map(|host| host.a2a_sent_status(id));
+        let status = match local {
+            Some(Ok(status)) => status,
+            Some(Err(A2aSentStatusError::Unavailable(why))) => return Err(unknown(why)),
+            Some(Err(A2aSentStatusError::MissingReceipt)) | None if forwarded.is_some() => {
+                let session = forwarded.ok_or_else(invalid)?;
+                let recorded = self
+                    .store
+                    .as_ref()
+                    .ok_or_else(invalid)?
+                    .a2a_sent_elsewhere(session, id)?
+                    .ok_or_else(invalid)?;
+                let copies = self.copies.get().ok_or_else(|| {
+                    unknown("The copy that sent this message cannot be reached.".into())
+                })?;
+                let answer = copies
+                    .sent_message_status(&recorded, session, ctx.trust, input, cancel)
+                    .map_err(unknown)?;
+                return serde_json::from_str(&answer).map_err(|e| {
+                    unknown(format!("The sending copy returned unreadable status: {e}"))
+                });
+            }
+            Some(Err(A2aSentStatusError::MissingReceipt)) => return Err(invalid()),
+            None => {
+                return Err(unknown(
+                    "This machine's A2A sense is disconnected. Check again when it reconnects."
+                        .into(),
+                ));
+            }
+        };
         let Some(status) = status else {
             return Err(unknown("The receiver has no matching record for this sender at this address. It may not have received the message yet, or its record may no longer be here. Check again later; don't resend on this evidence.".into()));
         };
@@ -2907,26 +2934,6 @@ fn report_text_only(receipt: &mut Value) -> bool {
         "Only the text was sent. The peer didn't accept the files. Don't repeat the text. Update the receiving agent before sending the files alone."
     );
     true
-}
-
-fn report_a2a_submission(receipt: &mut Value) {
-    if receipt["sense"].as_str().map(str::trim) != Some(receipts::PEERS)
-        || receipt["delivered"] != true
-    {
-        return;
-    }
-    if let Some((submission, _)) = receipt["message_id"]
-        .as_str()
-        .and_then(A2aSubmission::from_receipt)
-    {
-        if let Some(fields) = receipt.as_object_mut() {
-            fields.remove("delivered");
-            if let Some(at) = fields.remove("delivered_at") {
-                fields.insert("submitted_at".into(), at);
-            }
-        }
-        receipt["submission"] = json!(submission.as_str());
-    }
 }
 
 /// What a `send_message` with `input` says when it went out before, with `receipt`.

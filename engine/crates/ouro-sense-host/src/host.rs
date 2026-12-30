@@ -142,6 +142,14 @@ pub struct Alert {
     pub detail: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum A2aSentStatusError {
+    #[error("No matching A2A send receipt here")]
+    MissingReceipt,
+    #[error("{0}")]
+    Unavailable(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ActionError {
     #[error("sense `{0}` is not connected")]
@@ -7637,25 +7645,36 @@ impl Host {
     }
 
     /// Resolves one saved receipt locally, then asks the A2A sense without sending it again.
-    pub fn a2a_sent_status(&self, id: &str) -> Result<Option<A2aMessageStatus>, String> {
-        let missing = "No matching A2A send receipt here. Use the `message_id` from the original `send_message` on its sending machine.";
-        let (_, key) = A2aSubmission::from_receipt(id).ok_or(missing)?;
+    pub fn a2a_sent_status(
+        &self,
+        id: &str,
+    ) -> Result<Option<A2aMessageStatus>, A2aSentStatusError> {
+        use A2aSentStatusError::MissingReceipt;
+        let (_, key) = A2aSubmission::from_receipt(id).ok_or(MissingReceipt)?;
         let (record, payload) = self.inner.store.get_side_effect_and_payload(key)
-            .map_err(|e| format!("Could not read the A2A send receipt: {e}. Check the sending daemon with `ouro-v2 doctor`."))?;
+            .map_err(|e| A2aSentStatusError::Unavailable(format!("Could not read the A2A send receipt: {e}. Check the sending daemon with `ouro-v2 doctor`.")))?;
         let record = record
             .filter(|r| r.action == method::OUTBOUND)
-            .ok_or(missing)?;
+            .ok_or(MissingReceipt)?;
         if !record
             .receipt
             .is_some_and(|r| r["external_message_id"] == id)
         {
-            return Err(missing.into());
+            return Err(MissingReceipt);
         }
-        let params: OutboundParams = serde_json::from_value(payload.ok_or(missing)?.payload)
-            .map_err(|_| "The saved A2A receipt is unreadable. Check the sending daemon with `ouro-v2 doctor`.")?;
+        let params: OutboundParams = serde_json::from_value(payload.ok_or(MissingReceipt)?.payload)
+            .map_err(|_| A2aSentStatusError::Unavailable("The saved A2A receipt is unreadable. Check the sending daemon with `ouro-v2 doctor`.".into()))?;
         if params.transport != "a2a" || params.idempotency_key != key {
-            return Err(missing.into());
+            return Err(MissingReceipt);
         }
+        self.ask_a2a_sent_status(params)
+            .map_err(A2aSentStatusError::Unavailable)
+    }
+
+    fn ask_a2a_sent_status(
+        &self,
+        params: OutboundParams,
+    ) -> Result<Option<A2aMessageStatus>, String> {
         let link = self.link_for("a2a").map_err(|_| {
             "The sending A2A sense is disconnected. Check it with `ouro-v2 doctor`, then run `sent_message_status` again."
         })?;

@@ -117,8 +117,10 @@ fn connect(
         std::thread::spawn(move || host.serve_connection(server));
         Ok(client)
     };
+    let mut config = A2AConfig::new("receiver", "127.0.0.1:0", "");
+    config.own_handoffs = handoff::own_handoffs(root).unwrap();
     let sense = A2ASense::start(
-        A2AConfig::new("receiver", "127.0.0.1:0", ""),
+        config,
         &token,
         identity.clone(),
         Arc::new(MemorySeenLedger::default()),
@@ -207,6 +209,17 @@ fn sent_message_status_reads_abandonment_by_the_original_sender_without_a_turn()
             json!({"message_id": receipt["message_id"]}),
         ))
     };
+    let assert_wrong_chat = || {
+        assert!(
+            call(
+                &tools,
+                &sending_chat("cli:unrelated"),
+                "sent_message_status",
+                json!({"message_id": receipt["message_id"]}),
+            )
+            .is_error
+        );
+    };
     assert!(host.wait_idle(WAIT));
     let turns = host.store().recent_turns(0, 10).unwrap();
     assert_eq!(turns.len(), 1);
@@ -216,6 +229,7 @@ fn sent_message_status_reads_abandonment_by_the_original_sender_without_a_turn()
     assert_eq!(waiting["state"], "waiting");
     assert_eq!(waiting["attempts"], 1);
     assert_eq!(waiting["elapsed_since_received_ms"], 0);
+    assert_wrong_chat();
     for delay in [15_000, 60_000] {
         clock.advance(delay);
         host.poll_outage_replays();
@@ -233,6 +247,7 @@ fn sent_message_status_reads_abandonment_by_the_original_sender_without_a_turn()
     assert_eq!(status["state"], "abandoned");
     assert_eq!(status["attempts"], 3);
     assert_eq!(status["elapsed_since_received_ms"], 75_000);
+    assert_wrong_chat();
     assert_eq!(lookup(&url, &unrelated, &receiver, task), Value::Null);
     assert_eq!(
         lookup(&url, &sender, &receiver, &random_id().unwrap()),
@@ -254,18 +269,23 @@ fn sent_message_status_reads_abandonment_by_the_original_sender_without_a_turn()
         Some(sender.did.clone())
     );
     assert_eq!(lookup(&url, &sender, &receiver, task), Value::Null);
-    let after_handoff = lookup(&url, &rotated, &receiver, task);
-    assert_eq!(
-        after_handoff,
-        json!({"state":"abandoned","attempts":3,"elapsed_since_received_ms":75000})
-    );
+    sender_sense.stop();
+    let rotated_sense = connect(from.path(), &sender_host, &rotated, None);
+    rotated_sense.handler().register_peer(PeerEndpoint {
+        peer_did: receiver.did.clone(),
+        direct_url: Some(url.clone()),
+        name: None,
+    });
+    assert_eq!(read(), status);
+    assert_wrong_chat();
+    assert_eq!(lookup(&url, &unrelated, &receiver, task), Value::Null);
     assert!(host.wait_idle(WAIT));
     assert_eq!(model.0.load(Ordering::SeqCst), 3);
     assert_eq!(host.store().turn_attempt(key).unwrap(), Some(attempt));
     assert_eq!(host.store().recent_turns(0, 10).unwrap(), before);
     assert!(sender_host.store().recent_turns(0, 10).unwrap().is_empty());
     assert_eq!(sender_model.0.load(Ordering::SeqCst), 0);
-    sender_sense.stop();
+    rotated_sense.stop();
     sender_host.shutdown();
     sense.stop();
     host.shutdown();
@@ -395,7 +415,32 @@ fn sent_message_status_uses_the_tool_receipt_and_distinguishes_running_completed
     assert_eq!(result["attempts"], 1);
     assert_eq!(result["elapsedSinceReceivedMs"], 1234);
     assert_eq!(result["messageId"], send["message_id"]);
-    assert!(action(&other_chat.session_id).is_err());
+    let path = "/v1/actions/sent_message_status";
+    let valid = json!({"conversationId":ctx.session_id,"messageId":send["message_id"]});
+    let without_bearer = ureq::post(&format!("{}{path}", api.base_url()))
+        .set("Content-Type", "application/json")
+        .send_string(&valid.to_string());
+    assert!(matches!(without_bearer, Err(ureq::Error::Status(401, _))));
+    let missing = send["message_id"]
+        .as_str()
+        .unwrap()
+        .rsplit_once(':')
+        .unwrap()
+        .0;
+    for (chat, message_id) in [
+        (
+            other_chat.session_id.as_str(),
+            send["message_id"].as_str().unwrap().to_string(),
+        ),
+        (ctx.session_id.as_str(), format!("{missing}:unknown")),
+    ] {
+        let (http, error) = api
+            .client()
+            .post(path, &json!({"conversationId":chat,"messageId":message_id}))
+            .unwrap();
+        assert_eq!(http, 400, "{error}");
+        assert_eq!(error["error"]["code"], "invalid_action_input");
+    }
     let seq = receiver_host.store().recent_turns(0, 10).unwrap();
     assert_eq!(seq.len(), 1);
     finish.send(()).unwrap();
@@ -415,6 +460,9 @@ fn sent_message_status_uses_the_tool_receipt_and_distinguishes_running_completed
         offline.is_error && offline.content.contains("could not be reached"),
         "{offline:?}"
     );
+    let (http, error) = api.client().post(path, &valid).unwrap();
+    assert_eq!(http, 409, "{error}");
+    assert_eq!(error["error"]["code"], "message_status_unknown");
     sender_sense.handler().register_peer(contact(None));
     let relay_only = read(&ctx);
     assert!(
@@ -557,7 +605,7 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
         assert_eq!(report["delivered"], json!([]));
         let submitted = &report["submitted"][0];
         assert_eq!(submitted["submission"], "relay_queued");
-        let tools = DaemonTools::new(root.path().into(), clock)
+        let tools = DaemonTools::new(root.path().into(), clock.clone())
             .with_sense_host(Arc::new(Mutex::new(Some(host.clone()))))
             .with_store(Arc::new(daemon.arc_store().unwrap()));
         let ctx = sending_chat("cli:relay-fixture");
@@ -565,7 +613,7 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
             &ToolCall {
                 id: "relay-send".into(),
                 name: "send_message".into(),
-                input,
+                input: input.clone(),
             },
             &ctx,
         ));
@@ -580,6 +628,54 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
         );
         assert!(read.is_error && read.content.contains("no direct address"));
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        let duplicate = call(&tools, &ctx, "send_message", input.clone());
+        assert!(duplicate.is_error && duplicate.content.contains("queued by the relay"));
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        let api = ControlServer::start(
+            daemon.clone(),
+            Arc::new(Unavailable::default()),
+            Some(host.clone()),
+            ControlConfig::default(),
+        )
+        .unwrap();
+        let (_, events) = api.events().subscribe();
+        let sent = api
+            .client()
+            .send_sense_message(
+                "a2a",
+                &json!({"conversation_id": receiver.did,"text":"API relay submission"}),
+            )
+            .unwrap();
+        assert_eq!(sent["submission"], "relay_queued");
+        assert!(sent["delivered"].is_null());
+        let event: Value = serde_json::from_str(&events.recv_timeout(WAIT).unwrap()).unwrap();
+        assert_eq!(event["type"], "sense_outbound");
+        assert_eq!(event["data"], sent);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        use ouro_daemon::heart::scheduler::{BackgroundScheduler, SchedulerConfig};
+        let mut task = crate::lanes_reminders_checkpoints::reminder("relay-reminder", RECEIVED_AT);
+        task.target_sense = Some("a2a".into());
+        task.target_conversation_id = Some(receiver.did.clone());
+        let store = daemon.arc_store().unwrap();
+        store.create_scheduled_task(&task).unwrap();
+        let mut scheduled_input = input;
+        scheduled_input["text"] = json!("Scheduled relay submission");
+        let scheduler = BackgroundScheduler::new(
+            daemon.clone(),
+            Arc::new(Sending(scheduled_input)),
+            SchedulerConfig::default(),
+        )
+        .with_events(api.events());
+        assert_eq!(scheduler.tick().tasks_ran, ["relay-reminder"]);
+        let frame = events
+            .try_iter()
+            .map(|event| serde_json::from_str::<Value>(&event).unwrap())
+            .find(|event| event["type"] == "scheduler_task_ran")
+            .unwrap();
+        assert_eq!(frame["data"]["submission"], "relay_queued");
+        assert_eq!(frame["data"]["delivered"], false);
+        assert!(frame["data"]["retry_at_ms"].is_null());
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
         sense.stop();
         drop(stop_on_exit);
         relay_worker.join().unwrap();

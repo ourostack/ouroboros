@@ -4660,9 +4660,14 @@ fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
     use crate::sent_message_status::{Unavailable, call, sending_chat, start, value};
     use ouro_daemon::hands::tools::DaemonTools;
     let w = World::new();
+    w.bundle("third");
+    for machine in ["mini", "studio", "third"] {
+        std::fs::remove_file(w.root(machine).join("habits").join("pulse.md")).unwrap();
+    }
     let a = w.start("mini");
     let b = w.start("studio");
-    let up = [&a, &b];
+    let c = w.start("third");
+    let up = [&a, &b, &c];
     let temp = tempfile::tempdir().unwrap();
     let sender = A2AIdentity::generate().unwrap();
     let receiver = A2AIdentity::generate().unwrap();
@@ -4725,13 +4730,63 @@ fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
         input.clone(),
     );
     assert!(denied.is_error);
-    let result = value(until_sent(
-        &w,
-        &up,
-        std::thread::spawn(move || call(&tools, &ctx, "sent_message_status", input)),
-    ));
+    let result = value(until_sent(&w, &up, {
+        let (tools, ctx, input) = (tools.clone(), ctx.clone(), input.clone());
+        std::thread::spawn(move || call(&tools, &ctx, "sent_message_status", input))
+    }));
     assert_eq!(result["state"], "waiting");
     assert_eq!(result["attempts"], 1);
+    let b_root = w.root(b.machine);
+    let resumed = DaemonTools::new(b_root.clone(), w.clock.clone())
+        .with_store(Arc::new(ArcStore::open_bundle(&b_root).unwrap()))
+        .with_sense_host(Arc::new(Mutex::new(Some(b.host.clone()))));
+    let before = b.store.list_side_effects(None).unwrap();
+    assert_eq!(
+        value(call(&resumed, &ctx, "sent_message_status", input.clone())),
+        result
+    );
+    assert!(
+        call(
+            &resumed,
+            &sending_chat("cli:receipt-owner:elsewhere"),
+            "sent_message_status",
+            input
+        )
+        .is_error
+    );
+    assert_eq!(b.store.list_side_effects(None).unwrap(), before);
+    let old_id = format!(
+        "{}:legacy",
+        receipt["message_id"]
+            .as_str()
+            .unwrap()
+            .rsplit_once(':')
+            .unwrap()
+            .0
+    );
+    a.store
+        .record_sent_elsewhere(
+            "tool:send_message:cli:receipt-owner:old:digest",
+            &json!({"sense":"a2a", "via":"third", "external_message_id":old_id}),
+            w.clock.now_ms(),
+        )
+        .unwrap();
+    let legacy = call(
+        &tools,
+        &ctx,
+        "sent_message_status",
+        json!({"message_id":old_id}),
+    );
+    assert!(
+        legacy.is_error
+            && legacy
+                .content
+                .contains("does not identify the sending copy"),
+        "{legacy:?}"
+    );
+    for copy in up {
+        assert!(copy.store.recent_turns(0, 10).unwrap().is_empty());
+    }
     assert_eq!(model.0.load(SeqCst), 1);
     sense.stop();
     receiver_sense.stop();

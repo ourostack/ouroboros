@@ -362,16 +362,14 @@ impl Copies {
         input: &Value,
         cancel: &CancelToken,
     ) -> Result<String, String> {
-        let mut machines = self.session_machines().into_iter().filter(|machine| {
-            receipt["via_machine"].as_str().map_or_else(
-                || receipt["via"] == machine.name,
-                |id| id == machine.machine,
-            )
-        });
-        let machine = machines
-            .next()
-            .filter(|_| machines.next().is_none())
-            .ok_or("The copy that sent this message cannot be identified or reached.")?;
+        let id = receipt["via_machine"].as_str().ok_or(
+            "This older receipt does not identify the sending copy. Look it up from its original sending machine.",
+        )?;
+        let machine = self
+            .session_machines()
+            .into_iter()
+            .find(|machine| machine.machine == id)
+            .ok_or("The copy that sent this message cannot be reached.")?;
         let state = lock(&self.state);
         let peer = state
             .peers

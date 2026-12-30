@@ -20,7 +20,6 @@
 //! removed, or no longer defines a habit, is retired from `ouro.db` and logs
 //! `daemon.habit_retired`. A habit saved any other way is left alone.
 
-use crate::Delivered;
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
@@ -1568,14 +1567,20 @@ impl BackgroundScheduler {
         } else {
             false
         };
+        let sends_to_target: Vec<_> = target
+            .iter()
+            .filter(|_| !handed)
+            .flat_map(|(sense, conv)| {
+                delivered.iter().filter(|d| {
+                    // The turn may still name it by the DID its notes hold.
+                    d.is_to(sense, conv)
+                        || address(&d.conversation_id)
+                            .is_some_and(|now| d.sense == *sense && now == *conv)
+                })
+            })
+            .collect();
         let verdict = target.as_ref().map(|(sense, conv)| {
-            // The turn may still name it by the DID its notes hold.
-            let there = |d: &Delivered| {
-                d.is_to(sense, conv)
-                    || address(&d.conversation_id)
-                        .is_some_and(|now| d.sense == *sense && now == *conv)
-            };
-            if !handed && delivered.iter().any(there) {
+            if !sends_to_target.is_empty() {
                 return ReminderVerdict::Delivered;
             }
             let current = arc
@@ -1819,10 +1824,15 @@ impl BackgroundScheduler {
             }
         }
         self.daemon.mark_snapshots_dirty();
-        let delivered_to_target = verdict
-            .as_ref()
-            .filter(|_| !handed)
-            .map(|v| matches!(v, ReminderVerdict::Delivered));
+        let delivered_to_target = verdict.as_ref().filter(|_| !handed).map(|v| {
+            matches!(v, ReminderVerdict::Delivered)
+                && sends_to_target.iter().any(|d| !d.relay_queued())
+        });
+        let submission = sends_to_target
+            .iter()
+            .filter_map(|d| d.submission)
+            .max_by_key(|s| *s == ouro_sense_sdk::A2aSubmission::Receiver)
+            .map(|s| s.as_str());
         let mut ran =
             TelemetryEvent::new("scheduler", "scheduled_task_ran", Level::Info, finished_ms)
                 .attr("task_id", claimed.task.id.as_str())
@@ -1832,22 +1842,23 @@ impl BackgroundScheduler {
         if let Some(delivered) = delivered_to_target {
             ran = ran.attr("delivered", delivered).attr("attempt", attempt);
         }
+        let mut event = json!({
+            "task_id": claimed.task.id,
+            "title": claimed.task.title,
+            "outcome": outcome_str,
+            "steps": steps,
+            "one_shot": claimed.task.one_shot,
+            "delivered": delivered_to_target,
+            "attempt": target.as_ref().map(|_| attempt),
+            "retry_at_ms": retry_at_ms,
+            "diagnostic": diagnostic,
+        });
+        if let Some(submission) = submission {
+            ran = ran.attr("submission", submission);
+            event["submission"] = json!(submission);
+        }
         self.emit(ran);
-        self.publish_event(
-            "scheduler_task_ran",
-            json!({
-                "task_id": claimed.task.id,
-                "title": claimed.task.title,
-                "outcome": outcome_str,
-                "steps": steps,
-                "one_shot": claimed.task.one_shot,
-                "delivered": delivered_to_target,
-                "attempt": target.as_ref().map(|_| attempt),
-                "retry_at_ms": retry_at_ms,
-                "diagnostic": diagnostic,
-            }),
-            finished_ms,
-        );
+        self.publish_event("scheduler_task_ran", event, finished_ms);
         report.tasks_ran.push(claimed.task.id);
         true
     }
