@@ -42,7 +42,7 @@ impl ApiTurns {
         session: &str,
         key: Option<String>,
         transport: Option<&str>,
-        client: Option<TcpStream>,
+        client: Option<Arc<TcpStream>>,
         now_ms: u64,
     ) -> ApiTurn<'_> {
         let run = Arc::new(Running {
@@ -228,7 +228,7 @@ struct Running {
 #[derive(Default)]
 struct Progress {
     /// The connection waiting for the reply.
-    client: Option<TcpStream>,
+    client: Option<Arc<TcpStream>>,
     /// Whether the client said that nobody is watching it.
     unattended: bool,
     /// The token of every model call the turn and its sub-agents made.

@@ -24,9 +24,6 @@ rusqlite.workspace = true
 tempfile.workspace = true
 zeroize.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-socket2 = { version = "0.6", features = ["all"] }
-
 [lints]
 workspace = true
 

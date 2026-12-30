@@ -643,7 +643,7 @@ impl HttpResp {
     }
 }
 
-fn write_http(stream: &mut TcpStream, resp: &HttpResp) -> std::io::Result<()> {
+fn write_http(stream: &mut Arc<TcpStream>, resp: &HttpResp) -> std::io::Result<()> {
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.code, resp.reason);
     for (k, v) in &resp.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
@@ -863,13 +863,10 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
+fn handle_connection(state: &Arc<ServerState>, mut stream: Arc<TcpStream>) {
     let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
-    let Ok(clone) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = BufReader::new(PolledStream::new(clone));
+    let mut reader = BufReader::new(PolledStream::new(Arc::clone(&stream)));
     let req = match read_http_request(&mut reader) {
         Ok(r) => r,
         Err(resp) => {
@@ -1054,7 +1051,7 @@ fn backup_reply(
     Ok(reply)
 }
 
-fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) -> HttpResp {
+fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &Arc<TcpStream>) -> HttpResp {
     let segs: Vec<&str> = req
         .path
         .trim_matches('/')
@@ -1792,7 +1789,7 @@ fn matches_mcp_binding(state: &ServerState, req: &TurnRequest) -> bool {
 /// The rest of the turn can be stopped even while it waits for foreground exit.
 fn decide_listed(
     state: &ServerState,
-    client: &TcpStream,
+    client: &Arc<TcpStream>,
     answer: &ApprovalAnswer,
     session_override: Option<&str>,
     lane: LaneName,
@@ -1813,12 +1810,12 @@ fn decide_listed(
 }
 
 /// Lists the turn `req` asks for, whose reply `client` waits for, so it can be stopped.
-fn listed<'s>(state: &'s ServerState, req: &TurnRequest, client: &TcpStream) -> ApiTurn<'s> {
+fn listed<'s>(state: &'s ServerState, req: &TurnRequest, client: &Arc<TcpStream>) -> ApiTurn<'s> {
     state.turns.register(
         &state.daemon.canonical_session(&req.session),
         req.inbound_key.clone(),
         req.transport.as_deref(),
-        client.try_clone().ok(),
+        Some(Arc::clone(client)),
         state.daemon.clock().now_ms(),
     )
 }
@@ -1942,7 +1939,7 @@ fn turn_error(e: &DaemonError) -> Value {
 /// reply is saved to the session as always; `POST /v1/turns/{session}/cancel` stops it. A client
 /// that waits with nobody watching sends `"unattended": true`, so a turn that stands still is
 /// stopped as if the client had gone.
-fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
+fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: Arc<TcpStream>) {
     let asked = parse_json_body(&req.body).and_then(|body| {
         let Some(session) = body
             .get("session")
@@ -2077,7 +2074,7 @@ impl Drop for LastFrame {
 /// Writes a streamed turn's frames as they come, and a comment when there has been nothing to
 /// say for [`STREAM_HEARTBEAT`], until the last frame. `false` when the client did not get them
 /// all.
-fn write_frames(mut stream: TcpStream, frames: &Receiver<Frame>) -> bool {
+fn write_frames(mut stream: Arc<TcpStream>, frames: &Receiver<Frame>) -> bool {
     loop {
         let (text, last) = match frames.recv_timeout(STREAM_HEARTBEAT) {
             Ok(Frame::Event(text)) => (text, false),
@@ -2418,7 +2415,7 @@ fn handle_websocket(
     state: &Arc<ServerState>,
     req: &HttpReq,
     mut reader: BufReader<PolledStream>,
-    mut stream: TcpStream,
+    mut stream: Arc<TcpStream>,
 ) {
     let Some(key) = req.header("sec-websocket-key") else {
         let _ = write_http(
@@ -3855,6 +3852,44 @@ mod tests {
             server.state.turns.steps("desk") == Some(2)
         });
         (model, clock, daemon, server, client)
+    }
+
+    /// On Windows the program used to get a copy of the connection, and its exit threw away the
+    /// reply (#5105).
+    #[test]
+    fn a_reply_not_read_yet_outlives_a_program_started_during_the_turn() {
+        for path in ["conversations/desk/messages", "turns/stream"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (model, _clock, _daemon, _server, mut client) = stalled_on(dir.path(), path);
+            let name = if cfg!(windows) { "sort" } else { "cat" };
+            let mut program = std::process::Command::new(name)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            model.go.store(true, Ordering::SeqCst);
+            let last = if path == "turns/stream" {
+                "event: done"
+            } else {
+                "\r\n\r\n{"
+            };
+            let mut waiting = vec![0; 64 * 1024];
+            client.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
+            until("the reply to arrive", || {
+                let n = client.peek(&mut waiting).unwrap();
+                String::from_utf8_lossy(&waiting[..n]).contains(last)
+            });
+            // Time for the daemon to close its own side, so that the program's copy is the last.
+            std::thread::sleep(Duration::from_millis(200));
+            program.kill().unwrap();
+            program.wait().unwrap();
+            let mut reply = String::new();
+            let read = client.read_to_string(&mut reply);
+            assert!(
+                read.is_ok() && reply.contains(last),
+                "{path}: {read:?} {reply}"
+            );
+        }
     }
 
     fn pass_minutes(clock: &ManualClock, server: &ControlServer, minutes: u64) {

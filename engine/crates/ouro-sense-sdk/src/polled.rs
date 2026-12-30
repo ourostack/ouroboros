@@ -2,16 +2,17 @@
 
 use std::io::{Read, Result, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 
 /// Windows can answer a read that times out just as data arrives with `WSA_IO_PENDING`
 /// ("Overlapped I/O operation is in progress"), and the data is gone: seen on `windows-latest`
 /// and `windows-2022` (#3590). So this waits first, and reads only what is already there.
 #[derive(Debug)]
-pub struct PolledStream(TcpStream);
+pub struct PolledStream(Arc<TcpStream>);
 
 impl PolledStream {
-    pub fn new(stream: TcpStream) -> Self {
-        Self(stream)
+    pub fn new(stream: impl Into<Arc<TcpStream>>) -> Self {
+        Self(stream.into())
     }
 
     /// The stream itself, to set timeouts or shut it down. Reading from it directly can lose data.
