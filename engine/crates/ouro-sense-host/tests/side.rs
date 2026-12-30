@@ -645,6 +645,7 @@ fn a_non_imessage_direct_refusal_leaves_the_original_answer_available() {
             busy.pass();
             TurnReply::Text("The van comes at noon.".into())
         });
+        *chat.rec.display.lock().unwrap() = Some(Display::default());
         chat.nora("k1", "what time's the van?");
         gate.wait_reached(1);
         chat.pass(31);
@@ -704,11 +705,32 @@ fn a_non_imessage_direct_refusal_leaves_the_original_answer_available() {
             .get_side_effect("out:chat:chat-dm:k1:1")
             .unwrap();
         assert_eq!(
-            original.is_some_and(|record| record.receipt.is_some()),
-            outcome == "refused"
+            original
+                .as_ref()
+                .is_some_and(|record| record.receipt.is_some()),
+            outcome != "unknown"
         );
         let direct = chat.rig.store.get_side_effect(answer.key).unwrap().unwrap();
         assert_eq!(direct.receipt.is_some(), outcome == "receipt");
+        if outcome == "receipt" {
+            assert_eq!(
+                original.unwrap().receipt.unwrap()["external_message_id"],
+                direct.receipt.unwrap()["external_message_id"]
+            );
+        }
+        assert_eq!(
+            chat.rec
+                .display
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .messages
+                .iter()
+                .filter(|message| message.text.trim() == answer.text)
+                .count(),
+            1
+        );
         chat.beside.release();
         chat.end(&gate);
     }

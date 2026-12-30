@@ -237,6 +237,31 @@ impl Host {
             at_ms,
         })
     }
+
+    fn completed_stream(&self, key: &str, stream_id: &str) -> Result<bool, String> {
+        let payload = self
+            .inner
+            .store
+            .side_effect_payload(key)
+            .map_err(|error| error.to_string())?
+            .ok_or("the competing answer has no saved envelope")?;
+        let sent: OutboundParams = serde_json::from_value(payload)
+            .map_err(|error| format!("the competing answer's envelope is invalid: {error}"))?;
+        Ok(sent.kind == OutboundKind::StreamFinal && sent.stream_id.as_deref() == Some(stream_id))
+    }
+
+    fn save_known_delivery(&self, key: &str, delivery: KnownDelivery) -> Result<String, String> {
+        let mut receipt = delivery.receipt;
+        receipt
+            .as_object_mut()
+            .ok_or("the completed reply has an invalid receipt")?
+            .insert("_ouro_delivered_at_ms".into(), json!(delivery.at_ms));
+        self.inner
+            .store
+            .record_receipt(key, &receipt, self.now())
+            .map_err(|error| format!("could not save the completed reply's receipt: {error}"))?;
+        Ok(receipt_message_id(&receipt, &delivery.source_key))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1154,9 +1179,18 @@ fn conv_key(transport: &str, conversation_id: &str) -> String {
 /// The session an inbound message belongs to: its conversation, or the thread it was sent in on
 /// transports that keep a session per thread.
 fn session_of(ck: &str, p: &InboundParams) -> String {
-    match &p.thread_id {
-        Some(t) if !unified_threads(&p.transport) => format!("{ck}#{t}"),
-        _ => ck.to_string(),
+    session_for_thread(ck, &p.transport, p.thread_id.as_deref())
+}
+
+/// The recipient session, using the same thread policy as its inbound turns.
+pub fn session_for_thread(
+    conversation_session: &str,
+    transport: &str,
+    thread: Option<&str>,
+) -> String {
+    match thread {
+        Some(t) if !unified_threads(transport) => format!("{conversation_session}#{t}"),
+        _ => conversation_session.to_string(),
     }
 }
 
@@ -4045,17 +4079,67 @@ impl Host {
             }
             TurnReply::Silent | TurnReply::Sent => {
                 if let (Some(id), Some(started)) = (stream_id, stream) {
-                    // Finish the display only. A failed edit must never resend it as a message.
-                    let _ = self.send_outbound_unjournaled(
-                        ctx,
-                        OutboundKind::StreamFinal,
-                        Some(id),
-                        &started.buffer,
-                    );
+                    match self.wait_stream_answer(ctx.job, &started.buffer) {
+                        Ok(Some(key)) => match self.answer_status(&key) {
+                            Ok(Some("receipt")) => {
+                                return self.deliver(
+                                    ctx,
+                                    OutboundKind::StreamFinal,
+                                    Some(id),
+                                    &started.buffer,
+                                    None,
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                self.alert("outbound_repeat_check_failed", &ctx.job.key, &error)
+                            }
+                        },
+                        Ok(None) => {
+                            // Finish the display only. A failed edit must never resend it as a message.
+                            let _ = self.send_outbound_unjournaled(
+                                ctx,
+                                OutboundKind::StreamFinal,
+                                Some(id),
+                                &started.buffer,
+                            );
+                        }
+                        Err(error) => {
+                            self.alert("outbound_repeat_check_failed", &ctx.job.key, &error)
+                        }
+                    }
                 }
                 if sent {
                     ctx.wrote = true;
                     return true;
+                }
+                let answers = lock(&self.inner.direct_answers)
+                    .iter()
+                    .filter(|answer| answer.chat == ck && answer.owns_answer())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for answer in answers {
+                    let received = self
+                        .completion_answers(&answer, &answer_key(&ctx.job.key, 1))
+                        .and_then(|matches| {
+                            if matches {
+                                self.answer_status(&answer.key)
+                                    .map(|status| status == Some("receipt"))
+                            } else {
+                                Ok(false)
+                            }
+                        });
+                    match received {
+                        Ok(true) => {
+                            ctx.wrote = true;
+                            return true;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            self.alert("outbound_repeat_check_failed", &ctx.job.key, &error);
+                            return false;
+                        }
+                    }
                 }
                 self.rested(ck, &ctx.job.key);
                 if owed::is_owed_replay(&ctx.job.key) {
@@ -5823,6 +5907,7 @@ impl Host {
         let digest = digest_of(&payload);
         let supports = self.idempotent(link);
         let store = &self.inner.store;
+        let mut delivery = None;
         let mut booking = lock(&self.inner.idle.0);
         if approval.is_none() && params.composed_ui.is_none() && params.attachments.is_empty() {
             let began = Instant::now();
@@ -5860,21 +5945,40 @@ impl Host {
                                 ("status", json!(status)),
                             ],
                         );
-                        if params.stream_id.is_some() {
-                            let mut closing = params.clone();
-                            closing.text.clear();
-                            closing.idempotency_key = format!("stream-close:{key}");
-                            closing.kind = OutboundKind::StreamFinal;
-                            if let Err(error) =
-                                link.request(method::OUTBOUND, &closing, SEND_TIMEOUT)
-                            {
-                                self.alert(
-                                    "outbound_repeat_check_failed",
-                                    key,
-                                    &format!("could not close the original stream: {error}"),
-                                );
-                                return false;
+                        if let Some(stream_id) = params.stream_id.as_deref() {
+                            let completed = match self.completed_stream(&sent, stream_id) {
+                                Ok(completed) => completed,
+                                Err(error) => {
+                                    self.alert("outbound_repeat_check_failed", key, &error);
+                                    return false;
+                                }
+                            };
+                            if !completed {
+                                let mut closing = params.clone();
+                                closing.text.clear();
+                                closing.idempotency_key = format!("stream-close:{key}");
+                                closing.kind = OutboundKind::StreamFinal;
+                                if let Err(error) =
+                                    link.request(method::OUTBOUND, &closing, SEND_TIMEOUT)
+                                {
+                                    self.alert(
+                                        "outbound_repeat_check_failed",
+                                        key,
+                                        &format!("could not close the original stream: {error}"),
+                                    );
+                                    return false;
+                                }
                             }
+                        }
+                        if status == "receipt" {
+                            delivery = match self.known_delivery(&sent) {
+                                Ok(delivery) => Some(delivery),
+                                Err(error) => {
+                                    self.alert("outbound_repeat_check_failed", key, &error);
+                                    return false;
+                                }
+                            };
+                            break;
                         }
                         return true;
                     }
@@ -5920,6 +6024,15 @@ impl Host {
                 };
                 if !compatible {
                     return false;
+                }
+                if let Some(delivery) = delivery {
+                    return match self.save_known_delivery(key, delivery) {
+                        Ok(_) => true,
+                        Err(error) => {
+                            self.alert("outbound_repeat_check_failed", key, &error);
+                            false
+                        }
+                    };
                 }
                 if unprompted && self.recheck_unprompted(&link.sense_id, key).is_err() {
                     return false;
@@ -6618,7 +6731,27 @@ impl Host {
                 params.stream_id = Some(stream_id);
             }
         }
-        self.send_unprompted(&link, &params)
+        let delivered = self.send_unprompted(&link, &params)?;
+        let question = lock(&self.inner.direct_answers)
+            .iter()
+            .find(|send| send.chat == ck && send.key == idempotency_key && send.direct)
+            .and_then(|send| send.question.clone());
+        if let Some(question) = question {
+            self.inner
+                .store
+                .settle_owed(&question, self.now())
+                .map_err(|error| {
+                    self.alert(
+                        "outbound_repeat_check_failed",
+                        idempotency_key,
+                        &error.to_string(),
+                    );
+                    format!(
+                        "The text was delivered, but its question could not be settled: {error}"
+                    )
+                })?;
+        }
+        Ok(delivered)
     }
 
     /// The message id of the same text delivered to the same chat, answering the same message
@@ -7008,15 +7141,9 @@ impl Host {
             SideEffectWithPayloadOutcome::Started { .. } => {}
         }
         if let Some(delivery) = delivery {
-            let mut receipt = delivery.receipt;
-            receipt
-                .as_object_mut()
-                .ok_or("the completed reply has an invalid receipt")?
-                .insert("_ouro_delivered_at_ms".into(), json!(delivery.at_ms));
-            store
-                .record_receipt(idempotency_key, &receipt, self.now())
-                .map_err(|e| format!("could not save the completed reply's receipt: {e}"))?;
-            return Ok((receipt_message_id(&receipt, &delivery.source_key), true));
+            return self
+                .save_known_delivery(idempotency_key, delivery)
+                .map(|id| (id, true));
         }
         self.recheck_unprompted(sense_id, idempotency_key)?;
         self.emit(

@@ -291,6 +291,15 @@ impl SenseHandler for Outbox {
 
 /// Connects a plugin for `imessage` to `host` over an in-memory connection.
 fn connect(host: &Host, token: &str, outbox: Arc<Outbox>) -> SenseClient {
+    connect_transport(host, token, outbox, "imessage")
+}
+
+fn connect_transport(
+    host: &Host,
+    token: &str,
+    outbox: Arc<Outbox>,
+    transport: &str,
+) -> SenseClient {
     let host = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
@@ -300,7 +309,7 @@ fn connect(host: &Host, token: &str, outbox: Arc<Outbox>) -> SenseClient {
     };
     let plugin = SenseClient::start(
         ClientConfig::new(
-            "imessage",
+            transport,
             token,
             Capabilities {
                 typing: true,
@@ -334,8 +343,34 @@ impl SenseWorld {
     }
 
     fn with(model: Arc<ScriptedModel>, clock: Arc<dyn Clock>) -> Self {
+        Self::with_transport(model, clock, "imessage")
+    }
+
+    fn with_transport(model: Arc<ScriptedModel>, clock: Arc<dyn Clock>, transport: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path());
+        if transport == "teams" {
+            write(
+                &root,
+                "agent.json",
+                &json!({
+                    "name":"steady",
+                    "outward":{"provider":"synthetic","model":"synthetic-1"},
+                    "inner":{"provider":"synthetic","model":"synthetic-1"},
+                    "senses":{"cli":{"enabled":true},"teams":{"enabled":true}}
+                })
+                .to_string(),
+            );
+            write(
+                &root,
+                "friends/friend-sam.json",
+                &json!({
+                    "id":"friend-sam","name":"Sam Rivera","trustLevel":"family",
+                    "externalIds":[{"provider":"teams","externalId":SAM_PHONE}]
+                })
+                .to_string(),
+            );
+        }
         let gate = Arc::new(Gate::default());
         let tools = TripTools::new(&gate);
         let daemon = Daemon::open(&root).unwrap().with_clock(clock);
@@ -349,9 +384,9 @@ impl SenseWorld {
         )
         .unwrap();
         daemon.attach_sense_host(host.clone());
-        let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
+        let (_, token) = ensure_sense_token(&root, transport).unwrap();
         let outbox = Arc::new(Outbox::default());
-        let plugin = connect(&host, &token, Arc::clone(&outbox));
+        let plugin = connect_transport(&host, &token, Arc::clone(&outbox), transport);
         Self {
             dir,
             daemon,
@@ -2199,6 +2234,7 @@ fn a_thread_answer_survives_a_new_question_and_silent_original_completion() {
                     held.pass();
                     return Ok(says("NO_REPLY"));
                 }
+
                 Ok(if call == 0 {
                     vec![
                         ModelEvent::Block(ouro_core::ContentBlock::tool_use(
@@ -2332,6 +2368,104 @@ fn a_thread_answer_survives_a_new_question_and_silent_original_completion() {
             );
         }
     }
+}
+
+#[test]
+fn a_priority_answer_reaches_the_actual_thread_turn_and_its_next_request() {
+    let model = Arc::new(ScriptedModel::new(Box::new(|req, call| {
+        if serde_json::to_string(&req.messages)
+            .unwrap()
+            .contains("You are answering beside yourself")
+        {
+            return Ok(says("NO_REPLY"));
+        }
+        Ok(if call == 0 {
+            vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                    "lookup-1",
+                    "lookup",
+                    json!({}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            says("NO_REPLY")
+        })
+    })));
+    let clock = Arc::new(ManualClock::new(NOW));
+    let w = SenseWorld::with_transport(model, clock.clone(), "teams");
+    // Builder, 2026-12-30: the required real 31-second tool hold needs 60 seconds of test headroom.
+    *w.gate.patience.lock().unwrap() = Some(Duration::from_secs(60));
+    let incoming = InboundParams {
+        idempotency_key: "question-1".into(),
+        transport: "teams".into(),
+        conversation_id: SAM_CHAT.into(),
+        thread_id: Some("B".into()),
+        sender_external_id: SAM_PHONE.into(),
+        sent_at: NOW,
+        content_blocks: vec![ouro_sense_sdk::ContentBlock::Text {
+            text: "find a table".into(),
+        }],
+        attachments: vec![],
+        transport_meta: json!({"message_id":"question-1"}),
+    };
+    w.plugin().send_inbound(&incoming).unwrap();
+    w.gate.wait_reached(1);
+    std::thread::sleep(Duration::from_secs(31));
+    clock.advance(31_000);
+    let call = json!({
+        "sense":"teams","conversation_id":SAM_CHAT,"text":TRAIN,"in_reply_to":"question-1"
+    });
+    let mut req = TurnRequest::new("cli:dispatch", &format!("/tool send_message {call}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("thread-answer".into());
+    let report = w.daemon.run_turn_arc(&req, dispatch_model(call)).unwrap();
+    assert_eq!(report.status, "completed", "{}", report.text);
+    let receipt: Value = serde_json::from_str(&report.text).unwrap();
+    assert_eq!(receipt["delivered"], true, "{receipt}");
+    assert_eq!(
+        receipt["session"],
+        format!("teams:{SAM_CHAT}#B"),
+        "{receipt}"
+    );
+    assert_eq!(receipt["steered_running_turn"], true, "{receipt}");
+    let params = w.outbox.params.lock().unwrap().last().unwrap().clone();
+    assert_eq!(params.thread_id.as_deref(), Some("B"));
+    assert_eq!(params.in_reply_to.as_deref(), Some("question-1"));
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let requests = w.model.requests();
+    let resumed = serde_json::to_string(requests.last().unwrap()).unwrap();
+    assert!(
+        resumed.contains(TRAIN) && resumed.contains("you sent"),
+        "{resumed}"
+    );
+    let session = format!("teams:{SAM_CHAT}#B");
+    let history = w
+        .host
+        .store()
+        .session_history_blob(&session)
+        .unwrap()
+        .unwrap();
+    assert!(history.contains(TRAIN), "{history}");
+    assert!(
+        w.host
+            .store()
+            .session_history_blob(&format!("teams:{SAM_CHAT}"))
+            .unwrap()
+            .is_none()
+    );
+    let mut next = incoming;
+    next.idempotency_key = "question-2".into();
+    next.content_blocks = vec![ouro_sense_sdk::ContentBlock::Text {
+        text: "what did you tell me?".into(),
+    }];
+    next.transport_meta = json!({"message_id":"question-2"});
+    w.plugin().send_inbound(&next).unwrap();
+    assert!(w.host.wait_idle(WAIT));
+    let later = serde_json::to_string(w.model.requests().last().unwrap()).unwrap();
+    assert!(later.contains(TRAIN), "{later}");
+    assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);
 }
 
 #[test]

@@ -24,6 +24,8 @@ struct Rig {
 
 struct PriorityTurn {
     buffered: bool,
+    ending: ouro_sense_host::runner::TurnReply,
+    runs: Arc<std::sync::atomic::AtomicUsize>,
     began: std::sync::mpsc::Sender<ouro_core::CancelToken>,
     release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
@@ -37,6 +39,7 @@ impl ouro_sense_host::runner::TurnRunner for PriorityTurn {
         if req.session_id.ends_with("#side") {
             return ouro_sense_host::runner::TurnReply::Silent;
         }
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.buffered {
             on_delta("The van ");
             on_delta("comes at noon.");
@@ -50,7 +53,7 @@ impl ouro_sense_host::runner::TurnRunner for PriorityTurn {
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(60))
             .unwrap();
-        ouro_sense_host::runner::TurnReply::Text("The van comes at noon.".into())
+        self.ending.clone()
     }
 
     fn resume(
@@ -77,77 +80,87 @@ fn priority_text_finishes_real_teams_streams_instead_of_crediting_buffered_acks(
     std::thread::scope(|scope| {
         for mode in ["refused", "buffered", "displayed", "unknown"] {
             for explicit in [false, true] {
-                scope.spawn(move || {
-                    let buffered = mode == "buffered";
-                    // Builder, 2026-12-30: keep the second piece buffered throughout the real 31-second hold.
-                    let r = rig_with(OutboundConfig {
-                        stream_every_ms: 10_000,
-                        stream_stall_ms: 60_000,
-                        ..OutboundConfig::default()
-                    });
-                    if mode == "refused" {
-                        r.fake.fail_next_stream(403);
-                    }
-                    if mode == "unknown" {
-                        r.fake.lose_stream_answer();
-                    }
-                    let dir = tempfile::tempdir().unwrap();
-                    let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
-                    let mut config =
-                        HostConfig::new("synthetic-agent", MediaPolicy::new(dir.path()));
-                    config.settle_ms = 0;
-                    config.senses = vec![SenseBinding::new(
-                        "teams",
-                        "secret",
-                        vec![TransportBinding {
-                            transport: "teams".into(),
-                            trust_ceiling: Trust::Family,
-                        }],
-                        true,
-                    )];
-                    let (began, beginning) = std::sync::mpsc::channel();
-                    let (release, released) = std::sync::mpsc::channel();
-                    let runner = Arc::new(PriorityTurn {
-                        buffered,
-                        began,
-                        release: Mutex::new(released),
-                    });
-                    let host = Host::new(HostParts {
-                        config,
-                        store: store.clone(),
-                        runner,
-                        friends: Arc::new(StaticFriends(vec![FriendRecord {
-                            kind: None,
-                            admission_state: None,
-                            id: "synthetic-person".into(),
-                            name: "Synthetic person".into(),
-                            trust_level: Trust::Family,
-                            external_ids: vec![ExternalId {
-                                provider: "teams".into(),
-                                external_id: "29:user-1".into(),
-                                tenant_id: None,
+                for completion in ["text", "silent", "sent", "retired-silent"] {
+                    scope.spawn(move || {
+                        let buffered = mode == "buffered";
+                        // Builder, 2026-12-30: keep the second piece buffered throughout the real 31-second hold.
+                        let r = rig_with(OutboundConfig {
+                            stream_every_ms: 10_000,
+                            stream_stall_ms: 60_000,
+                            ..OutboundConfig::default()
+                        });
+                        if mode == "refused" {
+                            r.fake.fail_next_stream(403);
+                        }
+                        if mode == "unknown" {
+                            r.fake.lose_stream_answer();
+                        }
+                        let dir = tempfile::tempdir().unwrap();
+                        let store = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+                        let mut config =
+                            HostConfig::new("synthetic-agent", MediaPolicy::new(dir.path()));
+                        config.settle_ms = 0;
+                        config.senses = vec![SenseBinding::new(
+                            "teams",
+                            "secret",
+                            vec![TransportBinding {
+                                transport: "teams".into(),
+                                trust_ceiling: Trust::Family,
                             }],
-                        }])),
-                        clock: Arc::new(ouro_core::SystemClock),
-                        telemetry: Arc::new(ouro_core::telemetry::NullSink),
-                    });
-                    let h = host.clone();
-                    let connector = move || -> std::io::Result<Connection> {
-                        let (plugin, server) = duplex();
-                        let h = h.clone();
-                        std::thread::spawn(move || h.serve_connection(server));
-                        Ok(plugin)
-                    };
-                    let handler = Arc::new(r.handler);
-                    let client = ouro_sense_sdk::SenseClient::start(
-                        ouro_sense_sdk::ClientConfig::new("teams", "secret", capabilities()),
-                        Arc::new(connector),
-                        handler.clone(),
-                        Arc::new(ouro_sense_sdk::NullSink),
-                    );
-                    assert!(client.wait_connected(Duration::from_secs(20)));
-                    client
-                        .send_inbound(&ouro_sense_sdk::InboundParams {
+                            true,
+                        )];
+                        let (began, beginning) = std::sync::mpsc::channel();
+                        let (release, released) = std::sync::mpsc::channel();
+                        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                        let runner = Arc::new(PriorityTurn {
+                            buffered,
+                            runs: runs.clone(),
+                            ending: match completion {
+                                "text" => ouro_sense_host::runner::TurnReply::Text(
+                                    "The van comes at noon.".into(),
+                                ),
+                                "sent" => ouro_sense_host::runner::TurnReply::Sent,
+                                _ => ouro_sense_host::runner::TurnReply::Silent,
+                            },
+                            began,
+                            release: Mutex::new(released),
+                        });
+                        let host = Host::new(HostParts {
+                            config,
+                            store: store.clone(),
+                            runner,
+                            friends: Arc::new(StaticFriends(vec![FriendRecord {
+                                kind: None,
+                                admission_state: None,
+                                id: "synthetic-person".into(),
+                                name: "Synthetic person".into(),
+                                trust_level: Trust::Family,
+                                external_ids: vec![ExternalId {
+                                    provider: "teams".into(),
+                                    external_id: "29:user-1".into(),
+                                    tenant_id: None,
+                                }],
+                            }])),
+                            clock: Arc::new(ouro_core::SystemClock),
+                            telemetry: Arc::new(ouro_core::telemetry::NullSink),
+                        });
+                        let h = host.clone();
+                        let connector = move || -> std::io::Result<Connection> {
+                            let (plugin, server) = duplex();
+                            let h = h.clone();
+                            std::thread::spawn(move || h.serve_connection(server));
+                            Ok(plugin)
+                        };
+                        let handler = Arc::new(r.handler);
+                        let connector = Arc::new(connector);
+                        let client = ouro_sense_sdk::SenseClient::start(
+                            ouro_sense_sdk::ClientConfig::new("teams", "secret", capabilities()),
+                            connector.clone(),
+                            handler.clone(),
+                            Arc::new(ouro_sense_sdk::NullSink),
+                        );
+                        assert!(client.wait_connected(Duration::from_secs(20)));
+                        let incoming = ouro_sense_sdk::InboundParams {
                             idempotency_key: "question".into(),
                             transport: "teams".into(),
                             conversation_id: CONV.into(),
@@ -159,82 +172,127 @@ fn priority_text_finishes_real_teams_streams_instead_of_crediting_buffered_acks(
                             }],
                             attachments: vec![],
                             transport_meta: json!({"message_id":"question"}),
-                        })
-                        .unwrap();
-                    let token = beginning.recv_timeout(Duration::from_secs(20)).unwrap();
-                    if buffered {
-                        assert_eq!(r.fake.chat()[0].text, "The van");
-                        r.fake.fail_next_stream(403);
-                        handler.tick(now_ms() + 10_001);
-                        assert_eq!(r.fake.chat()[0].text, "The van");
-                    }
-                    if mode == "refused" {
-                        assert!(r.fake.chat().is_empty());
-                    }
-                    std::thread::sleep(Duration::from_secs(31));
-                    assert!(token.still() >= Duration::from_secs(30));
-                    let text = "The van comes at noon.";
-                    let answer = Handed {
-                        from: "cli:dispatch",
-                        text,
-                        in_reply_to: explicit.then_some("question"),
-                        key: "priority-answer",
-                    };
-                    assert_eq!(
-                        host.relay("teams", CONV, &answer, Trust::Family),
-                        Ok(Relayed::NoRunningTurn)
-                    );
-                    let at = Instant::now();
-                    let result = host.send_proactive_with_receipt(
-                        "teams",
-                        CONV,
-                        answer.in_reply_to,
-                        text,
-                        &[],
-                        answer.key,
-                    );
-                    assert!(at.elapsed() < Duration::from_secs(5));
-                    let record = store.get_side_effect(answer.key).unwrap();
-                    assert!(record.is_some(), "{mode}, explicit={explicit}: {result:?}");
-                    let record = record.unwrap();
-                    if mode == "unknown" {
-                        assert!(result.is_err());
-                        assert!(record.receipt.is_none());
-                    } else {
-                        let (id, replayed) = result.unwrap();
-                        assert!(!id.is_empty() && !replayed);
-                        assert_eq!(record.receipt.unwrap()["external_message_id"], id);
+                        };
+                        client.send_inbound(&incoming).unwrap();
+                        let token = beginning.recv_timeout(Duration::from_secs(20)).unwrap();
+                        if buffered {
+                            assert_eq!(r.fake.chat()[0].text, "The van");
+                            r.fake.fail_next_stream(403);
+                            handler.tick(now_ms() + 10_001);
+                            assert_eq!(r.fake.chat()[0].text, "The van");
+                        }
+                        if mode == "refused" {
+                            assert!(r.fake.chat().is_empty());
+                        }
+                        std::thread::sleep(Duration::from_secs(31));
+                        assert!(token.still() >= Duration::from_secs(30));
+                        let text = "The van comes at noon.";
+                        let answer = Handed {
+                            from: "cli:dispatch",
+                            text,
+                            in_reply_to: explicit.then_some("question"),
+                            key: "priority-answer",
+                        };
                         assert_eq!(
-                            r.fake
-                                .chat()
-                                .iter()
-                                .map(|m| m.text.as_str())
-                                .collect::<Vec<_>>(),
-                            [text]
+                            host.relay("teams", CONV, &answer, Trust::Family),
+                            Ok(Relayed::NoRunningTurn)
                         );
-                    }
-                    host.finish_direct_answer("teams", CONV, answer.key);
-                    release.send(()).unwrap();
-                    assert!(host.wait_idle(Duration::from_secs(20)));
-                    let chat = r.fake.chat();
-                    assert_eq!(chat.len(), 1, "{mode}, explicit={explicit}: {chat:?}");
-                    assert_eq!(chat[0].text, text);
-                    if mode != "unknown" {
-                        let replay = host
-                            .send_proactive_with_receipt(
-                                "teams",
-                                CONV,
-                                answer.in_reply_to,
-                                text,
-                                &[],
-                                answer.key,
-                            )
-                            .unwrap();
-                        assert!(replay.1);
+                        if completion == "retired-silent" {
+                            release.send(()).unwrap();
+                            assert!(host.wait_idle(Duration::from_secs(20)));
+                        }
+                        let at = Instant::now();
+                        let result = host.send_proactive_with_receipt(
+                            "teams",
+                            CONV,
+                            answer.in_reply_to,
+                            text,
+                            &[],
+                            answer.key,
+                        );
+                        assert!(at.elapsed() < Duration::from_secs(5));
+                        let record = store.get_side_effect(answer.key).unwrap();
+                        assert!(record.is_some(), "{mode}, explicit={explicit}: {result:?}");
+                        let record = record.unwrap();
+                        if mode == "unknown" {
+                            assert!(result.is_err());
+                            assert!(record.receipt.is_none());
+                        } else {
+                            let (id, replayed) = result.unwrap();
+                            assert!(!id.is_empty() && !replayed);
+                            assert_eq!(record.receipt.unwrap()["external_message_id"], id);
+                            assert_eq!(
+                                r.fake
+                                    .chat()
+                                    .iter()
+                                    .map(|m| m.text.as_str())
+                                    .collect::<Vec<_>>(),
+                                [text]
+                            );
+                        }
+                        host.finish_direct_answer("teams", CONV, answer.key);
+                        if completion != "retired-silent" {
+                            release.send(()).unwrap();
+                        }
+                        assert!(host.wait_idle(Duration::from_secs(20)));
+                        let chat = r.fake.chat();
+                        assert_eq!(chat.len(), 1, "{mode}, explicit={explicit}: {chat:?}");
+                        assert_eq!(chat[0].text, text);
+                        if mode != "unknown" {
+                            assert_eq!(
+                                store
+                                    .turn_attempt("teams:teams:question")
+                                    .unwrap()
+                                    .unwrap()
+                                    .status,
+                                ouro_arc::TurnStatus::Completed,
+                                "{mode}, {completion}, explicit={explicit}"
+                            );
+                            assert!(store.owed_settled("teams:teams:question").unwrap());
+                        }
+                        let replay = host.send_proactive_with_receipt(
+                            "teams",
+                            CONV,
+                            answer.in_reply_to,
+                            text,
+                            &[],
+                            answer.key,
+                        );
+                        if mode == "unknown" {
+                            assert!(replay.is_err());
+                            assert!(
+                                store
+                                    .get_side_effect(answer.key)
+                                    .unwrap()
+                                    .unwrap()
+                                    .receipt
+                                    .is_none()
+                            );
+                        } else {
+                            assert!(replay.unwrap().1);
+                        }
                         assert_eq!(r.fake.chat().len(), 1);
-                    }
-                    client.shutdown();
-                });
+                        client.shutdown();
+                        if mode != "unknown" {
+                            let reconnect = ouro_sense_sdk::SenseClient::start(
+                                ouro_sense_sdk::ClientConfig::new(
+                                    "teams",
+                                    "secret",
+                                    capabilities(),
+                                ),
+                                connector.clone(),
+                                handler.clone(),
+                                Arc::new(ouro_sense_sdk::NullSink),
+                            );
+                            assert!(reconnect.wait_connected(Duration::from_secs(20)));
+                            assert!(reconnect.send_inbound(&incoming).unwrap().duplicate);
+                            assert!(host.wait_idle(Duration::from_secs(20)));
+                            assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+                            assert_eq!(r.fake.chat().len(), 1);
+                            reconnect.shutdown();
+                        }
+                    });
+                }
             }
         }
     });
