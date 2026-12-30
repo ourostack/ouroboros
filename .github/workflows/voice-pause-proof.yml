@@ -33,7 +33,8 @@ jobs:
           set -euo pipefail
           cp senses/sense-voice/src/media_stream.rs "$RUNNER_TEMP/media_stream.rs"
           cp senses/sense-ahp/src/conn.rs "$RUNNER_TEMP/conn.rs"
-          trap 'cp "$RUNNER_TEMP/media_stream.rs" senses/sense-voice/src/media_stream.rs; cp "$RUNNER_TEMP/conn.rs" senses/sense-ahp/src/conn.rs' EXIT
+          cp crates/ouro-sense-sdk/src/polled.rs "$RUNNER_TEMP/polled.rs"
+          trap 'cp "$RUNNER_TEMP/media_stream.rs" senses/sense-voice/src/media_stream.rs; cp "$RUNNER_TEMP/conn.rs" senses/sense-ahp/src/conn.rs; cp "$RUNNER_TEMP/polled.rs" crates/ouro-sense-sdk/src/polled.rs' EXIT
           python3 - <<'PY'
           from pathlib import Path
           for name in ("senses/sense-voice/src/media_stream.rs", "senses/sense-ahp/src/conn.rs"):
@@ -42,8 +43,13 @@ jobs:
               before = "| std::io::ErrorKind::Interrupted"
               assert text.count(before) == 1
               p.write_text(text.replace(before, ""))
+          p = Path("crates/ouro-sense-sdk/src/polled.rs")
+          text = p.read_text()
+          start = text.index("        // WebSocket writers")
+          end = text.index("\n    }\n\n    fn flush", start)
+          p.write_text(text[:start] + "        self.0.write(buf)" + text[end:])
           PY
-          cargo test --locked -p sense-voice -p sense-ahp --no-run
+          cargo test --locked -p sense-voice -p sense-ahp -p ouro-sense-sdk --no-run
           for package in sense-voice sense-ahp; do
             if cargo test --locked -p "$package" --test "$package" a_short_pause -- --nocapture > "$RUNNER_TEMP/$package-before.log" 2>&1; then
               cat "$RUNNER_TEMP/$package-before.log"
@@ -53,7 +59,16 @@ jobs:
             cat "$RUNNER_TEMP/$package-before.log"
             grep -q 'test result: FAILED' "$RUNNER_TEMP/$package-before.log"
           done
-          echo 'Both uncorrected readers dropped their paused synthetic connection.' >> "$GITHUB_STEP_SUMMARY"
+          grep -q 'caller audio stopped reaching the model' "$RUNNER_TEMP/sense-voice-before.log"
+          grep -q 'connection closed before response' "$RUNNER_TEMP/sense-ahp-before.log"
+          if cargo test --locked -p ouro-sense-sdk --test ouro-sense-sdk a_short_pause_preserves_a_backpressured_sdk_write -- --nocapture > "$RUNNER_TEMP/sdk-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/sdk-before.log"
+            echo "The interrupted-write negative control did not reproduce"
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/sdk-before.log"
+          grep -q 'kind: Interrupted' "$RUNNER_TEMP/sdk-before.log"
+          echo 'Both uncorrected readers dropped their paused synthetic connection. The uncorrected SDK writer returned Interrupted under backpressure.' >> "$GITHUB_STEP_SUMMARY"
       - name: Corrected readers, real closure, and SDK interruption
         run: |
           cargo test --locked -p sense-voice -p sense-ahp -p ouro-sense-sdk

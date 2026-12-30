@@ -269,7 +269,7 @@ fn a_short_pause_preserves_the_ahp_connection() {
         }
     }
     client.ws.close(None).unwrap();
-    assert!(matches!(client.ws.read(), Ok(Message::Close(_))));
+    assert!(client.read().is_none());
     subject.finish();
 }
 

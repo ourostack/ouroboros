@@ -1,1 +1,1 @@
-On Linux, briefly pausing and resuming the voice program no longer ends a phone call or reconnects its voice model. The AHP connection loop also keeps interrupted reads separate from a real disconnect. Closed connections still end normally.
+On Linux, briefly pausing and resuming the voice program no longer ends a phone call or reconnects its voice model. The AHP connection loop also keeps interrupted reads separate from a real disconnect. The shared polling stream retries interrupted writes without dropping or duplicating queued output. Closed connections still end normally.

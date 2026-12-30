@@ -55,7 +55,14 @@ impl Read for PolledStream {
 
 impl Write for PolledStream {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        self.0.write(buf)
+        // WebSocket writers retain buffered frames on an error, but their callers may
+        // disconnect. Retry an interrupted syscall here, before it looks like a lost link.
+        loop {
+            match self.0.write(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
     }
 
     fn flush(&mut self) -> Result<()> {
