@@ -139,6 +139,13 @@ fn only_family_writes_what_acts_for_the_owner() {
             let refused = write(&bundle, trust, path);
             assert!(refused.is_error, "{path}");
             assert!(refused.content.contains("Fix: "), "{}", refused.content);
+            // Its own work is told where it can change who it is; a guest's turn isn't.
+            assert_eq!(
+                refused.content.contains("still yours to change"),
+                trust == Trust::Own && path == "psyche/TACIT.md",
+                "{}",
+                refused.content
+            );
             assert!(write(&home, trust, &nested).is_error, "{nested}");
         }
     }
@@ -163,4 +170,5 @@ fn only_family_writes_what_acts_for_the_owner() {
     // An editor's repository has folders by these names too, and they are only folders.
     assert!(!write(&repo, Trust::Friend, "tools/a.sh").is_error);
     assert!(!write(&bundle, Trust::Family, "habits/x.md").is_error);
+    assert!(!write(&bundle, Trust::Family, "psyche/SOUL.md").is_error);
 }
