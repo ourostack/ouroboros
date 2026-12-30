@@ -255,11 +255,13 @@ pub fn run(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let workers = (interrupted && !matches!(launch.backend, BackendKind::Container { .. }))
         .then(|| descendants::Workers::stop(child.id()));
-    let stopped = foreground.end(interrupted, output_open);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let stopped = workers
-        .map_or(Ok(()), descendants::Workers::finish)
-        .and(stopped);
+    let stopped = foreground.end(interrupted, output_open, || {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(workers) = workers {
+            return workers.finish();
+        }
+        Ok(())
+    });
     if let Err(e) = stopped
         && (interrupted || output_open())
     {
@@ -513,6 +515,63 @@ mod tests {
         assert_eq!(out.exit_code, Some(3));
         assert_eq!(out.stdout.len(), 300_004);
         assert!(out.stdout.ends_with("last"));
+    }
+
+    /// Runs until its limit outside the sandbox, which would refuse `top`.
+    fn interrupted(script: &str) -> RunOutput {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        let launch = Launch {
+            command,
+            backend: BackendKind::Unsandboxed,
+            container: None,
+        };
+        let limits = Limits {
+            timeout_ms: 2_000,
+            ..Limits::default()
+        };
+        run(launch, false, &limits, &CancelToken::new(), None).unwrap()
+    }
+
+    /// A shell that is told to stop can run something else first, in a group of its own.
+    #[test]
+    fn what_a_command_starts_while_it_is_being_stopped_is_stopped_too() {
+        for script in [
+            // The shell's own cleanup.
+            r#"later='setpgrp(0, 0) or die $!; $|=1; print "$$ "; sleep 30'
+               trap '/usr/bin/perl -e "$later"' TERM
+               echo $$; /bin/sleep 20; /bin/sleep 20"#,
+            // The cleanup of a worker that had already left the group.
+            r#"/usr/bin/perl -e 'setpgrp(0, 0) or die $!; $|=1; print "$$ ";
+               $SIG{TERM} = sub { if (!fork) { print "$$ "; sleep 30; exit } wait };
+               sleep 20' ; :"#,
+        ] {
+            let out = interrupted(script);
+            assert!(out.timed_out, "{out:?}");
+            let pids: Vec<_> = out.stdout.split_whitespace().collect();
+            assert_eq!(pids.len(), 2, "its cleanup never started: {out:?}");
+            for pid in pids {
+                assert!(ends(pid), "{pid} survived: {out:?}");
+            }
+        }
+    }
+
+    /// `top` runs as root for everybody, and macOS tells others less about such a process.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_command_running_as_another_user_does_not_hide_the_others() {
+        let out = interrupted(
+            r#"/usr/bin/top -l 0 -s 5 >/dev/null 2>&1 & echo $!
+               /usr/bin/perl -e 'setpgrp(0, 0) or die $!; $|=1; print "$$\n"; sleep 30' &
+               /usr/bin/top -l 0 -s 5 >/dev/null 2>&1 & echo $!
+               wait"#,
+        );
+        assert!(out.timed_out, "{out:?}");
+        let pids: Vec<_> = out.stdout.split_whitespace().collect();
+        assert_eq!(pids.len(), 3, "{out:?}");
+        for pid in pids {
+            assert!(ends(pid), "{pid} survived: {out:?}");
+        }
     }
 
     #[test]

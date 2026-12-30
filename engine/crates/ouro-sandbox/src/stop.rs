@@ -18,7 +18,7 @@ use windows_spawn::{Child, Job};
 /// 250 ms: Copilot, 2026-12-22, the grace the MCP client gives a server it stops, enough for a
 /// short handler without making a cancelled turn wait (an estimate).
 #[cfg(unix)]
-pub(crate) const GRACE: Duration = Duration::from_millis(250);
+const GRACE: Duration = Duration::from_millis(250);
 
 /// The foreground commands running now. Held while one is let run, so none is missed.
 static RUNNING: Mutex<Vec<Arc<Running>>> = Mutex::new(Vec::new());
@@ -273,11 +273,13 @@ impl Foreground {
 
     /// Ends what is left of the command once its call is over. When it was `interrupted`, or its
     /// workers still hold its output open, they first get a moment to clean up after themselves.
-    /// Call it before the command is reaped, so the group is still its own.
+    /// Call it before the command is reaped, so the group is still its own. `before_kill` runs
+    /// once that moment is over, while the group can still be followed to what left it.
     pub(crate) fn end(
         &self,
         interrupted: bool,
         output_open: impl Fn() -> bool,
+        before_kill: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         #[cfg(unix)]
         if self.0.container.is_none() {
@@ -292,11 +294,12 @@ impl Foreground {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
-            return procinfo::signal_group(self.0.pid, libc::SIGKILL);
+            let left = before_kill();
+            return left.and(procinfo::signal_group(self.0.pid, libc::SIGKILL));
         }
         let _ = (interrupted, output_open);
         self.stop();
-        Ok(())
+        before_kill()
     }
 
     #[cfg(windows)]

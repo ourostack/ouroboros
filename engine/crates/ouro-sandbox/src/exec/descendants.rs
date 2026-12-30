@@ -3,13 +3,18 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::stop::GRACE;
+use crate::procinfo;
+
+/// How long one search may take. 2 s: slugger-mini-ouroboros-3740, 2026-12-30, an estimate: a
+/// search takes milliseconds, and only a machine that hardly runs us needs more.
+const SEARCH: Duration = Duration::from_secs(2);
 
 pub(super) struct Workers {
-    outside: Vec<Rc<Worker>>,
+    root: u32,
+    /// Everything found so far, a parent before what it started.
+    known: Vec<Worker>,
     result: io::Result<()>,
 }
 
@@ -18,59 +23,120 @@ impl Workers {
         Self::stop_with(root, children)
     }
 
-    fn stop_with(root: u32, list: impl FnMut(u32, Instant) -> io::Result<Vec<u32>>) -> Self {
+    fn stop_with(root: u32, mut list: impl FnMut(u32, Instant) -> io::Result<Vec<u32>>) -> Self {
         let mut workers = Self {
-            outside: Vec::new(),
+            root,
+            known: Vec::new(),
             result: Ok(()),
         };
-        workers.result = workers.find(root, list);
-        for worker in workers.outside.iter().rev() {
+        for worker in workers.find(Instant::now() + SEARCH, &mut list) {
             // As for the shell, a refusal matters if the final kill is refused too.
-            let _ = worker.signal(libc::SIGTERM);
+            let _ = workers.known[worker].signal(libc::SIGTERM);
         }
         workers
     }
 
+    /// Adds what the shell and the known workers have started, and returns which of it left the
+    /// shell's group. One process that can't be read doesn't hide the others.
     fn find(
         &mut self,
-        root: u32,
-        mut list: impl FnMut(u32, Instant) -> io::Result<Vec<u32>>,
-    ) -> io::Result<()> {
-        let deadline = Instant::now() + GRACE;
-        let mut seen = HashSet::from([root]);
-        let mut pending = vec![(root, None::<Rc<Worker>>)];
-        while let Some((parent, owner)) = pending.pop() {
-            check_deadline(deadline)?;
-            let pids = list(parent, deadline)?;
+        deadline: Instant,
+        list: &mut impl FnMut(u32, Instant) -> io::Result<Vec<u32>>,
+    ) -> Vec<usize> {
+        let mut outside = Vec::new();
+        let mut seen = HashSet::from([self.root]);
+        for worker in &self.known {
+            if worker.current().unwrap_or(true) {
+                seen.insert(worker.pid());
+            }
+        }
+        let mut pending: Vec<Option<usize>> = (0..self.known.len()).map(Some).collect();
+        pending.push(None);
+        while let Some(owner) = pending.pop() {
+            let parent = owner.map_or(self.root, |worker| self.known[worker].pid());
+            if let Err(e) = check_deadline(deadline) {
+                self.failed(e);
+                break;
+            }
             // The shell is still unreaped. For any other parent, discard the list if its
             // pid changed hands while we were reading it.
-            if let Some(worker) = owner
-                && !worker.current()?
-            {
-                continue;
-            }
+            let pids = match list(parent, deadline) {
+                Ok(pids) => match owner.map(|worker| self.known[worker].current()) {
+                    None | Some(Ok(true)) => pids,
+                    Some(Ok(false)) => continue,
+                    Some(Err(e)) => {
+                        self.failed(e);
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    self.failed(e);
+                    continue;
+                }
+            };
             for pid in pids {
-                check_deadline(deadline)?;
                 if pid <= 1 || !seen.insert(pid) {
                     continue;
                 }
-                if let Some((worker, group)) = Worker::child(pid, parent)? {
-                    let child = Rc::new(worker);
-                    // Cleanup owns the identity before another lookup can fail or time out.
-                    if group != root {
-                        self.outside.push(Rc::clone(&child));
+                match Worker::child(pid, parent) {
+                    Ok(Some((worker, group))) => {
+                        let index = self.known.len();
+                        self.known.push(worker);
+                        if group != self.root {
+                            outside.push(index);
+                        }
+                        pending.push(Some(index));
                     }
-                    pending.push((pid, Some(child)));
+                    Ok(None) => {}
+                    Err(e) => self.failed(e),
                 }
             }
         }
-        Ok(())
+        outside
     }
 
+    fn failed(&mut self, error: io::Error) {
+        if self.result.is_ok() {
+            self.result = Err(error);
+        }
+    }
+
+    /// Ends everything the call started. Call it before the shell's group is killed: a killed
+    /// parent no longer leads to what it started.
     pub(super) fn finish(mut self) -> io::Result<()> {
+        self.catch_up();
+        self.kill()
+    }
+
+    /// Finds what was started since the first search, such as a shell's next step or its cleanup.
+    /// A frozen process starts nothing, so a search that finds nothing new is complete.
+    fn catch_up(&mut self) {
+        let deadline = Instant::now() + SEARCH;
+        // The kill that follows reports what can't be signalled.
+        let _ = procinfo::signal_group(self.root, libc::SIGSTOP);
+        let mut frozen = 0;
+        loop {
+            for worker in &self.known[frozen..] {
+                let _ = worker.signal(libc::SIGSTOP);
+            }
+            frozen = self.known.len();
+            self.find(deadline, &mut children);
+            if self.known.len() == frozen || Instant::now() >= deadline {
+                break;
+            }
+        }
+    }
+
+    fn kill(mut self) -> io::Result<()> {
         // A parent before what it started, so no shell sees its child killed and writes about it.
-        for worker in &self.outside {
-            self.result = self.result.and(worker.signal(libc::SIGKILL));
+        for worker in std::mem::take(&mut self.known) {
+            if let Err(e) = worker.signal(libc::SIGKILL)
+                // Linux also refuses to signal another user's process that has already ended.
+                && !procinfo::inspect(worker.pid())
+                    .is_ok_and(|found| found.is_none_or(|info| info.zombie))
+            {
+                self.failed(e);
+            }
         }
         self.result
     }
@@ -86,17 +152,27 @@ fn check_deadline(deadline: Instant) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether this is how `/proc` says that a process has ended, before its file is opened or after.
+#[cfg(target_os = "linux")]
+fn gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
 #[cfg(target_os = "linux")]
 fn children(parent: u32, deadline: Instant) -> io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     let tasks = match std::fs::read_dir(format!("/proc/{parent}/task")) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(pids),
+        Err(e) if gone(&e) => return Ok(pids),
         other => other?,
     };
     for task in tasks {
         check_deadline(deadline)?;
-        let list = match std::fs::read_to_string(task?.path().join("children")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+        let task = match task {
+            Err(e) if gone(&e) => break,
+            other => other?,
+        };
+        let list = match std::fs::read_to_string(task.path().join("children")) {
+            Err(e) if gone(&e) => continue,
             other => other?,
         };
         for pid in list.split_whitespace() {
@@ -108,7 +184,10 @@ fn children(parent: u32, deadline: Instant) -> io::Result<Vec<u32>> {
 }
 
 #[cfg(target_os = "linux")]
-struct Worker(std::os::fd::OwnedFd);
+struct Worker {
+    pid: u32,
+    fd: std::os::fd::OwnedFd,
+}
 
 #[cfg(target_os = "linux")]
 impl Worker {
@@ -126,9 +205,10 @@ impl Worker {
         }
         // SAFETY: this is the only owner of the freshly opened pidfd.
         #[allow(unsafe_code)]
-        let worker = Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) });
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
+        let worker = Self { pid, fd };
         let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if gone(&e) => return Ok(None),
             other => other?,
         };
         // The name can contain spaces, parentheses and non-UTF-8 bytes.
@@ -146,8 +226,16 @@ impl Worker {
         Ok((number()? == parent).then_some((worker, number()?)))
     }
 
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
     fn current(&self) -> io::Result<bool> {
-        self.send(0)
+        match self.send(0) {
+            // It runs as another user.
+            Err(e) if e.raw_os_error() == Some(libc::EPERM) => Ok(true),
+            other => other,
+        }
     }
 
     fn signal(&self, signal: i32) -> io::Result<()> {
@@ -161,7 +249,7 @@ impl Worker {
         let ret = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
+                self.fd.as_raw_fd(),
                 signal,
                 std::ptr::null::<libc::siginfo_t>(),
                 0,
@@ -197,53 +285,32 @@ fn children(parent: u32, deadline: Instant) -> io::Result<Vec<u32>> {
 
 #[cfg(target_os = "macos")]
 struct Worker {
-    pid: i32,
-    start: (u64, u64),
+    pid: u32,
+    start: [u8; 16],
 }
 
 #[cfg(target_os = "macos")]
 impl Worker {
-    fn info(pid: i32) -> io::Result<Option<libc::proc_bsdinfo>> {
-        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-        let size = std::mem::size_of_val(&info) as i32;
-        // SAFETY: PROC_PIDTBSDINFO writes this type, read only on a full reply.
-        #[allow(unsafe_code)]
-        unsafe {
-            if libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            ) == size
-            {
-                return Ok(Some(info.assume_init()));
-            }
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(None);
-        }
-        Err(error)
+    fn child(pid: u32, parent: u32) -> io::Result<Option<(Self, u32)>> {
+        Ok(procinfo::kernel_info(pid)?
+            .filter(|info| info.parent == parent)
+            .map(|info| {
+                let start = info.start;
+                (Self { pid, start }, info.group)
+            }))
     }
 
-    fn child(pid: u32, parent: u32) -> io::Result<Option<(Self, u32)>> {
-        let pid = i32::try_from(pid).map_err(io::Error::other)?;
-        let Some(info) = Self::info(pid)?.filter(|info| info.pbi_ppid == parent) else {
-            return Ok(None);
-        };
-        let start = (info.pbi_start_tvsec, info.pbi_start_tvusec);
-        Ok(Some((Self { pid, start }, info.pbi_pgid)))
+    fn pid(&self) -> u32 {
+        self.pid
     }
 
     fn current(&self) -> io::Result<bool> {
-        Ok(Self::info(self.pid)?
-            .is_some_and(|info| (info.pbi_start_tvsec, info.pbi_start_tvusec) == self.start))
+        Ok(procinfo::kernel_info(self.pid)?.is_some_and(|info| info.start == self.start))
     }
 
     fn signal(&self, signal: i32) -> io::Result<()> {
         if self.current()? {
-            crate::procinfo::send(self.pid, signal)?;
+            procinfo::send(i32::try_from(self.pid).map_err(io::Error::other)?, signal)?;
         }
         Ok(())
     }
@@ -255,7 +322,6 @@ fn partial_discovery_still_stops_the_known_worker() -> io::Result<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Command, Stdio};
-    use std::time::Duration;
 
     let mut control = Command::new("/usr/bin/perl")
         .args(["-e", "alarm 12; <STDIN>"])
@@ -282,7 +348,7 @@ fn partial_discovery_still_stops_the_known_worker() -> io::Result<()> {
             Err(io::ErrorKind::PermissionDenied.into())
         }
     });
-    let result = workers.finish().map_err(|e| e.kind());
+    let result = workers.kill().map_err(|e| e.kind());
     let elapsed = start.elapsed();
     let status = worker.wait()?;
     let unrelated_alive = control.try_wait()?.is_none();
