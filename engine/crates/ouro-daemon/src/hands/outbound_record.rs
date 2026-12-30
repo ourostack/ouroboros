@@ -828,13 +828,8 @@ pub(crate) fn drain_pending_with_store(
     const MAX_CAS_RETRIES: usize = 8;
     let mut committed = false;
     for _ in 0..MAX_CAS_RETRIES {
-        let loaded =
-            load_session_history_authoritative(arc, session, bundle_root).map_err(|e| {
-                format!(
-                    "session history at `{}` is unreadable: {e}",
-                    history_path.display()
-                )
-            })?;
+        let loaded = load_session_history_authoritative(arc, session, bundle_root)
+            .map_err(|e| crate::history_load_error(history_path.clone(), e).to_string())?;
         let mut history = loaded.messages;
         if history
             .last()

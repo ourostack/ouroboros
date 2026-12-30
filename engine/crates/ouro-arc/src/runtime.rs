@@ -110,13 +110,37 @@ pub(crate) enum HistoryCasOutcome {
     Stale,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum SessionHistoryWriteError {
+    #[error("{0}")]
+    Busy(ArcError),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<ArcError> for SessionHistoryWriteError {
+    fn from(error: ArcError) -> Self {
+        if error.is_busy() {
+            Self::Busy(error)
+        } else {
+            Self::Other(error.to_string())
+        }
+    }
+}
+
+impl From<rusqlite::Error> for SessionHistoryWriteError {
+    fn from(error: rusqlite::Error) -> Self {
+        ArcError::from(error).into()
+    }
+}
+
 pub(crate) fn apply_session_history_cas_in_tx(
     tx: &rusqlite::Transaction<'_>,
     session_id: &str,
     blob_key: &str,
     history_json: &str,
     expected_generation: u64,
-) -> std::result::Result<HistoryCasOutcome, String> {
+) -> std::result::Result<HistoryCasOutcome, SessionHistoryWriteError> {
     let existing: Option<(i64, i64)> = tx
         .query_row(
             "SELECT generation, authoritative FROM runtime_blobs WHERE key = ?1",
@@ -124,29 +148,32 @@ pub(crate) fn apply_session_history_cas_in_tx(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(|e| e.to_string())?;
+        .map_err(ArcError::from)?;
     if let Some((gen_raw, auth_raw)) = existing {
         if auth_raw == 0 {
-            return Err(format!(
+            return Err(SessionHistoryWriteError::Other(format!(
                 "session history for `{session_id}` is an unreconciled legacy snapshot; \
                  reconcile before writing"
-            ));
+            )));
         }
         if auth_raw != 1 {
-            return Err(format!(
+            return Err(SessionHistoryWriteError::Other(format!(
                 "invalid runtime_blobs authoritative flag {auth_raw} for `{session_id}`"
-            ));
+            )));
         }
-        let current_gen = u64::try_from(gen_raw)
-            .map_err(|_| format!("invalid runtime_blobs generation {gen_raw}"))?;
+        let current_gen = u64::try_from(gen_raw).map_err(|_| {
+            SessionHistoryWriteError::Other(format!("invalid runtime_blobs generation {gen_raw}"))
+        })?;
         if expected_generation == 0 || expected_generation != current_gen {
             return Ok(HistoryCasOutcome::Stale);
         }
-        let next_gen = expected_generation
-            .checked_add(1)
-            .ok_or_else(|| "session history generation overflow".to_string())?;
-        let expected_i64 = to_i64(expected_generation, "generation").map_err(|e| e.to_string())?;
-        let _ = to_i64(next_gen, "generation").map_err(|e| e.to_string())?;
+        let next_gen = expected_generation.checked_add(1).ok_or_else(|| {
+            SessionHistoryWriteError::Other("session history generation overflow".to_string())
+        })?;
+        let expected_i64 = to_i64(expected_generation, "generation")
+            .map_err(|e| SessionHistoryWriteError::Other(e.to_string()))?;
+        let _ = to_i64(next_gen, "generation")
+            .map_err(|e| SessionHistoryWriteError::Other(e.to_string()))?;
         let changed = tx
             .execute(
                 "UPDATE runtime_blobs \
@@ -154,11 +181,11 @@ pub(crate) fn apply_session_history_cas_in_tx(
                  WHERE key = ?2 AND generation = ?3 AND authoritative = 1",
                 params![history_json, blob_key, expected_i64],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(ArcError::from)?;
         if changed != 1 {
             return Ok(HistoryCasOutcome::Stale);
         }
-        let custody = history_saved(tx, session_id).map_err(|e| e.to_string())?;
+        let custody = history_saved(tx, session_id)?;
         return Ok(HistoryCasOutcome::Committed(next_gen, custody));
     }
     if expected_generation != 0 {
@@ -171,11 +198,11 @@ pub(crate) fn apply_session_history_cas_in_tx(
              ON CONFLICT(key) DO NOTHING",
             params![blob_key, history_json],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(ArcError::from)?;
     if inserted != 1 {
         return Ok(HistoryCasOutcome::Stale);
     }
-    let custody = history_saved(tx, session_id).map_err(|e| e.to_string())?;
+    let custody = history_saved(tx, session_id)?;
     Ok(HistoryCasOutcome::Committed(1, custody))
 }
 
@@ -785,8 +812,16 @@ impl ArcStore {
         &self,
         session_id: &str,
     ) -> Result<Option<StoredSessionHistory>> {
+        self.session_history_blob_with_budget(session_id, SQLITE_BUSY_TIMEOUT)
+    }
+
+    fn session_history_blob_with_budget(
+        &self,
+        session_id: &str,
+        budget: std::time::Duration,
+    ) -> Result<Option<StoredSessionHistory>> {
         let key = session_history_blob_key(session_id);
-        self.read_transaction(|tx| {
+        self.retry_history_read(budget, |tx| {
             let row: Option<(String, i64, i64)> = tx
                 .conn()
                 .query_row(
@@ -842,14 +877,26 @@ impl ArcStore {
         history_json: &str,
         expected_generation: u64,
     ) -> std::result::Result<Option<u64>, String> {
+        self.put_session_history_blob_cas_detailed(session_id, history_json, expected_generation)
+            .map_err(|error| error.to_string())
+    }
+
+    /// As [`Self::put_session_history_blob_cas`], retaining whether a failed write was blocked by
+    /// another process instead of flattening that distinction into its display text.
+    pub fn put_session_history_blob_cas_detailed(
+        &self,
+        session_id: &str,
+        history_json: &str,
+        expected_generation: u64,
+    ) -> std::result::Result<Option<u64>, SessionHistoryWriteError> {
         if session_id.is_empty() {
-            return Err("session_id must not be empty".to_string());
+            return Err(SessionHistoryWriteError::Other(
+                "session_id must not be empty".to_string(),
+            ));
         }
         let blob_key = session_history_blob_key(session_id);
         let mut guard = self.lock_conn();
-        let tx = guard
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match apply_session_history_cas_in_tx(
             &tx,
             session_id,
@@ -858,7 +905,7 @@ impl ArcStore {
             expected_generation,
         )? {
             HistoryCasOutcome::Committed(new_gen, custody) => {
-                tx.commit().map_err(|e| e.to_string())?;
+                tx.commit()?;
                 self.keep_custody(custody);
                 Ok(Some(new_gen))
             }
@@ -915,7 +962,9 @@ impl ArcStore {
             &blob_key,
             history_json,
             expected_generation,
-        )? {
+        )
+        .map_err(|error| error.to_string())?
+        {
             HistoryCasOutcome::Committed(generation, custody) => {
                 tx.commit().map_err(|e| e.to_string())?;
                 self.keep_custody(custody);
@@ -1054,7 +1103,9 @@ impl ArcStore {
                 &blob_key,
                 history_json,
                 expected_generation,
-            )? {
+            )
+            .map_err(|error| error.to_string())?
+            {
                 HistoryCasOutcome::Committed(committed_gen, custody) => {
                     tx.commit().map_err(|e| e.to_string())?;
                     self.keep_custody(custody);

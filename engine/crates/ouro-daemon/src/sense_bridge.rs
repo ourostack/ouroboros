@@ -339,6 +339,8 @@ fn reply_from_error(err: crate::DaemonError) -> TurnReply {
             detail: err.to_string(),
         },
         crate::DaemonError::History { .. }
+        | crate::DaemonError::HistoryBusy { .. }
+        | crate::DaemonError::HistorySaveBusy { .. }
         | crate::DaemonError::Turn(ouro_core::turn::TurnError::HistoryPersist(_)) => {
             TurnReply::Failed {
                 retryable: true,
@@ -1579,6 +1581,32 @@ mod observation_tests {
                 already_sent: false,
             }
         );
+    }
+
+    #[test]
+    fn a_message_whose_history_was_busy_is_answered_again() {
+        for error in [
+            crate::DaemonError::HistoryBusy {
+                path: "history.json".into(),
+                detail: "database is locked".into(),
+            },
+            crate::DaemonError::HistorySaveBusy {
+                path: "history.json".into(),
+                detail: "database is locked".into(),
+            },
+        ] {
+            let reply = reply_from_error(error);
+            assert!(
+                matches!(
+                    reply,
+                    TurnReply::Failed {
+                        retryable: true,
+                        ..
+                    }
+                ),
+                "{reply:?}"
+            );
+        }
     }
 
     #[test]
