@@ -579,8 +579,19 @@ fn paused_voice_subject() {
         bridge_config(cloud),
         Arc::clone(&telemetry) as _,
     ));
-    let (_host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
+    let (host, sense, _audio) = start_sense(bridge, Arc::clone(&telemetry));
     report(sense.local_addr().unwrap());
+    assert_eq!(input(), "reply");
+    assert!(host.push(
+        method::OUTBOUND,
+        &outbound(&host, "CA-PAUSE", "pause-reply", "Still here."),
+        Some(1)
+    ));
+    assert_eq!(
+        recv_response(&host, 1, WAIT).unwrap()["external_message_id"],
+        "resp:pause-reply"
+    );
+    report("reply");
     assert_eq!(input(), "closed");
     assert!(wait_until(WAIT, || sense.handler().active_calls() == 0));
     assert!(telemetry.events().iter().any(|e| e.name == "call_ended"));
@@ -622,6 +633,15 @@ fn a_short_pause_preserves_the_call_and_its_model_connection() {
             assert_eq!(cloud.closed_sessions.load(Ordering::SeqCst), 0);
         }
     }
+    subject.send("reply");
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:pause-reply")));
+    assert_eq!(
+        of_event(&caller.heard, "media")[0]["media"]["payload"],
+        reply_audio(1)
+    );
+    assert_eq!(subject.receive(), "reply");
+    assert_eq!(cloud.sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(cloud.closed_sessions.load(Ordering::SeqCst), 0);
     caller.ws.close(None).unwrap();
     let _ = caller.ws.flush();
     subject.send("closed");

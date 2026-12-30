@@ -66,6 +66,8 @@ impl Subject {
         // The issue's reported pause, not a pause of another process or the machine.
         std::thread::sleep(Duration::from_millis(5));
         self.signal("-CONT");
+        // Let the reader observe the interruption before the parent supplies more data.
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     fn signal(&self, signal: &str) {

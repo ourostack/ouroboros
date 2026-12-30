@@ -70,9 +70,10 @@ jobs:
           grep -q 'kind: Interrupted' "$RUNNER_TEMP/sdk-before.log"
           echo 'Both uncorrected readers dropped their paused synthetic connection. The uncorrected SDK writer returned Interrupted under backpressure.' >> "$GITHUB_STEP_SUMMARY"
       - name: Corrected readers, real closure, and SDK interruption
+        if: ${{ !cancelled() }}
         run: |
           cargo test --locked -p sense-voice -p sense-ahp -p ouro-sense-sdk
-          echo 'Voice: uninterrupted and paused calls kept one model connection; a real close ended the call. AHP: the same connection answered after pauses and completed its close handshake. SDK: Interrupted propagated, subsequent data arrived, and real EOF remained EOF. All owned child processes were reaped.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Voice: uninterrupted and paused calls kept one model connection; a real close ended the call. AHP: the same connection answered after pauses and a real close terminated the transport. SDK: Interrupted propagated, subsequent data arrived, backpressured writes retained every byte, and real EOF remained EOF. All owned child processes were reaped.' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v6
         if: always()
         with:

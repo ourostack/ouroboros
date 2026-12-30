@@ -269,7 +269,21 @@ fn a_short_pause_preserves_the_ahp_connection() {
         }
     }
     client.ws.close(None).unwrap();
-    assert!(client.read().is_none());
+    match client.ws.read() {
+        Ok(Message::Close(_))
+        | Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed)
+        | Err(tungstenite::Error::Protocol(
+            tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+        )) => {}
+        Err(tungstenite::Error::Io(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ) => {}
+        other => panic!("the closed AHP connection did not terminate: {other:?}"),
+    }
     subject.finish();
 }
 
