@@ -211,6 +211,96 @@ fn a_finished_strand_wakes_the_chat_that_asked() {
 }
 
 #[test]
+fn a_job_in_the_main_chat_does_not_start_a_thread_under_the_request() {
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    let mut req = text_from_nora("teams", Trust::Family, WORDS);
+    req.reply_to.as_mut().unwrap().message_id = Some("msg-7".into());
+    let chat = ScriptedModel::new(|step, _| {
+        Ok(match step {
+            0 => call("off", "hand_off", comparison()),
+            _ => say("On it."),
+        })
+    });
+    w.daemon.run_turn_arc(&req, chat).unwrap();
+    w.settle();
+    let sent = w.teams.as_ref().unwrap().sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert_eq!(sent[0].conversation_id, "conv-nora");
+    assert!(sent[0].text.contains("Tram A."));
+    assert_eq!(sent[0].in_reply_to, None);
+}
+
+#[test]
+fn a_handoff_keeps_only_existing_threads_in_the_named_chat() {
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    let arc = w.arc();
+    let heard = |chat: &str, id: &str, thread: Option<&str>, reply: Option<&str>| {
+        let payload = json!({"sense_id": "imessage", "params": {
+            "transport": "imessage", "conversation_id": chat, "thread_id": thread,
+            "transport_meta": {"message_id": id, "reply_to": {"message_id": reply}},
+            "content_blocks": [{"kind": "text", "text": WORDS}]
+        }});
+        arc.record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: &format!("{chat}:{id}"),
+                payload: &payload,
+            },
+            w.clock.now_ms(),
+        )
+        .unwrap();
+    };
+    let address = |id: &str| {
+        let mut job = comparison();
+        job["answer_to"] = json!({
+            "sense": "imessage", "conversation_id": "chat", "in_reply_to": id
+        });
+        let key = w.hand_off(&job).remove(0);
+        let record = arc
+            .get_record(ouro_arc::KIND_HAND_OFFS, &key)
+            .unwrap()
+            .unwrap();
+        record.body["answer_to"].clone()
+    };
+    heard("chat", "main", None, None);
+    heard("other", "elsewhere", Some("main"), None);
+    heard("chat", "threaded", Some("root"), None);
+    heard("chat", "quoted", None, Some("root"));
+    assert_eq!(
+        address("main"),
+        json!({"sense": "imessage", "conversation_id": "chat"})
+    );
+    for id in ["threaded", "quoted"] {
+        assert_eq!(address(id)["in_reply_to"], id);
+    }
+    heard("chat", "later", Some("main"), None);
+    assert_eq!(address("main")["in_reply_to"], "main");
+}
+
+#[test]
+fn a_handoff_can_follow_the_agents_earlier_reply_into_a_thread() {
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    let mut req = text_from_nora("teams", Trust::Family, WORDS);
+    req.reply_to.as_mut().unwrap().message_id = Some("msg-7".into());
+    let chat = ScriptedModel::new(|step, _| {
+        Ok(match step {
+            0 => {
+                let mut to = comparison()["answer_to"].clone();
+                to["text"] = json!("On it.");
+                call("ack", "send_message", to)
+            }
+            1 => call("off", "hand_off", comparison()),
+            _ => say("Started."),
+        })
+    });
+    w.daemon.run_turn_arc(&req, chat).unwrap();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[1].contains("Tram A."));
+}
+
+#[test]
 fn a_less_trusted_turn_neither_reads_nor_cancels_the_wake() {
     let w = world(model(|_, _| Ok(say("Tram A."))));
     let id = w.hand_off(&comparison()).remove(0);
