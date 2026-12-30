@@ -54,10 +54,8 @@ pub use probe::{
     SeatbeltProbe, Selection, WindowsProbe, container_report, landlock_report, seatbelt_report,
     windows_report,
 };
-#[cfg(target_os = "macos")]
-pub use procinfo::boot_session_id;
 pub use procinfo::{
-    ProcInfo, booted_at, holds_lock, inspect as inspect_process, is_alive, kill_group,
+    ProcInfo, boot_session_id, booted_at, holds_lock, inspect as inspect_process, is_alive, kill_group,
     parse_linux_stat, parse_ps,
 };
 pub use seatbelt::{GUEST_PROGRAMS, profile as seatbelt_profile};

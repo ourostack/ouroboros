@@ -1777,7 +1777,7 @@ fn a_job_the_machines_restart_ended_is_started_again_and_any_other_end_is_told()
         if before_boot {
             let dir = w.root.join("state/jobs").join(job_id);
             ended_long_ago(&dir);
-            if cfg!(target_os = "macos") {
+            if cfg!(unix) {
                 std::fs::write(dir.join("boot"), "00000000-0000-0000-0000-000000000000").unwrap();
             }
         }
@@ -1810,7 +1810,7 @@ fn ended_long_ago(job_dir: &std::path::Path) {
         .unwrap();
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn a_clock_step_is_no_restart_and_a_job_with_no_boot_recorded_goes_by_the_times() {
     let w = world();

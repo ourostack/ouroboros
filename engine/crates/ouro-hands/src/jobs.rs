@@ -7,7 +7,7 @@ use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
 use ouro_core::{Clock, OsRng, SystemClock, ToolContext, Trust, random_hex};
 use ouro_sandbox::{
     CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox, SandboxError,
-    SandboxSpec, booted_at, inspect_process, kill_tree, open_plain,
+    SandboxSpec, boot_session_id, booted_at, inspect_process, kill_tree, open_plain,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -117,7 +117,6 @@ fn valid_boot_id(id: &str) -> bool {
         })
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn write_boot_id(dir: &Path, id: &str) -> std::io::Result<()> {
     use std::io::Write;
     ouro_core::private_files::options()
@@ -127,11 +126,20 @@ fn write_boot_id(dir: &Path, id: &str) -> std::io::Result<()> {
         .write_all(id.as_bytes())
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn read_boot_id(dir: &Path) -> Option<String> {
     // A UUID has 36 ASCII characters; one extra byte detects trailing data.
     let file = open_plain(&dir.join("boot")).ok()?;
     std::io::read_to_string(file.take(37)).ok()
+}
+
+/// Whether what a look at the job's pid found is the job; `None` when that can't be told.
+fn still_runs(job: &JobRecord, look: Look) -> Option<bool> {
+    match look.ok()? {
+        Some(found) if !found.zombie => {
+            (job.start_time_ns != 0).then(|| token(found.start_token) == job.start_time_ns)
+        }
+        _ => Some(false),
+    }
 }
 
 /// The container a job runs in, recovered from its recorded backend, so a restarted daemon can
@@ -169,13 +177,7 @@ impl JobManager {
         let elsewhere = self.store.elsewhere();
         move |job| {
             elsewhere(job.machine_id.as_deref())
-                || inspect(job.pid).map_or(true, |found| {
-                    found.is_some_and(|info| {
-                        !info.zombie
-                            && (job.start_time_ns == 0
-                                || token(info.start_token) == job.start_time_ns)
-                    })
-                })
+                || still_runs(job, inspect(job.pid)).unwrap_or(true)
         }
     }
 
@@ -186,11 +188,24 @@ impl JobManager {
     }
 
     fn reconcile_with(&self, inspect: impl Fn(u32) -> Look) -> Result<Vec<String>, JobError> {
-        let alive = self.alive(inspect);
+        let elsewhere = self.store.elsewhere();
+        let boot = boot_session_id().filter(|id| valid_boot_id(id));
         let mut missing = HashMap::new();
         for job in self.store.list_jobs(Some(JobStatus::Running))? {
-            if !waits_here(&job.job_id) && !alive(&job) && !self.finalize(&job)? {
-                missing.insert(job.job_id, job.generation);
+            if waits_here(&job.job_id) || elsewhere(job.machine_id.as_deref()) {
+                continue;
+            }
+            match still_runs(&job, inspect(job.pid)) {
+                // One an older version started has no boot recorded, and it's running in this one.
+                Some(true) => {
+                    if let Some(boot) = &boot {
+                        let _ = write_boot_id(&self.dir.join(&job.job_id), boot);
+                    }
+                }
+                Some(false) if !self.finalize(&job)? => {
+                    missing.insert(job.job_id, job.generation);
+                }
+                _ => {}
             }
         }
         if missing.is_empty() {
@@ -287,8 +302,7 @@ impl JobManager {
                 spec = spec.writes(file);
             }
         }
-        #[cfg(target_os = "macos")]
-        if let Some(boot) = ouro_sandbox::boot_session_id().filter(|id| valid_boot_id(id)) {
+        if let Some(boot) = boot_session_id().filter(|id| valid_boot_id(id)) {
             write_boot_id(&job_dir, &boot).map_err(|e| {
                 undo();
                 JobError::Io(e.to_string())
@@ -384,13 +398,8 @@ impl JobManager {
         let ended = std::fs::metadata(exit_file(&self.dir, &job.job_id))
             .and_then(|file| file.modified())
             .ok();
-        #[cfg(target_os = "macos")]
-        let (ran_in, current) = (
-            read_boot_id(&self.dir.join(&job.job_id)),
-            ouro_sandbox::boot_session_id(),
-        );
-        #[cfg(not(target_os = "macos"))]
-        let (ran_in, current) = (None::<String>, None::<String>);
+        let ran_in = read_boot_id(&self.dir.join(&job.job_id));
+        let current = boot_session_id();
         ended_before_boot(ended, booted_at(), ran_in.as_deref(), current.as_deref())
     }
 
@@ -497,7 +506,7 @@ mod tests {
     }
 
     #[test]
-    fn mac_boot_evidence_is_private_and_never_replaces_a_file() {
+    fn boot_evidence_is_private_and_never_replaces_a_file() {
         let dir = tempfile::tempdir().unwrap();
         let boot = "12345678-1234-1234-1234-123456789abc";
         assert!(read_boot_id(dir.path()).is_none());
@@ -519,6 +528,65 @@ mod tests {
         }
         std::fs::write(dir.path().join("boot"), format!("{boot}extra")).unwrap();
         assert!(!valid_boot_id(&read_boot_id(dir.path()).unwrap()));
+    }
+
+    /// A job an older version started runs on through the update, then ends as the clock steps.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_job_with_no_boot_recorded_gets_the_one_it_is_seen_running_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+        let own = std::process::id();
+        let started = token(inspect_process(own).unwrap().unwrap().start_token);
+        let away = "00000000-0000-0000-0000-000000000000";
+        for (id, start_time_ns) in [
+            ("job-seen", started),
+            ("job-recorded", started),
+            // Its process was never looked at, so whose pid this is can't be told.
+            ("job-unsure", 0),
+        ] {
+            std::fs::create_dir(dir.path().join(id)).unwrap();
+            store
+                .register_job(&NewJob {
+                    job_id: id.into(),
+                    pid: own,
+                    pgid: None,
+                    start_time_ns,
+                    command: "test".into(),
+                    sandbox_profile: "test".into(),
+                    log_path: "out.log".into(),
+                })
+                .unwrap();
+        }
+        write_boot_id(&dir.path().join("job-recorded"), away).unwrap();
+        assert!(
+            jobs.reconcile_with(|_| Err(std::io::ErrorKind::WouldBlock.into()))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(read_boot_id(&dir.path().join("job-seen")), None);
+
+        assert!(jobs.reconcile().unwrap().is_empty());
+        let recorded = |id: &str| read_boot_id(&dir.path().join(id));
+        assert_eq!(recorded("job-seen"), boot_session_id());
+        assert_eq!(recorded("job-recorded").as_deref(), Some(away));
+        assert_eq!(recorded("job-unsure"), None);
+
+        for (id, restarted) in [("job-seen", false), ("job-unsure", true)] {
+            std::fs::write(exit_file(dir.path(), id), "143").unwrap();
+            let exit = std::fs::File::options()
+                .write(true)
+                .open(exit_file(dir.path(), id))
+                .unwrap();
+            exit.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+            store
+                .set_job_status(id, 1, JobStatus::Exited, Some(143))
+                .unwrap();
+            let job = store.get_job(id).unwrap().unwrap();
+            assert_eq!(jobs.ended_by_restart(&job), restarted, "{id}");
+        }
     }
 
     #[test]

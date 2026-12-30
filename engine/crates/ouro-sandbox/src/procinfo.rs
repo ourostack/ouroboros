@@ -182,7 +182,8 @@ pub fn booted_at() -> Option<std::time::SystemTime> {
     boot_second().map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
 }
 
-/// The macOS boot session remains the same when the wall clock changes.
+/// Names this start of the machine, which a change of its clock leaves as it is; `None` when this
+/// system can't say.
 #[cfg(target_os = "macos")]
 pub fn boot_session_id() -> Option<String> {
     let mut bytes = [0u8; 37];
@@ -202,6 +203,17 @@ pub fn boot_session_id() -> Option<String> {
         return None;
     }
     String::from_utf8(bytes[..36].to_vec()).ok()
+}
+
+#[cfg(target_os = "linux")]
+pub fn boot_session_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_string())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn boot_session_id() -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "linux")]
