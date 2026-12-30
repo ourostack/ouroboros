@@ -669,7 +669,7 @@ describe("tools-awaiting", () => {
       await fileAwaitDef.handler({ name: "owner_watch", condition: "c", cadence: "5m" }, undefined)
 
       expect(parse(cancelAwaitDef.handler({ name: "stall_check" }, turn("cousin", "turn-b") as any) as string)).toEqual({
-        error: `await "stall_check" was filed in someone else's conversation, so I can't cancel it here`, code: "not-yours",
+        error: expect.stringMatching(/someone else's conversation.*can't cancel or correct/u), code: "not-yours",
       })
       expect(parse(cancelAwaitDef.handler({ name: "owner_watch" }, turn("peer", "turn-b") as any) as string).code).toBe("not-yours")
       expect(parse(cancelAwaitDef.handler({ name: "stall_check" }, turn("peer", "turn-b", "a2a:new-conversation") as any) as string).canceled).toBe("stall_check")
