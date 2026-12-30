@@ -2328,9 +2328,8 @@ impl ModelExecutor for TrimmingExecutor<'_> {
     fn picture_handles(&self, request: &ModelRequest) -> Vec<String> {
         let guarded = self.guard.apply(&request.messages);
         let heard = self.heard(&guarded);
-        let dropped = self.state().dropped;
         let visible = ModelRequest {
-            messages: heard.get(dropped..).unwrap_or_default().to_vec(),
+            messages: self.trimmed(&self.state(), &heard),
             ..request.clone()
         };
         self.inner.picture_handles(&visible)

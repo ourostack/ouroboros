@@ -1324,6 +1324,74 @@ fn pictures_that_fit_again_after_an_omission_can_also_be_repaired() {
 }
 
 #[test]
+fn pictures_in_output_an_overflow_dropped_do_not_hide_a_new_good_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let mut earlier = noras_request_and_a_listing();
+    let ContentBlock::ToolResult { media, .. } = &mut earlier[2].content[0] else {
+        panic!("the listing has no result");
+    };
+    *media = (1..=7)
+        .map(|shade| {
+            let mut png = Vec::new();
+            image::RgbImage::from_pixel(1, 1, image::Rgb([shade, 0, 0]))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let url = format!("data:image/png;base64,{}", STANDARD.encode(png));
+            ContentBlock::media(url, "image/png", None)
+        })
+        .collect();
+    seed_history(&root, "house", &earlier);
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(screenshots(4_000));
+    let model = Scripted::new(|_, request| {
+        let mut results = request.messages.iter().flat_map(|m| &m.content);
+        // Leaving the listing's pictures out isn't enough: its text has to go too.
+        if results.any(|block| {
+            matches!(block, ContentBlock::ToolResult { content, .. } if content.contains("shed/a.txt\nshed"))
+        }) {
+            return Err(overflow());
+        }
+        let look = |n: usize| {
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                format!("picture-{n}"),
+                "screenshot",
+                json!({"n": n}),
+            )))
+        };
+        let looked = |id: &str| id.starts_with("picture-");
+        if !(request.messages.iter()).any(|m| m.tool_uses().iter().any(|(id, ..)| looked(id))) {
+            return stream(vec![
+                look(20),
+                look(21),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]);
+        }
+        let pictures: Vec<_> = request
+            .messages
+            .iter()
+            .flat_map(Message::media_handles)
+            .map(|handle| {
+                let (_, data) = handle.split_once(";base64,").unwrap();
+                *STANDARD.decode(data).unwrap().last().unwrap()
+            })
+            .collect();
+        if pictures.contains(&21) {
+            return Err(ModelError::InvalidRequest("one picture was refused".into()));
+        }
+        assert_eq!(pictures, [20], "the good picture must survive");
+        reply("The good picture arrived.", Usage::default())
+    });
+
+    let report = d
+        .run_turn(&turn("house", "And now?", "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    assert_eq!(report.text, "The good picture arrived.");
+}
+
+#[test]
 fn a_provider_that_takes_less_costs_a_turn_images_and_never_messages() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
