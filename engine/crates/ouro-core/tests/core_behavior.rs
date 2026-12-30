@@ -673,6 +673,32 @@ fn pre_tool_hook_can_block_and_mutate() {
     assert_eq!(content, "redacted by hook");
 }
 
+#[cfg(windows)]
+#[test]
+fn a_hook_reads_and_prints_letters_in_any_console_character_set() {
+    for page in [437, 65001] {
+        let script = format!(
+            "$e = [Text.Encoding]::GetEncoding({page}); \
+             [Console]::InputEncoding = $e; [Console]::OutputEncoding = $e; \
+             $path = ([Console]::In.ReadToEnd() | ConvertFrom-Json).input.path; \
+             if ($path.Length -ne 4) {{ $path = 'misread' }}; \
+             [Console]::Error.WriteLine($path); \
+             [Console]::Out.WriteLine('{{\"decision\":\"block\",\"reason\":\"no ' + $path + '\"}}')"
+        );
+        let config = json!({"hooks": [{"event": "preToolUse", "action": {
+            "command": "powershell",
+            "args": ["-NoProfile", "-NonInteractive", "-Command", script],
+        }}]});
+        let out = hooks_from(&config.to_string()).run(
+            HookEvent::PreToolUse,
+            "read_file",
+            &json!({"path": "café"}),
+        );
+        let blocked = out.blocked.as_deref().unwrap_or_default();
+        assert!(blocked.contains("no café"), "{page}: {out:?}");
+    }
+}
+
 #[test]
 fn session_hooks_inject_context_and_bad_config_is_rejected() {
     let mut rig = Rig::new(vec![]);

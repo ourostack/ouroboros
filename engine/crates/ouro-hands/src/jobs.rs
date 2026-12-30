@@ -462,7 +462,11 @@ impl JobManager {
         }
         let mut buf = Vec::with_capacity((len - start) as usize);
         let _ = file.take(max_bytes as u64).read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
+        let whole = match start {
+            0 => &buf[..],
+            _ => ouro_core::console::after_cut(&buf),
+        };
+        ouro_core::console::read_lossy(whole)
     }
 
     pub fn describe(&self, job: &JobRecord, tail_bytes: usize) -> Value {
@@ -708,6 +712,33 @@ mod tests {
             assert!(warning.contains(id) && warning.contains("may still be running"));
             assert!(warning.contains("registration failed") && warning.contains("job_status"));
             assert_eq!(jobs.recorded(id).unwrap().status, JobStatus::Running);
+        }
+    }
+
+    #[test]
+    fn a_log_tail_starts_at_a_whole_letter_and_reads_the_consoles() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let log = dir.path().join("out.log");
+        store
+            .register_job(&NewJob {
+                job_id: "job-1".into(),
+                pid: 1,
+                pgid: None,
+                start_time_ns: 42,
+                command: "test".into(),
+                sandbox_profile: "test".into(),
+                log_path: log.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let job = store.get_job("job-1").unwrap().unwrap();
+        let jobs = JobManager::new(store, Arc::new(Sandbox::detect()), dir.path());
+        std::fs::write(&log, "→ build ok").unwrap();
+        assert_eq!(jobs.log_tail(&job, 100), "→ build ok");
+        assert_eq!(jobs.log_tail(&job, 11), " build ok");
+        if cfg!(windows) {
+            std::fs::write(&log, b"caf\x82 ok").unwrap();
+            assert_eq!(jobs.log_tail(&job, 100), "café ok");
         }
     }
 }

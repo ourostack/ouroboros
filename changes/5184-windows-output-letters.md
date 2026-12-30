@@ -1,0 +1,1 @@
+On Windows, an agent now sees the letters a command, background job or hook printed in the console's character set, such as é and £. A hook also reads letters like these correctly in its input. A program that prints in Windows' other character set (the ANSI one, as Python does by default when its output isn't a console) can still show wrong letters; make it print UTF-8.
