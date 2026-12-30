@@ -3382,6 +3382,54 @@ fn an_approved_call_runs_in_its_job_while_the_chat_answers() {
     assert!(!world.job_said("dinner").contains("denied"));
 }
 
+/// What went wrong: a job's question went to the agent that had asked for Kit as if it were for that
+/// agent itself, and Zoe's turn in the same chat was told of it.
+#[test]
+fn a_jobs_question_is_for_whoever_the_job_is() {
+    let a = Askers::new();
+    let [ari, kit, zoe] = upstream();
+    let session = format!("a2a:{PEER}");
+    let store = a.world.daemon.arc_store().unwrap();
+    let due = ouro_core::Clock::now_ms(&ouro_core::SystemClock) - 1_000;
+    let task: ouro_arc::ScheduledTask = serde_json::from_value(json!({
+        "id": "dinner", "title": "Book dinner", "prompt": "Book the table.",
+        "schedule": ouro_arc::format_iso8601_utc(due), "next_run_ms": due,
+        "enabled": true, "one_shot": true, "status": "active", "trust": "friend",
+        "created_by_session": session, "created_at_ms": due,
+        "made_for": {
+            "asked": kit, "agent": PEER, "whose": json!(["friend", "b2"]).to_string(),
+            "chat": session, "reply": {"sense": "a2a", "conversation_id": PEER},
+        },
+    }))
+    .unwrap();
+    store.create_scheduled_task(&task).unwrap();
+    let scheduler = ouro_daemon::BackgroundScheduler::new(
+        Arc::clone(&a.world.daemon),
+        Arc::new(Booker(Arc::default())),
+        ouro_daemon::SchedulerConfig::default(),
+    );
+    scheduler.tick();
+    let asked = a.peers.wait_for(1);
+    assert!(asked[0].1.contains("Request 101"), "{asked:?}");
+    assert_eq!(a.peers.asked_by.lock().unwrap()[0], kit);
+
+    // Her turn is told nothing of his question, whatever number she names.
+    let shown = a.shown("deny 101", PEER, &zoe);
+    assert!(shown.contains("no request with that number"), "{shown}");
+    for his in ["Book dinner", "Run `book`"] {
+        assert!(!shown.contains(his), "{shown}");
+    }
+    assert_eq!(a.world.waiting(), 1);
+    // He is told that it still waits, and the owner's yes counts.
+    let shown = a.evidence("approve #101", PEER, &kit);
+    assert!(shown.contains("which still waits"), "{shown}");
+    assert_eq!(a.world.waiting(), 1);
+    let shown = a.evidence("approve 101", PEER, &ari);
+    assert!(shown.contains("[This approved request 101"), "{shown}");
+    scheduler.tick();
+    assert_eq!(a.world.waiting(), 0);
+}
+
 #[test]
 fn two_jobs_can_each_wait_for_a_yes() {
     let (world, _, scheduler) = waiting_jobs(&["lunch", "supper"]);
