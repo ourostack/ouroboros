@@ -1085,7 +1085,7 @@ pub struct Daemon {
     /// was told.
     silent_restarts: Mutex<HashMap<String, (u32, u64, bool)>>,
     /// Whether stderr is a log ([`Self::log_provider_events`]).
-    logs_providers: AtomicBool,
+    logs_providers: Arc<AtomicBool>,
     /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
     /// last looked, each with its session. `None` until it first does.
     in_doubt: Mutex<Option<BTreeMap<String, Value>>>,
@@ -1915,7 +1915,8 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
                     if answer.is_ok() && sent > 0 {
                         self.image_bytes.store(limit, Ordering::SeqCst);
                     }
-                    return answer;
+                    // Only here is it known which images the refused request still had.
+                    return answer.map_err(|e| request.explain_overflow(&request.messages, e));
                 }
             }
         }
@@ -2325,7 +2326,10 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let session = (state.dropped > 0 || state.outputs_before > 0 || differs)
             .then(|| without_cache_marks(self.trimmed(&state, &history)));
         let overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
-            Err(error) if is_context_overflow(&error) => error,
+            Err(error) if is_context_overflow(&error) => {
+                let sent = session.as_deref().unwrap_or(&request.messages);
+                request.explain_overflow(sent, error)
+            }
             other => {
                 let sent = session.as_deref().unwrap_or(&request.messages);
                 let first = state.dropped;
@@ -2365,9 +2369,43 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             .attr("messages_dropped", trim.messages_dropped)
             .attr("outputs_dropped", trim.outputs_dropped),
         );
-        let sent = self.send(request, Some(&working), cancel, &mut state);
+        let sent = self
+            .send(request, Some(&working), cancel, &mut state)
+            .map_err(|error| request.explain_overflow(&working, error));
         let first = state.dropped;
         Self::note_refusal(&mut state, &working, stored, first, sent)
+    }
+}
+
+/// `sink`, whose warnings also go to stderr, scrubbed, when stderr is a log (`logs`).
+pub(crate) fn log_sink(
+    sink: &Arc<surface_usage::LedgerSink>,
+    logs: &AtomicBool,
+    redactor: &Arc<SecretRedactor>,
+) -> Arc<dyn TelemetrySink> {
+    let sink = Arc::clone(sink) as Arc<dyn TelemetrySink>;
+    if !logs.load(Ordering::SeqCst) {
+        return sink;
+    }
+    Arc::new(RedactingSink::new(
+        EchoSink::stderr(sink, Level::Warn),
+        Arc::clone(redactor),
+    ))
+}
+
+/// What a turn's engine reports to. Of its events only a prompt refused as too long also goes to
+/// `log`: others, such as a failed hook's, can quote what the turn was about.
+pub(crate) struct TurnSink {
+    pub(crate) sink: Arc<surface_usage::LedgerSink>,
+    pub(crate) log: Arc<dyn TelemetrySink>,
+}
+
+impl TelemetrySink for TurnSink {
+    fn emit(&self, event: TelemetryEvent) {
+        match event.name.as_str() {
+            "context_overflow" => self.log.emit(event),
+            _ => self.sink.emit(event),
+        }
     }
 }
 
@@ -2471,7 +2509,7 @@ impl Daemon {
             foreground: None,
             stopping: CancelToken::new(),
             silent_restarts: Mutex::default(),
-            logs_providers: AtomicBool::new(false),
+            logs_providers: Arc::default(),
             in_doubt: Mutex::default(),
             #[cfg(windows)]
             foreground_exits: ouro_sandbox::ForegroundExits::default(),
@@ -2806,21 +2844,22 @@ impl Daemon {
         Arc::clone(&self.sink) as Arc<dyn TelemetrySink>
     }
 
-    /// Writes every trim, and the waits, fallbacks and refusals of the lanes built from here on,
-    /// to stderr too, scrubbed. For a daemon, whose stderr is its log; in a chat it is the
-    /// person's terminal.
+    /// Writes every trim, every prompt refused as too long, and the waits, fallbacks and refusals
+    /// of the lanes built from here on, to stderr too, scrubbed. For a daemon, whose stderr is its
+    /// log; in a chat it is the person's terminal.
     pub fn log_provider_events(&self) {
         self.logs_providers.store(true, Ordering::SeqCst);
     }
 
     fn log_sink(&self) -> Arc<dyn TelemetrySink> {
-        if !self.logs_providers.load(Ordering::SeqCst) {
-            return self.telemetry_sink();
+        log_sink(&self.sink, &self.logs_providers, &self.redactor)
+    }
+
+    fn turn_sink(&self) -> TurnSink {
+        TurnSink {
+            sink: Arc::clone(&self.sink),
+            log: self.log_sink(),
         }
-        Arc::new(RedactingSink::new(
-            EchoSink::stderr(self.telemetry_sink(), Level::Warn),
-            self.redactor(),
-        ))
     }
 
     /// Opt a synthetic fixture into observing attributes in memory, never on disk.
@@ -2927,6 +2966,7 @@ impl Daemon {
             clock: Arc::clone(&self.clock),
             redactor: Arc::clone(&self.redactor),
             sink: Arc::clone(&self.sink),
+            logs: Arc::clone(&self.logs_providers),
             policy: self.policy.clone(),
             session_locks: Arc::clone(&self.session_locks),
             lanes: Arc::clone(&self.lanes),
@@ -4850,8 +4890,12 @@ impl Daemon {
                     })?,
                 };
                 let data = self.delegate_subagent(session, task, lane, trust, m)?;
+                let status = data["result"]["status"].as_str().unwrap_or("failed");
+                let completed = status == "completed";
+                let why = data["result"]["summary"].as_str().unwrap_or_default();
+                let why = why.lines().next().filter(|l| !l.trim().is_empty());
                 Ok(json!({
-                    "ok": true,
+                    "ok": completed,
                     "action": "delegate",
                     "data": data,
                     "outcome": {
@@ -4860,9 +4904,10 @@ impl Daemon {
                         "effect": "private",
                         "audience": {"only": true, "who": "only you"},
                         "target": {"kind": "agent", "id": agent},
-                        "state": "done",
-                        "summary": "Delegated sub-agent task completed.",
-                        "postcondition": {"checked": true, "holds": true, "how": "ran isolated sub-agent and persisted record in arc"},
+                        "state": if completed { "done" } else { "failed" },
+                        "summary": format!("Delegated sub-agent task {}.", status.replace('_', " ")),
+                        "error": (!completed).then(|| json!({"code": status, "message": why.unwrap_or(status)})),
+                        "postcondition": {"checked": true, "holds": completed, "how": "ran isolated sub-agent and persisted record in arc"},
                         "receipt": null,
                         "next": [],
                     },
@@ -4982,7 +5027,7 @@ impl Daemon {
             redactor: Arc::clone(&self.redactor),
             clock: Arc::clone(&self.clock),
             rng: Arc::new(OsRng),
-            telemetry: self.telemetry_sink(),
+            telemetry: Arc::new(self.turn_sink()),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
             base: cfg,
@@ -7112,6 +7157,7 @@ impl Daemon {
             }
         }
         let log = self.log_sink();
+        let turn_sink = self.turn_sink();
         let model = SessionMediaExecutor::new(
             model,
             self.bundle().root(),
@@ -7245,14 +7291,17 @@ impl Daemon {
         );
         // A retry adds a new opening, and the steps of its earlier attempts are still its own.
         looped.keep_from = mine;
-        let deps = self.deps(
-            &looped,
-            active_tools.as_ref(),
-            &hooks,
-            &shared.arc,
-            &cancel,
-            &rng,
-        );
+        let deps = TurnDeps {
+            telemetry: &turn_sink,
+            ..self.deps(
+                &looped,
+                active_tools.as_ref(),
+                &hooks,
+                &shared.arc,
+                &cancel,
+                &rng,
+            )
+        };
         looped.state().notice = unseen;
         if trim.trimmed() {
             looped
@@ -7577,7 +7626,7 @@ impl Daemon {
             redactor: Arc::clone(&self.redactor),
             clock: Arc::clone(&self.clock),
             rng: Arc::new(OsRng),
-            telemetry: self.telemetry_sink(),
+            telemetry: Arc::new(self.turn_sink()),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
             base: cfg_preview,
@@ -7863,6 +7912,7 @@ impl Daemon {
         }
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
+        let turn_sink = self.turn_sink();
         let model = SessionMediaExecutor::new(
             model,
             self.bundle().root(),
@@ -7925,14 +7975,17 @@ impl Daemon {
         } else {
             None
         };
-        let deps = self.deps(
-            &looped,
-            active_tools.as_ref(),
-            &hooks,
-            approvals.as_ref().unwrap_or(&shared.arc),
-            &cancel,
-            &rng,
-        );
+        let deps = TurnDeps {
+            telemetry: &turn_sink,
+            ..self.deps(
+                &looped,
+                active_tools.as_ref(),
+                &hooks,
+                approvals.as_ref().unwrap_or(&shared.arc),
+                &cancel,
+                &rng,
+            )
+        };
         // History persistence during approval resume is fatal and serialized with SQLite
         // checkpoint ownership AND expected-generation CAS: never retire a checkpoint if
         // persisting fails, and never let a stalled writer overwrite history after another

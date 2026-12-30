@@ -878,12 +878,24 @@ pub fn run_turn_observed(
     cfg: &TurnConfig,
     history: &mut Vec<Message>,
     user: Message,
+    observer: TurnObserver<'_>,
+) -> Result<TurnOutcome, TurnError> {
+    run_turn_counted(deps, cfg, history, user, observer, &mut Usage::default())
+}
+
+/// Runs a turn like [`run_turn_observed`], adding what it spends to `usage`, which a turn that
+/// fails has spent too.
+pub fn run_turn_counted(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    user: Message,
     mut observer: TurnObserver<'_>,
+    usage: &mut Usage,
 ) -> Result<TurnOutcome, TurnError> {
     let trace = begin_turn_trace(deps, cfg);
     let turn_start = history.len();
     history.push(user);
-    let mut usage = Usage::default();
     let mut no_commit: Option<OnHistoryCommit<'_>> = None;
     let mut dctx = DriveContext {
         turn_start,
@@ -895,7 +907,7 @@ pub fn run_turn_observed(
         ownership_fence: None,
         suspended_successor_generation: None,
     };
-    let outcome = drive(deps, cfg, history, &mut usage, &mut dctx);
+    let outcome = drive(deps, cfg, history, usage, &mut dctx);
     end_turn_trace(deps, cfg, trace, outcome.is_err());
     outcome
 }
@@ -5985,7 +5997,7 @@ fn drive(
                 {
                     return Err(fence.lost_error());
                 }
-                return Err(err.into());
+                return Err(model_failed(deps, cfg, &request, err));
             }
         };
         // Alive until the reply's first words: what comes before them (usage, thinking) says
@@ -6047,7 +6059,7 @@ fn drive(
                 {
                     return Err(fence.lost_error());
                 }
-                return Err(err.into());
+                return Err(model_failed(deps, cfg, &request, err));
             }
         };
         if let Some(fence) = dctx.ownership_fence {
@@ -6096,8 +6108,13 @@ fn drive(
             // Explicit refusals have already ended the turn in the stream collector.
             let blank =
                 text.trim().is_empty() && stop != StopReason::MaxTokens && !continuing && !wrote;
-            let answers_a_chat = can_rest && cfg.chat.is_some();
-            if blank && (!ran_tool || answers_a_chat) && !empty_retried && steps_left {
+            // Someone waits for these words: the chat, or the parent of a sub-agent.
+            let must_answer = can_rest && cfg.chat.is_some() || cfg.subagent_depth > 0;
+            // Out of tokens, it can't be asked again, so it fails here with its reason.
+            let spent = usage.input_tokens + usage.output_tokens;
+            let can_ask =
+                steps_left && !(must_answer && cfg.token_budget.is_some_and(|b| spent >= b));
+            if blank && (!ran_tool || must_answer) && !empty_retried && can_ask {
                 empty_retried = true;
                 deps.telemetry.emit(
                     event(deps, cfg, "empty_end_turn_retry", Level::Warn)
@@ -6105,8 +6122,9 @@ fn drive(
                 );
                 continue;
             }
-            // Only `rest` ends a chat's turn quietly. This fails instead, so it is recovered.
-            if blank && answers_a_chat {
+            // Only `rest` ends a chat's turn quietly. This fails instead, so a chat's turn is
+            // recovered and a parent hears why its sub-agent said nothing.
+            if blank && must_answer {
                 return Err(ModelError::Invalid(format!(
                     "the model's reply was empty (it stopped with {stop:?})"
                 ))
@@ -6273,6 +6291,22 @@ fn drive(
             Step::OwnershipLost(err) => return Err(err),
         }
     }
+}
+
+/// A model call's failure as the turn's. A prompt that was too long is logged with its largest
+/// parts, which the error names too.
+fn model_failed(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    request: &ModelRequest,
+    err: ModelError,
+) -> TurnError {
+    let err = request.explain_overflow(&request.messages, err);
+    if matches!(err, ModelError::ContextOverflow(_)) {
+        deps.telemetry
+            .emit(event(deps, cfg, "context_overflow", Level::Warn).attr("error", err.to_string()));
+    }
+    err.into()
 }
 
 fn loop_broken(
