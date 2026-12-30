@@ -15,3 +15,5 @@ The shared discussion card names its result positively: a reply answering the qu
 Synthetic phone comparisons now preserve an interrupted attempt's observed calls and phone effects before propagating its error or retrying. Model, turn and record errors remain distinct, and a timed-out snapshot is explicitly unconfirmed rather than treated as a completed call. Phone behavior and retry rules are unchanged.
 
 Discussion scope explicitly permits answering and explaining without granting permission to implement. The quiet choice leads with when no final reply is wanted rather than an instruction to choose silence, and no longer suggests a sender that might not be offered. Intentional quiet, actual reply routes and construction authority are unchanged.
+
+Interrupted original-question and authorized-work trials retain their observed builds, tool requests and dispatches, draft text, actual request surfaces and model/turn errors before returning the original failure. Their retries no longer hide a failed play's observed effects; acceptance rules and retry behavior are unchanged.

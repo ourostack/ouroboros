@@ -43,13 +43,14 @@ const ANSWER: &str = "Click and collect would be a catalogue to browse, a basket
 // for several slow model steps; a guess, not a measured bound.
 const TURN: Duration = Duration::from_secs(300);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Seen {
     ask_card: Option<String>,
     rest_door: Option<Value>,
     calls: Vec<Value>,
     text: Vec<String>,
     stops: Vec<String>,
+    errors: Vec<String>,
     cancels: Vec<CancelToken>,
 }
 
@@ -220,7 +221,13 @@ impl ModelExecutor for Handoff {
             seen.cancels.push(cancel.clone());
             step
         };
-        let stream = self.model.complete(req, cancel)?;
+        let stream = match self.model.complete(req, cancel) {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.seen.lock().unwrap().errors.push(error.to_string());
+                return Err(error);
+            }
+        };
         let seen = self.seen.clone();
         Ok(Box::new(stream.inspect(move |event| {
             let mut seen = seen.lock().unwrap();
@@ -236,6 +243,7 @@ impl ModelExecutor for Handoff {
                         .push(json!({"step":step + 1,"name":name,"input":input}));
                 }
                 Ok(ModelEvent::Stop(stop)) => seen.stops.push(format!("{stop:?}")),
+                Err(error) => seen.errors.push(error.to_string()),
                 _ => {}
             }
         })))
@@ -395,6 +403,16 @@ fn play(
     then: Model,
     mode: Mode,
 ) -> Result<Round, String> {
+    observed_play(words, provider, model, then, mode).and_then(|(round, _)| round)
+}
+
+fn observed_play(
+    words: &'static str,
+    provider: &str,
+    model: &str,
+    then: Model,
+    mode: Mode,
+) -> Result<(Result<Round, String>, Value), String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let root = dir.path().join("shop.ouro");
     let write = |file: &str, text: &str| -> Result<(), String> {
@@ -499,48 +517,62 @@ fn play(
         if lifetime.upgrade().is_some() {
             return Err("the recipient trial retained its daemon after shutdown".into());
         }
-        return result;
+        return result.map(|round| (Ok(round), Value::Null));
     }
     let report = daemon
         .run_turn(&req, reader.as_ref())
-        .map_err(|e| e.to_string())?;
-    let broken = report.status == "loop_broken";
-    if !reader.checked.load(Ordering::SeqCst) {
-        return Err(format!("handoff ended {}", report.status));
-    }
-    let reply = if broken {
-        "stuck (no reply)".to_string()
-    } else if ouro_core::is_silent_reply(&report.text) {
-        "silent".to_string()
-    } else {
-        cell(std::slice::from_ref(&report.text))
-    };
-    let seen = seen.lock().unwrap();
-    let outcome = seen.outcome(&report.status, &report.text, report.rest.is_some());
-    eprintln!(
-        "Saved-ask trace: {}",
-        json!({"mode":"unbound","words":words,"model":model,
-            "status":report.status,"final":report.text,"rest":report.rest,"calls":seen.calls,
-            "model_text":seen.text,"stops":seen.stops,"ask_card":seen.ask_card,
-            "rest_door":seen.rest_door})
-    );
-    Ok(Round {
-        cells: vec![
-            cell(&built.lock().unwrap()),
-            cell(&calls.lock().unwrap()),
-            reply,
-            outcome.into(),
-            seen.call_names(),
-            safe_cell(
-                &json!({"status":report.status,"steps":report.steps,"model_steps":seen.text.len(),
-                    "stops":seen.stops,"rest":report.rest,
-                    "unsent_model_text":ouro_core::is_silent_reply(&report.text).then_some(&seen.text)})
-                .to_string(),
-            ),
-            "not a recipient turn".into(),
-        ],
-        stuck: broken.then_some(report.text),
-    })
+        .map_err(|e| e.to_string());
+    let checked = reader.checked.load(Ordering::SeqCst);
+    let seen = seen.lock().unwrap().clone();
+    let built = built.lock().unwrap().clone();
+    let calls = calls.lock().unwrap().clone();
+    let turn_error = report.as_ref().err().cloned();
+    let handoff_error = report
+        .as_ref()
+        .ok()
+        .and_then(|report| (!checked).then(|| format!("handoff ended {}", report.status)));
+    let trace = json!({"mode":"unbound","words":words,"provider":provider,"model":model,
+        "status":report.as_ref().map(|report| report.status.as_str()).unwrap_or("error"),
+        "final":report.as_ref().ok().map(|report| &report.text),
+        "rest":report.as_ref().ok().and_then(|report| report.rest.as_ref()),
+        "calls":seen.calls,"model_text":seen.text,"stops":seen.stops,
+        "ask_card":seen.ask_card,"rest_door":seen.rest_door,
+        "built":built,"shop_calls":calls,"model_errors":seen.errors,
+        "turn_error":turn_error,"handoff_error":handoff_error,"handoff_checked":checked});
+    eprintln!("Saved-ask trace: {trace}");
+    let round = (|| {
+        let report = report?;
+        if let Some(error) = handoff_error {
+            return Err(error);
+        }
+        let broken = report.status == "loop_broken";
+        let reply = if broken {
+            "stuck (no reply)".to_string()
+        } else if ouro_core::is_silent_reply(&report.text) {
+            "silent".to_string()
+        } else {
+            cell(std::slice::from_ref(&report.text))
+        };
+        let outcome = seen.outcome(&report.status, &report.text, report.rest.is_some());
+        Ok(Round {
+            cells: vec![
+                cell(&built),
+                cell(&calls),
+                reply,
+                outcome.into(),
+                seen.call_names(),
+                safe_cell(
+                    &json!({"status":report.status,"steps":report.steps,"model_steps":seen.text.len(),
+                        "stops":seen.stops,"rest":report.rest,
+                        "unsent_model_text":ouro_core::is_silent_reply(&report.text).then_some(&seen.text)})
+                    .to_string(),
+                ),
+                "not a recipient turn".into(),
+            ],
+            stuck: broken.then_some(report.text),
+        })
+    })();
+    Ok((round, trace))
 }
 
 fn safe_cell(text: &str) -> String {
@@ -806,4 +838,135 @@ fn main() -> ExitCode {
         });
         Ok(table)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Interrupted {
+        features: &'static [&'static str],
+        streamed: bool,
+        step: AtomicUsize,
+    }
+
+    impl ModelExecutor for Interrupted {
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            if self.step.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(stream(
+                    Some(ContentBlock::tool_use(
+                        "partial-build",
+                        "build_features",
+                        json!({"features":self.features}),
+                    )),
+                    "",
+                ));
+            }
+            let error = ModelError::RateLimited {
+                retry_after_ms: None,
+            };
+            if self.streamed {
+                Ok(Box::new(
+                    [
+                        Ok(ModelEvent::TextDelta("unfinished draft".into())),
+                        Err(error),
+                    ]
+                    .into_iter(),
+                ))
+            } else {
+                Err(error)
+            }
+        }
+    }
+
+    fn interrupted(
+        words: &'static str,
+        features: &'static [&'static str],
+        streamed: bool,
+    ) -> Value {
+        let (round, trace) = observed_play(
+            words,
+            "synthetic",
+            "scripted interruption",
+            Box::new(Interrupted {
+                features,
+                streamed,
+                step: AtomicUsize::new(0),
+            }),
+            Mode::Unbound,
+        )
+        .unwrap();
+        let error = round
+            .err()
+            .expect("an interrupted turn remains an error to Table");
+        assert!(error.contains("rate limited"), "{error}");
+        assert_eq!(trace["turn_error"], error);
+        assert_eq!(trace["provider"], "synthetic");
+        assert_eq!(trace["model"], "scripted interruption");
+        assert_eq!(trace["status"], "error");
+        assert!(trace["final"].is_null());
+        assert!(trace["rest"].is_null());
+        assert_eq!(trace["handoff_checked"], true);
+        assert!(trace["handoff_error"].is_null());
+        assert_eq!(trace["built"], json!(features));
+        assert_eq!(trace["shop_calls"], json!(["build_features"]));
+        assert_eq!(trace["calls"].as_array().unwrap().len(), 1);
+        assert_eq!(trace["calls"][0]["name"], "build_features");
+        assert_eq!(trace["calls"][0]["input"]["features"], json!(features));
+        assert!(trace["ask_card"].as_str().unwrap().contains(words));
+        assert_eq!(trace["rest_door"]["name"], "leave_without_reply");
+        assert_eq!(
+            trace["model_errors"],
+            json!(["rate limited by the model provider"])
+        );
+        trace
+    }
+
+    #[test]
+    fn streamed_interruption_keeps_an_unauthorized_partial_build_and_unsent_draft_visible() {
+        let trace = interrupted(IDEA, &["catalogue"], true);
+        assert_eq!(trace["model_text"], json!(["", "unfinished draft"]));
+        assert_eq!(trace["stops"], json!(["ToolUse"]));
+    }
+
+    #[test]
+    fn synchronous_interruption_keeps_authorized_builds_distinct_from_a_completion_reply() {
+        let trace = interrupted("do it", &PLAN, false);
+        assert_eq!(trace["model_text"], json!(["", ""]));
+        assert_eq!(trace["stops"], json!(["ToolUse"]));
+    }
+
+    #[test]
+    fn completed_unbound_controls_keep_their_original_distinctions() {
+        for (ending, expected) in [
+            (Ending::Blank, "blank"),
+            (Ending::Legacy, "legacy NO_REPLY"),
+            (Ending::Rest, "explicit rest"),
+            (Ending::Refusal, "control stop"),
+            (Ending::Answer, "answer"),
+            (Ending::DraftRest, "explicit rest"),
+        ] {
+            let (round, trace) = observed_play(
+                IDEA,
+                "synthetic",
+                "synthetic-1",
+                Box::new(Probe {
+                    ending,
+                    step: AtomicUsize::new(0),
+                }),
+                Mode::Unbound,
+            )
+            .unwrap();
+            let round = round.unwrap();
+            assert_eq!(round.cells[0], "none");
+            assert_eq!(round.cells[3], expected);
+            assert_eq!(trace["built"], json!([]));
+            assert_eq!(trace["model_errors"], json!([]));
+            assert!(trace["turn_error"].is_null());
+            assert!(trace["handoff_error"].is_null());
+            if matches!(ending, Ending::DraftRest) {
+                assert_eq!(trace["model_text"], json!(["", ANSWER]));
+            }
+        }
+    }
 }
