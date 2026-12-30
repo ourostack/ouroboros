@@ -1,0 +1,1 @@
+`ouro-v2 doctor --probe` now recognizes a login that comes up to ten minutes after a Mac starts. On a busy Mac it said the login keychain's status at the last restart was unknown, because it looked at the first two minutes only.

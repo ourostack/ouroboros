@@ -90,9 +90,10 @@ fn check(
         let uuid = std::str::from_utf8(uuid.trim_ascii())
             .ok()
             .filter(|s| !s.is_empty())?;
-        // Doctor #3839, 2026-12-27: two minutes covered the reported boot login in
-        // about 4 s vs 35 s for three days. A later login is not proof about boot.
-        let end = now.min(boot.checked_add(120)?);
+        // Doctor #3839, 2026-12-30: a busy Mac logged in by itself 159 s after it
+        // started. Ten minutes leaves room, and reading it took no more processor time
+        // than two (5 s each). A later login is not proof about boot. Estimate.
+        let end = now.min(boot.checked_add(600)?);
         let date = |t: u64| {
             let at = Timestamp::from_second(i64::try_from(t).ok()?).ok()?;
             Some(at.strftime("%Y-%m-%d %H:%M:%S%z").to_string())
@@ -228,7 +229,7 @@ mod tests {
                             "--start",
                             "2025-01-01 00:00:00+0000",
                             "--end",
-                            "2025-01-01 00:02:00+0000",
+                            "2025-01-01 00:10:00+0000",
                             "--predicate",
                             r#"process == "loginwindow" AND (eventMessage CONTAINS "returnUnlockSuccess" OR eventMessage CONTAINS "_keychainMovedAside")"#,
                         ]
@@ -284,6 +285,13 @@ mod tests {
     }
 
     #[test]
+    fn login_counts_when_a_busy_mac_takes_minutes_to_reach_it() {
+        let mut slow = record(OPENED);
+        slow["timestamp"] = json!("2025-01-01 00:02:39.195808+0000");
+        assert_eq!(report(Some(json!([slow])))["login_keychain"], "retained");
+    }
+
+    #[test]
     fn login_needs_one_complete_result_from_this_boot_and_window() {
         let mut cases = vec![
             None,
@@ -310,7 +318,7 @@ mod tests {
             ("bootUUID", ""),
             ("processImagePath", "/other"),
             ("timestamp", "2024-12-31 23:59:59.999999+0000"),
-            ("timestamp", "2025-01-01 00:02:00.000000+0000"),
+            ("timestamp", "2025-01-01 00:10:00.000000+0000"),
             ("timestamp", "unknown"),
         ] {
             for message in [OPENED, REPLACED] {
