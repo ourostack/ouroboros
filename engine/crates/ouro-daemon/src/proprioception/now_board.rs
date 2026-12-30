@@ -18,6 +18,7 @@ use crate::heart::obligations::{
 };
 use crate::local_time;
 use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
+use crate::proprioception::card_words::CardDesks;
 use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
@@ -451,12 +452,7 @@ impl View<'_> {
         tasks.sort_by_key(|t| t.next_run_ms.unwrap_or(u64::MAX));
         let live: Vec<(&ScheduledTask, String)> = tasks
             .iter()
-            .map(|t| {
-                let command = watches.get(&t.id).map_or("", |m| &m.command);
-                let by = t.created_by_session.as_deref().unwrap_or_default();
-                let words = [&t.id, &t.title, &t.prompt, command, by].join("\n");
-                (t, words)
-            })
+            .map(|t| (t, monitors::words(t, watches.get(&t.id))))
             .collect();
         let mut sessions = self.sessions(&targets, active, running, &live)?;
         {
@@ -470,15 +466,27 @@ impl View<'_> {
                 }
             }
         }
+        let desks = CardDesks::read(self.bundle_root);
         for (on, watch) in &mut there {
             for key in &watch.steps {
                 if let Some(id) = mark(key, format!("watch {} on {on}", watch.id)) {
                     watch.cards.push(id.clone());
                 }
             }
+            // Its machine may lack the card, or be on a build that misses some names.
+            let named = desks.named(&watch.words(), &open.known);
+            let live = named.iter().filter(|id| open.updated.contains_key(*id));
+            watch.cards.extend(live.cloned());
+            if watch.standing && watch.cards.is_empty() {
+                watch.cards.extend(named);
+            }
         }
+        let named: Vec<_> = live
+            .iter()
+            .map(|(_, words)| desks.named(words, &open.known))
+            .collect();
         let mut assigned = HashSet::new();
-        for (task, words) in &live {
+        for ((task, _), cards) in live.iter().zip(&named) {
             let watch = watches.get(&task.id);
             let who = match (watch, task.status.as_str()) {
                 _ if crate::heart::hand_off::is_job(&task.id) => "job",
@@ -491,13 +499,10 @@ impl View<'_> {
             for key in monitors::assigned_steps(task) {
                 if let Some(id) = mark(key, format!("{who} {}", task.id)) {
                     assigned.insert((&task.id, id));
-                    named_card |= open.updated.contains_key(id);
+                    named_card |= id.contains('/');
                 }
             }
-            if !named_card
-                && watch.is_some_and(|m| m.max_wakes > 1)
-                && !open.updated.keys().any(|id| names(words, id))
-            {
+            if !named_card && watch.is_some_and(|m| m.max_wakes > 1) && cards.is_empty() {
                 board.unnamed.push(task.prompt.clone());
             }
         }
@@ -520,9 +525,14 @@ impl View<'_> {
                         .and_then(|at| now_ms.checked_sub(at)),
                     ..Work::default()
                 };
-                for (task, words) in &live {
+                for ((task, words), cards) in live.iter().zip(&named) {
+                    let named = if id.contains('/') {
+                        cards.contains(id)
+                    } else {
+                        names(words, id)
+                    };
                     if !assigned.contains(&(&task.id, id))
-                        && !names(words, id)
+                        && !named
                         && !on.iter().any(|s| names(words, &s.id))
                     {
                         continue;
@@ -1462,6 +1472,12 @@ mod tests {
             )
             .unwrap();
         }
+        for (card, status) in [("held", "paused"), ("over", "done")] {
+            let dir = root.path().join("desk/site").join(card);
+            std::fs::create_dir_all(&dir).unwrap();
+            let page = format!("---\nstatus: {status}\n---\n");
+            std::fs::write(dir.join("task.md"), page).unwrap();
+        }
         let desk = Desk::seen_by(&view, now, &Shelf::default()).unwrap();
         // A second scan would lose every card. Reading every old lane would hit bad history.
         std::fs::rename(root.path().join("desk"), root.path().join("gone")).unwrap();
@@ -1484,7 +1500,23 @@ mod tests {
             "created_by_session": "artist"});
         arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "later", &task)
             .unwrap();
-        let text = view.board(now, Some(&desk)).render().unwrap();
+        for (id, prompt) in [
+            ("held", "Call Sam about site/held"),
+            ("over", "Call Sam about site/over"),
+            ("any", "Call Sam"),
+        ] {
+            let task = json!({"id": id, "title": id, "prompt": prompt, "schedule": "once",
+                "status": "active", "enabled": true, "one_shot": false});
+            arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, id, &task)
+                .unwrap();
+            let watch = json!({"job_id": id, "command": "sleep 600", "cwd": "/", "wake_on": "line",
+                "pattern": "ACT", "max_wakes": 100, "expires_at_ms": now + 3_600_000});
+            arc.put_record(ouro_arc::KIND_JOB_MONITORS, id, &watch)
+                .unwrap();
+        }
+        let board = view.board(now, Some(&desk));
+        assert_eq!(board.unnamed, ["Call Sam"]);
+        let text = board.render().unwrap();
         assert!(text.contains("site/page-0 (updated 44h ago)"), "{text}");
         assert!(text.ends_with("; 122 more"), "{text}");
         assert!(!text.contains("unknown"), "{text}");

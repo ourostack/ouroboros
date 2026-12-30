@@ -7,7 +7,7 @@ use crate::prompt::neutralize_turn_context_tags;
 
 /// The length of an authorized preview. Shortening words never grants access to them.
 pub const GIST_CHARS: usize = 120;
-const CUT: &str = "… [cut; the rest may include a restriction]";
+pub const CUT: &str = "… [cut; the rest may include a restriction]";
 
 /// A session, or a harness part that acted, by its id and as people know it.
 #[derive(Debug, Clone, PartialEq, Eq)]

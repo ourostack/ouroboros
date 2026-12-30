@@ -238,6 +238,8 @@ impl Shelf {
 pub(super) struct OpenCards {
     pub updated: BTreeMap<String, Option<u64>>,
     pub paused: HashSet<String>,
+    /// Every card read, finished and paused ones too.
+    pub known: Vec<String>,
     pub partial: bool,
 }
 
@@ -430,6 +432,7 @@ impl OpenCards {
             visit(id, entry.get(), &page);
         });
         open.partial |= partial;
+        open.known = folders.keys().cloned().collect();
         (open, folders)
     }
 }
@@ -1147,6 +1150,7 @@ mod tests {
         let ids: Vec<_> = open.updated.keys().map(String::as_str).collect();
         assert_eq!(ids, ["site/fallback", "site/open"]);
         assert!(open.partial);
+        assert!(open.known.contains(&"site/paused".to_string()));
         assert_eq!(folders["site/paused"], root.join("desk/site/paused"));
         assert_eq!(folders["site/fallback"], root.join("other/site/fallback"));
     }
