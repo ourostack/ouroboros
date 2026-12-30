@@ -609,6 +609,40 @@ fn low_trust_cannot_approve() {
 }
 
 #[test]
+fn who_asked_can_take_back_a_call_only_someone_else_can_approve() {
+    let mut runner = approval_runner();
+    Arc::get_mut(&mut runner).unwrap().run = Box::new(|_, _| {
+        TurnReply::NeedsApproval(ApprovalPrompt {
+            checkpoint_id: "cp1".into(),
+            digest: "dig1".into(),
+            summary: "Run `deploy`".into(),
+            min_trust: Trust::Own,
+            expires_at_ms: u64::MAX,
+        })
+    });
+    let rig = rig_with(runner, |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    let from = |who: &str, id: &str, text: &str| inbound("chat-dm", "c1", who, id, text);
+    client
+        .send_inbound(&from("bob-ext", "w1", "deploy"))
+        .unwrap();
+    wait_for("card", || rec.texts().len() == 1);
+    assert!(
+        rec.texts()[0].contains("Own or Family trust"),
+        "{:?}",
+        rec.texts()
+    );
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&from("bob-ext", "w2", "1")).unwrap();
+    wait_for("their yes", || rec.texts().len() == 2);
+    assert!(rec.texts()[1].contains("higher trust"), "{:?}", rec.texts());
+    client.send_inbound(&from("bob-ext", "w3", "2")).unwrap();
+    wait_for("their no", || rec.texts().len() == 3);
+    assert_eq!(rec.texts()[2], "approved=false");
+    client.shutdown();
+}
+
+#[test]
 fn streams_always_finish_even_when_the_turn_fails() {
     let rig = rig_with(
         FnRunner::new(|req, on_delta| {

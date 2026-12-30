@@ -763,6 +763,149 @@ fn an_approval_needs_the_trust_of_the_turn_that_asked() {
 }
 
 #[test]
+fn a_refusal_names_the_trust_that_would_let_the_call_through() {
+    let w = world();
+    let watch = json!({"title": "Watch", "prompt": "Tell me.", "on_event": "."});
+    let photo = json!({"as_said": "They asked.", "sense": "chat", "conversation_id": "sam",
+        "attachments": [{"path": "/tmp/photo.png"}]});
+    let later = json!({"title": "Later", "prompt": "Tell me.", "in_minutes": 5});
+    for (tool, input, needs) in [
+        (
+            "track_promise",
+            json!({"action": "open"}),
+            "`track_promise` needs Own or Family trust",
+        ),
+        (
+            "schedule_task",
+            watch,
+            "`schedule_task` with `on_event` needs Own or Family trust",
+        ),
+        (
+            "send_message",
+            photo,
+            "`send_message` with `attachments` needs Family trust",
+        ),
+        (
+            "tune_habit",
+            json!({"id": "tidy"}),
+            "`tune_habit` needs Family trust",
+        ),
+        (
+            "schedule_task",
+            later,
+            "`schedule_task` needs Friend trust or higher",
+        ),
+    ] {
+        let (said, failed) = w.call(SAM, Trust::Acquaintance, tool, input);
+        assert!(failed && said.contains(needs), "{tool}: {said}");
+        assert!(said.contains("this turn has Acquaintance trust"), "{said}");
+    }
+}
+
+#[test]
+fn a_turn_is_told_its_limits_in_the_words_of_its_trust() {
+    let w = world();
+    let offered = Offered::default();
+    let turn = TurnRequest::new("cli", "hello");
+    w.daemon.run_turn(&turn, &offered).unwrap();
+    let tools = offered.0.into_inner().unwrap();
+    for (name, needs) in [
+        ("web_search", "Needs Friend trust or higher."),
+        ("tune_habit", "Needs Family trust."),
+        ("read_file", "Friend trust"),
+    ] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        assert!(tool.description.contains(needs), "{}", tool.description);
+    }
+
+    let model = ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ModelEvent::Block(ContentBlock::text("Hi.")),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    for (session, trust) in [(SAM, Trust::Friend), ("cli", Trust::Own)] {
+        let mut turn = TurnRequest::new(session, "Hello again");
+        turn.trust = trust;
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, &model).unwrap();
+    }
+    for request in model.requests() {
+        let told = format!("{request:?}");
+        for word in ["a guest", "guest's", "or guests"] {
+            let at = told.find(word).map(|at| &told[at..]);
+            let at = at.map(|rest| rest.chars().take(120).collect::<String>());
+            assert_eq!(at, None, "the context names no such level");
+        }
+    }
+    let (said, _) = w.call(
+        SAM,
+        Trust::Friend,
+        "read_file",
+        json!({"path": "arc/notes.md"}),
+    );
+    assert!(said.contains("needs Own or Family trust"), "{said}");
+    assert!(said.contains("this turn has Friend trust"), "{said}");
+}
+
+#[test]
+fn whoever_may_approve_a_call_has_the_trust_it_needs() {
+    use crate::mcp_contract_revalidation::{PAYS, calls, mcp_tools, mock_entry};
+    let server = tempfile::tempdir().unwrap();
+    let mut w = world();
+    let entry = mock_entry("bank", server.path(), "", PAYS, true);
+    let bank = Arc::new(mcp_tools(server.path(), vec![entry]));
+    let daemon = Daemon::open(&w.root).unwrap().with_clock(w.clock.clone());
+    w.daemon = Arc::new(daemon.with_extra_tools(bank));
+    let mut ran = 0;
+    for (input, needs, below) in [
+        (json!({"to": "Robin"}), Trust::Own, Trust::Friend),
+        (json!({"refund": true}), Trust::Family, Trust::Own),
+    ] {
+        for approved in [true, false] {
+            let args = input.clone();
+            let model = Arc::new(ScriptedModel::new(Box::new(move |request, _| {
+                let last = format!("{:?}", request.messages.last());
+                let (block, stop) = match last.contains("ToolResult") {
+                    true => (ContentBlock::text("Done."), StopReason::EndTurn),
+                    false => {
+                        let pay = ContentBlock::tool_use("pay", "mcp__bank__pay", args.clone());
+                        (pay, StopReason::ToolUse)
+                    }
+                };
+                Ok(vec![ModelEvent::Block(block), ModelEvent::Stop(stop)])
+            })));
+            let mut turn = TurnRequest::new(SAM, "Pay Robin");
+            turn.trust = Trust::Friend;
+            w.clock.advance(10);
+            let card = w.daemon.run_turn(&turn, &*model).unwrap().approval.unwrap();
+            let answer = |actor_trust: Trust| {
+                let mut turn = turn.clone();
+                turn.trust = actor_trust;
+                let answer = ApprovalAnswer {
+                    checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+                    digest: card["digest"].as_str().unwrap().into(),
+                    approved,
+                    actor_trust,
+                };
+                w.daemon
+                    .resume_with_cancel_arc(&turn, &answer, model.clone(), CancelToken::new())
+            };
+            if approved {
+                let early = answer(below);
+                assert!(early.is_err(), "{below:?} approved {input}: {early:?}");
+                answer(needs).unwrap();
+                ran += 1;
+            } else {
+                // Whoever asked may still take it back.
+                answer(Trust::Friend).unwrap();
+            }
+            assert_eq!(calls(server.path()).len(), ran, "{input}");
+        }
+    }
+}
+
+#[test]
 fn the_social_picture_is_for_the_agents_own_turns() {
     let mut w = world();
     let path = w.root.join("agent.json");

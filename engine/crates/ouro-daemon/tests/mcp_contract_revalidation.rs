@@ -49,6 +49,8 @@ const FLOAT_ARRAY_BOUNDS: &str = "float_array_bounds";
 const DESTRUCTIVE: &str = "destructive";
 /// Every process adds tools whose `_meta` keeps some or all of their calls to Family trust.
 const NEEDS_FAMILY: &str = "needs_family";
+/// Every process adds `pay`, which is destructive and keeps calls with `refund` to Family trust.
+pub(crate) const PAYS: &str = "pays";
 
 fn deep_true_schema(depth: usize) -> Value {
     let mut schema = json!(true);
@@ -137,6 +139,12 @@ fn v2_tools(change: &str) -> Vec<Value> {
                 }));
             }
         }
+        PAYS => tools.push(json!({
+            "name": "pay",
+            "inputSchema": {"type": "object"},
+            "annotations": {"destructiveHint": true},
+            "_meta": {"ouro.bot/needs-family": ["refund"]},
+        })),
         REMOVED => tools.retain(|t| t["name"] != "read_item"),
         NOT_REPEATABLE => {
             tools[2]["annotations"] = json!({"idempotentHint": false, "destructiveHint": true});
@@ -266,7 +274,7 @@ fn mock_versioned_server() {
     let change = std::env::var("MOCK_V2").unwrap();
     let start = record_start(&dir);
     let version = if start == 1 { 1 } else { 2 };
-    let tools = if version == 1 && change != NEEDS_FAMILY {
+    let tools = if version == 1 && ![NEEDS_FAMILY, PAYS].contains(&&*change) {
         v1_tools()
     } else {
         v2_tools(&change)
@@ -358,11 +366,11 @@ fn starts(dir: &Path) -> usize {
 
 /// Every tool call the server logging to `dir` received: which start took it, the tool and
 /// its arguments.
-fn calls(dir: &Path) -> Vec<String> {
+pub(crate) fn calls(dir: &Path) -> Vec<String> {
     read_lines(&dir.join("calls.log"))
 }
 
-fn mock_entry(
+pub(crate) fn mock_entry(
     name: &str,
     dir: &Path,
     stop: &str,
@@ -396,7 +404,7 @@ fn mock_entry(
 }
 
 /// Restarts 10ms apart, at most 3 a minute: the default cap, without slow tests.
-fn mcp_tools(root: &Path, entries: Vec<McpServerEntry>) -> McpClientTools {
+pub(crate) fn mcp_tools(root: &Path, entries: Vec<McpServerEntry>) -> McpClientTools {
     let redactor = Arc::new(SecretRedactor::new());
     let credentials = Arc::new(CredentialManager::new("mock", Arc::clone(&redactor)));
     McpClientTools::from_entries(root, entries, Vec::new(), credentials, redactor)
