@@ -116,5 +116,34 @@ async function mcp() {
   if (result.code !== 0 || !result.stdout.includes("checks failed")) process.exitCode = 1;
 }
 
-({ minimax, daemon, mcp }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
+async function vault() {
+  const sha = "4584714a5be7b7aa9b22f73d0d23b4bee9790402";
+  for (const file of ["setup.sh", "try.sh", "standin.cjs", "put.cjs", "prompted.py"]) await fixture(sha, file);
+  const setup = path.join(work, "setup.sh");
+  let source = fs.readFileSync(setup, "utf8");
+  source = source.replace("@ouro.bot/cli@$V", path.join(process.env.RUNNER_TEMP, "release", `ouro.bot-cli-${version}.tgz`));
+  fs.writeFileSync(setup, source);
+  const file = path.join(work, "try.sh");
+  source = fs.readFileSync(file, "utf8");
+  source = source.replace('sudo ss -ltnp "sport = :443"; sudo fuser -k 443/tcp 2>/dev/null; sleep 1; rm -f logs/standin.log', 'sleep 1');
+  source += `
+echo "== required reason stays required"
+ouro vault share --agent pip --item lighthouse/short </dev/null 2>&1
+echo "missing-reason exit $?"
+echo "== malformed provider record"
+printf 'SYNTHETIC-NOT-JSON-4704' > invalid-record
+node put.cjs "$P" providers/anthropic anthropic invalid-record
+ouro check --agent pip --lane outward </dev/null 2>&1
+echo "invalid-provider exit $?"
+echo "== installed version after"
+node -p "require('$P/package.json').version"
+`;
+  fs.writeFileSync(file, source);
+  const result = await run("bash", ["try.sh", version], isolation());
+  console.log(scrub(result.stdout));
+  if (result.stderr) console.log(scrub(result.stderr));
+  if (result.code !== 0 || !result.stdout.includes("parts joined again:")) process.exitCode = 1;
+}
+
+({ minimax, daemon, mcp, vault }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
   .catch((error) => { console.error(scrub(String(error))); process.exitCode = 1; });
