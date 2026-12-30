@@ -17,7 +17,6 @@ use ouro_daemon::heart::copies::{
     AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
     report_at, turn_of,
 };
-use ouro_daemon::heart::copies::{Kind, had_elsewhere_at};
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
     TurnRequest, build_sense_host, ensure_sense_token,
@@ -1693,6 +1692,8 @@ fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
     let studio = studio.find(|c| c["name"] == "studio").unwrap();
     assert_eq!(studio["stopped"], true, "{studio}");
 }
+
+use ouro_daemon::heart::copies::{Kind, had_elsewhere_at};
 
 /// A daemon that stops has closed its senses, and the machine an agent left may be gone for good.
 #[test]
