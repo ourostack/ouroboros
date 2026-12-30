@@ -19,6 +19,7 @@ export interface ListedInTurnTool extends OpenAI.ChatCompletionFunctionTool {
 export const DISPATCH_ERRORS = [
   { code: "unknown-tool", means: "No tool has that name in this turn.", fix: "Call one the text suggests, or pick one from this turn's tool list." },
   { code: "server-not-up", means: "The tool's server hasn't started, so the tool isn't in this turn yet.", fix: "Do what the text says: call it again to wait for the server, or say what you couldn't do." },
+  { code: "earlier-change-failed", means: "A change failed earlier in this chat and hasn't succeeded since, so nothing else ran.", fix: "Retry that change exactly, or call again to make the change the person wants now." },
   { code: "invalid-arguments", means: "The arguments don't match the tool's parameters, so it didn't run.", fix: "Call it again with the arguments the text names." },
   { code: "not-allowed", means: "The person this turn is for may not use this tool.", fix: "Use a tool this turn offers, or ask the person to do it." },
   { code: "tool-changed", means: "The tool changed or left this turn's tools after it was offered.", fix: "Pick again from the current tool list." },
