@@ -2464,7 +2464,8 @@ mod first_up {
                 r#"case "$2" in
               daemon-reload) echo reload >> "$HOME/changes";;
               is-enabled) test -f "$HOME/$3.enabled";;
-              is-active) test ! -f "$HOME/no-manager"; test -f "$HOME/$3.active";;
+              is-active) test ! -f "$HOME/no-manager"; test -f "$HOME/$3.active"
+                test ! -f "$HOME/state" || /usr/bin/grep -qx active "$HOME/state";;
               show) test ! -f "$HOME/no-manager" || exit 1
                 if [ "$3" = --property=LoadState ]; then echo not-found; exit; fi
                 if [ "$3" = --property=ActiveState ]; then
@@ -2696,6 +2697,29 @@ mod first_up {
             let stopped = std::fs::read_to_string(h.join("stopped")).unwrap();
             assert_eq!(stopped.trim(), "ouro-v2-daemon-Ada.service", "{state}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn down_knows_its_service_by_another_path_to_the_same_bundle() {
+        let m = Machine::new();
+        let h = m.home.path();
+        write(h, "offline", "");
+        m.cli("up");
+        std::fs::rename(m.root.join("state/daemon.json"), h.join("old")).unwrap();
+        std::os::unix::fs::symlink(&m.root, h.join("100% $mine")).unwrap();
+        let escaped = h.join("100%% $$mine");
+        let unit = h.join(".config/systemd/user/ouro-v2-daemon-Ada.service");
+        let text = std::fs::read_to_string(&unit).unwrap();
+        let (_, end) = text.split_once("\" --lane").unwrap();
+        let start = "[Service]\nExecStart=\"/opt/older/ouro-v2\" up --foreground --bundle";
+        std::fs::write(
+            &unit,
+            format!("{start} \"{}\" --lane{end}", escaped.display()),
+        )
+        .unwrap();
+        let down = m.cli("down");
+        assert_eq!(down["data"]["systemd_unit"], "ouro-v2-daemon-Ada.service");
     }
 
     #[cfg(target_os = "macos")]
