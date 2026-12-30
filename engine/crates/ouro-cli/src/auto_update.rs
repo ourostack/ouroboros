@@ -363,6 +363,30 @@ fn green(lines: &[(String, bool)]) -> BTreeSet<String> {
         .collect()
 }
 
+/// Doctor's notes that are there only while something is unusual, so one that is gone means it is
+/// over: texts that came late, a refused turn, a turn nobody waits for, a task that runs as a
+/// guest. None of them is where a release that can't read its own state would show: `work` and the
+/// daemon's own line are.
+///
+/// `habits`, `copilot` and `sign-ins` aren't here, though the last two can also go when all is
+/// well: each goes too when what it is about can't be read, and no other line has to say so.
+const PASSING_NOTES: &[&str] = &["imessage arrivals", "refusals", "turns", "saved tasks"];
+
+/// The areas that were green `before` and are now red or gone, other than a passing note that is
+/// gone. All of them when doctor gave no answer.
+fn lost<'a>(before: &'a BTreeSet<String>, after: Option<&[(String, bool)]>) -> Vec<&'a String> {
+    let Some(after) = after else {
+        return before.iter().collect();
+    };
+    let still_green = green(after);
+    let over =
+        |area: &str| PASSING_NOTES.contains(&area) && !after.iter().any(|(there, _)| there == area);
+    before
+        .iter()
+        .filter(|area| !still_green.contains(*area) && !over(area))
+        .collect()
+}
+
 /// Why [`restart_onto`] stopped, and how many agents it had restarted by then (counting the
 /// one it stopped at when it restarted that one).
 #[derive(Debug)]
@@ -502,11 +526,8 @@ fn restart_one(
                 why = format!("{} does not run build {build}", agent.name);
                 continue;
             }
-            let now = host.lines(agent).map(|lines| green(&lines));
-            let lost: Vec<&String> = match &now {
-                Some(now) => before.iter().filter(|a| !now.contains(*a)).collect(),
-                None => before.iter().collect(),
-            };
+            let now = host.lines(agent);
+            let lost = lost(before, now.as_deref());
             if lost.is_empty() {
                 return Ok(true);
             }
@@ -1720,6 +1741,9 @@ mod tests {
         }
     }
 
+    /// Doctor's areas, and whether each is fine.
+    type Areas = Vec<(String, bool)>;
+
     /// A test world: one agent on one install, a release, and every step it was asked for.
     struct World {
         now: Cell<u64>,
@@ -1799,6 +1823,8 @@ mod tests {
         state: RefCell<State>,
         hold: RefCell<Option<Hold>>,
         hold_during_checks: RefCell<Option<Hold>>,
+        /// Doctor's lines on the old release and on the new one, instead of the usual ones.
+        line_change: RefCell<Option<[Areas; 2]>>,
         steps: RefCell<Vec<String>>,
     }
 
@@ -1847,6 +1873,7 @@ mod tests {
                 state: RefCell::default(),
                 hold: RefCell::default(),
                 hold_during_checks: RefCell::default(),
+                line_change: RefCell::default(),
                 steps: RefCell::default(),
             }
         }
@@ -2065,6 +2092,13 @@ mod tests {
         fn lines(&self, agent: &Agent) -> Option<Vec<(String, bool)>> {
             if let Some(hold) = self.hold_during_checks.take() {
                 *self.hold.borrow_mut() = Some(hold);
+            }
+            if let Some([before, after]) = self.line_change.borrow().as_ref() {
+                return Some(if *self.installed.borrow() == OLD {
+                    before.clone()
+                } else {
+                    after.clone()
+                });
             }
             let new = *self.installed.borrow() != OLD;
             let unwell = self.unwell_neighbour && agent.name == "neighbour";
@@ -2596,6 +2630,52 @@ mod tests {
             ["install v2-alpha.48", "restart onto v2-alpha.48"]
         );
         assert_eq!(world.state(), State::default());
+    }
+
+    /// An update during which doctor's lines go from `before` to `after`.
+    fn update_between(before: &[(&str, bool)], after: &[(&str, bool)]) -> (World, Done) {
+        let world = World::new(true);
+        let lines = |of: &[(&str, bool)]| of.iter().map(|(a, ok)| ((*a).into(), *ok)).collect();
+        *world.line_change.borrow_mut() = Some([lines(before), lines(after)]);
+        let done = run(&world);
+        (world, done)
+    }
+
+    #[test]
+    fn a_release_that_turns_imessage_healthy_stays() {
+        let before = [("imessage", false), ("imessage arrivals", true)];
+        let (world, done) = update_between(&before, &[("imessage", true)]);
+        assert_eq!(done, onto(NEW));
+        assert_eq!(*world.installed.borrow(), NEW);
+        assert_eq!(world.state(), State::default());
+    }
+
+    #[test]
+    fn a_release_stays_when_a_passing_note_clears_and_goes_when_it_turns_red() {
+        for note in PASSING_NOTES {
+            let before = [("lanes", true), (*note, true)];
+            let (_, cleared) = update_between(&before, &[("lanes", true)]);
+            assert_eq!(cleared, onto(NEW), "{note}");
+            let (_, red) = update_between(&before, &[("lanes", true), (*note, false)]);
+            assert!(matches!(red, Done::RolledBack { .. }), "{note}: {red:?}");
+        }
+    }
+
+    #[test]
+    fn a_release_goes_back_when_imessage_turns_red_or_a_line_is_gone() {
+        let before = [("imessage", true), ("imessage arrivals", true)];
+        let (world, done) = update_between(&before, &[("imessage", false)]);
+        assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+        assert_eq!(*world.installed.borrow(), OLD);
+        assert!(world.state().failed.unwrap().why.contains("imessage"));
+
+        // The last three are gone when what they are about can't be read.
+        for area in ["lanes", "imessage", "habits", "copilot", "sign-ins"] {
+            let (world, done) =
+                update_between(&[("daemon", true), (area, true)], &[("daemon", true)]);
+            assert!(matches!(done, Done::RolledBack { .. }), "{area}: {done:?}");
+            assert!(world.state().failed.unwrap().why.contains(area));
+        }
     }
 
     /// What a daemon says of the traffic in its own journal, with a message every two minutes.
