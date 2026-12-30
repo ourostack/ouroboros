@@ -302,6 +302,7 @@ impl Conv {
         }
         let key = side_key(&first.key, again.then_some(now_ms));
         let (mut sides, stop) = (Vec::new(), CancelToken::new());
+        stop.set_taken_at(Instant::now());
         if again {
             self.unheard.following = Some((first.key.clone(), stop.clone()));
             // One word covers all of theirs, and each such word is a message of its own.

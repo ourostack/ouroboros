@@ -1443,7 +1443,8 @@ impl ArcStore {
     }
 
     /// Records the events `take` gives, in order: only their diagnostic metadata, never their
-    /// attribute maps. An event can come from inside a transaction of this store, so while the
+    /// arbitrary attribute maps. Startup measurements pass the core's content-free schema.
+    /// An event can come from inside a transaction of this store, so while the
     /// connection is in use, or another process is writing, this neither waits nor calls `take`.
     pub fn record_daemon_events(&self, take: impl FnOnce() -> Vec<TelemetryEvent>) -> Result<()> {
         let Some(conn) = self.try_lock_conn() else {
@@ -1464,16 +1465,21 @@ impl ArcStore {
                 Level::Error => "error",
             };
             let turn_id = event.attrs.get("turn_id").and_then(|id| id.as_i64());
+            let preparation = event
+                .preparation_summary()
+                .map(|safe| serde_json::to_string(&safe.attrs))
+                .transpose()?;
             tx.prepare_cached(
-                "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id, preparation) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?
             .execute(params![
                 to_i64(event.ts_ms, "ts_ms")?,
                 level,
                 event.component,
                 event.name,
-                turn_id
+                turn_id,
+                preparation
             ])?;
         }
         tx.commit()?;
