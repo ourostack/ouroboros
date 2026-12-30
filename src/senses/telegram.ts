@@ -193,6 +193,10 @@ export type TelegramOwnerNoticeOutcome = "sent" | "not_sent"
 
 const sentToPeer = (peer: string): string => `Sent to ${peer}; the owner may not have seen it.`
 const acceptedByTelegram = (artifact: TelegramEffectArtifact): boolean => artifact.parts.every((part) => part.state === "accepted" || part.state === "session_recorded")
+/** Telegram refused it, or it was never tried, so sending it again can't repeat it. */
+const safeToSendAgain = (artifact: TelegramEffectArtifact): boolean => !acceptedByTelegram(artifact) && artifact.parts.every((part) => part.state !== "attempting" && part.state !== "indeterminate")
+/** Messages the agent started itself. Never sent into the owner's chat while it is handed to someone else; replies are. */
+const SELF_STARTED_KEY = /^(?:external-event|held-batch|owner-notice|proactive):/u
 
 type TelegramTurnRunner = (options: RunSenseTurnOptions) => Promise<RunSenseTurnResult>
 type TelegramLongPollFactory = (options: TelegramLongPollOptions) => TelegramLongPoll
@@ -1215,9 +1219,11 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   const releaseHeldNoticesToRoute = async (route: OwnerRoute, signal?: AbortSignal): Promise<void> => {
     const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
     for (const notice of readHeldNotices(heldNoticesPath)) {
+      // Telegram already has a part in this one, so only `releaseStartedSends` may finish it.
+      if (getEffectJournal().readByIdempotencyKey(notice.key)) continue
       const critical = isCriticalNoticeKey(notice.key)
       const outcome = await route(ownerRouteItem(notice.key, notice.text, critical, routeWords().keyPrefix))
-      if (outcome.status !== "delivered" && !critical) continue
+      if (outcome.status !== "delivered" && (!critical || ownerChatIsHandedOff())) continue
       writeHeldNotices(heldNoticesPath, readHeldNotices(heldNoticesPath).filter((entry) => entry.key !== notice.key))
       if (outcome.status === "delivered") {
         recordReleasedKeys(routedKeysPath, [notice.key], ownerRoutePeerForAgent(routeWords().peer))
@@ -1226,16 +1232,34 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       await recordAcceptedEffects(sessionPath, [await deliverButlerEffect(fallbackText(notice.text), notice.key, signal)])
     }
   }
+  /** Sends a journaled message exactly as it was first written. One Telegram accepted is not repeated; one in doubt throws. */
+  const finishStartedSend = async (artifact: TelegramEffectArtifact, signal?: AbortSignal): Promise<void> => {
+    const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
+    await recordAcceptedEffects(sessionPath, [await executeAuthorizedEffect({
+      idempotencyKey: artifact.idempotencyKey, target: artifact.target, authorClass: artifact.authorClass, effect: artifact.effect,
+      ...(signal ? { signal } : {}),
+    })])
+  }
+  /** Messages Telegram refused and a handoff then held go out on their own: inside a folded batch they would get a second journal entry. */
+  const releaseStartedSends = async (signal?: AbortSignal): Promise<void> => {
+    if (ownerChatIsHandedOff()) return
+    for (const notice of readHeldNotices(heldNoticesPath)) {
+      const started = getEffectJournal().readByIdempotencyKey(notice.key)
+      if (!started) continue
+      writeHeldNotices(heldNoticesPath, readHeldNotices(heldNoticesPath).filter((entry) => entry.key !== notice.key))
+      await finishStartedSend(started, signal)
+    }
+  }
   let heldNoticeRelease: Promise<void> = Promise.resolve()
   const releaseHeldNotices = async (signal?: AbortSignal): Promise<void> => {
     // Nearly always nothing is held: return without queueing, so ordinary turns and the reconcile tick pay nothing.
     if (readHeldNotices(heldNoticesPath).length === 0) return
     const release = heldNoticeRelease.then(async () => {
+      await releaseStartedSends(signal)
       if (options.ownerRoute) return releaseHeldNoticesToRoute(options.ownerRoute, signal)
       const held = readHeldNotices(heldNoticesPath)
       if (ownerChatIsHandedOff()) return
       const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
-      /* v8 ignore next -- the caller already saw held notices; only a concurrent release can empty the file before this re-read @preserve */
       if (held.length === 0) return
       const folded = foldHeldNotices(held)
       if (held.length > 1) recordReleasedKeys(releasedHeldKeysPath, held.map((notice) => notice.key), folded.key)
@@ -1579,10 +1603,11 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   }) : undefined
   const recoverEffectOutbox = async (): Promise<void> => {
     if (!effectJournal && !existsSync(path.join(agentRoot, "state", "telegram", "effects"))) return
+    const handedOff = ownerChatIsHandedOff()
     await recoverTelegramEffectOutbox({
       store: getEffectJournal(),
       execute: executeAuthorizedEffect,
-      matches: (artifact) => artifact.target.kind === "approved_relationship",
+      matches: (artifact) => artifact.target.kind === "approved_relationship" && !(handedOff && SELF_STARTED_KEY.test(artifact.idempotencyKey)),
     })
     const accepted = getEffectJournal().list().filter((artifact) => artifact.target.kind === "approved_relationship" && artifact.parts.some((part) => part.state === "accepted"))
     for (const artifact of accepted) {
@@ -2202,27 +2227,30 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         const routed = readReleasedKeys(routedKeysPath)
         /** Where a decision's message is, or null when none was started. With an `artifact`, it is sent only once Telegram accepted all of it. */
         const locate = (candidate: string): { held?: true; detail: string; artifact?: TelegramEffectArtifact } | null => {
-          if (held.some((notice) => notice.key === candidate)) return { held: true, detail: options.ownerRoute ? heldForPeer() : HELD_FOR_HANDOFF }
+          const batchKey = released.get(candidate)
+          // A batch that never started leaves its members to be sent on their own, so an accepted message counts wherever it is.
+          const started = [batchKey, candidate].flatMap((sentAs) => (sentAs ? getEffectJournal().readByIdempotencyKey(sentAs) : null) ?? [])
+          const artifact = started.find(acceptedByTelegram) ?? started[0]
+          if (held.some((notice) => notice.key === candidate || notice.key === batchKey)) return { held: true, detail: options.ownerRoute && !artifact ? heldForPeer() : HELD_FOR_HANDOFF }
           const routedTo = routed.get(candidate)
           if (routedTo !== undefined) return { detail: routedTo === null ? "Previously sent to the owner's main agent; the owner may not have seen it. The original recipient's name was not recorded." : sentToPeer(routedTo) }
-          const batchKey = released.get(candidate)
           if (batchKey === null) return { detail: "The earlier message was released; the owner may not have seen it." }
-          const artifact = getEffectJournal().readByIdempotencyKey(batchKey ?? candidate)
           return artifact ? { detail: SENT_TO_OWNER, artifact } : null
         }
         const unconfirmed = (found: { artifact?: TelegramEffectArtifact }): boolean => found.artifact !== undefined && !acceptedByTelegram(found.artifact)
-        // Finishes the original send, never a reworded second one. It throws when that send is refused again or its outcome is unknown.
-        const finish = async (artifact: TelegramEffectArtifact): Promise<void> => {
+        // Finishes the original send, never a reworded second one, and says where it is now: with the owner, or held if their chat is
+        // handed off. It throws when that send is refused again or its outcome is unknown.
+        const finish = async (artifact: TelegramEffectArtifact): Promise<{ held?: true; detail: string }> => {
           await releaseHeldNotices(input.signal)
-          await recordAcceptedEffects(sessionPath, [await executeAuthorizedEffect({
-            idempotencyKey: artifact.idempotencyKey, target: artifact.target, authorClass: artifact.authorClass, effect: artifact.effect,
-            ...(input.signal ? { signal: input.signal } : {}),
-          })])
+          const { text: original } = artifact.effect as { text: string }
+          if (safeToSendAgain(artifact) && holdNoticeDuringHandoff(original, artifact.idempotencyKey)) return { held: true, detail: HELD_FOR_HANDOFF }
+          await finishStartedSend(artifact, input.signal)
+          return { detail: SENT_TO_OWNER }
         }
         const own = locate(key)
         if (own) {
-          if (own.artifact) await finish(own.artifact)
-          return { status: own.held ? "saved" : "already_sent", effectKey: key, detail: own.detail }
+          const now = own.artifact ? await finish(own.artifact) : own
+          return { status: now.held ? "saved" : "already_sent", effectKey: key, detail: now.detail }
         }
         const batch = relatedKeys.flatMap((coveredBy) => {
           const found = locate(coveredBy)
@@ -2230,14 +2258,14 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         })
         const covering = batch.find((found) => !unconfirmed(found)) ?? batch[0]
         if (covering) {
-          if (covering.artifact && unconfirmed(covering)) await finish(covering.artifact)
+          const now = covering.artifact && unconfirmed(covering) ? await finish(covering.artifact) : covering
           emitNervesEvent({
             component: "senses",
             event: "senses.telegram_external_event_decision_covered",
             message: "settled an external-event decision under the owner message already sent for its batch",
             meta: { agentName: options.agentName, effectKey: key, coveredBy: covering.coveredBy },
           })
-          return { status: "covered", effectKey: covering.coveredBy, detail: covering.detail }
+          return { status: "covered", effectKey: covering.coveredBy, detail: now.detail }
         }
         const critical = [key, ...relatedKeys].some(isCriticalNoticeKey)
         const { text: telegramText, status, detail } = await routeSelfStarted(text, key, critical, input.signal)
