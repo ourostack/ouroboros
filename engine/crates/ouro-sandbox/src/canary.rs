@@ -27,7 +27,15 @@ fn run_script(
 ) -> Option<(String, String)> {
     let cmd = CommandSpec::new(shell, &["-c", script], cwd);
     let launch = prepare(spec, &cmd).ok()?;
-    let out = exec::run(launch, false, &spec.limits, &CancelToken::new(), None).ok()?;
+    let out = exec::run(
+        launch,
+        false,
+        &spec.limits,
+        &CancelToken::new(),
+        None,
+        &|_| {},
+    )
+    .ok()?;
     Some((out.stdout, out.stderr))
 }
 

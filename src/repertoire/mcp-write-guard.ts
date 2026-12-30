@@ -14,6 +14,8 @@
  * A turn's shell passes on whose turn it is as OURO_TURN, and `ouro mcp call` from there meets the same guard. That prevents
  * mistakes. It isn't a security wall: a command can change its own environment.
  */
+import { createPublicKey, verify } from "node:crypto"
+import * as fs from "node:fs"
 import type { TrustLevel } from "@ouro.bot/friends"
 import { isReplayIdentity } from "../a2a/replay-harness"
 import { emitNervesEvent } from "../nerves/runtime"
@@ -100,6 +102,8 @@ interface TurnCaller {
   name?: string
   /** When the shell command these details went to is stopped, in epoch milliseconds. */
   until?: number
+  /** Where ouro-v2 writes a later `until` once a paused command goes on, and the key it signs that with, so the command can't write its own. */
+  moved?: { file: string; key: string }
 }
 
 function turnCaller(ctx: ToolContext | undefined): TurnCaller {
@@ -126,13 +130,28 @@ export function turnEnv(ctx: ToolContext | undefined, timeoutMs?: number): NodeJ
   return { ...process.env, [TURN_ENV]: JSON.stringify({ ...turnCaller(ctx), until: timeoutMs ? Date.now() + timeoutMs : undefined }) }
 }
 
-/** Reads what turnEnv wrote. Details that are broken, or whose command should have ended, count as a friend at most. */
+/** The later limit that `moved` leads to, or 0 unless ouro-v2 signed it (engine/crates/ouro-core/src/shell_limit.rs reads and writes it too). */
+function movedUntil(moved: TurnCaller["moved"]): number {
+  try {
+    // A pipe put in its place would hold the daemon up, so it is opened without waiting and only a small file is read.
+    const file = fs.openSync(moved!.file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW)
+    try {
+      const found = fs.fstatSync(file)
+      if (!found.isFile() || found.size > 1024) return 0
+      const { until, signature } = JSON.parse(fs.readFileSync(file, "utf8")) as { until: number; signature: string }
+      const key = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: moved!.key }, format: "jwk" })
+      return verify(null, Buffer.from(`ouro shell until ${until}`), key, Buffer.from(signature, "base64url")) ? until : 0
+    } finally { fs.closeSync(file) }
+  } catch { return 0 /* missing or broken: the first limit stands */ }
+}
+
+/** Reads what turnEnv or ouro-v2 wrote. Details that are broken, or whose command should have ended, count as a friend at most. */
 function readTurn(turn: string): TurnCaller & { stale: boolean } {
   let said: Partial<TurnCaller> = {}
   try { said = JSON.parse(turn) ?? said } catch { /* broken: nothing in it is known */ }
   const low = said.trust === "stranger" || said.trust === "acquaintance" || said.trust === "friend" ? said.trust : undefined
   const high = said.trust === "family" || said.trust === "own"
-  const stale = !(low || high) || (said.until !== undefined && !(said.until > Date.now()))
+  const stale = !(low || high) || (said.until !== undefined && !(said.until > Date.now()) && !(typeof said.until === "number" && movedUntil(said.moved) > Date.now()))
   const trust = stale || !high ? low ?? "friend" : said.trust!
   return { ...said, stale, trust, rung: trust === "family" || (trust === "own" && said.rung === "family") ? "family" : "friend" }
 }

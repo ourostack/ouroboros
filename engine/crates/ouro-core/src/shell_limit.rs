@@ -1,0 +1,107 @@
+//! When Ouro stops a foreground shell command, as the command's own `ouro mcp call` can read it.
+//!
+//! The first limit goes in [`Trust::SHELL_ENV`], which can't change once the command runs, and a
+//! pause moves the real one on. So the variable also names a folder where Ouro then writes the new
+//! limit, signed with a key made for this one command. The key never leaves Ouro's memory: a
+//! command that may write there, as Family's may anywhere, can't give itself longer.
+
+use crate::exec::{OsRng, Rng, Trust};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde_json::{Value, json};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const FILE: &str = "until.json";
+/// Longer than any limit Ouro writes, so a file put in its place isn't read to its end.
+// 1 KiB: agent slugger-mini 2026-12-30, ouroboros#5473, what Ouro writes is about 130 bytes; sure
+const MOST_BYTES: u64 = 1024;
+
+/// What is signed. `readTurn` in `src/repertoire/mcp-write-guard.ts` checks the same words.
+fn words(until_ms: u64) -> String {
+    format!("ouro shell until {until_ms}")
+}
+
+/// One foreground command's time limit. Dropping it, when the call ends, takes back any longer one.
+pub struct ShellLimit {
+    until_ms: u64,
+    moves: Option<(PathBuf, SigningKey)>,
+}
+
+impl ShellLimit {
+    /// A command that Ouro stops at `until_ms` unless it is paused. `dir`, a new folder, holds the
+    /// later limit. Without it the command loses its turn's trust at the first one.
+    pub fn new(until_ms: u64, dir: PathBuf) -> Self {
+        let mut seed = [0; 32];
+        OsRng.fill(&mut seed);
+        let made = crate::private_files::create_dir(&dir);
+        Self {
+            until_ms,
+            moves: made.is_ok().then(|| (dir, SigningKey::from_bytes(&seed))),
+        }
+    }
+
+    /// The folder the command has to be able to read.
+    pub fn dir(&self) -> Option<&Path> {
+        self.moves.as_ref().map(|(dir, _)| dir.as_path())
+    }
+
+    /// Moves the limit to `paused` after the first one: how long the command has been paused in all.
+    pub fn move_on(&self, paused: Duration) -> io::Result<()> {
+        let Some((dir, key)) = &self.moves else {
+            return Ok(());
+        };
+        let paused = u64::try_from(paused.as_millis()).unwrap_or(u64::MAX);
+        let until_ms = self.until_ms.saturating_add(paused);
+        let signature = key.sign(words(until_ms).as_bytes()).to_bytes();
+        let said = json!({"until": until_ms, "signature": URL_SAFE_NO_PAD.encode(signature)});
+        // Renamed into place, so nobody reads half of it or has Ouro write through a link.
+        let mut new = tempfile::NamedTempFile::new_in(dir)?;
+        io::Write::write_all(&mut new, said.to_string().as_bytes())?;
+        new.persist(dir.join(FILE))?;
+        Ok(())
+    }
+
+    /// What [`Trust::SHELL_ENV`] holds for this command in a turn at `trust`.
+    pub fn for_shell(&self, trust: Trust) -> String {
+        let mut turn = json!({"trust": trust.as_str(), "until": self.until_ms});
+        if let Some((dir, key)) = &self.moves {
+            turn["moved"] = json!({
+                "file": dir.join(FILE).to_string_lossy(),
+                "key": URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
+            });
+        }
+        turn.to_string()
+    }
+}
+
+impl Drop for ShellLimit {
+    fn drop(&mut self) {
+        if let Some((dir, _)) = &self.moves {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// The later limit that `moved`, from [`ShellLimit::for_shell`], leads to. `None` unless Ouro
+/// signed it.
+pub(crate) fn moved_until(moved: &Value) -> Option<u64> {
+    let path = Path::new(moved["file"].as_str()?);
+    // Opening a pipe put in its place would wait for whoever writes to it.
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut said = String::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(MOST_BYTES).read_to_string(&mut said).ok()?;
+    let said: Value = serde_json::from_str(&said).ok()?;
+    let until_ms = said["until"].as_u64()?;
+    let bytes = |text: &Value| URL_SAFE_NO_PAD.decode(text.as_str()?).ok();
+    let key = VerifyingKey::from_bytes(&bytes(&moved["key"])?.try_into().ok()?).ok()?;
+    let signature = Signature::from_slice(&bytes(&said["signature"])?).ok()?;
+    key.verify_strict(words(until_ms).as_bytes(), &signature)
+        .ok()
+        .map(|()| until_ms)
+}

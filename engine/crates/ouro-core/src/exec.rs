@@ -1532,24 +1532,23 @@ impl Trust {
     /// wall: a command can change its own environment.
     pub const SHELL_ENV: &str = "OURO_TURN";
 
-    /// What [`Self::SHELL_ENV`] holds for a command of this turn's, which Ouro stops at `until_ms`
-    /// when it has a time limit.
-    pub fn for_shell(self, until_ms: Option<u64>) -> String {
-        let mut turn = serde_json::json!({"trust": self.as_str()});
-        if let Some(until_ms) = until_ms {
-            turn["until"] = until_ms.into();
-        }
-        turn.to_string()
+    /// What [`Self::SHELL_ENV`] holds for a command of this turn's that has no time limit. One that
+    /// has gets [`crate::shell_limit::ShellLimit::for_shell`].
+    pub fn for_shell(self) -> String {
+        serde_json::json!({"trust": self.as_str()}).to_string()
     }
 
-    /// The trust [`Self::for_shell`] passed on. `Err` when `turn` is broken, or its command should
-    /// have ended by now: then the trust is a friend's at most.
+    /// The trust a turn's shell passed on. `Err` when `turn` is broken, or its command should have
+    /// ended by now, pauses not counted: then the trust is a friend's at most.
     pub fn of_shell(turn: &str, now_ms: u64) -> Result<Self, Self> {
         let turn: Value = serde_json::from_str(turn).unwrap_or_default();
         let trust = turn["trust"].as_str().and_then(Self::parse);
-        let ended = turn
-            .get("until")
-            .is_some_and(|until| until.as_u64().is_none_or(|until| until <= now_ms));
+        let ended = turn.get("until").is_some_and(|until| {
+            let past = |until| until <= now_ms;
+            until.as_u64().is_none_or(|first| {
+                past(first) && crate::shell_limit::moved_until(&turn["moved"]).is_none_or(past)
+            })
+        });
         match trust {
             Some(trust) if !ended => Ok(trust),
             trust => Err(trust.unwrap_or(Self::Friend).min(Self::Friend)),
