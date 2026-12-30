@@ -142,6 +142,38 @@ fn what_comes_while_a_turn_runs_is_read_once() {
     chat.end(&gate);
 }
 
+/// What a turn that failed had read meanwhile was counted as answered by the turn that recovers,
+/// which was told only what the failed one opened with.
+#[test]
+fn what_a_failed_turn_had_read_is_answered_too() {
+    let (gate, heard) = (Arc::new(Gate::default()), Arc::new(Mutex::new(Vec::new())));
+    let (busy, hears) = (gate.clone(), heard.clone());
+    let chat = Chat::new(move |req, _| {
+        if !req.clean_context {
+            busy.pass();
+            assert_eq!(req.cancel.take_steering().len(), 1);
+            return broke();
+        }
+        let mut read = vec![req.text.clone()];
+        read.extend(req.cancel.take_steering());
+        hears.lock().unwrap().push(read.join("\n"));
+        TurnReply::Text("The album's made, and the van is at two.".into())
+    });
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.nora("k2", "what time's the van?");
+    gate.release();
+    assert!(chat.rig.host.wait_idle(T));
+    let heard = heard.lock().unwrap().clone();
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    for asked in ["make the album", "what time's the van?"] {
+        assert!(heard[0].contains(asked), "{heard:?}");
+    }
+    assert_eq!(chat.rec.texts().len(), 1);
+    assert_eq!(chat.rig.store.owed_inbound(0).unwrap().len(), 0);
+    chat.end(&gate);
+}
+
 /// The host's own words answer nothing the agent was asked.
 #[test]
 fn only_the_agents_words_are_told_as_arrived() {
@@ -272,8 +304,8 @@ fn a_side_answer_to_an_earlier_message_says_nothing_of_a_newer_one() {
     chat.end(&gate);
 }
 
-/// The daemon stops while a side turn is on a message: the next start answers it once, and that
-/// turn knows it can't tell what the side turn did.
+/// The daemon stops while a side turn is on a message, for the new version to start: that answers
+/// it once, beside whatever the busy turn was on, and knows it can't tell what the side turn did.
 #[test]
 fn a_restart_answers_what_a_side_turn_had_taken_once() {
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -285,9 +317,11 @@ fn a_restart_answers_what_a_side_turn_had_taken_once() {
     let rig = rig_with(runner, |_| {});
     let said = inbound("chat-dm", "c1", "alice-ext", "k2", "what time's the van?");
     let own = "chat:chat-dm:k2";
-    for (key, side_turn) in [
-        (own.to_string(), Value::Null),
-        (format!("back:{own}"), json!(format!("side:{own}"))),
+    let album = inbound("chat-dm", "c1", "alice-ext", "k1", "make the album");
+    for (key, said, side_turn) in [
+        (FIRST.to_string(), &album, Value::Null),
+        (own.to_string(), &said, Value::Null),
+        (format!("back:{own}"), &said, json!(format!("side:{own}"))),
     ] {
         let payload = json!({
             "sense_id": "chat", "key": key, "params": said, "bound_approval": null,
@@ -304,8 +338,8 @@ fn a_restart_answers_what_a_side_turn_had_taken_once() {
     assert!(client.wait_connected(T));
     wait_for("an answer", || !rec.texts().is_empty());
     assert!(rig.host.wait_idle(T));
-    assert_eq!(rec.texts(), ["At two."]);
     let asked = asked.lock().unwrap().join("\n");
+    assert_eq!(asked.matches("make the album").count(), 1, "{asked}");
     assert!(asked.contains("What it did can't be known"), "{asked}");
     assert_eq!(asked.matches("what time's the van?").count(), 1, "{asked}");
     client.shutdown();

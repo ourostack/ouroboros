@@ -111,7 +111,8 @@ impl OwedChat {
     }
 }
 
-/// Starts the key of a side turn, which answers one person while the chat's own turn is busy.
+/// Starts the key of a side turn. Older versions ran those, to answer one person while the chat's
+/// own turn was busy.
 pub const SIDE_TURN_PREFIX: &str = "side:";
 
 /// The messages since `?3` in the chat of message `?1`, and whether turn `?2`, which answers it,
@@ -297,6 +298,7 @@ impl ArcStore {
     }
 
     /// Records that the side turn `side_turn` answers `inbound_key`, for [`Self::read_by_answer`].
+    /// Only older versions ran those, so this is for the tests of reading what they left.
     pub fn answer_beside(&self, side_turn: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&beside_flag(side_turn, inbound_key), true, now_ms)
     }

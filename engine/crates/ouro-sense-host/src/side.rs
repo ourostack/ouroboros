@@ -6,6 +6,8 @@
 //! One that ran when its daemon stopped for an update has left rows in the journal. A message it
 //! had taken is there a second time, as one of its own ([`BACK`]), and the turn that reads that one
 //! is told what the side turn wrote and did.
+//!
+//! Also here: how a running turn hears what another session sent its chat ([`Host::pass_on`]).
 
 use super::*;
 use ouro_arc::SIDE_TURN_PREFIX as SIDE;

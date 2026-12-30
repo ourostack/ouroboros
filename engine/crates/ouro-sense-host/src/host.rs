@@ -204,8 +204,6 @@ struct Job {
     ask: Option<asks::AskReading>,
     /// The machine that took it in, when it was another one and came with its database.
     came_from: Option<String>,
-    /// The side turn that had it, when it came in again after one.
-    side_turn: Option<String>,
 }
 
 /// What the agent gets of one attachment.
@@ -1523,7 +1521,6 @@ impl Host {
             bound_approval: IngressApprovalContext::NoneOpen,
             ask: None,
             came_from: None,
-            side_turn: None,
         };
         // The turn can't end between this look and the hand-off: ending takes the same lock.
         let mut convs = lock(&self.inner.convs);
@@ -2568,7 +2565,6 @@ impl Host {
                 None => IngressApprovalContext::NoneOpen,
             },
             came_from: None,
-            side_turn: None,
         });
         Ok(Some(seq))
     }
@@ -3862,6 +3858,12 @@ impl Host {
             &[("key", json!(ctx.job.key)), ("attempt", json!(ctx.attempt))],
         );
         ctx.recovering = true;
+        // The brief quotes what the failed turn opened with. What it read later joins this one, or
+        // gets the next.
+        self.on_conv(&ck, |conv| {
+            let own = Some(conv.turn.key.clone());
+            conv.give_back(|_, job| job.burst == own);
+        });
         let session_id = ctx.session_id.clone();
         let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         let answered = !ctx.recovery_failed
@@ -7247,10 +7249,8 @@ impl Host {
         let (sent, now) = (params.sent_at, self.now());
         let waited = (sent > 0 && !relay::is_relay(&params.transport_meta))
             .then(|| format!("[Sent {}]", owed::ago(now, sent)));
-        let side_turn = t.payload["side_turn"].as_str().map(String::from);
-        let back = side_turn
-            .as_deref()
-            .map(|side| self.handed_back(&params, side));
+        let back = t.payload["side_turn"].as_str();
+        let back = back.map(|side| self.handed_back(&params, side));
         let waited = match (back, waited) {
             (Some(back), Some(waited)) => Some(format!("{back}\n{waited}")),
             (back, waited) => back.or(waited),
@@ -7278,7 +7278,6 @@ impl Host {
             told: false,
             files: unread_files(&params),
             params,
-            side_turn,
             burst: None,
             at: Instant::now(),
             bound_approval,
