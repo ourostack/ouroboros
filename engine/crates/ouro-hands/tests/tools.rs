@@ -714,8 +714,10 @@ fn background_jobs_survive_a_restart_and_can_be_killed() {
     assert!(wait_for(|| second
         .log_tail(&second.status(&long).unwrap(), 100)
         .contains("started")));
-    let killed = second.kill(&long).unwrap();
+    let (killed, stopped) = second.kill_if_running(&long).unwrap();
+    assert!(stopped);
     assert_eq!(killed.status, JobStatus::Killed);
+    assert!(!second.kill_if_running(&long).unwrap().1);
     assert!(wait_for(|| !ouro_sandbox::is_alive(job.pid)));
 }
 
