@@ -143,15 +143,19 @@ fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
         let prose = said
             .trim_start_matches([' ', '\t', '*', '`'])
             .starts_with(char::is_alphabetic);
-        let list = said.trim_start_matches(|c: char| c.is_whitespace() || ":=-*`_\"'(".contains(c));
+        let list =
+            said.trim_start_matches(|c: char| c.is_whitespace() || ":=-–—*`_\"'(".contains(c));
         let word = list.split(|c: char| !c.is_alphanumeric()).next();
         let none = word.is_some_and(|word| word.eq_ignore_ascii_case("none"));
         let line = list.lines().next().unwrap_or_default();
         if none && line.chars().filter(|c| c.is_alphanumeric()).count() == "none".len() {
             return Some("[]");
         }
-        let listed = list.starts_with(|c: char| c == '[' || c.is_ascii_digit());
-        (none || listed || (own_line && !prose)).then_some(list)
+        // "Why these PICKS:\n- 3 is a danger" explains them.
+        let numbered = said
+            .trim_start_matches([' ', ':', '*', '`'])
+            .starts_with(|c: char| c.is_ascii_digit());
+        (none || numbered || list.starts_with('[') || (own_line && !prose)).then_some(list)
     });
     let in_marked = |after: &str| numbers(after.strip_prefix('[')?.split_once(']')?.0);
     let unmarked = || {
@@ -591,6 +595,9 @@ mod tests {
             "PICKS [3, 1]\n\nThose PICKS cover both days.",
             "PICKS [3, 1]\n\nPICKS are ordered by risk.",
             "PICKS [3, 1]\n\n**PICKS** explained: 5 is a repeat.",
+            "PICKS [3, 1]\n\nWhy these PICKS:\n- 3 is a danger\n- 1 is a clash",
+            "PICKS [3, 1]\n\nThese PICKS (2 in all) cover both days.",
+            "PICKS [5, 2]\n\nFinal PICKS — [3, 1]",
             "## PICKS\n[3, 1]",
             "PICKS [5, 2]\n\nOn reflection:\nPICKS = [3, 1]",
             "PICKS [5, 2]\n\nOn reflection:\nPICKS:\t[3, 1]",
@@ -615,6 +622,7 @@ mod tests {
             "PICKS [5, 2]\n\nFinal PICKS: None",
             "PICKS [5, 2]\n\n## PICKS\n\nnone",
             "PICKS [5, 2]\n\nPICKS (none)",
+            "PICKS [5, 2]\n\nFinal PICKS — none",
             "PICKS [5, 2]\n\nPICKS - _none_.",
         ] {
             assert_eq!(named(answer, 5), Some(Vec::new()), "{answer}");
