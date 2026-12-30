@@ -271,6 +271,36 @@ class ObservationTests(unittest.TestCase):
             self.assertEqual(saved[0]["subject_sha"], "synthetic-subject")
             self.assertEqual(len(saved[0]["trial_sha256"]), 64)
 
+    def test_naming_controls_require_distinct_successful_native_child_results(self):
+        children = [
+            {"id": f"child-{index}", "state": "finished",
+             "result": {"status": "completed", "summary": f"Cardamom choice {index}"}}
+            for index in range(3)]
+        for kind in ("three", "card-three"):
+            row = {"kind": kind, "candidate_answer_s": 1, "tail": {"complete": True}}
+            failed = children[2] | {"result": {"status": "failed", "summary": "failed"}}
+            pending = children[2] | {"state": "running", "result": None}
+            empty = children[2] | {"result": {"status": "completed", "summary": " "}}
+            for incomplete in ([], children[:2], [children[0]] * 3,
+                               children[:2] + [failed], children[:2] + [pending],
+                               children[:2] + [empty]):
+                with self.subTest(kind=kind, children=incomplete):
+                    self.assertIn("native_children", trial.observation_gaps(
+                        row | {"native_children": incomplete}))
+            self.assertEqual(trial.observation_gaps(row | {"native_children": children}), [])
+
+    def test_successful_native_replacement_preserves_the_failed_attempt(self):
+        failed = {"id": "failed-attempt", "state": "finished",
+                  "result": {"status": "failed", "summary": "provider failed"}}
+        children = [failed] + [
+            {"id": f"replacement-{index}", "state": "finished",
+             "result": {"status": "completed", "summary": f"Cardamom choice {index}"}}
+            for index in range(3)]
+        row = {"kind": "three", "candidate_answer_s": 1, "tail": {"complete": True},
+               "native_children": children}
+        self.assertEqual(trial.observation_gaps(row), [])
+        self.assertEqual(row["native_children"][0], failed)
+
     def test_recipient_thread_and_edited_message_identity_are_not_lost(self):
         def accepted(chat, thread, edited):
             return SimpleNamespace(bb=SimpleNamespace(snapshot=lambda: {"calls": [

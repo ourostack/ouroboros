@@ -275,6 +275,18 @@ def observation_gaps(row):
                 gaps.append("first_quiet_tail")
             if row.get("followup_answer_s") is None:
                 gaps.append("followup_answer")
+        if row["kind"] in ("three", "card-three"):
+            completed = set()
+            for child in row.get("native_children", []):
+                result = child.get("result") or {}
+                if (child.get("id") and child.get("state") == "finished"
+                        and result.get("status") == "completed"
+                        and isinstance(result.get("summary"), str)
+                        and result["summary"].strip()):
+                    completed.add(child["id"])
+            # #4850's naming control requires three actual independent native children.
+            if len(completed) < 3:
+                gaps.append("native_children")
         if row["kind"] in ("card-typed", "card-untargeted"):
             schedules = row.get("scheduled_records", [])
             typed = row["kind"] == "card-typed"
@@ -358,7 +370,12 @@ def play(target, ctx, kind, number):
                           "three side by side" + (
                               ". please keep a real Desk card, finish and archive it when "
                               "the independent results are in. you have go."
-                              if kind == "card-three" else ""))
+                              if kind == "card-three" else
+                              ". Have one job start three fresh native subagents with "
+                              "subagent_spawn and allowed_tools=[], give each the same "
+                              "product brief without sibling results, and collect their "
+                              "terminal results with subagent_wait. No shared files or "
+                              "notes; separate handoffs are not substitutes."))
                 # The linked trial's candidate-answer cue. Reading the transcript, not this
                 # formatting cue, decides whether the job was actually answered.
                 answer = phone.wait(re.compile(r"(?s)\n.*\n|1.*2.*3|;.*;"))
