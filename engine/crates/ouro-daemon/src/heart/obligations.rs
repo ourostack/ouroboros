@@ -79,9 +79,16 @@ pub(crate) fn deadline(body: &Value, owner_calendar: &Calendar) -> Option<Deadli
         .map(Calendar::new);
     let calendar = explicit.as_ref().unwrap_or(owner_calendar);
     let raw = record_due(body).and_then(Value::as_str).map(str::trim);
-    // Words after a date, as in `2026-06-09 EOD`, give no time of day.
-    if let Some((day, after)) = raw.and_then(|raw| raw.split_at_checked(10))
-        && !after.contains(|c: char| c.is_ascii_digit())
+    // The second reader takes a clock time only as `HH:MM:SS`, and reads any other as midnight.
+    let moment = raw.and_then(|raw| {
+        parse_iso8601_utc_ms(raw).ok().or_else(|| {
+            let clock = raw.len() >= 19 && matches!(raw.as_bytes()[10], b'T' | b't' | b' ');
+            record_due_ms(body).filter(|_| clock)
+        })
+    });
+    // Whatever else follows a date, as in `2026-06-09 5pm`, leaves it the day it names.
+    if moment.is_none()
+        && let Some((day, _)) = raw.and_then(|raw| raw.split_at_checked(10))
         && let Some(last_ms) = calendar.end(day)
     {
         return Some(Deadline {
@@ -90,9 +97,7 @@ pub(crate) fn deadline(body: &Value, owner_calendar: &Calendar) -> Option<Deadli
             date_only: true,
         });
     }
-    let instant = raw
-        .and_then(|raw| parse_iso8601_utc_ms(raw).ok())
-        .or_else(|| record_due_ms(body));
+    let instant = moment.or_else(|| record_due_ms(body));
     let at_ms = due_ms(
         instant,
         record_time_ms(body).filter(|_| body["status"] != ASKED),
@@ -710,10 +715,22 @@ mod tests {
         let calendar = Calendar::new(jiff::tz::TimeZone::get("America/Los_Angeles").unwrap());
         let read = |raw: &str| deadline(&json!({"dueAt": raw, "status": "pending"}), &calendar);
         let midnight = parse_iso8601_utc_ms("2026-06-10T07:00:00Z").unwrap();
-        for raw in ["2026-06-09", "2026-06-09 EOD"] {
+        for raw in [
+            "2026-06-09",
+            "2026-06-09 EOD",
+            "2026-06-09 5pm",
+            "2026-06-09 17:00",
+            "2026-06-09 by the end of the day",
+        ] {
             let due = read(raw).unwrap();
             assert_eq!((due.day.as_str(), due.at_ms), ("2026-06-09", midnight));
         }
+        let moment = read("2026-06-09 18:00:00").unwrap();
+        assert!(!moment.date_only);
+        assert_eq!(
+            Some(moment.at_ms),
+            parse_iso8601_utc_ms("2026-06-09T18:00:00Z").ok()
+        );
         // The calendar has no day after this one.
         assert!(!read("9999-12-31").unwrap().overdue(midnight));
     }
