@@ -598,9 +598,10 @@ describe("nobody is left on read (keep in touch)", () => {
     })
 
     it.each([
-      ["", [call("speak_3", "speak", { message: ACK }), call("write_3", "write_file", CHANGE)]],
-      [", though the agent's last words came just before it", [call("speak_3", "speak", { message: ACK })]],
-    ])("still owes an answer after the approval when one went back before it%s", async (_what, before) => {
+      ["", [call("speak_3", "speak", { message: ACK }), call("write_3", "write_file", CHANGE)], 6],
+      // The write never ran, so after the approval the agent hears about it once more.
+      [", though the agent's last words came just before it", [call("speak_3", "speak", { message: ACK })], 7],
+    ])("still owes an answer after the approval when one went back before it%s", async (_what, before, requests) => {
       script(
         [20_000, [call("write_1", "write_file", CHANGE)]],
         [2_000, settle("settle_2", FALSE_DONE)],
@@ -608,6 +609,7 @@ describe("nobody is left on read (keep in touch)", () => {
         [2_000, RESTART],
         [2_000, [call("observe_5", "observe", {})]],
         [2_000, settle("settle_6", TRUE_DONE)],
+        [2_000, settle("settle_7", TRUE_DONE)],
       )
       const { resume, callbacks, answerOwed } = await pausedTurn([])
       expect(answerOwed).toBe(true)
@@ -615,6 +617,7 @@ describe("nobody is left on read (keep in touch)", () => {
       expect((await resume()).outcome).toBe("settled")
 
       expect(lastSent(5)).toContain("answer-still-owed")
+      expect(mockCreate).toHaveBeenCalledTimes(requests)
       expect(answered(callbacks)).toContain(TRUE_DONE)
     })
 
@@ -713,7 +716,7 @@ describe("nobody is left on read (keep in touch)", () => {
         [2_000, settle("settle_4", "Got it, no markdown, settle again.")],
         [2_000, settle("settle_5", "It isn't changed yet.")],
       )
-      const { callbacks, run } = harness({ context: { friend: { toolPreferences: { communication: "keep it brief" } } }, answerGates: { brevity: true } })
+      const { callbacks, run } = harness({ context: { friend: { trustLevel: "family", toolPreferences: { communication: "keep it brief" } } }, answerGates: { brevity: true } })
 
       await run()
 
@@ -729,7 +732,7 @@ describe("nobody is left on read (keep in touch)", () => {
         [2_000, ""],
         [2_000, settle("settle_5", HONEST)],
       )
-      const { callbacks, run } = harness({ context: { friend: { toolPreferences: { communication: "keep it brief" } } }, answerGates: { brevity: true } })
+      const { callbacks, run } = harness({ context: { friend: { trustLevel: "family", toolPreferences: { communication: "keep it brief" } } }, answerGates: { brevity: true } })
 
       await run()
 
