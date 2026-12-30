@@ -377,23 +377,37 @@ pub(crate) fn stop(agent: &str, bundle: &Path) -> Result<Option<String>, String>
 /// The unit, if it was running or on its way to. One that failed waits a moment before systemd
 /// starts it again, and that wait isn't `active`.
 fn stop_unit(run: Runner<'_>, name: &str, file: &Path) -> Result<Option<String>, String> {
-    let state = match run(
-        "systemctl",
-        &["--user", "show", "--property=ActiveState", "--value", name],
-    ) {
+    let show = ["--user", "show", "--property=ActiveState", "--value", name];
+    let state = match run("systemctl", &show) {
         Ok(state) => state,
-        Err(why) => {
+        Err(_) => {
             // A shell from `su` or cron may not know where this user's systemd is.
             let folder = format!("/run/user/{}", run("id", &["-u"])?.trim());
-            if Path::new(&folder).join("systemd/private").exists() {
-                return Err(format!(
-                    "this shell can't reach systemd, which may start {name} again: {why}. If XDG_RUNTIME_DIR isn't set, run `export XDG_RUNTIME_DIR={folder}`"
-                ));
+            if !Path::new(&folder).join("systemd/private").exists() {
+                // An interrupted install may have left only a file and a detached daemon.
+                return Ok(None);
             }
-            // An interrupted install may have left only a file and a detached daemon.
-            return Ok(None);
+            let there = format!("XDG_RUNTIME_DIR={folder}");
+            let run = |program: &str, args: &[&str]| {
+                run("env", &[&[there.as_str(), program][..], args].concat())
+            };
+            let state = run("systemctl", &show).map_err(|why| {
+                format!(
+                    "nothing was stopped, because systemd, which runs {name}, didn't answer: {why}"
+                )
+            })?;
+            return stop_known(&run, name, file, &state);
         }
     };
+    stop_known(run, name, file, &state)
+}
+
+fn stop_known(
+    run: Runner<'_>,
+    name: &str,
+    file: &Path,
+    state: &str,
+) -> Result<Option<String>, String> {
     let idle = matches!(state.trim(), "" | "inactive" | "failed");
     match check_unit(run, name, file) {
         Err(_) if idle => return Ok(None),
