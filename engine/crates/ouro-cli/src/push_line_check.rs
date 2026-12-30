@@ -10,7 +10,7 @@
 
 use ouro_daemon::heart::launchd;
 use ouro_mind::{Diagnostic, RepairActor, Severity};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -27,6 +27,9 @@ pub(crate) const INSTALL: &str =
     "npx --yes 'github:ourostack/housesitter#semver:*' push-line --install";
 /// The program writes its file every 30 seconds while it listens.
 const LISTENED_WITHIN: Duration = Duration::from_secs(10 * 60);
+/// How long a sense that started may take to read this Mac's push traffic, which it does about
+/// every 10 seconds. Chosen by the agent that wrote this check, 2026-12-30, fairly sure.
+const FIRST_READ_MS: u64 = 60_000;
 
 /// Runs a program that may hang, so doctor still answers.
 fn timed(program: &str, args: &[&str]) -> Result<String, String> {
@@ -60,8 +63,9 @@ impl Places {
     }
 }
 
-/// What is wrong with the job, or `None` when it works or this Mac goes without it.
-fn problem(run: launchd::Runner<'_>, at: &Places) -> Option<&'static str> {
+/// What is wrong with the job, or `None` when it works or this Mac goes without it. An `Err` says
+/// why nobody can tell which of the two it is.
+fn problem(run: launchd::Runner<'_>, at: &Places) -> Option<Result<&'static str, &'static str>> {
     let not_listening = || {
         let written = std::fs::metadata(&at.known).and_then(|m| m.modified()).ok();
         // One written after now, by a clock that was set back, is fresh.
@@ -81,33 +85,53 @@ fn problem(run: launchd::Runner<'_>, at: &Places) -> Option<&'static str> {
             Err(_) => not_listening()?,
         }
     };
-    (!goes_without(run, at.config.as_deref())).then_some(wrong)
+    match goes_without(run, at.config.as_deref()) {
+        Some(true) => None,
+        Some(false) => Some(Ok(wrong)),
+        None => Some(Err("macOS didn't say whether an organization manages it")),
+    }
 }
 
-/// A work Mac goes without the job, and so does one macOS doesn't answer for, as in Housesitter's
-/// own rule. Asked only when something is wrong, because macOS can take 20 seconds on a busy Mac.
-fn goes_without(run: launchd::Runner<'_>, config: Option<&Path>) -> bool {
+/// Whether this is a work Mac, which goes without the job; `None` when macOS doesn't say. Asked only when something is wrong, because macOS can take 20 seconds on a busy Mac.
+fn goes_without(run: launchd::Runner<'_>, config: Option<&Path>) -> Option<bool> {
     let config: Value = config
         .and_then(|at| std::fs::read(at).ok())
         .and_then(|text| serde_json::from_slice(&text).ok())
         .unwrap_or_default();
     match config["fleet"]["kind"].as_str() {
-        Some(kind) if !kind.is_empty() => kind == "work",
+        Some(kind) if !kind.is_empty() => Some(kind == "work"),
         _ => {
             let said = run("/usr/bin/profiles", &["status", "-type", "enrollment"]);
-            let ours = |said: String| said.lines().any(|l| l.starts_with("MDM enrollment: No"));
-            !said.is_ok_and(ours)
+            let said = said.ok()?;
+            let managed = said
+                .lines()
+                .find_map(|l| l.strip_prefix("MDM enrollment: "))?;
+            Some(!managed.starts_with("No"))
         }
     }
 }
 
 fn check(report: &mut Value, run: launchd::Runner<'_>, at: &Places) {
     // The sense counts this Mac's push traffic only when it gets the texts of this Mac's Messages.
-    if report["imessage_health"]["apple_push"].is_null() {
+    let sense = &report["self_healing"]["imessage_probe"];
+    let starting = sense["unproven_for_ms"].as_u64();
+    let unread = if !report["imessage_health"]["apple_push"].is_null() {
+        None
+    } else if sense["reachable"] == false {
+        Some("the iMessage sense gave no answer")
+    } else if starting.is_some_and(|ms| ms < FIRST_READ_MS) {
+        Some("the iMessage sense only just started")
+    } else {
         return;
-    }
-    let Some(wrong) = problem(run, at) else {
-        return;
+    };
+    let wrong = match (problem(run, at), unread) {
+        (None, _) => return,
+        (Some(Ok(wrong)), None) => wrong,
+        // `doctor --tell` would take silence for a repair.
+        (Some(Ok(_)), Some(why)) | (Some(Err(why)), _) => {
+            report["apple_line"] = json!({ "unread": why });
+            return;
+        }
     };
     let log = if wrong.ends_with("running") || wrong.ends_with("listening") {
         "; if that doesn't help, /var/log/housesitter-push-line.log says why"
@@ -135,13 +159,12 @@ pub(crate) fn extend_doctor(report: &mut Value) {
 
 /// Whether a Mac that is being given iMessage still needs [`INSTALL`].
 pub(crate) fn needed() -> bool {
-    cfg!(target_os = "macos") && problem(&timed, &Places::here()).is_some()
+    cfg!(target_os = "macos") && matches!(problem(&timed, &Places::here()), Some(Ok(_)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use std::time::SystemTime;
 
     const RUNNING: &str = "system/x = {\n\tactive count = 1\n\tstate = running\n\tpid = 7\n}\n";
@@ -259,6 +282,59 @@ mod tests {
         assert_eq!(red[0].actor.as_deref(), Some("human-required"));
     }
 
+    /// What `doctor --tell` counts as new and as cleared, once it has told of a missing job.
+    fn told_then(after: Value) -> (usize, usize) {
+        let member = crate::doctor_fleet::Member::for_self("slugger", None, None, &[]);
+        let read = |mut report: Value| {
+            report["lanes"] = json!({"outward": {"complete": true}, "inner": {"complete": true}});
+            vec![(member.clone(), crate::doctor_report::lines(&report))]
+        };
+        let mac = Mac::new();
+        std::fs::remove_file(&mac.at.plist).unwrap();
+        let first = read(mac.report(json!({"ok": true, "apple_push": "receiving"})));
+        let (fresh, _) = crate::doctor_tell::news(&first, &Default::default());
+        let told = fresh.iter().filter(|(_, _, l)| l.area == AREA);
+        let told: std::collections::BTreeMap<_, _> =
+            told.map(|(k, _, l)| (k.clone(), l.says.clone())).collect();
+        assert_eq!(told.len(), 1);
+        let next = read(after);
+        let (fresh, cleared) = crate::doctor_tell::news(&next, &told);
+        let fresh = fresh.iter().filter(|(_, _, l)| l.area == AREA).count();
+        (fresh, cleared.len())
+    }
+
+    #[test]
+    fn tell_says_cleared_only_once_the_job_works() {
+        let receiving = json!({"ok": true, "apple_push": "receiving"});
+        let mut mac = Mac::new();
+        assert_eq!(told_then(mac.report(receiving.clone())), (0, 1));
+        // Wrong in another way is still the same problem.
+        mac.launchd = Ok("system/x = {\n\tstate = spawn scheduled\n}\n");
+        assert_eq!(told_then(mac.report(receiving)), (0, 0));
+
+        let probed = |mac: &Mac, probe: Value| {
+            let mut report = json!({"ok": true, "self_healing": {"imessage_probe": probe}});
+            let run = |program: &str, _: &[&str]| {
+                let said = match program {
+                    "launchctl" => mac.launchd,
+                    _ => mac.profiles,
+                };
+                said.map(String::from).map_err(String::from)
+            };
+            check(&mut report, &run, &mac.at);
+            report
+        };
+        let silent = json!({"probed": true, "reachable": false});
+        let started = json!({"probed": true, "reachable": true, "unproven_for_ms": 5_000});
+        for probe in [silent, started] {
+            assert_eq!(told_then(probed(&mac, probe.clone())), (0, 0), "{probe}");
+            // Nothing is said of it where the job works.
+            assert_eq!(probed(&Mac::new(), probe)["apple_line"], Value::Null);
+        }
+        let elsewhere = json!({"probed": true, "reachable": true, "unproven_for_ms": 90_000});
+        assert_eq!(probed(&mac, elsewhere)["apple_line"], Value::Null);
+    }
+
     #[test]
     fn a_launchd_that_does_not_answer_leaves_it_to_what_the_job_wrote() {
         let mut mac = Mac::new();
@@ -285,6 +361,15 @@ mod tests {
             mac.profiles = profiles;
             assert!(without(mac).is_some(), "{profiles:?}");
         }
+
+        // Nor is a Mac nobody can tell about called fixed.
+        let mut mac = Mac::new();
+        std::fs::remove_file(&mac.at.plist).unwrap();
+        let health = json!({"ok": true, "apple_push": "receiving"});
+        mac.profiles = Err("no answer");
+        assert!(mac.report(health.clone())["apple_line"]["unread"].is_string());
+        mac.profiles = managed;
+        assert_eq!(mac.report(health)["apple_line"], Value::Null);
 
         // No iMessage here, or another Mac's Messages gets the texts.
         let mac = Mac::new();

@@ -2802,7 +2802,19 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let behind = diagnostics.iter().filter(|d| behind_builds(d));
     out.extend(behind.map(|d| Line::red("priority", d)));
     let unwatched = diagnostics.iter().filter(|d| apple_line(d));
-    out.extend(unwatched.map(|d| Line::red(crate::push_line_check::AREA, d)));
+    let problem = Some(crate::push_line_check::UNWATCHED.to_string());
+    out.extend(unwatched.map(|d| Line {
+        problem: problem.clone(),
+        ..Line::red(crate::push_line_check::AREA, d)
+    }));
+    if let Some(why) = data["apple_line"]["unread"].as_str() {
+        let says = format!("couldn't check the job that finds a dead line to Apple: {why}");
+        out.push(Line {
+            unread: true,
+            problem,
+            ..Line::green(crate::push_line_check::AREA, says)
+        });
+    }
     if data["memory"].is_object() {
         out.push(crate::memory::line(&data["memory"]));
     }

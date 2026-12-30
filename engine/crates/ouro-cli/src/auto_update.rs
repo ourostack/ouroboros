@@ -502,6 +502,8 @@ fn update(host: &dyn Host) -> Done {
             before.remove(crate::ouro_update::AREA);
             // So does a download this Mac waits for.
             before.remove("tools");
+            // And a job of Housesitter's, which no build here brings.
+            before.remove(crate::push_line_check::AREA);
             // And a permission or an app these two need.
             before.remove("whereabouts");
             before.remove("read_chat");
