@@ -78,3 +78,40 @@ jobs:
               for load in loads:
                   load.wait()
           PY
+      - name: Repeat the real fixed launcher and cancellation tests under contention
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, time
+          cpu = min(os.sched_getaffinity(0))
+          os.sched_setaffinity(0, {cpu})
+          loads = [subprocess.Popen(["timeout", "180s", "sha256sum", "/dev/zero"],
+                                   stdout=subprocess.DEVNULL) for _ in range(4)]
+          test = next(p for p in pathlib.Path("engine/target/debug/deps").glob("ouro_sandbox-*")
+                      if p.is_file() and os.access(p, os.X_OK) and p.suffix != ".so")
+          started = time.monotonic()
+          try:
+              for attempt in range(500):
+                  result = subprocess.run(
+                      [str(test), "exec::tests::a_launcher_can_exit_first_without_stranding_its_worker_or_losing_its_status",
+                       "--exact"], capture_output=True, text=True, timeout=20)
+                  assert result.returncode == 0, (attempt, result.stdout, result.stderr)
+              print(json.dumps(dict(launcher_passes=500, seconds=time.monotonic() - started)), flush=True)
+              for attempt in range(30):
+                  result = subprocess.run(
+                      [str(test), "exec::tests::cancelling_a_session_lets_its_worker_clean_up_and_leaves_a_sibling_alone",
+                       "--exact"], capture_output=True, text=True, timeout=20)
+                  assert result.returncode == 0, (attempt, result.stdout, result.stderr)
+              print(json.dumps(dict(cancellation_passes=30)), flush=True)
+          finally:
+              for load in loads:
+                  load.terminate()
+              for load in loads:
+                  load.wait()
+          PY
+      - name: Check sandbox formatting, lint and all tests
+        working-directory: engine
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p ouro-sandbox --all-targets -- -D warnings
+          cargo test --locked -p ouro-sandbox
