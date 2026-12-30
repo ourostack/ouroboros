@@ -272,6 +272,108 @@ fn there_is_one_side_strand_per_chat() {
 }
 
 #[test]
+fn a_message_answered_while_a_side_turn_runs_gets_no_side_turn() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(30);
+    chat.side(1);
+    chat.pass(15);
+    chat.nora("k2", "what time's the van?");
+    chat.pass(7);
+    chat.rig
+        .host
+        .send_proactive("chat", "c1", "At two.", "w1")
+        .unwrap();
+    chat.pass(68);
+    chat.beside.release();
+    wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
+    assert_eq!(ended(&chat.rig), ["overtaken"]);
+    chat.pass(31);
+    assert_eq!(chat.asked().len(), 1);
+    chat.pass(120);
+    assert_eq!(chat.asked().len(), 1);
+    assert_eq!(chat.rec.texts(), ["At two."]);
+    chat.end(&gate);
+}
+
+#[test]
+fn an_unanswered_message_waits_30_seconds_after_a_side_turn_ends() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(30);
+    chat.side(1);
+    chat.pass(15);
+    chat.nora("k2", "what time's the van?");
+    chat.pass(75);
+    chat.beside.release();
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
+    assert_eq!(chat.rec.texts(), ["side: 1"]);
+    chat.pass(30);
+    assert_eq!(chat.asked().len(), 1);
+    chat.clock.advance(1);
+    let asked = chat.side(2);
+    assert!(wrote(&asked).contains("what time's the van?"), "{asked}");
+    assert!(!wrote(&asked).contains("make the album"), "{asked}");
+    chat.beside.release();
+    chat.end(&gate);
+}
+
+#[test]
+fn a_side_turns_words_do_not_hide_which_waiting_messages_the_chat_answered() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(1);
+    chat.rig
+        .host
+        .send_proactive("chat", "c1", "On it.", "w1")
+        .unwrap();
+    chat.pass(1);
+    chat.nora("k2", "book a table");
+    chat.pass(30);
+    chat.side(1);
+    chat.pass(13);
+    chat.nora("k3", "what time's the van?");
+    chat.pass(7);
+    chat.rig
+        .host
+        .send_proactive("chat", "c1", "At two.", "w2")
+        .unwrap();
+    chat.pass(8);
+    chat.nora("k4", "where does it leave from?");
+    chat.pass(60);
+    chat.beside.release();
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
+    assert_eq!(chat.rec.texts(), ["On it.", "At two.", "side: 1"]);
+    chat.pass(31);
+    let asked = chat.side(2);
+    assert!(
+        wrote(&asked).contains("where does it leave from?"),
+        "{asked}"
+    );
+    assert!(!wrote(&asked).contains("what time's the van?"), "{asked}");
+    chat.beside.release();
+    chat.end(&gate);
+}
+
+#[test]
 fn no_side_strand_while_the_model_is_out() {
     let (gate, out) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
     let (busy, wait) = (gate.clone(), out.clone());

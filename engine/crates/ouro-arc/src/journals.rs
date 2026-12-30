@@ -730,14 +730,30 @@ impl ArcStore {
     /// When this machine last sent something to `conversation_id`, of what it sent since
     /// `since_ms`.
     pub fn last_sent(&self, conversation_id: &str, since_ms: u64) -> Result<Option<u64>> {
+        self.last_sent_except(conversation_id, since_ms, None)
+    }
+
+    /// Like [`Self::last_sent`], without side turns, which have not read messages that came
+    /// while they ran.
+    pub fn last_sent_by_chat(&self, conversation_id: &str, since_ms: u64) -> Result<Option<u64>> {
+        self.last_sent_except(conversation_id, since_ms, Some(crate::SIDE_TURN_PREFIX))
+    }
+
+    fn last_sent_except(
+        &self,
+        conversation_id: &str,
+        since_ms: u64,
+        excluded_prefix: Option<&str>,
+    ) -> Result<Option<u64>> {
         let since = to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
             let last: Option<i64> = tx.conn().query_row(
                 "SELECT max(j.resolved_at_ms) FROM side_effect_journal j
                  JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
                  WHERE j.attempted_at_ms >= ?1 AND j.receipt IS NOT NULL
-                 AND json_extract(p.payload, '$.conversation_id') = ?2",
-                params![since, conversation_id],
+                 AND json_extract(p.payload, '$.conversation_id') = ?2
+                 AND (?3 IS NULL OR substr(j.idempotency_key, 1, length(?3)) != ?3)",
+                params![since, conversation_id, excluded_prefix],
                 |r| r.get(0),
             )?;
             Ok(last.and_then(|ms| u64::try_from(ms).ok()))

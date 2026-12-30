@@ -1,0 +1,1 @@
+Messages the chat answered while a side turn was running no longer start an unnecessary side turn of their own. Messages still unanswered keep their 30-second wait after the side turn ends; the side turn's own words do not count as an answer to messages it never read.

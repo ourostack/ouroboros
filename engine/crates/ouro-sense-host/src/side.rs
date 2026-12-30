@@ -674,6 +674,19 @@ impl Host {
             .collect();
         self.on_conv(ck, |conv| {
             conv.unheard.following = None;
+            if let Some((came, job)) = conv.unheard.waiting.first() {
+                let sent = self
+                    .inner
+                    .store
+                    .last_sent_by_chat(&job.params.conversation_id, *came);
+                match sent {
+                    Ok(Some(at)) => conv.unheard.heard(at),
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.alert("side_turn_unrecorded", &job.key, &error.to_string());
+                    }
+                }
+            }
             // One that gave way said nothing since they wrote, so they don't wait any longer.
             for (came, _) in conv.unheard.waiting.iter_mut().filter(|_| !gave_way) {
                 *came = (*came).max(now + 1);
