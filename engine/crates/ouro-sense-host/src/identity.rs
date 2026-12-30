@@ -2,7 +2,7 @@ use crate::config::SenseBinding;
 use crate::friends::FriendDirectory;
 use ouro_core::exec::{Trust, effective_trust};
 use ouro_sense_sdk::{AskedBy, InboundParams};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundSender {
@@ -170,6 +170,13 @@ pub fn asker_key(asked: &AskedBy) -> String {
 pub(crate) fn same_asker(a: &InboundParams, b: &InboundParams) -> bool {
     let who = |p| asked_by(p).map(|asked| asker_key(&asked));
     who(a) == who(b)
+}
+
+/// Whether what the agent sent `p`'s chat, saved with `sent_for` as its `asked_by`, was for the
+/// person whose ask `p` passes on, or both were the sender's own.
+pub(crate) fn sent_for_asker(p: &InboundParams, sent_for: &Value) -> bool {
+    let who = |asked: Option<AskedBy>| asked.map(|asked| asker_key(&asked));
+    p.transport != "a2a" || who(asked_by(p)) == who(AskedBy::read(sent_for))
 }
 
 /// Writes whose ask `p` passes on in one form before it is journaled, so everything that reads it

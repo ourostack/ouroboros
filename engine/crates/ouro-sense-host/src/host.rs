@@ -356,6 +356,17 @@ struct Conv {
     left_out: Vec<LeftOut>,
 }
 
+impl Conv {
+    /// Whether a turn queued or running here is shown what is owed to whoever `p` passes on an
+    /// ask for.
+    fn answers(&self, p: &InboundParams) -> bool {
+        std::iter::once(&self.turn.opening)
+            .chain(&self.turn.absorbed)
+            .chain(&self.queue)
+            .any(|job| identity::same_asker(&job.params, p))
+    }
+}
+
 /// Hand-offs judged separately, still running until their shared wake has been recorded.
 struct LeftOut {
     sense: String,
@@ -1736,7 +1747,7 @@ impl Host {
         let conversation_id = &job.params.conversation_id;
         let sent = |which| {
             let (since, all) = (job.params.sent_at, DEFAULT_QUERY_MAX_ROWS);
-            self.recent_sends(which, &job.params.transport, conversation_id, since, all)
+            self.recent_sends(which, &job.params, None, since, all)
         };
         let says = |sends: &[(u64, String)]| sends.iter().any(|(_, t)| handed.is_said_in(t));
         // The turn that wrote something after reading it.
@@ -3907,7 +3918,7 @@ impl Host {
     fn recover(&self, ctx: &mut Ctx<'_>, detail: &str, streak: u32) {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
-        let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
+        let recent = self.recent_sends(LANDED, p, Some(p), 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         // The brief quotes only the first of the messages the turn took in, so side words about that
@@ -4037,16 +4048,23 @@ impl Host {
         });
     }
 
-    /// The last `most` messages the agent sent to a conversation from `since_ms` on, of those
-    /// the SQL condition `which` picks, newest first: when each went out (Unix ms) and its text.
+    /// The last `most` messages the agent sent to `chat`'s conversation from `since_ms` on, of
+    /// those the SQL condition `which` picks, newest first: when each went out (Unix ms) and its
+    /// text. With `answering`, only those for the person whose ask it passes on.
     fn recent_sends(
         &self,
         which: &str,
-        transport: &str,
-        conversation_id: &str,
+        chat: &InboundParams,
+        answering: Option<&InboundParams>,
         since_ms: u64,
         most: usize,
     ) -> Vec<(u64, String)> {
+        let (transport, conversation_id) = (&chat.transport, &chat.conversation_id);
+        // Who each was for is read below, so the newest few may all be somebody else's.
+        let rows = match answering {
+            Some(p) if p.transport == "a2a" => DEFAULT_QUERY_MAX_ROWS,
+            _ => most,
+        };
         if [transport, conversation_id]
             .iter()
             .any(|v| v.contains('\0'))
@@ -4054,7 +4072,8 @@ impl Host {
             return Vec::new();
         }
         let sql = format!(
-            "SELECT j.attempted_at_ms AS at, json_extract(p.payload, '$.text') AS text \
+            "SELECT j.attempted_at_ms AS at, json_extract(p.payload, '$.text') AS text, \
+             json_extract(p.payload, '$.asked_by') AS asked_by \
              FROM side_effect_journal j \
              JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key \
              WHERE j.action = {action} AND {which} AND j.attempted_at_ms >= {since_ms} \
@@ -4065,12 +4084,12 @@ impl Host {
             action = sql_text(method::OUTBOUND),
             transport = sql_text(transport),
             conversation = sql_text(conversation_id),
-            limit = most,
+            limit = rows,
         );
         let found = self.inner.store.query_readonly(
             &sql,
             QueryOptions {
-                max_rows: most,
+                max_rows: rows,
                 max_bytes: DEFAULT_QUERY_MAX_BYTES,
             },
         );
@@ -4078,10 +4097,16 @@ impl Host {
             .map(|r| r.rows)
             .unwrap_or_default()
             .into_iter()
+            .filter(|row| {
+                let saved = row.get("asked_by").and_then(Value::as_str);
+                let sent_for = saved.and_then(|s| serde_json::from_str(s).ok());
+                answering.is_none_or(|p| identity::sent_for_asker(p, &sent_for.unwrap_or_default()))
+            })
             .filter_map(|row| {
                 let at = row.get("at")?.as_u64()?;
                 Some((at, row.get("text")?.as_str()?.to_string()))
             })
+            .take(most)
             .collect()
     }
 

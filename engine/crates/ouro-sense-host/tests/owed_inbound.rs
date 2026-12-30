@@ -842,6 +842,83 @@ fn asks_a_peer_passes_on_for_different_people_are_owed_apart() {
             ([false, true], Trust::Family)
         ]
     );
+    let sent_since = ["safe", "boat"].map(|word| {
+        let turn = turns.iter().find(|r| r.text.contains(word)).unwrap();
+        turn.text.contains("Sunny.")
+    });
+    assert_eq!(
+        sent_since,
+        [false, true],
+        "what the peer was told doesn't count as Kit's answer"
+    );
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// A turn for one person shows nothing owed to another, so it is no reason to leave them waiting.
+#[test]
+fn an_ask_owed_to_one_person_is_queued_behind_a_turn_for_another() {
+    const PEER: &str = "did:key:butler";
+    let peers = |c: &mut HostConfig| {
+        c.senses.push(SenseBinding::new(
+            "a2a",
+            "tok-a2a",
+            vec![TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Family,
+            }],
+            true,
+        ));
+    };
+    let ask = |key: &str, text: &str, name: &str| {
+        let mut p = inbound("a2a", PEER, PEER, key, text);
+        p.transport_meta = json!({"peer": true, "asked_by": {"name": name, "trust": "friend"}});
+        p
+    };
+    let (broken, _) = model(|_| TurnReply::Failed {
+        retryable: false,
+        outage: false,
+        detail: POISONED.into(),
+    });
+    let d = start_with(None, "v1", broken, T15, peers);
+    let (client, _) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    send(&d, &client, &ask("k1", "When is the boat?", "Kit"));
+    d.rig.store.set_flag("paused", true, T15).unwrap();
+    let dir = stop(d, client);
+
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let (fixed, seen) = model(move |req| {
+        if req.text.contains("the weather") {
+            let _ = gate.lock().unwrap().recv_timeout(T);
+        }
+        TurnReply::Text("Done.".into())
+    });
+    let d = start_with(Some(dir), "v2", fixed, T15 + HOUR, peers);
+    let (client, rec) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    assert!(d.rig.host.wait_idle(T));
+    d.rig.store.set_flag("paused", false, T15 + HOUR).unwrap();
+    client
+        .send_inbound(&ask("n1", "And the weather?", "Nora"))
+        .unwrap();
+    wait_for("Nora's turn runs", || !seen.lock().unwrap().is_empty());
+    d.rig.host.replay_owed("a2a");
+    let queued = || {
+        d.rig
+            .sink
+            .events()
+            .iter()
+            .filter(|e| e.name == "owed_replay")
+            .count()
+    };
+    assert_eq!(queued(), 1, "Kit's ask waits behind Nora's");
+    d.rig.host.replay_owed("a2a");
+    assert_eq!(queued(), 1, "once");
+    go.send(()).unwrap();
+    wait_for("both answered", || sent_to(&rec, PEER).len() == 2);
+    assert!(d.rig.host.wait_idle(T));
     assert!(owed(&d).is_empty());
     stop(d, client);
 }

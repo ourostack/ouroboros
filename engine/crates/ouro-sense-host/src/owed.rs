@@ -22,7 +22,6 @@ use ouro_core::telemetry::Level;
 use ouro_sense_sdk::InboundParams;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
-use std::collections::HashSet;
 
 /// How far back an owed message is looked for. Older failures are left alone: answering a
 /// message a week late helps no one, and an old failure must never haunt a chat forever.
@@ -258,16 +257,8 @@ impl Host {
         let since = owed.first().map_or(now, |m| m.received_at_ms);
         let sent: Vec<(u64, String)> = owed
             .last()
-            .map(|m| {
-                let p = &m.payload["params"];
-                self.recent_sends(
-                    super::LANDED,
-                    p["transport"].as_str().unwrap_or_default(),
-                    p["conversation_id"].as_str().unwrap_or_default(),
-                    since,
-                    super::RECENT_SENDS,
-                )
-            })
+            .and_then(|m| InboundParams::deserialize(&m.payload["params"]).ok())
+            .map(|p| self.recent_sends(super::LANDED, &p, Some(&p), since, super::RECENT_SENDS))
             .unwrap_or_default();
         if !sent.is_empty() {
             brief.push_str(
@@ -368,7 +359,6 @@ impl Host {
             }
         };
         let mut queued = 0;
-        let mut ours = HashSet::new();
         for chat in chats.into_iter().flat_map(by_asker) {
             let Some(newest) = chat.newest() else {
                 continue;
@@ -376,15 +366,20 @@ impl Host {
             if newest.payload["sense_id"].as_str() != Some(sense_id) {
                 continue;
             }
-            // A chat with a turn queued or running answers its owed messages in that turn.
+            // A chat with a turn queued or running answers its owed messages in that turn, unless
+            // it is for somebody else's ask: then this one waits its turn behind it.
             let ck = conv_key(&chat.transport, &chat.conversation_id);
+            let Ok(asks) = InboundParams::deserialize(&newest.payload["params"]) else {
+                continue;
+            };
             let waits = |job: &super::Job| {
                 conv_key(&job.params.transport, &job.params.conversation_id) == ck
+                    && same_asker(&job.params, &asks)
             };
-            // One queued just now for somebody else's ask leaves this one out.
-            if !ours.contains(&ck)
-                && (lock(&self.inner.convs).contains_key(&ck)
-                    || lock(&self.inner.held).iter().any(waits))
+            if lock(&self.inner.convs)
+                .get(&ck)
+                .is_some_and(|conv| conv.answers(&asks))
+                || lock(&self.inner.held).iter().any(waits)
             {
                 continue;
             }
@@ -456,7 +451,6 @@ impl Host {
                 ],
             );
             self.enqueue(job);
-            ours.insert(ck);
             queued += 1;
         }
         queued
