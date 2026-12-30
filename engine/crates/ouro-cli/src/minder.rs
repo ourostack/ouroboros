@@ -855,8 +855,6 @@ mod tests {
         dir: tempfile::TempDir,
         /// Taken when the daemon is killed.
         listener: RefCell<Option<std::net::TcpListener>>,
-        /// A bound, non-listening endpoint that other tests cannot take while this daemon is gone.
-        stopped: socket2::Socket,
         now: Cell<u64>,
         ran: RefCell<Vec<String>>,
         /// The daemon's command line, or none when its pid is another program's by now.
@@ -884,20 +882,9 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(dir.path().join("me.ouro/state")).unwrap();
             std::fs::create_dir_all(dir.path().join("bin")).unwrap();
-            let stopped =
-                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-            stopped
-                .bind(
-                    &"127.0.0.1:0"
-                        .parse::<std::net::SocketAddr>()
-                        .unwrap()
-                        .into(),
-                )
-                .unwrap();
             let agent = Self {
                 dir,
                 listener: RefCell::default(),
-                stopped,
                 now: Cell::new(1_700_000_000_000),
                 ran: RefCell::default(),
                 command,
@@ -924,14 +911,8 @@ mod tests {
 
         fn stop(&self) {
             let mut desc = read_descriptor(&self.bundle()).unwrap();
-            // Publish the reserved dead endpoint before releasing the live one.
-            desc.addr = self
-                .stopped
-                .local_addr()
-                .unwrap()
-                .as_socket()
-                .unwrap()
-                .to_string();
+            // Like restart_cli's fixtures, use a refused endpoint outside the ephemeral pool.
+            desc.addr = "127.0.0.1:1".into();
             ouro_daemon::write_descriptor(&self.bundle(), &desc).unwrap();
             self.listener.borrow_mut().take();
         }
@@ -1228,15 +1209,16 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_fixture_refuses_connections_without_freeing_its_address() {
+    fn a_stopped_fixture_refuses_connections_when_its_old_address_is_still_in_use() {
         let agent = Agent::new(Some(PLAIN));
+        // Keep the old port occupied deterministically, without racing a competing bind.
+        let borrowed = agent.listener.borrow_mut().take().unwrap();
+        let old_addr = borrowed.local_addr().unwrap().to_string();
         agent.run("kill", &[]).unwrap();
         let desc = read_descriptor(&agent.bundle()).unwrap();
+        assert_ne!(desc.addr, old_addr);
+        assert!(!crate::nobody_listens(&old_addr));
         assert!(crate::nobody_listens(&desc.addr));
-        assert_eq!(
-            std::net::TcpListener::bind(&desc.addr).unwrap_err().kind(),
-            std::io::ErrorKind::AddrInUse
-        );
     }
 
     #[test]
