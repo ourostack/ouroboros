@@ -330,6 +330,10 @@ impl Unanswered {
         self.placed_for(session, message).then_some(self)
     }
 
+    fn last_sent_ms(&self) -> u64 {
+        self.first_sent_ms.max(self.sent_again_ms)
+    }
+
     /// It was answered, in another conversation or before a restart.
     pub fn answered(&self) -> bool {
         self.open == 0
@@ -817,37 +821,35 @@ impl Book {
                 continue;
             }
             let mut call = call.clone();
-            let told_ms = call.told.iter().find(|t| t.chat == chat).map(|t| t.at_ms);
+            let mut told_ms = call.told.iter().find(|t| t.chat == chat).map(|t| t.at_ms);
+            let news = told_ms.is_none();
+            if news {
+                // Whoever knew of it and placed the same again meant both, and that one is still
+                // shown.
+                let followed = |l: &&Learned| {
+                    let by = |c: &Unanswered| job_in(top(&c.sent_in)) == Some(l.job.as_str());
+                    let later = |c: &Unanswered| c.first_sent_ms >= call.last_sent_ms();
+                    let same = |c: &Unanswered| {
+                        (&c.server, &c.tool, &c.thing) == (&call.server, &call.tool, &call.thing)
+                    };
+                    !by(&call) && calls.iter().any(|c| by(c) && later(c) && same(c))
+                };
+                let heard = call.learned.iter().filter_map(|l| told(&l.job, l.at_ms));
+                let passed_on = call.learned.iter().filter(followed).map(|l| l.at_ms);
+                told_ms = heard.chain(passed_on).min();
+            }
             // One the chat still isn't told of, as nobody may ever do that, is dropped too, or they
             // would pile up. Jobs shown it meanwhile don't keep it, and sending it again does.
-            let sent_ms = call.first_sent_ms.max(call.sent_again_ms);
-            let untold_ms = (!call.learned.is_empty()).then_some(sent_ms);
-            if let Some(at_ms) = told_ms.or(untold_ms) {
-                let ago = SystemClock.now_ms().saturating_sub(at_ms);
-                if ago > KEPT_FOR_OLD_WORK_MS {
-                    call.saw.retain(|s| s != chat);
-                    if its {
-                        call.unhear();
-                    }
-                    self.keep_answered(&call);
-                    continue;
+            let untold_ms = (!call.learned.is_empty()).then_some(call.last_sent_ms());
+            let since_ms = told_ms.or(untold_ms);
+            let old = |at_ms| SystemClock.now_ms().saturating_sub(at_ms) > KEPT_FOR_OLD_WORK_MS;
+            if since_ms.is_some_and(old) {
+                call.saw.retain(|s| s != chat);
+                if its {
+                    call.unhear();
                 }
-            }
-            if told_ms.is_some() {
-                continue;
-            }
-            // Whoever knew of it and placed the same again meant both, and that one is still shown.
-            let followed = |l: &&Learned| {
-                let by = |c: &Unanswered| job_in(top(&c.sent_in)) == Some(l.job.as_str());
-                let later = |c: &Unanswered| c.first_sent_ms >= call.first_sent_ms;
-                let same = |c: &Unanswered| {
-                    (&c.server, &c.tool, &c.thing) == (&call.server, &call.tool, &call.thing)
-                };
-                !by(&call) && calls.iter().any(|c| by(c) && later(c) && same(c))
-            };
-            let heard = call.learned.iter().filter_map(|l| told(&l.job, l.at_ms));
-            let passed_on = call.learned.iter().filter(followed).map(|l| l.at_ms);
-            if let Some(at_ms) = heard.chain(passed_on).min() {
+                self.keep_answered(&call);
+            } else if let Some(at_ms) = told_ms.filter(|_| news) {
                 call.told.push(ToldChat {
                     chat: chat.into(),
                     at_ms,
@@ -1609,11 +1611,44 @@ mod tests {
             write(&call).unwrap();
             assert_eq!(kept(), stays, "told {days} days ago");
         }
-        // Nobody could tell the chat, though a job learned of it today.
+        // It was told since the last turn that looked, though the last try is older.
         call.told.clear();
         call.sent_again_ms = ago(31);
         write(&call).unwrap();
+        let at = ago(2);
+        book.chat_has_heard("chat", |_, _| Some(at));
+        assert_eq!(read(&open.path).unwrap().told[0].at_ms, at);
+        // Nobody could tell the chat, though a job learned of it today.
+        write(&call).unwrap();
         assert!(!kept());
+    }
+
+    #[test]
+    fn only_an_order_placed_after_the_last_try_passes_an_answered_one_on() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        book.leave_open(&shop(&book, "k").unwrap());
+        let open = left(&book).remove(0);
+        book.show(&open, to("chat", None));
+        // The job knew of it and placed another, then sent the first one again.
+        let job = "scheduled:handoff-1-a";
+        let known = left_to(&book, job);
+        let other = try_it(&book, "other", job, &known).unwrap().unwrap();
+        book.leave_open(&other);
+        book.settle(&book.again(&open, "a").unwrap(), None);
+        let mut call = read(&open.path).unwrap();
+        call.learned_by(job_in(job).unwrap(), "a");
+        write(&call).unwrap();
+        let told = || {
+            book.chat_has_heard("chat", |_, _| None);
+            !read(&open.path).unwrap().told.is_empty()
+        };
+        assert!(!told());
+        // One it placed after that does.
+        let mut later = read(&other.call.path).unwrap();
+        later.first_sent_ms = call.sent_again_ms;
+        write(&later).unwrap();
+        assert!(told());
     }
 
     #[test]
