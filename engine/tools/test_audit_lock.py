@@ -36,7 +36,7 @@ class AuditLock(unittest.TestCase):
         """The exit code and the output. With `main`, that is a second base, as in the merge queue.
 
         `fails` holds what goes wrong: `tries`, what each audit says instead of reporting; `base_audit`, the same for
-        the base's; `yanked`, what the check for yanked crates says; and `gh`, what gh says. SLOW runs out of time.
+        the base's; `parted`, what gh says when asked where a branch left main; `yanked`, what the check for yanked crates says; and `gh`, what gh says. SLOW runs out of time.
         """
         with tempfile.TemporaryDirectory() as folder:
             engine = Path(folder)
@@ -82,6 +82,13 @@ class AuditLock(unittest.TestCase):
                     return report(command, cwd) if "--json" in command else plain_text(command)
                 if "gh" in fails:
                     return stops(command, fails["gh"])
+                if "/compare/" in command[2]:
+                    if "parted" in fails:
+                        return stops(command, fails["parted"])
+                    self.assertIn("/compare/main...abc?", command[2])
+                    return subprocess.CompletedProcess(command, 0, "fork\n", "")
+                if commit == "main...abc":
+                    self.assertTrue(command[2].endswith("?ref=fork"), command[2])
                 lock = main if command[2].endswith("?ref=refs/heads/main") else base
                 lines = lock if "Cargo.lock" in command[2] else base_ignored
                 return subprocess.CompletedProcess(command, 0, "\n".join(lines), "")
@@ -143,6 +150,22 @@ class AuditLock(unittest.TestCase):
                 found, said = self.audit(build, base=ahead, main=main)
                 self.assertEqual(found, code)
                 self.assertEqual("Already on the base" in said, build == [HTTP] and not code)
+
+    def test_a_branch_run_by_hand_is_compared_with_where_it_left_main(self):
+        # Only the commit where it left main is asked for, so what main did since can't fail it.
+        by_hand = {"commit": "main...abc"}
+        code, said = self.audit([HTTP], base=[HTTP], **by_hand)
+        self.assertEqual(code, 0)
+        self.assertIn("http 0.12.0: About RUSTSEC-1", said)
+        code, said = self.audit([HTTP, ZIP], base=[HTTP], **by_hand)
+        self.assertEqual(code, 1)
+        self.assertIn("zip 1.0.0", said.split("::error::")[1])
+        self.assertNotIn("http 0", said.split("::error::")[1])
+        self.assertEqual(self.audit([HTTP], base=[HTTP], base_ignored=["RUSTSEC-1"], **by_hand)[0], 1)
+        for refusal in ("gh: Not Found (HTTP 404)", "gh: Bad Gateway (HTTP 502)", SLOW):
+            code, said = self.audit([HTTP], base=[HTTP], parted=refusal, **by_hand)
+            self.assertEqual(code, 1)
+            self.assertIn("Couldn't read the base's lockfile, so every advisory counts", said)
 
     def test_every_advisory_fails_without_a_base(self):
         self.assertEqual(self.audit([HTTP], commit="")[0], 1)

@@ -488,7 +488,7 @@ Both native desktop companions share one action declaration ([`actions/ouro-v2.a
 
 ## Verification & Release Packaging
 
-When `rustsec advisories` fails, the pull request, or in the merge queue one ahead of it, added a crate with a known vulnerability to `Cargo.lock`: take a fixed version. It names an advisory for a crate `main` already has and passes, because ourostack/.github's hourly cargo advisories job opens the pull request that fixes it. An advisory that needs a change beyond `Cargo.lock` waits in [`.cargo/audit.toml`](.cargo/audit.toml), with the reason. [`tools/audit_lock.py`](tools/audit_lock.py) is the check.
+When `rustsec advisories` fails, the pull request, or in the merge queue one ahead of it, added a crate with a known vulnerability to `Cargo.lock`: take a fixed version. A run by hand looks only at what its branch added since it left `main`. It names an advisory for a crate `main` already has and passes, because ourostack/.github's hourly cargo advisories job opens the pull request that fixes it. An advisory that needs a change beyond `Cargo.lock` waits in [`.cargo/audit.toml`](.cargo/audit.toml), with the reason. [`tools/audit_lock.py`](tools/audit_lock.py) is the check.
 
 On a Mac that agents share, install [`tools/cargo`](tools/cargo) as `cargo` (its first lines say how). **Off-host runs send your code to `origin` by default.** In this public repository, anyone can still read the commit after the launcher deletes its temporary ref. It includes your uncommitted changes to tracked files and new files under `engine/`.
 
