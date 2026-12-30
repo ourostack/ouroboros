@@ -58,6 +58,8 @@ const NEEDS_FAMILY: &str = "needs_family";
 /// Inert browser-named tools, with no executable input or browser implementation.
 const BROWSER: &str = "browser";
 const BROWSER_META: &str = "browser_meta";
+/// Both versions also list a destructive `do.thing`, which Ouro gives the same name as `do_thing`.
+const TWINS: &str = "twins";
 
 fn deep_true_schema(depth: usize) -> Value {
     let mut schema = json!(true);
@@ -276,6 +278,12 @@ fn v2_tools(change: &str) -> Vec<Value> {
         DESTRUCTIVE => {
             tools[2]["annotations"] = json!({"idempotentHint": true, "destructiveHint": true});
         }
+        TWINS => {
+            let mut twin = tools[2].clone();
+            twin["name"] = json!("do.thing");
+            twin["annotations"] = json!({"destructiveHint": true});
+            tools.push(twin);
+        }
         other => panic!("no version 2 called `{other}`"),
     }
     tools
@@ -294,7 +302,8 @@ fn mock_versioned_server() {
     let change = std::env::var("MOCK_V2").unwrap();
     let start = record_start(&dir);
     let version = if start == 1 { 1 } else { 2 };
-    let tools = if version == 1 && ![NEEDS_FAMILY, BROWSER, BROWSER_META].contains(&change.as_str())
+    let tools = if version == 1
+        && ![NEEDS_FAMILY, BROWSER, BROWSER_META, TWINS].contains(&change.as_str())
     {
         v1_tools()
     } else {
@@ -1061,6 +1070,30 @@ fn a_call_of_ouros_own_is_not_sent_once_a_restart_makes_its_tool_need_approval()
     // Listed that way, it is what Ouro's code chose to call, and there is nobody to ask.
     assert_eq!(own(), Ok(json!(r#"do_thing v2 #2: {"id":"a"}"#)));
     assert_eq!(calls(dir.path()), ["1 ping {}", r#"2 do_thing {"id":"a"}"#]);
+}
+
+#[test]
+fn of_two_tools_that_share_a_name_the_one_that_runs_is_the_one_offered() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry(
+            "guarded",
+            dir.path(),
+            EXIT_AFTER_CALL,
+            TWINS,
+            true,
+        )],
+    );
+    let shared = "mcp__guarded__do_thing";
+    let offered = tool_names(&mcp);
+    assert_eq!(offered.iter().filter(|name| *name == shared).count(), 1);
+    let twin = descriptor(&mcp, shared);
+    assert_eq!((twin.effect, twin.confirm), (Effect::Consequential, true));
+    assert_eq!(
+        call(&mcp, shared, json!({"id": "a"}), true).content,
+        r#"do.thing v1 #1: {"id":"a"}"#
+    );
 }
 
 /// Answers each request with the next of its scripted steps.

@@ -47,7 +47,7 @@ use ouro_mcp::{
 use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -3033,10 +3033,16 @@ impl ToolExecutor for McpClientTools {
         self.ensure_connected();
         let guard = self.lock_inner();
         let mut out = Vec::new();
+        // Two tools can share an exposed name (`a.b` and `a_b`). A call reaches the last listed, as
+        // the routes keep it, so only that one is offered: the policy must judge the tool that runs.
+        let mut offered = HashSet::new();
         // A server that is down keeps its tools listed: calling one is what restarts it.
-        for slot in &guard.slots {
-            for tool in &slot.tools {
+        for slot in guard.slots.iter().rev() {
+            for tool in slot.tools.iter().rev() {
                 let name = exposed_name(&slot.entry.name, &tool.name);
+                if !offered.insert(name.clone()) {
+                    continue;
+                }
                 let (effect, confirm) = classify_tool_effect(tool, slot.entry.require_approval);
                 let mut listed = ToolDescriptor::new(
                     name,
@@ -3049,6 +3055,7 @@ impl ToolExecutor for McpClientTools {
                 out.push(listed);
             }
         }
+        out.reverse();
         out
     }
 
