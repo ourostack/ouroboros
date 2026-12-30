@@ -226,6 +226,16 @@ impl WindowsProcessIdentity {
     }
 }
 
+/// A detached job needs its creation time as well as liveness before a later daemon can stop it.
+pub fn inspect_job_process(pid: u32) -> io::Result<Option<crate::ProcInfo>> {
+    let Some(mut process) = crate::inspect_process(pid)? else {
+        return Ok(None);
+    };
+    process.start_token = creation_stamp(pid)
+        .ok_or_else(|| io::Error::other("Windows couldn't identify the job's process"))?;
+    Ok(Some(process))
+}
+
 fn creation_stamp(pid: u32) -> Option<u64> {
     // SAFETY: OpenProcess takes plain values and returns either null or a handle this function
     // owns and closes below.
