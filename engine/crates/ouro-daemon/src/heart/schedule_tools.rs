@@ -10,6 +10,8 @@ use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::obligations::is_card;
 use crate::heart::scheduler::{resolve_habit_trust, resolve_task_trust, will_run_as_guest};
 use crate::heart::{asks, monitors};
+use crate::paused_work::Background;
+use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
@@ -90,6 +92,7 @@ pub struct ScheduleTools {
     event_relay: Option<crate::senses::events::Relay>,
     copies: CopiesSlot,
     jobs: Option<Arc<ouro_hands::JobManager>>,
+    steering: Option<Arc<Steering>>,
     is_card: IsCard,
 }
 
@@ -140,12 +143,19 @@ impl ScheduleTools {
             event_relay: None,
             copies: CopiesSlot::default(),
             jobs: None,
+            steering: None,
             is_card: Arc::new(|_| false),
         }
     }
 
     pub(crate) fn with_jobs(mut self, jobs: Arc<ouro_hands::JobManager>) -> Self {
         self.jobs = Some(jobs);
+        self
+    }
+
+    /// Reaches the turn of a job on hold, to end it when the job is cancelled.
+    pub(crate) fn with_steering(mut self, steering: Option<Arc<Steering>>) -> Self {
+        self.steering = steering;
         self
     }
 
@@ -903,6 +913,9 @@ impl ScheduleTools {
             .cancel_scheduled_task(id)
             .map_err(|e| e.to_string())?;
         let noted = asks::note_cancel(&self.store, id, ctx.starting_session());
+        if let Some(steering) = &self.steering {
+            Background::new(&self.store, steering, &self.clock).end(id);
+        }
         if let Some(hook) = &self.on_arc_write {
             hook();
         }

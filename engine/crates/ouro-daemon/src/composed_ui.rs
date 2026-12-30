@@ -562,11 +562,15 @@ fn build_approvals_view(snap: &ViewSnapshot, catalog: &Value) -> (Value, Value, 
             let session = a["session_id"].as_str().unwrap_or("?");
             let digest = a["digest"].as_str().unwrap_or("");
             let short_digest: String = digest.chars().take(12).collect();
-            let facts = vec![
+            let mut facts = vec![
                 json!({"term": "Tool", "detail": tool}),
                 json!({"term": "Session", "detail": session}),
                 json!({"term": "Digest", "detail": short_digest}),
             ];
+            if a["on_hold"] == true {
+                let held = "On hold. An answer is used once the job carries on.";
+                facts.push(json!({"term": "Status", "detail": held}));
+            }
             children.push(node(
                 &format!("approval-{idx}"),
                 "Stack",

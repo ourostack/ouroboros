@@ -1,13 +1,16 @@
 //! A job that waits for a yes: its question goes to the chat that made it, and the job goes on in
 //! its own session with the answer, or with none once its time is up.
 
+use super::hand_off;
 use super::scheduler::scheduler_lane;
 use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest};
-use ouro_arc::{ArcStore, ScheduledTask, SideEffectStatus};
-use ouro_core::policy::{ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError};
+use ouro_arc::{ArcError, ArcStore, ScheduledTask, SideEffectStatus};
+use ouro_core::policy::{
+    ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStage,
+};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
-use ouro_sense_host::host::{Host, ask_send_key};
+use ouro_sense_host::host::{Host, answer_in, ask_send_key, asked_in};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
@@ -43,15 +46,24 @@ const DROPPED: &str = "asks_dropped:";
 pub(super) enum Due {
     /// Its question to send, or a decision to go on with.
     Waiting(Box<ApprovalCheckpoint>),
-    /// The approval is used up, but the job hasn't ended a turn since.
-    Owed(String),
+    /// The approval with this id is used up, but the job, when that is known, hasn't ended a turn
+    /// since.
+    Owed(String, Option<String>),
 }
 
 impl Due {
     pub(super) fn id(&self) -> &str {
         match self {
             Due::Waiting(cp) => &cp.id,
-            Due::Owed(id) => id,
+            Due::Owed(id, _) => id,
+        }
+    }
+
+    /// The id of the job.
+    pub(super) fn job(&self) -> Option<&str> {
+        match self {
+            Due::Waiting(cp) => cp.session_id.strip_prefix(JOB),
+            Due::Owed(_, job) => job.as_deref(),
         }
     }
 }
@@ -115,6 +127,163 @@ fn question_chat(arc: &ArcStore, cp: &ApprovalCheckpoint) -> Option<(String, Str
     Some((task.title, sense, chat))
 }
 
+/// The ids of the jobs that wait for a yes at `now`, or have still to go on after one.
+pub(super) fn waiting(arc: &ArcStore, now: u64) -> ouro_arc::Result<HashSet<String>> {
+    let owed = |jobs: &mut HashSet<String>| -> ouro_arc::Result<()> {
+        for (name, _) in arc.counters_with_prefix(OWED)? {
+            if let Some(id) = name.strip_prefix(OWED) {
+                jobs.extend(owed_job(arc, id)?);
+            }
+        }
+        Ok(())
+    };
+    let mut jobs = HashSet::new();
+    // Before the approvals and after them: a job that asks again opens the next before it is owed
+    // nothing, and one whose question is used up is owed a turn before that is gone.
+    owed(&mut jobs)?;
+    for cp in arc.list_approvals(None)? {
+        let Some(job) = cp.session_id.strip_prefix(JOB) else {
+            continue;
+        };
+        if keeps_waiting(arc, &cp, now) {
+            jobs.insert(job.to_string());
+        }
+    }
+    owed(&mut jobs)?;
+    jobs.retain(|id| !cancelled(arc, &format!("{JOB}{id}")));
+    Ok(jobs)
+}
+
+/// Whether the turn with this key goes on with a job in place of one that needed a yes.
+pub(crate) fn goes_on(key: Option<&str>) -> bool {
+    key.is_some_and(|key| key.starts_with(OWED))
+}
+
+/// Whether a question of job `id` is still open or its answer still to be used, by a turn other than
+/// one that has just finished. One that can't be read counts.
+pub(super) fn is_open(arc: &ArcStore, id: &str, now: u64) -> bool {
+    let asked = arc.list_session_approvals(&format!("{JOB}{id}"));
+    asked.map_or(true, |all| all.iter().any(|cp| keeps_waiting(arc, cp, now)))
+}
+
+/// Whether the job behind `cp` waits for its answer, or runs the call it was about.
+fn keeps_waiting(arc: &ArcStore, cp: &ApprovalCheckpoint, now: u64) -> bool {
+    match cp.stage.is_pending() {
+        true => {
+            cp.expires_at_ms > now
+                || !asked_in(arc, &cp.id).is_ok_and(|ask| ask.is_none())
+                || can_ask(arc, cp, now)
+        }
+        false => is_execution_owner_live_default(&cp.stage, now),
+    }
+}
+
+/// What a job that needs a yes still waits for. The last of these is what counts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum WaitsFor {
+    /// Only to go on, after an answer or after the time for one.
+    Turn,
+    /// For the call they approved, which may be running.
+    Running,
+    /// For the call they approved, which hasn't begun and runs before anything else.
+    Call,
+    /// For its question to reach them.
+    Question,
+    /// For their answer, which can still be given.
+    Answer,
+}
+
+/// What job `id` waits for. Unlike [`waiting`], another job's question that can't be read doesn't
+/// matter here.
+pub(super) fn waits_for(arc: &ArcStore, id: &str, now: u64) -> ouro_arc::Result<Option<WaitsFor>> {
+    let session = format!("{JOB}{id}");
+    if cancelled(arc, &session) {
+        return Ok(None);
+    }
+    let owed = || -> ouro_arc::Result<Option<WaitsFor>> {
+        let owed = arc
+            .counters_with_prefix(OWED)?
+            .into_iter()
+            .any(|(name, _)| {
+                let job = name.strip_prefix(OWED).map(|cp| owed_job(arc, cp));
+                matches!(job, Some(Ok(Some(job))) if job == id)
+            });
+        Ok(owed.then_some(WaitsFor::Turn))
+    };
+    // Before the approvals and after them, as in `waiting`.
+    let mut waits = owed()?;
+    for cp in arc.list_session_approvals(&session)? {
+        if keeps_waiting(arc, &cp, now) {
+            waits = waits.max(Some(waits_at(arc, &cp, now)));
+        }
+    }
+    Ok(waits.max(owed()?))
+}
+
+/// How far the question of `cp` has come.
+fn waits_at(arc: &ArcStore, cp: &ApprovalCheckpoint, now: u64) -> WaitsFor {
+    let approved = match &cp.stage {
+        // A yes given through the app shows like this while it waits for a hold to end.
+        ApprovalStage::Executing { approved: true, .. } => return WaitsFor::Running,
+        ApprovalStage::Pending if cp.expires_at_ms > now => {
+            let answer = answer_in(arc, &cp.id).unwrap_or_default();
+            answer.map(|answer| answer.approved)
+        }
+        _ => Some(false),
+    };
+    match approved {
+        Some(true) => WaitsFor::Call,
+        Some(false) => WaitsFor::Turn,
+        None if !attempted(arc, &cp.id) && question_chat(arc, cp).is_some() => WaitsFor::Question,
+        None => WaitsFor::Answer,
+    }
+}
+
+/// Whether job `id` is one of [`waiting`]. One that can't be read counts, so that
+/// no hold is lost for it.
+pub(super) fn waits(arc: &ArcStore, id: &str, now: u64) -> bool {
+    waiting(arc, now).map_or(true, |jobs| jobs.contains(id))
+}
+
+/// The job that has still to go on after the approval `checkpoint_id`.
+fn owed_job(arc: &ArcStore, checkpoint_id: &str) -> ouro_arc::Result<Option<String>> {
+    let ask = asked_in(arc, checkpoint_id).map_err(|detail| ArcError::Invalid {
+        what: "question",
+        detail,
+    })?;
+    Ok(ask.and_then(|ask| Some(ask.session.strip_prefix(JOB)?.to_string())))
+}
+
+/// Stops the time to answer `cp`, or lets it run again. Whether it changed; an approval that is
+/// being used is left alone, and so is a question they were asked whose time is up.
+fn stop_time(arc: &ArcStore, cp: &str, stop: bool, now: u64) -> ouro_arc::Result<bool> {
+    let Some(mut stored) = arc.get_approval_with_generation(cp)? else {
+        return Ok(false);
+    };
+    let cp = &mut stored.checkpoint;
+    let is_up = cp.expires_at_ms <= now && asked_in(arc, &cp.id).is_ok_and(|ask| ask.is_some());
+    if stop && is_up {
+        return Ok(false);
+    }
+    let changed = cp.stage.is_pending() && cp.pending_hold.is_none() && cp.stop_time(stop, now);
+    Ok(changed && arc.compare_and_swap_approval(stored.generation, cp)?)
+}
+
+/// Has the time to answer job `id` stand still while it is `held`. [`Asks::due`] sees to what
+/// can't be saved here, and to a question it comes to later.
+pub(super) fn hold(arc: &ArcStore, id: &str, held: bool, now: u64) {
+    let asks = arc.list_session_approvals(&format!("{JOB}{id}"));
+    for cp in asks.unwrap_or_default() {
+        let _ = stop_time(arc, &cp.id, held, now);
+    }
+}
+
+/// Whether the question of `cp`, which hasn't been put yet, still goes to a chat. A job no chat
+/// made stays with `approvals`.
+fn can_ask(arc: &ArcStore, cp: &ApprovalCheckpoint, now: u64) -> bool {
+    now < cp.expires_at_ms.saturating_add(STILL_WANTED_MS) && question_chat(arc, cp).is_some()
+}
+
 impl Asks {
     /// The jobs with something to do now.
     pub(super) fn due(&self, daemon: &Daemon, arc: &ArcStore) -> Vec<Due> {
@@ -122,8 +291,8 @@ impl Asks {
             return Vec::new();
         };
         let now = daemon.clock().now_ms();
-        let waiting = match arc.list_approvals(None) {
-            Ok(waiting) => waiting,
+        let (held, waiting) = match approvals(arc, now) {
+            Ok(read) => read,
             Err(e) => {
                 emit(daemon, "asks_unread", "", &e.to_string());
                 return Vec::new();
@@ -141,7 +310,13 @@ impl Asks {
         lock(&self.later).retain(|id, _| owed.contains(id) || waiting.iter().any(|c| c.id == *id));
         let used_up = (owed.iter())
             .filter(|id| !waiting.iter().any(|cp| cp.id == **id))
-            .map(|id| Due::Owed(id.clone()))
+            .filter_map(|id| match owed_job(arc, id) {
+                Ok(job) => Some(Due::Owed(id.clone(), job)),
+                Err(e) => {
+                    emit(daemon, "asks_unread", id, &e.to_string());
+                    None
+                }
+            })
             .collect::<Vec<_>>();
         let waiting = waiting
             .into_iter()
@@ -151,13 +326,13 @@ impl Asks {
                     return owed.contains(&cp.id)
                         && !is_execution_owner_live_default(&cp.stage, now);
                 }
+                // Its time couldn't be let run again yet.
+                if cp.left_ms.is_some() && !cancelled(arc, &cp.session_id) {
+                    return false;
+                }
                 let expired = cp.expires_at_ms <= now;
                 match host.asked(&cp.id) {
-                    // A job no chat made stays with `approvals`.
-                    Ok(None) => {
-                        now < cp.expires_at_ms.saturating_add(STILL_WANTED_MS)
-                            && question_chat(arc, cp).is_some()
-                    }
+                    Ok(None) => can_ask(arc, cp, now),
                     Ok(Some(_)) => {
                         expired
                             || cancelled(arc, &cp.session_id)
@@ -169,6 +344,11 @@ impl Asks {
             })
             .map(|cp| Due::Waiting(Box::new(cp)));
         (waiting.chain(used_up))
+            // One told to wait asks nothing and goes on after nothing until it is let go.
+            .filter(|due| {
+                let held = due.job().filter(|job| held.iter().any(|id| id == job));
+                held.is_none_or(|job| cancelled(arc, &format!("{JOB}{job}")))
+            })
             .filter(|due| {
                 lock(&self.later)
                     .get(due.id())
@@ -217,6 +397,27 @@ impl Asks {
     }
 }
 
+/// The jobs on hold, and every approval, with the time to answer standing still for those jobs and
+/// running for the others.
+fn approvals(arc: &ArcStore, now: u64) -> ouro_arc::Result<(Vec<String>, Vec<ApprovalCheckpoint>)> {
+    let mut waiting = arc.list_approvals(None)?;
+    // After them, so that no time just stopped is taken for one to let run again.
+    let held = hand_off::on_hold(arc)?;
+    let mut changed = false;
+    for cp in &waiting {
+        if let Some(job) = cp.session_id.strip_prefix(JOB) {
+            let held = held.iter().any(|id| id == job);
+            if cp.stage.is_pending() && held != cp.left_ms.is_some() {
+                changed |= stop_time(arc, &cp.id, held, now)?;
+            }
+        }
+    }
+    if changed {
+        waiting = arc.list_approvals(None)?;
+    }
+    Ok((held, waiting))
+}
+
 /// Whether the question for `checkpoint_id` reached its chat.
 fn sent(arc: &ArcStore, checkpoint_id: &str) -> bool {
     let sent = arc.get_side_effect(&ask_send_key(checkpoint_id));
@@ -237,7 +438,7 @@ fn forget(arc: &ArcStore, name: &str) -> ouro_arc::Result<()> {
 
 /// Notes that `session` cancelled the job `id`. A repeating job may end its own runs and still have
 /// this one to finish, so only a cancel from elsewhere drops its question.
-pub(super) fn note_cancel(arc: &ArcStore, id: &str, session: &str) -> ouro_arc::Result<()> {
+pub(crate) fn note_cancel(arc: &ArcStore, id: &str, session: &str) -> ouro_arc::Result<()> {
     let name = format!("{DROPPED}{id}");
     match session.strip_prefix(JOB) == Some(id) {
         true => forget(arc, &name),
@@ -246,7 +447,7 @@ pub(super) fn note_cancel(arc: &ArcStore, id: &str, session: &str) -> ouro_arc::
 }
 
 /// Whether the job that runs in `session` was cancelled from elsewhere.
-fn cancelled(arc: &ArcStore, session: &str) -> bool {
+pub(super) fn cancelled(arc: &ArcStore, session: &str) -> bool {
     let Some(id) = session.strip_prefix(JOB) else {
         return false;
     };
@@ -273,9 +474,16 @@ fn step(
     due: &Due,
 ) -> Result<(), Again> {
     let host = daemon.sense_host().ok_or("no senses are running")?;
+    // They may have said to wait since it was found.
+    let held = due.job().and_then(|job| hand_off::of(arc, job));
+    if held.is_some_and(|job| job.held)
+        && !(due.job()).is_some_and(|job| cancelled(arc, &format!("{JOB}{job}")))
+    {
+        return Ok(());
+    }
     let cp = match due {
         Due::Waiting(cp) => cp,
-        Due::Owed(id) => return go_on(daemon, arc, lanes, &host, id),
+        Due::Owed(id, _) => return go_on(daemon, arc, lanes, &host, id),
     };
     let answer = host.ask_answer(&cp.id)?;
     let pending = cp.stage.is_pending();
@@ -357,7 +565,8 @@ fn go_on(
         return settled(arc, checkpoint_id);
     }
     let what = format!("request {} ({})", ask.number, ask.summary);
-    let message = match host.ask_answer(checkpoint_id)? {
+    let answer = host.ask_answer(checkpoint_id)?;
+    let message = match answer {
         Some(answer) if !never_ran(arc, checkpoint_id)? => {
             let did = match answer.approved {
                 true => "approved",

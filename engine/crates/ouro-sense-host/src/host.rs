@@ -69,7 +69,7 @@ pub use copies::{Copies, Say};
 
 #[path = "asks.rs"]
 mod asks;
-pub use asks::{Ask, AskAnswer, ask_send_key};
+pub use asks::{Ask, AskAnswer, answer_in, ask_send_key, asked_in};
 
 #[path = "decisions.rs"]
 mod decisions;
@@ -352,6 +352,8 @@ struct Conv {
     queue: VecDeque<Job>,
     unheard: side::Unheard,
     left_out: Vec<LeftOut>,
+    /// How often the people of each session of the chat said to go on.
+    let_go: HashMap<String, u64>,
 }
 
 /// Hand-offs judged separately, still running until their shared wake has been recorded.
@@ -382,6 +384,14 @@ struct Turn {
     started_ms: u64,
     /// Open while the turn's model loop runs.
     mailbox: Option<Mailbox>,
+    /// Its model loop is over.
+    ended: bool,
+    /// Which of its mailbox's guidance says that jobs are on hold, and which jobs.
+    held_notes: Vec<(usize, HeldJobs)>,
+    /// The jobs held for it before it had a mailbox to be told in.
+    held_early: Vec<HeldJobs>,
+    /// It ended with an answer, or chose to give none, so it has decided on what it read.
+    decided: bool,
     /// Steering messages the turn took in. They settle with it: completed when it completes,
     /// otherwise left for replay like it.
     absorbed: Vec<Job>,
@@ -444,6 +454,15 @@ struct Mailbox {
     steers: Vec<Option<Job>>,
 }
 
+/// Jobs put on hold for one message.
+#[derive(Clone)]
+struct HeldJobs {
+    session: String,
+    those: Vec<String>,
+    /// Where whoever wrote it is answered.
+    to: Option<ReplyTo>,
+}
+
 /// Guidance a turn never saw when its mailbox closed.
 #[derive(Default)]
 struct Unseen {
@@ -453,6 +472,10 @@ struct Unseen {
     requeued: usize,
     /// Guidance from host callers, which has no message to run.
     dropped: usize,
+    /// The jobs on hold that their person hasn't heard of.
+    held_untold: Vec<HeldJobs>,
+    /// Whether the turn answered all the same, or chose not to.
+    decided: bool,
 }
 
 impl Turn {
@@ -474,6 +497,10 @@ impl Turn {
             goes_on: false,
             carries_on: false,
             talked_over: false,
+            ended: false,
+            held_notes: Vec::new(),
+            held_early: Vec::new(),
+            decided: false,
             notes: Default::default(),
             guessed: false,
             partly: false,
@@ -560,6 +587,7 @@ impl Conv {
             queue: VecDeque::new(),
             unheard: Default::default(),
             left_out: Vec::new(),
+            let_go: HashMap::new(),
         }
     }
 
@@ -636,6 +664,9 @@ impl Conv {
             token,
             steers: Vec::new(),
         });
+        for held in std::mem::take(&mut self.turn.held_early) {
+            self.tell_of_held_jobs(held);
+        }
         self.join(ck)
     }
 
@@ -648,11 +679,18 @@ impl Conv {
             ..Unseen::default()
         };
         let Some(mailbox) = self.turn.mailbox.take() else {
+            unseen.held_untold = std::mem::take(&mut self.turn.held_early);
             return unseen;
         };
+        self.turn.ended = true;
         let (left, notes) = mailbox.token.take_unread();
         self.turn.notes = notes;
         let (seen, missed) = steer::split_unseen(mailbox.steers, left);
+        // A turn may open another mailbox after this one, to recover or carry on.
+        let mut notes = std::mem::take(&mut self.turn.held_notes);
+        notes.retain(|(at, _)| *at >= seen.len());
+        let noted = notes.len();
+        unseen.held_untold = notes.into_iter().map(|(_, held)| held).collect();
         self.turn.absorbed.extend(seen.into_iter().flatten());
         for steer in missed.into_iter().rev() {
             match steer {
@@ -663,6 +701,8 @@ impl Conv {
                 None => unseen.dropped += 1,
             }
         }
+        // Those aren't a caller's, who would have to send them again.
+        unseen.dropped -= noted;
         unseen
     }
 
@@ -2590,7 +2630,11 @@ impl Host {
         let new = (owed.as_ref().map(|(job, _)| job)).filter(|job| job.side_turn.is_none());
         let word = new.and_then(|job| self.wait_word(job));
         let params = word.map(|word| (word, job.params.clone()));
-        let unclear = new.filter(|_| word.is_none()).cloned();
+        // An answer to a job's question says nothing about what else runs.
+        let answers = |job: &&Job| job.ask.as_ref().is_some_and(|ask| ask.answers.is_some());
+        let unclear = (new.filter(|_| word.is_none()))
+            .filter(|job| !answers(job))
+            .cloned();
         let (start, joined, heard, came) = {
             let mut convs = lock(&self.inner.convs);
             let (conv, first) = match convs.entry(ck.clone()) {
@@ -2604,7 +2648,10 @@ impl Host {
             if let Some(word) = heard {
                 conv.turn.hear(word);
             }
-            let came = conv.came_during();
+            if word == Some(control::WaitWord::GoOn) {
+                *conv.let_go.entry(session_of(&ck, &job.params)).or_default() += 1;
+            }
+            let came = conv.came_during(&job, &ck);
             match first {
                 true => (Some(job), 0, false, came),
                 false => (None, conv.admit(job, &ck), heard.is_some(), came),
@@ -2615,6 +2662,11 @@ impl Host {
         }
         self.emit_steered(&transport, joined);
         let host = self.clone();
+        if start.is_some()
+            && let Some(job) = unclear.clone()
+        {
+            self.ask_whether_jobs_wait(job, came.clone(), ck.clone());
+        }
         let Some(job) = start else {
             if let Some(job) = unclear.clone().filter(|_| unread.is_none()) {
                 self.ask_whether_to_wait(job, came.clone(), ck.clone());
@@ -2622,9 +2674,14 @@ impl Host {
             // It joins once its files are read; if the turn ends first, its own turn uses them.
             if let Some(job) = unread {
                 std::thread::spawn(move || {
-                    host.read_files(&job);
-                    let joined = (lock(&host.inner.convs).get_mut(&ck)).map_or(0, |c| c.join(&ck));
-                    host.emit_steered(&transport, joined);
+                    // What it says is put to the model even when its files can't be read.
+                    let _ = ouro_core::panics::catch(|| {
+                        host.read_files(&job);
+                        let mut convs = lock(&host.inner.convs);
+                        let joined = convs.get_mut(&ck).map_or(0, |conv| conv.join(&ck));
+                        drop(convs);
+                        host.emit_steered(&transport, joined);
+                    });
                     if let Some(job) = unclear {
                         host.ask_whether_to_wait(job, came, ck);
                     }
@@ -4988,7 +5045,9 @@ impl Host {
         let unconfirmed = matches!(reply, TurnReply::RefusalUnconfirmed | TurnReply::Deferred);
         let closed = lock(&self.inner.convs).get_mut(ck).map(|conv| {
             let written = conv.turn.written_through;
-            let unseen = conv.close();
+            let mut unseen = conv.close();
+            conv.turn.decided = heard && matches!(reply, TurnReply::Text(_) | TurnReply::Silent);
+            unseen.decided = conv.turn.decided;
             let own = Some(conv.turn.key.clone());
             let read = conv.turn.absorbed.iter().filter(|job| job.burst != own);
             let read: Vec<_> = read.map(|job| job.key.clone()).collect();
@@ -5057,6 +5116,9 @@ impl Host {
 
     /// Says what happened to guidance a turn never saw.
     fn report_unseen(&self, unseen: &Unseen) {
+        for held in &unseen.held_untold {
+            self.say_held(held, !unseen.decided);
+        }
         if unseen.requeued > 0 {
             self.emit(
                 "steer_requeued",

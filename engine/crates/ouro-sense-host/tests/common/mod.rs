@@ -368,9 +368,15 @@ pub struct FnRunner {
     pub judged: Mutex<Vec<Running>>,
     /// The background jobs that run, and which of them were held.
     pub jobs: Mutex<Vec<RunningJob>>,
+    /// How often they were listed.
+    pub listed: std::sync::atomic::AtomicUsize,
     pub held: Mutex<Vec<Hold>>,
     /// How often they were told to go on.
     pub let_go: std::sync::atomic::AtomicUsize,
+    /// Which jobs were held last, when only some were to be.
+    pub those: Mutex<Option<Vec<String>>>,
+    /// Which the daemon was to say are held, and whether a turn that sees it comes.
+    pub told_apart: Mutex<Vec<(Vec<String>, bool)>>,
     /// Where holding them waits, when the test sets it.
     pub holding: Mutex<Option<Arc<Gate>>>,
     /// Where listing them waits, when the test sets it.
@@ -394,8 +400,11 @@ impl FnRunner {
             judge: Mutex::new(Arc::new(|_| Wait::No)),
             judged: Mutex::default(),
             jobs: Mutex::default(),
+            listed: 0.into(),
             held: Mutex::default(),
             let_go: 0.into(),
+            told_apart: Mutex::default(),
+            those: Mutex::default(),
             holding: Mutex::default(),
             listing: Mutex::default(),
             did: Mutex::default(),
@@ -404,12 +413,7 @@ impl FnRunner {
 }
 
 impl TurnRunner for FnRunner {
-    fn already_sent(
-        &self,
-        _: &str,
-        _: &str,
-        _: &ouro_sense_host::runner::ReplyTo,
-    ) -> Result<bool, String> {
+    fn already_sent(&self, _: &str, _: &str, _: &ReplyTo) -> Result<bool, String> {
         Ok(self.wrote.load(std::sync::atomic::Ordering::SeqCst))
     }
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
@@ -442,7 +446,9 @@ impl TurnRunner for FnRunner {
         if let Some(gate) = listing {
             gate.pass();
         }
-        self.jobs.lock().unwrap().clone()
+        let jobs = self.jobs.lock().unwrap().clone();
+        (self.listed).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        jobs
     }
     fn did_beside(&self, _: &str, _: &str) -> Option<Vec<String>> {
         self.did.lock().unwrap().clone()
@@ -452,13 +458,19 @@ impl TurnRunner for FnRunner {
         let judge = self.judge.lock().unwrap().clone();
         judge(running)
     }
-    fn pause_jobs(&self, _: &str, which: Hold) -> bool {
+    fn pause_jobs(&self, _: &str, which: Hold, those: Option<&[String]>) -> bool {
         let holding = self.holding.lock().unwrap().clone();
         if let Some(gate) = holding {
             gate.pass();
         }
         self.held.lock().unwrap().push(which);
+        *self.those.lock().unwrap() = those.map(<[String]>::to_vec);
         !self.jobs.lock().unwrap().is_empty()
+    }
+    fn say_jobs_held(&self, _: &str, those: &[String], comes: bool, to: Option<&ReplyTo>) {
+        assert_eq!(to.unwrap().conversation_id, "c1");
+        let mut told = self.told_apart.lock().unwrap();
+        told.push((those.to_vec(), comes));
     }
     fn carry_on_jobs(&self, _: &str) {
         (self.let_go).fetch_add(1, std::sync::atomic::Ordering::SeqCst);

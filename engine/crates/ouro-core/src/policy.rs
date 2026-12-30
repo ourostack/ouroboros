@@ -394,6 +394,10 @@ pub struct ApprovalCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_ms: Option<u64>,
     pub expires_at_ms: u64,
+    /// How much of the time to answer was left when it was stopped; `expires_at_ms` is out of
+    /// reach until it runs again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_ms: Option<u64>,
     pub min_approver_trust: Trust,
     /// The trust of the turn that asked: once the call is answered, the turn goes on with no more.
     #[serde(default = "guest")]
@@ -445,7 +449,28 @@ fn guest() -> Trust {
     Trust::Friend
 }
 
+/// How far off an approval whose time is stopped expires. A guess (2026-12-29): longer than
+/// anybody leaves work on hold, and still a date every reader can show.
+const STOPPED_MS: u64 = 10 * 365 * 24 * 3_600_000;
+
 impl ApprovalCheckpoint {
+    /// Stops the time to answer, or lets what was left of it run again from `now_ms`. Whether that
+    /// changed anything.
+    pub fn stop_time(&mut self, stop: bool, now_ms: u64) -> bool {
+        match (stop, self.left_ms) {
+            (true, None) => {
+                self.left_ms = Some(self.expires_at_ms.saturating_sub(now_ms));
+                self.expires_at_ms = now_ms.saturating_add(STOPPED_MS);
+            }
+            (false, Some(left)) => {
+                self.left_ms = None;
+                self.expires_at_ms = now_ms.saturating_add(left);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         rng: &dyn Rng,
@@ -468,6 +493,7 @@ impl ApprovalCheckpoint {
             digest,
             created_at_ms: Some(now_ms),
             expires_at_ms: now_ms.saturating_add(ttl_ms),
+            left_ms: None,
             min_approver_trust: Trust::Friend,
             asker_trust: Trust::Friend,
             call_index,

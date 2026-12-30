@@ -14,7 +14,6 @@
 
 use crate::friends_living::{self, ToldSoFar};
 use crate::hands::outbound_record::{Sent, sent_text};
-use crate::hands::tools::child_registry::ChildRegistry;
 use crate::proprioception::receipts;
 use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
 use crate::{Daemon, TurnRequest, wait_check};
@@ -550,7 +549,7 @@ impl TurnRunner for DaemonTurnRunner {
         let store = self.daemon.arc_store();
         store.map_or_else(
             |_| Vec::new(),
-            |store| ChildRegistry::for_store(&store).running(&session),
+            |store| self.daemon.background(&store).running(&session),
         )
     }
 
@@ -579,16 +578,35 @@ impl TurnRunner for DaemonTurnRunner {
         answer
     }
 
-    fn pause_jobs(&self, session: &str, which: Hold) -> bool {
+    fn pause_jobs(&self, session: &str, which: Hold, those: Option<&[String]>) -> bool {
         let session = self.daemon.canonical_session(session);
         let store = self.daemon.arc_store();
-        store.is_ok_and(|store| ChildRegistry::for_store(&store).pause(&session, which))
+        store.is_ok_and(|store| self.daemon.background(&store).pause(&session, which, those))
+    }
+
+    fn say_jobs_held(&self, session: &str, those: &[String], comes: bool, to: Option<&ReplyTo>) {
+        let session = self.daemon.canonical_session(session);
+        if let Ok(store) = self.daemon.arc_store() {
+            self.daemon.background(&store).say_held(
+                &session,
+                those,
+                comes,
+                to.map(ReplyTo::arguments),
+            );
+        }
+    }
+
+    fn is_on_hold(&self, job: &str) -> bool {
+        use crate::heart::hand_off::{job_in, of};
+        let store = self.daemon.arc_store().ok();
+        let job = store.and_then(|store| of(&store, job_in(job)?));
+        job.is_some_and(|job| job.held)
     }
 
     fn carry_on_jobs(&self, session: &str) {
         let session = self.daemon.canonical_session(session);
         if let Ok(store) = self.daemon.arc_store() {
-            ChildRegistry::for_store(&store).carry_on(&session);
+            self.daemon.background(&store).carry_on(&session);
         }
     }
 

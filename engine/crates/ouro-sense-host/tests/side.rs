@@ -31,6 +31,8 @@ struct Chat {
     rec: Arc<Recorder>,
     /// What each side turn was asked, in order.
     side: Arc<Mutex<Vec<String>>>,
+    /// The key of each.
+    side_keys: Arc<Mutex<Vec<String>>>,
     /// Where a side turn waits, when the test holds them.
     beside: Arc<Gate>,
 }
@@ -60,12 +62,16 @@ impl Chat {
     ) -> Self {
         let (side, beside) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Gate::default()));
         let (asked, wait) = (side.clone(), beside.clone());
+        let side_keys = Arc::new(Mutex::new(Vec::new()));
+        let keys = side_keys.clone();
         let runner = FnRunner::new(move |req, on_delta| {
             if req.session_id != SIDE {
                 return busy(req, on_delta);
             }
             let nth = {
                 let mut asked = asked.lock().unwrap();
+                let key = req.inbound_key.clone().unwrap();
+                keys.lock().unwrap().push(key);
                 asked.push(req.text.clone());
                 asked.len()
             };
@@ -85,6 +91,7 @@ impl Chat {
             client,
             rec,
             side,
+            side_keys,
             beside,
         }
     }
@@ -112,6 +119,16 @@ impl Chat {
 
     fn nora(&self, key: &str, text: &str) {
         self.send("alice-ext", key, text, Value::Null);
+    }
+
+    /// Nora's first message, whose turn is at the gate, with `jobs` that start only once the host
+    /// has looked whether any ran when it came.
+    fn opens(&self, gate: &Gate, text: &str, jobs: Vec<RunningJob>) {
+        self.nora("k1", text);
+        gate.wait_reached(1);
+        let listed = || self.runner.listed.load(std::sync::atomic::Ordering::SeqCst);
+        wait_for("the look at its jobs", || listed() > 0);
+        *self.runner.jobs.lock().unwrap() = jobs;
     }
 
     /// What the model says from now on when asked whether what runs should wait.
@@ -1905,12 +1922,15 @@ fn a_long_message_that_means_stop_pauses_it() {
 #[test]
 fn a_message_it_cant_read_either_way_pauses_only_what_cant_be_undone() {
     let sending = RunningJob {
+        id: "sending".into(),
+        words: 0,
         task: "invite everyone".into(),
         calls: vec![UnderWay {
             name: "send_mail".into(),
             input: json!({}),
             cannot_undo: true,
         }],
+        beside: None,
     };
     for (cannot_undo, jobs, pauses) in [
         (false, vec![], false),
@@ -1919,10 +1939,8 @@ fn a_message_it_cant_read_either_way_pauses_only_what_cant_be_undone() {
     ] {
         let gate = Arc::new(Gate::default());
         let (chat, turns) = at_a_tool_with(&gate, cannot_undo);
-        *chat.runner.jobs.lock().unwrap() = jobs;
         chat.judge(|_| Wait::Unsure);
-        chat.nora("k1", "copy the photos over");
-        gate.wait_reached(1);
+        chat.opens(&gate, "copy the photos over", jobs);
         chat.nora("k2", "the lake ones too?");
         chat.judged(1);
         if pauses {
@@ -2133,7 +2151,7 @@ fn a_voice_note_that_means_stop_pauses_it_unless_they_said_to_go_on_since() {
 /// only reads.
 fn writing(gate: &Arc<Gate>) -> (Chat, Arc<Mutex<Vec<CancelToken>>>) {
     let turns = Arc::new(Mutex::new(Vec::new()));
-    let (gate, held) = (gate.clone(), turns.clone());
+    let (waits, held) = (gate.clone(), turns.clone());
     let caps = Capabilities {
         streaming_edits: true,
         ..typing()
@@ -2149,18 +2167,21 @@ fn writing(gate: &Arc<Gate>) -> (Chat, Arc<Mutex<Vec<CancelToken>>>) {
         }
         for words in ["Here is what ", "I found so far, ", "and there is more."] {
             on_delta(words);
-            gate.pass();
+            waits.pass();
         }
         TurnReply::Silent
     });
-    *chat.runner.jobs.lock().unwrap() = vec![reading()];
+    chat.opens(gate, "what's in the lake album?", vec![reading()]);
     (chat, turns)
 }
 
 fn reading() -> RunningJob {
     RunningJob {
+        id: "reading".into(),
+        words: 0,
         task: "read the lake album".into(),
         calls: vec![],
+        beside: None,
     }
 }
 
@@ -2171,8 +2192,6 @@ fn a_pause_is_answered_though_the_turn_is_still_writing() {
         let gate = Arc::new(Gate::default());
         let (chat, turns) = writing(&gate);
         chat.judge(|_| Wait::Yes);
-        chat.nora("k1", "what's in the lake album?");
-        gate.wait_reached(1);
         chat.nora("k2", text);
         wait_for("the pause", || turns.lock().unwrap()[0].is_paused());
         gate.release();
@@ -2189,8 +2208,6 @@ fn the_model_is_told_the_message_though_something_reached_the_chat_since() {
     let gate = Arc::new(Gate::default());
     let (chat, _turns) = writing(&gate);
     let ear = Arc::new(Gate::default());
-    chat.nora("k1", "what's in the lake album?");
-    gate.wait_reached(1);
     let (jobs, slow) = (chat.runner.clone(), ear.clone());
     *jobs.listing.lock().unwrap() = Some(slow);
     chat.nora("k2", WRONG_FOLDER);
@@ -2248,4 +2265,503 @@ fn a_clear_message_after_an_unclear_one_pauses_the_rest() {
         assert_eq!(chat.runner.judged.lock().unwrap().len(), asked);
         chat.end(&gate);
     }
+}
+
+/// What the chat's turn was told, once it was told something.
+fn last_told(turns: &Mutex<Vec<CancelToken>>) -> String {
+    let turn = turns.lock().unwrap()[0].clone();
+    let told = Mutex::new(String::new());
+    wait_for("the turn to be told", || {
+        *told.lock().unwrap() += &turn.take_steering().join("\n");
+        !told.lock().unwrap().is_empty()
+    });
+    told.into_inner().unwrap()
+}
+
+/// Only jobs run, so what she writes opens a turn of its own, which may take minutes to act on it.
+#[test]
+fn a_message_that_opens_a_turn_holds_the_chats_jobs_when_it_means_wait() {
+    let gate = Arc::new(Gate::default());
+    let (chat, turns) = at_a_tool(&gate);
+    *chat.runner.jobs.lock().unwrap() = vec![reading()];
+    chat.judge(|_| Wait::Yes);
+    chat.nora("k1", WRONG_FOLDER);
+    let asked = chat.judged(1);
+    assert_eq!(asked.said, [WRONG_FOLDER]);
+    assert_eq!(asked.jobs[0].task, "read the lake album");
+    wait_for("the pause", || chat.held() == [Hold::All]);
+    gate.wait_reached(1);
+    let told = last_told(&turns);
+    assert!(told.contains("`paused_work` lists"), "{told}");
+    // Her own turn is the one that answers her, so it goes on.
+    assert!(!turns.lock().unwrap()[0].is_paused());
+    chat.end(&gate);
+}
+
+/// The turn still gathers what she writes in one go, so it has yet to begin when they are held.
+#[test]
+fn a_turn_that_is_still_starting_is_told_what_is_on_hold_as_it_begins() {
+    let gate = Arc::new(Gate::default());
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let (waits, held) = (gate.clone(), turns.clone());
+    let settles = |c: &mut HostConfig| c.settle_ms = 5_000;
+    let chat = Chat::with(settles, typing(), false, move |req, _| {
+        held.lock().unwrap().push(req.cancel.clone());
+        waits.pass();
+        TurnReply::Silent
+    });
+    *chat.runner.jobs.lock().unwrap() = vec![reading()];
+    chat.judge(|_| Wait::Yes);
+    chat.nora("k1", WRONG_FOLDER);
+    wait_for("the pause", || chat.held() == [Hold::All]);
+    assert!(turns.lock().unwrap().is_empty(), "it had begun already");
+    gate.wait_reached(1);
+    let told = turns.lock().unwrap()[0].take_steering().join("\n");
+    assert!(told.contains("`paused_work` lists"), "{told}");
+    chat.end(&gate);
+}
+
+#[test]
+fn a_message_that_opens_a_turn_holds_nothing_when_it_does_not_mean_wait() {
+    for (answer, jobs) in [
+        (Wait::No, vec![reading()]),
+        // What only reads can be undone.
+        (Wait::Unsure, vec![reading()]),
+        (Wait::Yes, vec![]),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let (chat, turns) = at_a_tool(&gate);
+        let asks = !jobs.is_empty();
+        *chat.runner.jobs.lock().unwrap() = jobs;
+        chat.judge(move |_| answer);
+        chat.nora("k1", "what's the weather at the lake?");
+        gate.wait_reached(1);
+        if asks {
+            chat.judged(1);
+        }
+        assert!(chat.asked().is_empty());
+        assert!(chat.held().is_empty(), "{answer:?}");
+        assert!(turns.lock().unwrap()[0].take_steering().is_empty());
+        chat.end(&gate);
+    }
+}
+
+/// The turn answered her before the model did, so it has decided already.
+#[test]
+fn a_turn_that_is_over_holds_no_jobs() {
+    let (gate, thinking) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let (chat, _) = at_a_tool(&gate);
+    *chat.runner.jobs.lock().unwrap() = vec![reading()];
+    let answer = thinking.clone();
+    chat.judge(move |_| {
+        answer.pass();
+        Wait::Yes
+    });
+    chat.nora("k1", WRONG_FOLDER);
+    thinking.wait_reached(1);
+    gate.release();
+    assert!(chat.rig.host.wait_idle(T));
+    thinking.release();
+    assert!(chat.asked().is_empty());
+    assert!(chat.held().is_empty());
+    chat.end(&gate);
+}
+
+/// A chat whose turn is at a tool, opened before any job ran, with a model that thinks at the gate
+/// it returns before it says that a message means wait.
+fn at_a_tool_beside_a_job(gate: &Arc<Gate>) -> (Chat, Arc<Mutex<Vec<CancelToken>>>, Arc<Gate>) {
+    let thinking = Arc::new(Gate::default());
+    let (chat, turns) = at_a_tool(gate);
+    chat.opens(gate, "copy the photos over", vec![reading()]);
+    let answer = thinking.clone();
+    chat.judge(move |_| {
+        answer.pass();
+        Wait::Yes
+    });
+    (chat, turns, thinking)
+}
+
+/// The turn ends before the model has answered, so the message opens a turn of its own.
+#[test]
+fn a_message_that_comes_as_the_turn_ends_still_holds_the_jobs() {
+    let gate = Arc::new(Gate::default());
+    let (chat, _, thinking) = at_a_tool_beside_a_job(&gate);
+    chat.nora("k2", WRONG_FOLDER);
+    thinking.wait_reached(1);
+    gate.release();
+    gate.wait_reached(2);
+    thinking.release();
+    wait_for("the pause", || chat.held() == [Hold::All]);
+    chat.end(&gate);
+}
+
+/// The turn read it first and goes on, but its jobs would run until it acts.
+#[test]
+fn a_message_the_turn_has_read_already_still_holds_the_jobs() {
+    let gate = Arc::new(Gate::default());
+    let (chat, turns, thinking) = at_a_tool_beside_a_job(&gate);
+    chat.nora("k2", WRONG_FOLDER);
+    thinking.wait_reached(1);
+    assert!(last_told(&turns).contains(WRONG_FOLDER));
+    thinking.release();
+    wait_for("the pause", || chat.held() == [Hold::All]);
+    let told = last_told(&turns);
+    assert!(told.contains("`paused_work` lists"), "{told}");
+    assert!(!turns.lock().unwrap()[0].is_paused());
+    chat.end(&gate);
+}
+
+#[test]
+fn a_late_answer_holds_only_what_it_was_about_and_nothing_after_a_carry_on() {
+    let mut newer = reading();
+    newer.id = "newer".into();
+    let mut corrected = reading();
+    corrected.words = 1;
+    for (jobs, go_on, held) in [
+        (vec![reading(), newer], false, true),
+        (vec![corrected], false, false),
+        (vec![reading()], true, false),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let (chat, turns, thinking) = at_a_tool_beside_a_job(&gate);
+        chat.nora("k2", WRONG_FOLDER);
+        thinking.wait_reached(1);
+        assert!(last_told(&turns).contains(WRONG_FOLDER));
+        *chat.runner.jobs.lock().unwrap() = jobs;
+        if go_on {
+            chat.nora("k3", "carry on");
+        }
+        thinking.release();
+        if held {
+            wait_for("the pause", || chat.held() == [Hold::All]);
+            let those = chat.runner.those.lock().unwrap().clone();
+            assert_eq!(those, Some(vec!["reading".to_string()]));
+        } else {
+            assert!(chat.asked().is_empty());
+            assert!(chat.held().is_empty());
+        }
+        chat.end(&gate);
+    }
+}
+
+/// Somebody else's turn holds up her message, so that no turn reads it for now.
+#[test]
+fn a_message_that_waits_behind_another_turn_holds_the_jobs_and_has_it_told() {
+    let gate = Arc::new(Gate::default());
+    let (chat, _, thinking) = at_a_tool_beside_a_job(&gate);
+    chat.send("bob-ext", "k2", WRONG_FOLDER, Value::Null);
+    thinking.wait_reached(1);
+    thinking.release();
+    wait_for("the pause", || chat.held() == [Hold::All]);
+    let told = || chat.runner.told_apart.lock().unwrap().clone();
+    wait_for("word of it", || {
+        told() == [(vec!["reading".to_string()], true)]
+    });
+    chat.end(&gate);
+}
+
+/// It was already writing its last words, so nothing in the chat says that they wait.
+#[test]
+fn a_turn_that_ends_before_it_reads_what_is_on_hold_has_it_told_apart() {
+    let gate = Arc::new(Gate::default());
+    let (chat, _) = at_a_tool(&gate);
+    *chat.runner.jobs.lock().unwrap() = vec![reading()];
+    chat.judge(|_| Wait::Yes);
+    chat.nora("k1", WRONG_FOLDER);
+    gate.wait_reached(1);
+    wait_for("the pause", || chat.held() == [Hold::All]);
+    assert!(chat.asked().is_empty());
+    gate.release();
+    let told = || chat.runner.told_apart.lock().unwrap().clone();
+    wait_for("word of it", || {
+        told() == [(vec!["reading".to_string()], false)]
+    });
+    chat.end(&gate);
+}
+
+/// Its turn failed, so nobody decided that what was held may go on.
+#[test]
+fn a_turn_that_fails_before_it_reads_what_is_on_hold_lets_nothing_go_on() {
+    let gate = Arc::new(Gate::default());
+    let waits = gate.clone();
+    let chat = Chat::new(typing(), false, move |_, _| {
+        waits.pass();
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: "the model is down".into(),
+        }
+    });
+    *chat.runner.jobs.lock().unwrap() = vec![reading()];
+    chat.judge(|_| Wait::Yes);
+    chat.nora("k1", WRONG_FOLDER);
+    gate.wait_reached(1);
+    wait_for("the pause", || chat.held() == [Hold::All]);
+    assert!(chat.asked().is_empty());
+    gate.release();
+    let told = || chat.runner.told_apart.lock().unwrap().clone();
+    wait_for("word of it", || !told().is_empty());
+    assert_eq!(told()[0], (vec!["reading".to_string()], true));
+    chat.end(&gate);
+}
+
+/// She corrects it while it still thinks, and only then does its step hand the job off.
+#[test]
+fn a_job_that_starts_before_the_turn_has_read_the_correction_is_held() {
+    let gate = Arc::new(Gate::default());
+    let waits = gate.clone();
+    let chat = Chat::new(typing(), false, move |_, _| {
+        waits.pass();
+        TurnReply::Silent
+    });
+    chat.judge(|_| Wait::Yes);
+    chat.nora("k1", "sort my photos");
+    gate.wait_reached(1);
+    chat.nora("k2", WRONG_FOLDER);
+    assert!(chat.asked().is_empty());
+    assert!(chat.held().is_empty());
+    *chat.runner.jobs.lock().unwrap() = vec![reading()];
+    wait_for("the pause", || chat.held() == [Hold::All]);
+    chat.end(&gate);
+}
+
+/// A job that the chat's `nth` side turn started.
+fn started(chat: &Chat, nth: usize) -> RunningJob {
+    RunningJob {
+        id: format!("started {nth}"),
+        beside: Some(chat.side_keys.lock().unwrap()[nth - 1].clone()),
+        ..reading()
+    }
+}
+
+/// A side turn starts a job. It is the answer to a message that turn took, also once the busy turn
+/// has read that, and is checked like any other against one it never saw.
+#[test]
+fn a_job_a_side_turn_starts_is_held_only_by_a_message_that_turn_never_had() {
+    for corrected_since in [false, true] {
+        let gate = Arc::new(Gate::default());
+        let turns = Arc::new(Mutex::new(Vec::new()));
+        let (waits, held) = (gate.clone(), turns.clone());
+        let chat = Chat::new(typing(), true, move |req, _| {
+            held.lock().unwrap().push(req.cancel.clone());
+            waits.pass();
+            TurnReply::Silent
+        });
+        chat.judge(|_| Wait::Yes);
+        chat.opens(&gate, "sort my photos", vec![]);
+        chat.heard("On it.");
+        chat.nora("k2", WRONG_FOLDER);
+        chat.pass(31);
+        assert!(chat.side(1).contains(WRONG_FOLDER));
+        if corrected_since {
+            chat.nora("k3", "no, not that one either");
+        }
+        *chat.runner.jobs.lock().unwrap() = vec![started(&chat, 1)];
+        if corrected_since {
+            wait_for("the pause", || !chat.held().is_empty());
+        } else {
+            std::thread::sleep(Duration::from_millis(1_500));
+            assert!(last_told(&turns).contains(WRONG_FOLDER));
+            std::thread::sleep(Duration::from_millis(1_500));
+            assert!(chat.held().is_empty());
+        }
+        (0..9).for_each(|_| chat.beside.release());
+        chat.end(&gate);
+    }
+}
+
+/// The model took so long that a side turn had answered by then.
+#[test]
+fn a_job_a_side_turn_starts_while_the_model_thinks_is_not_held() {
+    let gate = Arc::new(Gate::default());
+    let (chat, _, thinking) = at_a_tool_beside_a_job(&gate);
+    chat.heard("On it.");
+    chat.nora("k2", WRONG_FOLDER);
+    wait_for("the first pause", || chat.held() == [Hold::CannotUndo]);
+    chat.side(1);
+    *chat.runner.jobs.lock().unwrap() = vec![reading(), started(&chat, 1)];
+    thinking.release();
+    wait_for("the rest", || chat.held().len() == 2);
+    let those = chat.runner.those.lock().unwrap().clone();
+    assert_eq!(those, Some(vec!["reading".to_string()]));
+    chat.end(&gate);
+}
+
+/// However late the answer, a side turn's job is spared only by the messages that turn had: the
+/// one before it never saw these words.
+#[test]
+fn a_late_answer_holds_the_job_an_earlier_side_turn_started_meanwhile() {
+    let (gate, thinking) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let waits = gate.clone();
+    let chat = Chat::new(typing(), true, move |req, _| {
+        let copy = ToolCall {
+            id: "t1".into(),
+            name: "copy".into(),
+            input: json!({"to": "Album"}),
+        };
+        let _call = req.cancel.in_tool(&copy, true);
+        waits.pass();
+        TurnReply::Silent
+    });
+    let answer = thinking.clone();
+    chat.judge(move |running| {
+        if !running.said.iter().any(|said| said.contains(WRONG_FOLDER)) {
+            return Wait::No;
+        }
+        answer.pass();
+        Wait::Yes
+    });
+    chat.opens(&gate, "copy the photos over", vec![reading()]);
+    chat.heard("On it.");
+    chat.nora("k2", "sort the lake ones too");
+    chat.pass(31);
+    assert!(chat.side(1).contains("the lake ones"));
+    chat.nora("k3", WRONG_FOLDER);
+    wait_for("the first pause", || chat.held() == [Hold::CannotUndo]);
+    *chat.runner.jobs.lock().unwrap() = vec![reading(), started(&chat, 1)];
+    chat.beside.release();
+    wait_for("the first side turn's end", || ended(&chat.rig).len() == 1);
+    chat.pass(31);
+    assert!(chat.side(2).contains(WRONG_FOLDER));
+    let second = started(&chat, 2);
+    chat.runner.jobs.lock().unwrap().push(second);
+    thinking.release();
+    wait_for("the rest", || chat.held().len() == 2);
+    let those = chat.runner.those.lock().unwrap().clone();
+    assert_eq!(those, Some(vec!["reading".into(), "started 1".into()]));
+    (0..9).for_each(|_| chat.beside.release());
+    chat.end(&gate);
+}
+
+/// The first side turn handed the message back, and the next one answered it under the name it has
+/// since. That one's job may still be what the message asked for.
+#[test]
+fn a_late_answer_spares_the_job_of_the_side_turn_its_message_was_handed_on_to() {
+    let (gate, thinking) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let waits = gate.clone();
+    let chat = Chat::new(typing(), true, move |req, _| {
+        let copy = ToolCall {
+            id: "t1".into(),
+            name: "copy".into(),
+            input: json!({"to": "Album"}),
+        };
+        let _call = req.cancel.in_tool(&copy, true);
+        waits.pass();
+        TurnReply::Silent
+    });
+    let answer = thinking.clone();
+    chat.judge(move |running| {
+        // The answer about the later message comes last.
+        answer.pass();
+        match running.said.iter().any(|said| said.contains(WRONG_FOLDER)) {
+            true => Wait::Yes,
+            false => Wait::No,
+        }
+    });
+    chat.opens(&gate, "copy the photos over", vec![reading()]);
+    chat.heard("On it.");
+    chat.nora("k2", WRONG_FOLDER);
+    wait_for("the first pause", || chat.held() == [Hold::CannotUndo]);
+    chat.pass(31);
+    assert!(chat.side(1).contains(WRONG_FOLDER));
+    chat.nora("k3", "sort the lake ones too");
+    chat.beside.release();
+    wait_for("the first side turn's end", || ended(&chat.rig).len() == 1);
+    chat.pass(31);
+    let asked = chat.side(2);
+    assert!(asked.contains(WRONG_FOLDER), "{asked}");
+    *chat.runner.jobs.lock().unwrap() = vec![reading(), started(&chat, 2)];
+    thinking.release();
+    wait_for("the rest", || chat.held().len() == 2);
+    let those = chat.runner.those.lock().unwrap().clone();
+    assert_eq!(those, Some(vec!["reading".into()]));
+    (0..9).for_each(|_| thinking.release());
+    (0..9).for_each(|_| chat.beside.release());
+    chat.end(&gate);
+}
+
+/// A chat with a job, whose turns and side turns wait, and whose voice notes are heard once `ear`
+/// lets them.
+fn hears(gate: &Arc<Gate>, ear: &Arc<SlowEar>) -> (Chat, Arc<Mutex<Vec<CancelToken>>>) {
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let (waits, transcriber, held) = (gate.clone(), ear.clone(), turns.clone());
+    let tweak = |c: &mut HostConfig| {
+        c.settle_ms = 0;
+        c.media.transcriber = Some(transcriber);
+    };
+    let chat = Chat::with(tweak, typing(), true, move |req, _| {
+        held.lock().unwrap().push(req.cancel.clone());
+        waits.pass();
+        TurnReply::Silent
+    });
+    chat.judge(
+        |running| match running.said.iter().any(|said| said.contains(WRONG_FOLDER)) {
+            true => Wait::Yes,
+            false => Wait::No,
+        },
+    );
+    chat.opens(gate, "sort my photos", vec![reading()]);
+    chat.heard("On it.");
+    (chat, turns)
+}
+
+fn voice_note(chat: &Chat, key: &str, caption: &str) {
+    let m4a = b"\x00\x00\x00\x1cftypM4A ";
+    let name = format!("{key}.m4a");
+    let path = chat.rig.dir.path().join("staging").join(&name);
+    std::fs::write(&path, m4a).unwrap();
+    let mut note = inbound("chat-dm", "c1", "alice-ext", key, caption);
+    note.attachments.push(AttachmentRef {
+        handle: format!("attachment:chat-dm:{key}"),
+        mime: "audio/mp4".into(),
+        bytes: m4a.len() as u64,
+        name: Some(name),
+        path: Some(path.to_string_lossy().into()),
+    });
+    chat.client.send_inbound(&note).unwrap();
+}
+
+/// It takes longer to hear than a side turn waits, so that turn has it, and starts a job for it,
+/// before the model is asked about it. A job that ran before is still checked.
+#[test]
+fn a_job_a_side_turn_starts_for_a_note_still_being_read_is_not_held_by_it() {
+    let (gate, ear) = (Arc::new(Gate::default()), Arc::new(SlowEar::default()));
+    let (chat, turns) = hears(&gate, &ear);
+    voice_note(&chat, "k2", WRONG_FOLDER);
+    ear.0.wait_reached(1);
+    chat.pass(31);
+    assert!(chat.side(1).contains(WRONG_FOLDER));
+    *chat.runner.jobs.lock().unwrap() = vec![reading(), started(&chat, 1)];
+    // It is heard again when the side turn hands it back.
+    (0..9).for_each(|_| ear.0.release());
+    assert!(last_told(&turns).contains(WRONG_FOLDER));
+    wait_for("the pause", || !chat.held().is_empty());
+    let those = chat.runner.those.lock().unwrap().clone();
+    assert_eq!(those, Some(vec!["reading".to_string()]));
+    (0..9).for_each(|_| chat.beside.release());
+    chat.end(&gate);
+}
+
+/// The side turn was on an earlier message, so what it starts is no answer to this one.
+#[test]
+fn a_note_holds_the_job_that_an_earlier_messages_side_turn_starts_meanwhile() {
+    let (gate, ear) = (Arc::new(Gate::default()), Arc::new(SlowEar::default()));
+    let (chat, turns) = hears(&gate, &ear);
+    chat.nora("k2", "sort the lake ones too");
+    chat.pass(31);
+    assert!(chat.side(1).contains("the lake ones"));
+    assert!(last_told(&turns).contains("the lake ones"));
+    gate.release();
+    // Time for the busy turn to be over, so that the note opens one of its own.
+    std::thread::sleep(Duration::from_millis(500));
+    voice_note(&chat, "k3", "");
+    ear.0.wait_reached(1);
+    *chat.runner.jobs.lock().unwrap() = vec![reading(), started(&chat, 1)];
+    (0..9).for_each(|_| ear.0.release());
+    wait_for("the pause", || !chat.held().is_empty());
+    let those = chat.runner.those.lock().unwrap().clone();
+    let both = ["reading", "started 1"].map(String::from).to_vec();
+    assert!(those.is_none_or(|those| those == both));
+    (0..9).for_each(|_| chat.beside.release());
+    chat.end(&gate);
 }

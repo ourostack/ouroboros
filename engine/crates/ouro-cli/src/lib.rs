@@ -6874,6 +6874,9 @@ fn approvals_text(data: &Value) -> String {
             of("summary"),
             of("digest")
         ));
+        if a["on_hold"] == true {
+            text.push_str("\n  on hold: an answer is used once the job carries on");
+        }
     }
     text
 }
@@ -7912,6 +7915,18 @@ mod approvals_text_tests {
             )
         );
         assert_eq!(approvals_text(&json!({})), "0 pending approval(s)");
+    }
+
+    #[test]
+    fn an_approval_on_hold_says_so() {
+        let data = json!({"approvals": [
+            {"checkpoint_id": "c1", "digest": "d1", "summary": "one", "on_hold": true},
+            {"checkpoint_id": "c2", "digest": "d2", "summary": "two", "on_hold": false}]});
+        assert_eq!(
+            approvals_text(&data),
+            "2 pending approval(s)\n\nc1\n  one\n  digest: d1\n  \
+             on hold: an answer is used once the job carries on\n\nc2\n  two\n  digest: d2"
+        );
     }
 }
 

@@ -3024,12 +3024,13 @@ pub fn build_base_tools_with_credentials(
             .with_store(Arc::clone(&spec.store))
             .with_sense_host(spec.sense_host)
             .with_session_locks(spec.session_locks)
-            .with_steering(spec.steering)
+            .with_steering(spec.steering.clone())
             .with_copies(Arc::clone(&spec.copies))
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
         .with_jobs(Arc::clone(&jobs))
+        .with_steering(spec.steering)
         .with_redactor(Arc::clone(&spec.redactor))
         .with_runner_slot(habit_runner)
         .with_copies(Arc::clone(&spec.copies))
@@ -3317,6 +3318,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
                 "task": spec.task,
                 "tools": spec.allowed_tools,
                 "sandbox_profile": spec.sandbox_profile,
+                "trust": parent.trust.min(self.rt.base.trust).as_str(),
                 "started_at_ms": now,
             }),
         );

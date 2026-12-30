@@ -276,10 +276,16 @@ pub struct Running {
 }
 
 /// A background job, such as a sub-agent, and what it does now.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RunningJob {
+    pub id: String,
+    /// The number of the last words it was told since it was started, 0 for none.
+    pub words: u32,
     pub task: String,
     pub calls: Vec<UnderWay>,
+    /// The key of the side turn that started it, if one did: it may be what a message that turn
+    /// answered asked for.
+    pub beside: Option<String>,
 }
 
 impl Running {
@@ -402,8 +408,24 @@ pub trait TurnRunner: Send + Sync {
     fn should_wait(&self, _running: &Running) -> Wait {
         Wait::No
     }
-    /// Holds the background jobs of `session` where they are. Whether any is held now.
-    fn pause_jobs(&self, _session: &str, _which: Hold) -> bool {
+    /// Holds the background jobs of `session` where they are, or only `those`, by id. Whether any
+    /// is held now.
+    fn pause_jobs(&self, _session: &str, _which: Hold, _those: Option<&[String]>) -> bool {
+        false
+    }
+    /// Has the people of `session` told that `those` jobs are held, since no turn that runs now
+    /// will say it. What can't be told of goes on instead, unless a turn that sees it `comes`: one
+    /// that waits, or one that didn't get to answer and is tried again.
+    fn say_jobs_held(
+        &self,
+        _session: &str,
+        _those: &[String],
+        _comes: bool,
+        _to: Option<&ReplyTo>,
+    ) {
+    }
+    /// Whether the job that works in the session `job` is on hold.
+    fn is_on_hold(&self, _job: &str) -> bool {
         false
     }
     /// Lets the jobs of `session` that [`Self::pause_jobs`] held go on.
