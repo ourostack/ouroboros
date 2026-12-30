@@ -739,6 +739,31 @@ impl Row {
     }
 }
 
+/// Cancels what the cancelled jobs would have gone on by, which would carry on work that was
+/// stopped. A turn that was at work when its job was cancelled can still set something up after.
+fn cancel_left(arc: &ArcStore) -> ouro_arc::Result<()> {
+    let elsewhere = arc.elsewhere();
+    let mut tasks = arc.list_scheduled_tasks()?;
+    let cancelled: HashSet<String> = tasks
+        .iter()
+        .filter(|t| is_job(&t.id) && t.status == "cancelled")
+        .map(|t| t.id.clone())
+        .collect();
+    if cancelled.is_empty() {
+        return Ok(());
+    }
+    tasks.retain(|t| {
+        let left = ["active", "running", TASK_WATCHING, TASK_PAUSED];
+        left.contains(&t.status.as_str()) && !elsewhere(t.machine_id.as_deref())
+    });
+    for task in tasks {
+        if owner(arc, &task)?.is_some_and(|(id, _)| cancelled.contains(&id)) {
+            arc.cancel_scheduled_task(&task.id)?;
+        }
+    }
+    Ok(())
+}
+
 /// Starts the jobs that can go on, and wakes the chats that jobs have news for.
 pub(crate) fn scan(
     arc: &ArcStore,
@@ -746,6 +771,7 @@ pub(crate) fn scan(
     quiet_after_ms: u64,
     scan: &mut Scan,
 ) -> ouro_arc::Result<()> {
+    cancel_left(arc)?;
     let elsewhere = arc.elsewhere();
     let mut rows = Vec::new();
     for rec in arc.list(KIND_HAND_OFFS)? {
@@ -870,16 +896,6 @@ fn step(
     let session = format!("scheduled:{}", row.id);
     let job = &mut row.job;
     let Some(rec) = row.task.as_mut().filter(|t| t.body.status != "cancelled") else {
-        // What it would have gone on by would carry on the work that was stopped.
-        let tasks = arc.list_scheduled_tasks()?;
-        for task in tasks.iter().filter(|task| is_own(&row.id, job, task)) {
-            if matches!(
-                task.status.as_str(),
-                "active" | "running" | TASK_WATCHING | TASK_PAUSED
-            ) {
-                arc.cancel_scheduled_task(&task.id)?;
-            }
-        }
         // Whoever cancelled it knows. A try keeps its place beside the others.
         job.news = None;
         job.question = None;

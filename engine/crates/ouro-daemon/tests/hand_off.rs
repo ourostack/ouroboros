@@ -490,6 +490,35 @@ fn cancelling_a_job_that_waits_cancels_what_it_waits_for() {
 
 #[cfg(unix)]
 #[test]
+fn what_a_job_sets_up_after_it_was_cancelled_is_cancelled_too() {
+    let watch = json!({"command": "sleep 60", "wake_on": "exit", "expires_in_minutes": 60});
+    let task = json!({"title": "Check CI", "prompt": "Look.", "in_minutes": 60});
+    for (tool, input) in [("shell", watch), ("schedule_task", task)] {
+        let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>, String)>::new());
+        let seen = Arc::clone(&running);
+        let w = world(model(move |_, request| {
+            if has_result(request) {
+                return Ok(say("Waiting for CI."));
+            }
+            let (daemon, clock, id) = seen.get().unwrap();
+            let arc = daemon.arc_store().unwrap();
+            arc.cancel_scheduled_task(id).unwrap();
+            let found = scan(daemon, clock.now_ms());
+            assert!(found.errors.is_empty(), "{:?}", found.errors);
+            Ok(call("wait", tool, input.clone()))
+        }));
+        let id = w.hand_off(&comparison()).remove(0);
+        let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock), id.clone()));
+        w.settle();
+        let tasks = w.arc().list_scheduled_tasks().unwrap();
+        let made: Vec<_> = tasks.iter().filter(|t| t.id != id).collect();
+        assert_eq!(made.len(), 1, "{tool}: {tasks:#?}");
+        assert_eq!(made[0].status, "cancelled", "{tool}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_job_still_at_work_reads_at_its_next_step_that_its_task_is_due() {
     const WOKE: &str = "what this job waited for woke it";
     let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>)>::new());

@@ -1159,7 +1159,7 @@ impl BackgroundScheduler {
             self.undo_quiet_hours(arc, now_ms, report);
         }
 
-        let tasks = match arc.list_scheduled_tasks() {
+        let mut tasks = match arc.list_scheduled_tasks() {
             Ok(tasks) => tasks,
             Err(e) => {
                 report.errors.push(e.to_string());
@@ -1187,6 +1187,17 @@ impl BackgroundScheduler {
             return;
         }
 
+        // A copied database also has what another machine's handed-off jobs go on by.
+        let elsewhere = arc.elsewhere();
+        tasks.retain(|t| elsewhere(t.machine_id.as_deref()));
+        let kept_elsewhere = match hand_off::owned(arc, &tasks) {
+            Ok(ids) => ids,
+            Err(e) => {
+                report.errors.push(e.to_string());
+                return;
+            }
+        };
+
         // Every copy of the agent has its tasks: one of them runs each.
         let copies = self.daemon.copies();
         let max_runs = self.config.max_runs_per_tick.max(1);
@@ -1200,6 +1211,7 @@ impl BackgroundScheduler {
             }
             // Asked again before each run: the one before may have taken a while.
             let mut skipped_task_ids = seen_task_ids.clone();
+            skipped_task_ids.extend(kept_elsewhere.iter().cloned());
             let left = copies.map_or(Ok(Vec::new()), |c| {
                 c.take_in_tasks()?;
                 c.tasks_to_leave()
