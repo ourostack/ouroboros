@@ -142,6 +142,34 @@ impl World {
         serde_json::from_value(result["handed_off"].clone()).unwrap()
     }
 
+    fn heard(&self, transport: &str, sense: &str, mut params: Value) {
+        self.clock.advance(1_000);
+        let now = self.clock.now_ms();
+        params["transport"] = json!(transport);
+        self.arc()
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport,
+                    idempotency_key: &format!("heard:{now}"),
+                    payload: &json!({"sense_id": sense, "params": params}),
+                },
+                now,
+            )
+            .unwrap();
+    }
+
+    fn saved_address(&self, sense: &str, chat: &str, id: &str) -> Value {
+        let mut job = comparison();
+        job["answer_to"] = json!({"sense": sense, "conversation_id": chat, "in_reply_to": id});
+        let key = self.hand_off(&job).remove(0);
+        let record = self
+            .arc()
+            .get_record(ouro_arc::KIND_HAND_OFFS, &key)
+            .unwrap()
+            .unwrap();
+        record.body["answer_to"].clone()
+    }
+
     fn say(&self, id: &str, words: &str) {
         let (text, is_error) = self.hand_off_as(Trust::Family, &json!({"id": id, "say": words}));
         assert!(!is_error, "{text}");
@@ -233,48 +261,112 @@ fn a_job_in_the_main_chat_does_not_start_a_thread_under_the_request() {
 #[test]
 fn a_handoff_keeps_only_existing_threads_in_the_named_chat() {
     let w = world(model(|_, _| Ok(say("Tram A."))));
-    let arc = w.arc();
     let heard = |chat: &str, id: &str, thread: Option<&str>, reply: Option<&str>| {
-        let payload = json!({"sense_id": "imessage", "params": {
-            "transport": "imessage", "conversation_id": chat, "thread_id": thread,
-            "transport_meta": {"message_id": id, "reply_to": {"message_id": reply}},
-            "content_blocks": [{"kind": "text", "text": WORDS}]
-        }});
-        arc.record_inbound(
-            &ouro_arc::InboundEvent {
-                transport: "imessage",
-                idempotency_key: &format!("{chat}:{id}"),
-                payload: &payload,
-            },
-            w.clock.now_ms(),
-        )
-        .unwrap();
+        w.heard(
+            "imessage",
+            "imessage",
+            json!({
+                "conversation_id": chat, "thread_id": thread,
+                "transport_meta": {"message_id": id, "reply_to": {"message_id": reply}},
+                "content_blocks": [{"kind": "text", "text": WORDS}]
+            }),
+        );
     };
-    let address = |id: &str| {
-        let mut job = comparison();
-        job["answer_to"] = json!({
-            "sense": "imessage", "conversation_id": "chat", "in_reply_to": id
-        });
-        let key = w.hand_off(&job).remove(0);
-        let record = arc
-            .get_record(ouro_arc::KIND_HAND_OFFS, &key)
-            .unwrap()
-            .unwrap();
-        record.body["answer_to"].clone()
-    };
-    heard("chat", "main", None, None);
-    heard("other", "elsewhere", Some("main"), None);
+    let address = |id: &str| w.saved_address("imessage", "chat", id);
+    heard("chat", "BLUEBIRD-one", None, None);
+    heard("other", "elsewhere", Some("BLUEBIRD-one"), None);
     heard("chat", "threaded", Some("root"), None);
     heard("chat", "quoted", None, Some("root"));
-    assert_eq!(
-        address("main"),
-        json!({"sense": "imessage", "conversation_id": "chat"})
-    );
-    for id in ["threaded", "quoted"] {
+    let main = json!({"sense": "imessage", "conversation_id": "chat"});
+    for id in ["BLUEBIRD-one", "bluebird-one", "bluebird"] {
+        assert_eq!(address(id), main, "{id}");
+    }
+    for id in ["threaded", "THREA", "quoted", "unseen"] {
         assert_eq!(address(id)["in_reply_to"], id);
     }
-    heard("chat", "later", Some("main"), None);
-    assert_eq!(address("main")["in_reply_to"], "main");
+    heard("chat", "later", Some("BLUEBIRD-one"), None);
+    assert_eq!(address("bluebird")["in_reply_to"], "bluebird");
+    heard("chat", "red-one", None, None);
+    heard("chat", "red-two", None, None);
+    assert_eq!(address("red")["in_reply_to"], "red");
+    heard("chat", "red", None, None);
+    assert_eq!(address("red"), main);
+
+    heard("chat", "GOLD-one", None, None);
+    let arc = w.arc();
+    let now = w.clock.now_ms();
+    arc.begin_side_effect_with_payload(
+        &ouro_arc::SideEffectAttempt {
+            idempotency_key: "ack",
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: true,
+            can_reconcile: false,
+        },
+        &json!({"transport": "imessage", "conversation_id": "chat", "in_reply_to": "gold"}),
+        None,
+        now,
+    )
+    .unwrap();
+    assert_eq!(address("GOLD-one"), main);
+    arc.record_receipt("ack", &json!({"external_message_id": "ack-id"}), now)
+        .unwrap();
+    assert_eq!(address("GOLD-one")["in_reply_to"], "GOLD-one");
+}
+
+#[test]
+fn a_reaction_with_the_requests_id_does_not_move_its_answer() {
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    for (sense, id) in [("teams", json!("msg-7")), ("telegram", json!(42))] {
+        let target = if sense == "teams" { "msg-7" } else { "42" };
+        for (chat, parent) in [("conv-nora", Some("first")), ("main", None)] {
+            w.heard(
+                sense,
+                sense,
+                json!({
+                    "conversation_id": chat,
+                    "transport_meta": {"message_id": id, "reply_to": {"message_id": parent}},
+                    "content_blocks": [{"kind": "text", "text": WORDS}]
+                }),
+            );
+            w.heard(sense, sense, json!({
+                "conversation_id": chat, "transport_meta": {"message_id": id},
+                "content_blocks": [{"kind": "reaction", "name": "like", "target_external_id": target}]
+            }));
+            let to = w.saved_address(sense, chat, target);
+            assert_eq!(to["in_reply_to"].as_str(), parent.map(|_| target), "{to}");
+        }
+    }
+}
+
+#[test]
+fn a_handoff_uses_the_transport_that_will_send_the_answer() {
+    use ouro_sense_host::config::{SenseBinding, TransportBinding};
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    let transports = ["chat-dm", "chat-public"].map(|transport| TransportBinding {
+        transport: transport.into(),
+        trust_ceiling: Trust::Family,
+    });
+    let host = ouro_daemon::build_sense_host(
+        Arc::clone(&w.daemon),
+        Arc::new(SyntheticModel),
+        ouro_mind::LaneName::Outward,
+        vec![SenseBinding::new("chat", "test", transports.into(), true)],
+    )
+    .unwrap();
+    w.daemon.attach_sense_host(host.clone());
+    for (chat, thread) in [("a", true), ("b", false)] {
+        for transport in ["chat-dm", "chat-public"] {
+            let parent = ((transport == "chat-dm") == thread).then_some("root");
+            w.heard(transport, "chat", json!({
+                "conversation_id": chat, "transport_meta": {"message_id": "same", "reply_to": {"message_id": parent}},
+                "content_blocks": [{"kind": "text", "text": WORDS}]
+            }));
+        }
+        let to = w.saved_address("chat", chat, "same");
+        assert_eq!(to["in_reply_to"].as_str(), thread.then_some("same"));
+    }
+    host.shutdown();
 }
 
 #[test]
