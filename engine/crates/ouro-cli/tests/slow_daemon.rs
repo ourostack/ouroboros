@@ -300,3 +300,51 @@ fn a_refusal_is_printed_before_it_is_counted() {
         assert!(silent.accept().is_ok(), "the daemon was told: {refused:?}");
     }
 }
+
+#[test]
+fn failed_status_is_counted_after_the_answer() {
+        for (status_code, body, problem) in [
+            (500, r#"{"error":"broken"}"#, "HTTP 500"),
+            (200, r#"{"ready":"invalid"}"#, "invalid daemon status reply"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = bundle_in(dir.path());
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            record_daemon(&root, &server.server_addr().to_string());
+            let (sent, received) = std::sync::mpsc::channel();
+            let daemon = std::thread::spawn(move || {
+                while let Some(mut request) = server.recv_timeout(Duration::from_secs(3)).unwrap() {
+                    match request.url() {
+                        "/v1/health" => {
+                            request.respond(tiny_http::Response::from_string(r#"{"ok":true}"#)).unwrap();
+                        }
+                        "/v1/status" => {
+                            request.respond(tiny_http::Response::from_string(body).with_status_code(status_code)).unwrap();
+                        }
+                        "/v1/usage" => {
+                            let mut body = String::new();
+                            request.as_reader().read_to_string(&mut body).unwrap();
+                            sent.send(serde_json::from_str::<Value>(&body).unwrap()).unwrap();
+                            request.respond(tiny_http::Response::from_string("{}")).unwrap();
+                            break;
+                        }
+                        other => panic!("unexpected request: {other}"),
+                    }
+                }
+            });
+            let args = ["status", "--bundle", root.to_str().unwrap(), "--json"].map(String::from);
+            let out = run_printing(&args, &mut Cursor::new(Vec::new()), None, |out| {
+                assert_ne!(out.exit, 0);
+                assert!(received.try_recv().is_err(), "counted before printing");
+            });
+            let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(answer["error"]["code"], "arc_store_error");
+            assert!(answer["error"]["problem"].as_str().unwrap().contains(problem), "{answer}");
+            let usage = received.recv_timeout(Duration::from_secs(1)).expect("failed status was not counted");
+            assert_eq!(usage["surface"], "status");
+            assert_eq!(usage["kind"], "cli");
+            assert_eq!(usage["ok"], false);
+            daemon.join().unwrap();
+            assert!(received.try_recv().is_err(), "counted more than once");
+    }
+}
