@@ -1,0 +1,1 @@
+`ouro-v2 clone <remote>` brings an agent to a new computer in one command: it fetches the agent from its git remote, turns its sync on, checks that its vault opens, starts it, and lists what it could do on its other computers and can't do here. If something stops it, such as a locked vault, run the same command again and it goes on from there.
