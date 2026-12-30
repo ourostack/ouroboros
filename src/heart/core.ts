@@ -15,7 +15,7 @@ import { shellCommandLooksUp } from "../repertoire/guardrails";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
-import { createKeepInTouch, offersMidTurnSpeech, type KeepInTouch } from "./keep-in-touch";
+import { createKeepInTouch, isHeldWork, offersMidTurnSpeech, type KeepInTouch } from "./keep-in-touch";
 import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type ToolCallImages } from "./tool-images";
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
@@ -2294,6 +2294,19 @@ async function runCountedTurn(
     if (searchLeftUnused) return FLOW_TOOL_REFUSALS.settleSearchedWithoutReport
     return reportNudge === "search" ? FLOW_TOOL_REFUSALS.answerSaysNoTool : FLOW_TOOL_REFUSALS.settleBlockedWithoutReport
   }
+  // Work held until the agent spoke and not made again since, by what it would do. An agent told "make these calls again" can take
+  // the held call for one that ran and answer "Reverted" with nothing changed (#5267, 2 of 33 tries with a small model).
+  const heldCalls = new Map<string, string>()
+  // A change is made again only with the same arguments: reading a setting isn't putting it back. A lookup may be reworded.
+  const heldCallKey = (call: ToolCallBoundaryCall): string => effectFingerprint(call.name, call.arguments, toolSelection) ?? call.name
+  /** Why an answer goes back while a held call was never made again, or null. Once for each hold: after that the agent has decided. */
+  const heldCallNudge = (): string | null => {
+    if (heldCalls.size === 0 || providerIterations >= stepBudget - 2) return null
+    const calls = [...heldCalls.values()].join("; ")
+    emitNervesEvent({ level: "warn", component: "engine", event: "engine.answer_skips_held_calls", message: "answer came with a held call never made again; sending it back", meta: { held: heldCalls.size } })
+    heldCalls.clear()
+    return FLOW_TOOL_REFUSALS.answerSkipsHeldCalls(calls)
+  }
   // The tools this step offered, so a whole-batch rejection can carry the step-budget note too.
   let budgetNoteToolNames: ReadonlySet<string> = new Set()
   const refusalResults = (assistant: OpenAI.ChatCompletionAssistantMessageParam, reasons: string[]): OpenAI.ChatCompletionToolMessageParam[] => {
@@ -3042,6 +3055,13 @@ async function runCountedTurn(
         }
         // A plain-text reply reaches the person just as a settle answer does, so the answer gates hold it too.
         const textAnswer = isPrivateRuntimeChannel ? "" : stripThinkBlocksForViolationCheck(result.content).trim()
+        const textHeldNudge = textAnswer ? heldCallNudge() : null
+        if (textHeldNudge) {
+          streamCallbackBuffer?.discard();
+          callbacks.onClearText?.();
+          rejectAttempt(msg, [{ role: "user", content: privateGateNote(textHeldNudge) }]);
+          continue;
+        }
         const textVerdict = textAnswer ? answerGateVerdict(textAnswer) : null
         if (textVerdict?.error) {
           streamCallbackBuffer?.discard();
@@ -3144,6 +3164,8 @@ async function runCountedTurn(
           if (!refusal) return undefined
           const { name } = call
           const { reason, text } = refusal
+          // This refusal is newer than the hold, and says for itself that the call didn't run.
+          heldCalls.delete(heldCallKey(call))
           if (reason === "dependency_rejected" || reason === "inadmissible") {
             const args = validatedCallArguments.get(call)!
             callbacks.onToolStart(name, args)
@@ -3328,12 +3350,15 @@ async function runCountedTurn(
             sawSettleContentMismatch = true
             emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_content_mismatch", message: "settle answer differs from the reply text written beside it; asking once for the reply as the answer", meta: { answerLength: deliveredAnswer.length, contentLength: (msg.content as string).length } })
           }
-          const { error: answerGateError, replacement } = answerGateVerdict(deliveredAnswer, intent)
+          // Before the other gates: they keep the draft they turn down as one that may still go out, and this one isn't true.
+          const skipsHeldCalls = contentMismatch ? null : heldCallNudge()
+          const { error: answerGateError, replacement } = skipsHeldCalls ? { error: null, replacement: null } : answerGateVerdict(deliveredAnswer, intent)
           // A gap with no report ends at a polite no and fails the same way next time (#1660), so a blocked settle with
           // report_failure on offer and unused is asked once, and only while there are iterations left to file it: a reply beats none.
           // A settle straight after a tool search that led to nothing is the same gap, even when it calls the polite no complete.
-          const blockedWithoutReport = contentMismatch ? null : unfiledReportNudge(deliveredAnswer, intent, scopedOrdinaryActiveTools)
+          const blockedWithoutReport = contentMismatch || skipsHeldCalls ? null : unfiledReportNudge(deliveredAnswer, intent, scopedOrdinaryActiveTools)
           const retryError = contentMismatch
+            ?? skipsHeldCalls
             ?? blockedWithoutReport
             ?? answerGateError
             ?? privateReturnAckLeakError(deliveredAnswer, privateReturnHeldTokens)
@@ -3612,7 +3637,12 @@ async function runCountedTurn(
           const reason = keepInTouchHold.kind === "ack"
             ? FLOW_TOOL_REFUSALS.speakFirstAck(Math.round(keepInTouchHold.quietMs / 1000))
             : FLOW_TOOL_REFUSALS.speakFirstUpdate(Math.round(keepInTouchHold.quietMs / 60_000))
-          rejectRefused(msg, refusalTexts(refusals.size ? reason.replace("make these calls again", "resend only the calls that weren't refused") : reason))
+          const texts = refusalTexts(refusals.size ? reason.replace("make these calls again", "resend only the calls that weren't refused") : neverRan(reason))
+          for (const call of result.toolCalls) {
+            if (!refusals.has(call) && isHeldWork(call.name)) heldCalls.set(heldCallKey(call), `${call.name}(${summarizeArgs(call.name, validatedCallArguments.get(call)!, toolSelection)})`)
+          }
+          // Kept, so the agent can still see after it speaks that this call was held and never ran.
+          keepRefusedToolBatch(msg, texts)
           continue
         }
         const approvalCalls = await Promise.all(validCalls.map(async (entry) => {
@@ -3730,6 +3760,7 @@ async function runCountedTurn(
             continue
           }
           const args = validatedCallArguments.get(tc)!
+          heldCalls.delete(heldCallKey(tc))
           const currentEffectFingerprint = effectFingerprint(tc.name, tc.arguments, toolSelection)
           if (tc.name === "send_message" && args.friendId === "self") {
             sawSendMessageSelf = true;
