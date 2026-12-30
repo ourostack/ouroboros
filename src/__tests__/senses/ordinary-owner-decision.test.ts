@@ -87,6 +87,23 @@ describe("deliverOrdinaryOwnerDecision", () => {
     await expect(deliverOrdinaryOwnerDecision(deps(tempRoot(), route("withheld")), input)).rejects.toThrow("could not be delivered: word it differently to send it")
   })
 
+  it("keeps a saved message without detail on retry without sending it again", async () => {
+    const root = tempRoot()
+    const route = vi.fn(async () => ({ status: "queued" as const }))
+    const d = deps(root, { route })
+    const first = await deliverOrdinaryOwnerDecision(d, input)
+    expect(first).toEqual({ status: "saved", effectKey: expect.any(String) })
+    expect(await deliverOrdinaryOwnerDecision(d, input)).toEqual(first)
+    expect(route).toHaveBeenCalledOnce()
+  })
+
+  it("does not use the machine user when ownerUsername is explicitly null", async () => {
+    const route = vi.fn()
+    const d = deps(tempRoot(), { ownerUsername: null, listFriends: async () => [friend("maple", { externalIds: local("maple") }), friend("fern")], route })
+    await expect(deliverOrdinaryOwnerDecision(d, input)).rejects.toThrow("no single owner")
+    expect(route).not.toHaveBeenCalled()
+  })
+
   it("treats an unreadable or malformed ledger as empty", async () => {
     for (const content of ["not json", "[]", "null"]) {
       const root = tempRoot()
