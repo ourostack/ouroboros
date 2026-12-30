@@ -734,8 +734,10 @@ ORDER BY c.seq";
         store
             .lock_conn()
             .execute_batch(
-                "DROP INDEX inbound_chat; DROP INDEX inbound_activity; \
-                 UPDATE inbound_journal SET payload = 'unreadable';",
+                "PRAGMA ignore_check_constraints = ON; \
+                 DROP INDEX inbound_chat; DROP INDEX inbound_activity; \
+                 UPDATE inbound_journal SET payload = 'unreadable'; \
+                 PRAGMA ignore_check_constraints = OFF;",
             )
             .unwrap();
         heard(&store, "failed", "c", 1_000, Some("broke"));
