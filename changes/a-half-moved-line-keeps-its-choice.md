@@ -1,0 +1,3 @@
+- `ouro-v2 senses --bring` no longer undoes what you chose for a phone line on this Mac, such as its port, its voice or having no speech model, when the line isn't connected yet.
+- When OpenAI can't be reached while a phone line is brought to a new Mac, it says to run `senses --bring` again instead of asking for the keys by hand. When the line's key can't use its speech model, it gives a whole command to run.
+- `ouro-v2 senses` says so when `--speech-model` is given where it has no use, instead of leaving it out silently.

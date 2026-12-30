@@ -5931,7 +5931,14 @@ fn execute_for_bundle(
                     "may-write",
                     "rotate-missing-mail-keys",
                 ],
-                Some("voice") => &["listen", "public-url", "account-sid", "number", "voice"],
+                Some("voice") => &[
+                    "listen",
+                    "public-url",
+                    "account-sid",
+                    "number",
+                    "voice",
+                    "speech-model",
+                ],
                 _ => &[],
             };
             let mut given = [
@@ -5945,6 +5952,7 @@ fn execute_for_bundle(
                 "account-sid",
                 "number",
                 "voice",
+                "speech-model",
             ]
             .into_iter()
             .filter(|f| has(p, f));
