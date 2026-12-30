@@ -20,6 +20,7 @@ const OWN: &[&str] = &[
     "apply_patch",
     "cancel_scheduled_task",
     "chat_history",
+    "declare_machine_lost",
     "desk_record_write",
     "desk_search",
     "edit_file",
