@@ -1157,7 +1157,7 @@ mod tests {
         let last = |a: &SenseActivity| a.last_reply_ms;
         let before = last(&run(&b, &db, Some(&l))[0].activity);
         back("3", "any;-;jordan", true);
-        back("4", chat, false);
+        back("4", chat, true);
         assert_eq!(last(&run(&b, &db, Some(&l))[0].activity), before);
         back("5", chat, true);
         let answered = last(&run(&b, &db, Some(&l))[0].activity);

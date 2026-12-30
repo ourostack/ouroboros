@@ -193,7 +193,8 @@ type Read = Vec<(Member, Vec<Line>)>;
 /// ages and counts were only true at that moment. `results` says whether its area is green now.
 /// While it isn't, another problem may only hide this one, so the notice doesn't call it over. Nor
 /// does it call an area green that doctor calls unproven, or of which something in `held` was told
-/// and has not cleared.
+/// and has not cleared. One with no line at all may not have been looked at, as when a sense is off
+/// or no daemon runs to ask. Only `work` is always looked at and has a line only while it is red.
 fn cleared_line(
     key: &str,
     told: &str,
@@ -213,8 +214,10 @@ fn cleared_line(
         "still red, but no longer for this"
     } else if any(Line::unproven) || held.iter().any(|k| k.starts_with(&format!("{name}: "))) {
         "no longer red for this, but not proven green"
-    } else {
+    } else if any(|_| true) || name.ends_with(" work") {
         "green now"
+    } else {
+        "no longer listed"
     };
     let said = told.strip_prefix(&format!("{name}: ")).unwrap_or(told);
     let time = ouro_arc::format_iso8601_utc;
@@ -741,6 +744,26 @@ mod tests {
             "- slugger work: green now. You were first told at {since}. It said at {at}: {says}\n"
         );
         assert!(sent[4].contains(&line), "{}", sent[4]);
+    }
+
+    #[test]
+    fn an_area_doctor_no_longer_lists_is_not_called_green() {
+        let runs = runs();
+        let lanes = line("lanes", true, "ok");
+        let red = vec![(
+            member("slugger"),
+            vec![lanes.clone(), line("mcp", false, "`x` isn't running")],
+        )];
+        // No daemon runs, so nobody could be asked about its tool servers.
+        let down = vec![(member("slugger"), vec![lanes])];
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
+        assert_eq!(runs.run(None, &down, &down)["cleared"], 1);
+        let sent = runs.sent.borrow();
+        assert!(
+            sent[1].contains("- slugger mcp: no longer listed. You were first told at "),
+            "{}",
+            sent[1]
+        );
     }
 
     #[test]
