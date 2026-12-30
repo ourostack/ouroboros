@@ -131,14 +131,31 @@ async function vault() {
   source += `
 echo "== a leading-dash item"
 secret 4368 > s
-ouro vault item set --agent pip --item=-harbour --secret-field password --secret-stdin < s 2>&1
-echo "leading-dash-store exit $?"
-ouro vault share --agent pip --item=-harbour --why "Robin Example asked for this shared copy" </dev/null > dash.txt 2>&1
+cp s dash-big
+node put.cjs "$P" -harbour user@example.test s
+ouro vault share --agent pip --item '-harbour' --why "Robin Example asked for this shared copy" </dev/null > dash.txt 2>&1
 cat dash.txt
+C=$(grep -m1 "^ouro vault item set" dash.txt)
+if [ -n "$C" ]; then
+  F=$(printf '%s' "$C" | sed 's/^ouro vault item set //')
+  { head -c 2184 dash-big; echo; tail -c +2185 dash-big; echo; } > answers
+  python3 prompted.py answers "$PWD/bin/ouro" vault item set $(echo "$F" | tr -d "'") 2>&1 | tail -12
+  S=$(grep -m1 "^ouro vault share" dash.txt)
+  echo "following the printed leading-dash recovery share"
+  bash -c "PATH=$PWD/bin:\\$PATH; $S" </dev/null 2>&1
+  echo "leading-dash recovery exit $?"
+fi
 echo "== a sign-in without a website"
 printf 'SYNTHETIC_SHORT_PASSWORD' > s
 node put.cjs "$P" lighthouse/no-website user@example.test s
-ouro vault share --agent pip --item lighthouse/no-website --why "Robin Example asked for this shared copy" </dev/null 2>&1
+ouro vault share --agent pip --item lighthouse/no-website --why "Robin Example asked for this shared copy" </dev/null > website.txt 2>&1
+cat website.txt
+W=$(grep -o "ouro vault share.*" website.txt | sed 's|<url>|https://sign-in.example.invalid|g;s|<who asked you, and what they said>|Robin Example asked for this shared copy|g')
+if [ -n "$W" ]; then
+  echo "following the no-website suggestion with its placeholders filled"
+  bash -c "PATH=$PWD/bin:\\$PATH; $W" </dev/null 2>&1
+  echo "website recovery exit $?"
+fi
 echo "== required reason stays required"
 ouro vault share --agent pip --item lighthouse/short </dev/null 2>&1
 echo "missing-reason exit $?"

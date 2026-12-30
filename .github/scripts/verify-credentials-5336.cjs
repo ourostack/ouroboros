@@ -16,7 +16,7 @@ async function main() {
         apiKey: "SYNTHETIC_EXISTING_API_KEY",
         oauthAccessToken: "SYNTHETIC_OLD_ACCESS",
         refreshToken: "SYNTHETIC_OLD_REFRESH",
-        expiresAt: "2020-01-01T00:00:00.000Z",
+        expiresAt: 1577836800000,
       },
       config: {},
       provenance: { source: "manual" },
@@ -40,14 +40,14 @@ async function main() {
       return original(input, init);
     };
     const { refreshOpenAICodexProviderCredentials } = require(path.join(pkg, "dist/heart/providers/openai-codex-token.js"));
-    await refreshOpenAICodexProviderCredentials("pip");
-    console.log(JSON.stringify({ version, mode, refreshes }));
-    if (refreshes !== 1) throw new Error("The release did not make exactly one refresh request");
+    const result = await refreshOpenAICodexProviderCredentials("pip");
+    console.log(JSON.stringify({ version, mode, refreshes, ok: result.ok, refreshed: result.refreshed }));
+    if (!result.ok || refreshes !== 1) throw new Error("The release did not complete exactly one refresh request");
     return;
   }
   if (mode === "sign-in") {
     await storeProviderCredentials("pip", "openai-codex", {
-      oauthAccessToken: "SYNTHETIC_NEW_ACCESS", refreshToken: "SYNTHETIC_NEW_REFRESH", expiresAt: "2030-01-01T00:00:00.000Z",
+      oauthAccessToken: "SYNTHETIC_NEW_ACCESS", refreshToken: "SYNTHETIC_NEW_REFRESH", expiresAt: 1893456000000,
     });
     console.log(JSON.stringify({ version, mode, stored: true }));
     return;
@@ -58,7 +58,9 @@ async function main() {
     return;
   }
   if (mode === "inspect") {
-    const record = await providers.readProviderCredentialRecord("pip", "openai-codex");
+    const result = await providers.readProviderCredentialRecord("pip", "openai-codex");
+    if (!result.ok) throw new Error("The saved provider record was not readable");
+    const record = result.record;
     console.log(JSON.stringify({
       version, mode,
       existingApiKeyKept: record?.credentials.apiKey === "SYNTHETIC_EXISTING_API_KEY",
