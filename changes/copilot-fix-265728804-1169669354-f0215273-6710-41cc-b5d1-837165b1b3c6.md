@@ -1,0 +1,1 @@
+Failed `ouro-v2 status` calls now count once as errors in `ouro-v2 ax usage` after the answer is printed. Slow daemons get only a short accounting wait; starting and exited daemons are not contacted, and status output and exit codes are unchanged.
