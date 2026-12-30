@@ -1672,6 +1672,27 @@ fn slow_sends_that_failed_or_never_show_up_turn_health_red() {
     assert!(failed.last_error.unwrap().contains("(Messages error 22)"));
 }
 
+#[test]
+fn slow_sends_in_a_row_that_were_all_delivered_leave_health_green() {
+    let health = Arc::new(sense_imessage::SendHealth::new());
+    let (handler, rows) = unanswered_sends(Arc::clone(&health));
+    for key in ["one", "two"] {
+        let mut row = send_unanswered(&handler, key, key);
+        row["dateDelivered"] = row["dateCreated"].clone();
+        rows.lock().unwrap().push(row);
+    }
+    handler.tick(ouro_sense_sdk::now_ms() + 61_000);
+    let delivered = health.snapshot();
+    assert!(delivered.ok);
+    assert_eq!(
+        (
+            delivered.consecutive_send_failures,
+            delivered.unanswered_sends
+        ),
+        (0, 0)
+    );
+}
+
 /// A later message with the same words can still be the first send's when the second never left.
 #[test]
 fn a_resend_bluebubbles_never_got_does_not_end_the_search_for_the_first() {
@@ -1734,7 +1755,7 @@ fn a_resend_bluebubbles_never_got_does_not_end_the_search_for_the_first() {
     let mut again = stream_frame(OutboundKind::Message, "again", "Dinner is at seven");
     again.stream_id = None;
     let error = handler.outbound(again).unwrap_err();
-    assert_eq!(error.data.unwrap()["not_sent"], true);
+    assert_eq!(error.data.unwrap()["nothing_sent"], true);
     let after = kept();
     assert_eq!(after["consecutive_send_failures"], 1);
     assert_eq!(after["unanswered"], before["unanswered"]);
