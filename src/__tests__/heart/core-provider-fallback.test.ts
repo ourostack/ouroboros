@@ -124,7 +124,7 @@ vi.mock("../../mind/note-search", () => ({
 
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks } from "../../heart/core"
-import { setProviderFallbackOwnerNotifier } from "../../heart/provider-fallback"
+import { coolDownProviderEntry, setProviderFallbackOwnerNotifier } from "../../heart/provider-fallback"
 import { clearProviderReadinessCache, readProviderLaneReadiness, recordProviderLaneReadiness } from "../../heart/provider-readiness-cache"
 import { createProviderCredentialRecord, readProviderCredentialRecord } from "../../heart/provider-credentials"
 
@@ -449,6 +449,33 @@ describe("automatic provider fallback within a turn", () => {
     vi.useFakeTimers()
 
     expect((await runTurnWithTimers()).result.askingAgainWontHelp).toBe(true)
+  })
+
+  it.each([
+    ["is overloaded", () => httpError("overloaded", 529)],
+    ["is throttling", () => httpError("rate limit exceeded", 429)],
+    ["can't be reached", () => Object.assign(new Error("fetch failed"), { code: "ECONNRESET" })],
+  ])("leaves asking again open when the only provider %s", async (_name, error) => {
+    vi.mocked(identity.loadAgentConfig).mockReturnValue({ name: "testagent", humanFacing: MINIMAX, agentFacing: MINIMAX } as any)
+    mockOpenAICreate.mockRejectedValue(error())
+    vi.useFakeTimers()
+
+    const { result } = await runTurnWithTimers()
+    expect(result.outcome).toBe("errored")
+    expect(result.askingAgainWontHelp).toBeUndefined()
+  })
+
+  it("leaves asking again open when another chat benches the backup for an outage during the turn", async () => {
+    setConfig([MINIMAX])
+    mockAnthropicCreate.mockImplementation(async () => {
+      coolDownProviderEntry(identity.getAgentRoot(), MINIMAX, "server-error", httpError("overloaded", 529))
+      throw CREDIT()
+    })
+
+    const { result } = await runTurn()
+    expect(result.errorClassification).toBe("usage-limit")
+    expect(mockOpenAICreate).not.toHaveBeenCalled()
+    expect(result.askingAgainWontHelp).toBeUndefined()
   })
 
   it.each([
