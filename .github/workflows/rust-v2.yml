@@ -273,6 +273,10 @@ jobs:
             "rest": "--workspace --exclude ouro-daemon"
           }')[matrix.part || 'all'] }} ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || '' }}
 
+      - name: Read a locked disposable keychain without repeated unlock requests
+        if: matrix.os == 'macos-latest'
+        run: cargo test -p ouro-core --locked --lib locked_disposable_keychain_is_bounded_retries_once_and_recovers -- --ignored --nocapture
+
       - name: Start a daemon after its login keychain was set aside
         if: matrix.os == 'macos-latest'
         run: cargo test -p ouro-daemon --locked sign_ins -- --ignored
