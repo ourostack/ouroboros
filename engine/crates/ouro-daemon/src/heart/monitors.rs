@@ -1040,7 +1040,7 @@ pub(crate) fn live_on_board(
 pub(crate) fn resolving(task: &ScheduledTask, monitor: &JobMonitor) -> bool {
     !monitor.done
         && monitor.wake.as_ref().is_some_and(|wake| {
-            (task.enabled && matches!(task.status.as_str(), "active" | "running"))
+            (task.enabled && matches!(task.status.as_str(), "active" | "running" | TASK_WATCHING))
                 || (!wake.last && task.status != "cancelled" && monitor.wakes < monitor.max_wakes)
         })
 }

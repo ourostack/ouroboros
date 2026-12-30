@@ -64,6 +64,19 @@ pub(crate) fn close_obligation(
     outcome: &str,
     note: Option<&str>,
 ) {
+    // Snapshot rebuilds reset a record's generation. Preserve the order of corrections
+    // even when both closes happened within the same timestamp second.
+    if obj
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| OUTCOMES.contains(&s))
+    {
+        let previous = obj
+            .get("outcomeRevision")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        obj.insert("outcomeRevision".into(), json!(previous.saturating_add(1)));
+    }
     obj.insert("status".into(), json!(outcome));
     obj.insert("closedAt".into(), json!(now));
     obj.insert("updatedAt".into(), json!(now));

@@ -8091,6 +8091,9 @@ impl Daemon {
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;
         let checkpoint_retired = resume.checkpoint_retired;
+        if checkpoint_retired && resume.result.is_err() {
+            self.carry_promises();
+        }
         if let Some(result) = refused {
             return DaemonResumeOutcome {
                 disposition,
