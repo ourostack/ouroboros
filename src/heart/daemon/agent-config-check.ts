@@ -1,6 +1,6 @@
 import * as fs from "fs"
 import * as path from "path"
-import { PROVIDER_CREDENTIALS, type AgentProvider } from "../identity"
+import { PROVIDER_CREDENTIALS, type AgentConfig, type AgentProvider } from "../identity"
 import { emitNervesEvent } from "../../nerves/runtime"
 import type { PingResult, ProviderPingOptions } from "../provider-ping"
 import { getDefaultModelForProvider } from "../provider-models"
@@ -36,6 +36,8 @@ export interface ConfigCheckResult {
   vaultUnlockRejected?: boolean
   /** The vault answered; the provider itself failed its live check. */
   providerFailure?: boolean
+  /** The provider's own words may repeat part of the key, as a refusal of one can, so a start that this stops doesn't print or file them. */
+  mayQuoteKey?: boolean
   /** With `tryBackups`: a main provider failed, and this entry of the agent's own fallback chain answered in its place. */
   backup?: ProviderChainEntry
   /** With `tryBackups`: a main provider failed in a way turns fall back on, and no backup answered either. */
@@ -394,6 +396,7 @@ function failedPingResult(
     ok: false,
     error: `${lane} provider ${provider} model ${model} failed live check: ${result.message}`,
     providerFailure: true,
+    ...(result.classification === "auth-failure" || result.classification === "unknown" ? { mayQuoteKey: true } : {}),
     fix: providerLiveCheckFix({
       agentName,
       lane,
@@ -464,6 +467,35 @@ function providerPingSubject(agentName: string, lanes: ProviderLane[]): string {
 
 type FailedLane = { lane: ProviderLane; group: { provider: AgentProvider; model: string }; result: Exclude<PingResult, { ok: true }> }
 
+function providerEntryKey(entry: ProviderChainEntry): string {
+  return `${entry.provider}\0${entry.model}`
+}
+
+export async function findProviderLaneBackup(
+  agentName: string,
+  config: Pick<AgentConfig, "humanFacing" | "agentFacing" | "providerFallback">,
+  lane: ProviderLane,
+  failure: Exclude<PingResult, { ok: true }>,
+  ping: (provider: AgentProvider, credential: ProviderCredentialRecord, options?: ProviderPingOptions) => Promise<PingResult>,
+  pingOptions?: ProviderPingOptions,
+  answers = new Map<string, boolean>(),
+): Promise<ProviderChainEntry | undefined> {
+  // Keep the provider adapters off the CLI's healthy startup path.
+  const { fallsBackOn, providerFallbackChain } = await import("../provider-fallback")
+  if (!fallsBackOn(failure.classification)) return undefined
+  for (const entry of providerFallbackChain(config, lane).slice(1)) {
+    const key = providerEntryKey(entry)
+    if (!answers.has(key)) {
+      const read = await refreshProviderCredentialPool(agentName, { providers: [entry.provider], skipCache: true })
+      const record = read.ok ? credentialRecordForLane(read.pool, entry.provider) : undefined
+      answers.set(key, record !== undefined
+        && (await ping(entry.provider, record, { ...pingOptions, model: entry.model })).ok)
+    }
+    if (answers.get(key)) return entry
+  }
+  return undefined
+}
+
 /**
  * Which entry of its own chain each failed lane would be answered by, asked in the order a turn tries them. A failure turns
  * don't fall back on (a malformed request, say) has no backup, whatever else would answer.
@@ -477,27 +509,13 @@ async function findBackups(
   ping: ProviderPing,
   pingOptions: LiveConfigCheckDeps["providerPingOptions"],
 ): Promise<Map<ProviderLane, ProviderChainEntry>> {
-  const key = (entry: ProviderChainEntry): string => `${entry.provider}\0${entry.model}`
-  const answers = new Map(asked.map(({ group, result }) => [key(group), result.ok]))
+  const answers = new Map(asked.map(({ group, result }) => [providerEntryKey(group), result.ok]))
   const backups = new Map<ProviderLane, ProviderChainEntry>()
-  // Loaded only once a provider has failed: this file is part of every `ouro` start (lean-startup.test.ts).
-  const { fallsBackOn, providerFallbackChain } = await import("../provider-fallback")
   for (const { lane, result } of failures) {
-    if (!fallsBackOn(result.classification)) continue
-    const chain = providerFallbackChain({ humanFacing: bindings.outward, agentFacing: bindings.inner, providerFallback: fallbacks }, lane)
-    for (const entry of chain.slice(1)) {
-      if (!answers.has(key(entry))) {
-        // Read only now, and on its own: a missing backup key must not fail the read of the main providers' keys.
-        const read = await refreshProviderCredentialPool(agentName, { providers: [entry.provider], skipCache: true })
-        const record = read.ok ? credentialRecordForLane(read.pool, entry.provider) : undefined
-        answers.set(key(entry), record !== undefined
-          && (await ping(entry.provider, providerCredentialConfig(record), { model: entry.model, ...pingOptions })).ok)
-      }
-      if (answers.get(key(entry))) {
-        backups.set(lane, entry)
-        break
-      }
-    }
+    const backup = await findProviderLaneBackup(agentName, {
+      humanFacing: bindings.outward, agentFacing: bindings.inner, providerFallback: fallbacks,
+    }, lane, result, (provider, record, options) => ping(provider, providerCredentialConfig(record), options), pingOptions, answers)
+    if (backup) backups.set(lane, backup)
   }
   return backups
 }

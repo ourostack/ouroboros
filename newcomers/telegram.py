@@ -35,7 +35,7 @@ def fault(e):
     said = " " + getattr(why, "verify_message", "") + " from " + getattr(e, "site", "?") if isinstance(why, ssl.SSLError) else ""
     return type(e).__name__ + said + (f" ({type(why).__name__})" if isinstance(why, BaseException) else "") + " at " + " < ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(traceback.extract_tb(e.__traceback__)[-6:]))
 class Telegram:
-    token, person_id, username = new_token(), 512204417, "newcomer_agent_bot"
+    token, person_id, owner_id, username = new_token(), 512204417, 700551200, "newcomer_agent_bot"
     def __init__(self, bin_dir, say, anthropic, github):
         self.cancelled = []
         self.queue, self.sent, self.next = [], [], 501
@@ -132,7 +132,7 @@ class Telegram:
         server.handle_error = lambda *a: say("   (a program hung up on the stand-in sites)" if isinstance(sys.exc_info()[1], (ConnectionError, ssl.SSLError)) and "urlopen" not in fault(sys.exc_info()[1]) and "bearer" not in fault(sys.exc_info()[1]) else "   (THE RELAY ITSELF FAILED: " + fault(sys.exc_info()[1]) + ")")
         self.forward = None if WINDOWS else subprocess.Popen(["sudo", "python3", "-c", FORWARD]); time.sleep(2)
         if not WINDOWS: say("pretend Telegram:", subprocess.run(["/usr/bin/curl", "-sS", f"https://api.telegram.org/bot{self.token}/getMe"], capture_output=True, text=True))
-    def write(self, name, text, house=False):
-        i, self.next = self.next, self.next + 1; who = {"id": self.person_id, "first_name": name}
+    def write(self, name, text, house=False, by=None):
+        i, self.next = self.next, self.next + 1; who = {"id": by or self.person_id, "first_name": name}
         (self.house_queue if house else self.queue).append({"update_id": i, "message": {"message_id": i, "date": int(time.time()), "chat": {**who, "type": "private"}, "from": {**who, "is_bot": False}, "text": text}})
     def stop(self): self.forward and self.forward.terminate()

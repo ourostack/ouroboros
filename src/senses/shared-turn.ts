@@ -19,7 +19,7 @@ import { selectEffectiveSessionEvents, stampIngressRelations, stampIngressTime, 
 import { loadSession } from "../mind/context"
 import { buildSystem, flattenSystemPrompt } from "../mind/prompt"
 import { getChannelCapabilities, FriendResolver, FileFriendStore, accumulateFriendTokens } from "@ouro.bot/friends"
-import type { IdentityProvider, Channel } from "@ouro.bot/friends"
+import type { IdentityProvider, Channel, FriendRecord, ResolvedContext } from "@ouro.bot/friends"
 import { getPendingDir, drainPending, drainDeferredReturns } from "../mind/pending"
 import { postTurnTrim, deferPostTurnPersist } from "../mind/context"
 import { enforceTrustGate } from "./trust-gate"
@@ -188,6 +188,8 @@ export interface RunSenseTurnOptions {
     displayName: string
     tenantId?: string
   }
+  /** Who this turn is with, when the sense has already settled it. Used as given: nobody is looked up or stored. */
+  person?: FriendRecord
   /** The user's message text. */
   userMessage: string
   /** Daemon-validated terminal locator, separate from the human message and authorization. */
@@ -555,6 +557,8 @@ async function runSenseTurnExclusive(options: RunSenseTurnOptions, owner: McpOwn
       channel,
       ...(options.identity.tenantId ? { tenantId: options.identity.tenantId } : {}),
     }
+  } else if (options.person) {
+    resolverParams = { provider: "local", externalId: options.person.id, displayName: options.person.name, channel }
   } else if (isUuid) {
     const existingFriend = await friendStore.get(friendId)
     if (existingFriend) {
@@ -574,7 +578,9 @@ async function runSenseTurnExclusive(options: RunSenseTurnOptions, owner: McpOwn
     const username = os.userInfo().username
     resolverParams = { provider: "local", externalId: username, displayName: username, channel }
   }
-  const resolver = new FriendResolver(friendStore, resolverParams)
+  const resolver = options.person
+    ? { resolve: async (): Promise<ResolvedContext> => ({ friend: options.person!, channel: capabilities }) }
+    : new FriendResolver(friendStore, resolverParams)
 
   // Initialize MCP manager so MCP tools appear as first-class tools in the agent's tool list.
   // Runtime MCP servers (e.g. Workbench's ouro_workbench) are passed per-turn for THIS agent only.

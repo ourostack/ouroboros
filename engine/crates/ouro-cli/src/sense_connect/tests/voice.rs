@@ -14,6 +14,7 @@ pub(super) fn line(listen: &str) -> Line<'_> {
         public: Some(PUBLIC),
         number: None,
         voice: None,
+        speech_model: None,
     }
 }
 
@@ -34,6 +35,8 @@ pub(super) fn number(last: u8, set: Value) -> Value {
 /// Twilio and OpenAI, which take `AUTH` and `KEY`, and the account's numbers.
 pub(super) struct Phones {
     numbers: Arc<Mutex<Vec<Value>>>,
+    /// What OpenAI was asked to say.
+    spoken: Arc<Mutex<Vec<Value>>>,
     pub(super) mac: Mac,
 }
 
@@ -48,6 +51,8 @@ impl Phones {
         let at = format!("http://{}", server.server_addr().to_ip().unwrap());
         let numbers = Arc::new(Mutex::new(numbers));
         let shared = numbers.clone();
+        let spoken = Arc::new(Mutex::new(vec![]));
+        let said = spoken.clone();
         std::thread::spawn(move || {
             for mut request in server.incoming_requests() {
                 let mut body = String::new();
@@ -64,6 +69,22 @@ impl Phones {
                 let account = format!("/2010-04-01/Accounts/{SID}");
                 let mut numbers = shared.lock().unwrap();
                 let (status, answer) = match path.strip_prefix(&account) {
+                    None if path == "/v1/audio/speech" => {
+                        let say: Value = serde_json::from_str(&body).unwrap();
+                        said.lock().unwrap().push(say.clone());
+                        match who.as_str() {
+                            "Bearer sk-no-speech" => (
+                                401,
+                                json!({"error": {"message": "sk-no-speech lacks a scope"}}),
+                            ),
+                            "Bearer sk-busy" => (429, json!({})),
+                            _ if say["model"] == "gpt-realtime" => (400, json!({})),
+                            _ => (200, json!("sound")),
+                        }
+                    }
+                    None if ["Bearer sk-no-speech", "Bearer sk-busy"].contains(&who.as_str()) => {
+                        (200, json!({"id": "gpt-realtime"}))
+                    }
                     None if who == "Bearer sk-no-model" => (404, json!({})),
                     None if who == format!("Bearer {KEY}") => (200, json!({"id": "gpt-realtime"})),
                     Some(".json") if who == "Basic " => (500, json!({})),
@@ -92,13 +113,21 @@ impl Phones {
                     _ => (401, json!({"message": format!("{AUTH} no")})),
                 };
                 drop(numbers);
-                let answer = tiny_http::Response::from_string(answer.to_string());
+                let answer = match body.contains("tts-silent") {
+                    true => "\0".repeat(4800),
+                    false => answer.to_string(),
+                };
+                let answer = tiny_http::Response::from_string(answer);
                 let _ = request.respond(answer.with_status_code(status));
             }
         });
         let mut mac = Mac::new();
         mac.api = at;
-        Self { numbers, mac }
+        Self {
+            numbers,
+            spoken,
+            mac,
+        }
     }
 
     pub(super) fn connect(&self, given: &str, line: &Line) -> (&'static str, String) {
@@ -153,6 +182,8 @@ fn a_new_number_ends_answered_by_the_agent() {
             &audio.to_string_lossy(),
             "--twilio-account-sid",
             SID,
+            "--speech-model",
+            "gpt-4o-mini-tts",
         ]
     );
     assert_eq!(phones.mac.kept(TWILIO_ACCOUNT).as_deref(), Some(AUTH));
@@ -209,12 +240,107 @@ fn asking_again_checks_everything_and_restarts_nothing() {
     assert_eq!(phones.called("bootstrap"), started);
     assert_eq!(phones.connect("", &other).0, "done");
     assert_eq!(phones.called("bootstrap"), started + 1);
+    let ends = ["--voice", "ash", "--speech-model", "gpt-4o-mini-tts"];
     assert!(
         phones
             .mac
             .job_of("voice")
-            .ends_with(&["--voice".into(), "ash".into()])
+            .ends_with(&ends.map(String::from))
     );
+}
+
+#[test]
+fn a_new_line_whose_key_has_no_speech_model_still_takes_calls() {
+    let phones = Phones::new(vec![number(1, json!({}))]);
+    let listen = free();
+    let keys = |key: &str| json!({"twilioToken": AUTH, "openaiKey": key}).to_string();
+    let (state, said) = phones.connect(&keys("sk-busy"), &line(&listen));
+    assert_eq!(state, "failed", "{said}");
+    assert!(said.contains("HTTP 429"), "{said}");
+    phones.mac.untouched();
+
+    let (state, said) = phones.connect(&keys("sk-no-speech"), &line(&listen));
+    assert_eq!(state, "done", "{said}");
+    for says in [
+        "can't use gpt-4o-mini-tts (HTTP 401, <the key> lacks a scope)",
+        "`ouro connect voice --agent ada --speech-model gpt-4o-mini-tts`",
+    ] {
+        assert!(said.contains(says), "{says}: {said}");
+    }
+    let job = phones.mac.job_of("voice");
+    assert!(!job.contains(&"--speech-model".into()), "{job:?}");
+    assert_eq!(phones.now(0)["voice_url"], ANSWER);
+
+    // Checking it again asks for no speech and leaves it alone.
+    let started = phones.called("bootstrap");
+    let asked = phones.spoken.lock().unwrap().len();
+    let (state, said) = phones.connect("", &line(&listen));
+    assert_eq!(state, "done", "{said}");
+    assert!(said.contains("--speech-model gpt-4o-mini-tts"), "{said}");
+    assert_eq!(phones.called("bootstrap"), started);
+    assert_eq!(phones.spoken.lock().unwrap().len(), asked);
+    assert_eq!(phones.mac.job_of("voice"), job);
+
+    // Asked for by name, it has to work.
+    let named = Line {
+        speech_model: Some("gpt-4o-mini-tts"),
+        ..line(&listen)
+    };
+    let (state, said) = phones.connect("", &named);
+    assert_eq!(state, "failed", "{said}");
+    assert!(said.contains("nothing was changed"), "{said}");
+    assert_eq!(phones.mac.job_of("voice"), job);
+    let (state, said) = phones.connect(&keys(KEY), &named);
+    assert_eq!(state, "done", "{said}");
+    assert!(said.contains("gpt-4o-mini-tts reads its replies"), "{said}");
+}
+
+#[test]
+fn a_line_keeps_its_speech_model_and_only_takes_a_key_that_can_use_it() {
+    let phones = Phones::new(vec![number(1, json!({}))]);
+    let listen = free();
+    let named = Line {
+        voice: Some("ash"),
+        speech_model: Some("tts-other"),
+        ..line(&listen)
+    };
+    assert_eq!(phones.connect(&both(), &named).0, "done");
+    let said = phones.spoken.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        (&said["model"], &said["voice"]),
+        (&json!("tts-other"), &json!("ash"))
+    );
+    let job = phones.mac.job_of("voice");
+    let started = phones.called("bootstrap");
+    let (state, said) = phones.connect("", &line(&listen));
+    assert_eq!(state, "done", "{said}");
+    assert!(said.contains("tts-other reads its replies"), "{said}");
+
+    let other = json!({"openaiKey": "sk-no-speech"}).to_string();
+    let (state, said) = phones.connect(&other, &line(&listen));
+    assert_eq!(state, "failed", "{said}");
+    assert!(said.contains("won't have tts-other read"), "{said}");
+    for (model, says) in [("gpt-realtime", "HTTP 400"), ("tts-silent", "no speech")] {
+        let wrong = Line {
+            speech_model: Some(model),
+            ..line(&listen)
+        };
+        let (state, said) = phones.connect("", &wrong);
+        assert_eq!(state, "failed", "{said}");
+        assert!(said.contains(says), "{said}");
+    }
+    assert_eq!(phones.mac.job_of("voice"), job);
+    assert_eq!(phones.called("bootstrap"), started);
+    assert_eq!(phones.mac.kept(OPENAI_ACCOUNT).as_deref(), Some(KEY));
+
+    // Such a key is still enough for calls.
+    let without = Line {
+        speech_model: Some("none"),
+        ..line(&listen)
+    };
+    assert_eq!(phones.connect(&other, &without).0, "done");
+    let job = phones.mac.job_of("voice");
+    assert!(!job.contains(&"--speech-model".into()), "{job:?}");
 }
 
 #[test]

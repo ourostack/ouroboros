@@ -66,6 +66,7 @@ fn ari(streams: bool) -> Waiting {
         wait: Wait::since(0),
         sense: "teams".into(),
         conversation_id: "c1".into(),
+        thread: None,
         streams,
         wrote: false,
     }
@@ -235,6 +236,32 @@ fn the_wait_counts_from_the_oldest_message_it_has_not_written_back_to() {
     // No word yet, or nothing new since the word: the message the turn opened with.
     assert_eq!(waits(shell("s0"), &[4 * MIN]), [sec(60), min(5), min(6)]);
     assert_eq!(waits(word("w", false), &[]), [sec(60), min(5), min(6)]);
+}
+
+/// The answer to a lone question in a thread went to the main chat after a lookup (ouroboros#4501).
+#[test]
+fn each_batch_says_where_a_lone_threaded_message_is_answered() {
+    let told = |thread: Option<&str>, heard: &[u64]| {
+        let waiting = Waiting {
+            thread: thread.map(str::to_string),
+            ..ari(false)
+        };
+        let steps = vec![
+            (10_000, calls("", &[shell("s1")])),
+            (20_000, calls("", &[word("w1", false)])),
+            (40_000, calls("", &[shell("s2")])),
+            (50_000, calls("", &[shell("s3")])),
+            (60_000, says("NO_REPLY")),
+        ];
+        let (history, _) = run_hearing(Some(waiting), false, steps, heard);
+        let lines = lines(&history);
+        let told = lines.iter().map(|l| l.contains("in_reply_to \"m-7\""));
+        told.collect::<Vec<_>>()
+    };
+    assert_eq!(told(Some("m-7"), &[]), [true; 4]);
+    assert_eq!(told(None, &[]), [false; 4]);
+    // One that joins, after the third batch here, may be from the main chat, so the thread is no longer the answer's place.
+    assert_eq!(told(Some("m-7"), &[30_000]), [true, true, true, false]);
 }
 
 #[test]

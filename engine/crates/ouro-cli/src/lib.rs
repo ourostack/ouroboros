@@ -733,6 +733,10 @@ const COMMANDS: &[Command] = &[
                 "voice",
                 "With --connect voice: the OpenAI voice it speaks with (default: the one it has, or cedar)",
             ),
+            Flag::str_opt(
+                "speech-model",
+                "With --connect voice: the OpenAI model that reads its replies aloud (default: the one it has; for a new line, gpt-4o-mini-tts if the key can use it); `none` for the Realtime model",
+            ),
             Flag::bool_opt(
                 "rotate-missing-mail-keys",
                 "With --connect mail: give the mailbox a new key when the one it has is not on this Mac",
@@ -1485,7 +1489,11 @@ fn any_flag_takes_value(name: &str) -> bool {
         .any(|f| f.name == name && f.takes_value)
 }
 
-fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
+/// What the usage ledger calls every word that isn't a command, so what was typed never lands there.
+const UNKNOWN_COMMAND: &str = "unknown-command";
+
+/// The command `args` ask for, or the refusal and the name the usage ledger counts it under.
+fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> {
     let mut json = false;
     let mut help_flag = false;
     let mut version_flag = false;
@@ -1563,14 +1571,25 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
             }
             None => format!("run `{TOOL_NAME} help --json` to list valid commands"),
         };
-        return Err(Usage {
+        let refused = Usage {
             thing: bad.clone(),
             problem: format!("unknown command `{bad}`"),
             fix,
             valid: valid_cmds,
-        });
+        };
+        return Err((refused, UNKNOWN_COMMAND));
     };
+    parse_command(command, consumed, &words, raw_flags, json).map_err(|u| (u, command.name))
+}
 
+/// The rest of [`parse`], once `command` is known to be the first `consumed` of `words`.
+fn parse_command(
+    command: &Command,
+    consumed: usize,
+    words: &[&str],
+    raw_flags: Vec<(String, Option<String>)>,
+    json: bool,
+) -> std::result::Result<Parsed, Usage> {
     let invoked_as = words[..consumed].join(" ");
     let mut given = words[consumed..].iter().copied();
     let mut args = BTreeMap::new();
@@ -1599,7 +1618,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
                 fix: format!(
                     "run `{TOOL_NAME} {s}` (or `{TOOL_NAME} help --json` to list all commands)"
                 ),
-                valid: valid_cmds,
+                valid: COMMANDS.iter().map(|c| c.name.to_string()).collect(),
             });
         }
         let problem = if command.args.is_empty() {
@@ -2414,12 +2433,25 @@ fn previous_daemon_exited(root: &Path) -> bool {
     read_descriptor(root).is_some_and(|desc| process_exited(&desc))
 }
 
-fn starting_status(agent: String) -> ExecResult {
-    let text = format!("agent {agent}: daemon is starting");
+fn interruption_line(data: &Value) -> Option<String> {
+    data["last_interruption"]["summary"]
+        .as_str()
+        .or_else(|| data["last_interruption_error"].as_str())
+        .map(|summary| format!("  last interruption: {summary}"))
+}
+
+fn starting_status(daemon: &Daemon, agent: String) -> ExecResult {
+    let mut text = format!("agent {agent}: daemon is starting");
     let mut out = OutcomeBuilder::done("status", &text);
-    out.data = Some(json!({
+    let mut data = json!({
         "agent": agent, "status": "starting", "ready": false, "daemon_running": false,
-    }));
+    });
+    daemon.add_last_interruption(&mut data);
+    if let Some(line) = interruption_line(&data) {
+        text.push('\n');
+        text.push_str(&line);
+    }
+    out.data = Some(data);
     out.target = Some(AxRef {
         kind: "agent".into(),
         id: agent,
@@ -2604,12 +2636,12 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 )));
             }
         };
-        let daemon = if uses_synthetic {
-            daemon
-        } else {
+        let mut daemon = daemon;
+        daemon.watch_for_exit();
+        if !uses_synthetic {
             prepare_desk(&daemon, DESK_AT_START);
-            daemon.with_desk(user_home_dir())
-        };
+            daemon = daemon.with_desk(user_home_dir());
+        }
         #[cfg(windows)]
         if let Err(error) = daemon.observe_commands() {
             return refused(Box::new(daemon_error_outcome(
@@ -2725,6 +2757,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         ) {
             Ok(s) => s,
             Err(e) => {
+                daemon.finish_run();
                 if let Some(mut srv) = sense_socket_server {
                     srv.stop();
                 }
@@ -2755,9 +2788,16 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
-            ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
+            ouro_daemon::stop_if_told(|| {
+                daemon.finish_run();
+                drop(daemon.flush_snapshots_now());
+            });
             let _ = daemon.flush_snapshots_if_due();
+            daemon.seen_running();
         }
+        // It was asked to stop, so however long the rest takes, this isn't an interruption, and
+        // a next daemon needn't wait for it.
+        daemon.finish_run();
         if let Some(mut srv) = sense_socket_server {
             srv.stop();
         }
@@ -5027,7 +5067,7 @@ fn execute_for_bundle(
     let trust = parse_trust(p);
     let agent = daemon.bundle().agent.name.clone();
     if p.command == "status" && Startup::in_progress(daemon.bundle().root()) {
-        return Ok(starting_status(agent));
+        return Ok(starting_status(&daemon, agent));
     }
     let offline = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
@@ -5114,6 +5154,9 @@ fn execute_for_bundle(
                         }
                     );
                     let mut lines = vec![headline.clone()];
+                    if let Some(line) = interruption_line(&data) {
+                        lines.push(line);
+                    }
                     if live {
                         let build = doctor_build::report(Some(&data), None);
                         lines.push(format!(
@@ -6002,6 +6045,7 @@ fn execute_for_bundle(
                         public: flag(p, "public-url"),
                         number: flag(p, "number"),
                         voice: flag(p, "voice"),
+                        speech_model: flag(p, "speech-model"),
                     };
                     return Ok(sense_connect::voice(&daemon, given, &line));
                 }
@@ -6941,6 +6985,17 @@ pub fn run(args: &[String], stdin: &mut dyn Read) -> Output {
 /// Like [`run`], with the writer the `mcp-serve` and `acp-serve` commands speak their protocol
 /// on. A clean end of a served session prints nothing, so stdout carries only protocol bytes.
 pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output {
+    run_printing(args, stdin, stdout, |_| ())
+}
+
+/// Like [`run_with`], giving the answer to `print` before the command is counted, so a slow
+/// daemon doesn't hold the answer back.
+pub fn run_printing(
+    args: &[String],
+    stdin: &mut dyn Read,
+    stdout: Stdout,
+    print: impl FnOnce(&Output),
+) -> Output {
     ouro_core::build::set_commit(env!("OURO_BUILD_COMMIT"));
     ouro_daemon::installation::record(concat!(
         "\x1eouro-v2-build:",
@@ -6952,16 +7007,27 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
     let json_mode = args.iter().any(|a| a == "--json" || a == "--json=true");
     let parsed = match parse(args) {
         Ok(p) => p,
-        Err(mut u) => {
+        Err((mut u, command)) => {
             if let Some(answer) = no_roster::answer(args) {
+                print(&answer);
                 return answer;
             }
-            if let Some(who) = agent_for_follow_ups(&only_names_agent(args)) {
+            let mut refused = only_names_agent(args);
+            refused.command = command.into();
+            if let Some(who) = agent_for_follow_ups(&refused) {
                 u.fix = name_agent_in_commands(&u.fix, &who);
             }
-            return usage_output(u, json_mode);
+            let out = usage_output(u, json_mode);
+            print(&out);
+            // It never got as far as looking for its agent.
+            if about_default_agent(command, args) {
+                let _ = resolve_bundle_dir(&refused);
+            }
+            record_cli_use(&refused, out.exit);
+            return out;
         }
     };
+    let mut counted = true;
     let out = match execute(&parsed, stdin, stdout) {
         Ok(ExecResult::ProtocolDone) => Output {
             stdout: String::new(),
@@ -6985,14 +7051,11 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
             let text = name_agent_in_follow_ups(&parsed, &mut outcome, text);
             // Only the daemon that answered can count this use. A stale address
             // must not delay a startup report or receive a write.
-            if parsed.command == "status"
-                && !outcome
+            counted = parsed.command != "status"
+                || outcome
                     .data
                     .as_ref()
-                    .is_some_and(|d| d["daemon_addr"].is_string())
-            {
-                return render_outcome(&outcome, text, parsed.json);
-            }
+                    .is_some_and(|d| d["daemon_addr"].is_string());
             render_outcome(&outcome, text, parsed.json)
         }
         Err(mut u) => {
@@ -7002,8 +7065,26 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
             usage_output(u, parsed.json)
         }
     };
-    record_cli_use(&parsed, out.exit);
+    print(&out);
+    if counted {
+        record_cli_use(&parsed, out.exit);
+    }
     out
+}
+
+/// Whether a refused `command` that names no agent was about the default one: not when it takes
+/// no agent, nor when it tried to name one, as `--agnt ada` or `doctor --all` does.
+fn about_default_agent(command: &str, args: &[String]) -> bool {
+    let takes_agent = COMMANDS
+        .iter()
+        .find(|c| c.name == command)
+        .is_none_or(|c| c.name == "help" || c.flags.iter().any(|f| f.name == AGENT.name));
+    let tried_to_name = args.iter().filter_map(|a| a.strip_prefix("--")).any(|a| {
+        let flag = a.split_once('=').map_or(a, |(name, _)| name);
+        did_you_mean(flag, &["agent", "bundle"]).is_some()
+            || (command == "doctor" && matches!(flag, "all" | "tell"))
+    });
+    takes_agent && !tried_to_name
 }
 
 /// What is known of a command that didn't parse: the agent it names.
@@ -7160,7 +7241,9 @@ pub(crate) fn name_agent_in_commands(text: &str, who: &str) -> String {
 /// is the ledger's one writer, so with no daemon up the use goes uncounted and the CLI never
 /// writes the database itself.
 fn record_cli_use(p: &Parsed, exit: i32) {
-    if p.command == "help" || (p.command == "up" && has(p, "foreground") && exit == EXIT_ERROR) {
+    if (p.command == "help" && exit == EXIT_DONE)
+        || (p.command == "up" && has(p, "foreground") && exit == EXIT_ERROR)
+    {
         return;
     }
     if flag(p, "bundle").is_some() || flag(p, "agent").is_some() {

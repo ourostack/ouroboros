@@ -219,7 +219,8 @@ function tooLongToShare(error: NativeVaultTooLongError, agentName: string, item:
   if (!error.secret) return `${said} Shorten it in ${agentName}'s vault, then share it again.`
   const note = bytesThatFit(NOTES_LIMIT)
   // A new item, because `vault item set` replaces everything an item held. Its prompt takes one line a field.
-  const parts = `'parts/${item.replaceAll("'", "'\\''")}'`
+  const quoted = (text: string) => `'${text.replaceAll("'", "'\\''")}'`
+  const parts = quoted(`parts/${item}`)
   const fields = Array.from({ length: Math.ceil(error.bytes / error.fits) }, (_, index) => `--secret-field password${index === 0 ? "" : `-part-${index + 1}`}`)
   return [
     said,
@@ -227,7 +228,7 @@ function tooLongToShare(error: NativeVaultTooLongError, agentName: string, item:
     ...(error.oneLine ? [
       `Or give it to people in ${fields.length} parts, in an item of its own; the first command asks for each part:`,
       `ouro vault item set --agent ${agentName} --item ${parts} ${fields.join(" ")}`,
-      `ouro vault share --agent ${agentName} --item ${parts}`,
+      `ouro vault share --agent ${agentName} --item ${parts} --why ${quoted(`Shared in parts because ${item} is too long for Bitwarden`)}`,
     ] : []),
     ...(error.bytes <= note ? [`Or a person can paste it into a secure note in Bitwarden, which holds up to ${note} bytes.`] : []),
   ].join("\n")

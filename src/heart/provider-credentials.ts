@@ -282,8 +282,19 @@ export function isProviderCredentialPoolNotLoaded(result: ProviderCredentialPool
     && result.error === PROVIDER_CREDENTIAL_POOL_NOT_LOADED_ERROR
 }
 
-function cacheResult(agentName: string, result: ProviderCredentialPoolReadResult): ProviderCredentialPoolReadResult {
-  cachedPools.set(agentName, result)
+function cacheResult(
+  agentName: string,
+  result: ProviderCredentialPoolReadResult,
+  invalidatedProviders?: readonly AgentProvider[],
+): ProviderCredentialPoolReadResult {
+  const cached = cachedPools.get(agentName)
+  if (!result.ok && invalidatedProviders && cached?.ok) {
+    const providers = { ...cached.pool.providers }
+    for (const provider of invalidatedProviders) delete providers[provider]
+    cachedPools.set(agentName, { ...cached, pool: { ...cached.pool, providers } })
+  } else {
+    cachedPools.set(agentName, result)
+  }
   return result
 }
 
@@ -354,12 +365,14 @@ export async function refreshProviderCredentialPool(
         error: `requested provider credentials missing from ${providerCredentialsVaultPath(agentName)}: ${missingRequestedProviders.join(", ")}`,
       }
       if (options.preserveCachedOnFailure && cached?.ok) return cached
-      return options.skipCache ? result : cacheResult(agentName, result)
+      return options.skipCache ? result : cacheResult(agentName, result, providersToRead)
     }
+    const cached = cachedPools.get(agentName)
+    const existing = !options.skipCache && requiresAllSelectedProviders && cached?.ok ? cached.pool : undefined
     const pool: ProviderCredentialPool = {
       schemaVersion: 1,
-      updatedAt,
-      providers,
+      updatedAt: existing && existing.updatedAt > updatedAt ? existing.updatedAt : updatedAt,
+      providers: { ...existing?.providers, ...providers },
     }
     emitNervesEvent({
       component: "config/identity",
@@ -394,7 +407,7 @@ export async function refreshProviderCredentialPool(
       meta: { agentName, reason: result.reason, poolPath: result.poolPath },
     })
     if (options.preserveCachedOnFailure && cached?.ok) return cached
-    return options.skipCache ? result : cacheResult(agentName, result)
+    return options.skipCache ? result : cacheResult(agentName, result, requiresAllSelectedProviders ? providersToRead : undefined)
   }
 }
 

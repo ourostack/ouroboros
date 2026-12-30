@@ -8,6 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::error::Error;
 use std::fs::File;
@@ -188,7 +189,17 @@ impl Part {
 pub(super) struct Book {
     db: Connection,
     // The SDK serializes requests. A replacement process must not race its predecessor.
-    _owner: Option<File>,
+    _owner: Option<Owner>,
+}
+
+/// The lock that makes one process the book's owner, freed when dropped. Closing the file isn't
+/// enough: a program being started holds a copy until it runs.
+struct Owner(File);
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -208,6 +219,7 @@ impl Book {
                 .truncate(false)
                 .open(dir.join("deliveries.lock"))?;
             owner.try_lock()?;
+            let owner = Owner(owner);
             (Connection::open(dir.join("deliveries.db"))?, Some(owner))
         } else {
             (Connection::open_in_memory()?, None)
@@ -297,6 +309,7 @@ impl Book {
             plan,
             reply_to: None,
             receipt: None,
+            in_doubt: Cell::new(false),
         };
         if let Some(saved) = receipt {
             if saved.proof != delivery.validate(&saved.receipt)? {
@@ -317,6 +330,8 @@ pub(super) struct Delivery<'a> {
     plan: Option<String>,
     pub reply_to: Option<ReplyTarget>,
     pub receipt: Option<DeliveryReceipt>,
+    /// Accepted, but not known to have arrived.
+    pub in_doubt: Cell<bool>,
 }
 
 impl Delivery<'_> {
@@ -345,7 +360,8 @@ impl Delivery<'_> {
                 || !distinct.insert(guid.clone())
                 || since == 0
                 || until < since
-                || receipt.delivered_at < since
+                || (receipt.delivered_at < since
+                    && receipt.delivered_at != ouro_sense_sdk::DELIVERY_UNCONFIRMED)
             {
                 return Err(invalid());
             }
@@ -540,7 +556,10 @@ impl Delivery<'_> {
         Ok(())
     }
 
-    pub fn finish(&self, receipt: DeliveryReceipt) -> Result<DeliveryReceipt, RpcError> {
+    pub fn finish(&self, mut receipt: DeliveryReceipt) -> Result<DeliveryReceipt, RpcError> {
+        if self.in_doubt.get() {
+            receipt.delivered_at = ouro_sense_sdk::DELIVERY_UNCONFIRMED;
+        }
         let saved = SavedReceipt {
             proof: self.validate(&receipt)?,
             receipt,
@@ -556,5 +575,21 @@ impl Delivery<'_> {
             return Err(uncertain("could not save the final receipt"));
         }
         Ok(saved.receipt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Book;
+
+    #[test]
+    fn a_dropped_book_opens_again_while_a_starting_program_still_has_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = Book::open(Some(dir.path())).unwrap();
+        assert!(Book::open(Some(dir.path())).is_err(), "it has one owner");
+        let copy = book._owner.as_ref().unwrap().0.try_clone().unwrap();
+        drop(book);
+        assert!(Book::open(Some(dir.path())).is_ok());
+        drop(copy);
     }
 }

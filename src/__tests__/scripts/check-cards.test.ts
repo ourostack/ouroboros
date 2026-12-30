@@ -1,5 +1,8 @@
 import * as path from "path"
 import { spawnSync } from "child_process"
+import { mkdtempSync, rmSync } from "fs"
+import { tmpdir } from "os"
+import { pathToFileURL } from "url"
 import { describe, expect, it } from "vitest"
 
 const root = path.resolve(__dirname, "../../..")
@@ -25,6 +28,29 @@ describe("npm run check:cards", () => {
     expect(ran.status).toBe(0)
     // Hundreds, so a loader that lost a whole kind of door would show.
     expect(Number(/^(\d+) cards checked, 0 to fix$/m.exec(ran.stdout)?.[1])).toBeGreaterThan(400)
+  }, 120_000)
+
+  it("finds an engine tool's card filed under a name that isn't its tool's", () => {
+    // No tool's name, a tool whose card is in a list as speak's is, a tool whose definition carries its card, and a generated tool.
+    const code = `
+      const { cardedDoors, loadTypeScript, weakCards } = require(${JSON.stringify(script)})
+      const root = ${JSON.stringify(root)}
+      loadTypeScript(root)
+      const speak = require(root + "/src/repertoire/tools-flow.ts").toolCards.find((card) => card.id === "tool:speak")
+      const misnamed = async (name) => { speak.id = "tool:" + name; return weakCards(root, cardedDoors(root)) }
+      ;(async () => { console.log("\\n" + JSON.stringify([await misnamed("lighthouse"), await misnamed("settle"), await misnamed("shell"), await misnamed("mailbox_send")])) })()`
+    const home = mkdtempSync(path.join(tmpdir(), "check-cards-test-"))
+    const guard = pathToFileURL(path.join(root, "scripts/ouro-census/guard.mjs")).href
+    const ran = spawnSync(process.execPath, ["--import", guard, "-e", code], { encoding: "utf8", env: { ...process.env, HOME: home } })
+    rmSync(home, { recursive: true, force: true })
+    expect(ran.status, ran.stderr).toBe(0)
+    const file = "src/repertoire/tools-flow.ts"
+    expect(JSON.parse(ran.stdout.trim().split("\n").at(-1)!)).toEqual([
+      [`${file} tool:lighthouse: id: no tool is named lighthouse`],
+      [`${file} tool:settle: id: settle has another card too`],
+      [`${file} tool:shell: id: shell has another card too`],
+      [`${file} tool:mailbox_send: id: mailbox_send has another card too`],
+    ])
   }, 120_000)
 
   it("names the card and what is wrong with its text, and leaves the effect to CI", () => {

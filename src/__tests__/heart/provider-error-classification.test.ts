@@ -261,6 +261,7 @@ describe("classifyHttpError (shared)", () => {
   it("maps 429 to rate-limit by default", async () => {
     const { classifyHttpError } = await import("../../heart/providers/error-classification")
     expect(classifyHttpError(makeHttpError("Too many", 429))).toBe("rate-limit")
+    expect(classifyHttpError(makeHttpError("You have no quota", 402))).toBe("usage-limit")
   })
 
   it("maps 5xx to server-error", async () => {

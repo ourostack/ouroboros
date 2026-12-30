@@ -262,8 +262,13 @@ pub(crate) enum Found {
     Reply(String),
     /// A call that waits for a person's approval.
     Approval(Box<ApprovalCheckpoint>),
-    /// Steps from `start` on. `ask` is the message that has the agent go on from them.
-    Steps { start: usize, ask: String },
+    /// Steps from `start` on. `ask` is the message that has the agent go on from them. `added` is
+    /// where the results of the calls it was cut off in now are, which nothing has saved yet.
+    Steps {
+        start: usize,
+        ask: String,
+        added: Option<usize>,
+    },
 }
 
 /// What turn `key` was handed that the host still leaves to it, as it read it.
@@ -296,6 +301,7 @@ pub(crate) fn find(
     let Some((start, latest, mut end)) = found else {
         return Ok(Found::Nothing);
     };
+    let mut added = None;
     let last = history[..end].iter().rposition(|m| !m.proactive_outbound);
     if let Some(at) = last.filter(|at| *at > latest && history[*at].has_tool_use()) {
         let calls = history[at].tool_uses();
@@ -332,6 +338,7 @@ pub(crate) fn find(
             });
         }
         history.insert(at + 1, Message::user(results));
+        added = Some(at + 1);
         end += 1;
     }
     if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
@@ -363,7 +370,7 @@ pub(crate) fn find(
     if history[end..].iter().any(|m| m.role == Role::User) {
         ask = format!("{ask}\n\nThe message you were answering:\n{}", req.message);
     }
-    Ok(Found::Steps { start, ask })
+    Ok(Found::Steps { start, ask, added })
 }
 
 #[cfg(test)]
@@ -652,7 +659,7 @@ mod tests {
         ];
         assert!(matches!(
             found(&store, &mut history),
-            Found::Steps { start: 1, ask } if ask.ends_with("The message you were answering:\nbook it")
+            Found::Steps { start: 1, ask, .. } if ask.ends_with("The message you were answering:\nbook it")
         ));
         assert_eq!(history[3].content.len(), 1, "its call is answered in place");
         assert_eq!(history.len(), 6);

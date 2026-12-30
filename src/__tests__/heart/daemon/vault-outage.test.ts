@@ -14,7 +14,7 @@ const unreachable: ConfigCheckResult = { ok: false, error: "vault request to /id
 const rejected: ConfigCheckResult = {
   ok: false,
   error: "wrong master password",
-  issue: { summary: "slugger: vault rejected the credentials", actions: [{ actor: "human-required", command: "ouro vault unlock --agent slugger" }] } as never,
+  issue: { summary: "slugger: vault rejected the credentials", detail: "private path", actions: [{ actor: "human-required", command: "ouro vault unlock --agent slugger" }] } as never,
 }
 
 function harness(check: (agent: string) => Promise<ConfigCheckResult>) {
@@ -55,6 +55,13 @@ async function boot(agents: string[], deps: ReturnType<typeof harness>["deps"]) 
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
 describe("daemon startup during a vault outage", () => {
+  it("leaves a refused key's words out of what an agent on its backup reports", async () => {
+    const backup = { provider: "minimax", model: "MiniMax-M3" } as never
+    const { deps, onBackup } = harness(async () => ({ ...rejected, error: "Incorrect API key provided: sk-abc", fix: "sign in again", providerFailure: true, mayQuoteKey: true, backup }))
+    await boot(["slugger"], deps)
+    expect(onBackup).toHaveBeenCalledWith("slugger", rejected.issue!.summary, "sign in again", backup)
+  })
+
   it("starts a running, degraded daemon instead of exiting when the vault is unreachable", async () => {
     const { deps, onDegraded, timers } = harness(async () => unreachable)
     const { started, startDaemon, exit } = await boot(["slugger"], deps)
@@ -79,6 +86,7 @@ describe("daemon startup during a vault outage", () => {
     const failures = await prepareProviderRuntimeTolerantOfVaultOutage(["a", "b"], deps)
     expect(failures).toHaveLength(1)
     expect(failures[0]!.summary).toContain("rejected")
+    expect(createProviderReadinessPreparationFailure(failures).message).not.toContain("private path")
   })
 
   it("reports a generic failure when a rejection carries no repair issue", async () => {

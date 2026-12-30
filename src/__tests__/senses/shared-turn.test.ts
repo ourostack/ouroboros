@@ -1163,9 +1163,9 @@ describe("runSenseTurn", () => {
     expect(result.response).not.toContain("Discarded intermediate prose.")
   })
 
-  it("names the step limit when an errored turn ran out of steps, and keeps the private channel silent", async () => {
+  it("names the stuck turn when an errored turn ran out of steps, and keeps the private channel silent", async () => {
     const { erroredTurnReply, runSenseTurn } = await import("../../senses/shared-turn")
-    expect(erroredTurnReply("provider iteration limit exhausted at response 8 before tool execution")).toMatch(/hit my step limit.*pick up from where I stopped/u)
+    expect(erroredTurnReply("provider iteration limit exhausted at response 8 before tool execution")).toMatch(/got stuck.*pick up from where I stopped/u)
     expect(erroredTurnReply("provider iteration limit exhausted at response 8 before tool execution")).not.toMatch(/ask something narrower/u)
     expect(erroredTurnReply("socket hang up")).toMatch(/something went wrong/u)
     for (const channel of ["telegram", "inner"] as const) {
@@ -1826,6 +1826,21 @@ describe("runSenseTurn", () => {
       channel: "a2a",
       tenantId: "remote-tenant",
     })
+  })
+
+  it("runs the turn with the person the sense settled on, looking nobody up", async () => {
+    const caps = { ...makeMcpCapabilities(), channel: "voice" } as ChannelCapabilities
+    mockGetChannelCapabilities.mockReturnValueOnce(caps)
+    const person = { ...makeFriend(), id: "voice-caller-CA1", trustLevel: "stranger" } as ReturnType<typeof makeFriend>
+    const { FriendResolver } = await import("@ouro.bot/friends")
+    vi.mocked(FriendResolver).mockClear()
+    const { runSenseTurn } = await import("../../senses/shared-turn")
+    await runSenseTurn({
+      agentName: "test-agent", channel: "voice", sessionKey: "call", friendId: person.id, person, userMessage: "hello",
+    })
+    expect(FriendResolver).not.toHaveBeenCalled()
+    const input = mockHandleInboundTurn.mock.calls.at(-1)![0]
+    await expect(input.friendResolver.resolve()).resolves.toEqual({ friend: person, channel: caps })
   })
 
   it("uses explicit A2A identity without a tenant id", async () => {

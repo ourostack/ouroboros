@@ -63,6 +63,7 @@ export function classifyHttpError(
   if (overrides?.isAuthFailure?.(error) || status === 401 || status === 403) {
     return "auth-failure"
   }
+  if (status === 402) return "usage-limit"
   if (status === 429) {
     if (overrides?.isUsageLimit?.(error)) return "usage-limit"
     return "rate-limit"

@@ -1,5 +1,5 @@
 import type * as net from "node:net"
-import { FriendResolver } from "@ouro.bot/friends"
+import { FileFriendStore } from "@ouro.bot/friends"
 import { WebSocket } from "ws"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { voiceTestOptions, waitForVoice } from "./voice-waits"
@@ -63,7 +63,7 @@ describe("authenticated Media Stream starts", voiceTestOptions, () => {
     await waitForVoice(() => expect(mediaStarts(events)).toHaveLength(1))
 
     const { sessionKey } = mediaStarts(events)[0]!
-    expect(sessionKey).toMatch(/^twilio-phone-[0-9a-f-]{36}-via-15557654321$/)
+    expect(sessionKey).toBe("twilio-phone-voice-caller-CAreal-via-15557654321")
     expect(sessionKey).not.toContain("evil")
     const turn = f.runSenseTurn.mock.calls.map(([request]) => request as { userMessage?: string })
     expect(turn.every((request) => !request.userMessage?.includes("9990000"))).toBe(true)
@@ -180,10 +180,10 @@ describe("authenticated Media Stream starts", voiceTestOptions, () => {
   it("refuses a second stream for the same CallSid that arrives while the first is still resolving its friend", async () => {
     let release!: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
-    const realResolve = FriendResolver.prototype.resolve
-    vi.spyOn(FriendResolver.prototype, "resolve").mockImplementation(async function (this: FriendResolver) {
+    const realFind = FileFriendStore.prototype.findByExternalId
+    vi.spyOn(FileFriendStore.prototype, "findByExternalId").mockImplementation(async function (this: FileFriendStore, ...args) {
       await gate
-      return realResolve.call(this)
+      return realFind.apply(this, args)
     })
     const f = await fixture()
     const events = vi.spyOn(nerves, "emitNervesEvent")

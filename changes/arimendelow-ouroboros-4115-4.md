@@ -1,0 +1,1 @@
+When a chat gets too long, the long output of old commands and file reads leaves first, and people's words stay. Where an output was, the agent sees a line saying it left and how to get it back. Before, the oldest messages went first, so a request from the morning could be gone while a file listing from the afternoon stayed.

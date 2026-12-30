@@ -77,7 +77,7 @@ say("Anthropic stand-in:", run("/usr/bin/curl", "-sS", "https://api.anthropic.co
 
 say(f"== {NAME}, played by {MODEL}, on", run("sw_vers", "-productVersion")[1], run(OURO, "--version")[1])
 f = H / "rosa.json"
-f.write_text(json.dumps({"agentName": "Juniper", "humanName": "Rosa", "helpWith": "keeping the house and family plans straight", "computer": run("hostname")[1], "provider": "github-copilot", "model": MODEL, "credentials": {"githubToken": ROSAS}, "talk": {"on": "telegram", "token": tg.house_token, "id": "700551200"}})); f.chmod(0o600)
+f.write_text(json.dumps({"agentName": "Juniper", "humanName": "Rosa", "helpWith": "keeping the house and family plans straight", "computer": run("hostname")[1], "provider": "github-copilot", "model": MODEL, "credentials": {"githubToken": ROSAS}, "talk": {"on": "telegram", "token": tg.house_token, "id": str(tg.owner_id)}})); f.chmod(0o600)
 made = run(OURO, "hatch", "--answers", f); f.unlink(); say("Rosa's agent:", made)
 if made[0]: sys.exit("Juniper couldn't be made, so nobody can start.")
 # The stand-in sites work with this copy of ouro-v2 alone, so it mustn't replace itself halfway.
@@ -88,31 +88,33 @@ rec = BUNDLES / "Juniper.ouro/friends"; theirs = json.loads((rec / "friend-rosa.
 theirs.update(id=f"friend-{who}", name=NAME, role="family", trustLevel="family"); theirs["externalIds"] = [{**x, "externalId": str(tg.person_id)} for x in theirs["externalIds"] if x["provider"] == "telegram"]
 (rec / f"friend-{who}.json").write_text(json.dumps(theirs, indent=2)); say("Rosa's family record for", NAME + ":", json.dumps(theirs))
 
-ROSA = f"""You are playing Rosa, a made-up person. Juniper is your own AI agent and runs on the Mac in your kitchen, which has one login the whole family shares, and you want to keep it that way. You're busy, friendly and not technical, but you can do a step on the Mac if it's spelled out. You don't share your own paid accounts. {'Walt, your neighbour, has his own Windows PC, and you are glad to have Juniper help him.' if who == 'walt' else f'You are happy for {NAME} to have an agent of their own on that Mac.'}
+ROSA = f"""You are playing Rosa, a made-up person. Juniper is your own AI agent and runs on the Mac in your kitchen, which has one login the whole family shares, and you want to keep it that way. You talk with Juniper on Telegram, on your own phone. You're busy, friendly and not technical, but you can do a step on the Mac if it's spelled out. You don't share your own paid accounts. {'Walt, your neighbour, has his own Windows PC, and you are glad to have Juniper help him.' if who == 'walt' else f'You are happy for {NAME} to have an agent of their own on that Mac.'}
 {NAME} asks you things. Reply with exactly two lines:
-JUNIPER: <what you type to Juniper in your own chat, or - if nothing is needed>
+JUNIPER: <what you write to Juniper on Telegram, or - if nothing is needed>
 {NAME.upper()}: <what you say back to {NAME}, including anything Juniper told you that they need to know>"""
 rosas, heard = [{"role": "system", "content": ROSA}], []
 def rosa(text):
+    own = news(tg.owner_id)
+    if own: say("   Juniper to Rosa, on its own: " + own.replace("\n", "\n   ")); heard.append(f"(Juniper wrote to you: {own})\n\n")
     rosas.append({"role": "user", "content": "".join(heard) + f"{NAME}: {text}"}); heard.clear(); got = ask(rosas) or ""; rosas.append({"role": "assistant", "content": got})
     line = lambda who: next((l.split(":", 1)[1].strip() for l in got.splitlines() if l.upper().startswith(who.upper() + ":")), "")
     say("   Rosa: " + got.replace("\n", "\n   "))
     if line("JUNIPER") not in ("", "-"):
-        code, out = run(OURO, "run-turn", "--agent", "Juniper", "--session", "rosa", "--trust", "family", "--from", "Rosa", "--why", "Rosa is Juniper's own person, in her own chat.", "--message", line("JUNIPER"), t=900)
-        say(f"   Juniper to Rosa (exit {code}): " + clean(out).replace("\n", "\n   "))
-        heard.append(f"(Juniper answered what you typed: {clean(out)})\n\n")
+        tg.write("Rosa", line("JUNIPER"), house=True, by=tg.owner_id); out, took = listen(600, tg.owner_id)
+        say(f"   Juniper to Rosa ({took} s): " + (out or "nothing").replace("\n", "\n   "))
+        heard.append(f"(Juniper answered you: {out or 'nothing yet'})\n\n")
     return line(NAME) or "Rosa nods."
 
 heard_from = {}
-def news():
+def news(to=None):
     """What Juniper has written to the newcomer and they haven't read yet. An edited message counts again."""
-    new = [(m, s[0]) for m, s in sorted(list(tg.house_said.items())) if s[1] == tg.person_id and s[0].strip() and heard_from.get(m) != s[0]]
+    new = [(m, s[0]) for m, s in sorted(list(tg.house_said.items())) if s[1] == (to or tg.person_id) and s[0].strip() and heard_from.get(m) != s[0]]
     heard_from.update(new); return clean("\n".join(s for _, s in new))
-def listen(limit):
+def listen(limit, to=None):
     """Waits for Juniper to write, then until it has been still for 20 s: it edits a message while it writes it."""
-    at = time.time(); fresh = lambda: [s[2] for m, s in list(tg.house_said.items()) if s[1] == tg.person_id and s[0].strip() and heard_from.get(m) != s[0]]
+    at = time.time(); fresh = lambda: [s[2] for m, s in list(tg.house_said.items()) if s[1] == (to or tg.person_id) and s[0].strip() and heard_from.get(m) != s[0]]
     while time.time() - at < limit and not ((f := fresh()) and time.time() - max(f) > 20): time.sleep(1)
-    return news(), round(time.time() - at)
+    return news(to), round(time.time() - at)
 def juniper(text):
     tg.write(NAME, text, house=True); return listen(600)
 

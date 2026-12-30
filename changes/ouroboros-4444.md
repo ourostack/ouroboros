@@ -1,0 +1,1 @@
+`ouro-v2 ax usage` now counts a command refused for a wrong word or flag, such as `ouro-v2 obligations --all`, as an error for that command. Before, it left no trace. A word that isn't a command counts as `unknown-command`, and what was typed isn't kept. `ouro-v2` also prints its answer before it counts a command, so a slow daemon no longer holds the answer back.

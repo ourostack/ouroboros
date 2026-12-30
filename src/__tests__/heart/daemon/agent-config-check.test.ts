@@ -617,7 +617,7 @@ describe("checkAgentConfigWithProviderHealth", () => {
     expect(result.error).toContain("outward provider anthropic")
     expect(result.error).toContain("quota exceeded")
     expect(result.fix).toBe(
-      "This usually means anthropic hit a usage limit. Restore quota, then run 'ouro up' again. Or run 'ouro use --agent myagent --lane outward --provider <provider> --model <model>' to choose another provider/model for this lane.",
+      "anthropic is out of credit or over its usage limit. Add credit or wait for the limit to reset, then run 'ouro up' again. Or run 'ouro use --agent myagent --lane outward --provider <provider> --model <model>' to choose another provider/model for this lane.",
     )
   })
 

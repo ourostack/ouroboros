@@ -4270,7 +4270,7 @@ async function executeVaultShare(
         : `${where} already has the same values; nothing was written`,
     `from: vault:${command.agent}:${command.item}`,
     ...(shared.website ? [`website: ${shared.website}`] : []),
-    ...(shared.username && !shared.website ? [`no website, so no password manager will offer it. If people sign in with it, add one: ouro vault share --agent ${command.agent} --item ${command.item} --website <url>`] : []),
+    ...(shared.username && !shared.website ? [`no website, so no password manager will offer it. If people sign in with it, add one: ouro vault share --agent ${command.agent} --item ${command.item} --website <url> --why "<who asked you, and what they said>"`] : []),
     ...(shared.kept ? [`kept the copy's own ${shared.kept.join(" and ")}, not the one given: a person may have chosen it, so ask them before it changes`] : []),
     ...(shared.outcome === "unchanged" ? [] : ["read back from Bitwarden: the values match"]),
     "secret values were not printed",
@@ -6972,7 +6972,7 @@ async function executeConnect(
     throw noSuchAgent(command.agent, await listCliAgents(deps))
   }
   if (runsOnV2(command.agent, deps)) return (await import("./connect-v2")).connectOnV2(command, deps)
-  const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : command.mayWrite !== undefined ? "--may-write" : command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.target === "a2a" ? undefined : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
+  const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : command.mayWrite !== undefined ? "--may-write" : command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.speechModel !== undefined ? "--speech-model" : command.target === "a2a" ? undefined : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
   if (onlyV2) {
     throw Object.assign(new Error(`${onlyV2} works only for agents that run on ouro-v2, and ${command.agent} runs on v1. Without it, run: ouro connect ${command.target} --agent ${shellArg(command.agent)}`), { code: "usage" })
   }
@@ -7270,6 +7270,13 @@ async function executeProviderCheck(
     // A script reads the exit code, not the sentence.
     if (!pingResult.ok) deps.setExitCode?.(1)
     const attempts = pingAttemptCount(pingResult)
+    const backup = !pingResult.ok && config.providerFallback?.length
+      ? await (await import("./agent-config-check")).findProviderLaneBackup(
+        command.agent, config, command.lane, pingResult,
+        (provider, record, options) => pingProvider(provider, credentialPingConfig(record), options),
+        { attemptPolicy: { baseDelayMs: 0 }, sleep: deps.sleep },
+      )
+      : undefined
     recordProviderLaneReadiness({
       agentRoot,
       agentName: command.agent,
@@ -7281,6 +7288,7 @@ async function executeProviderCheck(
       checkedAt: new Date().toISOString(),
       ...(pingResult.ok ? {} : { error: pingResult.message }),
       ...(attempts === undefined ? {} : { attempts }),
+      ...(backup ? { backup } : {}),
     })
     const message = `${command.agent} ${command.lane} ${binding.provider} / ${binding.model}: ${status}`
     emitNervesEvent({

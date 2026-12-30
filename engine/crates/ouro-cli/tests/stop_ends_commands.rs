@@ -35,23 +35,414 @@ impl Drop for Daemon {
     }
 }
 
-fn start(root: &Path) -> (Daemon, ControlClient) {
-    let daemon = Daemon(
+fn spawn(root: &Path) -> Daemon {
+    Daemon(
         Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
             .args(["up", "--foreground", "--bundle"])
             .arg(root)
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env_remove("OURO_AGENT_HOME")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),
-    );
+    )
+}
+
+fn start(root: &Path) -> (Daemon, ControlClient) {
+    let mut daemon = spawn(root);
     let client = wait_for("the daemon answers", || {
+        assert!(daemon.0.try_wait().unwrap().is_none(), "failed to start");
         let desc = read_descriptor(root).filter(|d| d.pid == daemon.0.id())?;
         let client = ControlClient::from_descriptor(&desc);
         client.health().is_ok().then_some(client)
     });
     (daemon, client)
+}
+
+#[test]
+#[ignore = "started by a_fatal_panic_records_only_safe_daemon_interruption_evidence"]
+fn panicking_process() {
+    use ouro_core::{Clock, SystemClock};
+    use ouro_daemon::{ControlConfig, ControlServer, SyntheticModel};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ShutdownClock(std::thread::ThreadId, AtomicBool);
+    impl Clock for ShutdownClock {
+        fn now_ms(&self) -> u64 {
+            if self.1.load(Ordering::SeqCst) && std::thread::current().id() == self.0 {
+                panic!("private shutdown text");
+            }
+            SystemClock.now_ms()
+        }
+    }
+
+    let root = std::env::current_dir().unwrap().join("companion.ouro");
+    let phase = std::fs::read_to_string(root.join("phase")).unwrap();
+    let clock = Arc::new(ShutdownClock(
+        std::thread::current().id(),
+        AtomicBool::new(false),
+    ));
+    ouro_core::panics::end_process_on_panic();
+    let _startup = ouro_daemon::control_api::Startup::begin(&root).unwrap();
+    let mut daemon = ouro_daemon::Daemon::open(&root)
+        .unwrap()
+        .with_clock(clock.clone());
+    daemon.watch_for_exit();
+    if phase == "startup" {
+        panic!("private startup text");
+    }
+    let mut server = ControlServer::start(
+        Arc::new(daemon),
+        Arc::new(SyntheticModel),
+        None,
+        ControlConfig::default(),
+    )
+    .unwrap();
+    let _ = ouro_core::panics::catch(|| panic!("caught turn"));
+    if root.join("state/daemon-panic.json").exists() {
+        std::process::exit(1);
+    }
+    if phase == "shutdown" {
+        clock.1.store(true, Ordering::SeqCst);
+        server.shutdown();
+        std::process::exit(1);
+    }
+    if phase == "final cleanup" {
+        server.shutdown();
+        panic!("private cleanup text");
+    }
+    std::thread::Builder::new()
+        .name("private thread".into())
+        .spawn(|| panic!("private fatal text"))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn a_fatal_panic_records_only_safe_daemon_interruption_evidence() {
+    for phase in ["startup", "serving", "shutdown", "final cleanup"] {
+        panic_and_recover(phase);
+    }
+}
+
+fn panic_and_recover(phase: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    std::fs::write(root.join("phase"), phase).unwrap();
+    let mut child = Daemon(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--nocapture",
+                "--exact",
+                "stop_ends_commands::panicking_process",
+            ])
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .env_remove("OURO_AGENT_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let exit = wait_for("fatal panic aborts", || child.0.try_wait().unwrap());
+    assert!(!exit.success());
+    #[cfg(unix)]
+    assert_eq!(exit.signal(), Some(6));
+    let log = std::io::read_to_string(child.0.stderr.take().unwrap()).unwrap();
+    assert!(
+        log.contains("panicked at") && log.contains("private"),
+        "{phase}: {log}"
+    );
+    let record = std::fs::read_to_string(root.join("state/daemon-panic.json")).unwrap();
+    assert!(!record.contains("private") && !record.contains(&*root.to_string_lossy()));
+    let (_, text) = crate::cli::status_process(&root, true);
+    let down =
+        &serde_json::from_str::<serde_json::Value>(&text).unwrap()["data"]["last_interruption"];
+    assert_eq!(down["reason"], "panic");
+    let place = down["panic_at"].as_str().unwrap();
+    assert!(place.contains("stop_ends_commands.rs:"), "{place}");
+    assert!(down["summary"].as_str().unwrap().contains(place));
+    let stopped = down["stopped_at_ms"].as_u64().unwrap();
+    assert!(down["downtime_ms"].is_null());
+    let (mut next, client) = start(&root);
+    let back = &client.status().unwrap()["last_interruption"];
+    assert_eq!(back["stopped_at_ms"], stopped);
+    assert_eq!(
+        back["downtime_ms"],
+        back["restarted_at_ms"].as_u64().unwrap() - stopped
+    );
+    let summary = back["summary"].as_str().unwrap();
+    assert!(summary.contains("down for at most "), "{summary}");
+    let (_, text) = crate::cli::status_process(&root, false);
+    assert!(text.contains(summary) && !text.contains("private"));
+    eprintln!("{phase}: {}", back["summary"]);
+    client.shutdown().unwrap();
+    assert!(wait_for("recovered daemon exits", || next.0.try_wait().unwrap()).success());
+    let store = ouro_arc::ArcStore::open_for_status(&ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .unwrap();
+    let tasks = store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].prompt, back["summary"]);
+
+    if phase == "serving" {
+        let (mut later, client) = start(&root);
+        assert_eq!(client.status().unwrap()["last_interruption"], *back);
+        assert_eq!(store.list_scheduled_tasks().unwrap().len(), 1);
+        later.0.kill().unwrap();
+        assert!(!wait_for("later kill exits", || later.0.try_wait().unwrap()).success());
+        // Hold the next start between claiming the bundle and publishing its descriptor.
+        let _startup = ouro_daemon::control_api::Startup::begin(&root).unwrap();
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(root.join("state/daemon-running.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        let (_, text) = crate::cli::status_process(&root, true);
+        let starting = &serde_json::from_str::<serde_json::Value>(&text).unwrap()["data"];
+        assert_eq!(starting["status"], "starting");
+        let latest = &starting["last_interruption"];
+        assert!(
+            latest["summary"]
+                .as_str()
+                .unwrap()
+                .contains("no reason recorded")
+        );
+        assert!(latest["reason"].is_null() && latest["downtime_ms"].is_null());
+    }
+}
+
+#[test]
+fn a_daemon_interruption_reaches_the_agent_once_even_after_reading_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let status = || {
+        let (code, text) = crate::cli::status_process(&root, true);
+        assert_eq!(code, 0, "{text}");
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["data"].clone()
+    };
+    let (mut first, _) = start(&root);
+    assert!(status().get("last_interruption").is_none());
+    let served = read_descriptor(&root).unwrap().started_at_ms;
+    wait_for("the running daemon notes that it is", || {
+        let noted = std::fs::metadata(root.join("state/daemon-running.lock"))
+            .and_then(|m| m.modified())
+            .unwrap();
+        let noted = noted.duration_since(std::time::UNIX_EPOCH).unwrap();
+        (noted.as_millis() as u64 >= served).then_some(())
+    });
+    first.0.kill().unwrap();
+    assert!(!wait_for("killed daemon exits", || first.0.try_wait().unwrap()).success());
+
+    let down = status();
+    assert_eq!(down["daemon_running"], false);
+    let last = &down["last_interruption"];
+    assert_eq!(status()["last_interruption"], *last);
+    // A kill leaves no note, only when the daemon was last seen running.
+    let started = last["started_at_ms"].as_u64().unwrap();
+    assert!(last["last_seen_at_ms"].as_u64().unwrap() >= started);
+    let seen = started + 1;
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("state/daemon-running.lock"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(seen))
+        .unwrap();
+    let down = status();
+    let last = &down["last_interruption"];
+    assert_eq!(last["last_seen_at_ms"], seen);
+    for key in ["stopped_at_ms", "restarted_at_ms", "downtime_ms", "reason"] {
+        assert_eq!(last.get(key), Some(&serde_json::Value::Null));
+    }
+    let (_, text) = crate::cli::status_process(&root, false);
+    assert!(
+        text.contains("no reason recorded") && text.contains("last seen running at"),
+        "{text}"
+    );
+
+    // A failed descriptor write must not announce a recovery or end the downtime.
+    let blocked = root.join("state/daemon.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let mut failed = spawn(&root);
+    assert!(!wait_for("refused startup exits", || failed.0.try_wait().unwrap()).success());
+    assert_eq!(status()["last_interruption"], *last);
+    std::fs::rename(blocked, root.join("blocked")).unwrap();
+
+    let (mut next, client) = start(&root);
+    let recovered = status()["last_interruption"].clone();
+    assert_eq!(recovered["started_at_ms"], last["started_at_ms"]);
+    assert_eq!(
+        recovered["restarted_at_ms"],
+        read_descriptor(&root).unwrap().started_at_ms
+    );
+    assert_eq!(recovered["last_seen_at_ms"], seen);
+    assert_eq!(
+        recovered["downtime_ms"],
+        recovered["restarted_at_ms"].as_u64().unwrap() - seen
+    );
+    assert!(
+        recovered["summary"]
+            .as_str()
+            .unwrap()
+            .contains("down for at most ")
+    );
+    assert_eq!(client.status().unwrap()["last_interruption"], recovered);
+    let store = ouro_arc::ArcStore::open_for_status(&ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .unwrap();
+    let tasks = store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert!(task.one_shot && task.target_sense.is_none() && task.target_conversation_id.is_none());
+    assert_eq!(task.prompt, recovered["summary"]);
+    eprintln!("after kill and refused start: {}", task.prompt);
+    wait_for("synthetic model heard the notice", || {
+        store
+            .list_habit_receipts(Some(&task.id))
+            .unwrap()
+            .into_iter()
+            .find(|r| r.outcome == "completed")
+    });
+    client.shutdown().unwrap();
+    assert!(wait_for("clean daemon exit", || next.0.try_wait().unwrap()).success());
+    let (mut third, client) = start(&root);
+    assert_eq!(status()["last_interruption"], recovered);
+    client.shutdown().unwrap();
+    assert!(wait_for("clean restart exits", || third.0.try_wait().unwrap()).success());
+    assert_eq!(store.list_scheduled_tasks().unwrap().len(), 1);
+    assert_eq!(store.list_habit_receipts(Some(&task.id)).unwrap().len(), 1);
+}
+
+#[test]
+fn a_start_that_panics_does_not_hide_the_death_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (mut first, _) = start(&root);
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    let panic = json!({"id": 7, "pid": 1, "started_at_ms": 1000, "panic_at_ms": 2000, "panic_at": "made_up.rs:1"});
+    std::fs::write(root.join("state/daemon-panic.json"), panic.to_string()).unwrap();
+    let (_next, client) = start(&root);
+    assert_eq!(
+        client.status().unwrap()["last_interruption"]["reason"],
+        "panic"
+    );
+    let store = ouro_arc::ArcStore::open_for_status(&ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .unwrap();
+    let told: Vec<_> = (store.list_scheduled_tasks().unwrap().into_iter())
+        .map(|task| task.prompt)
+        .collect();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told.iter().any(|t| t.contains("no reason recorded")));
+    assert!(told.iter().any(|t| t.contains("made_up.rs:1")));
+}
+
+#[test]
+fn a_panic_is_still_told_when_the_next_start_panics_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let run = |id: u64, place: &str| json!({"id": id, "pid": 1, "started_at_ms": 1000, "panic_at_ms": 2000, "panic_at": place});
+    let mut served = run(7, "");
+    served["panic_at_ms"] = json!(null);
+    served["panic_at"] = json!(null);
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(
+        root.join("state/daemon-run.json"),
+        json!({"active": served, "last": null, "seen_panic": null}).to_string(),
+    )
+    .unwrap();
+    let panic = root.join("state/daemon-panic.json");
+    std::fs::write(&panic, run(7, "served.rs:1").to_string()).unwrap();
+    // This start is refused after it takes the lock, as one that panics would be.
+    let blocked = root.join("state/daemon.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let mut failed = spawn(&root);
+    assert!(!wait_for("refused startup exits", || failed.0.try_wait().unwrap()).success());
+    std::fs::remove_dir(&blocked).unwrap();
+    std::fs::write(&panic, run(8, "starting.rs:1").to_string()).unwrap();
+    let (_next, client) = start(&root);
+    let last = client.status().unwrap()["last_interruption"].clone();
+    assert_eq!(last["panic_at"], "starting.rs:1");
+    let store = ouro_arc::ArcStore::open_for_status(&ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .unwrap();
+    let told = store.list_scheduled_tasks().unwrap();
+    assert_eq!(told.len(), 2);
+    assert!(told.iter().any(|t| t.prompt.contains("served.rs:1")));
+    assert!(told.iter().any(|t| t.prompt.contains("starting.rs:1")));
+}
+
+#[test]
+fn a_daemon_waits_briefly_for_the_one_before_it_and_starts_either_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let outgoing = std::fs::File::create(root.join("state/daemon-running.lock")).unwrap();
+    outgoing.try_lock().unwrap();
+    let (mut unrecorded, client) = start(&root);
+    assert!(!root.join("state/daemon-run.json").exists());
+    client.shutdown().unwrap();
+    assert!(wait_for("it stops", || unrecorded.0.try_wait().unwrap()).success());
+
+    let mut next = spawn(&root);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(read_descriptor(&root).is_none());
+    outgoing.unlock().unwrap();
+    wait_for("the next run is recorded", || {
+        root.join("state/daemon-run.json").exists().then_some(())
+    });
+    next.0.kill().unwrap();
+    next.0.wait().unwrap();
+}
+
+#[test]
+fn a_damaged_run_record_never_stops_the_daemon_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    for path in ["state/daemon-run.json", "state/daemon-panic.json"] {
+        std::fs::write(root.join(path), "{\"act").unwrap();
+    }
+    std::fs::write(root.join("state/daemon-running.lock"), "").unwrap();
+    let (_, text) = crate::cli::status_process(&root, false);
+    assert!(text.contains("invalid daemon exit evidence"), "{text}");
+    let (mut first, _) = start(&root);
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    // The record works again from that start on.
+    let (_next, client) = start(&root);
+    assert!(client.status().unwrap()["last_interruption"]["downtime_ms"].is_number());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_handled_update_stop_is_not_a_daemon_interruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (mut old, _) = start(&root);
+    assert!(signal("-TERM", &old.0.id().to_string()));
+    assert_eq!(
+        wait_for("TERM exits", || old.0.try_wait().unwrap()).signal(),
+        Some(15)
+    );
+    let (mut new, client) = start(&root);
+    assert!(client.status().unwrap().get("last_interruption").is_none());
+    client.shutdown().unwrap();
+    assert!(wait_for("updated daemon exits", || new.0.try_wait().unwrap()).success());
+    let store = ouro_arc::ArcStore::open_for_status(&ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .unwrap();
+    assert!(store.list_scheduled_tasks().unwrap().is_empty());
 }
 
 fn bundle(dir: &Path) -> PathBuf {
@@ -238,7 +629,8 @@ fn killing_a_daemon_ends_its_foreground_shell_and_child_before_resume() {
             .then(|| serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}")))
     });
     let resumed = store
-        .recent_turns(0, 2)
+        // Those of "desk" and "observer", and the one that tells the agent of the kill.
+        .recent_turns(0, 3)
         .unwrap()
         .iter()
         .find(|turn| turn.key == "k")

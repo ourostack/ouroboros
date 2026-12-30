@@ -544,6 +544,7 @@ impl IMessageHandler {
     /// BlueBubbles accepts a text before Messages has sent it, and seldom posts that one failed,
     /// so each is looked up until Messages delivers or fails it. Those it fails are forgotten, so
     /// a retry sends them again and not the rest, and the agent hears what didn't go out.
+    /// Notes when one may not have arrived: on a very busy Mac a text can wait there for minutes.
     fn check_none_failed(
         &self,
         p: &OutboundParams,
@@ -552,11 +553,15 @@ impl IMessageHandler {
         guids: &[String],
         started: Instant,
     ) -> Result<(), RpcError> {
+        // Messages gives no receipts in a group, so there none is missing.
+        let direct = p.conversation_id.contains(";-;");
         let wait = VERDICT_BY
             .saturating_sub(started.elapsed())
             .min(self.cfg.verdict_wait);
         let until = Instant::now() + wait;
-        if wait.is_zero() || !self.api.is_imessage(&p.conversation_id, Some(wait)) {
+        let imessage = self.api.known_imessage(&p.conversation_id, Some(wait));
+        if wait.is_zero() || imessage != Some(true) {
+            delivery.in_doubt.set(direct && imessage != Some(false));
             return Ok(());
         }
         let mut waiting: Vec<usize> = (0..parts.len()).collect();
@@ -592,6 +597,7 @@ impl IMessageHandler {
             );
         }
         let Some(mut why) = why else {
+            delivery.in_doubt.set(direct && delivered.len() < sent);
             return Ok(());
         };
         if sent > 1 {
@@ -1201,6 +1207,7 @@ fn format_composed_ui(ui: &ouro_sense_sdk::ComposedUi) -> String {
 mod tests {
     use super::*;
     use crate::api::BlueBubblesConfig;
+    use ouro_sense_sdk::DELIVERY_UNCONFIRMED;
     use ouro_sense_sdk::{ComposedUi, HostMeta, NullSink, UiAction, UiFact, UiStyle};
 
     const CHAT: &str = "iMessage;-;+15550100000";
@@ -1425,6 +1432,58 @@ mod tests {
         assert!(probe(signed_in, json!({})).is_ok());
         // Without its Private API, BlueBubbles can't tell.
         assert!(probe(json!({}), json!({})).is_ok());
+    }
+
+    /// On a very busy Mac a text can sit there for minutes after BlueBubbles took it.
+    #[test]
+    fn a_text_messages_has_not_delivered_is_not_said_to_have_arrived() {
+        // Every message, delivered at `at`. It can't say who is in a chat.
+        let bluebubbles = |at: serde_json::Value| {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", server.server_addr().to_ip().unwrap());
+            std::thread::spawn(move || {
+                for req in server.incoming_requests() {
+                    let known = req.url().starts_with("/api/v1/message");
+                    let status = if known { 200 } else { 500 };
+                    let data = json!({"guid": "m1", "error": 0, "dateDelivered": at});
+                    let reply = json!({"status": status, "data": data}).to_string();
+                    let reply = tiny_http::Response::from_string(reply);
+                    let _ = req.respond(reply.with_status_code(status));
+                }
+            });
+            url
+        };
+        let send_waiting = |at: serde_json::Value, chat: &str, wait: u64| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut h = handler(&bluebubbles(at)).with_delivery_dir(dir.path().to_path_buf());
+            h.cfg.verdict_wait = Duration::from_millis(wait);
+            let mut p = message("k", "See you soon.", None);
+            p.conversation_id = chat.into();
+            let receipt = h.outbound(p.clone()).unwrap();
+            assert_eq!(
+                h.recover_outbound(p).unwrap(),
+                receipt,
+                "a retry sends nothing"
+            );
+            receipt.delivered_at
+        };
+        let send = |at, chat: &str| send_waiting(at, chat, 300);
+        let (person, group) = ("iMessage;-;+15550100002", "iMessage;+;chat100");
+        assert_eq!(send(json!(null), person), DELIVERY_UNCONFIRMED);
+        // It stops waiting once the text is delivered, so a long wait only spares a slow machine.
+        let delivered = send_waiting(json!(now_ms()), person, 9_000);
+        assert_ne!(delivered, DELIVERY_UNCONFIRMED);
+        assert_ne!(
+            send(json!(null), group),
+            DELIVERY_UNCONFIRMED,
+            "a group gives no receipts"
+        );
+        let (unknown, sms) = ("any;-;+15550100002", "SMS;-;+15550100002");
+        for wait in [0, 300] {
+            let at = |chat| send_waiting(json!(null), chat, wait);
+            assert_eq!(at(unknown), DELIVERY_UNCONFIRMED, "nobody could say");
+            assert_ne!(at(sms), DELIVERY_UNCONFIRMED, "SMS gives no receipts");
+        }
     }
 
     #[test]

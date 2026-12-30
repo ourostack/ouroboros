@@ -115,7 +115,7 @@ describe("authenticated OpenAI SIP calls", voiceTestOptions, () => {
 
   it("accepts a webhook carrying the issued token and takes the caller from the record", async () => {
     const f = await fixture({ defaultFriendId: "someone-else" })
-    const headers = headersFromDial((await f.twilio("/voice/twilio/incoming", { CallSid: "CAok", From: CALLER, To: LINE })).body)
+    const headers = headersFromDial((await f.twilio("/voice/twilio/incoming", { CallSid: "CAok", From: CALLER, To: LINE, StirVerstat: "TN-Validation-Passed-A" })).body)
     // A forged friend header must change nothing.
     const response = await f.webhook("call_ok", [...headers, { name: "X-Ouro-Friend-Id", value: "forged" }, { name: "X-Ouro-From", value: "+15550000000" }])
 

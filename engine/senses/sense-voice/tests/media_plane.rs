@@ -49,6 +49,11 @@ struct HeldHandshake {
     release: Receiver<()>,
 }
 
+struct HeldSpeech {
+    arrived: Sender<()>,
+    release: Receiver<()>,
+}
+
 /// How the speech model answers one request. Without one it says [`spoken`] at once.
 enum Said {
     Whole,
@@ -95,6 +100,7 @@ struct FakeCloud {
     refuse_sessions: AtomicBool,
     /// What the speech model was asked to say, in order.
     speech: Mutex<Vec<Value>>,
+    held_speech: Mutex<Option<HeldSpeech>>,
     speech_answers: Mutex<VecDeque<Said>>,
     /// Calls placed through `Calls.json`, which names each `CA-OUT<n>`.
     placed: AtomicUsize,
@@ -264,6 +270,11 @@ impl FakeCloud {
         }
         self.speech.lock().unwrap().push(asked);
         let said = self.speech_answers.lock().unwrap().pop_front();
+        let held = self.held_speech.lock().unwrap().take();
+        if let Some(held) = held {
+            held.arrived.send(()).unwrap();
+            held.release.recv_timeout(WAIT).unwrap();
+        }
         let pcm = spoken();
         let (now, later) = pcm.split_at(pcm.len() / 2);
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", pcm.len());
@@ -1297,6 +1308,10 @@ fn the_voice_reports_an_extra_word_without_replaying_or_logging_the_line() {
 
 #[test]
 fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
+    speech_model_readback(false);
+}
+
+fn speech_model_readback(wait_for_stop_before_receipt: bool) {
     let (cloud, addr) = FakeCloud::start();
     let telemetry = Arc::new(MemorySink::default());
     let mut cfg = bridge_config(addr);
@@ -1399,16 +1414,37 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
 
     // Once the caller talks over a reply, its words aren't sent again.
     let before = asked();
+    let (arrived, arrivals) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    *cloud.held_speech.lock().unwrap() = Some(HeldSpeech {
+        arrived,
+        release: paused,
+    });
     let (go_on, rest) = mpsc::channel();
-    say(
-        8,
-        "dropped",
-        "One more thing.",
-        vec![Said::LateOutage(rest)],
-    );
-    assert!(wait_until(WAIT, || asked() == before + 1));
+    cloud
+        .speech_answers
+        .lock()
+        .unwrap()
+        .push_back(Said::LateOutage(rest));
+    let reply = outbound(&host, "CA-TTS", "dropped", "One more thing.");
+    assert!(host.push(method::OUTBOUND, &reply, Some(8)));
+    // The receipt can arrive after the speech model's retry deadline. Observe the request and
+    // interrupt it first, while its held answer still belongs to that one request.
+    arrivals.recv_timeout(WAIT).unwrap();
+    if !wait_for_stop_before_receipt {
+        resume.send(()).unwrap();
+    }
+    assert_eq!(asked(), before + 1);
     cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "again"}));
+    if wait_for_stop_before_receipt {
+        assert!(wait_until(WAIT, || telemetry.events().iter().any(|e| {
+            e.name == "reply_stopped" && e.attrs["response_id"] == "resp:dropped"
+        })));
+    }
+    // Unlike the support helper, this keeps a barge-in that precedes the receipt.
+    assert!(host.recv_response(8, WAIT).unwrap().is_ok());
     assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    assert_eq!(asked(), before + 1);
     go_on.send(()).unwrap();
     cloud.push(
         json!({"type": "conversation.item.input_audio_transcription.completed",
@@ -1417,9 +1453,29 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
     assert_eq!(inbound_text(&host), "Yes?");
 
     // A reply that only trickles in ends too, so the call isn't left silent.
+    // The delayed-receipt case also chooses its next answer while the stopped HTTP worker is
+    // paused, so neither request can take the other's fixture answer.
+    let next = wait_for_stop_before_receipt.then(|| {
+        let (arrived, arrivals) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        *cloud.held_speech.lock().unwrap() = Some(HeldSpeech {
+            arrived,
+            release: paused,
+        });
+        (arrivals, resume)
+    });
+    let heard_before = played(&caller.heard);
     say(9, "trickle", "Nearly done.", vec![Said::Trickle]);
+    if let Some((arrivals, resume_next)) = next {
+        arrivals.recv_timeout(WAIT).unwrap();
+        resume_next.send(()).unwrap();
+        assert!(caller.hear_until(|h| played(h) > heard_before));
+        assert_eq!(asked(), before + 2);
+        resume.send(()).unwrap();
+    }
     assert!(caller.hear_within(3 * WAIT, |h| heard_mark(h, "cut:resp:trickle")));
     assert_eq!(asked(), before + 2);
+    assert!(!heard_mark(&caller.heard, "resp:dropped"));
     caller.acknowledge_mark(&host);
 
     // A longer reply is asked for a sentence at a time, and is one reply to the caller. One that
@@ -1489,6 +1545,11 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
         assert!(!log.contains(private), "{private} leaked into telemetry");
     }
     sense.stop();
+}
+
+#[test]
+fn a_late_host_receipt_does_not_delay_stopping_an_unheard_speech_reply() {
+    speech_model_readback(true);
 }
 
 #[test]

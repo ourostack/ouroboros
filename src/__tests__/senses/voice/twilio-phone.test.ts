@@ -9,6 +9,7 @@ import { voiceTestOptions, waitForVoice } from "./voice-waits"
 import { buildVoiceTranscript, closeTwilioPhoneBridgeServer } from "../../../senses/voice"
 import { loadSession } from "../../../mind/context"
 import * as mcp from "../../../repertoire/mcp-manager"
+import * as crossChat from "../../../heart/cross-chat-delivery"
 import { McpClient } from "../../../repertoire/mcp-client"
 import { getChannelCapabilities } from "@ouro.bot/friends"
 import { getToolsForChannel, resolveToolDefinition } from "../../../repertoire/tools"
@@ -126,6 +127,7 @@ function startMessage(
     ...(cp.Reason ? { reason: cp.Reason } : {}),
     ...(cp.InitialAudio ? { initialAudio: cp.InitialAudio } : {}),
     ...(cp.GreetingJobId ? { greetingJobId: cp.GreetingJobId } : {}),
+    ...(cp.StirVerstat ? { stirVerstat: cp.StirVerstat } : {}),
     engine: extra.engine ?? (context.options.conversationEngine === "openai-realtime" ? "openai-realtime" : "cascade"),
   }
   const nonce = newVoiceCallNonce()
@@ -416,7 +418,7 @@ function baseBridgeOptions(outputDir: string) {
 
 async function startToolSelectionVoice(outputDir: string, transport: "openai-sip" | "openai-realtime", onConnection?: (socket: WebSocket) => void, input: {
   configure?: (options: Parameters<typeof startTwilioPhoneBridgeServer>[0]) => void
-  caller?: Partial<{ friendId: string; from: string; to: string; direction: string; outboundId: string }>
+  caller?: Partial<{ friendId: string; from: string; to: string; direction: string; outboundId: string; stir: string }>
 } = {}) {
   const startedAt = Date.now()
   const callId = "call_tool_selection"
@@ -430,7 +432,7 @@ async function startToolSelectionVoice(outputDir: string, transport: "openai-sip
     tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0,
     createdAt: "2026-09-09T00:00:00Z", updatedAt: "2026-09-09T00:00:00Z", schemaVersion: 1, kind: "human",
   }))
-  const caller = { friendId: "ari", from: "+15551234567", to: "+15557654321", direction: "inbound", outboundId: "", ...input.caller }
+  const caller = { friendId: "ari", from: "+15551234567", to: "+15557654321", direction: "inbound", outboundId: "", stir: "TN-Validation-Passed-A", ...input.caller }
   const options: Parameters<typeof startTwilioPhoneBridgeServer>[0] = {
     ...base, port: 0, defaultFriendId: caller.friendId, conversationEngine: transport, transportMode: "media-stream",
     openaiRealtime: { apiKey: "openai-secret", websocketUrl: `${mock.websocketBaseUrl}?call_id=${callId}` },
@@ -458,7 +460,7 @@ async function startToolSelectionVoice(outputDir: string, transport: "openai-sip
   } else {
     socket = new WebSocket(`${server.localUrl.replace("http:", "ws:")}/voice/twilio/media-stream?engine=openai-realtime`)
     await waitForSocketOpen(socket)
-    sendSocketJson(socket, startMessage({ streamSid: "MZSELECTION", callSid: callId, customParameters: { From: caller.from, To: caller.to, FriendId: caller.friendId } }))
+    sendSocketJson(socket, startMessage({ streamSid: "MZSELECTION", callSid: callId, customParameters: { From: caller.from, To: caller.to, FriendId: caller.friendId, StirVerstat: caller.stir, Direction: caller.direction, OutboundId: caller.outboundId } }))
   }
   const startedMs = Date.now() - startedAt
   const publications = () => [
@@ -580,6 +582,32 @@ describe("turn-owned realtime selection", () => {
       vi.restoreAllMocks()
       await removeTempDir(outputDir)
     }
+  }, 15_000)
+
+  it.each(transports)("uses the caller's session for send_message and the greeting: %s", async (transport) => {
+    vi.spyOn(mcp, "getSharedMcpManager").mockResolvedValue(null)
+    const deliver = vi.spyOn(crossChat, "deliverCrossChatMessage")
+    for (const caller of [{ friendId: "", stir: "" }, { friendId: "ari" }, { friendId: "", stir: "", direction: "outbound", outboundId: "out-session" }]) {
+      const own = !caller.friendId && !caller.direction
+      const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-message-"))
+      const fixture = await startToolSelectionVoice(outputDir, transport, undefined, { caller })
+      try {
+        await fixture.waitForPublication()
+        if (!own) deliver.mockResolvedValueOnce({ status: "queued_for_later", detail: "queued for the next active turn" })
+        const output = await fixture.call("send_message", { friendId: "ari", channel: "cli", key: "session", content: "dinner at six" }, "message")
+        expect(output).toMatch(own ? /blocked|trusted asking session/i : /queued/i)
+        if (caller.direction) continue
+        fixture.send({ type: "session.updated" })
+        const greeting = () => fixture.mock.openaiMessages.find((event) => event.type === "response.create")
+        await fixture.mock.waitUntil(() => Boolean(greeting()), () => "no greeting was asked for")
+        expect(JSON.stringify(greeting()).includes("don't guess a name")).toBe(own)
+      } finally {
+        await fixture.close()
+        await removeTempDir(outputDir)
+      }
+    }
+    expect(deliver.mock.calls.map(([request]) => request.intent)).toEqual(["explicit_cross_chat", "generic_outreach", "generic_outreach"])
+    vi.restoreAllMocks()
   }, 15_000)
 
   it.each(transports.flatMap((transport) => (["missing", "empty", "missing-key"] as const).map((state) => ({ transport, state }))))("A001a coverage fails closed before tool discovery with invalid realtime credentials: $transport / $state", async ({ transport, state }) => {
@@ -1394,8 +1422,8 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       expect(options.runSenseTurn).toHaveBeenCalledWith(expect.objectContaining({
         agentName: "slugger",
         channel: "voice",
-        friendId: expect.stringMatching(/^[0-9a-f-]{36}$/),
-        sessionKey: expect.stringMatching(/^twilio-phone-[0-9a-f-]{36}-via-15557654321$/),
+        friendId: "voice-caller-CA123",
+        sessionKey: "twilio-phone-voice-caller-CA123-via-15557654321",
         userMessage: expect.stringContaining("A Twilio phone voice call just connected."),
       }))
       expect(options.tts.synthesize).toHaveBeenCalledWith({
@@ -1425,8 +1453,8 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       expect(options.runSenseTurn).toHaveBeenCalledWith(expect.objectContaining({
         agentName: "slugger",
         channel: "voice",
-        friendId: expect.stringMatching(/^[0-9a-f-]{36}$/),
-        sessionKey: expect.stringMatching(/^twilio-phone-[0-9a-f-]{36}$/),
+        friendId: "voice-caller-incoming",
+        sessionKey: "twilio-phone-voice-caller-incoming",
         userMessage: expect.stringContaining("Twilio did not provide caller ID."),
       }))
       expect(options.runSenseTurn).toHaveBeenCalledWith(expect.objectContaining({
@@ -2366,9 +2394,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       )
       const resolved = sessionUpdates.map((event) => event.session.instructions?.match(/friendId=([^,)\s]+)/)?.[1])
       // Neither the client-claimed FriendId nor defaultFriendId decides who an inbound caller is.
-      expect(resolved).toHaveLength(2)
-      expect(resolved.every((id) => typeof id === "string" && /^[0-9a-f-]{36}$/.test(id))).toBe(true)
-      expect(new Set(resolved).size).toBe(2)
+      expect(resolved).toEqual(["voice-caller-CALOCALFRIEND", "voice-caller-CALOCALDEFAULT"])
       expect(sessionUpdates.some((event) => event.session.instructions?.includes("local-voice-friend") || event.session.instructions?.includes("fallback-local"))).toBe(false)
     } finally {
       for (const socket of twilioSockets) {
@@ -3003,8 +3029,8 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       })
       expect(options.runSenseTurn).toHaveBeenCalledWith(expect.objectContaining({
         channel: "voice",
-        friendId: expect.stringMatching(/^[0-9a-f-]{36}$/),
-        sessionKey: expect.stringMatching(/^twilio-phone-[0-9a-f-]{36}-via-15557654321$/),
+        friendId: "voice-caller-CA123",
+        sessionKey: "twilio-phone-voice-caller-CA123-via-15557654321",
         userMessage: expect.stringContaining("A Twilio phone voice call just connected."),
       }))
 
@@ -3754,8 +3780,8 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       expect(options.runSenseTurn).toHaveBeenCalledWith(expect.objectContaining({
         agentName: "slugger",
         channel: "voice",
-        friendId: expect.stringMatching(/^[0-9a-f-]{36}$/),
-        sessionKey: expect.stringMatching(/^twilio-phone-[0-9a-f-]{36}-via-15557654321$/),
+        friendId: "voice-caller-CA111",
+        sessionKey: "twilio-phone-voice-caller-CA111-via-15557654321",
         userMessage: "hello over the phone",
       }))
       expect(options.tts.synthesize).toHaveBeenCalledWith({
@@ -3834,7 +3860,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
 
       expect(Buffer.concat(rest).toString("utf8")).toBe("late")
       expect(options.runSenseTurn).toHaveBeenCalledWith(expect.objectContaining({
-        sessionKey: expect.stringMatching(/^twilio-phone-[0-9a-f-]{36}-via-15557654321$/),
+        sessionKey: "twilio-phone-voice-caller-CA111-via-15557654321",
       }))
       expect(await fs.readFile(path.join(outputDir, "CA111", "twilio-ca111-re222.mp3"), "utf8")).toBe("early-late")
     } finally {
@@ -3970,7 +3996,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       expect(await collectBridgeBody(streamResponse.body)).toEqual(Buffer.from("mp3-response"))
       expect(options.runSenseTurn).toHaveBeenCalledWith(expect.objectContaining({
         userMessage: expect.stringContaining("A Twilio phone voice call just connected."),
-        sessionKey: expect.stringMatching(/^twilio-phone-[0-9a-f-]{36}-via-15557654321$/),
+        sessionKey: "twilio-phone-voice-caller-CA123-via-15557654321",
       }))
       expect(await fs.readFile(path.join(outputDir, "CA123", "twilio-ca123-connected.mp3"), "utf8")).toBe("mp3-response")
     } finally {
@@ -4234,7 +4260,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       expect(await collectBridgeBody(streamResponse.body)).toEqual(Buffer.from("mp3-response"))
       expect(options.runSenseTurn).toHaveBeenCalledWith(expect.objectContaining({
         userMessage: expect.stringContaining("no intelligible speech"),
-        sessionKey: expect.stringMatching(/^twilio-phone-[0-9a-f-]{36}$/),
+        sessionKey: "twilio-phone-voice-caller-CA111",
       }))
     } finally {
       await fs.rm(outputDir, { recursive: true, force: true })
@@ -4319,8 +4345,8 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
       expect(options.runSenseTurn).toHaveBeenCalledWith(expect.objectContaining({
         agentName: "slugger",
         channel: "voice",
-        friendId: expect.stringMatching(/^[0-9a-f-]{36}$/),
-        sessionKey: expect.stringMatching(/^twilio-phone-[0-9a-f-]{36}$/),
+        friendId: "voice-caller-CA111",
+        sessionKey: "twilio-phone-voice-caller-CA111",
         userMessage: expect.stringContaining("no intelligible speech"),
       }))
       expect(options.runSenseTurn).not.toHaveBeenCalledWith(expect.objectContaining({
@@ -4375,7 +4401,7 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
         recordingUrl: "https://api.twilio.com/Recordings/RE222.wav",
       })
       expect(options.runSenseTurn).toHaveBeenCalledWith(expect.objectContaining({
-        friendId: expect.stringMatching(/^[0-9a-f-]{36}$/),
+        friendId: "voice-caller-CA111",
       }))
       expect(options.runSenseTurn).not.toHaveBeenCalledWith(expect.objectContaining({ friendId: "ari" }))
     } finally {
@@ -4441,8 +4467,8 @@ describe("Twilio phone voice bridge", voiceTestOptions, () => {
         audioPath: path.join(outputDir, "unknown", "unknown.wav"),
       })
       expect(options.runSenseTurn).toHaveBeenCalledWith(expect.objectContaining({
-        friendId: expect.stringMatching(/^[0-9a-f-]{36}$/),
-        sessionKey: expect.stringMatching(/^twilio-phone-[0-9a-f-]{36}$/),
+        friendId: "voice-caller-unknown",
+        sessionKey: "twilio-phone-voice-caller-unknown",
       }))
       expect(await fs.readFile(path.join(outputDir, "unknown", "twilio-unknown-unknown.mp3"), "utf8")).toBe("mp3-response")
     } finally {

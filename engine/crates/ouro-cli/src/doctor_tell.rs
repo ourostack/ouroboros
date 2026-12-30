@@ -1,8 +1,9 @@
 //! `ouro-v2 doctor --tell <agent>`: tells one agent what is red. Each red line is sent when it
 //! first turns red. Reminders after [`peers::SAY_AGAIN`] skip lines needing a person or owned by
-//! open work, and a habit that can't run is said once. A sign-in that ends soon is said once for
-//! each date, to one of the agent's copies ([`copies::end_left_to_another`]), so its person is asked
-//! once. When a line is green again the agent hears that it cleared.
+//! open work. A habit that can't run and a keychain replaced at a past restart are said once. A
+//! sign-in that ends soon is said once for each date, to one of the agent's copies
+//! ([`copies::end_left_to_another`]), so its person is asked once. When a line clears the agent
+//! hears it.
 //!
 //! Each agent's daemon runs this for its own doctor ([`peers::watch_own`]). With `--all`, run on a
 //! schedule, it tells the agent about the whole fleet. Both keep what was told in one file, the
@@ -16,7 +17,7 @@
 //! last written, which every run that told what it had does.
 
 use crate::doctor_fleet::{INFRA, Member, Owner, REPAIRED};
-use crate::doctor_report::{HABITS, Line, PEER_DARK};
+use crate::doctor_report::{HABITS, LOGIN_AT_BOOT, Line, PEER_DARK};
 use crate::{ControlClient, Reached};
 use ouro_daemon::heart::copies;
 use ouro_daemon::senses::peers;
@@ -24,6 +25,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+// Only for matching notices persisted by earlier doctors.
+const OLD_LOGIN: &str = "custody: macOS auto-login is configured, but this session does not prove that its password unlocks the login keychain";
 
 /// Where versions before 2026-12-24 kept what was told, without times. Read until the agent's own
 /// file exists.
@@ -94,6 +98,14 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
             return false;
         };
         let reported = m.agent == INFRA || lines.iter().any(|l| l.area == "lanes");
+        // Only an explicit retained result clears either generation of login alert. A later
+        // replacement has a key of its own and doesn't clear the earlier one.
+        if line == OLD_LOGIN || line.strip_prefix("custody: ").is_some_and(at_login) {
+            return !reported
+                || !lines
+                    .iter()
+                    .any(|l| l.problem.as_deref() == Some(LOGIN_AT_BOOT) && l.ok && !l.unread);
+        }
         !reported
             || lines
                 .iter()
@@ -103,6 +115,11 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
                     _ => line.starts_with(&format!("{}:", l.area)),
                 })
     })
+}
+
+/// Whether a line's `problem` is a login keychain replaced at a past restart.
+fn at_login(problem: &str) -> bool {
+    problem.starts_with(LOGIN_AT_BOOT)
 }
 
 fn actionable(line: &Line) -> bool {
@@ -157,7 +174,9 @@ fn to_say<'a>(
 ) -> Vec<(String, &'a Member, &'a Line)> {
     let (mut red, _) = news(results, &BTreeMap::new());
     red.retain(|(k, _, l)| {
-        let once = l.area == HABITS || l.ends_ms.is_some();
+        // Checking the affected sign-ins can't change what happened at boot.
+        let once =
+            l.area == HABITS || l.ends_ms.is_some() || l.problem.as_deref().is_some_and(at_login);
         at.get(k)
             .is_none_or(|&at| !once && actionable(l) && peers::say_again(at, now))
     });
@@ -931,6 +950,38 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_keychain_and_a_sign_in_that_ends_are_each_told_and_cleared_alone() {
+        let runs = runs();
+        runs.probe.set(true);
+        let look = |lines: Vec<Line>| {
+            let all = vec![(member("slugger"), lines)];
+            let answer = runs.run(None, &all, &all);
+            (answer["new_red"].clone(), answer["cleared"].clone())
+        };
+        let ends = now_ms() + 6 * 24 * 60 * 60_000;
+        let lanes_and_end = || ending(ends).remove(0).1;
+        let login = |ok: bool| {
+            let mut login = line("custody", ok, "the login keychain at the last restart");
+            login.problem = Some(match ok {
+                true => LOGIN_AT_BOOT.into(),
+                false => format!("{LOGIN_AT_BOOT} 1"),
+            });
+            login
+        };
+        let mut both = lanes_and_end();
+        both.push(login(false));
+        assert_eq!(look(both.clone()), (json!(2), json!(0)));
+        age(&runs, 2 * peers::SAY_AGAIN.as_millis() as u64);
+        assert_eq!(look(both), (json!(0), json!(0)));
+        // The sign-in was replaced, and nothing says what the login did.
+        assert_eq!(look(vec![line("lanes", true, "ok")]), (json!(0), json!(1)));
+        // The login kept its keychain, and the next sign-in ends too.
+        let mut kept = lanes_and_end();
+        kept.push(login(true));
+        assert_eq!(look(kept), (json!(1), json!(1)));
+    }
+
+    #[test]
     fn a_sign_in_that_two_copies_see_end_is_told_to_one_of_them() {
         let ends = now_ms() + 20 * 60 * 60_000;
         let copy = |machine: &str, here: bool, told: Value| json!({"machine": machine, "here": here, "alive": true, "ends_told": told});
@@ -1038,6 +1089,17 @@ mod tests {
             "{}",
             sent[0]
         );
+    }
+
+    #[test]
+    fn login_replacement_is_news_once_not_a_recurring_repair() {
+        let mut replacement = line("custody", false, "replaced at this boot");
+        replacement.problem = Some(format!("{LOGIN_AT_BOOT} 1"));
+        let red = vec![(member("one"), vec![replacement])];
+        let first = to_say(&red, &BTreeMap::new(), 0);
+        assert_eq!(first.len(), 1);
+        let told = BTreeMap::from([(first[0].0.clone(), 0)]);
+        assert!(to_say(&red, &told, peers::SAY_AGAIN.as_millis() as u64).is_empty());
     }
 
     #[test]

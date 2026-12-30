@@ -638,6 +638,11 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
             .unwrap()
     };
 
+    // With no daemon up, `status` still answers.
+    let stopped = run_bin(&["status", "--bundle", b, "--json"]);
+    let stopped: Value = serde_json::from_slice(&stopped.stdout).unwrap();
+    assert_eq!(stopped["data"]["daemon_running"], false, "{stopped}");
+
     // Start daemon with `ouro-v2 up --synthetic --json`
     let up = run_bin(&["up", "--bundle", b, "--synthetic", "--json"]);
     assert!(
@@ -731,6 +736,24 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
     assert_eq!(p_json["postcondition"]["holds"], true);
     assert_eq!(p_json["postcondition"]["how"], "asked the running daemon");
 
+    // A refused command counts too, for the agent it was about: named, or the one it was run in.
+    // A word that isn't a command isn't kept.
+    let refused = [
+        &["sessions", "some-id", "--bundle", b][..],
+        &["obligations", "--all"],
+        &["obligations", "--limit", "100"],
+        &["cofee", "--bundle", b],
+        &["memory", "teapot"],
+        &["help", "sessions"],
+        // About another agent, or every agent, so not counted here.
+        &["senses", "--agnt", "bob"],
+        &["doctor", "--all", "--bogus"],
+    ];
+    for args in refused {
+        let out = Command::new(exe).args(args).current_dir(&root).output();
+        assert_eq!(out.unwrap().status.code(), Some(EXIT_USAGE), "{args:?}");
+    }
+
     // Each command the CLI ran was counted by the live daemon, including `ax usage` itself.
     let usage = run_bin(&["ax", "usage", "--bundle", b, "--json"]);
     assert!(usage.status.success());
@@ -747,6 +770,27 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
     assert_eq!(counted("status"), 1, "{usage_json}");
     assert_eq!(counted("run-turn"), 1, "{usage_json}");
     assert!(counted("senses") >= 1, "{usage_json}");
+    let surfaces = usage_json["data"]["surfaces"].as_array().unwrap();
+    let row = |name: &str| {
+        let mut rows = surfaces.iter();
+        rows.find(|s| s["kind"] == "cli" && s["name"] == name)
+    };
+    assert_eq!(counted("doctor"), 0, "{usage_json}");
+    assert_eq!(row("senses").unwrap()["errors"], 0, "{usage_json}");
+    for (name, times) in [
+        ("sessions", 1),
+        ("obligations", 2),
+        ("unknown-command", 2),
+        ("help", 1),
+    ] {
+        let used = row(name).unwrap();
+        assert_eq!(used["calls"], times, "{used}");
+        assert_eq!(used["errors"], times, "{used}");
+    }
+    let ledger = usage_json.to_string();
+    for typed in ["some-id", "cofee", "teapot"] {
+        assert!(!ledger.contains(typed), "{typed}: {ledger}");
+    }
 
     // `down` cleanly shuts down daemon and flushes snapshots!
     let down = run_bin(&["down", "--bundle", b, "--json"]);

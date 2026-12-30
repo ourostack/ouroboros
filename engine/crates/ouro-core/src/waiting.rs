@@ -29,6 +29,8 @@ pub struct Waiting {
     /// The `send_message` arguments that reach them.
     pub sense: String,
     pub conversation_id: String,
+    /// The `in_reply_to` that answers the message the turn opened with, when it is in a thread.
+    pub thread: Option<String>,
     /// Whether text the model writes between tool calls shows up to them live.
     pub streams: bool,
     /// Whether an earlier attempt of the turn already wrote there with `send_message`.
@@ -51,6 +53,9 @@ pub struct Wait {
     /// Whether it wrote after it read the newest of their messages.
     #[serde(default)]
     pub replied: bool,
+    /// Whether the turn read a message of theirs after the one it opened with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
 }
 
 impl Wait {
@@ -60,6 +65,7 @@ impl Wait {
             since_ms: sent_ms,
             last_word_ms: None,
             replied: false,
+            joined: false,
         }
     }
 
@@ -71,6 +77,7 @@ impl Wait {
             self.since_ms.min(sent_ms)
         };
         self.replied = false;
+        self.joined = true;
     }
 
     /// The agent wrote to them.
@@ -95,7 +102,8 @@ impl Waiting {
     }
 
     /// The line the model sees, e.g. `Ari has waited 47 s for your reply; you last wrote to
-    /// them 30 s ago.` Once the turn `wrote` with `send_message`, it says that is its voice.
+    /// them 30 s ago.` Once the turn `wrote` with `send_message`, it says that is its voice. When
+    /// the one message of theirs the turn read is in a thread, it says the answer goes there.
     pub fn line(&self, now_ms: u64, wait: &Wait, wrote: bool) -> Option<String> {
         let who = self.who.as_ref()?;
         let waited = span(now_ms.saturating_sub(wait.since_ms));
@@ -111,8 +119,16 @@ impl Waiting {
         } else {
             ""
         };
+        // A batch of results puts the turn's opening, which gives the same id, further back.
+        // One that joined later may be from elsewhere in the chat.
+        let thread = self.thread.as_ref().filter(|_| !wait.joined);
+        let thread = thread.map_or(String::new(), |id| {
+            format!(
+                " The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"{id}\"."
+            )
+        });
         Some(format!(
-            "[{who} has waited {waited} for your reply; {last}{voice}.]"
+            "[{who} has waited {waited} for your reply; {last}{voice}.{thread}]"
         ))
     }
 }
@@ -142,6 +158,7 @@ mod tests {
             wait: Wait::since(1_000),
             sense: "teams".into(),
             conversation_id: "chat-1".into(),
+            thread: None,
             streams: true,
             wrote: false,
         }
@@ -161,6 +178,24 @@ mod tests {
         );
         let group = Waiting { who: None, ..ari() };
         assert_eq!(group.line(48_000, &ari().wait, true), None);
+    }
+
+    #[test]
+    fn says_which_thread_the_answer_goes_in_before_and_after_a_first_word() {
+        let threaded = Waiting {
+            thread: Some("m-7".into()),
+            ..ari()
+        };
+        let line = threaded.line(48_000, &ari().wait, false).unwrap();
+        assert_eq!(
+            line,
+            "[Ari has waited 47 s for your reply; you have not written to them yet this turn. The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"m-7\".]"
+        );
+        assert!(is_line(&line));
+        let mut wrote = ari().wait;
+        wrote.wrote(47_000);
+        let line = threaded.line(48_000, &wrote, true).unwrap();
+        assert!(line.ends_with("then call rest. The message that opened this turn is in a thread, so its answer goes there: in_reply_to \"m-7\".]"), "{line}");
     }
 
     #[test]

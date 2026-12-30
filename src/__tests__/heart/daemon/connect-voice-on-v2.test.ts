@@ -196,7 +196,7 @@ describe("ouro connect voice on ouro-v2", () => {
   it("sends nothing when a secret is neither of the two", async () => {
     for (const text of [`SK${"1".repeat(32)}`, `${TOKEN} ${"b".repeat(32)}`, `sk-one sk-two`]) {
       const wrong = mac([], undefined, alone)
-      await expect(wrong.connect("voice", "--api-key-file", file(text), "--account-sid", SID, "--public-url", URL_)).rejects.toMatchObject({ code: "phone-secret-unclear" })
+      await expect(wrong.connect("voice", "--api-key-file", file(text), "--account-sid", SID, "--public-url", URL_)).rejects.toMatchObject({ code: "phone-secret-unclear", message: expect.stringContaining("to use Azure, follow https://") })
       expect(wrong.handed()).toEqual([])
     }
   })
@@ -322,10 +322,25 @@ describe("ouro connect voice on ouro-v2", () => {
     expect(await menu(["voice"], cutOff, alone)).toMatch(/Voice .{0,20}needs attention On, from v1 or another Mac, and not set up here yet\. run: ouro connect voice --agent ada/)
   })
 
+  it("never takes a key typed for OpenAI for a Twilio token", async () => {
+    setUp()
+    const here = mac(["voice"], cutOff, { promptSecret: vi.fn(async (question: string) => question.startsWith("Twilio") ? "" : "b".repeat(32)) })
+    await expect(here.connect("voice")).rejects.toMatchObject({ code: "phone-secret-unclear" })
+    expect(here.handed()).toEqual([])
+  })
+
+  it("gives a line a speech model with the keys it has", async () => {
+    setUp()
+    const here = mac(["voice"], works)
+    await here.connect("voice", "--speech-model", "gpt-4o-mini-tts")
+    expect(here.handed()).toEqual([["--listen 127.0.0.1:18777 --speech-model gpt-4o-mini-tts", { was: [] }]])
+    expect(asked(here.deps)).toBe("")
+  })
+
   it("refuses its flags where they do nothing", async () => {
-    const flags = [["--account-sid", SID], ["--number", "+1"], ["--voice", "ash"], ["--port", "1"], ["--public-url", URL_]] as const
-    for (const [flag, value] of flags.slice(0, 3)) {
-      expect(() => parseOuroCommand(["connect", "a2a", flag, value])).toThrow("--account-sid, --number and --voice require `ouro connect voice`.")
+    const flags = [["--account-sid", SID], ["--number", "+1"], ["--voice", "ash"], ["--speech-model", "tts-1"], ["--port", "1"], ["--public-url", URL_]] as const
+    for (const [flag, value] of flags.slice(0, 4)) {
+      expect(() => parseOuroCommand(["connect", "a2a", flag, value])).toThrow("--account-sid, --number, --voice and --speech-model require `ouro connect voice`.")
     }
     on("linux")
     for (const [flag, value] of flags) {

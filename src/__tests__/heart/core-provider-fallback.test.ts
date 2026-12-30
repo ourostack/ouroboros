@@ -14,13 +14,22 @@ function defaultReadFileSync(filePath: any, _encoding?: any): string {
   return ""
 }
 
-vi.mock("fs", () => ({
+vi.mock("fs", async () => {
+  const actual = await vi.importActual<typeof import("node:fs")>("node:fs")
+  return {
   existsSync: vi.fn(),
-  readFileSync: vi.fn(defaultReadFileSync),
-  writeFileSync: vi.fn(),
+  readFileSync: vi.fn((filePath, encoding) => String(filePath).endsWith("readiness.json")
+    ? actual.readFileSync(filePath, encoding)
+    : defaultReadFileSync(filePath, encoding)),
+  writeFileSync: vi.fn((filePath, ...args) => {
+    if (String(filePath).endsWith("readiness.json")) actual.writeFileSync(filePath, ...args)
+  }),
   readdirSync: vi.fn(),
-  mkdirSync: vi.fn(),
-}))
+  mkdirSync: vi.fn((filePath, options) => {
+    if (String(filePath).endsWith("providers")) return actual.mkdirSync(filePath, options)
+  }),
+  }
+})
 
 vi.mock("child_process", () => ({
   execSync: vi.fn(),
@@ -71,7 +80,7 @@ vi.mock("@anthropic-ai/sdk", () => {
   return { default: MockAnthropic }
 })
 
-const credentialRecords = vi.hoisted(() => ({ missing: new Set<string>() }))
+const credentialRecords = vi.hoisted(() => ({ missing: new Set<string>(), primaryKey: "anthropic-test-key", extra: {} as Record<string, string | number> }))
 const mockRefreshPool = vi.hoisted(() => vi.fn(async () => ({ ok: true })))
 vi.mock("../../heart/provider-credentials", async () => {
   const actual = await vi.importActual<typeof import("../../heart/provider-credentials")>("../../heart/provider-credentials")
@@ -84,7 +93,9 @@ vi.mock("../../heart/provider-credentials", async () => {
         poolPath: "vault:testagent:providers/*",
         record: actual.createProviderCredentialRecord({
           provider: provider as any,
-          credentials: { apiKey: `${provider}-test-key` },
+          credentials: provider === "anthropic"
+            ? { apiKey: credentialRecords.primaryKey, ...credentialRecords.extra }
+            : { apiKey: `${provider}-test-key` },
           config: {},
           provenance: { source: "manual" },
           now: new Date("2026-11-15T00:00:00.000Z"),
@@ -114,6 +125,8 @@ vi.mock("../../mind/note-search", () => ({
 import * as identity from "../../heart/identity"
 import type { ChannelCallbacks } from "../../heart/core"
 import { setProviderFallbackOwnerNotifier } from "../../heart/provider-fallback"
+import { clearProviderReadinessCache, readProviderLaneReadiness, recordProviderLaneReadiness } from "../../heart/provider-readiness-cache"
+import { createProviderCredentialRecord, readProviderCredentialRecord } from "../../heart/provider-credentials"
 
 function setConfig(providerFallback?: Array<{ provider: "minimax" | "anthropic"; model: string }>): void {
   vi.mocked(identity.loadAgentConfig).mockReturnValue({
@@ -188,11 +201,14 @@ describe("automatic provider fallback within a turn", () => {
   const notices: Array<{ noticeId: string; text: string }> = []
 
   beforeEach(async () => {
+    clearProviderReadinessCache()
     mockEmitNervesEvent.mockClear()
     mockOpenAICreate.mockReset()
     mockAnthropicCreate.mockReset()
-    mockRefreshPool.mockClear()
+    mockRefreshPool.mockReset().mockResolvedValue({ ok: true })
     credentialRecords.missing.clear()
+    credentialRecords.primaryKey = "anthropic-test-key"
+    credentialRecords.extra = {}
     notices.length = 0
     const fs = await vi.importActual<typeof import("node:fs")>("node:fs")
     const root = fs.mkdtempSync(join(tmpdir(), "turn-fallback-"))
@@ -206,6 +222,128 @@ describe("automatic provider fallback within a turn", () => {
   afterEach(() => {
     vi.useRealTimers()
     setProviderFallbackOwnerNotifier(null)
+  })
+
+  it.each(["outward", "inner"] as const)("updates %s readiness from real turns and recovers after the primary answers", async (lane) => {
+    vi.useFakeTimers({ toFake: ["Date"] })
+    vi.setSystemTime(new Date("2026-11-15T12:00:00.000Z"))
+    setConfig([MINIMAX])
+    const binding = lane === "outward" ? OPUS : SONNET
+    const credential = createProviderCredentialRecord({
+      provider: "anthropic",
+      credentials: { apiKey: "anthropic-test-key" },
+      config: {},
+      provenance: { source: "manual" },
+      now: new Date("2026-11-15T00:00:00.000Z"),
+    })
+    const lookup = { agentName: "testagent", agentRoot: identity.getAgentRoot(), lane, ...binding, credentialRevision: credential.revision }
+    const channel = lane === "inner" ? "inner" : undefined
+    recordProviderLaneReadiness({ ...lookup, status: "ready", checkedAt: new Date().toISOString() })
+    mockAnthropicCreate.mockResolvedValue(anthropicStream("primary healthy"))
+    await runTurn(channel)
+    clearProviderReadinessCache()
+    expect(readProviderLaneReadiness(lookup)).toMatchObject({ status: "ready" })
+
+    vi.setSystemTime(new Date("2026-11-15T12:00:01.000Z"))
+    mockAnthropicCreate.mockRejectedValue(CREDIT())
+    mockOpenAICreate.mockResolvedValue(openAIStream("backup answered"))
+    const backup = await runTurn(channel)
+    expect(backup.callbacks.text.join("")).toContain("backup answered")
+    clearProviderReadinessCache()
+    expect(readProviderLaneReadiness(lookup)).toMatchObject({
+      status: "failed", error: expect.stringContaining("credit"), backup: MINIMAX,
+    })
+    expect(readProviderLaneReadiness({ ...lookup, lane: lane === "outward" ? "inner" : "outward" })).toBeNull()
+
+    vi.setSystemTime(new Date("2026-11-15T12:00:02.000Z"))
+    mockOpenAICreate.mockRejectedValue(httpError("401 backup refused", 401))
+    expect((await runTurn(channel)).result.outcome).toBe("errored")
+    clearProviderReadinessCache()
+    const unavailable = readProviderLaneReadiness(lookup)
+    expect(unavailable).toMatchObject({ status: "failed", error: expect.stringContaining("credit") })
+    expect(unavailable?.backup).toBeUndefined()
+
+    vi.setSystemTime(new Date("2026-11-15T13:00:03.000Z"))
+    mockAnthropicCreate.mockResolvedValue(anthropicStream("primary recovered"))
+    expect((await runTurn(channel)).callbacks.text.join("")).toContain("primary recovered")
+    clearProviderReadinessCache()
+    const recovered = readProviderLaneReadiness(lookup)
+    expect(recovered).toMatchObject({ status: "ready" })
+    expect(recovered?.error).toBeUndefined()
+    expect(recovered?.backup).toBeUndefined()
+  }, 20_000)
+
+  it.each(["outward", "inner"] as const)("uses refreshed credentials with empty optional secrets for %s readiness and redaction", async (lane) => {
+    vi.useFakeTimers()
+    setConfig()
+    const channel = lane === "inner" ? "inner" : undefined
+    const currentReadiness = async () => {
+      const credential = await readProviderCredentialRecord("testagent", "anthropic")
+      if (!credential.ok) throw new Error(credential.error)
+      clearProviderReadinessCache()
+      return readProviderLaneReadiness({
+        agentRoot: identity.getAgentRoot(), agentName: "testagent", lane,
+        ...(lane === "outward" ? OPUS : SONNET), credentialRevision: credential.record.revision,
+      })
+    }
+    mockRefreshPool.mockImplementation(async () => {
+      credentialRecords.primaryKey = "refreshed-test-key"
+      credentialRecords.extra = { expiresAt: 123, optionalToken: "" }
+      return { ok: true }
+    })
+    mockAnthropicCreate.mockRejectedValueOnce(httpError("401 expired key", 401)).mockResolvedValue(anthropicStream("refreshed primary"))
+    await runTurnWithTimers(channel)
+    expect(await currentReadiness()).toMatchObject({ status: "ready" })
+
+    mockAnthropicCreate.mockRejectedValue(httpError("401 rejected refreshed-test-key", 401))
+    await runTurnWithTimers(channel)
+    const failed = await currentReadiness()
+    expect(failed).toMatchObject({ status: "failed", error: expect.stringContaining("401 rejected") })
+    expect(failed?.backup).toBeUndefined()
+    expect(JSON.stringify(failed)).not.toContain("refreshed-test-key")
+
+    setConfig([MINIMAX])
+    mockOpenAICreate.mockResolvedValue(openAIStream("backup after refresh"))
+    expect((await runTurnWithTimers(channel)).callbacks.text.join("")).toContain("backup after refresh")
+    const backedUp = await currentReadiness()
+    expect(backedUp).toMatchObject({ status: "failed", backup: MINIMAX })
+    expect(JSON.stringify(backedUp)).not.toContain("refreshed-test-key")
+  })
+
+  it.each(["outward", "inner"] as const)("preserves the last verified %s backup when the next turn is cancelled", async (lane) => {
+    setConfig([MINIMAX])
+    mockAnthropicCreate.mockRejectedValue(CREDIT())
+    mockOpenAICreate.mockResolvedValue(openAIStream("verified backup"))
+    await runTurn(lane === "inner" ? "inner" : undefined)
+    const fs = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const file = join(identity.getAgentRoot(), "state", "providers", "readiness.json")
+    const before = fs.readFileSync(file, "utf8")
+    const { runAgent } = await import("../../heart/core")
+    const controller = new AbortController()
+    controller.abort()
+    await runAgent([{ role: "user", content: "cancelled" }], makeCallbacks(), lane === "inner" ? "inner" : undefined, controller.signal)
+    expect(fs.readFileSync(file, "utf8")).toBe(before)
+
+    const pending = new AbortController()
+    mockOpenAICreate.mockImplementation(async () => {
+      pending.abort()
+      throw Object.assign(new Error("cancelled stream"), { name: "AbortError" })
+    })
+    await runAgent([{ role: "user", content: "cancel while streaming" }], makeCallbacks(), lane === "inner" ? "inner" : undefined, pending.signal)
+    expect(fs.readFileSync(file, "utf8")).toBe(before)
+  })
+
+  it("does not fail an answered turn if recording readiness fails", async () => {
+    setConfig()
+    const fs = await import("fs")
+    vi.mocked(fs.writeFileSync).mockImplementationOnce(() => { throw new Error("readiness disk refused") })
+    mockAnthropicCreate.mockResolvedValue(anthropicStream("answer stands"))
+    const turn = await runTurn()
+    expect(turn.callbacks.text.join("")).toContain("answer stands")
+    expect(turn.result.error).toBeUndefined()
+    expect(eventsNamed("engine.provider_readiness_error")).toMatchObject([{
+      meta: { lane: "outward", error: "Error: readiness disk refused" },
+    }])
   })
 
   it("answers on MiniMax when Claude is out of credit, without asking anyone, and skips Claude on the next turn", async () => {
@@ -302,6 +440,9 @@ describe("automatic provider fallback within a turn", () => {
   it("does not fall back without providerFallback in agent.json", async () => {
     vi.useFakeTimers()
     setConfig()
+    mockAnthropicCreate.mockResolvedValue(anthropicStream("healthy before failure"))
+    await runTurnWithTimers()
+    mockEmitNervesEvent.mockClear()
     mockAnthropicCreate.mockRejectedValue(CREDIT())
     mockOpenAICreate.mockResolvedValue(openAIStream("should not be used"))
 
@@ -310,6 +451,21 @@ describe("automatic provider fallback within a turn", () => {
     expect(mockOpenAICreate).not.toHaveBeenCalled()
     expect(eventsNamed("engine.provider_fallback")).toEqual([])
     expect(eventsNamed("engine.provider_served")).toEqual([])
+    const fs = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const durable = JSON.parse(fs.readFileSync(join(identity.getAgentRoot(), "state", "providers", "readiness.json"), "utf8"))
+    expect(durable.lanes.outward).toMatchObject({ status: "failed", error: expect.stringContaining("credit") })
+    expect(durable.lanes.outward.backup).toBeUndefined()
+  })
+
+  it("keeps the provider failure reason without persisting an echoed credential", async () => {
+    vi.useFakeTimers()
+    setConfig()
+    mockAnthropicCreate.mockRejectedValue(httpError("400 Your credit balance is too low; key=anthropic-test-key", 400))
+    await runTurnWithTimers()
+    const fs = await vi.importActual<typeof import("node:fs")>("node:fs")
+    const saved = fs.readFileSync(join(identity.getAgentRoot(), "state", "providers", "readiness.json"), "utf8")
+    expect(saved).toContain("credit balance is too low")
+    expect(saved).not.toContain("anthropic-test-key")
   })
 
   it("does not fall back on an error that is not the provider's fault", async () => {

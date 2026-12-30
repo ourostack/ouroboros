@@ -139,7 +139,7 @@ import { redactCliArgs } from "../../../heart/daemon/cli-arg-redaction"
 import * as agentConfigCheck from "../../../heart/daemon/agent-config-check"
 import * as sessionActivity from "../../../heart/session-activity"
 import { pingProvider } from "../../../heart/provider-ping"
-import { buildAgentProviderVisibility } from "../../../heart/provider-visibility"
+import { buildAgentProviderVisibility, providerVisibilityStatusRows } from "../../../heart/provider-visibility"
 import type {
   ProviderCredentialPool,
   ProviderCredentialPoolReadResult,
@@ -3867,6 +3867,48 @@ describe("provider CLI command execution", () => {
     })
   })
 
+  it.each(["outward", "inner"] as const)("ouro check keeps only an answering backup in %s status", async (lane) => {
+    const bundlesRoot = makeTempDir("provider-cli-backup-bundles")
+    const homeDir = makeTempDir("provider-cli-backup-home")
+    writeAgentConfig(bundlesRoot, "Slugger")
+    const root = agentRoot(bundlesRoot, "Slugger")
+    const configPath = path.join(root, "agent.json")
+    const config = JSON.parse(fs.readFileSync(configPath, "utf8"))
+    const backup = { provider: "minimax", model: "MiniMax-M2.5" }
+    config.providerFallback = [backup]
+    fs.writeFileSync(configPath, JSON.stringify(config))
+    writeProviderCredentialPool(homeDir, credentialPool())
+    mockPingProvider.mockImplementation(async (provider) => provider === "minimax"
+      ? { ok: true }
+      : { ok: false, classification: "auth-failure", message: "401 invalid x-api-key" })
+
+    await runOuroCli(["check", "--agent", "Slugger", "--lane", lane], makeCliDeps(homeDir, bundlesRoot))
+    clearProviderReadinessCache()
+    const visibility = buildAgentProviderVisibility({ agentName: "Slugger", agentRoot: root, homeDir })
+    expect(visibility.lanes.find((entry) => entry.lane === lane)?.readiness).toMatchObject({
+      status: "failed", error: "401 invalid x-api-key", backup,
+    })
+    const other = lane === "outward" ? "inner" : "outward"
+    expect(visibility.lanes.find((entry) => entry.lane === other)?.readiness.status).toBe("unknown")
+    const status = await runOuroCli(["status", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot))
+    expect(status).toContain("failed: 401 invalid x-api-key; answering on the backup minimax / MiniMax-M2.5")
+    const providers = providerVisibilityStatusRows(visibility)
+    const json = await runOuroCli(["status", "--json"], makeCliDeps(homeDir, bundlesRoot, {
+      sendCommand: async () => ({ ok: true, data: { overview: {}, workers: [], senses: [], sync: [], agents: [], providers } }),
+    }))
+    expect(JSON.parse(json).providers.find((entry: { lane: string }) => entry.lane === lane)).toMatchObject({
+      readiness: "failed", detail: "401 invalid x-api-key; answering on the backup minimax / MiniMax-M2.5",
+    })
+
+    mockPingProvider.mockResolvedValue({ ok: false, classification: "auth-failure", message: "401 unavailable" })
+    await runOuroCli(["check", "--agent", "Slugger", "--lane", lane], makeCliDeps(homeDir, bundlesRoot))
+    clearProviderReadinessCache()
+    const failed = buildAgentProviderVisibility({ agentName: "Slugger", agentRoot: root, homeDir })
+    expect(failed.lanes.find((entry) => entry.lane === lane)?.readiness.backup).toBeUndefined()
+    expect(failed.lanes.find((entry) => entry.lane === lane)?.readiness.status).toBe("failed")
+    expect(await runOuroCli(["status", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot))).not.toContain("answering on the backup")
+  })
+
   it("ouro use --force records the broken binding without durable readiness state", async () => {
     emitTestEvent("provider cli use force failed readiness")
     const bundlesRoot = makeTempDir("provider-cli-force-bundles")
@@ -6069,7 +6111,7 @@ describe("provider CLI command execution", () => {
     shareSecret.mockResolvedValueOnce({ ...shared, username: "me", outcome: "updated" })
     const bare = await run("Slugger")
     expect(bare).toContain(`updated ${where}`)
-    expect(bare).toContain("no website, so no password manager will offer it. If people sign in with it, add one: ouro vault share --agent Slugger --item ops/box --website <url>")
+    expect(bare).toContain('no website, so no password manager will offer it. If people sign in with it, add one: ouro vault share --agent Slugger --item ops/box --website <url> --why "<who asked you, and what they said>"')
     shareSecret.mockResolvedValueOnce({ ...shared, username: "me", website: "box.example.test", outcome: "updated" })
     expect(await run("Slugger")).toMatch(/^website: box\.example\.test$/m)
     shareSecret.mockResolvedValueOnce({ ...shared, kept: ["website", "name"], outcome: "unchanged" })

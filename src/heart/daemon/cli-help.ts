@@ -697,8 +697,8 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro connect mail --agent <agent>",
   },
   "connect voice": {
-    description: "Let people phone an agent; on ouro-v2 it takes a Twilio account with a phone number, an OpenAI API key and the https address of a tunnel to this Mac, tests them, keeps both secrets in the keychain, starts answering, and points the number here. The file for --api-key-file has the Twilio auth token and the OpenAI key, each on its own line, or only the one to change. --number chooses among several numbers; --voice is the OpenAI voice it speaks with. Run it again to check that the number still leads here",
-    usage: "ouro connect voice [--agent <name>] [--account-sid <AC…>] [--public-url <url>] [--api-key-file <path>] [--number <number>] [--voice <name>] [--port <port>]",
+    description: "Let people phone an agent; on ouro-v2 it takes a Twilio account with a phone number, an OpenAI API key and the https address of a tunnel to this Mac, tests them, keeps both secrets in the keychain, starts answering, and points the number here. The file for --api-key-file has the Twilio auth token and the OpenAI key, each on its own line, or only the one to change. --number chooses among several numbers; --voice is the OpenAI voice it speaks with; --speech-model is the OpenAI model that reads its replies, which a new line gets by itself when the key can use one, and `none` takes it away. It takes no Azure OpenAI key: docs/migrations/v1-to-v2-cutover.md, section 3.6, has the steps for Azure. Run it again to check that the number still leads here",
+    usage: "ouro connect voice [--agent <name>] [--account-sid <AC…>] [--public-url <url>] [--api-key-file <path>] [--number <number>] [--voice <name>] [--speech-model <model>] [--port <port>]",
     example: "ouro connect voice --agent <agent>",
   },
   "connect a2a": {
@@ -894,7 +894,7 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
   "vault share": {
     description: "Copy an item from the agent's vault to the Bitwarden collection it shares with its people, so more than one place holds it. Safe to run again: the same values are left alone, and changed ones are updated in place. A sign-in arrives as a login their password manager offers on its website, with a plain name such as Starlink; --website and --name set those when the item doesn't say, and never replace what a person chose. Checks the copy by reading it back. Secret values are not printed.",
     usage: "ouro vault share [--agent <name>] --item <path> [--website <url>] [--name <name>]",
-    example: "ouro vault share --agent <agent> --item ops/porkbun/you@example.com",
+    example: 'ouro vault share --agent <agent> --item ops/porkbun/you@example.com --why "Ada asked for the registrar sign-in"',
   },
   "vault shared-login": {
     description: "Read the logins, payment cards and identities people share with the agent in Bitwarden. Alone it lists them without secrets (a card shows its brand and last 4 digits), with the organization and its members; --item gives one as JSON: a login with its password, a card or identity with its fields. To use a password without anyone reading it, pipe it on: ouro vault shared-login --item <name> | jq -r .password | <command>.",

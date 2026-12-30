@@ -463,8 +463,7 @@
     "CONTEXT_LOSS_SENTINEL_RECEIPT_FILE_LIMIT": 1
   },
   "src/heart/core.ts": {
-    "MAX_PROVIDER_ITERATIONS": 1,
-    "MAX_PROVIDER_ITERATIONS_CEILING": 1
+    "MAX_PROVIDER_ITERATIONS": 1
   },
   "src/heart/daemon/cli-exec.ts": {
     "DEFAULT_DAEMON_STARTUP_RETRY_LIMIT": 1
@@ -544,8 +543,7 @@
   "src/heart/tool-loop.ts": {
     "TOOL_LOOP_HISTORY_LIMIT": 1,
     "POLL_NO_PROGRESS_LIMIT": 1,
-    "GENERIC_REPEAT_LIMIT": 1,
-    "GLOBAL_CIRCUIT_BREAKER_LIMIT": 1
+    "GENERIC_REPEAT_LIMIT": 1
   },
   "src/mailroom/blob-store.ts": {
     "MAX_PLACEMENT_CAS_ATTEMPTS": 1,

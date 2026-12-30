@@ -218,7 +218,7 @@ async function realtimeCall(call: { initialAudio?: string } = {}) {
   vi.spyOn(mcp, "getSharedMcpManager").mockResolvedValue(null)
   const options = { ...baseOptions(outputDir, agentRoot, openai.url), conversationEngine: "openai-realtime" } as TwilioPhoneBridgeOptions
   const twilio = twilioSocket()
-  const identity: VoiceCallIdentity = { callSid: "CAone", agentName: "slugger", direction: "inbound", from: CALLER, to: LINE, engine: "openai-realtime", ...(call.initialAudio ? { initialAudio: call.initialAudio } : {}) }
+  const identity: VoiceCallIdentity = { callSid: "CAone", agentName: "slugger", direction: "inbound", from: CALLER, to: LINE, stirVerstat: "TN-Validation-Passed-A", engine: "openai-realtime", ...(call.initialAudio ? { initialAudio: call.initialAudio } : {}) }
   const session = new TwilioOpenAIRealtimeMediaStreamSession(twilio.socket, identity, options)
   session.attach()
   cleanups.push(() => session.end())
@@ -637,7 +637,7 @@ async function sipCall() {
     },
   } as unknown as TwilioPhoneBridgeOptions
   const bridge = createTwilioPhoneBridge(options)
-  const params = { CallSid: "CAsip", From: CALLER, To: LINE }
+  const params = { CallSid: "CAsip", From: CALLER, To: LINE, StirVerstat: "TN-Validation-Passed-A" }
   const dial = await bridge.handle({
     method: "POST", path: "/voice/twilio/incoming", body: new URLSearchParams(params).toString(),
     headers: { "x-twilio-signature": computeTwilioSignature({ authToken: AUTH_TOKEN, url: new URL("/voice/twilio/incoming", BASE_URL).toString(), params }) },
