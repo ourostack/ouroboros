@@ -18,9 +18,10 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{fs, thread};
 
 use ouro_arc::not_live_db;
-use ouro_core::{CancelToken, Clock, SystemClock};
-use ouro_daemon::heart::git::{SYNC_STALE_MS, address, git_in, run_until, sync_lock, tidying};
-use ouro_sandbox::{BackendKind, Launch, Limits, run_foreground};
+use ouro_core::{Clock, SystemClock};
+use ouro_daemon::heart::git::{
+    SYNC_STALE_MS, address, git_in, run_until, sync_lock, tidy, tidying,
+};
 use serde_json::{Value, json};
 
 mod unfinished;
@@ -42,10 +43,6 @@ const DEAD_LOCK: Duration = Duration::from_secs(30 * 60);
 /// How long a step waits for another git command to let go of the index.
 // 10 s: slugger-mini-ouroboros-4104 2026-12-28, #4426 proposed it and three commits in a row there took 6; guess, not measured
 const INDEX_WAIT: Duration = Duration::from_secs(10);
-
-/// When tidying counts as hung. It has its own limit, so that a slow one never fails a sync.
-// 1 day: slugger-mini-ouroboros-4080 2026-12-30, #4791 saw one outlast 15 min on a busy Mac; guess, far past any seen
-const TIDY_LIMIT_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Where the files a merge is replacing have their second names meanwhile.
 const HOLD: &str = "state/bundle-sync-hold";
@@ -1382,45 +1379,6 @@ fn record(root: &Path, now: &Value) {
     }
 }
 
-/// Tidies the repository when git finds it due, by git's own thresholds. The sync thread waits, so
-/// neither another tidy nor the next sync overlaps it, and a stop ends all that git started.
-fn tidy(root: &Path, stopped: &AtomicBool) {
-    // `gc` and not `maintenance`: git skips that without a word while `maintenance.lock` is there,
-    // and one that was killed leaves it. `gc` sees that the process its own lock names is gone.
-    let mut command = git_in(root);
-    command.args(["-c", "gc.auto=6700", "-c", "gc.autoDetach=false"]);
-    command.args(["gc", "--auto", "--quiet"]);
-    ouro_core::exec::find_program(&mut command);
-    let launch = Launch {
-        command,
-        backend: BackendKind::Unsandboxed,
-        container: None,
-    };
-    let limits = Limits {
-        timeout_ms: TIDY_LIMIT_MS,
-        ..Limits::default()
-    };
-    let cancel = CancelToken::new();
-    let ended = thread::scope(|scope| {
-        let tidying = scope.spawn(|| run_foreground(launch, false, &limits, &cancel, None));
-        while !tidying.is_finished() {
-            if stopped.load(Ordering::SeqCst) {
-                cancel.cancel();
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        tidying.join()
-    });
-    let why = match ended {
-        Ok(Ok(out)) if out.exit_code == Some(0) || out.cancelled => return,
-        Ok(Ok(out)) if out.timed_out => "it took longer than a day".to_string(),
-        Ok(Ok(out)) => format!("exit {:?}: {}", out.exit_code, out.stderr.trim()),
-        Ok(Err(e)) => e.to_string(),
-        Err(_) => "the step that runs it panicked".to_string(),
-    };
-    eprintln!("bundle sync: could not tidy the repository after a sync: {why}");
-}
-
 /// Runs one try and records it. Returns whether it worked.
 fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     // A replacement daemon may start while this one still finishes a step.
@@ -1460,7 +1418,9 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     now["maintenance"] = json!(maintaining);
     record(root, &now);
     if maintaining {
-        tidy(root, stopped);
+        if let Err(why) = tidy(root, stopped) {
+            eprintln!("bundle sync: could not tidy the repository after a sync: {why}");
+        }
         now["maintenance"] = json!(false);
         now["at_ms"] = json!(SystemClock.now_ms());
         record(root, &now);
