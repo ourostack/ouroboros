@@ -11,12 +11,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-// 1024 px: Microsoft's documented limit, read 2026-12-30; past it Teams may show nothing.
+// 1024 px: Microsoft 2026-12-04, past it Teams may take a picture and show nothing; documented
 const MAX_SIDE: u32 = 1024;
-// 1 MB: Microsoft's documented limit, read 2026-12-30; past it Teams may show nothing.
+// 1 MB: Microsoft 2026-12-04, past it Teams may take a picture and show nothing; documented
 const MAX_BYTES: usize = 1024 * 1024;
-// 12 s: this change's agent, 2026-12-30; it took 0.6 s on a loaded Mac, every Teams chat waits
-// meanwhile, and the host allows 15 (`receipt_timeout`). A guess.
+// 12 s: this change's agent 2026-12-30, every Teams chat waits meanwhile and the host allows 15
+// (`receipt_timeout`); a guess, one took 0.6 s on a loaded Mac
 const PATIENCE: Duration = Duration::from_secs(12);
 
 /// The message attachment showing `a`, or why Teams can't show it.
