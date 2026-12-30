@@ -3684,7 +3684,7 @@ impl Host {
                 // refused, don't answer another agent's identical receipt with one of our own.
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
-                    && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if text == crate::runner::REFUSAL_REPLY);
+                    && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if crate::runner::is_refusal_reply(text));
                 let notice = (!receipt)
                     .then(|| {
                         crate::runner::refusal_notice(
@@ -8016,11 +8016,11 @@ fn hosts_words(text: &str) -> bool {
         APPROVAL_NOT_SHOWN,
         APPROVAL_UNCLEAR,
         APPROVAL_NEWER,
-        crate::runner::REFUSAL_REPLY,
         control::acknowledgement(ControlIntent::Pause),
         control::acknowledgement(ControlIntent::Resume),
     ]
     .contains(&text)
+        || crate::runner::is_refusal_reply(text)
 }
 
 /// The turn whose own words went out as `key`, and the message it answers.

@@ -1222,6 +1222,10 @@ fn asked_wait(ms: Option<u64>) -> String {
 }
 
 impl ModelError {
+    /// The provider named a category this build doesn't know. Providers add new ones, and
+    /// "it gave none" is a different answer from "it gave one we can't read".
+    pub const UNLISTED_REFUSAL: &'static str = "unlisted_category";
+
     /// Only recognized category codes can cross from a provider into the private journal.
     pub fn refusal_category(reason: &str) -> Option<&str> {
         matches!(
@@ -1234,6 +1238,13 @@ impl ModelError {
                 | "policy_violation"
                 | "copyright"
                 | "safety_policy"
+                | "cyber"
+                | "bio"
+                | "frontier_llm"
+                | "reasoning_extraction"
+                | "general_harms"
+                | "cryptanalysis"
+                | Self::UNLISTED_REFUSAL
         )
         .then_some(reason)
     }
