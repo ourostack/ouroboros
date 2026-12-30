@@ -1180,8 +1180,8 @@ pub(crate) fn gave_up(arc: &ArcStore, key: &str, now_ms: u64) -> ouro_arc::Resul
             gave_up: Vec::new(),
             gave_up_ms: 0,
         }));
-        if wake.gave_up.is_empty() && wake.plain != Plain::Sent {
-            (wake.gave_up_ms, wake.plain) = (now_ms, Plain::Owed);
+        if wake.gave_up.is_empty() {
+            wake.gave_up_ms = now_ms;
         }
         if !wake.gave_up.iter().any(|known| known == key) {
             wake.gave_up.push(key.into());
