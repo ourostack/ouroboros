@@ -22,6 +22,7 @@ use ouro_core::{
 };
 use ouro_hands::CompositeTools;
 use ouro_mind::now::{NEWS_PREFIX, gist};
+use ouro_sense_host::host::Host;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -306,46 +307,17 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
 
 /// A message id alone doesn't mean there is a thread. Keep an unknown address (the message
 /// may be on another machine), and a thread started since the request by either side.
-fn answer_to(store: &ArcStore, input: &Value) -> Result<Value, String> {
+fn answer_to(store: &ArcStore, host: Option<&Host>, input: &Value) -> Result<Value, String> {
     let to = crate::hands::tools::destination(input).map_err(|e| format!("`answer_to`: {e}"))?;
     let Some(id) = to.in_reply_to else {
         return Ok(input.clone());
     };
-    // The sense host journals the message itself; a directly run turn journals its ReplyTo.
-    // A sent message's thread_id alone doesn't put it in a thread: only in_reply_to does.
-    let sql = "WITH request AS (
-        SELECT transport, coalesce(
-            nullif(trim(payload ->> '$.params.thread_id'), ''),
-            nullif(trim(payload ->> '$.params.transport_meta.reply_to.message_id'), ''),
-            nullif(trim(payload ->> '$.reply_to.in_reply_to'), '')
-        ) AS parent
-        FROM inbound_journal
-        WHERE coalesce(payload ->> '$.sense_id', payload ->> '$.reply_to.sense', transport) = ?1
-          AND coalesce(payload ->> '$.params.conversation_id', payload ->> '$.reply_to.conversation_id') = ?2
-          AND trim(coalesce(payload ->> '$.params.transport_meta.message_id',
-                            payload ->> '$.params.transport_meta.message_guid',
-                            payload ->> '$.reply_to.message_id')) = ?3
-          AND payload ->> '$.params.transport_meta.reaction' IS NULL
-          AND payload ->> '$.params.transport_meta.late_transcript' IS NULL
-        ORDER BY seq DESC LIMIT 1
-    )
-    SELECT 'true' FROM request r WHERE r.parent IS NULL
-      AND NOT EXISTS (
-        SELECT 1 FROM inbound_journal
-        WHERE transport = r.transport AND json_extract(payload, '$.params.conversation_id') = ?2
-          AND coalesce(payload ->> '$.sense_id', transport) = ?1
-          AND payload ->> '$.params.transport_meta.reaction' IS NULL
-          AND (trim(payload ->> '$.params.thread_id') = ?3
-            OR trim(payload ->> '$.params.transport_meta.reply_to.message_id') = ?3)
-      )
-      AND NOT EXISTS (
-        SELECT 1 FROM side_effect_journal j JOIN side_effect_payloads p USING (idempotency_key)
-        WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
-          AND p.payload ->> '$.transport' = r.transport
-          AND p.payload ->> '$.conversation_id' = ?2 AND p.payload ->> '$.in_reply_to' = ?3
-      )";
+    let (transport, chat) = host.map_or_else(
+        || (to.sense.into(), to.conversation_id.into()),
+        |h| h.goes_to(to.sense, to.conversation_id),
+    );
     let main = store
-        .find_payload(sql, &[to.sense, to.conversation_id, id])
+        .find_payload(MAIN_CHAT, &[&transport, &chat, id, to.sense])
         .map_err(|e| format!("could not check the thread for `answer_to`: {e}"))?;
     let mut address = input.clone();
     if main.is_some()
@@ -356,9 +328,57 @@ fn answer_to(store: &ArcStore, input: &Value) -> Result<Value, String> {
     Ok(address)
 }
 
+// The host journals each message; a directly run turn journals its ReplyTo. Reactions can
+// reuse the original id. A send's thread_id alone doesn't put it in a thread, only in_reply_to.
+// iMessage accepts an exact id first, then a unique case-insensitive prefix in that chat.
+const MAIN_CHAT: &str = "
+WITH received AS NOT MATERIALIZED (
+    SELECT trim(coalesce(payload ->> '$.params.transport_meta.message_id',
+                         payload ->> '$.params.transport_meta.message_guid')) AS id,
+           coalesce(nullif(trim(payload ->> '$.params.transport_meta.reply_to.message_id'), ''),
+                    nullif(trim(payload ->> '$.params.thread_id'), '')) AS parent
+    FROM inbound_journal
+    WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
+      AND coalesce(payload ->> '$.sense_id', transport) = ?4
+      AND payload ->> '$.params.transport_meta.reaction' IS NULL
+      AND payload ->> '$.params.content_blocks[0].kind' IS NOT 'reaction'
+      AND payload ->> '$.params.transport_meta.late_transcript' IS NULL
+    UNION ALL
+    SELECT trim(payload ->> '$.reply_to.message_id'), nullif(trim(payload ->> '$.reply_to.in_reply_to'), '')
+    FROM inbound_journal
+    WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') IS NULL
+      AND payload ->> '$.reply_to.conversation_id' = ?2 AND payload ->> '$.reply_to.sense' = ?4
+), sent AS NOT MATERIALIZED (
+    SELECT j.receipt, p.payload ->> '$.in_reply_to' AS parent
+    FROM side_effect_journal j JOIN side_effect_payloads p USING (idempotency_key)
+    WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
+      AND p.payload ->> '$.transport' = ?1 AND p.payload ->> '$.conversation_id' = ?2
+), ids AS (
+    SELECT id FROM received UNION SELECT parent FROM received
+    UNION SELECT receipt ->> '$.external_message_id' FROM sent
+    UNION SELECT part.value FROM sent, json_each(receipt, '$.other_message_ids') part
+), target AS (
+    SELECT CASE WHEN ?1 != 'imessage' OR EXISTS (SELECT 1 FROM received WHERE id = ?3)
+        THEN ?3 ELSE (SELECT min(id) FROM ids
+            WHERE substr(id, 1, length(?3)) = ?3 COLLATE NOCASE HAVING count(*) = 1)
+        END AS id
+)
+SELECT 'true' FROM target t
+WHERE EXISTS (SELECT 1 FROM received WHERE id = t.id)
+  AND NOT EXISTS (SELECT 1 FROM received WHERE parent = t.id OR (id = t.id AND parent IS NOT NULL))
+  AND NOT EXISTS (
+    SELECT 1 FROM sent s WHERE s.parent = t.id OR (
+        ?1 = 'imessage' AND length(s.parent) > 0
+        AND substr(t.id, 1, length(s.parent)) = s.parent COLLATE NOCASE
+        AND NOT EXISTS (SELECT 1 FROM ids WHERE id != t.id
+            AND substr(id, 1, length(s.parent)) = s.parent COLLATE NOCASE)
+    )
+  )";
+
 /// The `hand_off` tool: hands a job off, says something to one, or asks from inside one.
 pub(crate) fn call(
     store: &ArcStore,
+    host: Option<&Host>,
     redactor: &SecretRedactor,
     now_ms: u64,
     input: &Value,
@@ -367,7 +387,7 @@ pub(crate) fn call(
     ctx.needs_friend("hand_off")?;
     let given = |key: &str| text(input, key).is_some();
     match (given("job"), given("say") || given("id"), given("ask")) {
-        (true, false, false) => start(store, now_ms, input, ctx),
+        (true, false, false) => start(store, host, now_ms, input, ctx),
         (false, true, false) => say(store, input, ctx),
         (false, false, true) => ask(store, redactor, input, ctx),
         _ => Err(
@@ -378,7 +398,13 @@ pub(crate) fn call(
     }
 }
 
-fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Result<Value, String> {
+fn start(
+    store: &ArcStore,
+    host: Option<&Host>,
+    now_ms: u64,
+    input: &Value,
+    ctx: &ToolContext,
+) -> Result<Value, String> {
     if job_in(&ctx.session_id).is_some_and(|id| of(store, id).is_some()) {
         return Err(
             "you are in a job that was handed off, and nothing would come back to it from another; \
@@ -391,7 +417,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
     let answer_to = match &input["answer_to"] {
         Value::Null => None,
         to if text(to, "sense").is_some() && text(to, "conversation_id").is_some() => {
-            Some(answer_to(store, to)?)
+            Some(answer_to(store, host, to)?)
         }
         _ => {
             return Err(

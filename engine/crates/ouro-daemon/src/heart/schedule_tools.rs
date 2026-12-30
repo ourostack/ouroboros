@@ -21,6 +21,7 @@ use ouro_core::{
     ToolOutcome, Trust, random_hex,
 };
 use ouro_hands::alarms;
+use ouro_sense_host::host::Host;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -82,6 +83,7 @@ impl HabitRunnerSlot {
 /// and `run_habit_now`.
 pub struct ScheduleTools {
     store: Arc<ArcStore>,
+    sense_host: Arc<Mutex<Option<Host>>>,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
     on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -132,6 +134,7 @@ impl ScheduleTools {
     pub fn new(store: Arc<ArcStore>, clock: Arc<dyn Clock>) -> Self {
         Self {
             store,
+            sense_host: Arc::default(),
             clock,
             redactor: Arc::new(SecretRedactor::new()),
             on_arc_write: None,
@@ -142,6 +145,11 @@ impl ScheduleTools {
             jobs: None,
             is_card: Arc::new(|_| false),
         }
+    }
+
+    pub(crate) fn with_sense_host(mut self, host: Arc<Mutex<Option<Host>>>) -> Self {
+        self.sense_host = host;
+        self
     }
 
     pub(crate) fn with_jobs(mut self, jobs: Arc<ouro_hands::JobManager>) -> Self {
@@ -441,7 +449,19 @@ impl ScheduleTools {
 
     fn hand_off(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let now_ms = self.clock.now_ms();
-        let done = hand_off::call(&self.store, &self.redactor, now_ms, input, ctx)?;
+        let host = self
+            .sense_host
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let done = hand_off::call(
+            &self.store,
+            host.as_ref(),
+            &self.redactor,
+            now_ms,
+            input,
+            ctx,
+        )?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
