@@ -766,10 +766,11 @@ fn doctor_finds_a_sibling_without_notes_until_down_confirms_its_stop() {
     copy.start_with(&["--synthetic", "--sense-socket", "state/test.sock"]);
     let first = wait_for(
         "local start before a shared note",
-        Duration::from_secs(20),
+        Duration::from_secs(60),
         || {
             let data = doctor();
-            // It reads before it publishes, so the missing remote can be the reason at first.
+            // It reads before it publishes: the missing remote can be the reason at first, and
+            // that read alone may take git's 20 seconds.
             data["local_copies"][0]["note_problem"]
                 .as_str()
                 .is_some_and(|why| why.contains("no key"))
@@ -834,7 +835,10 @@ fn doctor_finds_a_sibling_without_notes_until_down_confirms_its_stop() {
     assert!(stopped["local_copies"][0]["stop"].is_null());
     copy.start_with(&["--synthetic", "--sense-socket", "state/restarted.sock"]);
     let back = doctor();
-    assert_ne!(back["local_copies"][0]["pid"], record["pid"]);
+    assert_eq!(
+        back["local_copies"][0]["pid"],
+        copy.daemon.as_ref().unwrap().id()
+    );
     assert!(back["local_copies"][0]["stopped_ms"].is_null());
     assert_eq!(run(&home, &root, &["down"])["ok"], true);
     assert!(copy.daemon.take().unwrap().wait().unwrap().success());
