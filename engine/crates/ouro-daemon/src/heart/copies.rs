@@ -56,7 +56,7 @@ pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) mod cancels;
 mod channels;
-pub use channels::{Claim, Claimed, claim, give_back};
+pub use channels::{Claim, Claimed, claim, give_back, recorded};
 pub(crate) mod loss;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;

@@ -7260,6 +7260,32 @@ fn an_outage_or_a_quick_restart_leaves_a_computer_its_channel() {
     assert!(a.takes_in(&w.message("two")));
 }
 
+/// Teams may be on several computers on purpose, until it was brought to one.
+#[test]
+fn a_channel_with_one_address_is_turned_away_only_once_it_was_brought() {
+    let w = World::new();
+    let a = w.start("mini");
+    w.pass(3 * MINUTE, &[&a]);
+    drop(a);
+    w.clock.advance(25 * MINUTE);
+    let a = w.start("mini");
+    assert_eq!(a.host.refuses("teams"), None);
+    // Its name comes from the record, for one that never wrote a note.
+    let mut place = w.place("studio", "id-of-studio", "host-studio");
+    place.name = "Ari's  studio".into();
+    let brought = claim(&place, "teams", w.clock.now_ms()).unwrap();
+    assert!(matches!(brought, Claim::Ours(_)));
+    w.pass(MINUTE, &[&a]);
+    let studio = "Ari's studio".to_string();
+    assert_eq!(a.host.refuses("teams"), Some(Refusal::Has(studio.clone())));
+    assert_eq!(a.host.refuses("a2a"), None);
+    let lost = w.claims("mini", "teams");
+    assert!(
+        matches!(&lost, Claim::Theirs(name) if *name == studio),
+        "{lost:?}"
+    );
+}
+
 #[test]
 fn a_claim_that_came_to_nothing_leaves_the_channel_as_it_was() {
     let w = World::new();

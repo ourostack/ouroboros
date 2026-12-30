@@ -225,13 +225,30 @@ pub fn check(
                 && !running.as_ref().is_some_and(|(_, alive)| *alive)
             {
                 let word = agent_word(bundle.root());
-                return SenseVerdict {
-                    says: format!("moved to {machine}, where it isn't connected now"),
-                    problem: Some(Problem {
-                        code: codes::SENSE_DISCONNECTED,
-                        fix: format!(
+                let heard = copies.as_array().into_iter().flatten();
+                let heard = heard
+                    .filter(|c| c["here"] == false && c["name"] == machine)
+                    .any(|c| c["alive"] == true || c["stopped"] == true);
+                let (says, fix) = match heard {
+                    true => (
+                        format!("moved to {machine}, where it isn't connected now"),
+                        format!(
                             "start the agent on {machine} and run `ouro-v2 doctor` there; to have the channel here instead, run `ouro-v2 senses --bring --agent {word}` here once the agent no longer runs there"
                         ),
+                    ),
+                    // It may be working there: this machine may be the one that is cut off.
+                    false => (
+                        format!("moved to {machine}, which hasn't been heard from lately"),
+                        format!(
+                            "check that {machine} is up and both machines are online; run `ouro-v2 senses --bring --agent {word}` here only if {machine} is gone for good, or two copies could answer the same person"
+                        ),
+                    ),
+                };
+                return SenseVerdict {
+                    says,
+                    problem: Some(Problem {
+                        code: codes::SENSE_DISCONNECTED,
+                        fix,
                         actor: RepairActor::AgentRunnable,
                     }),
                     runs_on: Some(machine.into()),
@@ -1322,22 +1339,38 @@ mod tests {
             assert_eq!(nobody.runs_on, None);
         }
         // The daemon turned it away: its record says where it went, even while nobody has it.
-        let refused = |why: &str, says: Value, alive: bool, senses: Value| {
+        let refused = |why: &str, says: Value, copy: Value| {
             let mut sense = json!({"id": "imessage", "connected": false});
             sense[why] = says;
-            run(Some(&live(json!([sense]), false)), false, alive, senses)
+            let live = live(json!([sense]), false);
+            check(&b, Some(&live), &db, NOW, &SecretRedactor::new(), &|| {
+                json!([copy])
+            })
+            .remove(0)
         };
-        let to = |alive, senses| refused("moved_to", json!("new-mac"), alive, senses);
+        let to = |alive: bool, senses: Value| {
+            let copy = json!({"name": "new-mac", "here": false, "alive": alive, "senses": senses});
+            refused("moved_to", json!("new-mac"), copy)
+        };
         assert_eq!(
             to(true, json!(["imessage"])).says,
             "runs on new-mac, not here"
         );
-        for moved in [to(false, json!(["imessage"])), to(true, json!([]))] {
-            assert_eq!(moved.says, "moved to new-mac, where it isn't connected now");
+        let silent = "moved to new-mac, which hasn't been heard from lately";
+        for (moved, says) in [
+            (
+                to(true, json!([])),
+                "moved to new-mac, where it isn't connected now",
+            ),
+            (to(false, json!(["imessage"])), silent),
+            (to(false, json!([])), silent),
+        ] {
+            assert_eq!(moved.says, says);
             assert_eq!(moved.runs_on.as_deref(), Some("new-mac"));
-            assert!(moved.problem.unwrap().fix.contains("senses --bring"));
+            let fix = moved.problem.unwrap().fix;
+            assert_eq!(fix.contains("two copies could answer"), says == silent);
         }
-        let unsure = refused("may_have_moved", json!(true), false, json!([]));
+        let unsure = refused("may_have_moved", json!(true), json!({}));
         assert!(unsure.says.contains("has read whether another"));
         assert!(!unsure.ok());
         // Paused, it is off here too, unless it is still connected: messages may come only here.

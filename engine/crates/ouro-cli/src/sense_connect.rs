@@ -254,15 +254,16 @@ fn on_this<T>(
             false => restart_cli::start_again(bundle, ready.busy),
         },
         copies: &|| copies::report(bundle, daemon.clock().now_ms()),
-        claim: &|sense| {
-            let place = Place::of(bundle);
-            let claim = |place| copies::claim(&place, sense, daemon.clock().now_ms());
-            place.map(claim).transpose()
+        claim: &|sense, only_recorded| match Place::of(bundle) {
+            Some(place) if !only_recorded || copies::recorded(&place, sense)? => {
+                copies::claim(&place, sense, daemon.clock().now_ms()).map(Some)
+            }
+            _ => Ok(None),
         },
         give_back: &|claimed| {
             Place::of(bundle).map_or(Ok(()), |place| copies::give_back(&place, claimed))
         },
-        theirs: RefCell::default(),
+        theirs: &RefCell::default(),
         senses: &|| {
             let (_, client) = live_client_for(bundle).ok_or("the daemon does not answer")?;
             client.senses()
@@ -306,11 +307,11 @@ struct Connect<'a> {
     /// What the agent's copies on other machines last said, as [`copies::report`] gives it.
     copies: &'a dyn Fn() -> Value,
     /// Makes this computer the one that has a sense's channel ([`copies::claim`]); `None` without
-    /// other computers to ask.
-    claim: &'a dyn Fn(&str) -> Result<Option<Claim>, String>,
+    /// other computers to ask, or without a record when only one that has one is to be claimed.
+    claim: &'a dyn Fn(&str, bool) -> Result<Option<Claim>, String>,
     give_back: &'a dyn Fn(&Claimed) -> Result<(), String>,
     /// The computer that took the channel just before this one tried to.
-    theirs: RefCell<Option<String>>,
+    theirs: &'a RefCell<Option<String>>,
     senses: &'a dyn Fn() -> Result<Value, String>,
     pause: Duration,
     /// Whether the daemon has read lately what its copies on other machines are doing.
@@ -1277,16 +1278,18 @@ impl Connect<'_> {
         ran
     }
 
-    /// Makes this computer the one that has the channel. One it has already stays as it is, and
-    /// so does one whose address picks the computer, unless two may be bringing it at once.
+    /// Makes this computer the one that has the channel. One whose address picks the computer may
+    /// be set up on several, until it was brought to one.
     fn claimed(&self, ready: &Ready) -> Result<Option<Claimed>, String> {
-        let one_address = self.channel.one_address && self.bringing.is_none();
-        if ready.bound || self.channel.id == AGENTS.id || one_address {
+        if self.channel.id == AGENTS.id {
             return Ok(None);
         }
+        let only_recorded = self.channel.one_address && self.bringing.is_none();
         let name = self.channel.name;
-        match (self.claim)(self.channel.id) {
+        match (self.claim)(self.channel.id, only_recorded) {
             Ok(None) => Ok(None),
+            // It works here already, so a remote out of reach is no reason to leave it as it was.
+            Err(_) if ready.bound => Ok(None),
             Ok(Some(Claim::Ours(claimed))) => Ok(Some(claimed)),
             Ok(Some(Claim::Theirs(machine))) => {
                 let problem = format!("{machine} has just taken {name}, so it stays there");
@@ -1911,12 +1914,14 @@ mod tests {
                 hears: &|| self.hears,
                 hears_limit: Duration::from_millis(5),
                 copies: &|| self.copies.clone(),
-                claim: &|sense| match &self.place {
-                    Some(place) => copies::claim(place, sense, 1_800_000_000_000).map(Some),
-                    None => Ok(None),
+                claim: &|sense, only_recorded| match &self.place {
+                    Some(place) if !only_recorded || copies::recorded(place, sense)? => {
+                        copies::claim(place, sense, 1_800_000_000_000).map(Some)
+                    }
+                    _ => Ok(None),
                 },
                 give_back: &|claimed| copies::give_back(self.place.as_ref().unwrap(), claimed),
-                theirs: RefCell::default(),
+                theirs: &RefCell::default(),
                 senses: &|| {
                     let mut says = self.says.borrow_mut();
                     let mut now = if says.len() > 1 {

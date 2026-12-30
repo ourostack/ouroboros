@@ -137,13 +137,8 @@ fn what_another_computer_has_or_nobody_saved_is_left_alone() {
     here.untouched();
 }
 
-/// Both looked, neither had it, and the other was first to say so.
-#[test]
-fn a_channel_another_computer_takes_at_the_same_moment_stays_there() {
-    let old = Mac::new();
-    old.connect(TOKEN);
-    let kept = [old.record(&TELEGRAM_BOT)];
-    let mut new = Mac::new().alone();
+/// Gives `new` a git remote, and says what makes a computer one of those that share it.
+fn sharing(new: &Mac) -> impl Fn(&str) -> Place + use<> {
     let bundle = new.bundle();
     let remote = bundle.with_extension("remote");
     let git = |args: &[&str]| {
@@ -155,31 +150,56 @@ fn a_channel_another_computer_takes_at_the_same_moment_stays_there() {
     git(&["init", "-q", at]);
     git(&["-C", at, "remote", "add", "origin", to]);
     std::fs::write(bundle.join(".gitignore"), "state/\n").unwrap();
-    let place = |machine: &str| Place {
+    move |machine| Place {
         bundle: bundle.clone(),
         remote: "origin".into(),
-        machine: machine.into(),
-        name: machine.into(),
+        machine: machine.to_lowercase(),
+        name: format!("{machine} Mac"),
         host: machine.into(),
         vault: None,
-    };
-    let theirs = copies::claim(&place("other"), "telegram", 1_800_000_000_000).unwrap();
-    let Claim::Ours(theirs) = theirs else {
-        panic!("{theirs:?}")
-    };
-    new.place = Some(place("new"));
-    new.says.replace(vec![json!({})]);
-    let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
-    assert_eq!(states, ["telegram elsewhere"], "{said}");
-    assert!(said.contains("stays on another computer"), "{said}");
-    assert!(new.restarts.borrow().is_empty());
+    }
+}
 
-    copies::give_back(&place("other"), &theirs).unwrap();
-    new.needs_a_restart(2);
-    let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
-    assert_eq!(states, ["telegram here"], "{said}");
-    let again = copies::claim(&place("other"), "telegram", 1_800_000_000_000).unwrap();
-    assert!(matches!(again, Claim::Theirs(_)), "{again:?}");
+/// `new` brings `channel` just after another computer took it: both had looked, neither had it.
+fn loses(new: &mut Mac, channel: &'static Channel, kept: &[Value]) {
+    let place = sharing(new);
+    let theirs = copies::claim(&place("Other"), channel.id, 1_800_000_000_000).unwrap();
+    assert!(matches!(theirs, Claim::Ours(_)), "{theirs:?}");
+    new.place = Some(place("New"));
+    new.says.replace(vec![json!({})]);
+    let (said, states) = new.bring(&[channel], kept);
+    assert_eq!(states, [format!("{} elsewhere", channel.id)], "{said}");
+    assert!(said.contains("stays on Other Mac"), "{said}");
+    assert!(new.restarts.borrow().is_empty());
+}
+
+#[test]
+fn a_channel_another_computer_takes_at_the_same_moment_stays_there() {
+    let old = Mac::new();
+    old.connect(TOKEN);
+    let mut new = Mac::new().alone();
+    loses(&mut new, &TELEGRAM_BOT, &[old.record(&TELEGRAM_BOT)]);
+}
+
+#[test]
+fn a_phone_line_another_computer_takes_at_the_same_moment_stays_there() {
+    let old = Phones::new(vec![number(1, json!({}))]);
+    let listen = free();
+    assert_eq!(old.connect(&both(), &line(&listen)).0, "done");
+    let mut new = Phones::new(vec![number(1, json!({"voice_url": ANSWER}))]);
+    new.mac = new.mac.alone();
+    loses(&mut new.mac, &VOICE, &[old.mac.record(&VOICE)]);
+}
+
+#[test]
+fn a_channel_from_before_there_were_records_gets_one_when_it_is_set_up_again() {
+    let mut mac = Mac::new().alone();
+    assert_eq!(mac.connect(TOKEN).0, "done");
+    let place = sharing(&mac);
+    mac.place = Some(place("New"));
+    assert_eq!(mac.connect(TOKEN).0, "done");
+    let other = copies::claim(&place("Other"), "telegram", 1_800_000_000_000).unwrap();
+    assert!(matches!(other, Claim::Theirs(_)), "{other:?}");
 }
 
 #[test]

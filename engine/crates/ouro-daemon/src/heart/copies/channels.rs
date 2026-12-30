@@ -1,4 +1,4 @@
-//! Which computer has each channel that a computer collects for itself: Telegram, iMessage, mail.
+//! Which computer has each of the agent's channels.
 //!
 //! A channel moves with `ouro connect` or `ouro-v2 senses --bring`, which [`claim`]s it: one record
 //! for each channel, at `refs/ouro/channels/<sense>` on the bundle's git remote, naming the computer
@@ -9,8 +9,9 @@
 //! A copy that was away long enough for another to have taken its channels turns them away until it
 //! has read the records again. One that ran all through an outage carries on.
 //!
-//! Teams and Voice deliver to one address, which already picks the computer, so nothing is turned
-//! away for them; their record only settles which of two computers sets them up.
+//! Teams and Voice deliver to one address, so several computers may run them on purpose: they get a
+//! record only once they are brought, and one that was away keeps them unless it knows of one. A2A
+//! never moves.
 
 use super::{Copies, MINUTE, Note, Place, SILENT, lock, read_notes};
 use ouro_sense_host::host::Refusal;
@@ -29,7 +30,31 @@ const COLLECTED: [&str; 3] = ["telegram", "imessage", "mail"];
 const LATELY: u64 = 20 * MINUTE;
 
 /// Which computer each channel's record names.
-pub(super) type Owners = HashMap<String, String>;
+pub(super) type Owners = HashMap<String, Owner>;
+
+#[derive(Clone)]
+pub(super) struct Owner {
+    machine: String,
+    name: String,
+}
+
+impl Owner {
+    /// From `<machine id> <when> <its name>`.
+    fn read(words: &str) -> Option<(Self, u64)> {
+        let mut words = words.splitn(3, ' ');
+        let machine = words.next().filter(|m| !m.is_empty())?.into();
+        let at_ms = words.next().and_then(|at| at.parse().ok()).unwrap_or(0);
+        let name = words.next().unwrap_or_default().into();
+        Some((Self { machine, name }, at_ms))
+    }
+
+    fn name(&self) -> String {
+        match self.name.as_str() {
+            "" => "another computer".into(),
+            name => name.into(),
+        }
+    }
+}
 
 /// What became of a claim.
 #[derive(Debug)]
@@ -50,7 +75,7 @@ pub struct Claimed {
 
 struct Record {
     commit: String,
-    machine: String,
+    owner: Owner,
     at_ms: u64,
 }
 
@@ -63,16 +88,15 @@ fn record(place: &Place, sense: &str) -> Result<Option<Record>, String> {
     let name = format!("{CLAIMING}{sense}");
     let format = "--format=%(objectname) %(contents:subject)";
     let said = git(place, &["for-each-ref", format, &name], None)?;
-    let mut words = said.split_whitespace();
-    let Some(commit) = words.next() else {
-        return Ok(None);
-    };
-    let machine = words.next().unwrap_or_default().to_string();
-    let at_ms = words.next().and_then(|at| at.parse().ok()).unwrap_or(0);
-    Ok(Some(Record {
-        commit: commit.into(),
-        machine,
-        at_ms,
+    let read = said.split_once(' ');
+    Ok(read.and_then(|(commit, words)| {
+        let (owner, at_ms) = Owner::read(words)?;
+        let commit = commit.into();
+        Some(Record {
+            commit,
+            owner,
+            at_ms,
+        })
     }))
 }
 
@@ -82,10 +106,11 @@ fn fetch(place: &Place) -> Result<(), String> {
     git(place, &[&args[..], &[&place.remote, &refs]].concat(), None).map(drop)
 }
 
-fn name_of(notes: &[Note], machine: &str) -> String {
-    let note = notes.iter().find(|n| n.machine == machine);
-    let name = note.map(|n| n.name.clone()).filter(|n| !n.is_empty());
-    name.unwrap_or_else(|| "another computer".into())
+/// Whether `sense` has a record, whichever computer it names.
+pub fn recorded(place: &Place, sense: &str) -> Result<bool, String> {
+    place.open()?;
+    fetch(place)?;
+    Ok(record(place, sense)?.is_some())
 }
 
 /// Takes the channel `sense` for this computer, unless another took it lately. The caller has
@@ -93,32 +118,32 @@ fn name_of(notes: &[Note], machine: &str) -> String {
 pub fn claim(place: &Place, sense: &str, now: u64) -> Result<Claim, String> {
     place.open()?;
     fetch(place)?;
-    let notes = || read_notes(place).unwrap_or_default().0;
     let before = record(place, sense)?;
-    if let Some(theirs) = before.as_ref().filter(|r| r.machine != place.machine) {
-        let notes = notes();
+    if let Some(theirs) = before.as_ref().filter(|r| r.owner.machine != place.machine) {
+        let notes: Vec<Note> = read_notes(place).unwrap_or_default().0;
         // One that stopped since then has given it up.
         let stopped = notes.iter().any(|n| {
-            n.machine == theirs.machine
+            n.machine == theirs.owner.machine
                 && n.stopped
                 && n.at_ms > theirs.at_ms
                 && now.saturating_sub(n.at_ms) >= SILENT
         });
         if now.abs_diff(theirs.at_ms) < LATELY && !stopped {
-            return Ok(Claim::Theirs(name_of(&notes, &theirs.machine)));
+            return Ok(Claim::Theirs(theirs.owner.name()));
         }
     }
     let before = before.map(|r| r.commit).unwrap_or_default();
     let tree = git(place, &["mktree"], Some(""))?;
-    let words = format!("{} {now}", place.machine);
+    let name: Vec<&str> = place.name.split_whitespace().collect();
+    let words = format!("{} {now} {}", place.machine, name.join(" "));
     let commit = git(place, &["commit-tree", &tree, "-F", "-"], Some(&words))?;
     if let Err(problem) = replace(place, sense, &before, &commit) {
         // Its answer can be lost after the remote took it.
         fetch(place).map_err(|_| problem.clone())?;
         match record(place, sense)? {
             Some(now) if now.commit == commit => {}
-            Some(now) if now.commit != before && now.machine != place.machine => {
-                return Ok(Claim::Theirs(name_of(&notes(), &now.machine)));
+            Some(now) if now.commit != before && now.owner.machine != place.machine => {
+                return Ok(Claim::Theirs(now.owner.name()));
             }
             _ => return Err(problem),
         }
@@ -165,9 +190,9 @@ fn owners(place: &Place) -> Option<Owners> {
     let format = "--format=%(refname) %(contents:subject)";
     let said = git(place, &["for-each-ref", format, CHANNELS], None).ok()?;
     let one = |line: &str| {
-        let mut words = line.split_whitespace();
-        let sense = words.next()?.strip_prefix(CHANNELS)?.to_string();
-        Some((sense, words.next()?.to_string()))
+        let (sense, words) = line.split_once(' ')?;
+        let sense = sense.strip_prefix(CHANNELS)?.to_string();
+        Some((sense, Owner::read(words)?.0))
     };
     Some(said.lines().filter_map(one).collect())
 }
@@ -274,21 +299,16 @@ impl Copies {
     }
 
     pub(super) fn refusal(&self, sense: &str) -> Option<Refusal> {
-        if !COLLECTED.contains(&sense) {
-            return None;
-        }
         let now = self.clock.now_ms();
         let state = lock(&self.state);
         let channels = &state.channels;
         if let Some(owner) = channels.owners.get(sense)
-            && *owner != self.place.machine
+            && owner.machine != self.place.machine
         {
-            let note = state.peers.get(owner).map(|p| p.note.name.clone());
-            let name = note.filter(|n| !n.is_empty());
-            return Some(Refusal::Has(
-                name.unwrap_or_else(|| "another computer".into()),
-            ));
+            return Some(Refusal::Has(owner.name()));
         }
-        (channels.unsure || channels.up.was_away(now)).then_some(Refusal::Unsure)
+        // One with a record was brought here, so it can be brought elsewhere.
+        let moves = COLLECTED.contains(&sense) || channels.owners.contains_key(sense);
+        (moves && (channels.unsure || channels.up.was_away(now))).then_some(Refusal::Unsure)
     }
 }
