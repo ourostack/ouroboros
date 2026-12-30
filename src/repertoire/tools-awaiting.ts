@@ -293,6 +293,7 @@ async function askOwnerTool(name: string, observation: string, question: unknown
 
     let alert: AwaitAlertResult | null = null
     let sent = false
+    let ownerMessage: string | undefined
     if (isA2A) {
       try {
         alert = await deliverAwaitAlert({ awaitFile: { ...existing, alert: "a2a" }, reason: "asked_owner", observation: question, content: question, deliveryId: noticeId, agentRoot, agentName, deliveryDeps: resolveDeliveryDeps(agentName) })
@@ -300,10 +301,11 @@ async function askOwnerTool(name: string, observation: string, question: unknown
         emitNervesEvent({ level: "error", component: "repertoire", event: "repertoire.await_alert_error", message: "await alert delivery threw", meta: { agent: agentName, name, error: error instanceof Error ? error.message : String(error) } })
       }
       sent = delivered(alert)
+      if (sent) ownerMessage = alert?.delivery?.detail
     }
     if (!sent) {
       try {
-        await (injected.notifyOwner ? injected.notifyOwner(agentName) : defaultNotifyOwner(agentName))({ noticeId, text: ownerText })
+        ownerMessage = (await (injected.notifyOwner ? injected.notifyOwner(agentName) : defaultNotifyOwner(agentName))({ noticeId, text: ownerText })) ?? undefined
       } catch (error) {
         return failedAskOwner(agentName, name, error)
       }
@@ -343,6 +345,7 @@ async function askOwnerTool(name: string, observation: string, question: unknown
     return JSON.stringify({
       verdict: "ask_owner",
       asked: true,
+      ...(ownerMessage ? { ownerMessage } : {}),
       archived: awaitDoneFilePath(agentRoot, name),
       alert: summary(alert),
       ...(tellsFriend ? { filerNotice: summary(friendNotice) } : {}),
@@ -507,7 +510,7 @@ async function resolveAwaitTool(name: string, verdict: string, observation: stri
   const existing = readAwaitDefinition(agentRoot, name)
   if (!existing) {
     if (verdict === "ask_owner" && readAwaitDoneDefinition(agentRoot, name)?.status === "asked_owner") {
-      return JSON.stringify({ error: `await "${name}" has already asked the owner and is closed; wait for the owner's reply instead of asking again`, code: "already-asked-owner" })
+      return JSON.stringify({ error: `await "${name}" already submitted its question for the owner and is closed; check the earlier result before waiting for a reply`, code: "already-asked-owner" })
     }
     return JSON.stringify({ error: `await "${name}" not found in awaiting/`, code: "await-not-found" })
   }
@@ -847,7 +850,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       type: "function",
       function: {
         name: "resolve_await",
-        description: "Resolve a pending await. yes: condition met; archives and fires the alert. no: anything else, including not yet or unable to tell; records the observation and polling continues. ask_owner (with question and choices): closes the await and asks my owner to decide, once; only when the condition cannot be met without their decision.",
+        description: "Resolve a pending await. yes: condition met; archives and fires the alert. no: anything else, including not yet or unable to tell; records the observation and polling continues. ask_owner (with question and choices): closes the await and sends or holds a question for my owner, possibly through their main agent; the result says what happened, not whether the owner saw it; only when the condition cannot be met without their decision.",
         parameters: {
           type: "object",
           properties: {
@@ -902,7 +905,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       { code: "house-care-only-no", means: "The daily house-care sweep never resolves; it takes only verdict no.", fix: "Resolve it with verdict no and a one-line observation; send any owner digest with house_digest_send." },
       { code: "outside-request", means: "This conversation may touch only the await filed for its own current request, and this one isn't it.", fix: "Leave other awaits alone; the conversation that filed one, or its own tick, resolves it." },
       { code: "await-binding-inactive", means: "The request or event this await served is gone, expired or no longer matches, so I closed the await; the reason is the error text.", fix: "Stop checking it; file a new await only if someone still needs the answer." },
-      { code: "already-asked-owner", means: "This await already asked the owner and is closed.", fix: "Wait for the owner's reply instead of asking again." },
+      { code: "already-asked-owner", means: "This await already submitted its question for the owner and is closed.", fix: "Check the earlier result before waiting for a reply; don't ask again." },
       { code: "invalid-ask-owner", means: "ask_owner needs a question and 2 to 4 non-empty choices without |; the error says which part is wrong.", fix: "Call again with question in plain words and 2 to 4 short choices." },
       { code: "ask-in-flight", means: "The owner is being asked about this await right now.", fix: "Wait for the owner's reply; don't ask again." },
       { code: "ask-limit-reached", means: "The owner has been asked too often in the last day, for this requester or for all of them.", fix: "Resolve with verdict no and an observation, and keep checking; don't retry ask_owner." },

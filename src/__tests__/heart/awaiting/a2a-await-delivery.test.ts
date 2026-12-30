@@ -12,7 +12,7 @@ let agentRoot = ""
 vi.mock("../../../heart/identity", () => ({ getAgentRoot: () => agentRoot }))
 
 const mockSendTelegramOwnerNotice = vi.fn()
-vi.mock("../../../senses/telegram", () => ({ sendTelegramOwnerNotice: (...args: any[]) => mockSendTelegramOwnerNotice(...args) }))
+vi.mock("../../../senses/telegram", () => ({ sendTelegramOwnerNoticeWithDetail: (...args: any[]) => mockSendTelegramOwnerNotice(...args) }))
 
 import { FileFriendStore } from "@ouro.bot/friends"
 import { mockOwners } from "../../test-helpers/replay-owners"
@@ -61,7 +61,7 @@ describe("A2A await owner delivery", () => {
   })
 
   it("defaults to the Telegram owner notice with a timeout", async () => {
-    mockSendTelegramOwnerNotice.mockResolvedValue(undefined)
+    mockSendTelegramOwnerNotice.mockResolvedValue({ status: "sent", detail: "Sent to the owner; the owner may not have seen it yet." })
     await expect(createA2AAwaitOwnerDeliverer("sanctuary")(request)).resolves.toMatchObject({ status: "delivered_now" })
     expect(mockSendTelegramOwnerNotice).toHaveBeenCalledWith("sanctuary", expect.objectContaining({ noticeId: "await:release:resolved", signal: expect.any(AbortSignal) }))
   })

@@ -65,8 +65,8 @@ describe("deliverOrdinaryOwnerDecision", () => {
     expect(d.route).toHaveBeenCalledWith("ari", "The mini went dark; I restarted it.")
 
     const again = deps(root)
-    expect(await deliverOrdinaryOwnerDecision(again, input)).toEqual({ status: "already_sent", effectKey: sent.effectKey })
-    expect(await deliverOrdinaryOwnerDecision(again, { ...input, eventId: "peer-2", generation: 1, relatedEvents: [] })).toEqual({ status: "covered", effectKey: sent.effectKey })
+    expect(await deliverOrdinaryOwnerDecision(again, input)).toEqual({ status: "already_sent", effectKey: sent.effectKey, detail: "sent to Teams now" })
+    expect(await deliverOrdinaryOwnerDecision(again, { ...input, eventId: "peer-2", generation: 1, relatedEvents: [] })).toEqual({ status: "covered", effectKey: sent.effectKey, detail: "sent to Teams now" })
     expect(again.route).not.toHaveBeenCalled()
     const ledgerFile = path.join(root, "state", "external-events", "ordinary-owner-messages.json")
     expect(fs.statSync(ledgerFile).mode & 0o777).toBe(0o600)

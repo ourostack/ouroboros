@@ -33,6 +33,7 @@ export interface OrdinaryOwnerDecisionDeps {
 interface LedgerEntry {
   effectKey: string
   role: "sent" | "saved" | "covered"
+  detail?: string
 }
 
 function ledgerPath(agentRoot: string): string {
@@ -73,7 +74,7 @@ export function resolveOrdinaryOwner(friends: FriendRecord[], ownerUsername: str
 export async function deliverOrdinaryOwnerDecision(deps: OrdinaryOwnerDecisionDeps, input: OrdinaryOwnerDecisionInput): Promise<ExternalEventOwnerMessage> {
   const ledger = readLedger(deps.agentRoot)
   const existing = ledger[eventKey(input)]
-  if (existing) return { status: existing.role === "covered" ? "covered" : existing.role === "saved" ? "saved" : "already_sent", effectKey: existing.effectKey }
+  if (existing) return { status: existing.role === "covered" ? "covered" : existing.role === "saved" ? "saved" : "already_sent", effectKey: existing.effectKey, ...(existing.detail ? { detail: existing.detail } : {}) }
 
   const owner = resolveOrdinaryOwner(await deps.listFriends(), deps.ownerUsername === undefined ? machineOwnerUsername() : deps.ownerUsername)
   if (!owner) throw new Error("this agent has no single owner to tell: no active family friend is this machine's user, and it has more or fewer than one family friend")
@@ -82,8 +83,9 @@ export async function deliverOrdinaryOwnerDecision(deps: OrdinaryOwnerDecisionDe
   if (routed.status === "failed" || routed.status === "withheld") throw new Error(`the owner message could not be delivered${routed.detail ? `: ${routed.detail}` : ""}`)
 
   const role = routed.status === "deferred" || routed.status === "queued" ? "saved" : "sent"
-  ledger[eventKey(input)] = { effectKey, role }
-  for (const related of input.relatedEvents) ledger[eventKey(related)] ??= { effectKey, role: "covered" }
+  const detail = routed.detail
+  ledger[eventKey(input)] = { effectKey, role, ...(detail ? { detail } : {}) }
+  for (const related of input.relatedEvents) ledger[eventKey(related)] ??= { effectKey, role: "covered", ...(detail ? { detail } : {}) }
   writeLedger(deps.agentRoot, ledger)
   emitNervesEvent({
     component: "senses",
@@ -91,5 +93,5 @@ export async function deliverOrdinaryOwnerDecision(deps: OrdinaryOwnerDecisionDe
     message: "external-event owner message sent through the agent's own senses",
     meta: { agentName: deps.agentName, source: input.source, eventId: input.eventId, ownerId: owner.id, route: routed.status, related: input.relatedEvents.length },
   })
-  return { status: routed.status === "repeated" ? "already_sent" : role, effectKey }
+  return { status: routed.status === "repeated" ? "already_sent" : role, effectKey, ...(detail ? { detail } : {}) }
 }

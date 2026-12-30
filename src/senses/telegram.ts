@@ -151,7 +151,7 @@ export interface ExternalEventDecisionInput extends ExternalEventIdentity {
   signal?: AbortSignal
 }
 /** `sent`: this call delivered the message. `already_sent`: a retry; the earlier message stands. `covered`: another batch member's message stands. */
-export interface ExternalEventOwnerDelivery { status: "sent" | "already_sent" | "covered"; effectKey: string }
+export interface ExternalEventOwnerDelivery { status: "sent" | "already_sent" | "covered"; effectKey: string; detail?: string }
 
 export interface TelegramSenseApp {
   run(signal?: AbortSignal): Promise<void>
@@ -170,6 +170,7 @@ export interface TelegramSenseApp {
    * that tells the owner some other way (the daemon's owner-channel outage alert).
    */
   sendOwnerNotice(input: { noticeId: string; text: string; signal?: AbortSignal; nowOrNever?: boolean }): Promise<TelegramOwnerNoticeOutcome>
+  sendOwnerNoticeWithDetail(input: { noticeId: string; text: string; signal?: AbortSignal; nowOrNever?: boolean }): Promise<{ status: TelegramOwnerNoticeOutcome; detail: string }>
   /**
    * Posts a delegated command's audit notice (`delegated:<commandId>`) to the owner's own chat, now. It never goes to the owner
    * route, which could hand it to the peer that sent the command, and never waits for a handoff:
@@ -1147,24 +1148,24 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
    * held file for the peer), or the text Telegram should send: the message itself with no route, or, for an urgent message
    * the peer can't take, the message marked as a fallback.
    */
-  const routeSelfStarted = async (text: string, key: string, critical = isCriticalNoticeKey(key), signal?: AbortSignal): Promise<string | null> => {
-    if (!options.ownerRoute) return text
+  const routeSelfStarted = async (text: string, key: string, critical = isCriticalNoticeKey(key), signal?: AbortSignal): Promise<{ text: string | null; detail: string }> => {
+    if (!options.ownerRoute) return { text, detail: "Sent to the owner; the owner may not have seen it yet." }
     // Older held notices go first, so the peer hears them in order.
     await releaseHeldNotices(signal)
     const item = ownerRouteItem(key, text, critical, routeWords().keyPrefix)
     const outcome = await options.ownerRoute(item)
     if (outcome.status === "delivered") {
       recordReleasedHeldKeys(routedKeysPath, [key])
-      return null
+      return { text: null, detail: `Sent to ${routeWords().peer}, the owner's main agent; the owner may not have seen it.` }
     }
     if (critical) {
       emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_owner_route_fallback", message: "the owner's primary agent can't be reached; an urgent message goes to Telegram", meta: { agentName: options.agentName, dedupeKey: item.dedupeKey, detail: outcome.detail } })
-      return fallbackText(text)
+      return { text: fallbackText(text), detail: "Sent directly to the owner; the owner may not have seen it yet." }
     }
     const held = readHeldNotices(heldNoticesPath)
     if (!held.some((notice) => notice.key === key)) writeHeldNotices(heldNoticesPath, [...held, { key, text }])
     emitNervesEvent({ component: "senses", event: "senses.telegram_notice_held_for_owner_route", message: "held a house notice until the owner's primary agent can be reached", meta: { agentName: options.agentName, dedupeKey: item.dedupeKey } })
-    return null
+    return { text: null, detail: `Held until ${routeWords().peer}, the owner's main agent, can be reached; the owner has not been sent this message.` }
   }
   const ownerRouteWatchPath = path.join(agentRoot, "state", "telegram", "owner-route-watch.json")
   const readOwnerRouteWatch = (): { failures: number; alertedAt: string | null } => {
@@ -2166,7 +2167,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
           return
         }
         const key = `proactive:${randomUUID()}`
-        const telegramText = await routeSelfStarted(proactiveText, key, undefined, signal)
+        const { text: telegramText } = await routeSelfStarted(proactiveText, key, undefined, signal)
         if (telegramText === null) return
         if (holdNoticeDuringHandoff(telegramText, key)) return
         await releaseHeldNotices(signal)
@@ -2194,6 +2195,14 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
           || releasedKeys.includes(candidate)
           || routedKeys.includes(candidate)
           || getEffectJournal().readByIdempotencyKey(candidate) !== null
+        const existingDetail = (candidate: string): string => {
+          if (held.some((notice) => notice.key === candidate)) return options.ownerRoute
+            ? `Held until ${routeWords().peer}, the owner's main agent, can be reached; the owner has not been sent this message.`
+            : "Held while the owner's chat is handed off; the owner has not been sent this message."
+          if (routedKeys.includes(candidate)) return `Sent to ${routeWords().peer}, the owner's main agent; the owner may not have seen it.`
+          if (releasedKeys.includes(candidate)) return "The earlier message was released; the owner may not have seen it."
+          return "Sent to the owner; the owner may not have seen it yet."
+        }
         if (ownerMessageExists(key)) {
           // A retry after the message went out (or was held): finish the original send, never send a reworded second one.
           const existing = getEffectJournal().readByIdempotencyKey(key)
@@ -2204,7 +2213,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
               ...(input.signal ? { signal: input.signal } : {}),
             })])
           }
-          return { status: "already_sent", effectKey: key }
+          return { status: "already_sent", effectKey: key, detail: existingDetail(key) }
         }
         const coveredBy = relatedKeys.find(ownerMessageExists)
         if (coveredBy) {
@@ -2214,45 +2223,54 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
             message: "settled an external-event decision under the owner message already sent for its batch",
             meta: { agentName: options.agentName, effectKey: key, coveredBy },
           })
-          return { status: "covered", effectKey: coveredBy }
+          return { status: "covered", effectKey: coveredBy, detail: existingDetail(coveredBy) }
         }
         const critical = [key, ...relatedKeys].some(isCriticalNoticeKey)
-        const telegramText = await routeSelfStarted(text, key, critical, input.signal)
-        if (telegramText === null) return { status: "sent", effectKey: key }
-        if (holdNoticeDuringHandoff(telegramText, key)) return { status: "sent", effectKey: key }
+        const { text: telegramText, detail } = await routeSelfStarted(text, key, critical, input.signal)
+        if (telegramText === null) return { status: "sent", effectKey: key, detail }
+        if (holdNoticeDuringHandoff(telegramText, key)) return { status: "sent", effectKey: key, detail: "Held while the owner's chat is handed off; the owner has not been sent this message." }
         await releaseHeldNotices(input.signal)
         const effect = await deliverButlerEffect(telegramText, key, input.signal)
         await recordAcceptedEffects(sessionPath, [effect])
-        return { status: "sent", effectKey: key }
+        return { status: "sent", effectKey: key, detail }
       })
     },
     async sendAwaitFollowUp(request) {
       return runWithAcceptanceAuditOwner(() => deliverAwaitFollowUp(request))
     },
     async sendOwnerNotice(input) {
+      return (await this.sendOwnerNoticeWithDetail(input)).status
+    },
+    async sendOwnerNoticeWithDetail(input) {
       const noticeId = requiredText(input.noticeId, "owner notice id")
       if (Buffer.byteLength(noticeId) > 512) throw new Error("Telegram owner notice id is invalid")
       if (noticeId.startsWith("delegated:")) {
         await sendDelegatedAuditNotice({ ...input, noticeId })
-        return "sent"
+        return { status: "sent", detail: "Sent to the owner; the owner may not have seen it yet." }
       }
       let outcome: TelegramOwnerNoticeOutcome = "not_sent"
+      let detail = "Not sent to the owner."
       await runWithAcceptanceAuditOwner(async () => {
         const text = requiredText(input.text, "owner notice")
         if (input.nowOrNever && (options.ownerRoute || ownerChatIsHandedOff())) {
           emitNervesEvent({ component: "senses", event: "senses.telegram_owner_notice_dropped", message: "an owner notice that had to go now couldn't, so it was dropped rather than held", meta: { agentName: options.agentName } })
           return
         }
-        const telegramText = await routeSelfStarted(text, `owner-notice:${noticeId}`, undefined, input.signal)
+        const routed = await routeSelfStarted(text, `owner-notice:${noticeId}`, undefined, input.signal)
+        const telegramText = routed.text
+        detail = routed.detail
         if (telegramText === null) return
-        if (holdNoticeDuringHandoff(telegramText, `owner-notice:${noticeId}`)) return
+        if (holdNoticeDuringHandoff(telegramText, `owner-notice:${noticeId}`)) {
+          detail = "Held while the owner's chat is handed off; the owner has not been sent this message."
+          return
+        }
         await releaseHeldNotices(input.signal)
         const effect = await deliverButlerEffect(telegramText, `owner-notice:${noticeId}`, input.signal)
         outcome = "sent"
         const sessionPath = getSenseSessionPath(options.agentName, configuredOwnerFriendId, "telegram", configuredOwnerSessionKey, agentRoot)
         await recordAcceptedEffects(sessionPath, [effect])
       })
-      return outcome
+      return { status: outcome, detail }
     },
     sendDelegatedAuditNotice,
     stop() {
@@ -2552,6 +2570,15 @@ export async function sendTelegramOwnerNotice(agentName: string, input: { notice
   const app = await startTelegramSenseApp(agentName)
   try {
     return await app.sendOwnerNotice(input)
+  } finally {
+    await app.stop()
+  }
+}
+
+export async function sendTelegramOwnerNoticeWithDetail(agentName: string, input: { noticeId: string; text: string; signal?: AbortSignal; nowOrNever?: boolean }): Promise<{ status: TelegramOwnerNoticeOutcome; detail: string }> {
+  const app = await startTelegramSenseApp(agentName)
+  try {
+    return await app.sendOwnerNoticeWithDetail(input)
   } finally {
     await app.stop()
   }

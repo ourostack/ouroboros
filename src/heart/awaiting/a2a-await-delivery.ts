@@ -31,7 +31,7 @@ function ownerNoticeText(request: CrossChatDeliveryRequest, from: string): strin
   return request.noticeKind === "asked_owner" ? askedOwnerText(request.content, from) : `Follow-up on a request from ${from}: ${request.content}`
 }
 
-export type NotifyOwner = (input: { noticeId: string; text: string }) => Promise<void>
+export type NotifyOwner = (input: { noticeId: string; text: string }) => Promise<string | void>
 
 export function createA2AAwaitOwnerDeliverer(agentName: string, notifyOwner: NotifyOwner = defaultNotifyOwner(agentName)) {
   return async (request: CrossChatDeliveryRequest): Promise<CrossChatDirectDeliveryResult> => {
@@ -54,8 +54,8 @@ export function createA2AAwaitOwnerDeliverer(agentName: string, notifyOwner: Not
         appendReplayNotice(agentRoot, { noticeId: request.deliveryId, text: request.noticeKind === "asked_owner" ? ownerNoticeText(request, from) : request.content, friendId: request.friendId })
         return { status: "delivered_now", detail: "written to the replay sink (replay window open for this peer)" }
       }
-      await notifyOwner({ noticeId: request.deliveryId, text: ownerNoticeText(request, from) })
-      return { status: "delivered_now", detail: "sent to the owner's Telegram chat as the agent" }
+      const detail = await notifyOwner({ noticeId: request.deliveryId, text: ownerNoticeText(request, from) })
+      return { status: "delivered_now", detail: detail ?? "sent to the owner's Telegram chat as the agent" }
     } catch (error) {
       emitNervesEvent({
         level: "error",
@@ -71,7 +71,7 @@ export function createA2AAwaitOwnerDeliverer(agentName: string, notifyOwner: Not
 
 export function defaultNotifyOwner(agentName: string): NotifyOwner {
   return async (input) => {
-    const { sendTelegramOwnerNotice } = await import("../../senses/telegram")
-    await sendTelegramOwnerNotice(agentName, { ...input, signal: AbortSignal.timeout(30_000) })
+    const { sendTelegramOwnerNoticeWithDetail } = await import("../../senses/telegram")
+    return (await sendTelegramOwnerNoticeWithDetail(agentName, { ...input, signal: AbortSignal.timeout(30_000) })).detail
   }
 }

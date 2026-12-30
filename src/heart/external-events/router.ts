@@ -55,6 +55,8 @@ export interface ExternalEventOwnerMessage {
   status: "sent" | "saved" | "already_sent" | "covered"
   /** Idempotency key of the owner message that stands for this decision. */
   effectKey: string
+  /** What happened to the message, without implying the owner has read it. */
+  detail?: string
 }
 
 export interface ExternalEventLeaseMember {

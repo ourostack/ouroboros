@@ -1846,8 +1846,8 @@ describe("Telegram sense", () => {
       const second = await f.app.sendExternalEventDecision({ ...batch[3]!, relatedEvents: relatedTo(3), text: "This is the requests address, the same observation as readarr, inside the whole-house blackout." })
 
       const readarrKey = 'external-event:["house-health","endpoint:https://readarr.example.home/",13]'
-      expect(first).toEqual({ status: "sent", effectKey: readarrKey })
-      expect(second).toEqual({ status: "covered", effectKey: readarrKey })
+      expect(first).toEqual({ status: "sent", effectKey: readarrKey, detail: "Sent to the owner; the owner may not have seen it yet." })
+      expect(second).toEqual({ status: "covered", effectKey: readarrKey, detail: "Sent to the owner; the owner may not have seen it yet." })
       const sends = f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage")
       expect(sends).toHaveLength(1)
       expect(events.find((entry) => entry.event === "senses.telegram_external_event_decision_covered")?.meta).toMatchObject({ coveredBy: readarrKey })
@@ -1860,8 +1860,8 @@ describe("Telegram sense", () => {
   it("settles a retry of an already-delivered decision without sending again, even when reworded", async () => {
     const f = fixture()
     const event = { source: "house-health", eventId: "endpoint:https://readarr.example.home/", generation: 13 }
-    await expect(f.app.sendExternalEventDecision({ ...event, text: "Every public address is down at once." })).resolves.toEqual({ status: "sent", effectKey: expect.any(String) })
-    await expect(f.app.sendExternalEventDecision({ ...event, text: "Re-checked: every public address is still down.", signal: new AbortController().signal })).resolves.toEqual({ status: "already_sent", effectKey: 'external-event:["house-health","endpoint:https://readarr.example.home/",13]' })
+    await expect(f.app.sendExternalEventDecision({ ...event, text: "Every public address is down at once." })).resolves.toEqual({ status: "sent", effectKey: expect.any(String), detail: "Sent to the owner; the owner may not have seen it yet." })
+    await expect(f.app.sendExternalEventDecision({ ...event, text: "Re-checked: every public address is still down.", signal: new AbortController().signal })).resolves.toEqual({ status: "already_sent", effectKey: 'external-event:["house-health","endpoint:https://readarr.example.home/",13]', detail: "Sent to the owner; the owner may not have seen it yet." })
     expect(f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage").map(([, body]: [string, any]) => body.text)).toEqual(["Every public address is down at once."])
   })
 

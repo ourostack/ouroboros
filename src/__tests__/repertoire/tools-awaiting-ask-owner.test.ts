@@ -28,7 +28,7 @@ vi.mock("../../heart/awaiting/await-alert", async (original) => {
 })
 
 const mockSendTelegramOwnerNotice = vi.hoisted(() => vi.fn())
-vi.mock("../../senses/telegram", () => ({ sendTelegramOwnerNotice: mockSendTelegramOwnerNotice }))
+vi.mock("../../senses/telegram", () => ({ sendTelegramOwnerNoticeWithDetail: mockSendTelegramOwnerNotice }))
 
 import { FileFriendStore } from "@ouro.bot/friends"
 import { readVerifiedPendingObligations } from "../../arc/obligations"
@@ -140,7 +140,7 @@ describe("resolve_await ask_owner", () => {
   it("refuses a second ask_owner, whether the await is closed or missing", async () => {
     await fileAwaitDef.handler({ name: "chef", condition: "c", cadence: "30m", alert: "telegram" }, ownerCtx)
     await resolveAwaitDef.handler({ name: "chef", ...ASK }, ownerCtx)
-    expect(parse(await resolveAwaitDef.handler({ name: "chef", ...ASK }, ownerCtx)).error).toMatch(/already asked the owner/u)
+    expect(parse(await resolveAwaitDef.handler({ name: "chef", ...ASK }, ownerCtx)).error).toMatch(/already submitted its question/u)
     expect(notifyOwner).toHaveBeenCalledTimes(1)
     expect(parse(await resolveAwaitDef.handler({ name: "nope", ...ASK }, ownerCtx)).error).toMatch(/not found/u)
   })
@@ -401,6 +401,7 @@ describe("resolve_await ask_owner", () => {
 
   it("by default sends through the Butler's Telegram owner notice", async () => {
     resetAwaitToolDeps()
+    mockSendTelegramOwnerNotice.mockResolvedValue({ status: "sent", detail: "Sent to the owner; the owner may not have seen it yet." })
     setAwaitToolDeps({ buildDeliveryDeps: () => ({ agentName: "sanctuary", queuePending: vi.fn(), deliverers: { telegram } }) })
     await fileAwaitDef.handler({ name: "chef", condition: "c", cadence: "30m", alert: "telegram" }, ownerCtx)
     await resolveAwaitDef.handler({ name: "chef", ...ASK }, ownerCtx)

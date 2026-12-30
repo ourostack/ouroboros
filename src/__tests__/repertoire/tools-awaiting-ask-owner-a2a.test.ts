@@ -12,10 +12,11 @@ vi.mock("../../heart/identity", () => ({ getAgentRoot: () => agentRoot, getAgent
 // Telegram dedupes on the owner-notice effect key, as the real sense does.
 const telegram = vi.hoisted(() => ({ seen: new Set<string>(), messages: [] as Array<{ noticeId: string; text: string }> }))
 vi.mock("../../senses/telegram", () => ({
-  sendTelegramOwnerNotice: async (_agent: string, input: { noticeId: string; text: string }) => {
-    if (telegram.seen.has(input.noticeId)) return
+  sendTelegramOwnerNoticeWithDetail: async (_agent: string, input: { noticeId: string; text: string }) => {
+    if (telegram.seen.has(input.noticeId)) return { status: "sent", detail: "Sent to the owner; the owner may not have seen it yet." }
     telegram.seen.add(input.noticeId)
     telegram.messages.push({ noticeId: input.noticeId, text: input.text })
+    return { status: "sent", detail: "Sent to the owner; the owner may not have seen it yet." }
   },
 }))
 
