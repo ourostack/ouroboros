@@ -2126,6 +2126,18 @@ fn ffmpeg_is_looked_for_when_a_file_comes_not_only_at_the_start() {
     client.shutdown();
 }
 
+fn peer_binding() -> SenseBinding {
+    SenseBinding::new(
+        "a2a",
+        "tok-a2a",
+        vec![TransportBinding {
+            transport: "a2a".into(),
+            trust_ceiling: Trust::Family,
+        }],
+        true,
+    )
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn linux_photos_follow_each_peer_message_once_and_ordinary_pictures_do_not_wait() {
@@ -2140,15 +2152,7 @@ fn linux_photos_follow_each_peer_message_once_and_ordinary_pictures_do_not_wait(
         TurnReply::Text("ok".into())
     });
     let rig = rig_with(runner, |cfg| {
-        cfg.senses.push(SenseBinding::new(
-            "a2a",
-            "tok-a2a",
-            vec![TransportBinding {
-                transport: "a2a".into(),
-                trust_ceiling: Trust::Family,
-            }],
-            true,
-        ));
+        cfg.senses.push(peer_binding());
         cfg.media.set_up_retry = Duration::from_millis(20);
         cfg.media.get_ffmpeg = Some(|| Err("no network".into()));
         cfg.media.basic_ffmpeg = Some(|| {
@@ -2240,6 +2244,46 @@ fn linux_photos_follow_each_peer_message_once_and_ordinary_pictures_do_not_wait(
     client.shutdown();
 }
 
+fn peer_video(rig: &Rig, id: &str) -> InboundParams {
+    let peer = "did:key:butler";
+    let path = rig.dir.path().join("staging/a.mov");
+    let bytes = b"\0\0\0\x18ftypqt  \0\0\0\0";
+    std::fs::write(&path, bytes).unwrap();
+    let mut p = inbound("a2a", peer, peer, &format!("a2a:mid:{peer}:{id}"), "look");
+    p.transport_meta = json!({"peer": true, "binding_id": id});
+    p.attachments = vec![AttachmentRef {
+        handle: "attachment:a2a:movie".into(),
+        mime: "video/quicktime".into(),
+        bytes: bytes.len() as u64,
+        name: None,
+        path: Some(path.to_string_lossy().into()),
+    }];
+    p
+}
+
+#[test]
+fn replay_keeps_a_peers_old_video_follow_up_with_its_original_message() {
+    let heard = Arc::new(NamedTranscriber::default());
+    let rig = rig_with(echo_runner(), |cfg| {
+        cfg.senses.push(peer_binding());
+        cfg.media.transcriber = Some(heard.clone());
+    });
+    let mut old = peer_video(&rig, "first");
+    journal_turn(&rig, "a2a", &old);
+    old.idempotency_key = format!("heard:{}", old.attachments[0].handle);
+    old.transport_meta["late_transcript"] = json!(true);
+    journal_turn(&rig, "a2a", &old);
+    let (client, rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("the original and its follow-up", || rec.texts().len() == 2);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(heard.0.lock().unwrap().len(), 1);
+    client.send_inbound(&peer_video(&rig, "second")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(heard.0.lock().unwrap().len(), 2);
+    client.shutdown();
+}
+
 #[test]
 fn a_video_sent_while_ffmpeg_is_still_coming_is_opened_once_it_is_there() {
     static HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2250,6 +2294,7 @@ fn a_video_sent_while_ffmpeg_is_still_coming_is_opened_once_it_is_there() {
         TurnReply::Text("ok".into())
     });
     let rig = rig_with(runner, |cfg| {
+        cfg.senses.push(peer_binding());
         cfg.media.transcriber = Some(Arc::new(NamedTranscriber::default()));
         cfg.media.set_up_retry = Duration::from_millis(20);
         cfg.media.get_ffmpeg = Some(|| {
@@ -2267,19 +2312,9 @@ fn a_video_sent_while_ffmpeg_is_still_coming_is_opened_once_it_is_there() {
             })
         };
     });
-    let (client, _rec) = connected(&rig, text_caps());
-    let mov = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/IMG_0524.mov");
-    let path = rig.dir.path().join("staging/a.mov");
-    let bytes = std::fs::copy(mov, &path).unwrap();
-    let mut p = dm("v1", "look");
-    p.attachments = vec![AttachmentRef {
-        handle: "attachment:chat-dm:v1".into(),
-        mime: "video/quicktime".into(),
-        bytes,
-        name: None,
-        path: Some(path.to_string_lossy().into()),
-    }];
-    client.send_inbound(&p).unwrap();
+    let (client, _rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    client.send_inbound(&peer_video(&rig, "v1")).unwrap();
     assert!(rig.host.wait_idle(T));
     let first = seen.lock().unwrap().join("|");
     assert!(first.contains("look"), "{first}");
@@ -2306,6 +2341,15 @@ fn a_video_sent_while_ffmpeg_is_still_coming_is_opened_once_it_is_there() {
     );
     // It was opened with what came, which here is a program that can't run.
     assert!(late.contains("ffprobe could not start"), "{late}");
+
+    // A new message with the same video should be heard right away.
+    client.send_inbound(&peer_video(&rig, "v2")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let again = seen.lock().unwrap()[2].clone();
+    assert!(
+        again.contains("call me back") && !again.contains("will follow"),
+        "{again}"
+    );
     client.shutdown();
 }
 

@@ -2016,15 +2016,29 @@ impl Host {
         spoken(&m.mime).is_some() && transcriber.is_some_and(|t| !t.ready())
     }
 
-    /// Old AHP follow-ups kept the chat, item and mode, but not the original key. A
-    /// steering message can read its file ahead of a turn. Ties go in journal order.
-    fn legacy_ahp_follow_up(&self, job: &Job, att: &AttachmentRef) -> ouro_arc::Result<bool> {
+    /// Old follow-ups kept the sender and transport metadata but not the original key.
+    fn legacy_follow_up(&self, job: &Job, att: &AttachmentRef) -> ouro_arc::Result<bool> {
         let p = &job.params;
+        let prefix = format!("{}:{}", job.sense_id, p.transport);
+        let key = format!("{prefix}:heard:{}", att.handle);
+        if p.transport == "a2a" {
+            let Some(id) = p.transport_meta["binding_id"].as_str() else {
+                return Ok(false);
+            };
+            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1 \
+                       AND json_extract(payload, '$.params.sender_external_id') = ?2 \
+                       AND json_extract(payload, '$.params.transport_meta.binding_id') = ?3";
+            return Ok(self
+                .inner
+                .store
+                .find_payload(sql, &[&key, &p.sender_external_id, id])?
+                .is_some());
+        }
+        // AHP steering can read its file ahead of a turn. Ties go in journal order.
         let Some(item) = p.transport_meta["ahp"]["item_id"].as_str() else {
             return Ok(false);
         };
         let chat = &p.conversation_id;
-        let prefix = format!("{}:{}", job.sense_id, p.transport);
         let sql = "SELECT json_quote(original.idempotency_key) FROM inbound_journal AS late \
              JOIN inbound_journal AS original ON original.seq < late.seq \
              WHERE late.idempotency_key = ?1 \
@@ -2039,7 +2053,7 @@ impl Host {
         let original = self.inner.store.find_payload(
             sql,
             &[
-                &format!("{prefix}:heard:{}", att.handle),
+                &key,
                 chat,
                 item,
                 &format!("{prefix}:ahp:{chat}:{item}"),
@@ -2071,8 +2085,10 @@ impl Host {
         // AHP and A2A reuse handles for identical bytes. Only sound has legacy
         // follow-ups from before photos could wait for the decoder.
         let mut per_message = m.mime.starts_with("image/");
-        if job.params.transport == "ahp" && spoken(&m.mime).is_some() {
-            match self.legacy_ahp_follow_up(job, att) {
+        if (job.params.transport == "ahp" && spoken(&m.mime).is_some())
+            || (job.params.transport == "a2a" && m.mime.starts_with("video/"))
+        {
+            match self.legacy_follow_up(job, att) {
                 Ok(legacy) => per_message = !legacy,
                 Err(e) => {
                     self.emit(
