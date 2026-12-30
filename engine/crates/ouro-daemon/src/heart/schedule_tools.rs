@@ -1379,7 +1379,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List unfinished tasks and habits: next run, last outcome, machine and daemon pause flag. `id` shows one whole where `…` marks cut text. A watch's `observation` separates the last successful monitor scan from script checks and events seen. A saved pause says `paused`. `frozen` or `missing` means the job isn't looking; `unknown` means we can't tell. A watch past its expiry, or over on its own machine, says `ended`; one whose machine is unreachable says `unknown`. `left_out` counts finished tasks.",
+                "List unfinished tasks and habits: next run, last outcome, machine and daemon pause flag. `id` shows one whole where `…` marks cut text. A watch's `observation` separates the last successful monitor scan from script checks and events seen. A saved pause says `paused`. `frozen` or `missing` means the job isn't looking, and `next_start_ms` is when a command that couldn't be started is tried again; `held` means the daemon of the watch's machine is paused, so it wakes nobody until that ends; `unknown` means we can't tell. A watch past its expiry with nothing left to tell, or over on its own machine, says `ended`; one whose machine is unreachable says `unknown`. `left_out` counts finished tasks.",
                 json!({
                     "type": "object",
                     "properties": {

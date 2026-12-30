@@ -2951,6 +2951,16 @@ fn a_command_that_cannot_be_started_again_now_is_tried_again_later() {
         let waiting = w.record(&id);
         assert_eq!((&waiting.job_id, waiting.failed_starts), (&lost, 1));
         assert_eq!(waiting.ended, None);
+        let board = w.board();
+        assert!(
+            board.contains("its command couldn't be started, next try"),
+            "{board}"
+        );
+        let listed = w.listed(json!({}));
+        assert_eq!(
+            listed["observation"]["next_start_ms"],
+            json!(waiting.next_start_ms)
+        );
 
         std::fs::rename(&away, &home).unwrap();
         w.clock.advance(START_AGAIN_MS);
@@ -2958,6 +2968,7 @@ fn a_command_that_cannot_be_started_again_now_is_tried_again_later() {
         let again = w.record(&id);
         assert_ne!(again.job_id, lost);
         assert_eq!((again.failed_starts, again.next_start_ms), (0, None));
+        assert!(!w.board().contains("couldn't be started"));
         assert_eq!(w.job(&id).status, JobStatus::Running);
         w.daemon.job_manager().unwrap().kill(&again.job_id).unwrap();
     }

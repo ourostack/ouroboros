@@ -50,6 +50,9 @@ pub(crate) struct Observation {
     )]
     source: Option<WakeOn>,
     last_scan_ms: Option<u64>,
+    /// Its command couldn't be started again, and this is when that's tried next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_start_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     first_seen_stopped_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -152,7 +155,10 @@ impl Observation {
                     result.first_seen_stopped_ms = m.first_seen_stopped_ms;
                     State::Frozen
                 }
-                JobProcess::Missing => State::Missing,
+                JobProcess::Missing => {
+                    result.next_start_ms = m.next_start_ms.filter(|_| result.next_scan_acts);
+                    State::Missing
+                }
                 JobProcess::Unknown => State::Unknown,
                 JobProcess::Running => scanned,
             };
@@ -209,6 +215,10 @@ impl Observation {
                 );
                 parts.push(format!("not looking: job frozen, {since}"));
             }
+            State::Missing if self.next_start_ms.is_some() => parts.push(format!(
+                "not looking: its command couldn't be started, next try {}",
+                format_iso8601_utc(self.next_start_ms.unwrap_or_default())
+            )),
             State::Missing if self.next_scan_acts && !self.wake_due => {
                 parts.push("not looking: job gone, which the next scan deals with".into());
             }

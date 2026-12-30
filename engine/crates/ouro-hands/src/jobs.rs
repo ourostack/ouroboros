@@ -184,10 +184,14 @@ impl JobGroups {
 
     /// Unlike `status`, displaying a watch must never reconcile jobs or update the registry.
     pub fn observe(&self, job: &JobRecord) -> JobProcess {
+        self.observe_with(job, inspect_process)
+    }
+
+    fn observe_with(&self, job: &JobRecord, inspect: impl Fn(u32) -> Look) -> JobProcess {
         if job.status != JobStatus::Running {
             return JobProcess::Missing;
         }
-        match inspect_process(job.pid) {
+        match inspect(job.pid) {
             Err(_) => JobProcess::Unknown,
             Ok(None) => JobProcess::Missing,
             Ok(Some(p))
@@ -590,7 +594,7 @@ mod tests {
                 zombie,
             }))
         };
-        let failed = |_| Err(std::io::ErrorKind::WouldBlock.into());
+        let failed: fn(u32) -> Look = |_| Err(std::io::ErrorKind::WouldBlock.into());
         register("job-kept");
         assert!(jobs.reconcile_with(failed).unwrap().is_empty());
         assert_eq!(
@@ -600,7 +604,11 @@ mod tests {
         let stopped = jobs.kill_with("job-kept", failed);
         assert!(matches!(stopped, Err(JobError::Unchecked(..))));
         let seen = jobs.status_with("job-kept", |_| process(42, false));
-        assert_eq!(seen.unwrap().status, JobStatus::Running);
+        let job = seen.unwrap();
+        assert_eq!(job.status, JobStatus::Running);
+        let watched = |look: fn(u32) -> Look| JobGroups::default().observe_with(&job, look);
+        assert_eq!(watched(failed), JobProcess::Unknown);
+        assert_eq!(watched(|_| Ok(None)), JobProcess::Missing);
 
         // A new process knows a job it didn't start by its pid and its start time.
         let own = std::process::id();
