@@ -271,15 +271,22 @@ fn a_command_carried_on_past_its_first_limit_keeps_its_turns_trust_until_it_ends
         }
         turn.pause();
         std::thread::sleep(Duration::from_secs(4));
+        // Windows can't freeze it, so it may ask now too.
+        let paused = trust(0);
         turn.carry_on();
         // Long enough for the command to be let go.
         std::thread::sleep(Duration::from_millis(500));
-        carried_on = Some((trust(0), trust(3_000)));
+        carried_on = Some((paused, trust(0), trust(3_000)));
         std::fs::write(out.join("seen"), "").unwrap();
     });
     assert_eq!(v["exit_code"], 0, "{v}");
     let lost = Err(Trust::Friend);
-    assert_eq!(carried_on, Some((Ok(Trust::Own), lost)), "{}", turn_of());
+    assert_eq!(
+        carried_on,
+        Some((Ok(Trust::Own), Ok(Trust::Own), lost)),
+        "{}",
+        turn_of()
+    );
     assert_eq!(trust(0), lost, "what it left running kept its turn's trust");
 }
 

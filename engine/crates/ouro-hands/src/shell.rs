@@ -240,9 +240,9 @@ impl ShellTools {
         let saved = saved.filter(|_| !ctx.trust.is_guest());
         let out = self
             .sandbox
-            .run_pausable(&spec, &cmd, cancel, saved, &|paused| {
-                // Failing that, it loses its turn's trust at its first limit.
-                let _ = limit.move_on(paused);
+            .run_pausable(&spec, &cmd, cancel, saved, &|left, paused| {
+                // Failing that, it loses its turn's trust at the limit it last had.
+                let _ = limit.stops_in(left, paused, SystemClock.now_ms());
             })
             .map_err(|e| format!("{}: {e}", e.code()))?;
         let stdout = self.redactor.redact(&out.stdout);

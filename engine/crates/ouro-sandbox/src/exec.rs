@@ -143,7 +143,7 @@ pub fn run(
     limits: &Limits,
     cancel: &CancelToken,
     overflow_dir: Option<&Path>,
-    carries_on: &dyn Fn(Duration),
+    stops_in: &dyn Fn(Duration, bool),
 ) -> Result<RunOutput, SandboxError> {
     let mut launch = launch;
     #[cfg(not(windows))]
@@ -176,7 +176,6 @@ pub fn run(
     let deadline = Instant::now() + limit;
     let (mut timed_out, mut cancelled, mut frozen) = (false, false, false);
     let paused_before = cancel.paused_for();
-    let mut told = Duration::ZERO;
     loop {
         #[cfg(unix)]
         let ended = procinfo::exited(&mut child);
@@ -187,11 +186,11 @@ pub fn run(
         }
         let pause = cancel.is_paused();
         let paused = cancel.paused_for().saturating_sub(paused_before);
-        // Also after a pause too short to have been seen here: the deadline moves for that one too.
-        if !pause && paused != told {
-            carries_on(paused);
-            told = paused;
-        }
+        // Before a frozen command goes on, so it never reads a limit that has passed.
+        stops_in(
+            (deadline + paused).saturating_duration_since(Instant::now()),
+            pause,
+        );
         if pause != frozen && !cancel.call_stopped() {
             foreground.freeze(pause);
             frozen = pause;
@@ -322,7 +321,7 @@ mod tests {
             timeout_ms,
             ..Limits::default()
         };
-        run(launch, false, &limits, turn, None).unwrap()
+        run(launch, false, &limits, turn, None, &|_, _| {}).unwrap()
     }
 
     /// Whether `pid` ends soon: its output closes a moment before it is gone.
@@ -354,7 +353,15 @@ mod tests {
             ..Limits::default()
         };
         let start = Instant::now();
-        let out = run(launch, false, &limits, &CancelToken::new(), None).unwrap();
+        let out = run(
+            launch,
+            false,
+            &limits,
+            &CancelToken::new(),
+            None,
+            &|_, _| {},
+        )
+        .unwrap();
         assert!(out.timed_out, "{out:?}");
         assert!(start.elapsed() < Duration::from_secs(15), "{out:?}");
         assert!(ends(&out.stdout), "{out:?}");

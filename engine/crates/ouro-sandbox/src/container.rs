@@ -180,7 +180,7 @@ impl ContainerProbe for RealContainerProbe {
                 &spec.limits,
                 &CancelToken::new(),
                 None,
-                &|_| {},
+                &|_, _| {},
             )
         {
             let has = |t: &str| out.stdout.lines().any(|l| l == t);
