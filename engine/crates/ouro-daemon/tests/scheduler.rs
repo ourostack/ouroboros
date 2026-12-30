@@ -1389,40 +1389,48 @@ fn a_refused_or_lower_trust_heartbeat_does_not_authorize_a_fix() {
 
 #[test]
 fn a_cancelled_habit_cannot_be_triggered_even_from_a_family_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "stopped", json!({}));
-    let file = "---\ncadence: daily\nstatus: cancelled\n---\nCheck in.\n";
-    write_file(&root, "habits/checkin.md", file);
-    let now = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
-    let daemon = Daemon::open(&root)
-        .unwrap()
-        .with_clock(Arc::new(ManualClock::new(now)));
-    let model = Arc::new(RecordingModel::new());
-    for (session, trust, tool, reason) in [
-        (
-            "own",
-            Trust::Own,
-            r#"/tool tune_habit {"id":"checkin","status":"active"}"#,
-            "needs Family trust",
-        ),
-        (
-            "owner",
-            Trust::Family,
-            r#"/tool run_habit_now {"id":"checkin"}"#,
-            "cancelled",
-        ),
-    ] {
-        let mut req = TurnRequest::new(session, tool);
-        req.trust = trust;
-        daemon.run_turn_arc(&req, model.clone()).unwrap();
-        let (raw, err) = last_tool_result_for_session(&root, session);
-        assert!(err && raw.contains(reason), "{raw}");
+    for status in ["cancelled", "Canceled"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "stopped", json!({}));
+        let file = format!("---\ncadence: daily\nstatus: {status}\n---\nCheck in.\n");
+        write_file(&root, "habits/checkin.md", &file);
+        let now = parse_iso8601_utc_ms("2026-12-10T08:00:00Z").unwrap();
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::new(ManualClock::new(now)));
+        let model = Arc::new(RecordingModel::new());
+        for (session, trust, tool, reason) in [
+            (
+                "own",
+                Trust::Own,
+                r#"/tool tune_habit {"id":"checkin","status":"active"}"#,
+                "needs Family trust",
+            ),
+            (
+                "owner",
+                Trust::Family,
+                r#"/tool tune_habit {"id":"checkin","status":"active"}"#,
+                "cancelled and cannot be resumed",
+            ),
+            (
+                "owner",
+                Trust::Family,
+                r#"/tool run_habit_now {"id":"checkin"}"#,
+                "cancelled",
+            ),
+        ] {
+            let mut req = TurnRequest::new(session, tool);
+            req.trust = trust;
+            daemon.run_turn_arc(&req, model.clone()).unwrap();
+            let (raw, err) = last_tool_result_for_session(&root, session);
+            assert!(err && raw.contains(reason), "{raw}");
+        }
+        assert!(model.habit_trusts().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("habits/checkin.md")).unwrap(),
+            file
+        );
     }
-    assert!(model.habit_trusts().is_empty());
-    assert_eq!(
-        std::fs::read_to_string(root.join("habits/checkin.md")).unwrap(),
-        file
-    );
 }
 
 #[test]
@@ -1816,13 +1824,6 @@ fn the_agent_tunes_its_own_habits_rhythm() {
         Trust::Family,
     );
     assert!(raw.contains("\"next_run\":\"paused"), "{raw}");
-    // Ending it, as doctor suggests for a status it can't read, holds through a new rhythm.
-    for change in [json!({"status": "cancelled"}), json!({"cadence": "2h"})] {
-        let mut input = change;
-        input["id"] = json!("heartbeat");
-        let (raw, err) = tune(input, Trust::Family);
-        assert!(!err && raw.contains("\"next_run\":\"cancelled"), "{raw}");
-    }
     // The owner's messages here come over the CLI, so only one in a chat is activity.
     for next_run in [
         "after the next conversation settles",
@@ -1876,6 +1877,22 @@ fn the_agent_tunes_its_own_habits_rhythm() {
         Trust::Friend,
     );
     assert!(err && raw.contains("needs Family trust"), "{raw}");
+
+    // Ending it holds through a new rhythm and cannot be undone by resuming it.
+    for change in [json!({"status": "cancelled"}), json!({"cadence": "2h"})] {
+        let mut input = change;
+        input["id"] = json!("heartbeat");
+        let (raw, err) = tune(input, Trust::Family);
+        assert!(!err && raw.contains("\"next_run\":\"cancelled"), "{raw}");
+    }
+    let (raw, err) = tune(
+        json!({"id": "heartbeat", "status": "active"}),
+        Trust::Family,
+    );
+    assert!(
+        err && raw.contains("cancelled and cannot be resumed"),
+        "{raw}"
+    );
 }
 
 /// Such a task still runs, so nothing else tells the agent that it now opens less.

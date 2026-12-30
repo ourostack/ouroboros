@@ -85,6 +85,7 @@ pub enum For {
     SendMessage,
     VoiceCall,
     CancelScheduledTask,
+    TuneHabit,
     PeekSession,
     SteerSession,
     Whereabouts,
@@ -100,6 +101,7 @@ impl For {
             Self::SendMessage => "send_message",
             Self::VoiceCall => "voice_call",
             Self::CancelScheduledTask => "cancel_scheduled_task",
+            Self::TuneHabit => "tune_habit",
             Self::PeekSession => "peek_session",
             Self::SteerSession => "steer_session",
             Self::Whereabouts => "whereabouts",
@@ -124,6 +126,7 @@ impl For {
     fn undone(self, why: impl std::fmt::Display) -> NoReceipt {
         let nothing = match self {
             Self::VoiceCall => "Nobody was called",
+            Self::TuneHabit => "No habit was changed",
             _ => "Nothing was sent",
         };
         NoReceipt {
@@ -138,6 +141,10 @@ impl For {
                 "so the phone may have rung. Making the same call again from this session, with the \
                  same number and purpose, asks about this one and doesn't ring twice; anything else \
                  is a new call."
+            }
+            Self::TuneHabit => {
+                "so the habit's status may have changed there. Repeating the same `tune_habit` \
+                 status is safe."
             }
             _ => {
                 "so it may have gone out. Sending the same message again from this session, with the \
@@ -154,6 +161,7 @@ impl For {
     fn blocked(self, why: String) -> NoReceipt {
         let check = match self {
             Self::VoiceCall => "check before calling again",
+            Self::TuneHabit => "retry the same `tune_habit` status there",
             _ => "check the chat with `peek_session` before sending again",
         };
         NoReceipt {
@@ -165,6 +173,7 @@ impl For {
     fn did_it(self) -> &'static str {
         match self {
             Self::VoiceCall => "made this call",
+            Self::TuneHabit => "changed this habit",
             _ => "sent this",
         }
     }
@@ -510,6 +519,108 @@ impl Copies {
             }
         }
         Err(why.join("; "))
+    }
+
+    /// Applies a habit status change to every recent copy that can receive calls. The operation
+    /// is safe to repeat, so a missing receipt is reported for that copy without undoing changes
+    /// already acknowledged by the others.
+    pub fn tune_habit_on_others(
+        &self,
+        session: &str,
+        input: &Value,
+        trust: Trust,
+        cancel: &CancelToken,
+    ) -> Result<Vec<String>, String> {
+        let now = self.clock.now_ms();
+        let (targets, mut failures) = {
+            let state = lock(&self.state);
+            let mut targets = Vec::new();
+            let mut failures = state
+                .cant_tell(now)
+                .map(|why| vec![format!("another copy can't be reached ({why})")])
+                .unwrap_or_default();
+
+            for peer in state
+                .peers
+                .values()
+                .filter(|peer| now.saturating_sub(peer.moved_ms) < FORGOTTEN)
+            {
+                if !peer.alive(now) {
+                    failures.push(format!(
+                        "{} can't be reached and may still run this habit",
+                        peer.note.name
+                    ));
+                } else if !peer.note.takes_calls
+                    || !peer.note.answers.as_ref().is_some_and(|answers| {
+                        answers.iter().any(|tool| tool == For::TuneHabit.tool())
+                    })
+                {
+                    failures.push(format!(
+                        "{} can't receive habit changes from this Ouro; update it there",
+                        peer.note.name
+                    ));
+                } else {
+                    targets.push((peer.note.machine.clone(), peer.note.name.clone()));
+                }
+            }
+            (targets, failures)
+        };
+
+        let results = std::thread::scope(|scope| {
+            targets
+                .iter()
+                .map(|(machine, name)| {
+                    scope.spawn(move || {
+                        self.in_session_on(
+                            For::TuneHabit,
+                            (machine, name),
+                            "",
+                            session,
+                            trust,
+                            input,
+                            cancel,
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .zip(targets.iter())
+                .map(|(call, (_, name))| (name.clone(), call.join()))
+                .collect::<Vec<_>>()
+        });
+
+        let mut changed_on = Vec::new();
+        for (name, result) in results {
+            match result {
+                Ok(Ok(result))
+                    if result["status"]
+                        .as_str()
+                        .zip(input["status"].as_str())
+                        .is_some_and(|(actual, requested)| {
+                            actual.eq_ignore_ascii_case(requested)
+                        }) =>
+                {
+                    changed_on.push(name)
+                }
+                Ok(Ok(result)) => failures.push(format!(
+                    "{name} retained status `{}` instead of `{}`",
+                    result["status"].as_str().unwrap_or("unknown"),
+                    input["status"].as_str().unwrap_or("requested")
+                )),
+                Ok(Err(error)) => failures.push(format!("{name}: {}", error.why)),
+                Err(_) => failures.push(format!("{name} did not finish the habit change")),
+            }
+        }
+        if failures.is_empty() {
+            Ok(changed_on)
+        } else {
+            Err(format!(
+                "This copy's habit status changed, but not every other copy confirmed it: {}. \
+                 A copy that didn't confirm may still run the habit; retry the same `tune_habit` \
+                 status on each named copy.",
+                failures.join("; ")
+            ))
+        }
     }
 
     /// The agent's other machines, and whether each can be asked about its sessions.

@@ -241,7 +241,10 @@ pub struct Here {
 
 impl Here {
     pub fn of(daemon: &Daemon, host: Option<&Host>) -> Self {
-        let mut answers = vec![For::ListScheduledTasks.tool().into()];
+        let mut answers = vec![
+            For::ListScheduledTasks.tool().into(),
+            For::TuneHabit.tool().into(),
+        ];
         if host.is_some_and(crate::hands::tools::finds_people) {
             answers.push(For::Whereabouts.tool().into());
         }

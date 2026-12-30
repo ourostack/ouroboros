@@ -144,6 +144,7 @@ describe("ouro setup command", () => {
     it.each([
       ["leaves the agent's server alone when it has another name", { slugger: { args: ["mcp-serve", "--agent", "slugger", "--friend", "f-1"] } }, false],
       ["leaves a server that opens the agent's ouro-v2 bundle alone", { slugger: { args: ["mcp-serve", "--bundle", "/x/AgentBundles/slugger.ouro"] } }, false],
+      ["adds a server when another registration has an incomplete bundle flag", { incomplete: { args: ["mcp-serve", "--bundle"] } }, true],
       ["adds a server when only other agents and tools have one", { aria: { args: ["mcp-serve", "--agent", "aria"] }, web: { url: "https://example.com" } }, true],
       ["replaces a server that already has the name it would use", { "ouro-slugger": { args: ["mcp-serve", "--agent", "slugger"] } }, true],
       ["adds a server when there are none", undefined, true],

@@ -5,6 +5,8 @@
 //! "One answer per message").
 
 use crate::copy_repos::{git, init_bundle, init_remote};
+#[cfg(unix)]
+use ouro_arc::extract_habit_status;
 use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -639,6 +641,225 @@ fn a_reminder_and_a_watch_set_in_a_chat_say_so_privately() {
     for shown in [remind, watch, list] {
         assert!(!shown.to_string().contains("said_by"), "{shown}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn pausing_a_habit_on_one_copy_pauses_all_live_copies_before_their_next_run() {
+    let w = World::new();
+    let first = w.start("mini");
+    let second = w.start("studio");
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+
+    w.clock.advance(60 * MINUTE);
+    second.copies.beat();
+    first.copies.beat();
+    let daemon = Arc::clone(&first.daemon);
+    let pause = std::thread::spawn(move || {
+        tool_by(
+            &daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": "paused"}),
+        )
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while !pause.is_finished() {
+        assert!(
+            std::time::Instant::now() < until,
+            "habit pause did not reach both copies"
+        );
+        first.copies.make_calls();
+        second.copies.make_calls();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let result = pause.join().unwrap().unwrap();
+    assert_eq!(result["status"], "paused");
+    assert_eq!(result["also_on"], json!(["studio"]));
+    for copy in up {
+        let habit = copy
+            .store
+            .get_record(ouro_arc::KIND_HABITS, "pulse")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            extract_habit_status(&habit.body),
+            "paused",
+            "{}",
+            copy.machine
+        );
+    }
+
+    w.pass(2 * 60 * MINUTE, &up);
+    for copy in up {
+        assert!(
+            copy.store.latest_habit_receipt("pulse").unwrap().is_none(),
+            "{} started the paused habit again",
+            copy.machine
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_habit_on_one_copy_cancels_all_live_copies() {
+    cancelling_a_habit(None);
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_overrides_a_newer_active_revision_on_another_copy() {
+    cancelling_a_habit(Some(("18446744073709551614:aaaaaaaaaaaaaaaa", "active")));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_an_already_cancelled_copy_is_idempotent() {
+    cancelling_a_habit(Some(("18446744073709551614:aaaaaaaaaaaaaaaa", "Cancelled")));
+    cancelling_a_habit(Some(("18446744073709551614:aaaaaaaaaaaaaaaa", "Canceled")));
+}
+
+#[cfg(unix)]
+fn cancelling_a_habit(remote_revision: Option<(&str, &str)>) {
+    let w = World::new();
+    let first = w.start("mini");
+    let second = w.start("studio");
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+
+    w.clock.advance(60 * MINUTE);
+    second.copies.beat();
+    first.copies.beat();
+    if let Some((revision, status)) = remote_revision {
+        let path = w.root("studio").join("habits/pulse.md");
+        let text = std::fs::read_to_string(&path).unwrap().replacen(
+            "status: active\n",
+            &format!("status: {status}\n_ouro_status_revision: {revision}\n"),
+            1,
+        );
+        std::fs::write(path, text).unwrap();
+    }
+    let daemon = Arc::clone(&first.daemon);
+    let cancel = std::thread::spawn(move || {
+        tool_by(
+            &daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": "cancelled"}),
+        )
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while !cancel.is_finished() {
+        assert!(
+            std::time::Instant::now() < until,
+            "habit cancellation did not reach both copies"
+        );
+        first.copies.make_calls();
+        second.copies.make_calls();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let result = cancel.join().unwrap().unwrap();
+    assert_eq!(result["status"], "cancelled");
+    assert_eq!(result["also_on"], json!(["studio"]));
+    for copy in up {
+        let habit = copy
+            .store
+            .get_record(ouro_arc::KIND_HABITS, "pulse")
+            .unwrap()
+            .unwrap();
+        assert!(
+            extract_habit_status(&habit.body).eq_ignore_ascii_case("cancelled"),
+            "{}",
+            copy.machine
+        );
+    }
+
+    let path = w.root("mini").join("habits/pulse.md");
+    let mixed_case = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("status: cancelled", "status: Cancelled");
+    std::fs::write(path, mixed_case).unwrap();
+    let resume = tool_by(
+        &first.daemon,
+        "tune_habit",
+        &json!({"id": "pulse", "status": "active"}),
+    )
+    .unwrap_err();
+    assert!(
+        resume.contains("cancelled and cannot be resumed"),
+        "{resume}"
+    );
+    let run = tool_by(&first.daemon, "run_habit_now", &json!({"id": "pulse"})).unwrap_err();
+    assert!(run.contains("was cancelled and can't run"), "{run}");
+
+    w.pass(2 * 60 * MINUTE, &up);
+    for copy in up {
+        assert!(
+            copy.store.latest_habit_receipt("pulse").unwrap().is_none(),
+            "{} started the cancelled habit again",
+            copy.machine
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_habit_status_changes_converge_on_both_copies() {
+    let w = World::new();
+    let first = w.start("mini");
+    let second = w.start("studio");
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    w.clock.advance(SECOND);
+    second.copies.beat();
+    first.copies.beat();
+
+    let first_daemon = Arc::clone(&first.daemon);
+    let second_daemon = Arc::clone(&second.daemon);
+    let pause = std::thread::spawn(move || {
+        tool_by(
+            &first_daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": "paused"}),
+        )
+    });
+    let resume = std::thread::spawn(move || {
+        tool_by(
+            &second_daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": "active"}),
+        )
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while !pause.is_finished() || !resume.is_finished() {
+        assert!(
+            std::time::Instant::now() < until,
+            "concurrent habit status changes did not settle"
+        );
+        first.copies.make_calls();
+        second.copies.make_calls();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = pause.join().unwrap();
+    let _ = resume.join().unwrap();
+
+    let first_habit = first
+        .store
+        .get_record(ouro_arc::KIND_HABITS, "pulse")
+        .unwrap()
+        .unwrap();
+    let second_habit = second
+        .store
+        .get_record(ouro_arc::KIND_HABITS, "pulse")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        extract_habit_status(&first_habit.body),
+        extract_habit_status(&second_habit.body)
+    );
+    assert_eq!(
+        first_habit.body["frontmatter"]["_ouro_status_revision"],
+        second_habit.body["frontmatter"]["_ouro_status_revision"]
+    );
 }
 
 #[test]
