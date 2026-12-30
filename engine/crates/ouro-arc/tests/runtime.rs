@@ -66,6 +66,65 @@ fn a_chat_note_waits_until_a_turn_that_read_it_has_completed() {
 }
 
 #[test]
+fn failed_messages_are_settled_with_their_reader_after_a_restart() {
+    let b = bundle();
+    let first = store_in(b.path());
+    for key in ["old", "other", "retrying", "unseen", "reader"] {
+        first.record_inbound(&inbound(key, &json!({})), 1).unwrap();
+        first.begin_turn(key, 3, 1).unwrap();
+        if key != "reader" {
+            first.fail_turn(key, "provider unavailable", 3).unwrap();
+        }
+    }
+    first
+        .note_failed_turns("reader", &["unseen".into()])
+        .unwrap();
+    first
+        .note_failed_turns("reader", &["old".into(), "other".into(), "retrying".into()])
+        .unwrap();
+    first
+        .record_inbound(&inbound("resend", &json!({})), 2)
+        .unwrap();
+    first.join_resent("reader", 2).unwrap();
+    assert_eq!(
+        first.joined_turn("resend").unwrap().as_deref(),
+        Some("reader")
+    );
+    first.fail_turn("reader", "interrupted", 3).unwrap();
+    assert_eq!(
+        first.turn_attempt("old").unwrap().unwrap().status,
+        TurnStatus::Pending
+    );
+    drop(first);
+
+    let back = store_in(b.path());
+    back.begin_turn("retrying", 3, 2).unwrap();
+    back.complete_turn("reader").unwrap();
+    for key in ["old", "other"] {
+        assert_eq!(
+            back.turn_attempt(key).unwrap().unwrap().status,
+            TurnStatus::Abandoned
+        );
+    }
+    assert_eq!(
+        back.turn_attempt("retrying").unwrap().unwrap().status,
+        TurnStatus::Running
+    );
+    assert_eq!(
+        back.turn_attempt("unseen").unwrap().unwrap().status,
+        TurnStatus::Pending
+    );
+    assert!(matches!(
+        back.note_failed_turns("missing", &["old".into()]),
+        Err(ArcError::NotFound { .. })
+    ));
+    assert!(matches!(
+        back.note_failed_turns("reader", &["old".into()]),
+        Err(ArcError::Invalid { .. })
+    ));
+}
+
+#[test]
 fn duplicate_inbound_burst_yields_exactly_one_fresh() {
     let b = bundle();
     let s = store_in(b.path());
