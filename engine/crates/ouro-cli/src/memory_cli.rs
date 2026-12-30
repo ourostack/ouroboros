@@ -520,10 +520,10 @@ fn promise_lines(shown: &Value) -> Vec<String> {
     let due = when(&record["dueAt"]);
     say(
         "Due",
-        match (text(&shown["due_day"]), due) {
-            (Some(day), Some(at)) if at != day => Some(format!("{day} ({at})")),
-            (day, at) => day.or(at),
-        },
+        due.map(|at| match text(&shown["due_day"]) {
+            Some(day) if day != at => format!("{day} ({at})"),
+            _ => at,
+        }),
     );
     let open = shown["open"] != json!(false);
     say(
