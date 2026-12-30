@@ -132,6 +132,23 @@ fn table(card: &str) -> Option<Table> {
     Some(rows)
 }
 
+/// A row name made from a part's words, for a row that doesn't exist yet.
+fn name_from(words: &str, number: usize) -> String {
+    const WORDS: usize = 6;
+    let plain = words.to_ascii_lowercase().replace(['\'', '’'], "");
+    let name = plain
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(WORDS)
+        .collect::<Vec<_>>()
+        .join("-");
+    if name.is_empty() {
+        format!("part-{number}")
+    } else {
+        name
+    }
+}
+
 fn notice(row: &str) -> String {
     format!("A person asked for `{row}`. Check the result and tell them when it is ready.")
 }
@@ -166,6 +183,11 @@ impl Card {
 pub(crate) struct Cards(HashMap<String, Option<Card>>);
 
 impl Cards {
+    fn page(&mut self, root: &Path, card: &str) -> Option<&Card> {
+        let page = self.0.entry(card.into());
+        page.or_insert_with(|| Card::read(root, card)).as_ref()
+    }
+
     fn row(&mut self, root: &Path, card: &str, row: &str) -> CardRow {
         let mut result = CardRow {
             id: format!("{card}#{row}"),
@@ -175,11 +197,8 @@ impl Cards {
             needs_notice: false,
             wait: None,
         };
-        let page = self
-            .0
-            .entry(card.into())
-            .or_insert_with(|| Card::read(root, card));
-        let Some(page) = page.as_ref().filter(|page| page.status != "cancelled") else {
+        let page = self.page(root, card);
+        let Some(page) = page.filter(|page| page.status != "cancelled") else {
             return result;
         };
         result.paused = page.status == "paused";
@@ -226,6 +245,89 @@ impl Cards {
                 })
             })
             .collect()
+    }
+
+    /// Drops the links to rows that were never added to the ask's card, before it moves to another.
+    pub(crate) fn leave(&mut self, root: &Path, body: &mut Value) {
+        let Some(card) = body["keptBy"].as_str().map(|by| format!("{by}#")) else {
+            return;
+        };
+        for step in self.steps(root, body) {
+            let missing =
+                |row: &CardRow| row.state == RowState::Missing && row.id.starts_with(&card);
+            if step.row.as_ref().is_some_and(missing) {
+                body["steps"][step.number - 1]["keptBy"] = Value::Null;
+            }
+        }
+    }
+
+    /// Gives each unfinished part of `body` that is only in words a row of its own on the ask's card,
+    /// and returns the card's other unfinished rows when it named any, in case one of them already is
+    /// that part. `taken` are the rows other asks have. A new name never matches a row that exists: a
+    /// card often has a `tell-sam` from an ask that is over.
+    pub(crate) fn name_parts(
+        &mut self,
+        root: &Path,
+        body: &mut Value,
+        taken: &HashSet<String>,
+    ) -> Vec<String> {
+        let Some(card) = body["keptBy"].as_str().filter(|by| by.contains('/')) else {
+            return Vec::new();
+        };
+        let card = card.to_string();
+        let words: Vec<_> = self
+            .steps(root, body)
+            .into_iter()
+            .filter(|step| step.row.is_none())
+            .map(|step| (step.number, step.text))
+            .collect();
+        let Some(page) = self.page(root, &card).filter(|page| page.open()) else {
+            return Vec::new();
+        };
+        let Some(table) = page.rows.as_ref().filter(|_| !words.is_empty()) else {
+            return Vec::new();
+        };
+        let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
+        let own: HashSet<String> = steps
+            .iter()
+            .flat_map(|s| [s["keptBy"].as_str(), s["step"].as_str()])
+            .flatten()
+            .map(|by| by.rsplit('#').next().unwrap_or(by).to_string())
+            .collect();
+        let mut named = false;
+        let mut used = own.clone();
+        for (number, text) in words {
+            let step = &mut steps[number - 1];
+            // It is linked already, to something that isn't a row.
+            if !step["keptBy"].is_null() {
+                continue;
+            }
+            let name = name_from(&text, number);
+            let mut row = name.clone();
+            let mut n = 1;
+            while used.contains(&row)
+                || table.contains_key(&row)
+                || taken.contains(&format!("{card}#{row}"))
+            {
+                n += 1;
+                row = format!("{name}-{n}");
+            }
+            step["keptBy"] = json!(format!("{card}#{row}"));
+            used.insert(row);
+            named = true;
+        }
+        let mut others: Vec<_> = table
+            .iter()
+            .filter(|(id, (state, _))| {
+                named
+                    && !own.contains(*id)
+                    && !taken.contains(&format!("{card}#{id}"))
+                    && !matches!(state.as_str(), "delivered" | "dropped")
+            })
+            .map(|(id, _)| format!("{card}#{id}"))
+            .collect();
+        others.sort();
+        others
     }
 
     /// Suggest only the missing parts. Never overwrite a row's evidence or copy private words.

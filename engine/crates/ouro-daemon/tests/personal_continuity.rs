@@ -292,6 +292,135 @@ fn hit_cites(result: &Value) -> Vec<String> {
         .collect()
 }
 
+/// On 2026-12-30 one agent had 223 unfinished parts of 108 asks, all in words, so its board could
+/// show no part's row (#4022).
+#[test]
+fn a_part_in_words_gets_a_row_of_its_own_and_never_borrows_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let card = "desk/site/launch/task.md";
+    let table = "## Steps\n\n| Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+                 | tell-sam | - | - | delivered | said on Monday |\n\
+                 | fix-page | - | - | in progress | - |\n| taken | - | - | pending | - |\n";
+    let head = "---\nstatus: processing\n---\n\n";
+    write(&h.root, card, &format!("{head}{table}"));
+    let ask = |steps: Value| {
+        json!({"status":"asked", "origin":{"friendId":"friend-jordan"},
+            "words":"private request", "keptBy":"site/launch", "steps":steps})
+    };
+    let put = |id: &str, body: Value| h.store.put_record(KIND_OBLIGATIONS, id, &body).unwrap();
+    let rows = |id: &str| -> Vec<Value> {
+        let body = h.store.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
+        let steps = body.body["steps"].as_array().unwrap().clone();
+        steps.iter().map(|s| s["keptBy"].clone()).collect()
+    };
+    put("other", ask(json!([{"step":"taken"}])));
+    put(
+        "page",
+        ask(json!([
+            {"step":"look"}, {"step":"Tell Sam"}, {"step":"Sam's page loads: on his phone, and fast, too"},
+            {"step":"写"}, {"step":"tell sam"}, {"step":"publish"},
+            {"step":"send it", "keptBy":"site/launch#fix-page"}
+        ])),
+    );
+    let step = |id: &str, n: u64| {
+        h.ok(
+            "track_promise",
+            json!({"action":"step", "id":id, "step_number":n, "note":"looked"}),
+        )
+    };
+    let ticked = step("page", 1);
+    // The delivered `tell-sam` is from an ask that is over.
+    let named = [
+        Value::Null,
+        json!("site/launch#tell-sam-2"),
+        json!("site/launch#sams-page-loads-on-his-phone"),
+        json!("site/launch#part-4"),
+        json!("site/launch#tell-sam-3"),
+        Value::Null,
+        json!("site/launch#fix-page"),
+    ];
+    assert_eq!(rows("page"), named);
+    let added: Vec<_> = ticked["card_updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u["input"]["step"]["id"].as_str())
+        .collect();
+    assert_eq!(
+        added,
+        [
+            "tell-sam-2",
+            "sams-page-loads-on-his-phone",
+            "part-4",
+            "tell-sam-3",
+            "publish"
+        ]
+    );
+    // Only a row that no open ask has could already be one of these parts.
+    assert!(ticked["other_rows"].is_null(), "{ticked}");
+    step("page", 6);
+    assert_eq!(rows("page"), named, "a name never changes");
+
+    // Two asks with the same words on one card each have their own row, and a row that may be the
+    // part is offered, not taken.
+    write(
+        &h.root,
+        card,
+        &format!("{head}{table}| walk-dog | - | - | in progress | - |\n"),
+    );
+    put(
+        "dog",
+        ask(json!([{"step":"Walk dog"}, {"step":"Tell Sam"}])),
+    );
+    let linked = h.ok(
+        "track_promise",
+        json!({"action":"link", "id":"dog", "kept_by":"site/launch"}),
+    );
+    assert_eq!(
+        rows("dog"),
+        [
+            json!("site/launch#walk-dog-2"),
+            json!("site/launch#tell-sam-4")
+        ]
+    );
+    assert_eq!(linked["other_rows"], json!(["site/launch#walk-dog"]));
+    assert!(linked["next"].as_str().unwrap().contains("other_rows"));
+
+    // Moving the ask takes along the parts whose rows were never added, and leaves the others.
+    write(&h.root, "desk/site/next/task.md", head);
+    write(
+        &h.root,
+        card,
+        &format!("{head}{table}| walk-dog-2 | - | - | pending | - |\n"),
+    );
+    h.ok(
+        "track_promise",
+        json!({"action":"link", "id":"dog", "kept_by":"site/next"}),
+    );
+    assert_eq!(
+        rows("dog"),
+        [json!("site/launch#walk-dog-2"), json!("site/next#tell-sam")]
+    );
+
+    // A table that can't be read, or a finished card, gets no names.
+    for page in [
+        format!("{head}## Steps\n| Step |\n|---|\n"),
+        "---\nstatus: done\n---\n".into(),
+    ] {
+        write(&h.root, card, &page);
+        put("late", ask(json!([{"step":"first"}, {"step":"Tell Kim"}])));
+        step("late", 1);
+        assert_eq!(rows("late"), [Value::Null, Value::Null]);
+    }
+    // A card with no table gets its rows.
+    write(&h.root, card, head);
+    put("late", ask(json!([{"step":"first"}, {"step":"Tell Kim"}])));
+    let ticked = step("late", 1);
+    assert_eq!(rows("late")[1], "site/launch#tell-kim");
+    assert_eq!(ticked["card_updates"][0]["input"]["step"]["id"], "tell-kim");
+}
+
 #[test]
 fn linking_a_step_leaves_the_card_to_desk_and_only_an_explicit_tick_finishes_it() {
     let dir = tempfile::tempdir().unwrap();
