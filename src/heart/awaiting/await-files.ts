@@ -1,5 +1,6 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
+import type { FriendRecord } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { isReplayIdentity } from "../../a2a/replay-harness"
 import { parseAwaitFile, type AwaitFile } from "./await-parser"
@@ -42,4 +43,10 @@ export function tickedReplayFriend(agentRoot: string, name: string | undefined):
   if (!name) return null
   const friendId = awaitFiler(agentRoot, name)
   return friendId && isReplayIdentity(agentRoot, friendId) ? friendId : null
+}
+
+/** A rehearsal must not put its observations on a live watch. */
+export function isLiveAwaitPeer(agentRoot: string, friend: FriendRecord): boolean {
+  return friend.kind === "agent" && friend.trustLevel === "family" && friend.admissionState === "active"
+    && !isReplayIdentity(agentRoot, friend.id)
 }
