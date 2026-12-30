@@ -12,16 +12,27 @@ pub const TURN_MARK: &str = "turn:";
 /// The tool an agent chooses its effort with. The host provides it.
 pub const SET_EFFORT: &str = "set_effort";
 
+/// How the note starts that a turn goes on behind when its call was approved after others spoke
+/// (#5194). It opens that turn again, with the steps it had already done still its own.
+const ANSWERED_LATER: &str = "[The conversation went on while a call you made waited for approval.";
+
+/// Whether a text of `message` starts with one of `prompts`.
+fn has_any(message: &Message, prompts: &[&str]) -> bool {
+    message.content.iter().any(|block| {
+        matches!(block, ContentBlock::Text { text, .. }
+            if prompts.iter().any(|prompt| text.starts_with(prompt)))
+    })
+}
+
 /// Whether `message` holds a prompt that has the step before it go on or run again.
 fn same_step(message: &Message) -> bool {
-    message.content.iter().any(|block| {
-        let ContentBlock::Text { text, .. } = block else {
-            return false;
-        };
-        [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, CUT_CALL_PROMPT, GO_ON]
-            .iter()
-            .any(|prompt| text.starts_with(prompt))
-    })
+    let prompts = [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, CUT_CALL_PROMPT, GO_ON];
+    has_any(message, &prompts)
+}
+
+/// Whether `message`, which opens a turn, goes on with what that turn did before.
+fn picks_up(message: &Message) -> bool {
+    same_step(message) || has_any(message, &[ANSWERED_LATER])
 }
 
 /// Whether `message` holds a tool's results.
@@ -91,14 +102,14 @@ pub fn chosen_effort(
             .iter()
             .find_map(|key| {
                 let id = format!("{TURN_MARK}{key}");
-                (history.iter()).rposition(|m| m.id.as_ref() == Some(&id) && !same_step(m))
+                (history.iter()).rposition(|m| m.id.as_ref() == Some(&id) && !picks_up(m))
             })
             .unwrap_or(*from);
     } else if !this.is_empty() {
         // A pickup opens with a harness prompt; what it picks up opened with a message.
         start = history[..=start]
             .iter()
-            .rposition(|m| opened(m).as_ref() == this.first() && !same_step(m))
+            .rposition(|m| opened(m).as_ref() == this.first() && !picks_up(m))
             .unwrap_or(start);
     }
     let mut own = true;
@@ -306,6 +317,14 @@ mod tests {
         let mut later = resumed.clone();
         later.extend(set("d", Effort::High, false));
         assert_eq!(chosen_effort(&later, 3, goes_on.as_ref()), high);
+
+        // The approved step can also move behind a note that opens the turn again.
+        let mut moved = asked.clone();
+        moved.push(opens(ANSWERED_LATER, "turn:nora"));
+        moved.extend(step("sign", "sign", json!({}), "signed"));
+        let end = moved.len();
+        let goes_on_there = from(&["nora"], end - 1);
+        assert_eq!(chosen_effort(&moved, at, goes_on_there.as_ref()), medium);
 
         // The model failed after the call, so the answer opens a turn that carries on.
         let at = resumed.len();
