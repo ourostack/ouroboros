@@ -5181,7 +5181,12 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
 /// The result of `tool` called on `daemon` from a Family turn.
 #[cfg(unix)]
 fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
-    let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+    tool_in("cli", daemon, tool, input)
+}
+
+#[cfg(unix)]
+fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
+    let mut req = TurnRequest::new(chat, &format!("/tool {tool} {input}"));
     req.trust = Trust::Family;
     // Named here, for Windows builds none of this.
     use std::sync::atomic::AtomicUsize;
@@ -5189,7 +5194,7 @@ fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, Str
     req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, SeqCst)));
     daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
     let store = daemon.arc_store().unwrap();
-    let session = daemon.canonical_session("cli");
+    let session = daemon.canonical_session(chat);
     let history = store.session_history_blob(&session).unwrap().unwrap();
     let history: Vec<Value> = serde_json::from_str(&history).unwrap();
     let blocks = history.iter().rev().filter_map(|m| m["content"].as_array());
@@ -5247,6 +5252,9 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     };
     let unsent = lines("echo READY copied; sleep 605");
     let left = lines("echo READY left; sleep 606");
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let linked = lines(&format!("echo READY {link}; sleep 607"));
     let to = w.root("studio").join("state/ouro.db");
     let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
     db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
@@ -5349,6 +5357,20 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let again = until_sent(&w, &up, cancel(&second, &unsent)).unwrap();
     assert_eq!(again["unsent_lines"], json!(["READY copied"]), "{again}");
     assert_eq!(again["unsent_repeats"], json!(["READY before"]), "{again}");
+    // A private link's key goes to the chat that set the watch, and to no other.
+    let (daemon, input) = (Arc::clone(&second.daemon), json!({"id": linked}));
+    let other =
+        std::thread::spawn(move || tool_in("other", &daemon, "cancel_scheduled_task", &input));
+    let other = until_sent(&w, &up, other).unwrap();
+    let hidden = "READY https://plans.example/s/[REDACTED:link-key]";
+    assert_eq!(other["unsent_lines"], json!([hidden]), "{other}");
+    assert_eq!(other["task"]["created_by_session"], "cli", "{other}");
+    let how = other["hidden"].as_str().unwrap();
+    assert!(how.contains("cancelling this again from the chat"), "{how}");
+    let own = until_sent(&w, &up, cancel(&second, &linked)).unwrap();
+    let whole = json!([format!("READY {link}")]);
+    assert_eq!(own["unsent_lines"], whole, "{own}");
+    assert!(own.get("hidden").is_none(), "{own}");
     w.pass(15 * SECOND, &up);
     assert!(!runs(&kept_job));
     assert_eq!(listed(&second, &kept).0, "cancelled");
