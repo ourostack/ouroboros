@@ -10,7 +10,7 @@ use ouro_core::{
     ModelStream, StopReason, Trust,
 };
 use ouro_daemon::heart::monitors::{
-    MAX_FAILED_STARTS, MAX_RELAUNCHES, RAN_WELL_MS, START_AGAIN_MS, scan,
+    MAX_FAILED_STARTS, MAX_RELAUNCHES, RAN_WELL_MS, START_AGAIN_MS, Scan, scan,
 };
 use ouro_daemon::heart::scheduler::run_habit_now_on_daemon;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
@@ -190,6 +190,39 @@ impl World {
         std::fs::write(self.root.join(name), "").unwrap();
     }
 
+    fn card(&self, asked: bool) {
+        let dir = self.root.join("desk/site/film-day");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+        if !asked {
+            return;
+        }
+        self.arc()
+            .put_record(
+                ouro_arc::KIND_OBLIGATIONS,
+                "film",
+                &json!({"status":"asked", "words":"film", "keptBy":"site/film-day",
+                    "createdAt":"2026-12-20T10:00:00Z", "origin":{"friendId":"friend-owner"}}),
+            )
+            .unwrap();
+    }
+
+    fn board(&self) -> String {
+        // Two reads in the same millisecond would replay the first turn's journal key.
+        self.clock.advance(1);
+        let board = Prompts::default();
+        let mut req = TurnRequest::new("cli:board", "what is open?");
+        req.trust = Trust::Family;
+        self.daemon.run_turn(&req, &board).unwrap();
+        board.context.into_inner().unwrap()
+    }
+
+    fn listed(&self, input: Value) -> Value {
+        let (list, error) = self.call("list_scheduled_tasks", input);
+        assert!(!error, "{list}");
+        list["scheduled_tasks"][0].clone()
+    }
+
     /// Waits until the job's log holds `text`.
     fn wait_output(&self, id: &str, text: &str) {
         let jobs = self.daemon.job_manager().unwrap();
@@ -313,6 +346,7 @@ fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss(
             !failed && task["status"] == "paused" && task["enabled"] == false,
             "{task}"
         );
+        assert_eq!(task["observation"]["state"], "paused", "{task}");
     }
     assert!(!w.call("cancel_scheduled_task", json!({"id":control})).1);
     quiet();
@@ -1084,20 +1118,981 @@ mod related_alarms {
     }
 }
 
+/// Stop only this test's disposable jobs, even if an assertion fails while one is frozen.
+#[cfg(unix)]
+pub(super) struct WatchCleanup(Arc<ouro_hands::JobManager>, Vec<String>);
+
+#[cfg(unix)]
+impl WatchCleanup {
+    pub(super) fn new(daemon: &Daemon) -> Self {
+        Self(daemon.job_manager().unwrap(), Vec::new())
+    }
+
+    pub(super) fn keep(&mut self, job: &str) {
+        self.1.push(job.to_owned());
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WatchCleanup {
+    fn drop(&mut self) {
+        for job in &self.1 {
+            self.0.kill(job).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_quiet_watch_and_a_frozen_one_read_differently_without_changing_the_job() {
+    let w = world();
+    w.card(true);
+    let id = w
+        .monitor(
+            "echo ready; sleep 60",
+            json!({"wake_on":"line","match":"^news","prompt":"Read site/film-day."}),
+        )
+        .unwrap();
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let job = w.job(&id);
+    jobs.keep(&job.job_id);
+    let group = job.pgid.unwrap();
+    assert_eq!(group, job.pid);
+    assert!(group > 1);
+    w.wait_output(&id, "ready");
+    let check = || {
+        let now = w.daemon.clock().now_ms();
+        let read = scan(&w.daemon, now);
+        assert!(read.errors.is_empty() && read.fired.is_empty(), "{read:?}");
+        now
+    };
+    check();
+    let generation = || {
+        w.arc()
+            .get_record(KIND_JOB_MONITORS, &id)
+            .unwrap()
+            .unwrap()
+            .generation
+    };
+    let before = generation();
+    w.clock.advance(60_000);
+    let quiet = check();
+    assert_eq!(generation(), before, "a quiet scan rewrote the monitor");
+    let brief = w.listed(json!({}));
+    assert_eq!(brief["status"], "watching", "{brief}");
+    assert_eq!(brief["observation"]["last_scan_ms"], quiet);
+    assert_eq!(brief["observation"]["script_check"], "unknown");
+    let board = w.board();
+    assert!(
+        board.contains("output checked 2026-12-21T17:01:01Z"),
+        "{board}"
+    );
+    assert!(board.contains("script check unknown"), "{board}");
+
+    let signal = |how: &str, target: String| {
+        assert_eq!(w.job(&id), job);
+        let mut kill = std::process::Command::new("/bin/kill");
+        kill.args(["-s", how]);
+        // Linux kill can parse a negative group id as another signal.
+        if cfg!(target_os = "linux") {
+            kill.arg("--");
+        }
+        let sent = kill.arg(&target).output().unwrap();
+        assert!(
+            sent.status.success(),
+            "{how} {target}: {}",
+            String::from_utf8_lossy(&sent.stderr)
+        );
+    };
+    signal("STOP", job.pid.to_string());
+    assert!(wait_for(|| w.listed(json!({}))["status"] == "unknown"));
+    signal("STOP", format!("-{group}"));
+    assert!(wait_for(|| w.listed(json!({}))["status"] == "frozen"));
+    let stopped = check();
+    w.clock.advance(60_000);
+    check();
+    for input in [json!({}), json!({"id":id})] {
+        let listed = w.listed(input);
+        assert_eq!(listed["status"], "frozen", "{listed}");
+        assert_eq!(listed["observation"]["last_scan_ms"], quiet);
+        assert_eq!(listed["observation"]["first_seen_stopped_ms"], stopped);
+    }
+    let board = w.board();
+    assert!(
+        board.contains("not looking") && !board.contains("wakes me"),
+        "{board}"
+    );
+    assert!(
+        board.contains(&ouro_arc::format_iso8601_utc(stopped)),
+        "{board}"
+    );
+    assert!(
+        board.contains(&ouro_arc::format_iso8601_utc(quiet)),
+        "{board}"
+    );
+    assert_eq!(w.status(&id), TASK_WATCHING);
+    assert_eq!(w.record(&id).wakes, 0);
+    assert_eq!(w.job(&id), job);
+
+    signal("CONT", format!("-{group}"));
+    assert!(wait_for(|| {
+        check();
+        w.listed(json!({}))["status"] == "watching"
+    }));
+    assert!(!w.board().contains("not looking"));
+    assert_eq!(w.record(&id).relaunches, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gone_job_is_missing_on_the_board_and_both_lists_without_running_the_watch() {
+    let w = world();
+    w.card(true);
+    let ask = json!({"status":"asked", "words":"cut the film", "keptBy":"site/film-day",
+        "createdAt":"2026-12-20T11:00:00Z", "origin":{"friendId":"friend-owner"},
+        "steps":[{"step":"cut it"}]});
+    w.arc()
+        .put_record(ouro_arc::KIND_OBLIGATIONS, "cut", &ask)
+        .unwrap();
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let id = w
+        .monitor(
+            "echo ready; while [ ! -f go ]; do sleep 0.1; done",
+            json!({"wake_on":"line","match":"^news",
+                "prompt":"Read site/film-day.\nPromise-Step: cut#1"}),
+        )
+        .unwrap();
+    let job = w.record(&id).job_id;
+    jobs.keep(&job);
+    w.wait_output(&id, "ready");
+    let checked = w.daemon.clock().now_ms();
+    assert_eq!(scan(&w.daemon, checked), Scan::default());
+    let covered = format!("watch {id}: #1 cut it");
+    assert!(w.board().contains(&covered), "{}", w.board());
+    let monitor = w.record(&id);
+    w.touch("go");
+    let arc = w.arc();
+    assert!(wait_for(
+        || arc.get_job(&job).unwrap().unwrap().status == JobStatus::Exited
+    ));
+
+    // Read after the process has gone but before the scheduler handles its exit.
+    let before = arc.list_jobs(None).unwrap();
+    let board = w.board();
+    assert!(
+        board.contains("not looking: job gone") && !board.contains("wakes me"),
+        "{board}"
+    );
+    // It ended by itself, so the next scan wakes the agent for the step.
+    assert!(
+        board.contains(&covered) && board.contains("the next scan deals with"),
+        "{board}"
+    );
+    assert!(
+        board.contains(&ouro_arc::format_iso8601_utc(checked)),
+        "{board}"
+    );
+    for input in [json!({}), json!({"id":id})] {
+        let listed = w.listed(input);
+        assert_eq!(listed["id"], id);
+        assert_eq!(listed["status"], "missing", "{listed}");
+        assert_eq!(listed["observation"]["last_scan_ms"], checked);
+    }
+    assert_eq!(w.status(&id), TASK_WATCHING);
+    assert_eq!(w.record(&id), monitor);
+    assert_eq!(arc.list_jobs(None).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_stopped_by_hand_covers_its_step_only_while_a_match_waits() {
+    // What the job printed counts whether or not a scan has read it.
+    for (matched, scanned) in [(false, true), (true, true), (false, false), (true, false)] {
+        let w = world();
+        w.card(false);
+        let ask = json!({"status":"asked", "words":"cut the film", "keptBy":"site/film-day",
+            "createdAt":"2026-12-20T11:00:00Z", "origin":{"friendId":"friend-owner"},
+            "steps":[{"step":"cut it"}]});
+        w.arc()
+            .put_record(ouro_arc::KIND_OBLIGATIONS, "cut", &ask)
+            .unwrap();
+        let mut jobs = WatchCleanup::new(&w.daemon);
+        let id = w
+            .monitor(
+                "echo news; sleep 60",
+                json!({"wake_on":"line","match": if matched { "^news" } else { "^other" },
+                    "max_wakes":3, "debounce_seconds":600,
+                    "prompt":"Read site/film-day.\nPromise-Step: cut#1"}),
+            )
+            .unwrap();
+        let job = w.record(&id).job_id;
+        jobs.keep(&job);
+        w.wait_output(&id, "news");
+        if scanned {
+            assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
+        }
+        let monitor = w.record(&id);
+        assert_eq!(monitor.matched.is_empty(), !(matched && scanned));
+        w.daemon.job_manager().unwrap().kill(&job).unwrap();
+        let board = w.board();
+        let looks = if matched { "" } else { " (not looking)" };
+        assert!(
+            board.contains(&format!("watch {id}{looks}: #1 cut it"))
+                && board.contains("not looking: job gone"),
+            "{board}"
+        );
+        assert_eq!(board.contains("- on site/film-day ("), matched, "{board}");
+        assert_eq!(w.record(&id), monitor, "reading changed the watch");
+        // What the board said is what happens.
+        let fired = scan(&w.daemon, w.daemon.clock().now_ms()).fired;
+        assert_eq!(fired.len(), usize::from(matched));
+    }
+}
+
+/// A world whose only ask has one step, kept by an open card.
+#[cfg(unix)]
+fn asked_world() -> World {
+    let w = world();
+    w.card(false);
+    let ask = json!({"status":"asked", "words":"cut the film", "keptBy":"site/film-day",
+        "createdAt":"2026-12-20T11:00:00Z", "origin":{"friendId":"friend-owner"},
+        "steps":[{"step":"cut it"}]});
+    w.arc()
+        .put_record(ouro_arc::KIND_OBLIGATIONS, "cut", &ask)
+        .unwrap();
+    w
+}
+
+/// Stops the whole job group of the watch `id`, as a debugger or a terminal's Ctrl-Z does.
+#[cfg(unix)]
+fn freeze(w: &World, id: &str) {
+    let group = w.job(id).pgid.unwrap();
+    assert!(group > 1);
+    let mut stop = std::process::Command::new("/bin/kill");
+    stop.args(["-s", "STOP"]);
+    // Linux kill can parse a negative group id as another signal.
+    if cfg!(target_os = "linux") {
+        stop.arg("--");
+    }
+    assert!(stop.arg(format!("-{group}")).status().unwrap().success());
+    assert!(wait_for(|| w.listed(json!({}))["status"] == "frozen"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_frozen_job_covers_its_step_only_when_it_printed_a_match() {
+    for matched in [false, true] {
+        let w = asked_world();
+        let mut jobs = WatchCleanup::new(&w.daemon);
+        let id = w
+            .monitor(
+                "echo news; sleep 60",
+                json!({"wake_on":"line","match": if matched { "^news" } else { "^other" },
+                    "max_wakes":3, "prompt":"Promise-Step: cut#1"}),
+            )
+            .unwrap();
+        let job = w.job(&id);
+        jobs.keep(&job.job_id);
+        w.wait_output(&id, "news");
+        freeze(&w, &id);
+        let looks = if matched { "" } else { " (not looking)" };
+        let board = w.board();
+        assert!(
+            board.contains(&format!("watch {id}{looks}: #1 cut it"))
+                && board.contains("not looking: job frozen"),
+            "{board}"
+        );
+        w.clock.advance(60_000);
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        w.clock.advance(60_000);
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        assert_eq!(w.record(&id).wakes, u32::from(matched));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_match_waiting_past_the_expiry_still_covers_its_step() {
+    for matched in [false, true] {
+        let w = asked_world();
+        let mut jobs = WatchCleanup::new(&w.daemon);
+        let id = w
+            .monitor(
+                "echo news; sleep 60",
+                json!({"wake_on":"line","match": if matched { "^news" } else { "^other" },
+                    "max_wakes":3, "debounce_seconds":600, "expires_in_minutes":1,
+                    "prompt":"Promise-Step: cut#1"}),
+            )
+            .unwrap();
+        jobs.keep(&w.record(&id).job_id);
+        w.wait_output(&id, "news");
+        assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
+        w.clock.advance(60_000);
+        let board = w.board();
+        let covered = format!("watch {id}: #1 cut it");
+        assert_eq!(board.contains(&covered), matched, "{board}");
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        let reason = if matched { "matched" } else { "expired" };
+        assert_eq!(w.record(&id).wake.unwrap().reason, reason);
+        // An expiry notice isn't work on the step.
+        let board = w.board();
+        assert_eq!(board.contains(&covered), matched, "{board}");
+    }
+}
+
+/// A watch for `^news`, with an hour to run and ten minutes' debounce, that was told `news` once and
+/// whose command was then lost and started again at `minute`. The new run has printed `read`, which
+/// a scan has read, and then `unread`.
+#[cfg(unix)]
+fn started_again(
+    w: &World,
+    jobs: &mut WatchCleanup,
+    minute: u64,
+    read: &str,
+    unread: &str,
+) -> String {
+    let print = |file: &str, lines: &str| std::fs::write(w.root.join(file), lines).unwrap();
+    print("read", "news\n");
+    let id = w
+        .monitor(
+            "cat read; echo part-1; while [ ! -f go ]; do sleep 0.1; done; cat unread; echo part-2; sleep 600",
+            json!({"wake_on":"line","match":"^news", "max_wakes":3, "debounce_seconds":600,
+                "expires_in_minutes":60, "prompt":"Promise-Step: cut#1"}),
+        )
+        .unwrap();
+    jobs.keep(&w.record(&id).job_id);
+    w.wait_output(&id, "part-1");
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    w.clock.advance(600_000);
+    assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+    w.clock.advance((minute - 10) * 60_000);
+    print("read", read);
+    lose_job(w, &id);
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    jobs.keep(&w.record(&id).job_id);
+    w.wait_output(&id, "part-1");
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    print("unread", unread);
+    w.touch("go");
+    w.wait_output(&id, "part-2");
+    id
+}
+
+#[cfg(unix)]
+#[test]
+fn after_the_expiry_a_line_printed_again_covers_its_step_only_if_somebody_stopped_the_job() {
+    for (read, unread, news) in [
+        ("news\n", "", false),
+        ("", "news\n", false),
+        ("news\n", "news two\n", true),
+        ("", "news\nnews two\n", true),
+        // Printed more often than before, so the second is news.
+        ("", "news\nnews\n", true),
+    ] {
+        for how in ["running", "frozen", "resumed", "stopped"] {
+            let case = format!("{how}, read {read:?}, unread {unread:?}");
+            let w = asked_world();
+            let mut jobs = WatchCleanup::new(&w.daemon);
+            let id = started_again(&w, &mut jobs, 10, read, unread);
+            match how {
+                "frozen" => freeze(&w, &id),
+                "resumed" => {
+                    w.tune(&id, "paused");
+                }
+                "stopped" => {
+                    let job = w.record(&id).job_id;
+                    w.daemon.job_manager().unwrap().kill(&job).unwrap();
+                }
+                _ => {}
+            }
+            let covered = format!("watch {id}: #1 cut it");
+            if how != "resumed" {
+                let board = w.board();
+                assert!(board.contains(&covered), "{case}: {board}");
+            }
+            let left = w.record(&id).expires_at_ms - w.daemon.clock().now_ms();
+            w.clock.advance(left);
+            if how == "resumed" {
+                w.tune(&id, "watching");
+            }
+            let told = news || how == "stopped";
+            let monitor = w.record(&id);
+            let board = w.board();
+            assert_eq!(board.contains(&covered), told, "{case}: {board}");
+            // The list calls it over only when the board says it covers nothing.
+            let listed = w.listed(json!({"id": id}));
+            assert_eq!(listed["status"] != "ended", told, "{case}: {listed}");
+            assert_eq!(w.record(&id), monitor, "{case}: reading changed the watch");
+            // What the board said is what happens.
+            scan(&w.daemon, w.daemon.clock().now_ms());
+            let wake = w.record(&id).wake.unwrap();
+            let reason = if told { "matched" } else { "expired" };
+            assert_eq!(wake.reason, reason, "{case}");
+            let board = w.board();
+            assert_eq!(board.contains(&covered), told, "{case}: {board}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_line_printed_again_too_late_to_be_told_covers_nothing_once_its_job_stopped_looking() {
+    for (minute, read, told) in [
+        (10, "news\n", true),
+        (55, "news\n", false),
+        (55, "news two\n", true),
+    ] {
+        for frozen in [true, false] {
+            let case = format!("minute {minute}, read {read:?}, frozen {frozen}");
+            let w = asked_world();
+            let mut jobs = WatchCleanup::new(&w.daemon);
+            let id = started_again(&w, &mut jobs, minute, read, "");
+            if frozen {
+                freeze(&w, &id);
+            } else {
+                w.tune(&id, "paused");
+                w.tune(&id, "watching");
+            }
+            let monitor = w.record(&id);
+            let looks = if told { "" } else { " (not looking)" };
+            let board = w.board();
+            assert!(
+                board.contains(&format!("watch {id}{looks}: #1 cut it")),
+                "{case}: {board}"
+            );
+            assert_eq!(w.record(&id), monitor, "{case}: reading changed the watch");
+            // What the board said is what happens.
+            w.clock.advance(60_000);
+            assert!(scan(&w.daemon, w.daemon.clock().now_ms()).fired.is_empty());
+            let left = monitor.expires_at_ms - w.daemon.clock().now_ms();
+            w.clock.advance(left.min(600_000));
+            scan(&w.daemon, w.daemon.clock().now_ms());
+            let after = w.record(&id);
+            let reason = if told { "matched" } else { "expired" };
+            assert_eq!(after.wake.unwrap().reason, reason, "{case}");
+            assert_eq!(after.job_id, monitor.job_id, "{case}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_end_kept_through_a_pause_covers_its_step_once_resumed() {
+    let w = asked_world();
+    let id = w
+        .monitor(
+            "exit 4",
+            json!({"wake_on":"exit","prompt":"Promise-Step: cut#1"}),
+        )
+        .unwrap();
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    let covered = format!("watch {id}: #1 cut it");
+    w.tune(&id, "paused");
+    assert!(!w.board().contains(&covered));
+    w.tune(&id, "watching");
+    assert_eq!(w.record(&id).ended.unwrap().reason, "exited");
+    let board = w.board();
+    assert!(board.contains(&covered), "{board}");
+    let now = w.daemon.clock().now_ms();
+    assert_eq!(scan(&w.daemon, now).fired, [id]);
+    assert_eq!(w.listed(json!({}))["observation"]["last_scan_ms"], now);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_watch_resumed_after_its_expiry_covers_its_step_only_for_a_match_it_printed() {
+    for matched in [false, true] {
+        let w = asked_world();
+        let id = w
+            .monitor(
+                "echo news; sleep 60",
+                json!({"wake_on":"line","match": if matched { "^news" } else { "^other" },
+                    "expires_in_minutes":1, "prompt":"Promise-Step: cut#1"}),
+            )
+            .unwrap();
+        w.wait_output(&id, "news");
+        let covered = format!("watch {id}: #1 cut it");
+        w.tune(&id, "paused");
+        w.clock.advance(60_000);
+        assert!(!w.board().contains(&covered));
+        w.tune(&id, "watching");
+        let monitor = w.record(&id);
+        let board = w.board();
+        assert_eq!(board.contains(&covered), matched, "{board}");
+        assert_eq!(w.record(&id), monitor, "reading changed the watch");
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        let reason = if matched { "matched" } else { "expired" };
+        assert_eq!(w.record(&id).wake.unwrap().reason, reason);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_that_finished_as_its_watch_was_paused_covers_its_step_once_resumed() {
+    // The engine can stop after saving a pause and before stopping the job, which then ends alone.
+    for (status, code) in [(JobStatus::Exited, Some(4)), (JobStatus::Dead, None)] {
+        for when in [
+            json!({"wake_on":"exit"}),
+            json!({"wake_on":"line","match":"^other"}),
+        ] {
+            let w = asked_world();
+            let mut input = when.clone();
+            input["expires_in_minutes"] = json!(1);
+            input["prompt"] = json!("Promise-Step: cut#1");
+            let id = w.monitor("sleep 60", input).unwrap();
+            w.tune(&id, "paused");
+            let job = w.job(&id);
+            w.arc()
+                .set_job_status(&job.job_id, job.generation, status, code)
+                .unwrap();
+            w.clock.advance(60_000);
+            w.tune(&id, "watching");
+            let monitor = w.record(&id);
+            let board = w.board();
+            let exited = status == JobStatus::Exited;
+            assert_eq!(
+                board.contains(&format!("watch {id}: #1 cut it")),
+                exited,
+                "{when}: {board}"
+            );
+            assert_eq!(w.record(&id), monitor, "reading changed the watch");
+            scan(&w.daemon, w.daemon.clock().now_ms());
+            let wake = w.record(&id).wake.unwrap();
+            let reason = if exited { "exited" } else { "expired" };
+            assert_eq!((wake.reason.as_str(), wake.exit_code), (reason, code));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_standing_watch_whose_command_was_killed_as_it_paused_starts_again_once_resumed() {
+    let w = world();
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let id = w
+        .monitor(
+            "sleep 60",
+            json!({"wake_on":"line","match":"^RED","max_wakes":5}),
+        )
+        .unwrap();
+    w.tune(&id, "paused");
+    let job = w.job(&id);
+    w.arc()
+        .set_job_status(&job.job_id, job.generation, JobStatus::Exited, Some(137))
+        .unwrap();
+    w.tune(&id, "watching");
+    scan(&w.daemon, w.daemon.clock().now_ms());
+    let watch = w.record(&id);
+    jobs.keep(&watch.job_id);
+    assert_ne!(watch.job_id, job.job_id);
+    assert!(watch.wake.is_none() && watch.ended.is_none(), "{watch:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_standing_watch_covers_its_step_between_two_wakes() {
+    let w = asked_world();
+    let (made, error) = w.call(
+        "schedule_task",
+        json!({"title":"Film", "prompt":"Promise-Step: cut#1", "on_event":"^news", "max_wakes":2}),
+    );
+    assert!(!error, "{made}");
+    let id = made["watch_id"].as_str().unwrap();
+    ouro_daemon::senses::events::append(&w.root, &["news".into()]).unwrap();
+    assert_eq!(w.scheduler.tick().tasks_ran, [id]);
+    assert_eq!(w.status(id), "completed");
+    let board = w.board();
+    assert!(
+        board.contains(&format!("watch {id}: #1 cut it")) && !board.contains("wake due"),
+        "{board}"
+    );
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
+    assert_eq!(w.status(id), TASK_WATCHING);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_finished_wake_covers_nothing_once_its_job_is_stopped_by_hand() {
+    let w = asked_world();
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let id = w
+        .monitor(
+            "echo news; sleep 60",
+            json!({"wake_on":"line","match":"^news","max_wakes":3,
+                "prompt":"Promise-Step: cut#1"}),
+        )
+        .unwrap();
+    let job = w.record(&id).job_id;
+    jobs.keep(&job);
+    w.wait_output(&id, "news");
+    assert!(wait_for(|| {
+        w.clock.advance(60_000);
+        w.scheduler.tick().tasks_ran == [id.clone()]
+    }));
+    assert_eq!(w.status(&id), "completed");
+    let covered = format!("watch {id}: #1 cut it");
+    let board = w.board();
+    assert!(
+        board.contains(&covered) && !board.contains("wake due"),
+        "{board}"
+    );
+    w.daemon.job_manager().unwrap().kill(&job).unwrap();
+    let board = w.board();
+    assert!(!board.contains(&covered), "{board}");
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_end_not_told_yet_covers_its_step_whatever_became_of_the_job() {
+    // A command can fail to start again while an earlier wake's turn runs. Its job was killed.
+    for (reason, told) in [("resume_failed", true), ("stopped", false)] {
+        let w = asked_world();
+        let id = w
+            .monitor(
+                "echo news; sleep 60",
+                json!({"wake_on":"line","match":"^news","max_wakes":3,
+                    "prompt":"Promise-Step: cut#1"}),
+            )
+            .unwrap();
+        w.wait_output(&id, "news");
+        assert!(wait_for(|| {
+            w.clock.advance(60_000);
+            w.scheduler.tick().tasks_ran == [id.clone()]
+        }));
+        let job = w.record(&id).job_id;
+        w.daemon.job_manager().unwrap().kill(&job).unwrap();
+        let arc = w.arc();
+        let mut row = arc.get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+        row.body["ended"] = json!({"reason": reason});
+        arc.cas_update(KIND_JOB_MONITORS, &id, row.generation, &row.body)
+            .unwrap();
+        let monitor = w.record(&id);
+        let board = w.board();
+        assert_eq!(
+            board.contains(&format!("watch {id}: #1 cut it")),
+            told,
+            "{reason}: {board}"
+        );
+        assert_eq!(w.record(&id), monitor, "reading changed the watch");
+        let fired = scan(&w.daemon, w.daemon.clock().now_ms()).fired;
+        assert_eq!(fired.len(), usize::from(told), "{reason}");
+        let wake = w.record(&id).wake;
+        assert_eq!(wake.is_some_and(|w| w.reason == reason), told);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_last_wake_covers_its_step_while_it_will_run_again() {
+    for (attempts, again) in [(0, true), (1, true), (2, false)] {
+        let w = asked_world();
+        let id = w
+            .monitor(
+                "exit 4",
+                json!({"wake_on":"exit","prompt":"Promise-Step: cut#1"}),
+            )
+            .unwrap();
+        assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+        assert_eq!(
+            scan(&w.daemon, w.daemon.clock().now_ms()).fired,
+            [id.as_str()]
+        );
+        let arc = w.arc();
+        let mut rec = arc.get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+        rec.body["wake"]["attempts"] = json!(attempts);
+        arc.cas_update(KIND_JOB_MONITORS, &id, rec.generation, &rec.body)
+            .unwrap();
+        let mut task = arc.get_scheduled_task(&id).unwrap().unwrap();
+        task.body.status = "interrupted".into();
+        task.body.enabled = false;
+        let body = serde_json::to_value(&task.body).unwrap();
+        arc.cas_update(ouro_arc::KIND_SCHEDULED_TASKS, &id, task.generation, &body)
+            .unwrap();
+        let board = w.board();
+        assert_eq!(
+            board.contains(&format!("watch {id}: #1 cut it")),
+            again,
+            "{board}"
+        );
+        assert_eq!(w.listed(json!({}))["status"] == "active", again);
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        assert_eq!(w.status(&id) == "active", again);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_that_ended_unseen_before_the_expiry_still_covers_its_step() {
+    let w = asked_world();
+    let id = w
+        .monitor(
+            "exit 4",
+            json!({"wake_on":"exit","expires_in_minutes":1,"prompt":"Promise-Step: cut#1"}),
+        )
+        .unwrap();
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    w.clock.advance(60_000);
+    let board = w.board();
+    assert!(board.contains(&format!("watch {id}: #1 cut it")), "{board}");
+    let now = w.daemon.clock().now_ms();
+    assert_eq!(scan(&w.daemon, now).fired, [id.as_str()]);
+    assert_eq!(w.record(&id).wake.unwrap().reason, "exited");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_with_no_record_covers_its_step_and_the_next_scan_deals_with_it() {
+    for (relaunches, left) in [(0, true), (MAX_RELAUNCHES, false)] {
+        let w = asked_world();
+        let mut jobs = WatchCleanup::new(&w.daemon);
+        let id = w
+            .monitor(
+                "sleep 60",
+                json!({"wake_on":"exit","prompt":"Promise-Step: cut#1"}),
+            )
+            .unwrap();
+        jobs.keep(&w.record(&id).job_id);
+        let arc = w.arc();
+        let mut rec = arc.get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+        rec.body["job_id"] = json!("lost");
+        rec.body["relaunches"] = json!(relaunches);
+        arc.cas_update(KIND_JOB_MONITORS, &id, rec.generation, &rec.body)
+            .unwrap();
+        let board = w.board();
+        assert!(board.contains(&format!("watch {id}: #1 cut it")), "{board}");
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        let after = w.record(&id);
+        assert_eq!(after.job_id != "lost", left);
+        assert_eq!(
+            after.wake.map(|w| w.reason),
+            (!left).then(|| "crashed".into())
+        );
+        if left {
+            jobs.keep(&after.job_id);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_scan_that_finds_a_job_over_is_its_last_check() {
+    for scanned in [false, true] {
+        let w = world();
+        w.card(true);
+        let id = w
+            .monitor(
+                "echo done; while [ ! -f go ]; do sleep 0.1; done",
+                json!({"wake_on":"line","match":"^other","max_wakes":3,
+                    "prompt":"Read site/film-day."}),
+            )
+            .unwrap();
+        w.wait_output(&id, "done");
+        if scanned {
+            assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
+        }
+        w.touch("go");
+        assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+        w.clock.advance(3_600_000);
+        let found = w.daemon.clock().now_ms();
+        assert_eq!(scan(&w.daemon, found).fired, [id.as_str()]);
+        for input in [json!({}), json!({"id":id})] {
+            assert_eq!(w.listed(input)["observation"]["last_scan_ms"], found);
+        }
+        let board = w.board();
+        assert!(
+            board.contains(&ouro_arc::format_iso8601_utc(found)),
+            "{board}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_queued_wake_still_covers_its_card_and_step_when_the_job_has_gone() {
+    let w = world();
+    w.card(false);
+    let ask = json!({"status":"asked", "words":"cut the film", "keptBy":"site/film-day",
+        "createdAt":"2026-12-20T11:00:00Z", "origin":{"friendId":"friend-owner"},
+        "steps":[{"step":"cut it"}]});
+    let arc = w.arc();
+    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "cut", &ask)
+        .unwrap();
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let id = w
+        .monitor(
+            "echo news; while [ ! -f go ]; do sleep 0.1; done",
+            json!({"wake_on":"line","match":"^news","max_wakes":3,
+                "prompt":"Read site/film-day.\nPromise-Step: cut#1"}),
+        )
+        .unwrap();
+    let job = w.record(&id).job_id;
+    jobs.keep(&job);
+    w.wait_output(&id, "news");
+    assert!(wait_for(|| {
+        w.clock.advance(60_000);
+        scan(&w.daemon, w.daemon.clock().now_ms()).fired == [id.clone()]
+    }));
+    assert!(!w.record(&id).wake.unwrap().last);
+    w.touch("go");
+    assert!(wait_for(
+        || arc.get_job(&job).unwrap().unwrap().status == JobStatus::Exited
+    ));
+    let board = w.board();
+    assert!(
+        board.contains("- on site/film-day (")
+            && board.contains("wake queued; not looking: job gone"),
+        "{board}"
+    );
+    assert!(board.contains(&format!("watch {id}: #1 cut it")), "{board}");
+}
+
+#[test]
+fn a_standing_watch_reports_quiet_checks_during_a_wake_and_keeps_them_on_pause() {
+    let w = world();
+    w.card(false);
+    let (made, error) = w.call(
+        "schedule_task",
+        json!({"title":"Film", "prompt":"Check the film.", "on_event":"^news", "max_wakes":2}),
+    );
+    assert!(!error, "{made}");
+    let id = made["watch_id"].as_str().unwrap();
+    ouro_daemon::senses::events::append(&w.root, &["news".into()]).unwrap();
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
+    w.clock.advance(60_000);
+    let checked = w.daemon.clock().now_ms();
+    assert_eq!(scan(&w.daemon, checked), Scan::default());
+    let evidence = format!(
+        "event log checked {}",
+        ouro_arc::format_iso8601_utc(checked)
+    );
+    let board = w.board();
+    assert!(
+        board.contains("wake queued") && board.contains(&evidence),
+        "{board}"
+    );
+    let arc = w.arc();
+    // Its last wake covers as much as the ones before it.
+    let set_last = |last: bool| {
+        let mut rec = arc.get_record(KIND_JOB_MONITORS, id).unwrap().unwrap();
+        rec.body["wake"]["last"] = json!(last);
+        arc.cas_update(KIND_JOB_MONITORS, id, rec.generation, &rec.body)
+            .unwrap();
+    };
+    set_last(true);
+    let board = w.board();
+    assert!(
+        board.contains("name no card and may cover some: \"Check the film.\": wake queued"),
+        "{board}"
+    );
+    set_last(false);
+    let claim = arc
+        .claim_due_scheduled_task(checked, "busy", false, &[])
+        .unwrap()
+        .unwrap();
+    let board = w.board();
+    assert!(
+        board.contains("wake running") && board.contains(&evidence),
+        "{board}"
+    );
+    assert!(arc.release_scheduled_task_claim(&claim).unwrap());
+    w.tune(id, "paused");
+    assert_eq!(w.record(id).last_scan_ms, Some(checked));
+    assert_eq!(w.record(id).wakes, 1);
+}
+
+#[test]
+fn an_event_watch_reports_input_even_when_nothing_matches() {
+    let w = world();
+    w.card(false);
+    let (made, error) = w.call(
+        "schedule_task",
+        json!({
+            "title":"Film", "prompt":"Read site/film-day.", "on_event":"^wanted"
+        }),
+    );
+    assert!(!error, "{made}");
+    let id = made["watch_id"].as_str().unwrap();
+    let check = || {
+        let now = w.daemon.clock().now_ms();
+        assert!(scan(&w.daemon, now).fired.is_empty());
+        now
+    };
+    check();
+    assert!(w.listed(json!({}))["observation"]["last_event_seen_ms"].is_null());
+    ouro_daemon::senses::events::append(&w.root, &["other event".into()]).unwrap();
+    let seen = check();
+    w.clock.advance(60_000);
+    let quiet = check();
+    let brief = w.listed(json!({}));
+    assert_eq!(brief["status"], "watching", "{brief}");
+    let obs = &brief["observation"];
+    assert_eq!(obs["last_event_seen_ms"], seen);
+    assert_eq!(obs["last_scan_ms"], quiet);
+    assert_eq!(*obs, w.listed(json!({"id":id}))["observation"]);
+    let board = w.board();
+    assert!(
+        board.contains("event log checked 2026-12-21T17:01:02Z"),
+        "{board}"
+    );
+    assert!(
+        board.contains("last event seen 2026-12-21T17:00:02Z"),
+        "{board}"
+    );
+    assert_eq!(w.record(id).wakes, 0);
+
+    let log = ouro_arc::events_log_path(&w.root);
+    std::fs::rename(&log, log.with_extension("log.1")).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    w.arc()
+        .put_record(
+            "event_relay",
+            "cursor",
+            &json!({
+                "at_ms":seen, "failing":{"tried_ms":quiet}
+            }),
+        )
+        .unwrap();
+    check();
+    let unreadable = w.listed(json!({}));
+    assert_eq!(unreadable["status"], "unknown");
+    let obs = &unreadable["observation"];
+    assert_eq!(obs["last_scan_ms"], quiet);
+    assert_eq!(obs["last_event_seen_ms"], seen);
+    assert_eq!(obs["relay_checked_ms"], seen);
+    assert_eq!(obs["relay_failed_ms"], quiet);
+    let board = w.board();
+    assert!(
+        board.contains("could not check") && board.contains("relay pull failed"),
+        "{board}"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn an_exit_monitor_wakes_once_when_its_command_exits_and_spends_no_turn_while_waiting() {
     let w = world();
-    let Some(id) = w.monitor(
-        "while [ ! -f go ]; do sleep 0.1; done; echo the mac is up; exit 4",
-        json!({"wake_on": "exit", "prompt": "Tell Ari the Mac is back."}),
-    ) else {
-        return;
-    };
+    w.card(false);
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let id = w
+        .monitor(
+            "while [ ! -f go ]; do sleep 0.1; done; echo the mac is up; exit 4",
+            json!({"wake_on": "exit", "max_wakes": 2, "prompt": "Tell Ari the Mac is back."}),
+        )
+        .unwrap();
+    jobs.keep(&w.record(&id).job_id);
     assert_eq!(w.status(&id), TASK_WATCHING);
     let (list, _) = w.call("list_scheduled_tasks", json!({"include_completed": false}));
     let listed = &list["scheduled_tasks"][0];
     assert_eq!(listed["status"], "watching");
     assert_eq!(listed["watch"]["wake_on"], "exit");
+    let board = w.board();
+    assert!(
+        board.contains("Tell Ari the Mac is back.")
+            && board.contains("nothing I can see is set to wake me")
+            && !board.contains("may cover some"),
+        "{board}"
+    );
 
     let calls = w.model.all().len();
     for _ in 0..3 {
@@ -1354,6 +2349,203 @@ fn cancelling_a_monitor_stops_its_job_and_killing_the_job_ends_it_quietly() {
 }
 
 #[test]
+fn cancelling_a_watch_gives_the_matched_lines_no_turn_has_had() {
+    let w = world();
+    let watch = |command: &str| {
+        let line = json!({"wake_on": "line", "match": "^READY", "max_wakes": 5});
+        w.monitor(command, line)
+    };
+    let cancel = |id: &str| {
+        let (answer, failed) = w.call("cancel_scheduled_task", json!({"id": id}));
+        assert!(!failed && answer["job"] == "stopped", "{answer}");
+        answer
+    };
+    // Printed since the last scan, the last of them with no newline yet.
+    let Some(unread) = watch("echo noise; echo READY 1; printf 'READY 2'; sleep 60") else {
+        return;
+    };
+    w.wait_output(&unread, "READY 2");
+    let both = json!(["READY 1", "READY 2"]);
+    assert_eq!(cancel(&unread)["unsent_lines"], both);
+    assert_eq!(w.job(&unread).status, JobStatus::Killed);
+
+    // A burst longer than a wake carries is given whole.
+    let burst = watch("i=0; while [ $i -lt 30 ]; do echo READY $i; i=$((i+1)); done; sleep 60");
+    let burst = burst.unwrap();
+    w.wait_output(&burst, "READY 29");
+    let lines = cancel(&burst)["unsent_lines"].clone();
+    assert_eq!(lines.as_array().unwrap().len(), 30, "{lines}");
+
+    // One longer than a single read (8 MiB) and than 1,000 lines gives the latest 1,000.
+    let flood = "i=0; while [ $i -lt 1200 ]; do echo READY $i; i=$((i+1)); done; \
+                 yes 'nothing of note' | head -c 9000000; echo; echo READY 1200; sleep 60";
+    let flood = watch(flood).unwrap();
+    w.wait_output(&flood, "READY 1200");
+    let latest: Vec<String> = (201..=1200).map(|i| format!("READY {i}")).collect();
+    let lines = cancel(&flood)["unsent_lines"].clone();
+    assert!(
+        lines == json!(latest),
+        "{} lines",
+        lines.as_array().unwrap().len()
+    );
+
+    // Of long lines it gives only the latest 100 KB, so the answer still fits in the turn.
+    let long = "for n in 1 2; do printf \"READY $n \"; yes x | head -c 120000 | tr -d '\\n'; echo; \
+                done; echo written; sleep 60";
+    let long = watch(long).unwrap();
+    w.wait_output(&long, "written");
+    let lines = cancel(&long)["unsent_lines"].clone();
+    let lines: Vec<String> = serde_json::from_value(lines).unwrap();
+    assert!(lines.len() == 1 && lines[0].starts_with("READY 2 x"));
+    assert_eq!(lines[0].len(), "READY 2 ".len() + 60_000);
+
+    // A wake still queued, with more printed since it. The answer may be lost, so asking again
+    // gives the lines again, also after a scan.
+    let queued =
+        watch("echo READY 1; while [ ! -f on ]; do sleep 0.1; done; echo READY 2; sleep 60")
+            .unwrap();
+    w.wait_output(&queued, "READY 1");
+    assert_eq!(
+        scan(&w.daemon, w.daemon.clock().now_ms()).fired,
+        [queued.as_str()]
+    );
+    w.touch("on");
+    w.wait_output(&queued, "READY 2");
+    assert_eq!(cancel(&queued)["unsent_lines"], both);
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    let (again, _) = w.call("cancel_scheduled_task", json!({"id": queued}));
+    assert_eq!(again["unsent_lines"], both);
+
+    // Printed before a pause that no scan came between.
+    let paused = watch("echo READY 1; echo READY 2; sleep 60").unwrap();
+    w.wait_output(&paused, "READY 2");
+    w.tune(&paused, "paused");
+    assert_eq!(cancel(&paused)["unsent_lines"], both);
+
+    // A turn has had its only match, so there is nothing to give.
+    let told = watch("echo READY 1; sleep 60").unwrap();
+    w.wait_output(&told, "READY 1");
+    assert_eq!(w.scheduler.tick().tasks_ran, [told.as_str()]);
+    assert!(cancel(&told).get("unsent_lines").is_none());
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+}
+
+#[test]
+fn cancelling_an_event_watch_gives_its_unread_events_to_a_turn_with_its_trust() {
+    let w = world();
+    let made = json!({"title": "Build", "prompt": "Check it", "on_event": "^build"});
+    let (made, failed) = w.call("schedule_task", made);
+    assert!(!failed, "{made}");
+    let id = made["watch_id"].as_str().unwrap();
+    let append = |lines: &[&str]| {
+        let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
+        ouro_daemon::senses::events::append(&w.root, &lines).unwrap();
+    };
+    append(&["noise", "build one"]);
+    // The first is in a wake still queued, and the second hasn't been read.
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
+    append(&["build two"]);
+    let cancel = |trust| {
+        w.call_as(trust, "cancel_scheduled_task", json!({"id": id}))
+            .0
+    };
+    let listed = |trust| {
+        let (listed, _) = w.call_as(trust, "list_scheduled_tasks", json!({"id": id}));
+        listed["scheduled_tasks"][0]["watch"].clone()
+    };
+    // Neither listing the task nor cancelling it shows them to a turn with less trust.
+    let hidden = || {
+        let shown = listed(Trust::Friend);
+        assert!(shown.is_object(), "{shown}");
+        assert!(!shown.to_string().contains("build one"), "{shown}");
+    };
+    assert_eq!(listed(Trust::Own)["wake"]["lines"], json!(["build one"]));
+    hidden();
+    let withheld = cancel(Trust::Friend);
+    let said = withheld["unsent_lines"].as_str().unwrap();
+    assert!(said.starts_with("2 matched"), "{said}");
+    assert!(!withheld.to_string().contains("build one"), "{withheld}");
+    let both = json!(["build one", "build two"]);
+    assert_eq!(listed(Trust::Own)["matched"], both);
+    hidden();
+    assert_eq!(cancel(Trust::Own)["unsent_lines"], both);
+}
+
+/// Starts a watch whose line matches while its turn runs, then cancels it: at once, or after a
+/// step that showed it the wake.
+struct CancelsItsWatch {
+    daemon: Arc<Daemon>,
+    reads_first: bool,
+    steps: Mutex<Vec<String>>,
+}
+
+impl ModelExecutor for CancelsItsWatch {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let mut steps = self.steps.lock().unwrap();
+        steps.push(serde_json::to_string(&req.messages).unwrap());
+        let arc = self.daemon.arc_store().unwrap();
+        let cancel = || {
+            let id = arc.list(KIND_JOB_MONITORS).unwrap()[0].id.clone();
+            ("cancel_scheduled_task", json!({"id": id}))
+        };
+        let (name, input) = match steps.len() {
+            1 => (
+                "shell",
+                json!({"command": "echo 'match one'; sleep 60", "wake_on": "line",
+                       "match": "^match", "max_wakes": 5}),
+            ),
+            2 => {
+                assert!(wait_for(|| {
+                    scan(&self.daemon, self.daemon.clock().now_ms());
+                    let monitors = arc.list(KIND_JOB_MONITORS).unwrap();
+                    monitors.iter().any(|m| !m.body["wake"].is_null())
+                }));
+                if self.reads_first {
+                    ("list_scheduled_tasks", json!({}))
+                } else {
+                    cancel()
+                }
+            }
+            3 if self.reads_first => cancel(),
+            _ => return SyntheticModel.complete(req, &CancelToken::new()),
+        };
+        let id = format!("call-{}", steps.len());
+        Ok(Box::new(
+            [
+                Ok(ModelEvent::Block(ContentBlock::tool_use(id, name, input))),
+                Ok(ModelEvent::Stop(StopReason::ToolUse)),
+            ]
+            .into_iter(),
+        ))
+    }
+}
+
+#[test]
+fn a_turn_that_cancels_its_own_watch_gets_only_the_lines_it_has_not_been_shown() {
+    if cfg!(windows) {
+        return;
+    }
+    for reads_first in [false, true] {
+        let w = world();
+        let model = Arc::new(CancelsItsWatch {
+            daemon: Arc::clone(&w.daemon),
+            reads_first,
+            steps: Mutex::default(),
+        });
+        let mut req = TurnRequest::new("cli:chat", "Watch it.");
+        req.trust = Trust::Family;
+        w.daemon
+            .run_turn_arc(&req, Arc::clone(&model) as _)
+            .unwrap();
+        let steps = model.steps.lock().unwrap();
+        let all = steps.last().unwrap();
+        assert!(all.contains("cancelled"), "{all}");
+        assert_eq!(all.contains("unsent_lines"), !reads_first, "{all}");
+        assert_eq!(all.contains("a line matched"), reads_first, "{all}");
+    }
+}
+
+#[test]
 fn a_relaunched_watch_keeps_the_shell_session_id_of_its_starter() {
     check_relaunched_watch(world(), Trust::Family);
 }
@@ -1593,6 +2785,57 @@ fn what_a_command_prints_again_when_started_again_uses_up_no_wake() {
         assert!(told.contains("Matched lines:\nB closed\n"), "{told}");
         assert!(!told.contains("old news:"), "{told}");
         assert!(told.contains("The watch is finished"), "{told}");
+    }
+}
+
+#[test]
+fn cancelling_a_restarted_watch_keeps_what_an_earlier_run_printed_apart() {
+    let w = world();
+    let Some(id) = w.monitor(
+        "echo A closed; while [ ! -f go ]; do sleep 0.1; done; echo B closed; sleep 60",
+        json!({"wake_on": "line", "match": "closed$", "max_wakes": 5}),
+    ) else {
+        return;
+    };
+    w.wait_output(&id, "A closed");
+    assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+    lose_job(&w, &id);
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    // The repeat is in a wake still queued, and the news hasn't been read.
+    w.wait_output(&id, "A closed");
+    w.clock.advance(1_000);
+    assert_eq!(
+        scan(&w.daemon, w.daemon.clock().now_ms()).fired,
+        [id.as_str()]
+    );
+    assert_eq!(w.record(&id).wake.unwrap().repeats, ["A closed"]);
+    w.touch("go");
+    w.wait_output(&id, "B closed");
+
+    let cancel = |trust| {
+        w.call_as(trust, "cancel_scheduled_task", json!({"id": id}))
+            .0
+    };
+    let withheld = cancel(Trust::Friend);
+    let said = withheld["unsent_lines"].as_str().unwrap();
+    assert!(said.starts_with("2 matched"), "{said}");
+    let (listed, _) = w.call_as(Trust::Friend, "list_scheduled_tasks", json!({"id": id}));
+    assert!(
+        listed["scheduled_tasks"][0]["watch"].is_object(),
+        "{listed}"
+    );
+    for shown in [withheld, listed] {
+        let shown = shown.to_string();
+        assert!(
+            !shown.contains("A closed\"") && !shown.contains("B closed\""),
+            "{shown}"
+        );
+    }
+    // Asked again, it gives the same.
+    for _ in 0..2 {
+        let answer = cancel(Trust::Own);
+        assert_eq!(answer["unsent_lines"], json!(["B closed"]), "{answer}");
+        assert_eq!(answer["unsent_repeats"], json!(["A closed"]), "{answer}");
     }
 }
 

@@ -1,0 +1,1 @@
+Event watches stay on the list and board after sleep until a scan has settled the events that could still wake them. A watch another machine keeps but is not currently running now says `held`, rather than `watching`; explicitly paused watches still say `paused`, and resuming restores their coverage.

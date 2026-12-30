@@ -27,6 +27,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 const MAX_MINUTES_SCHEDULE: u64 = 525_600 * 10; // 10 years
 const MS_PER_MINUTE: u64 = 60_000;
+/// Where a cancelled watch's answer has the matched lines no turn has had.
+const UNSENT_LINES: &str = "unsent_lines";
+/// The same for those an earlier run of the command had printed too.
+const UNSENT_REPEATS: &str = "unsent_repeats";
 
 /// Outcome returned by [`HabitRunner::run_habit_now`] and surfaced by the `run_habit_now` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -462,6 +466,7 @@ impl ScheduleTools {
         let paused = self.store.flag("paused").unwrap_or(false);
         // Read before the tasks: one that ends meanwhile isn't taken for another machine's.
         let mut monitors = monitors::all(&self.store);
+        let groups = ouro_hands::jobs::JobGroups::default();
         let mut all_tasks = self
             .store
             .list_scheduled_tasks()
@@ -480,12 +485,19 @@ impl ScheduleTools {
             if asked.is_some_and(|id| id != task.id) {
                 continue;
             }
-            let monitor = monitors.remove(&task.id);
+            let mut monitor = monitors.remove(&task.id);
             // A watch's record here says how it is only when this machine keeps it.
             let kept_by = monitor
                 .as_ref()
                 .and_then(|m| monitors::kept_by(&self.store, &task, m));
-            let (mut unconfirmed, mut waking) = (None, false);
+            if kept_by.is_none()
+                && let Some(m) = &mut monitor
+            {
+                monitors::after_turn(&mut task, m, self.clock.now_ms());
+            }
+            let mut observation = None;
+            let (mut unconfirmed, mut waking, mut held) =
+                (None, false, paused && task.status != "running");
             let theirs = kept_by.map(|by| {
                 self.copies
                     .get()
@@ -493,11 +505,11 @@ impl ScheduleTools {
                         let watch = copies.watch(&by, &task.id, task.created_at_ms);
                         unconfirmed = watch.cancelled.then(|| watch.unconfirmed());
                         waking = watch.waking;
+                        held = watch.held;
+                        observation = Some(watch.observation);
                         (watch.on, watch.runs, watch.paused)
                     })
             });
-            // Its time is up wherever it ran, whether or not that machine can be heard.
-            let expired = !waking && monitor.as_ref().is_some_and(|m| now_ms >= m.expires_at_ms);
             // Between two wakes a watch's task has ended and the watch goes on.
             let last = |m: &JobMonitor| m.done || m.wake.as_ref().is_some_and(|w| w.last);
             let over = task.status == "cancelled"
@@ -505,22 +517,32 @@ impl ScheduleTools {
                     task.status.as_str(),
                     "active" | "running" | TASK_WATCHING | TASK_PAUSED
                 ) && monitor.as_ref().is_some_and(last);
-            let status = match &theirs {
+            if theirs.is_none()
+                && !over
+                && let Some(m) = &monitor
+            {
+                let seen = monitors::Observation::here(&self.store, &groups, &task.id, m, now_ms);
+                // As the board has it: a match or an end it hasn't told yet outlives its expiry.
+                waking = m.wake.is_some()
+                    || monitors::deadline(m, seen).is_none()
+                        && monitors::live_on_board(&task, monitor.as_ref(), false);
+                observation = Some(seen);
+            }
+            // Its time is up wherever it ran, whether or not that machine can be heard.
+            let expired = !waking && monitor.as_ref().is_some_and(|m| now_ms >= m.expires_at_ms);
+            let mut status = match &theirs {
                 _ if unconfirmed.is_some() => "cancelled",
                 // One cancelled here may still run there: an older build didn't pass it on.
                 Some((_, Some(true), true)) => TASK_PAUSED,
                 Some((_, Some(true), false)) if expired => "ended",
+                Some((_, Some(true), false)) if held => "held",
                 Some((_, Some(true), false)) => TASK_WATCHING,
                 Some(_) if over => task.status.as_str(),
                 Some(_) if expired => "ended",
                 Some((_, None, _)) => "unknown",
                 Some((_, Some(false), _)) => "ended",
-                None if expired
-                    && task.status == TASK_WATCHING
-                    && monitor.as_ref().is_some_and(|m| m.wake.is_none()) =>
-                {
-                    "ended"
-                }
+                None if expired && task.status == TASK_WATCHING => "ended",
+                None if !over && held && monitor.is_some() && task.status != TASK_PAUSED => "held",
                 None if !over
                     && monitor.is_some()
                     && !task.enabled
@@ -534,13 +556,24 @@ impl ScheduleTools {
                 task.enabled = status == TASK_WATCHING;
                 task.next_run_ms = None;
             }
+            // A handed-off job waits for an answer, not on anything that looks.
+            if status == TASK_WATCHING && !hand_off::is_of_one(&task.id) {
+                status = observation.get_or_insert_default().status();
+            }
             let machine = theirs.as_ref().map_or_else(
                 || task.machine_id.as_deref().map(machine),
                 |(on, ..)| Some(machine(on)),
             );
             let is_active = matches!(
                 status,
-                "active" | "running" | TASK_WATCHING | TASK_PAUSED | "unknown"
+                "active"
+                    | "running"
+                    | TASK_WATCHING
+                    | TASK_PAUSED
+                    | "unknown"
+                    | "held"
+                    | "missing"
+                    | "frozen"
             );
             if !is_active && asked.is_none() {
                 // An agent finishes hundreds, and all of them whole don't fit in a prompt.
@@ -566,6 +599,9 @@ impl ScheduleTools {
             if asked.is_none() {
                 let (machine, watch) = (machine.as_deref(), monitor.as_ref());
                 let mut brief = self.brief_task(&task, status, machine, watch);
+                if let Some(observation) = observation {
+                    brief["observation"] = observation.fields();
+                }
                 if let Some(how) = runs_as {
                     brief["runs_as"] = json!(how);
                 }
@@ -573,7 +609,7 @@ impl ScheduleTools {
                 continue;
             }
             let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
-            scheduled_tasks.push(json!({
+            let mut whole = json!({
                 "id": task.id,
                 "title": task.title,
                 "prompt": task.prompt,
@@ -595,13 +631,33 @@ impl ScheduleTools {
                 "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
+                    if let Some(fields) = monitor.as_object_mut() {
+                        for key in ["last_scan_ms", "first_seen_stopped_ms", "last_event_seen_ms", "scan_failed"] {
+                            fields.remove(key);
+                        }
+                    }
                     if let Some((_, runs, _)) = theirs {
                         let ended = (status == "ended").then_some(true);
                         monitor["done"] = json!(ended.or(runs.map(|runs| !runs)));
                     }
+                    // What the job printed is for turns with the watch's trust, as in a cancel's
+                    // answer.
+                    if ctx.trust.is_guest()
+                        && resolve_task_trust(&task) > ctx.trust
+                        && let Some(fields) = monitor.as_object_mut()
+                    {
+                        fields.remove("matched");
+                        fields.remove("repeats");
+                        fields.remove("to_repeat");
+                        fields.remove("wake");
+                    }
                     monitor
                 }),
-            }));
+            });
+            if let Some(observation) = observation {
+                whole["observation"] = observation.fields();
+            }
+            scheduled_tasks.push(whole);
         }
 
         let noted = |id: &str, title: &str, watch: &Watch| {
@@ -611,8 +667,10 @@ impl ScheduleTools {
                 TASK_PAUSED
             } else if !watch.waking && watch.expires_at_ms.is_some_and(|at| now_ms >= at) {
                 "ended"
+            } else if watch.runs == Some(true) && watch.held {
+                "held"
             } else if watch.runs == Some(true) {
-                TASK_WATCHING
+                watch.observation.status()
             } else {
                 "unknown"
             };
@@ -620,6 +678,7 @@ impl ScheduleTools {
                 "id": id,
                 "title": title,
                 "status": status,
+                "observation": watch.observation.fields(),
                 "machine": watch.on,
             });
             if watch.cancelled {
@@ -822,7 +881,7 @@ impl ScheduleTools {
             if pause {
                 monitors::pause(jobs, &mut task, &mut watch)?;
             } else {
-                monitors::resume(&mut task, &mut watch, self.clock.now_ms())?;
+                monitors::resume(jobs, &mut task, &mut watch, self.clock.now_ms())?;
             }
             monitors::save(
                 &self.store,
@@ -910,6 +969,8 @@ impl ScheduleTools {
             return Ok(self.scrub(&done));
         }
         let mut job = None;
+        let mut unsent = serde_json::Map::new();
+        let mut runs_here = false;
         if let Some(monitor) = monitor {
             // One that ended by itself may still have its wake to run.
             let how = if monitor.done || monitor.ended.is_some() {
@@ -921,14 +982,23 @@ impl ScheduleTools {
             if let Some(by) = monitors::kept_by(&self.store, &task.body, &monitor) {
                 job = Some(if let Some(copies) = copies {
                     let watch = copies.watch(&by, id, task.body.created_at_ms);
-                    if watch.runs == Some(false) {
-                        format!("had already ended on {}", watch.on)
-                    } else {
-                        match copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel) {
-                            Ok(done) => done["job"].as_str().unwrap_or_default().to_string(),
-                            Err(e) if e.unheard => copies.cancel_unheard(&watch, id)?,
-                            Err(e) => return Err(e.why),
+                    match copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel) {
+                        Ok(done) => {
+                            for key in [UNSENT_LINES, UNSENT_REPEATS] {
+                                if let Some(lines) = done.get(key) {
+                                    unsent.insert(key.into(), lines.clone());
+                                }
+                            }
+                            done["job"].as_str().unwrap_or_default().to_string()
                         }
+                        // It is over there, as after a cancel whose answer was lost, but may
+                        // still keep lines no turn has had.
+                        Err(e) if watch.runs == Some(false) => {
+                            let why = e.why.split_once(". ").map_or(&*e.why, |(_, why)| why);
+                            format!("had already ended on {}. {why}", watch.on)
+                        }
+                        Err(e) if e.unheard => copies.cancel_unheard(&watch, id)?,
+                        Err(e) => return Err(e.why),
                     }
                 } else if made_for_another {
                     return Err(
@@ -949,16 +1019,43 @@ impl ScheduleTools {
                         "not confirmed stopped: this watch runs on another machine, and {told}."
                     )
                 });
+            } else {
+                runs_here = true;
             }
         }
         // Never wait on another machine under the scan lock. Once cancelled locally a
         // concurrent scan must not be able to start the command again.
         let _scanning = monitors::scanning();
-        let task = self
+        let (was, task) = self
             .store
-            .cancel_scheduled_task(id)
+            .cancel_scheduled_task_from(id)
             .map_err(|e| e.to_string())?;
         let noted = asks::note_cancel(&self.store, id, ctx.starting_session());
+        if let Some(jobs) = self.jobs.as_deref().filter(|_| runs_here) {
+            let root = self.bundle_root.as_deref();
+            let now_ms = self.clock.now_ms();
+            let found = monitors::end_cancelled(jobs, &self.redactor, root, &was, now_ms);
+            let runs_with = resolve_task_trust(&was);
+            let count = found.lines.len() + found.repeats.len();
+            if ctx.trust.is_guest() && runs_with > ctx.trust {
+                if count > 0 {
+                    let why = format!(
+                        "{count} matched lines no turn has had. This watch runs with {} trust, more \
+                         than this {}-trust turn has, so they can't be shown here; a turn with that \
+                         trust gets them by cancelling it again.",
+                        crate::format_trust(runs_with),
+                        crate::format_trust(ctx.trust)
+                    );
+                    unsent.insert(UNSENT_LINES.into(), json!(why));
+                }
+            } else {
+                for (key, lines) in [(UNSENT_LINES, found.lines), (UNSENT_REPEATS, found.repeats)] {
+                    if !lines.is_empty() {
+                        unsent.insert(key.into(), json!(lines));
+                    }
+                }
+            }
+        }
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -979,6 +1076,9 @@ impl ScheduleTools {
             if let Some(on) = others.find(|o| task.machine_id.as_ref() == Some(&o.machine)) {
                 payload["machine"] = json!(on.name);
             }
+        }
+        for (key, lines) in unsent {
+            payload[key] = lines;
         }
         Ok(self.scrub(&payload))
     }
@@ -1279,7 +1379,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there or its expiry has passed, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
+                "List unfinished tasks and habits: next run, last outcome, machine and daemon pause flag. `id` shows one whole where `…` marks cut text. A watch's `observation` separates the last successful monitor scan from script checks and events seen. A saved pause says `paused`. `frozen` or `missing` means the job isn't looking; `unknown` means we can't tell. A watch past its expiry, or over on its own machine, says `ended`; one whose machine is unreachable says `unknown`. `left_out` counts finished tasks.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1305,7 +1405,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. If that machine can't be heard, the cancel is saved for it and `job` says the job isn't confirmed stopped. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
+                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. `unsent_lines` in the answer has the matched lines (the latest 1,000, or 100 KB) no turn has had: act on them, because nothing will wake you for them. `unsent_repeats` has those an earlier run of its command printed too, so maybe old news. If that machine can't be heard, the cancel is saved for it and `job` says so; cancel again later for its lines. To pause a watch, use tune_watch. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],

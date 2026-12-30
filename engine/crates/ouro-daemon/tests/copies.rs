@@ -5178,11 +5178,9 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
 }
 
 /// The result of `tool` called on `daemon` from a Family turn.
-#[cfg(unix)]
 fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
     let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
     req.trust = Trust::Family;
-    // Named here, for Windows builds none of this.
     use std::sync::atomic::AtomicUsize;
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, SeqCst)));
@@ -5203,7 +5201,6 @@ fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, Str
     Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
 }
 
-#[cfg(unix)]
 fn tool_on(copy: &Copy, tool: &str, input: Value) -> Result<Value, String> {
     tool_by(&copy.daemon, tool, &input)
 }
@@ -5229,6 +5226,23 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let (here, here_job) = watch("sleep 601");
     let (older, older_job) = watch("sleep 602");
     let (early, early_job) = watch("sleep 603");
+    let lines = |command: &str| {
+        let input = json!({"command": command, "wake_on": "line", "match": "^READY",
+                           "debounce_seconds": 3600});
+        let made = tool_on(&first, "shell", input).unwrap();
+        let printed = || {
+            let job = tool_on(&first, "job_status", json!({"job_id": made["job_id"]})).unwrap();
+            job["log_tail"].as_str().unwrap().contains("READY")
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !printed() {
+            assert!(std::time::Instant::now() < until, "it never printed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        made["watch_id"].as_str().unwrap().to_string()
+    };
+    let unsent = lines("echo READY copied; sleep 605");
+    let left = lines("echo READY left; sleep 606");
     let to = w.root("studio").join("state/ouro.db");
     let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("mini"))).unwrap();
     db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
@@ -5273,6 +5287,9 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     assert!(done["job"].as_str().unwrap().contains("not confirmed"));
     assert_eq!(listed(&second, &early).0, "cancelled");
     assert!(runs(&early_job));
+    let done = tool_on(&second, "cancel_scheduled_task", json!({"id": left})).unwrap();
+    let job = done["job"].as_str().unwrap();
+    assert!(job.contains("cancel it again after that"), "{job}");
 
     w.pass(MINUTE, &up);
     assert!(!runs(&early_job));
@@ -5299,6 +5316,35 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     };
     let done = until_sent(&w, &up, cancel(&second, &kept)).unwrap();
     assert_eq!(done["job"], "stopped on mini");
+    assert!(done.get("unsent_lines").is_none(), "{done}");
+    // Its matched lines come back too, whether or not this machine has a record of it.
+    let unknown = lines("echo READY unknown; sleep 604");
+    // So do those an earlier run of its command had printed too.
+    let mut monitor = first.store.get_record("job_monitors", &unsent).unwrap();
+    let monitor = monitor.as_mut().unwrap();
+    monitor.body["repeats"] = json!(["READY before"]);
+    first
+        .store
+        .cas_update("job_monitors", &unsent, monitor.generation, &monitor.body)
+        .unwrap();
+    for (id, line) in [(&unsent, "READY copied"), (&unknown, "READY unknown")] {
+        let done = until_sent(&w, &up, cancel(&second, id)).unwrap();
+        assert_eq!(done["job"], "stopped on mini");
+        assert_eq!(done["unsent_lines"], json!([line]), "{done}");
+        assert_eq!(
+            done.get("unsent_repeats").is_some(),
+            id == &unsent,
+            "{done}"
+        );
+    }
+    // One whose cancel was left for that machine has them once it is cancelled again.
+    let after = until_sent(&w, &up, cancel(&second, &left)).unwrap();
+    assert_eq!(after["job"], "had already ended on mini");
+    assert_eq!(after["unsent_lines"], json!(["READY left"]), "{after}");
+    // The answer may have been lost, so asking again gives them again.
+    let again = until_sent(&w, &up, cancel(&second, &unsent)).unwrap();
+    assert_eq!(again["unsent_lines"], json!(["READY copied"]), "{again}");
+    assert_eq!(again["unsent_repeats"], json!(["READY before"]), "{again}");
     w.pass(15 * SECOND, &up);
     assert!(!runs(&kept_job));
     assert_eq!(listed(&second, &kept).0, "cancelled");
@@ -5333,7 +5379,7 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
         listed(&second, &ends),
         (json!("ended"), mini.clone(), json!(true))
     );
-    let over = tool_on(&second, "cancel_scheduled_task", json!({"id": ends})).unwrap();
+    let over = until_sent(&w, &up, cancel(&second, &ends)).unwrap();
     assert_eq!(over["job"], "had already ended on mini");
 
     // Its machine doesn't get the call, but reads the note.
@@ -5341,6 +5387,18 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
     let done = until_sent(&w, &up, cancel(&second, &here)).unwrap();
     let job = done["job"].as_str().unwrap();
     assert!(job.starts_with("not confirmed stopped: mini"), "{job}");
+    // One known to be over there says so, and that its lines are still to be had.
+    let over = until_sent(&w, &up, cancel(&second, &ends)).unwrap();
+    let said = over["job"].as_str().unwrap();
+    assert!(
+        said.starts_with("had already ended on mini. ")
+            && said.contains("lines you hadn't had are still there")
+            && !said.contains("Not cancelled"),
+        "{said}"
+    );
+    // An id only that machine could know may still be there.
+    let said = until_sent(&w, &up, cancel(&second, "watch-unheard")).unwrap_err();
+    assert!(said.contains("so it may be there"), "{said}");
     std::fs::remove_file(&hook).unwrap();
     w.pass(MINUTE, &up);
     assert!(!runs(&here_job));
@@ -5444,6 +5502,73 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
     );
 }
 
+/// A cancel that waited for its machine gives the lines of a wake that a restart there cut off,
+/// unless its turn had finished a step: that one goes on with them.
+#[cfg(unix)]
+#[test]
+fn a_cancel_left_for_a_machine_keeps_the_lines_of_a_wake_it_was_cut_off_from() {
+    for stepped in [false, true] {
+        assert_eq!(lines_of_a_wake_cut_off(stepped).is_null(), stepped);
+    }
+}
+
+/// What asking again gives of a wake's one line, when a restart cut its turn off.
+#[cfg(unix)]
+fn lines_of_a_wake_cut_off(stepped: bool) -> Value {
+    let w = World::new();
+    let gone = w.start("mini");
+    w.pass(MINUTE, &[&gone]);
+    let input = json!({"command": "sleep 600", "wake_on": "line", "match": "^READY",
+        "expires_in_minutes": 600});
+    let made = tool_on(&gone, "shell", input).unwrap();
+    let id = made["watch_id"].as_str().unwrap();
+    w.copy_database();
+    let copied = w.start("studio");
+    w.pass(2 * MINUTE, &[&gone, &copied]);
+    let change = |kind: &str, fields: Value| {
+        let mut row = gone.store.get_record(kind, id).unwrap().unwrap();
+        for (key, value) in fields.as_object().unwrap() {
+            row.body[key] = value.clone();
+        }
+        let done = gone.store.cas_update(kind, id, row.generation, &row.body);
+        done.unwrap();
+    };
+    let now = w.clock.now_ms();
+    let wake =
+        json!({"reason": "matched", "at_ms": now, "last": false, "lines": ["READY cut off"]});
+    change("job_monitors", json!({"wake": wake}));
+    change(
+        "scheduled_tasks",
+        json!({"status": "running", "claimed_at_ms": now, "next_run_ms": now}),
+    );
+    let run = format!("scheduled:{id}:{now}");
+    cut_off_in(&gone.store, &format!("scheduled:{id}"), &run, now);
+    if stepped {
+        gone.store.note_turn_step(&run).unwrap();
+    }
+    drop(gone);
+
+    w.pass(5 * MINUTE, &[&copied]);
+    let done = tool_on(&copied, "cancel_scheduled_task", json!({"id": id})).unwrap();
+    let job = done["job"].as_str().unwrap();
+    assert!(job.starts_with("not confirmed stopped: mini"), "{job}");
+    w.pass(MINUTE, &[&copied]);
+
+    let back = w.start("mini");
+    let up = [&back, &copied];
+    w.pass(2 * MINUTE, &up);
+    let (daemon, input) = (Arc::clone(&copied.daemon), json!({"id": id}));
+    let again = std::thread::spawn(move || tool_by(&daemon, "cancel_scheduled_task", &input));
+    let done = until_sent(&w, &up, again).unwrap();
+    assert_eq!(done["job"], "had already ended on mini");
+    let lines = done["unsent_lines"].clone();
+    assert!(
+        lines.is_null() || lines == json!(["READY cut off"]),
+        "{done}"
+    );
+    lines
+}
+
 /// Work on a wake goes on past the watch's expiry, for as long as its machine can be heard.
 #[cfg(unix)]
 #[test]
@@ -5494,11 +5619,88 @@ fn watch_on(copy: &Copy, command: &str) -> (String, String) {
 }
 
 /// Task `id`, whole, as `copy` shows it while `up` go on.
-#[cfg(unix)]
 fn whole_on(w: &World, up: &[&Copy], copy: &Copy, id: &str) -> Result<Value, String> {
     let (daemon, input) = (Arc::clone(&copy.daemon), json!({"id": id}));
     let ask = std::thread::spawn(move || tool_by(&daemon, "list_scheduled_tasks", &input));
     until_sent(w, up, ask)
+}
+
+#[test]
+fn a_note_only_watch_detail_keeps_the_owners_daemon_pause() {
+    let w = World::new();
+    let (owner, observer) = (w.start("mini"), w.start("studio"));
+    let up = [&owner, &observer];
+    w.pass(2 * MINUTE, &up);
+    observer
+        .store
+        .put_record(
+            ouro_arc::KIND_OBLIGATIONS,
+            "build-proof",
+            &json!({"status":"asked", "words":"Check the build", "origin":{"friendId":"pat"},
+            "steps":[{"step":"await the build"}]}),
+        )
+        .unwrap();
+    let made = tool_on(
+        &owner,
+        "schedule_task",
+        json!({
+            "title":"Wait for the build", "prompt":"Promise-Step: build-proof#1", "on_event":"ping"
+        }),
+    )
+    .unwrap();
+    let id = made["watch_id"].as_str().unwrap();
+    for (daemon_paused, watch_paused, status) in [
+        (false, false, "watching"),
+        (true, false, "held"),
+        (true, true, "paused"),
+        (false, true, "paused"),
+        (false, false, "watching"),
+    ] {
+        owner.daemon.set_paused(false).unwrap();
+        tool_on(
+            &owner,
+            "tune_watch",
+            json!({
+                "id":id, "status":if watch_paused { "paused" } else { "watching" }
+            }),
+        )
+        .unwrap();
+        owner.daemon.set_paused(daemon_paused).unwrap();
+        w.pass(MINUTE, &up);
+        assert!(observer.store.get_scheduled_task(id).unwrap().is_none());
+        let list = tool_on(&observer, "list_scheduled_tasks", json!({})).unwrap();
+        let row = list["scheduled_tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(row["status"], status, "{list}");
+        let whole = whole_on(&w, &up, &observer, id).unwrap();
+        assert_eq!(whole["on"], "mini", "{whole}");
+        assert_eq!(whole["scheduled_tasks"][0]["status"], status, "{whole}");
+        let mut req = TurnRequest::new("cli:board", "What is watching?");
+        req.trust = Trust::Family;
+        observer
+            .daemon
+            .run_turn_arc(&req, observer.model.clone())
+            .unwrap();
+        let last = observer
+            .model
+            .asked
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .last
+            .unwrap();
+        let board = ouro_mind::prompt::turn_context_of(&last).unwrap();
+        assert_eq!(
+            board.contains(&format!("watch {id} on mini: #1 await the build")),
+            status == "watching",
+            "{board}",
+        );
+    }
 }
 
 /// Cancels task `id` on `copy` while `up` go on.
@@ -5565,7 +5767,20 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
         let there = tool_on(from, "list_scheduled_tasks", json!({"id": id})).unwrap();
         assert_eq!(whole["on"], json!(from.machine));
         let (whole, there) = (&whole["scheduled_tasks"][0], &there["scheduled_tasks"][0]);
-        assert_eq!(whole, there);
+        let mut received = whole.clone();
+        let mut current = there.clone();
+        let earlier = received["observation"]["last_scan_ms"].take().as_u64();
+        let later = current["observation"]["last_scan_ms"].take().as_u64();
+        assert!(earlier <= later, "{whole} then {there}");
+        if earlier.is_none() {
+            assert_eq!(received["observation"]["state"], "waiting");
+            assert!(matches!(
+                current["observation"]["state"].as_str(),
+                Some("waiting" | "checked")
+            ));
+            received["observation"]["state"] = current["observation"]["state"].clone();
+        }
+        assert_eq!(received, current);
         assert_eq!(whole["watch"]["done"], json!(false), "{whole}");
         let done = cancelled_on(&w, &up, to, &id).unwrap();
         assert_eq!(done["job"], format!("stopped on {}", from.machine));
@@ -6106,8 +6321,10 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         let kind = ouro_arc::KIND_OBLIGATIONS;
         second.store.put_record(kind, card, &ask).unwrap();
     }
-    let watch = |input: Value| {
+    let mut jobs = super::monitors::WatchCleanup::new(&first.daemon);
+    let mut watch = |input: Value| {
         let made = tool_on(&first, "shell", input).unwrap();
+        jobs.keep(made["job_id"].as_str().unwrap());
         let id = made["watch_id"].as_str();
         id.unwrap_or_else(|| panic!("{made}")).to_string()
     };
@@ -6138,10 +6355,26 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     assert!(!seen.contains(idle), "{seen}");
     assert_eq!(seen.matches("site/sound-day").count(), 1, "{seen}");
     for line in [
-        "- on site/film-day (\"on mini: The film lane ended. Read site/film-day and site/sound-day.\" wakes me)",
-        "these watches name no card and may cover some: \"on mini: A lane needs a move.\". Look before starting one: site/launch-day",
+        "- on site/film-day (\"on mini: The film lane ended. Read site/film-day and site/sound-day.\": exit checked ",
+        "these watches name no card and may cover some: \"on mini: A lane needs a move.\": output checked ",
+        "script check unknown. Look before starting one: site/launch-day",
     ] {
         assert!(seen.contains(line), "{seen}");
+    }
+
+    let list = tool_on(&second, "list_scheduled_tasks", json!({})).unwrap();
+    for id in &ids {
+        let task = list["scheduled_tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == *id)
+            .unwrap();
+        let checked = task["observation"]["last_scan_ms"].as_u64().unwrap();
+        assert!(
+            seen.contains(&ouro_arc::format_iso8601_utc(checked)),
+            "{seen}"
+        );
     }
 
     // Once they are over, nothing is.
