@@ -6107,13 +6107,18 @@ impl Daemon {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
         if let Some(arc) = arc_ref {
-            let session = self.canonical_session(&req.session);
-            let view = self.view(req, arc, &session).for_board(req);
-            let now_ms = self.clock.now_ms();
-            let limits = proprioception::limits::told(&view, &evidence, now_ms, &self.redactor);
-            push_line(&mut evidence, &limits.unwrap_or_default());
+            self.push_limits(req, arc, &mut evidence);
         }
         evidence
+    }
+
+    /// Adds the limits people set that the turn `req` has to keep to.
+    fn push_limits(&self, req: &TurnRequest, arc: &ArcStore, evidence: &mut String) {
+        let session = self.canonical_session(&req.session);
+        let view = self.view(req, arc, &session).for_board(req);
+        let now_ms = self.clock.now_ms();
+        let limits = proprioception::limits::told(&view, evidence, now_ms, &self.redactor);
+        push_line(evidence, &limits.unwrap_or_default());
     }
 
     /// What the turn `req` runs, in canonical `session`, sees of the agent's other sessions.
@@ -7050,6 +7055,9 @@ impl Daemon {
         };
         let private_notice = req.transport.as_deref() == Some("scheduler")
             && req.session.starts_with("scheduled:refusal-");
+        // After a refusal, what surrounds a message may be what the model refused.
+        let after_refusal = ouro_arc::AfterRefusal::of(key);
+        let bare = private_notice || after_refusal.is_some();
         // Another turn may have sent something in this chat between two attempts of this one.
         let sent_in = |turn: &[Message]| resume::delivered(turn, key);
         // Friends hears what an earlier attempt wrote before it is asked who is owed an answer.
@@ -7062,6 +7070,11 @@ impl Daemon {
         }
         let mut evidence = if private_notice {
             self.volatile_context(req)
+        } else if bare {
+            let mut evidence = self.volatile_context(req);
+            // It can act, so it still hears what people don't want.
+            self.push_limits(req, &shared.arc, &mut evidence);
+            evidence
         } else {
             self.turn_evidence(req)
         };
@@ -7073,7 +7086,7 @@ impl Daemon {
             .history_trust(req.trust);
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
-        if req.session.starts_with("imessage:") {
+        if !bare && req.session.starts_with("imessage:") {
             let sends = match self.sense_host() {
                 Some(host) => host.check_imessage_sends(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
@@ -7138,7 +7151,7 @@ impl Daemon {
         let view = self.view(req, &shared.arc, &req.session);
         let now_ms = self.clock.now_ms();
         // The board and the topic lookup share one reading of the desk for the whole turn.
-        let desk = (!private_notice && req.transport.as_deref() != Some("subagent"))
+        let desk = (!bare && req.transport.as_deref() != Some("subagent"))
             .then(|| Desk::seen_by(&view, now_ms, &self.shelf))
             .flatten();
         mailbox.beat();
@@ -7146,9 +7159,8 @@ impl Daemon {
         // List the turn before it reads the board, so a named lane sees the
         // steps it has taken on its very first call.
         let (cancel, mut listing) = self.open_mailbox(req, Some(key), &req.message, mailbox);
-        let inner_model =
-            (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
-        if !private_notice && inner_model.is_none() {
+        let inner_model = (!bare && req.inner_habit() && !req.trust.is_guest()).then_some(model);
+        if !bare && inner_model.is_none() {
             let mut board = view.board(now_ms, desk.as_ref());
             // A read-only side turn has no family_request tool. The next full turn still sees it.
             if req.beside == Some(false) {
@@ -7193,7 +7205,8 @@ impl Daemon {
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| req.beside.is_none() && !hands_off(req));
         let mut cfg = self.conversation_turn_config(req, model_name);
-        let active_tools: Arc<dyn ToolExecutor> = if private_notice {
+        let unread = after_refusal == Some(ouro_arc::AfterRefusal::Unread);
+        let active_tools: Arc<dyn ToolExecutor> = if private_notice || unread {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
         } else {
@@ -7245,7 +7258,7 @@ impl Daemon {
         );
         cancel.beat();
         let injected = ouro_core::turn::session_start(&opening, &cfg);
-        if !private_notice {
+        if !bare {
             push_line(&mut evidence, &injected.join("\n"));
         }
         let user_message = match cut_off {
@@ -7279,7 +7292,7 @@ impl Daemon {
             report.undelivered_guidance = undelivered;
             return Ok(self.finish(&cfg, report));
         }
-        if !private_notice {
+        if !bare {
             push_line(&mut evidence, &started.injected_context.join("\n"));
         }
         // Only an admitted habit consumes a reading. A blocked turn or approval replay
@@ -7299,7 +7312,7 @@ impl Daemon {
         self.append_caller_claims(req, &mut evidence);
         let with_evidence = |history: &[Message]| {
             let mut evidence = evidence.clone();
-            if !private_notice {
+            if !bare {
                 let told = evidence_sent(req, history_trust, history);
                 push_line(&mut evidence, &self.versions.latest().late_skills(&told));
             }
@@ -7456,7 +7469,7 @@ impl Daemon {
             &cancel,
         );
         let mut news = |history: &[Message]| {
-            if private_notice {
+            if bare {
                 return Ok(Vec::new());
             }
             let mut news = waiting(history)?;

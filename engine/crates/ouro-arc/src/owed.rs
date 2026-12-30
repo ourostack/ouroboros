@@ -94,6 +94,38 @@ pub fn answers(key: &str) -> &str {
         .map_or(key, |(_build, inbound)| inbound)
 }
 
+/// What a person still gets once the model refused the turn their message was in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterRefusal {
+    /// Their message again, whole and as written, without the chat around it: that may be what the
+    /// model refused.
+    Alone,
+    /// Word that it couldn't be read, from a turn that isn't shown it.
+    Unread,
+}
+
+impl AfterRefusal {
+    fn mark(self) -> &'static str {
+        match self {
+            Self::Alone => "refused-alone",
+            Self::Unread => "refused-unread",
+        }
+    }
+
+    /// The key of that turn, for message `key`. [`answers`] gives the message back.
+    pub fn key(self, key: &str) -> String {
+        format!("{OWED_REPLAY_PREFIX}{}:{}", self.mark(), answers(key))
+    }
+
+    /// Which of them the turn `key` is, if it is one.
+    pub fn of(key: &str) -> Option<Self> {
+        let (mark, _) = key.strip_prefix(OWED_REPLAY_PREFIX)?.split_once(':')?;
+        [Self::Alone, Self::Unread]
+            .into_iter()
+            .find(|turn| turn.mark() == mark)
+    }
+}
+
 /// A chat's owed messages, oldest first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OwedChat {

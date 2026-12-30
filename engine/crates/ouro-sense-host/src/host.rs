@@ -33,9 +33,9 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
-    ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, InboundEvent,
-    InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision, ReplayTurn,
-    SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
+    AfterRefusal, ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS,
+    InboundEvent, InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision,
+    ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
     SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
@@ -76,6 +76,9 @@ mod decisions;
 // Messages the agent still owes an answer, and the turns that make sure they get one.
 #[path = "owed.rs"]
 mod owed;
+
+#[path = "after_refusal.rs"]
+mod after_refusal;
 
 pub use owed::{
     CHECK_IMESSAGE, OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS, STALE_OWED_MS, owed_orientation,
@@ -590,7 +593,8 @@ impl Conv {
     /// bare reaction stays waiting, and is passed.
     /// Returns how many joined.
     fn join(&mut self, ck: &str) -> usize {
-        if self.turn.open_mailbox().is_none() {
+        // A message tried by itself has nothing beside it that the model could refuse.
+        if self.turn.open_mailbox().is_none() || AfterRefusal::of(&self.turn.key).is_some() {
             return 0;
         }
         let (mut blocked, mut joined) = (false, 0);
@@ -3164,6 +3168,9 @@ impl Host {
             return self.send_handed(ctx, &handed);
         }
         let ck = conv_key(&p.transport, &p.conversation_id);
+        if let Some(turn) = AfterRefusal::of(&ctx.job.key) {
+            return self.run_after_refusal(ctx, &ck, turn);
+        }
         if owed::is_owed_replay(&ctx.job.key) {
             // The turn that answers the chat's owed messages: nothing of its own to classify.
             let owed = match self.owed_to_answer(p, &ctx.job.key) {
@@ -3403,7 +3410,7 @@ impl Host {
             media,
             group: self.group_of(job),
             reply_to: self.reply_to(job, session_id),
-            clean_context: ctx.recovering,
+            clean_context: ctx.recovering || AfterRefusal::of(&job.key).is_some(),
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();
@@ -3685,7 +3692,10 @@ impl Host {
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if text == crate::runner::REFUSAL_REPLY);
-                let notice = (!receipt)
+                // Journaled before the refusal is settled, so a crash between them loses neither.
+                let next = (!receipt).then(|| self.after_refusal(ctx, ck)).flatten();
+                let again = next.is_some();
+                let notice = (!receipt && !again)
                     .then(|| {
                         crate::runner::refusal_notice(
                             store,
@@ -3723,8 +3733,10 @@ impl Host {
                     return false;
                 }
                 ctx.refusal_settled = true;
+                self.run_next(ck, next.unwrap_or_default());
                 // A send already confirmed in this chat must not acquire a second answer.
                 if already_sent
+                    || again
                     || receipt
                     || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
                 {
@@ -7431,6 +7443,7 @@ impl Host {
             },
         };
         let joins = t.attempts == 0
+            && AfterRefusal::of(&t.inbound_key).is_none()
             && !relay::is_relay(&params.transport_meta)
             && matches!(bound_approval, IngressApprovalContext::NoneOpen);
         let (sent, now) = (params.sent_at, self.now());

@@ -152,7 +152,9 @@ impl Host {
                 }
                 !done
             });
-            if owed::is_owed_replay(&job.key) && owed.is_empty() {
+            // What follows a refusal answers a message that is owed no longer.
+            let after_refusal = ouro_arc::AfterRefusal::of(&job.key).is_some();
+            if owed::is_owed_replay(&job.key) && !after_refusal && owed.is_empty() {
                 return Say::Done;
             }
         }
