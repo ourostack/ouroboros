@@ -41,7 +41,8 @@ def standins(source):
 def run(binary, original):
     ns = standins(original)
     until, Call = ns["until"], ns["Call"]
-    server = ns["ThreadingHTTPServer"](("127.0.0.1", 0), ns["Twilio"])
+    assert {a[4][0] for a in socket.getaddrinfo("apis.twilio.com", 80, socket.AF_INET)} == {"127.0.0.1"}
+    server = ns["ThreadingHTTPServer"](("127.0.0.1", 80), ns["Twilio"])
     server.daemon_threads = True
     server_thread = threading.Thread(target=server.serve_forever)
     sense = None
@@ -50,8 +51,10 @@ def run(binary, original):
     try:
         data = Path(binary).read_bytes()
         endpoint = b"https://api.twilio.com"
-        local = f"http://127.0.0.1:{server.server_port}".encode()
-        assert len(endpoint) == len(local), "fixture needs a five-digit ephemeral port"
+        # Match the report's substitution: the unchanged suffix also covers Rust's
+        # optimized copies of pieces of the built-in address.
+        local = b"http://apis.twilio.com"
+        assert len(endpoint) == len(local)
         assert data.count(endpoint) > 0, "the release's Twilio endpoint was not found"
         print(json.dumps({"binary": Path(binary).name,
                           "original_sha256": hashlib.sha256(data).hexdigest(),

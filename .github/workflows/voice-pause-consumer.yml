@@ -22,6 +22,7 @@ jobs:
             https://raw.githubusercontent.com/ourostack/ouroboros/68db3180be18b3c5d4d019b33e6b57d91c1bd90e/see/voice3.py \
             --output "$RUNNER_TEMP/original-voice3.py"
           python3 -m py_compile proof/released-consumer.py "$RUNNER_TEMP/original-voice3.py"
+          printf '\n127.0.0.1 apis.twilio.com\n' | sudo tee -a /etc/hosts
       - name: Original released binary must reproduce
         env:
           GH_TOKEN: ${{ github.token }}
@@ -34,7 +35,8 @@ jobs:
           tar -xzf "$RUNNER_TEMP/old/"*.tar.gz -C "$RUNNER_TEMP/old"
           OLD="$(find "$RUNNER_TEMP/old" -type f -name sense-voice)"
           test -n "$OLD"
-          if python3 -u proof/released-consumer.py "$OLD" "$RUNNER_TEMP/original-voice3.py" > "$RUNNER_TEMP/released-before.log" 2>&1; then
+          if sudo unshare --net -- sh -c 'ip link set lo up; exec python3 -u "$@"' sh \
+            proof/released-consumer.py "$OLD" "$RUNNER_TEMP/original-voice3.py" > "$RUNNER_TEMP/released-before.log" 2>&1; then
             cat "$RUNNER_TEMP/released-before.log"
             echo 'The released negative control did not reproduce'
             exit 1
@@ -70,7 +72,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -u proof/released-consumer.py "$SUBJECT" "$RUNNER_TEMP/original-voice3.py" | tee "$RUNNER_TEMP/consumer-after.log"
+          sudo unshare --net -- sh -c 'ip link set lo up; exec python3 -u "$@"' sh \
+            proof/released-consumer.py "$SUBJECT" "$RUNNER_TEMP/original-voice3.py" | tee "$RUNNER_TEMP/consumer-after.log"
           grep -q '"result": "pass"' "$RUNNER_TEMP/consumer-after.log"
           grep -q '"owned_subject_reaped": true' "$RUNNER_TEMP/consumer-after.log"
           cat "$RUNNER_TEMP/consumer-after.log" >> "$GITHUB_STEP_SUMMARY"
