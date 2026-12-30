@@ -406,6 +406,8 @@ fn go_on(
     let mut req = TurnRequest::new(&ask.session, &message);
     req.lane = scheduler_lane(daemon);
     req.trust = ask.asker_trust;
+    // Else its own earlier steps are left out of its history as somebody else's.
+    req.asked_by = ask.asked_by.clone();
     req.transport = Some("scheduler".into());
     // A key runs one turn however often it is tried, and is given up on after three failures.
     for round in 0..TRIES / 3 {

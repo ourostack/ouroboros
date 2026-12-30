@@ -195,9 +195,10 @@ impl Host {
         p: &InboundParams,
     ) -> Result<Vec<(Ask, Option<String>)>, String> {
         let store = &self.inner.store;
-        // Someone another agent asks for sees the questions of their own jobs, and Family all.
+        // Someone another agent asks for sees the questions of their own jobs, and Family all. What
+        // the agent says of them counts only as far as the agent itself is trusted.
         let only = identity::asked_by(p)
-            .filter(|asked| identity::trust_of(asked) < Trust::Family)
+            .filter(|_| self.trust_here(sense, p) < Trust::Family)
             .map(|asked| identity::asker_key(&asked));
         let waiting = store.list_approvals(Some(self.now()));
         let mut open = Vec::new();
@@ -307,12 +308,17 @@ impl Host {
         })
     }
 
+    /// How far an answer from whoever sent `p` counts. A sense's word for a stranger lets them
+    /// talk, never approve.
+    fn trust_here(&self, sense: &str, p: &InboundParams) -> Trust {
+        (self.inner.config.binding(sense))
+            .and_then(|b| identity::bind_inbound(b, self.inner.friends.as_ref(), p, || false).ok())
+            .map_or(Trust::Stranger, |sender| sender.effective)
+    }
+
     fn answer_to(&self, sense: &str, p: &InboundParams, ask: &Ask, approved: bool) -> AskReading {
         let (number, summary) = (ask.number, &ask.summary);
-        // A sense's word for a stranger lets them talk, never approve.
-        let trust = (self.inner.config.binding(sense))
-            .and_then(|b| identity::bind_inbound(b, self.inner.friends.as_ref(), p, || false).ok())
-            .map_or(Trust::Stranger, |sender| sender.effective);
+        let trust = self.trust_here(sense, p);
         if trust < ask.min_trust {
             return AskReading {
                 answers: None,

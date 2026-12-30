@@ -906,6 +906,8 @@ impl Copies {
 
     /// Has the machine that keeps task `id`, which this one has no record of, cancel it: the one
     /// that lists it as a watch, or else each other in turn, for it may be newer than their notes.
+    /// A guest's cancel is never saved for a machine that can't be heard: only that machine knows
+    /// whose the watch is.
     pub fn cancel_unknown(
         &self,
         id: &str,
@@ -935,7 +937,7 @@ impl Copies {
             }
             match self.cancel_watch(watch, id, session, trust, cancel) {
                 Ok(done) => return Ok(done),
-                Err(e) if e.unheard && watch.known => {
+                Err(e) if e.unheard && watch.known && !trust.is_guest() => {
                     let job = self.cancel_unheard(watch, id)?;
                     return Ok(json!({"cancelled": true, "id": id, "job": job}));
                 }
