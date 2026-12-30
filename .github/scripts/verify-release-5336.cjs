@@ -217,5 +217,24 @@ docker rm -f vw >/dev/null
   if (result.code !== 0) process.exitCode = 1;
 }
 
-({ minimax, daemon, mcp, vault, credentials, invalid }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
+async function guide() {
+  const sha = "ce9d89a4a091709fab918d4944bebec2ddbaacc0";
+  const setup = await fixture(sha, "probe/setup.sh");
+  let source = fs.readFileSync(setup, "utf8");
+  source = source.replace('V=$(npm view @ouro.bot/cli@latest version)', `V=${version}`);
+  source = source.replace('SPEC=@ouro.bot/cli@$V', `SPEC=${path.join(process.env.RUNNER_TEMP, "release", `ouro.bot-cli-${version}.tgz`)}`);
+  fs.writeFileSync(setup, source);
+  fs.writeFileSync(path.join(work, "guide.sh"), `
+set -e
+. ./setup.sh published
+node "${path.join(__dirname, "verify-guide-5336.cjs")}" "$P" compare
+docker rm -f vw >/dev/null
+`);
+  const result = await run("bash", ["guide.sh"], isolation());
+  console.log(scrub(result.stdout));
+  if (result.stderr) console.log(scrub(result.stderr));
+  if (result.code !== 0) process.exitCode = 1;
+}
+
+({ minimax, daemon, mcp, vault, credentials, invalid, guide }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
   .catch((error) => { console.error(scrub(String(error))); process.exitCode = 1; });
