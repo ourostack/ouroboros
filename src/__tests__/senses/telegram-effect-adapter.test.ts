@@ -925,6 +925,7 @@ describe("Telegram effect adapter", () => {
     const empty: SessionEnvelope = { version: 2, events: [], projection: { eventIds: [], trimmed: false, maxTokens: null, contextMargin: null, inputTokens: null, projectedAt: null }, lastUsage: null, state: { mustResolveBeforeHandoff: false, lastFriendActivityAt: null } }
     const once = appendTelegramInboundEvent(empty, { text: "Hello", reference: "telegram-inbound:one", recordedAt })
     expect(appendTelegramInboundEvent(once, { text: "Hello", reference: "telegram-inbound:one", recordedAt })).toBe(once)
+    expect(once.events[0]!.provenance.inbound).toEqual({ messageId: "telegram-inbound:one" })
 
     const store = journal()
     const card = prepareTelegramEffect(store, { idempotencyKey: "control:miss", target, authorClass: "control", effect: { kind: "card", text: "Card", buttons: [[{ text: "Ok", callbackData: "ok" }]] }, authorization })

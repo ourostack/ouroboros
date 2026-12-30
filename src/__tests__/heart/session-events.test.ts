@@ -2373,6 +2373,23 @@ describe("session events", () => {
     expect(envelope.events[0]?.relations).toMatchObject({ replyToEventId: "evt-000040", threadRootEventId: "evt-000001", references: ["telegram-artifact:abc", "request:req-1"] })
   })
 
+  it("saves a Telegram message's own reference as its transport id", async () => {
+    const { buildCanonicalSessionEnvelope, stampIngressRelations } = await import("../../heart/session-events")
+    const message: OpenAI.ChatCompletionMessageParam = { role: "user", content: "ok" }
+    stampIngressRelations(message, { replyToEventId: null, threadRootEventId: null, references: ["telegram-artifact:abc", "telegram-inbound:one"] })
+    const { envelope } = buildCanonicalSessionEnvelope({
+      existing: null,
+      previousMessages: [],
+      currentMessages: [message],
+      trimmedMessages: [message],
+      recordedAt: "2026-08-29T18:00:00.000Z",
+      lastUsage: null,
+      state: null,
+      projectionBasis: { maxTokens: null, contextMargin: null, inputTokens: null },
+    })
+    expect(envelope.events[0]?.provenance.inbound).toEqual({ messageId: "telegram-inbound:one" })
+  })
+
   it("keeps a friend's message's transport id on its event, so a sense can find its own saved copy", async () => {
     const { buildCanonicalSessionEnvelope, getIngressRelations, parseSessionEnvelope, stampIngressRelations } = await import("../../heart/session-events")
     const message: OpenAI.ChatCompletionMessageParam = { role: "user", content: "ok" }
