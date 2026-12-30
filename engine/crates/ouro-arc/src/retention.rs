@@ -127,6 +127,14 @@ pub fn history_writer(state: &Path) -> std::io::Result<Option<HistoryLock>> {
     }
 }
 
+fn no_history_writers(state: &Path) -> Result<HistoryLock> {
+    let guard = File::open(state).map_err(|e| io_err(state, e))?;
+    guard
+        .try_lock()
+        .map_err(|_| invalid("exclusive access to history publishers unavailable"))?;
+    Ok(HistoryLock(guard))
+}
+
 /// Which database this machine has been writing, so that one put back from a copy is never taken
 /// for it. Each local task created or ended and each save of such a task's history raises `mark`, in
 /// the database and then, once that has committed, in this file beside it. So a copy put back in
@@ -1090,12 +1098,7 @@ fn compact(
     }
     let apply = confirmation.is_some();
     let _publishers = if apply {
-        let state = root.join("state");
-        let guard = File::open(&state).map_err(|e| io_err(&state, e))?;
-        guard
-            .try_lock()
-            .map_err(|_| invalid("exclusive access to history publishers unavailable"))?;
-        Some(HistoryLock(guard))
+        Some(no_history_writers(&root.join("state"))?)
     } else {
         None
     };
@@ -1312,12 +1315,11 @@ fn acknowledge(db: &Connection, session: &str, target: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn shared_history_locks_release_with_copied_files_retained() {
         let dir = tempfile::tempdir().unwrap();
@@ -1356,42 +1358,27 @@ mod tests {
     #[test]
     fn exclusive_history_lock_releases_with_a_copied_file_retained() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("publisher-lock");
-        fs::write(&path, []).unwrap();
-        let open = || File::options().read(true).write(true).open(&path).unwrap();
-        let file = open();
-        file.try_lock().unwrap();
-        let owner = HistoryLock(file);
+        let owner = no_history_writers(dir.path()).unwrap();
         let copy = owner.0.try_clone().unwrap();
-        let observer = open();
+        let observer = File::open(dir.path()).unwrap();
         assert!(matches!(
             observer.try_lock_shared(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
-        let refused = open();
+        assert!(no_history_writers(dir.path()).is_err());
         assert!(matches!(
-            refused.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
-        drop(refused);
-        assert!(matches!(
-            observer.try_lock(),
+            observer.try_lock_shared(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
         drop(owner);
         observer.try_lock().unwrap();
         drop(copy);
-        let contender = open();
-        assert!(matches!(
-            contender.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ));
+        assert!(no_history_writers(dir.path()).is_err());
         observer.unlock().unwrap();
-        contender.try_lock_shared().unwrap();
-        contender.unlock().unwrap();
+        drop(no_history_writers(dir.path()).unwrap());
+        observer.try_lock().unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_outside_publisher_winning_after_the_last_check_keeps_its_entry() {
         let dir = tempfile::tempdir().unwrap();
