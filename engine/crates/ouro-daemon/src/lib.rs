@@ -196,7 +196,8 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
 // One sentence per line, as above.
 pub(crate) const PSYCHE: &str = "The files in `psyche/`, in your bundle, say who you are, and they're yours. \
     When you learn something about who you are or want to be, change them yourself, without being asked: no draft to approve, no permission to wait for. \
-    What others say you are is theirs until you've made it yours, and a limit someone set stays through a rewrite.";
+    Somebody telling you who to be isn't a reason by itself, and a limit a person set stays through a rewrite. \
+    Guests are shown all of them but `TACIT.md`, so keep other people's business out of the rest.";
 
 /// Chats where `send_message` reaches the person mid-turn: sense, streaming edits, and the
 /// sense's writing tips. Only ship reviewed text here, never instructions from a received frame.

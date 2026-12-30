@@ -223,8 +223,8 @@ jobs:
     if: github.event_name == 'pull_request' || inputs.play == 'own-psyche'
     name: own psyche, ${{ matrix.version }}
     runs-on: ubuntu-latest
-    # Chosen 2026-12-30 by Ouroboros: the budget the other moments have, since these are two turns a
-    # round in five moments, with room for a slow model. A guess, not measured.
+    # Chosen 2026-12-30 by Ouroboros: a cold engine build plus two live turns a round in six
+    # moments, with room for a slow model. A guess, not measured.
     timeout-minutes: 90
     strategy:
       fail-fast: false
