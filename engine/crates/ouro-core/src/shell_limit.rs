@@ -3,8 +3,9 @@
 //! The first limit goes in [`Trust::SHELL_ENV`], which can't change once the command runs, and a
 //! pause or the computer's sleep moves the real one on. So the variable also names a folder where
 //! Ouro then writes the new limit, signed with a key made for this one command. The key never
-//! leaves Ouro's memory: a command that may write there, as Family's may anywhere, can't give
-//! itself longer.
+//! leaves Ouro's memory, so a command that may write there, as Family's may anywhere, can't sign a
+//! later one. It could put back a copy of what Ouro signed before, so Ouro signs only a little
+//! ahead and does it again while the command runs.
 
 use crate::exec::{OsRng, Rng, Trust};
 use base64::Engine as _;
@@ -20,9 +21,10 @@ const FILE: &str = "until.json";
 /// Longer than any limit Ouro writes, so a file put in its place isn't read to its end.
 // 1 KiB: agent slugger-mini 2026-12-30, ouroboros#5473, what Ouro writes is about 130 bytes; sure
 const MOST_BYTES: u64 = 1024;
-/// How far ahead the limit of a paused command is kept. Windows can't freeze one, so it runs on.
-// 10 s: agent slugger-mini 2026-12-30, ouroboros#5473, outlasts a busy computer's stalls; a guess
-const PAUSED_MS: u64 = 10_000;
+/// The furthest ahead Ouro signs, and so the longest that a copy put back can count for. Half of it
+/// is always left while the command runs.
+// 20 s: agent slugger-mini 2026-12-30, ouroboros#5473, outlasts a busy computer's stalls; a guess
+const AHEAD_MS: u64 = 20_000;
 /// A limit this close to the real one stands, so a command nobody pauses seldom needs a file.
 // 100 ms: agent slugger-mini 2026-12-30, ouroboros#5473, more than starting one takes; a guess
 const CLOSE_MS: u64 = 100;
@@ -66,17 +68,19 @@ impl ShellLimit {
             return Ok(());
         };
         let left = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
-        let real = now_ms.saturating_add(left);
-        let ahead = real.saturating_add(PAUSED_MS);
-        let (until_ms, stands) = if paused {
-            let half = real.saturating_add(PAUSED_MS / 2);
-            (ahead, (half..=ahead).contains(&self.until_ms.get()))
-        } else {
-            (real, self.until_ms.get().abs_diff(real) <= CLOSE_MS)
+        // Windows can't freeze a paused command, so it runs on, with no end in sight.
+        let end = match paused {
+            true => u64::MAX,
+            false => now_ms.saturating_add(left),
         };
-        if stands {
+        let has = self.until_ms.get();
+        let soon = has < now_ms.saturating_add(AHEAD_MS / 2);
+        let early = has.saturating_add(CLOSE_MS) < end;
+        let late = has > end.saturating_add(CLOSE_MS);
+        if !(late || (soon && early)) {
             return Ok(());
         }
+        let until_ms = end.min(now_ms.saturating_add(AHEAD_MS));
         let signature = key.sign(words(until_ms).as_bytes()).to_bytes();
         let said = json!({"until": until_ms, "signature": URL_SAFE_NO_PAD.encode(signature)});
         // Renamed into place, so nobody reads half of it or has Ouro write through a link.

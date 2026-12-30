@@ -38,13 +38,18 @@ fn a_command_keeps_its_turns_trust_for_as_long_as_ouro_lets_it_run() {
     says(110, true, 10_000);
     says(110, true, 3_610_000);
     assert_eq!(at(3_610_000), Ok(Trust::Family), "Windows lets it run on");
-    says(110, false, 3_610_000);
+    let runs = |from: u64, to: u64, end: u64| {
+        for now_ms in (from..to).step_by(5_000) {
+            says((end - now_ms) / 1_000, false, now_ms);
+            assert_eq!(at(now_ms + 4_999), Ok(Trust::Family), "{now_ms}");
+        }
+    };
+    runs(3_610_000, 3_720_000, 3_720_000);
     ends_at(3_720_000);
     // A second pause with no sleep, near its end.
-    says(1, true, 3_719_000);
     for now_ms in (3_719_000..3_800_000).step_by(1_000) {
         says(1, true, now_ms);
-        assert_eq!(at(now_ms + 1_000), Ok(Trust::Family));
+        assert_eq!(at(now_ms + 1_000), Ok(Trust::Family), "{now_ms}");
     }
     says(1, false, 3_800_000);
     ends_at(3_801_000);
@@ -95,6 +100,28 @@ fn a_command_cannot_give_itself_longer() {
     for moved in [json!(null), json!({"file": file}), json!({"key": "x"})] {
         let turn = json!({"trust": "family", "until": 100, "moved": moved});
         assert_eq!(Trust::of_shell(&turn.to_string(), 120), LOST, "{turn}");
+    }
+}
+
+/// Ouro can't tell a copy of its own words from the first writing, so none of them says much.
+#[test]
+fn a_copy_put_back_after_the_call_counts_for_seconds_at_most() {
+    let home = tempfile::tempdir().unwrap();
+    let limit = ShellLimit::new(100, home.path().join("limit"));
+    let turn = limit.for_shell(Trust::Family);
+    let file = file_of(&turn);
+    let mut copies = Vec::new();
+    for (left_s, paused) in [(3_600, true), (3_600, false), (1, false)] {
+        let left = Duration::from_secs(left_s);
+        limit.stops_in(left, paused, 1_000_000).unwrap();
+        copies.push(std::fs::read(&file).unwrap());
+    }
+    drop(limit);
+    assert_eq!(Trust::of_shell(&turn, 1_000_000), LOST);
+    std::fs::create_dir(file.parent().unwrap()).unwrap();
+    for copy in copies {
+        std::fs::write(&file, copy).unwrap();
+        assert_eq!(Trust::of_shell(&turn, 1_020_000), LOST);
     }
 }
 

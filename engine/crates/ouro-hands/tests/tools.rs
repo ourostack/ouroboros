@@ -1246,3 +1246,52 @@ fn real_host_turn_stays_out_of_what_its_open_folder_became_a_link_to() {
     );
     assert!(!said.is_error, "{}", said.content);
 }
+
+/// Windows can't freeze a paused command, so there it runs on and may ask at any time.
+#[test]
+fn a_commands_turn_is_trusted_all_through_a_pause_and_until_its_later_limit() {
+    let (work, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let sandbox = Arc::new(Sandbox::detect());
+    let jobs = manager(state.path(), sandbox.clone());
+    let shell = ShellTools::new(work.path(), spec(), sandbox, jobs);
+    let command = if cfg!(windows) {
+        "echo %OURO_TURN%>turn & for /L %i in (1,1,60) do @if not exist seen ping -n 2 127.0.0.1 >nul"
+    } else {
+        r#"echo "$OURO_TURN" > turn; while [ ! -e seen ]; do sleep 0.1; done"#
+    };
+    let call = ToolCall {
+        id: "call".into(),
+        name: "shell".into(),
+        input: json!({"command": command, "timeout_ms": 4_000}),
+    };
+    let caller = ToolContext {
+        trust: Trust::Family,
+        ..ctx()
+    };
+    let turn_of = || std::fs::read_to_string(work.path().join("turn")).unwrap_or_default();
+    let trust = |later_ms| Trust::of_shell(turn_of().trim(), SystemClock.now_ms() + later_ms);
+    let turn = CancelToken::new();
+    let out = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            assert!(wait_for(|| trust(0) == Ok(Trust::Family)));
+            turn.pause();
+            // Checked once it goes on: a failure here would leave it paused for good.
+            let paused = [500; 12].map(|ms| {
+                std::thread::sleep(Duration::from_millis(ms));
+                trust(0)
+            });
+            turn.carry_on();
+            assert_eq!(paused, [Ok(Trust::Family); 12], "{}", turn_of());
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(trust(0), Ok(Trust::Family), "{}", turn_of());
+            assert_eq!(trust(4_000), Err(Trust::Friend));
+            std::fs::write(work.path().join("seen"), "").unwrap();
+        });
+        let under_way = turn.in_call();
+        let out = shell.execute_cancellable(&call, &caller, &turn);
+        drop(under_way);
+        out
+    });
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(trust(0), Err(Trust::Friend));
+}
