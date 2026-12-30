@@ -23,6 +23,7 @@ pub mod providers;
 pub mod recent_exchange;
 mod rest;
 mod resume;
+mod room;
 pub mod sampling;
 pub mod sense_bridge;
 pub mod senses;
@@ -6988,6 +6989,10 @@ impl Daemon {
         {
             let _ = told.recv();
         }
+        // Asked first, so most of its wait passes while the turn is made ready.
+        let asked = (cut_off.is_none())
+            .then(|| self.ask_the_room(&history, req))
+            .flatten();
         let mut evidence = if private_notice {
             self.volatile_context(req)
         } else {
@@ -7231,6 +7236,8 @@ impl Daemon {
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         self.append_caller_claims(req, &mut evidence);
+        let read = asked.and_then(|asked| self.hear_the_room(&asked, &req.session));
+        push_line(&mut evidence, &read.unwrap_or_default());
         let user_message = attach_turn_context(&user_message, &evidence);
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
