@@ -17,6 +17,7 @@ pub mod message;
 pub mod ouro_cli;
 pub mod panics;
 pub mod policy;
+pub mod polled;
 pub mod private_files;
 pub mod redact;
 pub mod subagent;
