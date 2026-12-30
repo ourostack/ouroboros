@@ -1,0 +1,1 @@
+During a long reply, the agent sees your current local time when you write again, when another session sends news, or when a tool returns more than an hour after the last time check. Waiting for approval counts, too, and so does the work of its sub-agents and habits.
