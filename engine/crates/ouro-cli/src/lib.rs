@@ -3667,7 +3667,8 @@ fn auth_from_vault(
             return auth_refused(
                 format!("this machine's `{provider}` credential is unchanged: {e}"),
                 format!(
-                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {agent}`), then run this again"
+                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {}`), then run this again",
+                    memory_cli::shell_word(agent)
                 ),
                 "human-required",
             );
@@ -3760,7 +3761,8 @@ fn run_auth(
             return auth_refused(
                 format!("the second Copilot sign-in is still stored: {e}"),
                 format!(
-                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {agent}`), then run this again"
+                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {}`), then run this again",
+                    memory_cli::shell_word(agent)
                 ),
                 "agent-runnable",
             );
@@ -6534,7 +6536,7 @@ fn execute_for_bundle(
                 }
             } else {
                 if !asked_local {
-                    let root = daemon.bundle().root().display();
+                    let root = memory_cli::path_word(daemon.bundle().root());
                     eprintln!(
                         "{TOOL_NAME}: {agent}'s daemon isn't running, so this command runs the turn itself. To start the daemon: `{TOOL_NAME} up --bundle {root}`"
                     );

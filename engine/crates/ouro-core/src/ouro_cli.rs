@@ -133,7 +133,8 @@ pub fn posix_word(text: &str) -> String {
 }
 
 /// `text` as one word for PowerShell, Command Prompt and Git Bash. All three take double quotes, and
-/// Command Prompt takes no others. A bare backslash is an escape in Git Bash.
+/// Command Prompt takes no others. A bare backslash is an escape in Git Bash, which also halves a
+/// quoted pair, so a network path works only in the other two.
 fn windows_word(text: &str) -> String {
     if is_bare(text, "/._-:+") {
         return text.to_string();
@@ -159,14 +160,16 @@ fn windows_word(text: &str) -> String {
 /// that starts with a quote instead of running it, so on Windows only the folders that need quotes get them.
 pub fn program_word(program: &Path) -> String {
     if cfg!(windows) {
-        windows_program(&program.display().to_string())
+        // A first word that names a drive or a server never starts with a quote.
+        let whole = std::path::absolute(program).unwrap_or_else(|_| program.to_path_buf());
+        windows_program(&whole.display().to_string())
     } else {
         path_word(program)
     }
 }
 
 fn windows_program(program: &str) -> String {
-    let folders = program.split('\\').map(|name| match name {
+    let folders = program.split(['\\', '/']).map(|name| match name {
         "" => String::new(),
         name => windows_word(name),
     });
@@ -188,7 +191,7 @@ pub fn agent_word(root: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_word, posix_word, windows_program, windows_word};
+    use super::{agent_word, posix_word, program_word, windows_program, windows_word};
     use std::path::Path;
 
     #[test]
@@ -210,6 +213,14 @@ mod tests {
             windows_program(r"C:\my b\ouro-v2.exe"),
             r#"C:\"my b"\ouro-v2.exe"#
         );
+        assert_eq!(
+            windows_program("C:/my b/ouro-v2.exe"),
+            r#"C:\"my b"\ouro-v2.exe"#
+        );
+        if cfg!(windows) {
+            let relative = program_word(Path::new("my b/ouro-v2.exe"));
+            assert!(relative.ends_with(r#"\"my b"\ouro-v2.exe"#), "{relative}");
+        }
     }
 
     #[test]

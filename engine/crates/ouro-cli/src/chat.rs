@@ -2412,7 +2412,7 @@ impl<'e> Chat<'e> {
             format!("  {} lane: {}", other.lane.as_str(), other.label()),
             format!(
                 "  to change it: ouro-v2 models --agent {} --use <model> --lane {}",
-                self.agent,
+                ouro_core::ouro_cli::shell_word(&self.agent),
                 self.lane.as_str()
             ),
         ];
