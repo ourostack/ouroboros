@@ -12,6 +12,10 @@
 //! What it hasn't read is marked as taken before the side turn starts, and the side turn may do
 //! something small.
 //!
+//! A side turn that is still getting ready gives way to a newer message from the same person. What
+//! it was to answer is kept ([`Unheard::parked`]), and once they have said it all one side turn
+//! answers all of it. That one doesn't give way, so whoever keeps writing is still answered.
+//!
 //! What a side turn took comes in again once it ends, as a message of its own ([`BACK`]), with what
 //! that turn wrote and did: it may have failed, or only promised. The running turn reads it, or it
 //! starts one, and that turn does what is left. It is journaled before the side turn starts, so a
@@ -62,6 +66,9 @@ pub const HANDED_BACK: [&str; 2] = [
 
 /// How what a side turn is asked starts.
 pub const BRIEF: &str = "[You are answering beside yourself.";
+
+/// How a side turn ended that stopped for a newer message, or because its turn was over.
+const GAVE_WAY: &str = "gave way";
 
 /// Starts the journal key of a message a side turn took, followed by the message's own.
 const BACK: &str = "back:";
@@ -138,6 +145,10 @@ pub(super) struct Unheard {
     following: Option<(String, CancelToken)>,
     /// A side turn that may still give way before its first model call.
     preparing: Option<(Job, CancelToken)>,
+    /// One that gave way before it did anything, for the next to answer with the newer message.
+    parked: Option<Errand>,
+    /// Whether a turn is running that people are answered beside.
+    watched: bool,
     /// Whether the turn is writing something nobody sees yet.
     writing: bool,
     /// When the turn last started, or last waited for a model that is out.
@@ -152,14 +163,7 @@ impl Unheard {
             return;
         }
         if let Some((first, stop)) = &self.preparing
-            && first.sense_id == job.sense_id
-            && first.params.transport == job.params.transport
-            && first.params.conversation_id == job.params.conversation_id
-            && first.params.sender_external_id == job.params.sender_external_id
-            && {
-                let ck = conv_key(&job.params.transport, &job.params.conversation_id);
-                session_of(&ck, &first.params) == session_of(&ck, &job.params)
-            }
+            && first.same_sender(&job)
         {
             stop.give_way_before_work();
         }
@@ -191,6 +195,9 @@ impl Unheard {
     /// Something reached the chat at `at`.
     fn heard(&mut self, at: u64) {
         self.waiting.retain(|(came, _)| *came > at);
+        if let Some(parked) = self.parked.as_mut().filter(|p| p.since_ms <= at) {
+            parked.heard = true;
+        }
         // What they heard may not have been about it, so its sender still hears how it stands.
         for followed in &mut self.followed {
             followed.since_ms = followed.since_ms.max(at + 1);
@@ -199,8 +206,10 @@ impl Unheard {
 
     fn due(&self) -> Option<u64> {
         let said_all = self.waiting.first().zip(self.waiting.last());
-        let said_all = said_all
-            .map(|((first, _), (last, _))| (last + ANSWER_AFTER_MS).min(first + ONE_THOUGHT_MS));
+        let parked = self.parked.as_ref().map_or(u64::MAX, |p| p.since_ms);
+        let said_all = said_all.map(|((first, _), (last, _))| {
+            (last + ANSWER_AFTER_MS).min(parked.min(*first) + ONE_THOUGHT_MS)
+        });
         let news = self.followed.iter().map(Followed::due).min();
         let more = if self.writing { A_MOMENT_MS } else { 0 };
         // Whoever wrote just now comes first, once they have said it all.
@@ -210,11 +219,25 @@ impl Unheard {
 
     /// The message a side turn would answer first, and since when nothing has reached the chat.
     fn first(&self) -> Option<(u64, &Job)> {
+        if let Some(parked) = &self.parked {
+            return Some((parked.since_ms, &parked.jobs[0]));
+        }
         let waiting = self.waiting.first().map(|(came, job)| (*came, job));
         waiting.or_else(|| {
             let next = self.followed.iter().min_by_key(|followed| followed.due())?;
             Some((next.since_ms, &next.job))
         })
+    }
+
+    /// The parked errand, once no newer message is left to answer with it, or its sender has heard
+    /// something since.
+    fn let_go(&mut self) -> Option<Errand> {
+        let parked = self.parked.as_ref()?;
+        let newer = |(_, job): &(u64, Job)| parked.jobs[0].same_sender(job);
+        if !parked.heard && self.waiting.iter().any(newer) {
+            return None;
+        }
+        self.parked.take()
     }
 }
 
@@ -223,6 +246,10 @@ struct Errand {
     key: String,
     /// Whether a side turn was on them before, so it only says how they stand.
     again: bool,
+    /// Whether it gave way once, before it did anything. It doesn't a second time.
+    carried: bool,
+    /// Whether something reached its sender while it was parked.
+    heard: bool,
     /// The messages it answers, all from one person.
     jobs: Vec<Job>,
     /// The side turns that were on them before, by key, oldest first.
@@ -256,6 +283,17 @@ impl Errand {
 }
 
 impl Job {
+    /// Whether `other` is from the same person, in the same chat and session.
+    fn same_sender(&self, other: &Job) -> bool {
+        let (p, q) = (&self.params, &other.params);
+        let ck = conv_key(&p.transport, &p.conversation_id);
+        self.sense_id == other.sense_id
+            && p.transport == q.transport
+            && p.conversation_id == q.conversation_id
+            && p.sender_external_id == q.sender_external_id
+            && session_of(&ck, p) == session_of(&ck, q)
+    }
+
     /// Marks it as taken by a side turn, for whichever turn reads it. Returns the words it steered
     /// with, and those it does now.
     fn take(&mut self) -> Option<(String, String)> {
@@ -294,29 +332,36 @@ impl Conv {
         })
     }
 
-    /// The errand the oldest unanswered message starts, with every other its sender left.
-    fn errand(&mut self, ck: &str, now_ms: u64) -> Option<Errand> {
+    /// The errand the oldest unanswered message starts, with every other its sender left. One that
+    /// was parked goes on, with what its sender wrote since.
+    fn errand(&mut self, now_ms: u64) -> Option<Errand> {
         let (since_ms, first) = self.unheard.first()?;
-        let (first, again) = (first.clone(), self.unheard.waiting.is_empty());
-        let theirs = session_of(ck, &first.params);
-        let same = |job: &Job| {
-            job.sense_id == first.sense_id
-                && job.params.sender_external_id == first.params.sender_external_id
-                && session_of(ck, &job.params) == theirs
-        };
-        let (jobs, others) = std::mem::take(&mut self.unheard.waiting)
+        let first = first.clone();
+        let parked = self.unheard.parked.take();
+        let carried = parked.is_some();
+        let again = !carried && self.unheard.waiting.is_empty();
+        let same = |job: &Job| first.same_sender(job);
+        let (newer, others) = std::mem::take(&mut self.unheard.waiting)
             .into_iter()
             .partition::<Vec<_>, _>(|(_, job)| same(job));
         self.unheard.waiting = others;
-        let mut jobs: Vec<Job> = jobs.into_iter().map(|(_, job)| job).collect();
-        let taken = jobs.iter().take_while(|job| self.take(&job.key)).count();
+        let newer: Vec<Job> = newer.into_iter().map(|(_, job)| job).collect();
+        let (mut jobs, had) = parked.map_or_else(Default::default, |p| (p.jobs, p.taken));
+        // Only the first of them can be taken, so one the busy turn has read ends that.
+        let more = match had == jobs.len() {
+            true => newer.iter().take_while(|job| self.take(&job.key)).count(),
+            false => 0,
+        };
         // What it takes is followed once it comes back.
-        for job in &jobs[taken..] {
+        for job in &newer[more..] {
             (self.unheard).follow(job.clone(), ANSWER_AFTER_MS, now_ms);
         }
+        let taken = had + more;
+        jobs.extend(newer);
         let key = side_key(&first.key, again.then_some(now_ms));
         let (mut sides, stop) = (Vec::new(), CancelToken::new());
-        self.unheard.preparing = Some((first.clone(), stop.clone()));
+        // Whoever keeps writing would otherwise never be answered.
+        self.unheard.preparing = (!carried).then(|| (first.clone(), stop.clone()));
         if again {
             self.unheard.following = Some((first.key.clone(), stop.clone()));
             // One word covers all of theirs, and each such word is a message of its own.
@@ -340,6 +385,8 @@ impl Conv {
         Some(Errand {
             key,
             again,
+            carried,
+            heard: false,
             jobs,
             sides,
             stop,
@@ -373,6 +420,24 @@ impl Conv {
             for (was, now) in unread.filter_map(framed) {
                 token.reword(&was, &now);
             }
+        }
+    }
+}
+
+/// The running turn that people are answered beside. What is parked goes back when it ends.
+struct Watch<'a> {
+    host: &'a Host,
+    ck: &'a str,
+}
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        let parked = self.host.on_conv(self.ck, |conv| {
+            conv.unheard.watched = false;
+            conv.unheard.parked.take()
+        });
+        if let Some(errand) = parked.flatten() {
+            self.host.end_beside(self.ck, &errand, GAVE_WAY);
         }
     }
 }
@@ -417,7 +482,12 @@ impl Host {
     /// Runs `work`, a turn in the chat `ck`, and answers beside it whoever hears nothing.
     pub(super) fn beside<T>(&self, ck: &str, work: impl FnOnce() -> T) -> T {
         let now = self.now();
-        self.on_conv(ck, |conv| conv.unheard.held_ms = now);
+        self.on_conv(ck, |conv| {
+            conv.unheard.held_ms = now;
+            conv.unheard.watched = true;
+        });
+        // Dropped once nothing looks at the chat any more, even after a panic.
+        let _watch = Watch { host: self, ck };
         self.renewing(LOOK_EVERY, || self.look_beside(ck), work)
     }
 
@@ -466,6 +536,11 @@ impl Host {
         {
             return;
         }
+        let parked = self.on_conv(ck, |conv| conv.unheard.let_go());
+        if let Some(errand) = parked.flatten() {
+            self.end_beside(ck, &errand, GAVE_WAY);
+            return;
+        }
         let due = self.on_conv(ck, |conv| {
             let mailbox = conv.turn.mailbox.as_ref();
             if mailbox.is_some_and(|m| m.token.waits()) {
@@ -486,21 +561,52 @@ impl Host {
             return;
         }
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
-        let errand = self.on_conv(ck, |conv| conv.errand(ck, now)).flatten();
+        let errand = self.on_conv(ck, |conv| conv.errand(now)).flatten();
         errand.iter().for_each(|errand| self.keep_back(errand));
         let (host, ck) = (self.clone(), ck.to_string());
         std::thread::spawn(move || {
             if let Some(errand) = errand {
                 let ended = ouro_core::panics::catch(|| host.run_beside(&key, &errand));
-                host.end_beside(&ck, &errand, ended.unwrap_or("panicked"));
+                match ended.unwrap_or("panicked") {
+                    GAVE_WAY if !errand.again && errand.stop.has_given_way() => {
+                        host.park(&ck, errand)
+                    }
+                    ended => host.end_beside(&ck, &errand, ended),
+                }
             }
             host.release(&key);
         });
     }
 
+    /// Keeps `errand`, which gave way before it did anything, for the side turn that answers the
+    /// newer message too. With no turn left to be beside, it is over.
+    fn park(&self, ck: &str, errand: Errand) {
+        let noted = (self.inner.store).mark_unstarted(&errand.key, true, self.now());
+        if let Err(e) = noted {
+            self.alert("side_turn_unrecorded", &errand.key, &e.to_string());
+        }
+        let mut errand = Some(errand);
+        self.on_conv(ck, |conv| {
+            if conv.unheard.watched {
+                conv.unheard.preparing = None;
+                conv.unheard.parked = errand.take();
+            }
+        });
+        if let Some(errand) = errand {
+            self.end_beside(ck, &errand, GAVE_WAY);
+        }
+    }
+
     /// Runs `errand` in the session `side` and sends what it says. Returns how that went.
     fn run_beside(&self, side: &str, errand: &Errand) -> &'static str {
         let (first, began) = (&errand.jobs[0], self.now());
+        // It may do something now, so a crash from here on must not leave word that it didn't.
+        if errand.carried
+            && let Err(e) = (self.inner.store).mark_unstarted(&errand.key, false, began)
+        {
+            self.alert("side_turn_unrecorded", &errand.key, &e.to_string());
+            return "failed";
+        }
         let p = &first.params;
         let Some(binding) = self.inner.config.binding(&first.sense_id) else {
             return "no sense";
@@ -534,7 +640,7 @@ impl Host {
         };
         let text = match self.inner.runner.run_beside(&request, &beside) {
             TurnReply::Sent => return "said",
-            _ if errand.stop.is_cancelled() => return "gave way",
+            _ if errand.stop.is_cancelled() => return GAVE_WAY,
             TurnReply::Text(text) => text,
             TurnReply::Silent => return "said nothing",
             _ => return "failed",
@@ -655,7 +761,9 @@ impl Host {
     /// What a turn is told of a message of `p`'s chat that the side turn `key` took.
     pub(super) fn handed_back(&self, p: &InboundParams, key: &str) -> String {
         let side = session(&conv_key(&p.transport, &p.conversation_id));
+        let unstarted = self.inner.store.unstarted(key).unwrap_or(false);
         let did = match self.inner.runner.did_beside(&side, key) {
+            _ if unstarted => "It was stopped before it started, so it did nothing.".to_string(),
             Some(calls) if calls.is_empty() => "It called no tools.".to_string(),
             Some(calls) => format!(
                 "It made these calls, which may have taken effect, so check before you do any of \
@@ -683,7 +791,7 @@ impl Host {
             _ if went() => NEWS_AFTER_MS,
             _ => 0,
         };
-        let gave_way = ended == "gave way";
+        let gave_way = ended == GAVE_WAY;
         let had: Vec<_> = (errand.jobs.iter())
             .flat_map(|job| [job.key.clone(), back_key(&job.key)])
             .collect();
@@ -697,7 +805,8 @@ impl Host {
             for followed in &mut conv.unheard.followed {
                 followed.since_ms = now + 1;
                 if had.contains(&followed.job.key) {
-                    if gave_way {
+                    // Only following up had doubled it.
+                    if gave_way && errand.again {
                         followed.wait_ms /= 2;
                     }
                     followed.wait_ms = followed.wait_ms.max(wait_ms);

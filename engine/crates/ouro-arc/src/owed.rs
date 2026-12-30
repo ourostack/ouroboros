@@ -66,6 +66,11 @@ fn beside_flag(side_turn: &str, inbound_key: &str) -> String {
     format!("beside:{inbound_key}\n{side_turn}")
 }
 
+/// The flag that says the side turn `side_turn` was stopped before it did anything.
+fn unstarted_flag(side_turn: &str) -> String {
+    format!("unstarted:{side_turn}")
+}
+
 /// One owed message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OwedMessage {
@@ -278,6 +283,17 @@ impl ArcStore {
         self.set_flag(&beside_flag(side_turn, inbound_key), true, now_ms)
     }
 
+    /// Records whether the side turn `side_turn` was stopped before it did anything. It is taken
+    /// back before that turn is started again.
+    pub fn mark_unstarted(&self, side_turn: &str, unstarted: bool, now_ms: u64) -> Result<()> {
+        self.set_flag(&unstarted_flag(side_turn), unstarted, now_ms)
+    }
+
+    /// Whether [`Self::mark_unstarted`] says the side turn `side_turn` did nothing.
+    pub fn unstarted(&self, side_turn: &str) -> Result<bool> {
+        self.flag(&unstarted_flag(side_turn))
+    }
+
     /// Takes back [`Self::join_turn`]: the turn ended without an answer for it.
     pub fn leave_turn(&self, turn_key: &str, inbound_key: &str) -> Result<()> {
         self.transaction(|tx| {
@@ -386,6 +402,7 @@ impl ArcStore {
                  OR (name > 'beside:' AND name < 'beside;') \
                  OR (name > 'owed-settled:' AND name < 'owed-settled;') \
                  OR (name > 'unanswered:' AND name < 'unanswered;') \
+                 OR (name > 'unstarted:' AND name < 'unstarted;') \
                  OR (name > 'unsent:' AND name < 'unsent;'))",
                 params![before],
             )?)
@@ -469,6 +486,21 @@ mod tests {
         assert_eq!(read().unwrap(), ["41", "m42", "m44"]);
         let side = store.read_by_answer("side:asked", "asked", 0).unwrap();
         assert_eq!(side.unwrap(), ["m42", "m45"]);
+    }
+
+    #[test]
+    fn a_side_turn_that_did_nothing_is_remembered_until_it_starts_or_grows_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        assert!(!store.unstarted("side:a").unwrap());
+        store.mark_unstarted("side:a", true, 1_000).unwrap();
+        store.mark_unstarted("side:b", true, 1_000).unwrap();
+        assert!(store.unstarted("side:a").unwrap());
+        store.mark_unstarted("side:a", false, 1_001).unwrap();
+        assert!(!store.unstarted("side:a").unwrap());
+        assert!(store.unstarted("side:b").unwrap());
+        store.forget_answers(2_000).unwrap();
+        assert!(!store.unstarted("side:b").unwrap());
     }
 
     /// Each held message asks this again every two seconds, and it once took seconds, all of them

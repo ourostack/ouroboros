@@ -1343,7 +1343,7 @@ fn a_side_turn_without_a_held_startup_hook_answers_the_newer_message() {
 #[cfg(unix)]
 fn preparing_side_turn(phase: &str, hold: bool) {
     let clock = Arc::new(ManualClock::new(NOW));
-    let model = ScriptedModel::new(Box::new(|req, call| {
+    let model = ScriptedModel::new(Box::new(move |req, call| {
         if call == 0 {
             return Ok(vec![
                 ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
@@ -1365,6 +1365,12 @@ fn preparing_side_turn(phase: &str, hold: bool) {
             .collect::<Vec<_>>()
             .join("\n");
         if side && newer {
+            // The side turn that gave way leaves its own message to this one.
+            if hold {
+                let wrote = words.rsplit_once("They wrote:").unwrap().1;
+                let old = wrote.find("old question").unwrap();
+                assert!(old < wrote.find("new question").unwrap());
+            }
             assert!(words.find("new question").unwrap() < words.find("keep this order").unwrap());
         }
         Ok(says(if side && newer {
