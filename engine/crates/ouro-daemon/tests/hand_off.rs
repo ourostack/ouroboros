@@ -982,3 +982,34 @@ fn a_habit_a_job_makes_says_who_asked_for_the_job() {
         "{origin}"
     );
 }
+
+#[test]
+fn a_job_that_ticks_its_steps_goes_on_and_tells_its_result() {
+    let tick = |n: u64| {
+        let input = json!({"action": "step", "id": "trams", "step_number": n, "note": "Done."});
+        Ok(call(&format!("tick-{n}"), "track_promise", input))
+    };
+    let w = world(model(move |_, request| {
+        let answers = request.messages.iter();
+        match answers.filter(|m| m.role == Role::Assistant).count() {
+            0 => tick(1),
+            1 => tick(2),
+            _ => Ok(say("Both are done.")),
+        }
+    }));
+    let steps = ["compare the fares", "tell her", "book it"];
+    let steps = steps.map(|s| json!({"step": s, "done": null}));
+    let ask = json!({
+        "status": "asked", "words": "Which tram is cheaper?", "createdAt": "2026-12-27T16:00:00Z",
+        "origin": {"friendId": "nora", "channel": "teams", "key": "teams:conv-nora"},
+        "steps": steps,
+    });
+    w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
+    let mut job = comparison();
+    job["job"] = json!("Compare them, tell her.\nPromise-Step: trams#1\nPromise-Step: trams#2");
+    w.hand_off(&job);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("Both are done."), "{}", sent[0]);
+}

@@ -1640,6 +1640,11 @@ fn tidy(
         ) {
             continue;
         }
+        // A handed-off job that ticks its last step still has its result to give, and its reminder
+        // quotes the brief that names the step. Cancelling either would lose the result.
+        if crate::heart::hand_off::is_of_one(&task.id) {
+            continue;
+        }
         let keys: Vec<_> = monitors::assigned_steps(task).collect();
         let ended_carry = is_carry(&task.id)
             && task.id.rsplit_once('-').is_some_and(|(id, _)| {
