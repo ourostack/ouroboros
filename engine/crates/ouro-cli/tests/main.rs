@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod proof_channels;
+mod proof_slow_vault;
 mod acp_workspace;
 mod ax_conformance;
 mod backup_cli;
