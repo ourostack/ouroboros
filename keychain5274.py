@@ -61,34 +61,42 @@ def item(where, trust): say("   made the item:", sec("add-generic-password", "-s
 sealed = "const v=require(process.argv[1]+'/dist/repertoire/vault-unlock.js');v.storeVaultUnlockSecret({agentName:'madeup',email:'madeup@example.test',serverUrl:'https://vault.example.test'},'Made-up-1',{store:'sealed-file'});console.log('sealed')"
 say("macOS", subprocess.run(["sw_vers", "-productVersion"], capture_output=True, text=True).stdout.strip())
 
-say("\n## 1. the keychain is open, the item belongs to another app")
+swift("always", KEYS + """for u in CommandLine.arguments[1].utf16 { var c = u; for d in [true, false] { let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: d)!; e.keyboardSetUnicodeString(stringLength: 1, unicodeString: &c); e.post(tap: .cghidEventTap); usleep(30000) } }
+usleep(500000)
+for t in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] { CGEvent(mouseEventSource: nil, mouseType: t, mouseCursorPosition: CGPoint(x: 442, y: 308), mouseButton: .left)!.post(tap: .cghidEventTap); usleep(80000) }""")
+STATUS = """ObjC.import("Security")
+function run(argv) { const k = Ref(), s = Ref(); const o = $.SecKeychainOpen(argv[0], k), g = $.SecKeychainGetStatus(k[0], s); return [o, g, s[0], s[0] & 1 ? "open" : "locked"].join(" ") }"""
+def quiet(name, cmd, show=600):
+    """A question that should open no dialog."""
+    before = dialogs(f"before {name}"); t = time.time()
+    try: r = subprocess.run([*map(str, cmd)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15); code, out = r.returncode, r.stdout + r.stderr
+    except subprocess.TimeoutExpired as e: code, out = "NO ANSWER", str(e.stdout) + str(e.stderr)
+    took = time.time() - t; time.sleep(2); after = dialogs(f"after {name}"); snap(name)
+    say(f"FACT {name}: exit {code} in {took:.2f} s, {'NO new dialog' if after <= before else 'A NEW DIALOG'} | " + re.sub(r"\s+", " ", out)[:show]); return out
+def status(name, where): return quiet(name, ["osascript", "-l", "JavaScript", "-e", STATUS, where])
+META = ["security", "find-generic-password", "-s", SVC, "-a", ACC]
+def acl(name, where): return quiet(name, ["security", "dump-keychain", "-a", where], 1800)
+
+say("\n## A. asking where the item is, and whether that keychain is open, with no dialog")
+fresh(True); item(OTHER, "security")
+quiet("A1-meta-open", META); status("A2-status-open", OTHER)
+sec("lock-keychain", OTHER)
+quiet("A3-meta-locked", META); status("A4-status-locked", OTHER); quiet("A5-list", ["security", "list-keychains"])
+quiet("A6-status-missing-file", ["osascript", "-l", "JavaScript", "-e", STATUS, T / "nothing.keychain-db"])
+
+say("\n## B. the item's access list, before and after it is approved")
 fresh(); item(MAIN, "another app")
-raw("1a-ignored", FIND)
-raw("1b-typed-into-leftover", FIND, steps=[(4, "type", PW)]); clear()
-raw("1c-escape", FIND, steps=[(6, "escape", "")]); clear()
-raw("1d-password", FIND, steps=[(6, "type", PW)]); raw("1d-again", FIND, wait=10)
-fresh(); item(MAIN, "another app"); ouro("1e-ignored")
-fresh(); item(MAIN, "another app"); ouro("1f-deny", steps=[(8, "escape", "")])
-fresh(); item(MAIN, "another app"); ouro("1g-approved-in-the-dialog-left-behind", steps=[(33, "type", PW)])
+one = acl("B1-acl-before", MAIN)
+raw("B2-deny", FIND, steps=[(6, "escape", "")]); two = acl("B3-acl-after-deny", MAIN)
+raw("B4-allow-once", FIND, steps=[(6, "type", PW)]); three = acl("B5-acl-after-allow-once", MAIN)
+raw("B6-always-allow", FIND, steps=[(6, "always", PW)]); four = acl("B7-acl-after-always", MAIN)
+raw("B8-read-after-always", FIND, wait=10)
+say(f"FACT B: the access list changed after Deny: {one != two}, after Allow: {two != three}, after Always Allow: {three != four}")
+sec("lock-keychain", MAIN); clear(); acl("B9-acl-locked", MAIN)
+raw("B10-locked-and-allowed", FIND, steps=[(6, "type", PW)])
 
-say("\n## 2. the item is in another keychain than the default")
-fresh(True); item(OTHER, "security"); sec("lock-keychain", OTHER)
-say("-- default open, the other locked"); ouro("2a-other-locked")
-fresh(True); item(OTHER, "security"); sec("lock-keychain", OTHER)
-ouro("2b-other-locked-cancel", steps=[(8, "escape", "")])
-fresh(True); item(OTHER, "security"); sec("lock-keychain", MAIN)
-say("-- default locked, the other open"); raw("2c-default-locked", FIND); ouro("2d-default-locked", times=2)
-for a, b, n in ((OTHER, "2e", "other locked"), (MAIN, "2f", "default locked")):
-    fresh(True); item(OTHER, "security"); sec("lock-keychain", a)
-    say("   sealed copy:", subprocess.run(["node", "-e", sealed, str(FIX)], capture_output=True, text=True).stdout.strip()); ouro(f"{b}-copy-{n.replace(' ', '-')}", times=2)
-
-say("\n## 3. Cancel while something is being saved")
-SAVE = f'add-generic-password -U -s "{SVC}" -a "{ACC}" -w "x"\n'
-fresh(); sec("lock-keychain", MAIN); raw("3a-escape-once", ["-i"], SAVE, steps=[(6, "escape", "")]); clear()
-raw("3b-escape-four-times", ["-i"], SAVE, steps=[(6, "escape", ""), (3, "escape", ""), (3, "escape", ""), (3, "escape", "")]); clear()
-raw("3c-not-through-i", ["add-generic-password", "-U", "-s", SVC, "-a", ACC, "-w", "x"], steps=[(6, "escape", ""), (3, "escape", "")]); clear()
-raw("3d-read-escape", FIND, steps=[(6, "escape", ""), (3, "escape", "")])
-raw("3e-password", ["-i"], SAVE, steps=[(6, "type", PW)]); 
-fresh(); sec("lock-keychain", MAIN); ouro("3f-save-escape", "save", steps=[(8, "escape", ""), (3, "escape", ""), (3, "escape", "")])
-fresh(); sec("lock-keychain", MAIN); ouro("3g-save-ignored", "save", times=2)
+say("\n## C. Always Allow pressed in a dialog whose read has given up")
+fresh(); item(MAIN, "another app"); one = acl("C1-acl-before", MAIN)
+raw("C2-ignored", FIND, wait=8); later("C3", (1, "always", PW)).wait(); time.sleep(3)
+say(f"FACT C: the access list changed: {one != acl('C3-acl-after', MAIN)}"); clear(); raw("C4-read", FIND, wait=10)
 fresh(); clear(); say("done")

@@ -5,6 +5,7 @@ jobs:
   live:
     runs-on: macos-latest
     timeout-minutes: 45
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -13,7 +14,13 @@ jobs:
         with: { node-version: 22 }
       - working-directory: src
         run: git log -1 --format=%H && npm ci --no-audit --no-fund --loglevel=error && npm run build
-      - run: python3 keychain5274.py
+      - run: |
+          set -o pipefail
+          python3 keychain5274.py | tee "$RUNNER_TEMP/said.txt"
+      - if: always()
+        run: |
+          grep -q '^done$' "$RUNNER_TEMP/said.txt" && echo '## Measured in full' >> "$GITHUB_STEP_SUMMARY" || echo '## Stopped early: do not use these numbers' >> "$GITHUB_STEP_SUMMARY"
+          grep '^FACT' "$RUNNER_TEMP/said.txt" | sed 's/^/- /' >> "$GITHUB_STEP_SUMMARY"
       - if: always()
         uses: actions/upload-artifact@v4
         with: { name: shots, path: "${{ runner.temp }}/shots" }
