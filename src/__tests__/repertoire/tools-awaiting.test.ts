@@ -751,10 +751,17 @@ describe("tools-awaiting", () => {
         write(target, data, options)
         if (target === path.join(agentRoot, "awaiting", ".done", `${name}.md`)) write(active, replacement)
       })
+      const rename = fs.renameSync
+      const interruption = vi.spyOn(fs, "renameSync").mockImplementation((source, target) => {
+        rename(source, target)
+        if (source === active) throw new Error("interrupted while moving the replacement")
+      })
       try {
         expect(parse(cancelAwaitDef.handler({ name }, chat()) as string).canceled).toBe(name)
         expect(readAwaitDefinition(agentRoot, name)?.filed_for_friend_id).toBe("another")
+        expect(awaitFiles.readAwaitDoneDefinition(agentRoot, name)?.status).toBe("canceled")
       } finally {
+        interruption.mockRestore()
         duringArchive.mockRestore()
       }
     })
