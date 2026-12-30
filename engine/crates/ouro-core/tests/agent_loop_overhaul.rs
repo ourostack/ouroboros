@@ -1625,10 +1625,20 @@ fn quiet_binding_fails_collisions_but_leaves_disabled_or_absent_rest_alone() {
 
 #[test]
 fn quiet_binding_keeps_stable_hooks_and_approval_resume() {
-    for guard in ["hook", "approval"] {
+    for (guard, model_name) in [
+        ("hook", "rest"),
+        ("hook", QUIET_MODEL_TOOL),
+        ("approval", "rest"),
+        ("approval", QUIET_MODEL_TOOL),
+    ] {
+        let after = if guard == "hook" {
+            "the quiet choice was blocked"
+        } else {
+            "resumed after approved quiet"
+        };
         let mut rig = Rig::new(Scripted::new(vec![
-            calls(&[("quiet", QUIET_MODEL_TOOL, json!({"reason":"listening"}))]),
-            say("the quiet choice was blocked"),
+            calls(&[("quiet", model_name, json!({"reason":"listening"}))]),
+            say(after),
         ]));
         if guard == "hook" {
             rig.hooks = Hooks::from_json(
@@ -1675,11 +1685,21 @@ fn quiet_binding_keeps_stable_hooks_and_approval_resume() {
                 resume_turn_observed(&deps, &config, &mut history, &yes, TurnObserver::default())
                     .unwrap();
             assert!(
-                matches!(out, TurnOutcome::Completed { text, .. } if text == ouro_core::SILENT_REPLY)
+                matches!(&out, TurnOutcome::Completed { text, .. } if text == after),
+                "{out:?}"
             );
             assert_eq!(*tools.ran.lock().unwrap(), ["rest"]);
             assert!(rig.tools.approved("quiet"));
-            assert_eq!(rig.model.requests().len(), 1);
+            assert_eq!(answer(&history, "quiet"), ("rested".into(), false));
+            let requests = rig.model.requests();
+            assert_eq!(requests.len(), 2);
+            assert!(
+                requests[1]
+                    .messages
+                    .iter()
+                    .flat_map(Message::tool_uses)
+                    .any(|(_, name, _)| name == QUIET_MODEL_TOOL)
+            );
         }
     }
 }
