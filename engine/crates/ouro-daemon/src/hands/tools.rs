@@ -2212,6 +2212,7 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .lasting()
             .in_chat(),
             ToolDescriptor::new(
                 "resolve_friction",
