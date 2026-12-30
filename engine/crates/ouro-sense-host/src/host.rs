@@ -5253,7 +5253,10 @@ impl Host {
     pub(super) fn heading(&self, p: &InboundParams, joined: bool) -> Option<String> {
         let edited = p.transport_meta["edited"] == true;
         let answers = reply_target(p).map(|id| {
-            let quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
+            // A sense quotes a refused message too, and its words would get this turn refused.
+            let quote = (!self.refused_here(p, &id))
+                .then(|| sense_quote(p).or_else(|| self.recall_quote(p, &id)))
+                .flatten();
             if let Some(newest) = self.newest_in_thread(p, &id) {
                 let first = match quote {
                     Some(q) => self.quoted_in_thread(p, &q, &id),
@@ -5297,6 +5300,18 @@ impl Host {
         Some(format!("{open}, reply_to: {}]", to.arguments()))
     }
 
+    /// Whether the model refused a turn on message `id` of the chat `p` came in.
+    fn refused_here(&self, p: &InboundParams, id: &str) -> bool {
+        let refused = "SELECT 'true' FROM inbound_journal i JOIN control_flags f \
+             ON f.name = 'turn-refused:' || i.idempotency_key AND f.value = 1 \
+             WHERE i.transport = ?1 AND json_extract(i.payload, '$.params.conversation_id') = ?2 \
+             AND (json_extract(i.payload, '$.params.transport_meta.message_guid') = ?3 \
+             OR CAST(json_extract(i.payload, '$.params.transport_meta.message_id') AS TEXT) = ?3) \
+             LIMIT 1";
+        let bind = [&*p.transport, &*p.conversation_id, id];
+        self.recall_payload(refused, &bind).is_some()
+    }
+
     /// Finds a replied-to message among what this host handled in the same conversation:
     /// first the agent's own sends (by the ids on their receipt), then inbound messages.
     fn recall_quote(&self, p: &InboundParams, id: &str) -> Option<Quote> {
@@ -5330,6 +5345,8 @@ impl Host {
              AND (json_extract(payload, '$.params.transport_meta.message_guid') = ?3 \
              OR CAST(json_extract(payload, '$.params.transport_meta.message_id') AS TEXT) = ?3) \
              AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM control_flags f \
+             WHERE f.name = 'turn-refused:' || idempotency_key AND f.value = 1) \
              ORDER BY seq DESC LIMIT 1";
         let payload = self.recall_payload(heard, &bind)?;
         let inbound: InboundParams = serde_json::from_value(payload.get("params")?.clone()).ok()?;
@@ -5373,7 +5390,9 @@ impl Host {
              AND json_extract(payload, '$.params.conversation_id') = ?2 \
              AND trim(json_extract(payload, '$.params.thread_id')) = ?3 \
              AND json_extract(payload, '$.params.transport_meta.reaction') IS NULL \
-             AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NULL), \
+             AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NULL \
+             AND NOT EXISTS (SELECT 1 FROM control_flags f \
+             WHERE f.name = 'turn-refused:' || idempotency_key AND f.value = 1)), \
              sent(id, main, answers, at, nth, payload) AS MATERIALIZED ( \
              SELECT CAST(part.value AS TEXT), json_extract(j.receipt, '$.external_message_id'), \
              json_extract(p.payload, '$.in_reply_to'), j.attempted_at_ms, j.rowid, p.payload \

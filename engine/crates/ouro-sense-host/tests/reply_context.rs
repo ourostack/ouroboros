@@ -181,6 +181,40 @@ fn a_reply_to_the_agents_message_quotes_it() {
     chat.client.shutdown();
 }
 
+/// The model refused that message, and its words would get this turn refused too.
+#[test]
+fn a_reply_to_a_message_the_model_refused_names_it_without_its_words() {
+    let chat = Chat::open("ok");
+    chat.say(DM, "dana-ext", "in-1", "SECRET", json!({}));
+    let key = "imessage:imessage:in-1";
+    (chat.rig.store)
+        .refuse_turn(key, "safety", None, &[], &Default::default(), 1)
+        .unwrap();
+    chat.reply(DM, "dana-ext", "in-2", "well?", "in-1");
+    assert_eq!(chat.last(), "[replying to message in-1]\nwell?");
+    // A sense that quotes it itself.
+    let quoting = json!({"reply_to": {"message_id": "in-1", "text": "SECRET"}});
+    chat.say(DM, "dana-ext", "in-3", "hello?", quoting);
+    assert_eq!(chat.last(), "[replying to message in-1]\nhello?");
+    // And as the newest message of the thread they answer in.
+    chat.write("dana-ext", "t-1", -9, "plans", None);
+    chat.write("dana-ext", "t-2", -8, "SECRET too", Some("t-1"));
+    (chat.rig.store)
+        .refuse_turn(
+            "imessage:imessage:t-2",
+            "safety",
+            None,
+            &[],
+            &Default::default(),
+            1,
+        )
+        .unwrap();
+    chat.write("dana-ext", "t-3", -7, "so?", Some("t-1"));
+    assert!(!chat.last().contains("SECRET"), "{}", chat.last());
+    assert!(chat.last().contains("plans"), "{}", chat.last());
+    chat.client.shutdown();
+}
+
 #[test]
 fn a_reply_to_their_own_message_says_so() {
     let chat = Chat::open("ok");
