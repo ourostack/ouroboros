@@ -12,7 +12,7 @@
 
 use super::calls::is_abroad;
 use super::{Copies, MINUTE, NOTE_WINDOW, NoReceipt, Note, lock, same_chat};
-use crate::hands::outbound_record::sent_text;
+use crate::hands::outbound_record::{is_unconfirmed, sent_text};
 use crate::hands::tools::{in_chat, sent_whole, text_only};
 use crate::proprioception::{now_board::sender_of, receipts::RAN_MARK};
 use ouro_arc::{SideEffectRecord, SideEffectStatus, TurnStatus};
@@ -27,6 +27,8 @@ const PLANNED: &str = "planned";
 const TRYING: &str = "trying";
 /// It has a receipt.
 const SENT: &str = "sent";
+/// It left, and its service hasn't said it arrived.
+const UNCONFIRMED: &str = "unconfirmed";
 /// It certainly never left.
 const NOT_SENT: &str = "not_sent";
 /// It may have left; nothing says so.
@@ -67,6 +69,9 @@ fn went(row: &SideEffectRecord) -> &'static str {
     match row.status {
         // The other machine gave it to a turn to say, which is no proof it was said.
         SideEffectStatus::Receipt if row.receipt.as_ref().is_some_and(only_handed) => UNKNOWN,
+        SideEffectStatus::Receipt if row.receipt.as_ref().is_some_and(is_unconfirmed) => {
+            UNCONFIRMED
+        }
         SideEffectStatus::Attempted => TRYING,
         SideEffectStatus::Receipt => SENT,
         SideEffectStatus::Cleared => NOT_SENT,
@@ -181,8 +186,14 @@ impl Copies {
             Err(_) => Value::Null,
         };
         if let Some(send) = lock(&self.state).sending.get_mut(key) {
-            let sent = !receipt.is_null() && !only_handed(&receipt);
-            send.state = if sent { SENT } else { UNKNOWN }.into();
+            send.state = if receipt.is_null() || only_handed(&receipt) {
+                UNKNOWN
+            } else if receipt["confirmed"] == false {
+                UNCONFIRMED
+            } else {
+                SENT
+            }
+            .into();
             send.left_files(&receipt["message_id"]);
         }
         self.kick();
@@ -306,6 +317,10 @@ impl Copies {
             }
             let name = &peer.note.name;
             let alive = peer.alive(now);
+            // This turn has the work of a run there that stood still, so nothing is left to it.
+            let taken = (sessions.iter()).any(|at| state.took_over(at, &peer.note.machine));
+            let on_it = alive && !taken;
+            let quiet = if alive { "stood still" } else { "went quiet" };
             let heard = ago(now, peer.moved_ms);
             out.push(if alive {
                 format!("Sent from this chat by your copy on {name} (heard {heard}):")
@@ -316,8 +331,11 @@ impl Copies {
                 )
             });
             for s in sends {
-                let how = match (s.state.as_str(), alive) {
+                let how = match (s.state.as_str(), on_it) {
                     (SENT, _) => "sent, with a receipt".to_string(),
+                    (UNCONFIRMED, _) => "sent, but its service hasn't said it arrived. Don't send \
+                                         it again"
+                        .to_string(),
                     (NOT_SENT, _) => "never left".to_string(),
                     (UNKNOWN, true) => format!(
                         "may have arrived: {name} can't tell. Look in that chat before you send \
@@ -325,7 +343,7 @@ impl Copies {
                     ),
                     (_, true) => format!("going out on {name} now; leave it to that copy"),
                     (_, false) => format!(
-                        "may have arrived: {name} went quiet before it said how this went. Look \
+                        "may have arrived: {name} {quiet} before it said how this went. Look \
                          in that chat before you send it again. Where you can't look, say so in \
                          what you send, like \"in case this didn't reach you\""
                     ),
@@ -343,9 +361,12 @@ impl Copies {
 
     /// The sends another copy made to `sense` conversation `to` lately that had these words
     /// (`said`), or may have arrived: their keys, and what to tell the agent before it sends
-    /// there too. `None` when there are none.
+    /// there too, from a turn in `session`. A `guest` isn't told the machine's name. `None` when
+    /// there are none.
     pub(crate) fn sent_elsewhere(
         &self,
+        session: &str,
+        guest: bool,
         sense: &str,
         to: &str,
         said: &str,
@@ -362,50 +383,59 @@ impl Copies {
                         && same_chat(&s.to) == same_chat(to)
                         && now.saturating_sub(s.at_ms) < NOTE_WINDOW
                         && (s.open()
-                            || s.state == SENT
+                            || matches!(s.state.as_str(), SENT | UNCONFIRMED)
                                 && s.said.as_ref().is_none_or(|there| *there == said))
                 })
                 .collect();
             keys.extend(there.iter().map(|s| s.key.clone()));
-            let name = &peer.note.name;
+            let who = if guest {
+                "another copy of you".to_string()
+            } else {
+                format!("your copy on {}", peer.note.name)
+            };
             let alive = peer.alive(now);
-            // When those in one of `states` went, if any did.
-            let when = |states: &[&str]| {
-                let mut at = there.iter().filter(|s| states.contains(&s.state.as_str()));
+            let quiet = if alive { "stood still" } else { "went quiet" };
+            // This turn has the work of a run there that stood still, so nothing is left to it.
+            let taken = state.took_over(session, &peer.note.machine);
+            let on_it = |s: &Sent| alive && !(taken && same_chat(&s.from) == same_chat(session));
+            let going = |s: &Sent| matches!(s.state.as_str(), PLANNED | TRYING);
+            // When those that are `so` went, if any did.
+            let when = |so: &dyn Fn(&Sent) -> bool| {
+                let mut at = there.iter().filter(|s| so(s));
                 let last = ago(now, at.next_back()?.at_ms);
                 Some(match at.count() {
                     0 => last,
                     before => format!("{} times, the last {last}", before + 1),
                 })
             };
-            if let Some(when) = when(&[SENT]) {
+            if let Some(when) = when(&|s| s.state == SENT) {
                 told.push(format!(
-                    "your copy on {name} already sent this to this chat {when}, and it arrived."
+                    "{who} already sent this to this chat {when}, and it arrived."
                 ));
             }
-            let unsure: &[&str] = if alive {
-                &[UNKNOWN]
-            } else {
-                &[PLANNED, TRYING, UNKNOWN]
-            };
-            if let Some(when) = when(unsure) {
-                look = true;
-                told.push(if alive {
-                    format!(
-                        "your copy on {name} may already have sent to this chat {when}, and can't \
-                         tell."
-                    )
-                } else {
-                    format!(
-                        "your copy on {name} may already have sent to this chat {when}; it went \
-                         quiet before it said how that went."
-                    )
-                });
+            if let Some(when) = when(&|s| s.state == UNCONFIRMED) {
+                told.push(format!(
+                    "{who} already sent this to this chat {when}; it left, but its service hasn't \
+                     said it arrived."
+                ));
             }
-            if alive && when(&[PLANNED, TRYING]).is_some() {
+            if let Some(when) = when(&|s| s.state == UNKNOWN && on_it(s)) {
+                look = true;
+                told.push(format!(
+                    "{who} may already have sent to this chat {when}, and can't tell."
+                ));
+            }
+            if let Some(when) = when(&|s| s.open() && !on_it(s)) {
+                look = true;
+                told.push(format!(
+                    "{who} may already have sent to this chat {when}; it {quiet} before it said \
+                     how that went."
+                ));
+            }
+            if when(&|s| going(s) && on_it(s)).is_some() {
                 wait = true;
                 told.push(format!(
-                    "your copy on {name} is sending to this chat now; leave it to that copy."
+                    "{who} is sending to this chat now; leave it to that copy."
                 ));
             }
         }

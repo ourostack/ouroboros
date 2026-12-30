@@ -179,6 +179,31 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
 
 const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
 
+/// Refuses the send `key` when a warning came while the other copies were told of it, such as
+/// that the copy whose run this turn took over is back. The turn looks for one only before a
+/// call starts, and telling them can take as long as a fetch and a push. Unless they were told
+/// of it before (`again`), they then hear no more of it. As in the turn, an approved call isn't
+/// held.
+fn still_stands(
+    copies: &Copies,
+    ctx: &ToolContext,
+    key: &str,
+    again: bool,
+    cancel: &CancelToken,
+) -> Result<(), String> {
+    if ctx.approved || !cancel.holds_changes() {
+        return Ok(());
+    }
+    if !again {
+        copies.after_send(key, true);
+    }
+    Err(
+        "not sent: a warning came before this went out. Read it, and if this still stands, make \
+         the same call again."
+            .into(),
+    )
+}
+
 /// What `send_message` says of a message the turn running in that chat was given to say.
 fn handed_over(sense: &str, conversation_id: &str, note: &str) -> String {
     json!({
@@ -1249,14 +1274,16 @@ impl DaemonTools {
     fn not_sent_by_a_copy(
         &self,
         copies: &Copies,
-        session: &str,
+        ctx: &ToolContext,
         to: &Destination<'_>,
         text: &str,
         said: &str,
         this: &str,
         left: impl FnOnce() -> Result<bool, String>,
     ) -> Result<(), String> {
-        let Some((keys, note)) = copies.sent_elsewhere(to.sense, to.conversation_id, said) else {
+        let (session, guest) = (&ctx.session_id, ctx.trust.is_guest());
+        let (sense, chat) = (to.sense, to.conversation_id);
+        let Some((keys, note)) = copies.sent_elsewhere(session, guest, sense, chat, said) else {
             return Ok(());
         };
         if keys.iter().any(|key| key == this) && left()? {
@@ -1345,11 +1372,12 @@ impl DaemonTools {
             }
             if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
                 if let Some(copies) = told {
-                    if !copies.announced(&idempotency_key) {
+                    let again = copies.announced(&idempotency_key);
+                    if !again {
                         // A copy whose turn this one took over may have left this same call.
                         let (session, key) = (&ctx.session_id, &idempotency_key);
                         let left = || copies.was_left(session, key, &input, cancel);
-                        self.not_sent_by_a_copy(copies, session, &to, text, &said, key, left)?;
+                        self.not_sent_by_a_copy(copies, ctx, &to, text, &said, key, left)?;
                     }
                     let from = &ctx.session_id;
                     // It logs why it couldn't, and the send goes anyway.
@@ -1361,6 +1389,7 @@ impl DaemonTools {
                         text,
                         &said,
                     );
+                    still_stands(copies, ctx, &idempotency_key, again, cancel)?;
                 }
                 let sent = copies.send_through_another(
                     For::SendMessage,
@@ -1432,13 +1461,12 @@ impl DaemonTools {
         }
         let copies = told;
         if let Some(copies) = copies.filter(|_| !tried) {
-            let (session, key) = (&ctx.session_id, &idempotency_key);
-            self.not_sent_by_a_copy(copies, session, &to, text, &said, key, || Ok(false))?;
+            let key = &idempotency_key;
+            self.not_sent_by_a_copy(copies, ctx, &to, text, &said, key, || Ok(false))?;
         }
         {
             let content = sent_content(&to, text);
             let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-            told.remove(&(ctx.session_id.clone(), format!("copy\0{content}\0{said}")));
             told.remove(&(ctx.session_id.clone(), content));
         }
         // One voice per chat: a message from any other session goes out through the turn running
@@ -1452,10 +1480,18 @@ impl DaemonTools {
                 return Err(why);
             }
         }
+        let again = copies.is_some_and(|copies| copies.announced(&idempotency_key));
         let unannounced = copies.and_then(|copies| {
             let from = &ctx.session_id;
             (copies.before_send(&idempotency_key, sense, conversation_id, from, text, &said)).err()
         });
+        if let Some(copies) = copies {
+            still_stands(copies, ctx, &idempotency_key, again, cancel)?;
+            // Only now, so a warning doesn't have the same send pointed out twice.
+            let pointed_out = format!("copy\0{}\0{said}", sent_content(&to, text));
+            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+            told.remove(&(ctx.session_id.clone(), pointed_out));
+        }
         if attachments.is_empty() {
             let handed = Handed {
                 from: &ctx.session_id,

@@ -867,6 +867,16 @@ mod promises {
 
     /// [`send_from`], with the whole of what `send_message` is given.
     fn send_input(c: &Copy, session: &str, input: &Value) -> Result<Value, String> {
+        send_in_turn(c, session, input, &CancelToken::new())
+    }
+
+    /// [`send_input`], in the turn that `cancel` stops and steers.
+    fn send_in_turn(
+        c: &Copy,
+        session: &str,
+        input: &Value,
+        cancel: &CancelToken,
+    ) -> Result<Value, String> {
         use std::sync::atomic::AtomicUsize;
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         let mut req = TurnRequest::new(session, &format!("/tool send_message {input}"));
@@ -874,7 +884,7 @@ mod promises {
         req.friend_id = Some("asker".into());
         req.inbound_key = Some(format!("send-{}", CALLS.fetch_add(1, SeqCst)));
         c.daemon
-            .run_turn_arc(&req, Arc::new(SyntheticModel))
+            .run_turn_unjournaled_arc(&req, Arc::new(SyntheticModel), cancel.clone())
             .unwrap();
         let session = c.daemon.canonical_session(session);
         let history = c.store.session_history_blob(&session).unwrap().unwrap();
@@ -1301,6 +1311,94 @@ mod promises {
         assert!(said.contains("2 times, the last"), "{said}");
         assert!(heard.0.lock().unwrap().is_empty());
         send(&b, "Bring a coat").unwrap();
+        assert_eq!(*heard.0.lock().unwrap(), ["guest-01"]);
+    }
+
+    /// A sense whose service takes each message and doesn't say it arrived.
+    struct Unconfirmed;
+
+    impl SenseHandler for Unconfirmed {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            Ok(DeliveryReceipt {
+                external_message_id: "taken-1".into(),
+                delivered_at: ouro_sense_sdk::DELIVERY_UNCONFIRMED,
+                other_message_ids: vec![],
+            })
+        }
+    }
+
+    #[test]
+    fn a_message_its_service_has_not_confirmed_is_not_told_as_arrived() {
+        for through_another in [false, true] {
+            let w = World::new();
+            w.bundle("air");
+            let (a, b, c) = (w.start("mini"), w.start("studio"), w.start("air"));
+            let sender = if through_another { &b } else { &a };
+            let _taken = w.connect(sender, Capabilities::default(), Arc::new(Unconfirmed));
+            let _guests = w.connect(&c, Capabilities::default(), Arc::new(Heard::default()));
+            w.pass(MINUTE, &[&a, &b, &c]);
+            let send = |c: &Copy| send_from(c, "imessage:requester", "guest-01", "Shuttle at four");
+            std::thread::scope(|s| {
+                let sent = s.spawn(|| send(&a));
+                let until = std::time::Instant::now() + Duration::from_secs(60);
+                while !sent.is_finished() {
+                    assert!(std::time::Instant::now() < until, "it still waits");
+                    if through_another {
+                        w.clock.advance(SECOND);
+                        b.copies.make_calls();
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                assert_eq!(sent.join().unwrap().unwrap()["confirmed"], false);
+            });
+            exchange(&w, &a, &c);
+            let shown = context(&c, "imessage:requester", "asker", Trust::Family, false);
+            let how = "teams guest-01: sent, but its service hasn't said it arrived";
+            assert!(shown.contains(how), "{through_another}: {shown}");
+            let said = send(&c).unwrap_err();
+            assert!(said.contains("already sent this"), "{said}");
+            assert!(said.contains("hasn't said it arrived"), "{said}");
+            assert!(!said.contains("and it arrived"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_warning_that_comes_while_the_copies_are_told_holds_the_send() {
+        let (w, a, b, heard, _senses) = guests();
+        let (reached, go) = (w.dir.path().join("reached"), w.dir.path().join("go"));
+        let sh = |path: &Path| path.to_str().unwrap().replace('\\', "/");
+        let hook = refusing(&w, "copies");
+        let script = format!(
+            "#!/bin/sh\ntouch '{}'\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done\n",
+            sh(&reached),
+            sh(&go)
+        );
+        std::fs::write(&hook, script).unwrap();
+        let input =
+            json!({"sense": "teams", "conversation_id": "guest-01", "text": "Shuttle at four"});
+        let cancel = CancelToken::new();
+        let said = std::thread::scope(|s| {
+            let send = s.spawn(|| send_in_turn(&a, "imessage:requester", &input, &cancel));
+            let until = std::time::Instant::now() + Duration::from_secs(60);
+            while !reached.exists() {
+                assert!(std::time::Instant::now() < until, "nobody was told");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(cancel.steer_warning("The first copy is back.", "back"));
+            std::fs::write(&go, "").unwrap();
+            send.join().unwrap()
+        });
+        let said = said.unwrap_err();
+        assert!(
+            said.contains("a warning came before this went out"),
+            "{said}"
+        );
+        assert!(heard.0.lock().unwrap().is_empty());
+        // It never left, so the other copy isn't told it may have.
+        exchange(&w, &a, &b);
+        let shown = context(&b, "imessage:requester", "asker", Trust::Family, false);
+        assert!(!shown.contains("Sent from this chat"), "{shown}");
+        send_in_turn(&a, "imessage:requester", &input, &CancelToken::new()).unwrap();
         assert_eq!(*heard.0.lock().unwrap(), ["guest-01"]);
     }
 
