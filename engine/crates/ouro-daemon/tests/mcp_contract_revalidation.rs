@@ -1355,6 +1355,11 @@ fn http_refresh_failure_requires_approval_and_never_runs_the_stale_tool() {
     );
     let refused = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
     assert!(refused.is_error, "{}", refused.content);
+    assert!(
+        refused
+            .content
+            .contains("Check that the MCP server is available")
+    );
     assert_eq!(server.executed(), ["ping"]);
 }
 

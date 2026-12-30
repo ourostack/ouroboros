@@ -3184,7 +3184,7 @@ impl McpClientTools {
         };
         if let Err(error) = self.refresh_tool_list(route.server_idx) {
             return self.failure(&format!(
-                "`{}` did not run because Ouro could not confirm the MCP tool's current approval requirements: {error}. Call it again to ask for approval.",
+                "`{}` did not run because Ouro could not confirm the MCP tool's current approval requirements: {error}. Check that the MCP server is available, then retry; Ouro will refresh its tool list before dispatching.",
                 call.name
             ));
         }
@@ -3381,7 +3381,7 @@ impl McpClientTools {
     ) -> ToolOutcome {
         if let Err(error) = self.refresh_tool_list(idx) {
             return self.failure(&format!(
-                "`{call}` did not run after its MCP session expired, because Ouro could not confirm its current approval requirements: {error}. Call it again to ask for approval."
+                "`{call}` did not run after its MCP session expired, because Ouro could not confirm its current approval requirements: {error}. Check that the MCP server is available, then retry; Ouro will refresh its tool list before dispatching."
             ));
         }
         let listed = {
