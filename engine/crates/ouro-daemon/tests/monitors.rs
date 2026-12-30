@@ -141,16 +141,17 @@ impl World {
     /// Starts `command` as a monitor and returns its id, or `None` on Windows, whose jobs run in
     /// `cmd`: these commands are written for `sh`.
     fn monitor(&self, command: &str, extra: Value) -> Option<String> {
-        if cfg!(windows) {
-            return None;
-        }
+        (!cfg!(windows)).then(|| self.watch(command, extra))
+    }
+
+    fn watch(&self, command: &str, extra: Value) -> String {
         let mut input = json!({"command": command});
         for (k, v) in extra.as_object().unwrap() {
             input[k] = v.clone();
         }
         let (body, is_error) = self.call("shell", input);
         assert!(!is_error, "{body}");
-        Some(body["watch_id"].as_str().unwrap().to_string())
+        body["watch_id"].as_str().unwrap().to_string()
     }
 
     fn record(&self, id: &str) -> JobMonitor {
@@ -3137,7 +3138,6 @@ fn finishes_a_kill(restarted: bool) {
 }
 
 /// The processes the command wrote to `pids` as it started, and how many of them still run.
-#[cfg(unix)]
 fn copies(w: &World) -> (usize, usize) {
     let pids = std::fs::read_to_string(w.root.join("pids")).unwrap_or_default();
     let pids: Vec<u32> = pids.lines().map(|pid| pid.parse().unwrap()).collect();
@@ -3191,6 +3191,176 @@ fn a_watch_that_lost_only_a_shell_runs_one_copy_and_hears_it() {
         w.scheduler.tick();
         assert!(wait_for(|| copies(&w) == (2, 0)));
     }
+}
+
+/// Writes the script the Windows cases below watch, and returns the command that runs it. It notes
+/// its own process in `pids` and the `cmd` that runs it in `shell`.
+#[cfg(windows)]
+fn windows_command(w: &World) -> &'static str {
+    std::fs::write(
+        w.root.join("copy.ps1"),
+        "$me = Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\"\r\n\
+         Set-Content -Encoding ascii shell $me.ParentProcessId\r\n\
+         Add-Content -Encoding ascii pids $PID\r\n\
+         [Console]::Out.WriteLine('started')\r\n\
+         while (-not (Test-Path go)) { Start-Sleep -Milliseconds 100 }\r\n\
+         [Console]::Out.WriteLine('NEWS')\r\n\
+         Start-Sleep -Seconds 120\r\n",
+    )
+    .unwrap();
+    "powershell -NoProfile -ExecutionPolicy Bypass -File copy.ps1 & rem"
+}
+
+/// Ends process `pid` and nothing it started.
+#[cfg(windows)]
+fn end_one(pid: u32) {
+    let ended = std::process::Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .status();
+    assert!(ended.unwrap().success());
+}
+
+/// The watch's command runs again, once, and what it says wakes the agent.
+#[cfg(windows)]
+fn is_heard_from_one_new_copy(w: &World, id: &str, old: &str, case: &str) {
+    assert!(w.scheduler.tick().monitors_fired.is_empty(), "{case}");
+    assert_ne!(w.record(id).job_id, old, "{case}");
+    w.wait_output(id, "started");
+    assert_eq!(copies(w), (2, 1), "{case}");
+    w.touch("go");
+    w.wait_output(id, "NEWS");
+    w.clock.advance(1_000);
+    assert_eq!(w.scheduler.tick().tasks_ran, [id], "{case}");
+    let told = w.model.all().pop().unwrap();
+    assert!(told.contains("Matched lines:\nNEWS\n"), "{told}");
+    w.call("cancel_scheduled_task", json!({"id": id}));
+    w.scheduler.tick();
+    assert!(wait_for(|| copies(w) == (2, 0)), "{case}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_windows_watch_that_lost_only_a_shell_runs_one_copy_and_hears_it() {
+    for case in ["the job's shell", "the command's shell"] {
+        let w = world();
+        let id = w.watch(
+            windows_command(&w),
+            json!({"wake_on": "line", "match": "^NEWS", "max_wakes": 3}),
+        );
+        w.wait_output(&id, "started");
+        let old = w.job(&id);
+        assert_eq!(copies(&w), (1, 1), "{case}");
+        let shell = std::fs::read_to_string(w.root.join("shell")).unwrap();
+        let shell = shell.trim().parse().unwrap();
+        assert_ne!(shell, old.pid);
+        end_one(if case == "the job's shell" {
+            old.pid
+        } else {
+            shell
+        });
+        assert!(wait_for(|| w.job(&id).status != JobStatus::Running));
+        assert!(wait_for(|| copies(&w) == (1, 0)), "{case}");
+        is_heard_from_one_new_copy(&w, &id, &old.job_id, case);
+    }
+}
+
+/// No daemon ran as the shell went, so only the job's name can say what is left of it.
+#[cfg(windows)]
+#[test]
+fn a_windows_shell_lost_while_no_daemon_ran_never_makes_two_copies() {
+    const CHILD: &str = "OURO_TEST_START_WATCH";
+    let dir = tempfile::tempdir().unwrap();
+    if std::env::var_os(CHILD).is_some() {
+        let w = open_world(dir, make_bundle(&std::env::current_dir().unwrap()));
+        let id = w.watch(
+            windows_command(&w),
+            json!({"wake_on": "line", "match": "^NEWS", "max_wakes": 3}),
+        );
+        w.wait_output(&id, "started");
+        std::process::exit(0);
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(CHILD, "1")
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let root = dir.path().join("watcher.ouro");
+    let w = open_world(dir, root);
+    let id = w.arc().list(KIND_JOB_MONITORS).unwrap().remove(0).id;
+    let old = w.job(&id);
+    assert_eq!((old.status, copies(&w)), (JobStatus::Running, (1, 1)));
+    end_one(old.pid);
+    assert!(wait_for(|| !ouro_sandbox::is_alive(old.pid)));
+    assert_eq!(copies(&w), (1, 1));
+    is_heard_from_one_new_copy(&w, &id, &old.job_id, "down");
+}
+
+/// A job from before jobs had a name on Windows: what it left may be another program's.
+#[cfg(windows)]
+#[test]
+fn what_a_nameless_windows_job_may_have_left_is_named_and_no_copy_starts_beside_it() {
+    let w = world();
+    let id = w.watch(
+        "echo started& ping -n 120 127.0.0.1",
+        json!({"wake_on": "exit"}),
+    );
+    w.wait_output(&id, "started");
+    lose_job(&w, &id);
+    let folder = w.root.join("state/jobs/job-old");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("exit"), "").unwrap();
+    let log = folder.join("out.log");
+    std::fs::write(&log, "").unwrap();
+    windows_command(&w);
+    let mut first = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "start /b powershell -NoProfile -ExecutionPolicy Bypass -File copy.ps1",
+        ])
+        .current_dir(&w.root)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let created = ouro_sandbox::created_at(first.id()).unwrap();
+    first.wait().unwrap();
+    assert!(wait_for(|| copies(&w) == (1, 1)));
+    w.arc()
+        .register_job(&ouro_arc::NewJob {
+            job_id: "job-old".into(),
+            pid: first.id(),
+            pgid: None,
+            start_time_ns: created,
+            command: "test".into(),
+            sandbox_profile: "none".into(),
+            log_path: log.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let saved = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    let mut body = saved.body;
+    body["job_id"] = json!("job-old");
+    w.arc()
+        .cas_update(KIND_JOB_MONITORS, &id, saved.generation, &body)
+        .unwrap();
+    drop(first);
+
+    assert!(w.scheduler.tick().monitors_fired.is_empty());
+    let watch = w.record(&id);
+    assert_eq!((watch.job_id.as_str(), watch.failed_starts), ("job-old", 1));
+    let pids = std::fs::read_to_string(w.root.join("pids")).unwrap();
+    let jobs = w.daemon.job_manager().unwrap();
+    let told = jobs.stop("job-old").unwrap_err().to_string();
+    assert!(told.contains(&format!("process {}", pids.trim())), "{told}");
+    assert_eq!(copies(&w), (1, 1));
+
+    end_one(pids.trim().parse().unwrap());
+    assert!(wait_for(|| copies(&w) == (1, 0)));
+    w.clock.advance(START_AGAIN_MS);
+    assert!(w.scheduler.tick().monitors_fired.is_empty());
+    assert_ne!(w.record(&id).job_id, "job-old");
+    w.call("cancel_scheduled_task", json!({"id": id}));
+    w.scheduler.tick();
 }
 
 /// A pause can come before the scan that starts the command again.

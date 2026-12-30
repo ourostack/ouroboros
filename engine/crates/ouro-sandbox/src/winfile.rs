@@ -226,7 +226,7 @@ impl WindowsProcessIdentity {
     }
 }
 
-fn creation_stamp(pid: u32) -> Option<u64> {
+pub(crate) fn creation_stamp(pid: u32) -> Option<u64> {
     // SAFETY: OpenProcess takes plain values and returns either null or a handle this function
     // owns and closes below.
     #[allow(unsafe_code)]

@@ -1,0 +1,1 @@
+- On Windows, a watch whose command lost only its `cmd` shell no longer leaves the old command running unheard beside a new one. Ouro ends what the shell left, starts the command again once and hears it, also when Ouro itself was down as the shell went. A background job's exit code is now kept across a restart of Ouro there too, and stopping a job names anything that still runs.

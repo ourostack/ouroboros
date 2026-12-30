@@ -7,9 +7,10 @@ use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
 use ouro_core::{OsRng, random_hex};
 use ouro_sandbox::{
     BackendKind, CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox,
-    SandboxError, SandboxSpec, booted_at, ended_by_signal, holds_open, inspect_process, kill_tree,
-    members, open_plain,
+    SandboxError, SandboxSpec, booted_at, ended_by_signal, holds_open, kill_tree, open_plain,
 };
+#[cfg(not(windows))]
+use ouro_sandbox::{inspect_process, members};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -54,7 +55,7 @@ pub(crate) fn mode(profile: &str) -> String {
 type Look = std::io::Result<Option<ProcInfo>>;
 
 /// The jobs a thread of this process waits on. That thread records how each ends, so a look that
-/// comes just after the end must not call it dead first (Windows keeps no exit file to go by).
+/// comes just after the end must not call it dead first.
 static WAITED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 fn waited() -> MutexGuard<'static, Option<HashSet<String>>> {
@@ -75,21 +76,72 @@ const END_WAIT: Duration = Duration::from_secs(1);
 
 /// Whether an exit code is one a shell gives for a command that a signal ended, which then can leave
 /// what it started just as the shell can.
+///
+/// Windows has no such codes. These are what `taskkill`, `Stop-Process`, Ctrl-C and a shutdown leave,
+/// and a command can give the first itself, so what it left running has to say the rest.
 fn signalled(code: i32) -> bool {
+    if cfg!(windows) {
+        const CTRL_C: i32 = 0xC000_013A_u32.cast_signed();
+        const SHUTDOWN: i32 = 0x4001_0004;
+        return matches!(code, 1 | -1 | CTRL_C | SHUTDOWN);
+    }
     (129..=192).contains(&code)
+}
+
+/// The name a job's container has, and on Windows its job object.
+fn object_name(id: &str) -> String {
+    format!("ouro-{id}")
+}
+
+/// Windows tells a process from a later one with its id by when it was created. Only jobs ask for
+/// that: other records of a process were saved without it.
+#[cfg(windows)]
+fn inspect_process(pid: u32) -> Look {
+    let found = ouro_sandbox::inspect_process(pid)?;
+    Ok(found.map(|info| ProcInfo {
+        start_token: ouro_sandbox::created_at(pid).unwrap_or(0),
+        ..info
+    }))
+}
+
+/// What still runs of job `id`, whose first process was `first`, and whether that is surely the
+/// job's.
+#[cfg(not(windows))]
+fn left_of(_: &str, first: u32, _: u64) -> std::io::Result<(Vec<u32>, bool)> {
+    Ok((members(first)?, false))
+}
+
+#[cfg(windows)]
+fn left_of(id: &str, first: u32, started: u64) -> std::io::Result<(Vec<u32>, bool)> {
+    match ouro_sandbox::named_members(&object_name(id))? {
+        Some(left) => Ok((left, true)),
+        None => Ok((ouro_sandbox::may_be_left(first, started)?, false)),
+    }
+}
+
+/// Ends what [`left_of`] found and is known to be the job's.
+#[cfg(not(windows))]
+fn end_left(_: &str, first: u32) {
+    kill_tree(first, None);
+}
+
+/// By the job's name alone: once the first process is gone, another can have its id.
+#[cfg(windows)]
+fn end_left(id: &str, _: u32) {
+    let _ = ouro_sandbox::end_named(&object_name(id));
 }
 
 /// Ends what still runs of the job process `first` started, and says whether anything did, or may
 /// have where that can't be seen. Only for a `first` known to be the job's.
-fn end_rest(first: u32) -> bool {
+fn end_rest(id: &str, first: u32, started: u64) -> bool {
     let until = Instant::now() + END_WAIT;
     let mut any = false;
     loop {
-        match members(first) {
-            Ok(left) if left.is_empty() => return any,
+        match left_of(id, first, started) {
+            Ok((left, _)) if left.is_empty() => return any,
             Err(_) => return true,
             Ok(_) if Instant::now() >= until => return true,
-            Ok(_) => kill_tree(first, None),
+            Ok(_) => end_left(id, first),
         }
         any = true;
         std::thread::sleep(Duration::from_millis(10));
@@ -144,8 +196,31 @@ fn container_of(job: &JobRecord) -> Option<ContainerHandle> {
     };
     Some(ContainerHandle {
         runtime,
-        name: format!("ouro-{}", job.job_id),
+        name: object_name(&job.job_id),
     })
+}
+
+/// `text` as Rust writes it into a Windows command line, which is how a foreground command gets it.
+fn as_argument(text: &str) -> String {
+    let quoted = text.is_empty() || text.contains([' ', '\t']);
+    let mut out = String::from(if quoted { "\"" } else { "" });
+    let mut slashes = 0;
+    for c in text.chars() {
+        if c == '\\' {
+            slashes += 1;
+        } else {
+            if c == '"' {
+                out.extend(std::iter::repeat_n('\\', slashes + 1));
+            }
+            slashes = 0;
+        }
+        out.push(c);
+    }
+    if quoted {
+        out.extend(std::iter::repeat_n('\\', slashes));
+        out.push('"');
+    }
+    out
 }
 
 impl JobManager {
@@ -173,6 +248,8 @@ impl JobManager {
                     found.is_some_and(|info| {
                         !info.zombie
                             && (job.start_time_ns == 0
+                                // Windows lets nobody ask this one when it was created.
+                                || (cfg!(windows) && info.start_token == 0)
                                 || token(info.start_token) == job.start_time_ns)
                     })
                 })
@@ -209,8 +286,7 @@ impl JobManager {
 
     /// Stops what a kill left running: the daemon can end after recording it and before the
     /// process is stopped. Only a process known by its start time is touched, and only when the
-    /// machine hasn't restarted since: Linux counts that time from the restart. Windows gives no
-    /// start time, so a kill cut off there isn't finished.
+    /// machine hasn't restarted since: Linux counts that time from the restart.
     fn finish_kill(&self, job: &JobRecord, inspect: impl Fn(u32) -> Look) -> Result<(), JobError> {
         if job.start_time_ns == 0
             || !self.this_boot(job)
@@ -246,7 +322,7 @@ impl JobManager {
         }
     }
 
-    /// Foreground commands and jobs get the same child-only environment. A Unix job's outer
+    /// Foreground commands and jobs get the same child-only environment. A job's outer
     /// shell also records its exit code so a restarted daemon can recover it. A held one runs
     /// nothing until it reads a line, and nothing at all if this process ends first.
     pub(crate) fn shell_command(
@@ -261,7 +337,17 @@ impl JobManager {
         const RUN: &str = r#"umask 022 && exec /bin/sh -c "$1""#;
         // Descriptor 9 keeps the job's log open in whatever the command starts, also where its
         // output goes elsewhere: `end_left_behind` knows the job's processes by it.
-        let mut cmd = if cfg!(windows) {
+        let mut cmd = if let (true, Some((exit, true))) = (cfg!(windows), exit) {
+            // `!` puts each value in after the line was read, so nothing in it is read as `cmd`'s.
+            const HELD: &str = "set /p OURO_GO=&&(!ComSpec! /C !OURO_JOB_COMMAND!<nul\
+                                &>!OURO_JOB_EXIT! echo !ERRORLEVEL!&exit 0)";
+            let mut cmd = CommandSpec::new("cmd", &["/D", "/V:ON", "/C", HELD], cwd);
+            let exit = exit.to_string_lossy().into_owned();
+            cmd.env
+                .push(("OURO_JOB_COMMAND".into(), as_argument(command)));
+            cmd.env.push(("OURO_JOB_EXIT".into(), exit));
+            cmd
+        } else if cfg!(windows) {
             CommandSpec::new("cmd", &["/C", command], cwd)
         } else if let Some((exit, held)) = exit {
             let hold = if held { "read -r go || exit; " } else { "" };
@@ -281,7 +367,7 @@ impl JobManager {
         };
         let id = self.store.shell_session_id(session)?;
         cmd.env.push(("OURO_SESSION_ID".into(), id));
-        cmd.held = exit.is_some_and(|(_, held)| held) && !cfg!(windows);
+        cmd.held = exit.is_some_and(|(_, held)| held);
         Ok(cmd)
     }
 
@@ -335,8 +421,7 @@ impl JobManager {
                 spec = spec.writes(file);
             }
         }
-        // `docker run` gives its command no input to read, so a container isn't held. Nor is a
-        // Windows job, which runs in `cmd`.
+        // `docker run` gives its command no input to read, so a container isn't held.
         let contained = !spec.unsandboxed
             && matches!(
                 self.sandbox.select(&spec),
@@ -345,15 +430,15 @@ impl JobManager {
         let mut cmd = self
             .shell_command(session, command, cwd, Some((&exit, !contained)))
             .inspect_err(|_| undo())?;
-        cmd.container_name = Some(format!("ouro-{id}"));
+        cmd.container_name = Some(object_name(&id));
         // Its thread is made first: a job nobody could wait on is never started.
-        let (started, starts) = mpsc::channel::<Detached>();
+        let (started, starts) = mpsc::channel::<(Detached, u64)>();
         let store = Arc::clone(&self.store);
         let dir = self.dir.clone();
         let job_id = id.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                let Ok(mut detached) = starts.recv() else {
+                let Ok((mut detached, token)) = starts.recv() else {
                     return;
                 };
                 // A shell notes how its command ended, unless a signal ended the shell first. A watch
@@ -366,7 +451,8 @@ impl JobManager {
                     if lost {
                         kill_tree(detached.pid, detached.container.as_ref());
                     }
-                    let left = (lost || noted.is_some_and(signalled)) && end_rest(detached.pid);
+                    let left = (lost || noted.is_some_and(signalled))
+                        && end_rest(&job_id, detached.pid, token);
                     if lost || left {
                         note_cut_off(&dir, &job_id);
                     }
@@ -412,7 +498,7 @@ impl JobManager {
         if let Some(mut held) = detached.child.stdin.take() {
             let _ = held.write_all(b"go\n");
         }
-        let _ = started.send(detached);
+        let _ = started.send((detached, token));
         Ok(id)
     }
 
@@ -508,7 +594,7 @@ impl JobManager {
             .store
             .set_job_status(id, job.generation, JobStatus::Killed, None);
         kill_tree(job.pid, container_of(&job).as_ref());
-        end_rest(job.pid);
+        end_rest(id, job.pid, job.start_time_ns);
         self.status(id)
     }
 
@@ -531,8 +617,8 @@ impl JobManager {
         self.end_left_with(job, inspect_process)
     }
 
-    /// The first process's id isn't used again while its session or group has a process, but can be
-    /// once it has none. So those are ended only when known to be the job's: by the first process
+    /// On Unix the first process's id isn't used again while its session or group has a process, but
+    /// can be once it has none. So those are ended only when known to be the job's: by the first process
     /// itself, or by one that holds the job's log open.
     fn end_left_with(
         &self,
@@ -550,28 +636,32 @@ impl JobManager {
             return Ok(false);
         }
         let unchecked = |e| JobError::Unchecked(job.job_id.clone(), e);
-        let first = inspect(job.pid).map_err(unchecked)?;
+        let mut first = inspect(job.pid).map_err(unchecked)?;
         if first
             .as_ref()
             .is_some_and(|p| token(p.start_token) != job.start_time_ns)
         {
-            return Ok(false); // another process has the id, so nothing of the job is left
+            if !cfg!(windows) {
+                return Ok(false); // another process has the id, so nothing of the job is left
+            }
+            first = None; // here an id is free as soon as its own process is gone
         }
         let until = Instant::now() + END_WAIT;
         let (mut known, mut ended) = (first.is_some(), false);
         loop {
-            let left = members(job.pid).map_err(unchecked)?;
+            let (left, ours) =
+                left_of(&job.job_id, job.pid, job.start_time_ns).map_err(unchecked)?;
             if left.is_empty() {
                 return Ok(ended);
             }
             note_cut_off(&self.dir, &job.job_id);
-            known = known || left.iter().any(|p| holds_open(*p, job.log_path.as_ref()));
+            known = known || ours || left.iter().any(|p| holds_open(*p, job.log_path.as_ref()));
             let why = if !known {
                 "it can't be told from another program's, so it was left alone"
             } else if Instant::now() >= until {
                 "it was told to end and hasn't"
             } else {
-                kill_tree(job.pid, None);
+                end_left(&job.job_id, job.pid);
                 ended = true;
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
@@ -679,18 +769,22 @@ mod tests {
         assert_eq!(store.running_job_count().unwrap(), 49);
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_command_whose_daemon_ends_before_recording_it_never_runs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new().prefix("a b!").tempdir().unwrap();
         let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
         let sandbox = Arc::new(Sandbox::detect());
         let jobs = JobManager::new(store, sandbox.clone(), dir.path());
         let exit = dir.path().join("exit");
         let ran = dir.path().join("ran");
+        let command = if cfg!(windows) {
+            "echo 100%!^&> ran & exit 7"
+        } else {
+            "echo '100%!&' > ran; exit 7"
+        };
         for go in [false, true] {
             let cmd = jobs
-                .shell_command("s", "touch ran", dir.path(), Some((&exit, true)))
+                .shell_command("s", command, dir.path(), Some((&exit, true)))
                 .unwrap();
             let spec = SandboxSpec::unsandboxed("owner");
             let log = dir.path().join("out.log");
@@ -704,6 +798,8 @@ mod tests {
             job.child.wait().unwrap();
             assert_eq!((ran.exists(), exit.exists()), (go, go));
         }
+        assert_eq!(std::fs::read_to_string(ran).unwrap().trim(), "100%!&");
+        assert_eq!(std::fs::read_to_string(exit).unwrap().trim(), "7");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -906,11 +1002,8 @@ mod tests {
         // A new process knows a job it didn't start by its pid and its start time.
         let own = std::process::id();
         let started = inspect_process(own).unwrap().unwrap().start_token;
-        // Off Unix the list has one entry.
-        #[cfg_attr(not(unix), allow(clippy::single_element_loop))]
         for (id, start_time_ns, status) in [
             ("job-live", token(started), JobStatus::Running),
-            #[cfg(unix)]
             ("job-older", token(started) + 1, JobStatus::Dead),
         ] {
             store

@@ -390,7 +390,7 @@ pub fn observe_foreground_exit() -> Option<io::Result<()>> {
     })())
 }
 
-fn members(job: HANDLE) -> io::Result<Vec<usize>> {
+pub(crate) fn members(job: HANDLE) -> io::Result<Vec<usize>> {
     // JOBOBJECT_BASIC_PROCESS_ID_LIST is two DWORD counts and a variable array of ULONG_PTRs.
     const HEADER: usize = 8 / size_of::<usize>();
     let mut list = vec![0usize; HEADER + 1];

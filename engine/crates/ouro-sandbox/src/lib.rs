@@ -31,9 +31,13 @@ mod windows;
 mod winfile;
 #[cfg(windows)]
 mod winjob;
+#[cfg(windows)]
+mod winleft;
 
 #[cfg(windows)]
 pub use winjob::{ForegroundExits, observe_foreground_exit};
+#[cfg(windows)]
+pub use winleft::{created_at, end_named, may_be_left, named_members};
 
 use ouro_core::CancelToken;
 use std::path::Path;
@@ -221,6 +225,6 @@ impl Sandbox {
         log: &Path,
     ) -> Result<Detached, SandboxError> {
         let (launch, fell_back) = self.launch(spec, cmd)?;
-        exec::spawn_detached(launch, fell_back, log, cmd.held)
+        exec::spawn_detached(launch, fell_back, log, cmd)
     }
 }

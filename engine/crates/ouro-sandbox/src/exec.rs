@@ -57,6 +57,9 @@ pub struct Detached {
     pub fell_back: bool,
     pub child: Child,
     pub container: Option<ContainerHandle>,
+    /// Keeps the job findable by its name while this is held, whatever its processes have open.
+    #[cfg(windows)]
+    pub job: Option<std::os::windows::io::OwnedHandle>,
 }
 
 /// `cmd` with no confinement, in the daemon's own environment.
@@ -243,7 +246,7 @@ pub fn spawn_detached(
     launch: Launch,
     fell_back: bool,
     log: &Path,
-    held: bool,
+    cmd: &CommandSpec,
 ) -> Result<Detached, SandboxError> {
     let mut launch = launch;
     let file = std::fs::OpenOptions::new()
@@ -256,7 +259,11 @@ pub fn spawn_detached(
         .map_err(|e| SandboxError::Spawn(e.to_string()))?;
     launch
         .command
-        .stdin(if held { Stdio::piped() } else { Stdio::null() })
+        .stdin(if cmd.held {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(again));
     #[cfg(unix)]
@@ -278,11 +285,21 @@ pub fn spawn_detached(
         .spawn()
         .map_err(|e| SandboxError::Spawn(e.to_string()))?;
     let pid = child.id();
+    // Only a held one has surely started nothing yet. Without its job object the job still runs;
+    // what it leaves is then found by its parent, and named instead of ended.
+    #[cfg(windows)]
+    let job = cmd
+        .container_name
+        .as_deref()
+        .filter(|_| cmd.held)
+        .and_then(|name| crate::winleft::name_job(&child, name).ok());
     Ok(Detached {
         pid,
         pgid: pid,
         backend: launch.backend,
         fell_back,
+        #[cfg(windows)]
+        job,
         child,
         container: launch.container,
     })
