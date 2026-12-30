@@ -35,6 +35,11 @@ const JOB: &str = "scheduled:";
 /// failed model nor a daemon that stops leaves the job halfway.
 const OWED: &str = "asks_owed:";
 
+/// Whether turn `key` goes on with a job after its question, which this module tries again itself.
+pub(crate) fn goes_on(key: &str) -> bool {
+    key.starts_with(OWED)
+}
+
 /// Marks a job cancelled from outside its own session, by task id. Without it the question is still
 /// asked, and nothing runs without a yes.
 const DROPPED: &str = "asks_dropped:";
