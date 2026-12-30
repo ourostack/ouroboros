@@ -1,0 +1,1 @@
+When a connected MCP server changes its tools while it is running, or ends its session and starts a new one, Ouro now reads the new list before it sends another call. A tool that has become destructive waits for your approval first. Before, the call could still run under the old list, without asking. If the new list can't be read, the call isn't sent and the agent is told why.

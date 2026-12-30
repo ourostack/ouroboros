@@ -16,7 +16,8 @@ pub enum McpError {
     Timeout { method: String },
     #[error("request cancelled")]
     Cancelled,
-    /// The server forgot our session (HTTP 404); the client re-initializes and retries once.
+    /// The server forgot our session (HTTP 404), so the request did not run. The client starts a new
+    /// session and retries once, unless [`ClientOptions::renew_sessions`](crate::ClientOptions::renew_sessions) is off.
     #[error("server session expired")]
     SessionExpired,
     #[error("unauthorized")]

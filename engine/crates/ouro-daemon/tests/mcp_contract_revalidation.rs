@@ -1,7 +1,8 @@
 //! An MCP server that comes back after it stopped may list its tools differently from the
 //! server a call was planned against: a tool removed, an argument now required, a tool no
 //! longer safe to repeat, or one that now needs approval. A call is checked against the tool
-//! list of the connection it is sent on, so none of these reach the restarted server.
+//! list of the connection it is sent on, so none of these reach the restarted server. A server
+//! that announces a change while it runs, or forgets its HTTP session, is held to the same.
 //!
 //! Each test runs a small stdio MCP server (this test binary, re-entered as
 //! `mock_versioned_server`). Its first process lists version 1 of its tools and stops as
@@ -24,14 +25,23 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tiny_http::{Header, Method, Request, Response, Server};
 
 /// The first process takes its first tool call (logging it, as if it acted) and exits with
 /// status 1 before answering.
 const DIE_MID_CALL: &str = "die_mid_call";
 /// The first process answers its first tool call, then exits with status 0.
 const EXIT_AFTER_CALL: &str = "exit_after_call";
+/// The first process answers `ping`, then announces that it lists version 2 of its tools.
+const CHANGE_AFTER_PING: &str = "change_after_ping";
+/// As `CHANGE_AFTER_PING`, but the first process exits when it is asked for the new list.
+const CHANGE_THEN_EXIT: &str = "change_then_exit";
+/// The first process takes 5 seconds to exit in its first tool call, and the ones after it as long to
+/// start.
+const STOPS_LATE_STARTS_SLOWLY: &str = "stops_late_starts_slowly";
 
 /// Version 2 no longer lists `read_item`.
 const REMOVED: &str = "removed";
@@ -432,6 +442,9 @@ fn mock_versioned_server() {
     let stop = std::env::var("MOCK_STOP").unwrap();
     let change = std::env::var("MOCK_V2").unwrap();
     let start = record_start(&dir);
+    if stop == STOPS_LATE_STARTS_SLOWLY && start > 1 {
+        std::thread::sleep(Duration::from_secs(5));
+    }
     let version = if start == 1 { 1 } else { 2 };
     let from_the_start = [
         NEEDS_FAMILY,
@@ -441,11 +454,12 @@ fn mock_versioned_server() {
         BROWSER_META,
         TWINS,
     ];
-    let tools = if version == 1 && !from_the_start.contains(&change.as_str()) {
+    let mut tools = if version == 1 && !from_the_start.contains(&change.as_str()) {
         v1_tools()
     } else {
         v2_tools(&change)
     };
+    let mut announced = false;
     let mut out = std::io::stdout();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -463,6 +477,7 @@ fn mock_versioned_server() {
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "mock", "version": format!("{version}.0.0")},
             }),
+            "tools/list" if announced && stop == CHANGE_THEN_EXIT => std::process::exit(1),
             "tools/list" => json!({"tools": tools}),
             "tools/call" => {
                 let tool = message["params"]["name"].as_str().unwrap_or_default();
@@ -472,6 +487,18 @@ fn mock_versioned_server() {
                 append_line(&dir.join("turns.log"), &format!("{start} {tool} {turn}"));
                 if stop == DIE_MID_CALL && start == 1 {
                     std::process::exit(1);
+                }
+                if stop == STOPS_LATE_STARTS_SLOWLY && start == 1 {
+                    std::thread::sleep(Duration::from_secs(5));
+                    std::process::exit(1);
+                }
+                let changes = [CHANGE_AFTER_PING, CHANGE_THEN_EXIT].contains(&stop.as_str());
+                if changes && start == 1 && tool == "ping" {
+                    announced = true;
+                    tools = v2_tools(&change);
+                    let notice =
+                        json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+                    writeln!(out, "{notice}").unwrap();
                 }
                 // A browser says which page it was sent to.
                 let text = match args["url"].as_str() {
@@ -572,6 +599,300 @@ fn mock_entry(
         require_approval,
         sampling: false,
     }
+}
+
+/// What an HTTP server does besides answering. Its tools become version 2 with `do_thing` destructive
+/// once it announces a change, or in a new session when `renewed_changes`.
+#[derive(Clone, Copy, Default)]
+struct HttpMock {
+    /// Answers 404 to a call of this tool: in the first session only, or in every one when
+    /// `keeps_expiring`.
+    expires_on: Option<&'static str>,
+    keeps_expiring: bool,
+    renewed_changes: bool,
+    /// Announces the change while it answers `ping`.
+    announces: bool,
+    /// Answers 500 to `tools/list` after the announcement.
+    hides_new_list: bool,
+    /// Takes `do_thing` and never answers.
+    hangs: bool,
+    /// Announces a change with every answer to `tools/list`, though nothing changes.
+    always_announces: bool,
+    /// Offers a message stream that ends at once and doesn't open again in the same session.
+    loses_stream: bool,
+    /// Answers 500 whenever its message stream is asked for.
+    fails_stream: bool,
+    /// Never answers when its message stream is asked for.
+    holds_stream: bool,
+    /// What `tools/list` meets in the first session after [`MockHttpServer::change`].
+    list_after_change: AfterChange,
+    /// Takes `do_thing` in the first session and drops the connection's answer, and answers 404 to it
+    /// in the second.
+    cuts_then_expires: bool,
+    /// Gives out one session and refuses any other.
+    refuses_renewal: bool,
+    /// Takes this long to say that a session ended, and to list its tools once they changed.
+    slow: Duration,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum AfterChange {
+    #[default]
+    Answered,
+    SessionEnded,
+    Held,
+}
+
+/// What the test and the server tell each other.
+#[derive(Default)]
+struct HttpState {
+    stop: AtomicBool,
+    executed: Mutex<Vec<String>>,
+    /// Version 2 is listed from now on, unannounced.
+    changed: AtomicBool,
+    /// How often the current session's lost stream was asked for again.
+    refused_streams: AtomicUsize,
+    /// Whether a `tools/list` waits for its answer.
+    list_held: AtomicBool,
+    /// How often the tools were asked for.
+    lists: AtomicUsize,
+    /// The next `tools/list` is answered only once `released`: with the tools as they are now, or as
+    /// they are then when it `reaches_late`.
+    holds_next_list: AtomicBool,
+    reaches_late: AtomicBool,
+    released: AtomicBool,
+}
+
+struct MockHttpServer {
+    url: String,
+    worker: Option<std::thread::JoinHandle<()>>,
+    state: Arc<HttpState>,
+}
+
+impl MockHttpServer {
+    fn start(mock: HttpMock) -> Self {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", server.server_addr().to_ip().unwrap());
+        let state = Arc::new(HttpState::default());
+        let shared = Arc::clone(&state);
+        let worker = std::thread::spawn(move || mock.serve(&server, &shared));
+        Self {
+            url,
+            worker: Some(worker),
+            state,
+        }
+    }
+
+    /// Changes the tools without a word, once the client has lost the stream it would hear it on.
+    fn change_unheard(&self) {
+        wait_for(|| self.state.refused_streams.load(Ordering::SeqCst) > 0);
+        self.state.changed.store(true, Ordering::SeqCst);
+    }
+
+    /// The calls that ran; one answered with 404 did not.
+    fn executed(&self) -> Vec<String> {
+        self.state.executed.lock().unwrap().clone()
+    }
+}
+
+fn wait_for(done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the server"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::SeqCst);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl HttpMock {
+    fn serve(self, server: &Server, state: &HttpState) {
+        let event_stream = || Header::from_bytes("Content-Type", "text/event-stream").unwrap();
+        let mut sessions = 0;
+        let mut streamed = 0;
+        let mut announced = false;
+        let mut unanswered: Vec<Request> = Vec::new();
+        let mut late: Vec<(Request, Value, bool)> = Vec::new();
+        while !state.stop.load(Ordering::SeqCst) {
+            if state.released.load(Ordering::SeqCst) {
+                for (request, id, changed) in late.drain(..) {
+                    let changed = changed || state.reaches_late.load(Ordering::SeqCst);
+                    let tools = if changed {
+                        v2_tools(DESTRUCTIVE)
+                    } else {
+                        v1_tools()
+                    };
+                    let listed = json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools}});
+                    let _ = request.respond(Response::from_string(listed.to_string()));
+                }
+            }
+            let Ok(Some(mut request)) = server.recv_timeout(Duration::from_millis(20)) else {
+                continue;
+            };
+            let session = request
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Mcp-Session-Id"))
+                .and_then(|h| h.value.as_str().strip_prefix("sess")?.parse().ok())
+                .unwrap_or(0);
+            if request.method() == &Method::Get && self.loses_stream {
+                let _ = if session == sessions && streamed < session {
+                    streamed = session;
+                    request
+                        .respond(Response::from_string("retry: 10\n\n").with_header(event_stream()))
+                } else {
+                    if session == sessions {
+                        state.refused_streams.fetch_add(1, Ordering::SeqCst);
+                    }
+                    request.respond(Response::empty(503))
+                };
+                continue;
+            }
+            if request.method() == &Method::Get && self.holds_stream {
+                state.refused_streams.fetch_add(1, Ordering::SeqCst);
+                unanswered.push(request);
+                continue;
+            }
+            if request.method() == &Method::Get && self.fails_stream {
+                state.refused_streams.fetch_add(1, Ordering::SeqCst);
+                let _ = request.respond(Response::empty(500));
+                continue;
+            }
+            if request.method() != &Method::Post {
+                let _ = request.respond(Response::empty(405));
+                continue;
+            }
+            let message: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            let first_session = session == 1;
+            if message["method"] == "tools/list" {
+                state.lists.fetch_add(1, Ordering::SeqCst);
+            }
+            let changed = state.changed.load(Ordering::SeqCst);
+            let answer = |result: Value| {
+                json!({"jsonrpc": "2.0", "id": message["id"], "result": result}).to_string()
+            };
+            let _ = match message["method"].as_str().unwrap_or_default() {
+                "initialize" if self.refuses_renewal && sessions > 0 => {
+                    request.respond(Response::empty(503))
+                }
+                "initialize" => {
+                    sessions += 1;
+                    state.refused_streams.store(0, Ordering::SeqCst);
+                    let id = format!("sess{sessions}");
+                    request.respond(
+                        Response::from_string(answer(json!({
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {"tools": {"listChanged": true}},
+                            "serverInfo": {"name": "mock", "version": "1"},
+                        })))
+                        .with_header(Header::from_bytes("Mcp-Session-Id", id).unwrap()),
+                    )
+                }
+                "tools/list" if announced && self.hides_new_list => {
+                    request.respond(Response::empty(500))
+                }
+                "tools/list"
+                    if changed
+                        && first_session
+                        && self.list_after_change != AfterChange::Answered =>
+                {
+                    if self.list_after_change == AfterChange::SessionEnded {
+                        let _ = request.respond(Response::empty(404));
+                    } else {
+                        unanswered.push(request);
+                        state.list_held.store(true, Ordering::SeqCst);
+                    }
+                    continue;
+                }
+                "tools/list" => {
+                    let changed = changed || announced || (self.renewed_changes && !first_session);
+                    let tools = if changed {
+                        v2_tools(DESTRUCTIVE)
+                    } else {
+                        v1_tools()
+                    };
+                    let listed = answer(json!({"tools": tools}));
+                    if state.holds_next_list.swap(false, Ordering::SeqCst) {
+                        late.push((request, message["id"].clone(), changed));
+                        state.list_held.store(true, Ordering::SeqCst);
+                        continue;
+                    }
+                    if state.changed.load(Ordering::SeqCst) {
+                        std::thread::sleep(self.slow);
+                    }
+                    if self.always_announces {
+                        let notice =
+                            json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+                        request.respond(
+                            Response::from_string(format!("data: {notice}\n\ndata: {listed}\n\n"))
+                                .with_header(event_stream()),
+                        )
+                    } else {
+                        request.respond(Response::from_string(listed))
+                    }
+                }
+                "tools/call" => {
+                    let tool = message["params"]["name"].as_str().unwrap_or_default();
+                    let cuts = self.cuts_then_expires && tool == "do_thing";
+                    if self.expires_on == Some(tool) && (first_session || self.keeps_expiring)
+                        || cuts && session == 2
+                    {
+                        std::thread::sleep(self.slow);
+                        let _ = request.respond(Response::empty(404));
+                        continue;
+                    }
+                    state.executed.lock().unwrap().push(tool.to_owned());
+                    if cuts && first_session {
+                        let _ = request
+                            .respond(Response::from_string(": \n\n").with_header(event_stream()));
+                        continue;
+                    }
+                    if self.hangs && tool == "do_thing" {
+                        unanswered.push(request);
+                        continue;
+                    }
+                    let result = answer(
+                        json!({"content": [{"type": "text", "text": tool}], "isError": false}),
+                    );
+                    if self.announces && tool == "ping" {
+                        announced = true;
+                        let notice =
+                            json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+                        request.respond(
+                            Response::from_string(format!("data: {notice}\n\ndata: {result}\n\n"))
+                                .with_header(event_stream()),
+                        )
+                    } else {
+                        request.respond(Response::from_string(result))
+                    }
+                }
+                _ => request.respond(Response::empty(202)),
+            };
+        }
+    }
+}
+
+fn http_tools(root: &Path, server: &MockHttpServer) -> McpClientTools {
+    let entry = McpServerEntry {
+        name: "guarded".into(),
+        transport: McpEntryTransport::Http {
+            url: server.url.clone(),
+            headers: Vec::new(),
+        },
+        require_approval: true,
+        sampling: false,
+    };
+    mcp_tools(root, vec![entry])
 }
 
 /// Restarts 10ms apart, at most 3 a minute: the default cap, without slow tests.
@@ -1388,9 +1709,8 @@ impl ModelExecutor for Script {
     }
 }
 
-/// Runs a turn whose first step asks for `ping` and `do_thing` together while their server is
-/// down, and whose second asks for `do_thing` again. The restart `ping` causes is the one that
-/// marks `do_thing` destructive. Returns how the turn ended and what each call answered.
+/// [`turn_with_ping_and_do_thing`] while their server is down. The restart `ping` causes is the one
+/// that marks `do_thing` destructive.
 fn ping_and_do_thing_in_one_step(dir: &Path, policy: &PolicyEngine) -> (TurnOutcome, Vec<String>) {
     let mcp = mcp_tools(
         dir,
@@ -1404,7 +1724,15 @@ fn ping_and_do_thing_in_one_step(dir: &Path, policy: &PolicyEngine) -> (TurnOutc
     );
     call(&mcp, "mcp__guarded__ping", json!({}), false);
     wait_until_exited(&mcp, "guarded");
+    turn_with_ping_and_do_thing(&mcp, policy)
+}
 
+/// Runs a turn whose first step asks for `ping` and `do_thing` together, and whose second asks for
+/// `do_thing` again. Returns how the turn ended and what each call answered.
+fn turn_with_ping_and_do_thing(
+    mcp: &McpClientTools,
+    policy: &PolicyEngine,
+) -> (TurnOutcome, Vec<String>) {
     let ask = |id: &str, tool: &str, input: Value| {
         ModelEvent::Block(ContentBlock::tool_use(
             id,
@@ -1431,7 +1759,7 @@ fn ping_and_do_thing_in_one_step(dir: &Path, policy: &PolicyEngine) -> (TurnOutc
     let ended = run_turn(
         &TurnDeps {
             model: &model,
-            tools: &mcp,
+            tools: mcp,
             hooks: &Hooks::empty(),
             policy,
             approvals: &MemoryApprovalStore::default(),
@@ -1460,7 +1788,402 @@ fn ping_and_do_thing_in_one_step(dir: &Path, policy: &PolicyEngine) -> (TurnOutc
     (ended, answers)
 }
 
-const NOW_NEEDS_APPROVAL: &str = "`mcp__guarded__do_thing` did not run, because the `guarded` MCP server now marks it destructive, so calling it needs approval. Its tools changed when Ouro restarted it. Call `mcp__guarded__do_thing` again to ask for approval.";
+const NOW_NEEDS_APPROVAL: &str = "`mcp__guarded__do_thing` did not run, because the `guarded` MCP server now marks it destructive, so calling it needs approval. Call `mcp__guarded__do_thing` again to ask for approval.";
+
+#[test]
+fn a_running_server_that_announces_a_change_gets_its_newly_destructive_call_approved_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry(
+            "guarded",
+            dir.path(),
+            CHANGE_AFTER_PING,
+            DESTRUCTIVE,
+            true,
+        )],
+    );
+    let (ended, answers) = turn_with_ping_and_do_thing(&mcp, &PolicyEngine::default());
+    assert_eq!(answers[1..], [NOW_NEEDS_APPROVAL]);
+    assert!(matches!(ended, TurnOutcome::AwaitingApproval(_)));
+    assert_eq!(calls(dir.path()), ["1 ping {}"]);
+    assert_eq!(starts(dir.path()), 1);
+}
+
+#[test]
+fn a_server_that_exits_when_asked_for_its_changed_list_is_started_again_for_the_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry(
+            "mock",
+            dir.path(),
+            CHANGE_THEN_EXIT,
+            NEW_REQUIRED,
+            false,
+        )],
+    );
+    assert!(!call(&mcp, "mcp__mock__ping", json!({}), false).is_error);
+    let out = call(&mcp, "mcp__mock__do_thing", json!({"id": "a"}), false);
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(calls(dir.path()), ["1 ping {}", r#"2 do_thing {"id":"a"}"#]);
+}
+
+#[test]
+fn over_http_a_newly_destructive_call_waits_for_approval_and_never_runs_before_it() {
+    let announced = HttpMock {
+        announces: true,
+        ..HttpMock::default()
+    };
+    let ended_by = |tool| HttpMock {
+        expires_on: Some(tool),
+        renewed_changes: true,
+        ..HttpMock::default()
+    };
+    for mock in [announced, ended_by("ping"), ended_by("do_thing")] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockHttpServer::start(mock);
+        let mcp = http_tools(dir.path(), &server);
+        let (ended, answers) = turn_with_ping_and_do_thing(&mcp, &PolicyEngine::default());
+        assert_eq!(answers, ["ping", NOW_NEEDS_APPROVAL]);
+        assert!(matches!(ended, TurnOutcome::AwaitingApproval(_)));
+        assert_eq!(server.executed(), ["ping"]);
+    }
+}
+
+#[test]
+fn a_call_of_ouros_own_is_not_sent_once_an_announced_change_makes_its_tool_need_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        announces: true,
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server);
+    mcp.call("guarded", "ping", json!({})).unwrap().unwrap();
+    let refused = mcp
+        .call("guarded", "do_thing", json!({"id": "a"}))
+        .unwrap()
+        .unwrap_err();
+    assert!(refused.contains("needs approval"), "{refused}");
+    assert_eq!(server.executed(), ["ping"]);
+}
+
+#[test]
+fn a_call_is_not_sent_while_its_servers_changed_list_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        announces: true,
+        hides_new_list: true,
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server);
+    assert!(!call(&mcp, "mcp__guarded__ping", json!({}), false).is_error);
+    // Still offered as it was listed: the call is what gets checked.
+    assert!(!descriptor(&mcp, "mcp__guarded__do_thing").confirm);
+    for approved in [false, true] {
+        let refused = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), approved);
+        assert!(refused.is_error, "{}", refused.content);
+        assert_starts_and_ends(
+            &refused.content,
+            "`mcp__guarded__do_thing` did not run, because Ouro couldn't read the current tool list of the `guarded` MCP server: ",
+            "Call `mcp__guarded__do_thing` again to have Ouro try the list again.",
+        );
+    }
+    assert_eq!(server.executed(), ["ping"]);
+}
+
+#[test]
+fn calls_run_without_a_prompt_when_a_new_session_lists_the_same_tools() {
+    for expires_on in ["ping", "do_thing"] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockHttpServer::start(HttpMock {
+            expires_on: Some(expires_on),
+            ..HttpMock::default()
+        });
+        let mcp = http_tools(dir.path(), &server);
+        let (ended, answers) = turn_with_ping_and_do_thing(&mcp, &PolicyEngine::default());
+        assert_eq!(answers, ["ping", "do_thing", "do_thing"]);
+        assert!(matches!(ended, TurnOutcome::Completed { .. }));
+        assert_eq!(server.executed(), ["ping", "do_thing", "do_thing"]);
+    }
+}
+
+#[test]
+fn a_call_sent_again_on_a_new_session_that_times_out_is_not_said_to_have_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        expires_on: Some("do_thing"),
+        hangs: true,
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server).with_call_timeout(Duration::from_secs(2));
+    let out = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+    assert!(out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("Whether it took effect is unknown"),
+        "{}",
+        out.content
+    );
+    assert_eq!(server.executed(), ["do_thing"]);
+}
+
+#[test]
+fn a_change_nobody_heard_of_is_found_before_a_call_is_sent() {
+    // On the first connection, on the one after its session ended, and when reading the list is what
+    // finds the session ended.
+    let lossy = HttpMock {
+        loses_stream: true,
+        ..HttpMock::default()
+    };
+    let renewed = HttpMock {
+        expires_on: Some("ping"),
+        ..lossy
+    };
+    let ends_at_list = HttpMock {
+        list_after_change: AfterChange::SessionEnded,
+        ..lossy
+    };
+    for mock in [lossy, renewed, ends_at_list] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockHttpServer::start(mock);
+        let mcp = http_tools(dir.path(), &server);
+        assert_eq!(
+            call(&mcp, "mcp__guarded__ping", json!({}), false).content,
+            "ping"
+        );
+        server.change_unheard();
+        let refused = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+        assert_eq!(refused.content, NOW_NEEDS_APPROVAL);
+        assert_eq!(server.executed(), ["ping"]);
+    }
+}
+
+#[test]
+fn a_change_is_found_while_it_is_unknown_whether_the_server_offers_a_message_stream() {
+    for holds_stream in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockHttpServer::start(HttpMock {
+            fails_stream: !holds_stream,
+            holds_stream,
+            ..HttpMock::default()
+        });
+        let mcp = http_tools(dir.path(), &server);
+        assert!(!call(&mcp, "mcp__guarded__ping", json!({}), false).is_error);
+        server.change_unheard();
+        let refused = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+        assert_eq!(refused.content, NOW_NEEDS_APPROVAL);
+        assert_eq!(server.executed(), ["ping"]);
+    }
+}
+
+#[test]
+fn of_two_calls_that_read_the_list_at_once_neither_misses_the_change_the_other_saw() {
+    // The first call's list comes late: its answer took long, or its request did.
+    for reaches_late in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockHttpServer::start(HttpMock {
+            loses_stream: true,
+            ..HttpMock::default()
+        });
+        let mcp = http_tools(dir.path(), &server);
+        assert!(!call(&mcp, "mcp__guarded__ping", json!({}), false).is_error);
+        wait_for(|| server.state.refused_streams.load(Ordering::SeqCst) > 0);
+        let state = &server.state;
+        state.reaches_late.store(reaches_late, Ordering::SeqCst);
+        state.holds_next_list.store(true, Ordering::SeqCst);
+        let call_it = |tool: &str| call(&mcp, tool, json!({"id": "a"}), false).content;
+        std::thread::scope(|scope| {
+            let early = scope.spawn(|| call_it("mcp__guarded__do_thing"));
+            wait_for(|| state.list_held.load(Ordering::SeqCst));
+            if reaches_late {
+                assert_eq!(call_it("mcp__guarded__do_thing"), "do_thing");
+                server.change_unheard();
+            } else {
+                server.change_unheard();
+                assert_eq!(call_it("mcp__guarded__do_thing"), NOW_NEEDS_APPROVAL);
+            }
+            state.released.store(true, Ordering::SeqCst);
+            assert_eq!(early.join().unwrap(), NOW_NEEDS_APPROVAL);
+        });
+        let ran: &[&str] = if reaches_late {
+            &["ping", "do_thing"]
+        } else {
+            &["ping"]
+        };
+        assert_eq!(server.executed(), ran);
+    }
+}
+
+#[test]
+fn a_start_cut_short_by_one_of_ouros_own_calls_leaves_the_restart_to_the_next_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = mock_entry(
+        "guarded",
+        dir.path(),
+        STOPS_LATE_STARTS_SLOWLY,
+        DESTRUCTIVE,
+        true,
+    );
+    let mcp = mcp_tools(dir.path(), vec![mock]).with_timeout(Duration::from_secs(8));
+    // The server stops 5 seconds into the call and takes 5 more to start, and the call has 8.
+    assert!(mcp.call("guarded", "ping", json!({})).unwrap().is_err());
+    let status = || server(&mcp, "guarded");
+    assert_eq!(status()["restarts"], 0, "{}", status());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let out = loop {
+        let out = call(&mcp, "mcp__guarded__ping", json!({}), false);
+        if !out.content.contains("still stopping") || Instant::now() > deadline {
+            break out;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(status()["restarts"], 1, "{}", status());
+}
+
+#[test]
+fn a_call_waiting_for_its_servers_list_ends_with_its_turn_or_its_time_and_never_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        loses_stream: true,
+        list_after_change: AfterChange::Held,
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server).with_timeout(Duration::from_secs(3));
+    assert!(!call(&mcp, "mcp__guarded__ping", json!({}), false).is_error);
+    server.change_unheard();
+
+    let own = mcp.call("guarded", "do_thing", json!({"id": "a"}));
+    let why = own.unwrap().unwrap_err();
+    assert!(
+        why.contains("`mcp__guarded__do_thing` did not run, because its "),
+        "{why}"
+    );
+
+    server.state.list_held.store(false, Ordering::SeqCst);
+    let cancel = CancelToken::new();
+    let out = std::thread::scope(|scope| {
+        let calling = scope.spawn(|| {
+            mcp.execute_cancellable(
+                &ToolCall {
+                    id: "call".into(),
+                    name: "mcp__guarded__do_thing".into(),
+                    input: json!({"id": "a"}),
+                },
+                &ToolContext {
+                    bundle_id: "mock".into(),
+                    session_id: "cli:contract".into(),
+                    trust: Trust::Own,
+                    approved: false,
+                    subagent_depth: 0,
+                    action_key: None,
+                },
+                &cancel,
+            )
+        });
+        wait_for(|| server.state.list_held.load(Ordering::SeqCst));
+        cancel.cancel();
+        calling.join().unwrap()
+    });
+    assert_eq!(
+        out.content,
+        "`mcp__guarded__do_thing` did not run, because the turn was stopped first."
+    );
+    assert_eq!(server.executed(), ["ping"]);
+}
+
+#[test]
+fn a_server_that_announces_a_change_with_every_list_still_takes_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        always_announces: true,
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server);
+    for _ in 0..3 {
+        let out = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+        assert_eq!(out.content, "do_thing");
+    }
+    assert_eq!(server.executed(), ["do_thing"; 3]);
+    // Once nothing uses the list, nobody asks for it.
+    let asked = server.state.lists.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(server.state.lists.load(Ordering::SeqCst), asked);
+}
+
+#[test]
+fn a_connection_opened_late_in_one_of_ouros_own_calls_gives_later_calls_their_full_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        expires_on: Some("ping"),
+        loses_stream: true,
+        slow: Duration::from_secs(5),
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server)
+        .with_timeout(Duration::from_secs(8))
+        .with_call_timeout(Duration::from_secs(12));
+    // Its session is found ended after 5 seconds, so the next one starts with 3 to go.
+    mcp.call("guarded", "ping", json!({})).unwrap().unwrap();
+    server.change_unheard();
+    let refused = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+    assert_eq!(refused.content, NOW_NEEDS_APPROVAL);
+}
+
+#[test]
+fn a_repeatable_call_that_was_cut_off_still_runs_again_when_the_next_session_has_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        cuts_then_expires: true,
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server);
+    let out = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+    assert!(!out.is_error, "{}", out.content);
+    assert!(
+        out.content.contains("stopped during this call: ")
+            && out.content.contains("ran the call again"),
+        "{}",
+        out.content
+    );
+    assert_eq!(server.executed(), ["do_thing", "do_thing"]);
+}
+
+#[test]
+fn a_call_whose_session_ended_did_not_run_when_no_new_one_can_be_had() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        expires_on: Some("do_thing"),
+        refuses_renewal: true,
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server);
+    let out = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+    assert!(out.is_error, "{}", out.content);
+    assert!(
+        out.content.starts_with("`mcp__guarded__do_thing` did not run because the `guarded` MCP server is down: the server ended the session. "),
+        "{}",
+        out.content
+    );
+    assert!(server.executed().is_empty());
+}
+
+#[test]
+fn a_server_that_ends_every_session_is_tried_twice_and_the_call_said_not_to_have_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        expires_on: Some("do_thing"),
+        keeps_expiring: true,
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server);
+    let out = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+    assert_eq!(
+        out.content,
+        "`mcp__guarded__do_thing` did not run: the `guarded` MCP server ended its session twice in a row. Call it again to try a new one."
+    );
+    assert!(server.executed().is_empty());
+}
 
 #[test]
 fn a_call_waits_for_approval_when_one_before_it_in_the_step_restarted_its_server() {

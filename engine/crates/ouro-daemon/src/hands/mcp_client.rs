@@ -50,7 +50,7 @@ use ouro_core::{
 };
 use ouro_mcp::{
     Client, ClientHandler, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions,
-    McpError, StdioTransport, Tool, ToolResult, Transport,
+    McpError, SESSION_ENDED, StdioTransport, Tool, ToolResult, Transport,
 };
 use semver::Version;
 use serde_json::{Map, Value, json};
@@ -73,6 +73,11 @@ const MAX_TOOL_NAME: usize = 64;
 /// soon as it does, which is at once for a process that has exited, unless a process it
 /// started still holds the stream open.
 const STDERR_GRACE: Duration = Duration::from_secs(1);
+/// How long a step waits for the changed tool list of a running server before it offers the model
+/// the list Ouro has. slugger-mini-ouroboros-5437-r78476 chose a second for #5378 on 2026-12-30,
+/// unmeasured: a server answers in milliseconds unless it is busy, and a call is checked again
+/// before it is sent, so waiting longer buys nothing.
+const CHANGED_LIST_WAIT: Duration = Duration::from_secs(1);
 /// How much of a stopped server's stderr is kept: its last lines, up to this many bytes.
 const MAX_STDERR_EXCERPT: usize = 1024;
 
@@ -355,6 +360,13 @@ struct ServerSlot {
     /// Tools from the server's last good connection. They stay listed while it is down: calling
     /// one is what restarts it, and the model's tool list doesn't change under it.
     tools: Vec<Tool>,
+    /// The connection's [`Client::tools_generation`] that `tools` is current for.
+    tools_generation: u64,
+    /// The last generation asked for on behalf of the model's tool list, so a server that can't
+    /// answer holds up one step per change, not every step.
+    tools_tried: u64,
+    /// How often `tools` was replaced: whoever reads the list meanwhile can't tell which is newer.
+    lists_kept: u64,
     /// Restarts since the daemon started, failed ones included.
     restarts: u32,
     /// When the restarts inside the policy window happened, oldest first.
@@ -383,6 +395,9 @@ impl ServerSlot {
             entry,
             state: ServerState::Pending,
             tools: Vec::new(),
+            tools_generation: 0,
+            tools_tried: 0,
+            lists_kept: 0,
             restarts: 0,
             recent_restarts: VecDeque::new(),
             last_error: None,
@@ -427,10 +442,40 @@ impl ServerSlot {
     /// the list leaves it out. While the server is connected, the list is that connection's.
     /// A name listed twice reads as its last listing, as the routes keep it.
     fn contract(&self, tool: &str) -> Option<ToolContract> {
-        self.tools
+        self.contract_in(&self.tools, tool)
+    }
+
+    /// [`Self::contract`], by another list of the server.
+    fn contract_in(&self, tools: &[Tool], tool: &str) -> Option<ToolContract> {
+        tools
             .iter()
             .rfind(|t| t.name == tool)
             .map(|t| ToolContract::on(&self.entry, t))
+    }
+
+    /// Makes `conn` its connection, with that connection's list, and returns the state before.
+    fn install(&mut self, conn: Connection) -> ServerState {
+        self.list(conn.tools, conn.tools_generation);
+        std::mem::replace(
+            &mut self.state,
+            ServerState::Connected {
+                client: conn.client,
+                stdio: conn.stdio,
+            },
+        )
+    }
+
+    /// Whether `client` is the connection it has now.
+    fn is_on(&self, client: &Arc<Client>) -> bool {
+        matches!(&self.state, ServerState::Connected { client: now, .. } if Arc::ptr_eq(now, client))
+    }
+
+    /// Keeps `tools`, current for the connection's `generation`.
+    fn list(&mut self, tools: Vec<Tool>, generation: u64) {
+        self.tools = tools;
+        self.tools_generation = generation;
+        self.tools_tried = generation;
+        self.lists_kept += 1;
     }
 
     /// Spends one restart.
@@ -439,6 +484,12 @@ impl ServerSlot {
             .retain(|t| now.saturating_duration_since(*t) < window);
         self.recent_restarts.push_back(now);
         self.restarts = self.restarts.saturating_add(1);
+    }
+
+    /// Takes back the restart just spent.
+    fn return_restart(&mut self) {
+        self.recent_restarts.pop_back();
+        self.restarts = self.restarts.saturating_sub(1);
     }
 
     /// Reads the server's state without changing it. Checking a stdio process reaps it if it
@@ -485,23 +536,26 @@ impl ServerSlot {
                 gate: None,
                 retry_after: None,
             },
-            ServerState::Connected { client, stdio } => match client.gone() {
-                None => ServerView {
-                    status: Status::Connected,
-                    error: None,
-                    last_error: self.last_error.clone(),
-                    stderr: None,
-                    pid: stdio.as_ref().map(|s| s.pid()),
-                    gate: None,
-                    retry_after: None,
-                },
-                Some(reason) => down(
-                    reason,
-                    stdio
-                        .as_ref()
-                        .and_then(|s| stderr_excerpt(&s.stderr_tail())),
-                ),
-            },
+            // A server that only ended the session is not down: the next call starts another.
+            ServerState::Connected { client, stdio } => {
+                match client.gone().filter(|why| why != SESSION_ENDED) {
+                    None => ServerView {
+                        status: Status::Connected,
+                        error: None,
+                        last_error: self.last_error.clone(),
+                        stderr: None,
+                        pid: stdio.as_ref().map(|s| s.pid()),
+                        gate: None,
+                        retry_after: None,
+                    },
+                    Some(reason) => down(
+                        reason,
+                        stdio
+                            .as_ref()
+                            .and_then(|s| stderr_excerpt(&s.stderr_tail())),
+                    ),
+                }
+            }
             ServerState::Down => down(
                 self.last_error
                     .clone()
@@ -2157,6 +2211,7 @@ struct Connection {
     client: Arc<Client>,
     stdio: Option<Arc<StdioTransport>>,
     tools: Vec<Tool>,
+    tools_generation: u64,
 }
 
 /// Startup diagnostics never quote the command, server response, or child stderr: a crashed
@@ -2197,6 +2252,9 @@ struct BootOutcome {
 /// One budget per server, including lookups and writes that have no RPC timeout.
 struct Startup {
     deadline: Instant,
+    /// How long this start may take.
+    limit: Duration,
+    /// How long a request may take on the connection it opens.
     timeout: Duration,
     /// For the connection it opens: [`ClientOptions::call_timeout`].
     call_timeout: Duration,
@@ -2214,10 +2272,21 @@ impl Startup {
     fn new(timeout: Duration, call_timeout: Duration) -> Self {
         Self {
             deadline: Instant::now() + timeout,
+            limit: timeout,
             timeout,
             call_timeout,
             child: Mutex::new(StartupChild::Pending),
         }
+    }
+
+    /// Ends the start sooner, for a call with only `left` to go. The connection serves other calls
+    /// too, so its requests keep their full time.
+    fn within(mut self, left: Option<Duration>) -> Self {
+        if let Some(left) = left.filter(|left| *left < self.limit) {
+            self.deadline = Instant::now() + left;
+            self.limit = left;
+        }
+        self
     }
 
     fn remaining(&self) -> Duration {
@@ -2227,7 +2296,7 @@ impl Startup {
     fn timeout_error(&self) -> StartFailure {
         StartFailure::plain(format!(
             "MCP startup timed out after {}",
-            human_duration(self.timeout)
+            human_duration(self.limit)
         ))
     }
 
@@ -2328,11 +2397,15 @@ fn open_connection(
         client_version: ENGINE_VERSION.into(),
         request_timeout: startup.timeout,
         call_timeout,
+        // A call goes only to a server whose tools it was checked against, so a new session is a new
+        // connection, with its own list.
+        renew_sessions: false,
         ..ClientOptions::default()
     };
     let client = Client::connect(transport, handler, options)
         .map_err(|e| start_failure("initialize", &e, stdio.as_deref()))?;
     startup.check()?;
+    let tools_generation = client.tools_generation();
     let tools = client
         .tools()
         .map_err(|e| start_failure("tools/list", &e, stdio.as_deref()))?;
@@ -2347,6 +2420,7 @@ fn open_connection(
         client: Arc::new(client),
         stdio,
         tools,
+        tools_generation,
     })
 }
 
@@ -2426,7 +2500,7 @@ fn retire(
 fn lost_connection(client: &Client, error: &McpError) -> Option<String> {
     matches!(
         error,
-        McpError::Closed | McpError::Io(_) | McpError::Transport(_)
+        McpError::Closed | McpError::Io(_) | McpError::Transport(_) | McpError::SessionExpired
     )
     .then(|| client.gone().unwrap_or_else(|| error.to_string()))
 }
@@ -2506,19 +2580,30 @@ impl Revival {
 }
 
 /// A connection a call just saw fail, with why.
-struct Lost<'a> {
-    client: &'a Arc<Client>,
+struct Lost {
+    client: Arc<Client>,
     reason: String,
 }
 
 /// A connection to call on. `restarted_because` is set when getting it took a restart, and
 /// says why the server had been down. `contract` is what the connection's tool list says
-/// about the tool being called, read with the connection, or `None` when the list leaves the
-/// tool out.
+/// about the tool being called, or `None` when the list leaves the tool out. `unread` says why the
+/// server's current list couldn't be read.
 struct Live {
     client: Arc<Client>,
     restarted_because: Option<String>,
     contract: Option<ToolContract>,
+    unread: Option<String>,
+}
+
+impl Live {
+    /// [`recheck`] against this connection's list, which must be one Ouro could read.
+    fn recheck(&self, args: &Value, cleared: bool, look: bool) -> Result<ToolContract, Breach> {
+        match &self.unread {
+            Some(why) => Err(Breach::Unread(why.clone())),
+            None => recheck(self.contract.clone(), args, cleared, look),
+        }
+    }
 }
 
 /// No connection: why the server is down, and what Ouro did about it.
@@ -2533,6 +2618,7 @@ struct Sending<'a> {
     ctx: &'a ToolContext,
     cancel: &'a CancelToken,
     limit: Option<Duration>,
+    within: Within,
     server: &'a str,
     server_idx: usize,
     revival: Revival,
@@ -2567,6 +2653,38 @@ fn when(ms: u64) -> String {
     )
 }
 
+/// A send that ended with its server, so whether the call took effect is unknown.
+struct CutOff {
+    /// Why the server stopped, as its restart told it.
+    why: String,
+    /// Whether the tool said then that repeating the call is safe.
+    repeatable: bool,
+}
+
+/// How long one call may take in all, when it has a limit.
+#[derive(Clone, Copy)]
+struct Within(Option<(Instant, Duration)>);
+
+impl Within {
+    fn new(limit: Option<Duration>) -> Self {
+        Self(limit.map(|limit| (Instant::now(), limit)))
+    }
+
+    fn left(self) -> Option<Duration> {
+        self.0
+            .map(|(started, limit)| limit.saturating_sub(started.elapsed()))
+    }
+
+    fn is_over(self) -> bool {
+        self.left().is_some_and(|left| left.is_zero())
+    }
+
+    /// How long the call had, once that is over.
+    fn spent(self) -> Option<Duration> {
+        self.0.filter(|_| self.is_over()).map(|(_, limit)| limit)
+    }
+}
+
 /// Why a call is not sent under the contract its connection lists for its tool now.
 #[derive(Debug, PartialEq, Eq)]
 enum Breach {
@@ -2578,6 +2696,9 @@ enum Breach {
     NeedsApproval,
     /// The arguments don't fit the tool's input schema there.
     Arguments(Vec<String>),
+    /// The server's tools may have changed and its current list couldn't be read, so what the call
+    /// needs now is unknown.
+    Unread(String),
 }
 
 impl Breach {
@@ -2594,6 +2715,9 @@ impl Breach {
                     "{server} changed what {tool} takes: {}",
                     problems.join("; ")
                 )
+            }
+            Breach::Unread(why) => {
+                format!("Ouro couldn't read the current tool list of {server}: {why}")
             }
         }
     }
@@ -2625,8 +2749,8 @@ fn recheck(
 }
 
 /// The reply to a call Ouro did not send, because the server it would go to came back listing
-/// its tool differently. `restarted_because` says why the server was down when this call
-/// restarted it; `None` when an earlier call did.
+/// its tool differently, or changed its tools while it ran. `restarted_because` says why the server
+/// was down when this call restarted it.
 fn not_sent(
     call: &str,
     server: &str,
@@ -2636,10 +2760,10 @@ fn not_sent(
 ) -> String {
     let restart = match restarted_because {
         Some(why) => format!(
-            "Ouro {} the server for this call because it was down: {why}.",
+            " Ouro {} the server for this call because it was down: {why}.",
             revival.done
         ),
-        None => format!("Its tools changed when Ouro {} it.", revival.done),
+        None => String::new(),
     };
     let next = match breach {
         Breach::Gone => "Your tool list shows what the server offers now.".to_string(),
@@ -2648,9 +2772,10 @@ fn not_sent(
         Breach::Arguments(_) => {
             format!("Call `{call}` again with arguments that fit its new input schema.")
         }
+        Breach::Unread(_) => format!("Call `{call}` again to have Ouro try the list again."),
     };
     format!(
-        "`{call}` did not run, because {}. {restart} {next}",
+        "`{call}` did not run, because {}.{restart} {next}",
         breach.reason(&format!("the `{server}` MCP server"), "it")
     )
 }
@@ -2668,6 +2793,7 @@ fn not_run_again(head: &str, call: &str, revival: Revival, breach: &Breach) -> S
         Breach::Arguments(_) => {
             "Check whether it took effect before you call it again with arguments that fit its new input schema."
         }
+        Breach::Unread(_) => "Check whether it took effect before you call it again.",
     };
     format!(
         "{head} Ouro {} it and it is running again, but did not run the call again, because {}. {next}",
@@ -2869,11 +2995,7 @@ impl McpClientTools {
                 slot.boot_failures = 0;
                 slot.boot_retry_at = None;
                 slot.stderr_file = self.keep_stderr(&slot.entry.name, None);
-                slot.tools = conn.tools;
-                slot.state = ServerState::Connected {
-                    client: conn.client,
-                    stdio: conn.stdio,
-                };
+                slot.install(conn);
                 guard.rebuild_routes();
             }
             Err(failure) => {
@@ -3023,8 +3145,15 @@ impl McpClientTools {
     /// list of the connection it is sent on. When the server is down (its process exited, its
     /// connection closed, or `lost` is the connection a call just saw fail), this retires the
     /// dead connection, reaping its process, and starts the server again once if the restart
-    /// policy allows, first waiting out the backoff.
-    fn live_client(&self, idx: usize, tool: &str, lost: Option<Lost<'_>>) -> Result<Live, NotLive> {
+    /// policy allows, first waiting out the backoff. A server that only ended the session gets a
+    /// new one at once, and that spends no restart: servers do it to every idle client.
+    fn live_client(
+        &self,
+        idx: usize,
+        tool: &str,
+        lost: Option<&Lost>,
+        within: Within,
+    ) -> Result<Live, NotLive> {
         let shut_down = || NotLive {
             down: "Ouro shut its MCP servers down".into(),
             outcome: String::new(),
@@ -3046,9 +3175,7 @@ impl McpClientTools {
             };
             match std::mem::replace(&mut slot.state, ServerState::Down) {
                 ServerState::Connected { client, stdio } => {
-                    let failed_here = lost
-                        .as_ref()
-                        .is_some_and(|l| Arc::ptr_eq(l.client, &client));
+                    let failed_here = lost.is_some_and(|l| Arc::ptr_eq(&l.client, &client));
                     match client.gone() {
                         None if !failed_here => {
                             let live = Arc::clone(&client);
@@ -3057,11 +3184,12 @@ impl McpClientTools {
                                 client: live,
                                 restarted_because: None,
                                 contract: slot.contract(tool),
+                                unread: None,
                             });
                         }
                         gone => {
                             let reason = gone
-                                .or_else(|| lost.as_ref().map(|l| l.reason.clone()))
+                                .or_else(|| lost.map(|l| l.reason.clone()))
                                 .unwrap_or_else(|| "the connection failed".into());
                             Some((client, stdio, reason))
                         }
@@ -3073,10 +3201,19 @@ impl McpClientTools {
                 }
             }
         };
+        let mut session_ended = false;
+        let mut last_failure = None;
         if let Some((client, stdio, reason)) = retiring {
-            // Closing waits briefly for the process, so it runs outside the state lock.
-            let (reason, stderr) = retire(&client, stdio.as_deref(), reason, &self.redactor);
+            session_ended = reason == SESSION_ENDED;
+            let (reason, stderr) = if session_ended {
+                // Calls the server took before that may still be answered; the last one closes it.
+                (reason, None)
+            } else {
+                // Closing waits briefly for the process, so it runs outside the state lock.
+                retire(&client, stdio.as_deref(), reason, &self.redactor)
+            };
             if let Some(slot) = self.lock_inner().slots.get_mut(idx) {
+                last_failure = slot.last_error.take().filter(|_| session_ended);
                 slot.fail(reason, stderr);
             }
         }
@@ -3095,7 +3232,12 @@ impl McpClientTools {
                 .last_error
                 .clone()
                 .unwrap_or_else(|| "it stopped".into());
-            match restart_gate(&slot.recent_restarts, now, &self.restart_policy) {
+            let gate = if session_ended {
+                Gate::Go
+            } else {
+                restart_gate(&slot.recent_restarts, now, &self.restart_policy)
+            };
+            match gate {
                 Gate::Go => {
                     if slot
                         .previous_start
@@ -3107,15 +3249,30 @@ impl McpClientTools {
                             outcome: "The previous startup is still stopping.".into(),
                         });
                     }
-                    slot.spend_restart(now, self.restart_policy.window);
-                    let startup = Arc::new(Startup::new(self.start_limit(), self.call_timeout));
+                    if within.is_over() {
+                        return Err(NotLive {
+                            down,
+                            outcome: "The call's time ran out before Ouro could start it.".into(),
+                        });
+                    }
+                    if !session_ended {
+                        slot.spend_restart(now, self.restart_policy.window);
+                    }
+                    let startup = Startup::new(self.start_limit(), self.call_timeout);
+                    let startup = Arc::new(startup.within(within.left()));
                     slot.previous_start = Arc::downgrade(&startup);
                     slot.state = ServerState::Starting(Arc::clone(&startup));
                     break (slot.entry.clone(), down, startup);
                 }
                 Gate::Wait(delay) => {
                     drop(inner);
-                    std::thread::sleep(delay);
+                    std::thread::sleep(within.left().map_or(delay, |left| left.min(delay)));
+                    if within.is_over() {
+                        return Err(NotLive {
+                            down,
+                            outcome: "The call's time ran out before Ouro could start it.".into(),
+                        });
+                    }
                 }
                 Gate::Capped(after) => {
                     return Err(NotLive {
@@ -3145,25 +3302,32 @@ impl McpClientTools {
                 let Some(slot) = inner.slots.get_mut(idx) else {
                     return Err(shut_down());
                 };
-                slot.tools = conn.tools;
-                slot.state = ServerState::Connected {
-                    client: Arc::clone(&conn.client),
-                    stdio: conn.stdio,
-                };
+                let client = Arc::clone(&conn.client);
+                slot.install(conn);
+                if session_ended {
+                    slot.last_error = last_failure;
+                }
                 // The restarted server may list different tools, so the call is checked
                 // against what it lists now.
                 let contract = slot.contract(tool);
                 inner.rebuild_routes();
                 Ok(Live {
-                    client: conn.client,
+                    client,
                     restarted_because: Some(down),
                     contract,
+                    unread: None,
                 })
             }
             Err(failure) => {
                 let next = match inner.slots.get_mut(idx) {
                     Some(slot) => {
                         slot.fail(failure.error.clone(), None);
+                        // Cut short by a call that left it less than half its time, the start says
+                        // nothing of the server, and the calls after it keep the restart.
+                        let cut_short = within.is_over() && startup.limit < self.start_limit() / 2;
+                        if cut_short && !failure.crashed && !session_ended {
+                            slot.return_restart();
+                        }
                         match restart_gate(
                             &slot.recent_restarts,
                             Instant::now(),
@@ -3654,9 +3818,171 @@ impl McpClientTools {
     }
 }
 
+impl McpClientTools {
+    /// [`Self::live_client`], with what the server lists for `tool` now.
+    fn live_now(
+        &self,
+        idx: usize,
+        tool: &str,
+        mut lost: Option<Lost>,
+        cancel: &CancelToken,
+        within: Within,
+    ) -> Result<Live, NotLive> {
+        let mut restarted_because: Option<String> = None;
+        let mut losses = 0;
+        loop {
+            let mut live = self.live_client(idx, tool, lost.as_ref(), within)?;
+            // The first real failure is the one to tell of.
+            restarted_because = restarted_because
+                .filter(|why| why != SESSION_ENDED)
+                .or(live.restarted_because.take());
+            live.restarted_because.clone_from(&restarted_because);
+            match self.current_contract(idx, &live.client, tool, cancel, within) {
+                Ok(contract) => {
+                    live.contract = contract;
+                    return Ok(live);
+                }
+                Err(e) => match lost_connection(&live.client, &e) {
+                    // Another connection may have replaced it, or it stopped before it could say:
+                    // the one that comes next has its own list. Twice is enough for a server that
+                    // stops whenever it is asked.
+                    Some(reason) if losses < 2 => {
+                        losses += 1;
+                        lost = Some(Lost {
+                            client: live.client,
+                            reason,
+                        });
+                    }
+                    _ => {
+                        live.unread = Some(e.to_string());
+                        return Ok(live);
+                    }
+                },
+            }
+        }
+    }
+
+    /// What server `idx` lists for `tool` now, on the connection `client`: from the list Ouro has
+    /// while it is current, and read again otherwise. A busy server is waited for as long as for a
+    /// call. Fails as a lost connection once another one has replaced `client`.
+    fn current_contract(
+        &self,
+        idx: usize,
+        client: &Arc<Client>,
+        tool: &str,
+        cancel: &CancelToken,
+        within: Within,
+    ) -> Result<Option<ToolContract>, McpError> {
+        let patience = Within::new(Some(within.left().unwrap_or(self.call_timeout)));
+        let mut reads = 0;
+        let mut last = None;
+        loop {
+            // Asked before the generation: a stream that opens counts there first.
+            let deaf = client.deaf();
+            let generation = client.tools_generation();
+            let lists_kept = {
+                let inner = self.lock_inner();
+                let slot = inner.slots.get(idx).filter(|slot| slot.is_on(client));
+                let slot = slot.ok_or(McpError::Closed)?;
+                // A call that has read the list itself goes by what it reads from then on.
+                if !deaf && reads == 0 && slot.tools_generation >= generation {
+                    return Ok(slot.contract(tool));
+                }
+                slot.lists_kept
+            };
+            let left = patience.left().unwrap_or_default();
+            let tools = match client.read_tools(cancel, left) {
+                Ok(tools) => tools,
+                // Over HTTP one request ends sooner than a call may take.
+                Err(McpError::Timeout { .. }) if !patience.is_over() => continue,
+                Err(e) => return Err(e),
+            };
+            reads += 1;
+            let (contract, settled) = {
+                let mut inner = self.lock_inner();
+                let slot = inner.slots.get_mut(idx).filter(|slot| slot.is_on(client));
+                let slot = slot.ok_or(McpError::Closed)?;
+                let contract = slot.contract_in(&tools, tool);
+                if slot.lists_kept == lists_kept {
+                    slot.list(tools, generation.max(slot.tools_generation));
+                    inner.rebuild_routes();
+                    (contract, true)
+                } else {
+                    // Another list was kept during this read. Which is the newer one is unknown, so
+                    // where they differ the server is asked again.
+                    let settled = contract == slot.contract(tool);
+                    (contract, settled)
+                }
+            };
+            if settled && client.tools_generation() == generation {
+                return Ok(contract);
+            }
+            // A change announced during the read takes another look. A server that announces one
+            // each time is taken at its word once it lists the tool the same way twice.
+            if settled && reads >= 4 && last.as_ref() == Some(&contract) {
+                return Ok(contract);
+            }
+            if reads >= 8 {
+                return Err(McpError::Protocol(format!(
+                    "`{tool}` kept changing while Ouro read it"
+                )));
+            }
+            last = Some(contract);
+        }
+    }
+
+    /// Takes over the changed tool lists of running servers for the model, waiting briefly for one
+    /// it hasn't asked for yet. One that doesn't come stays as it was: a call is checked again
+    /// before it is sent.
+    fn refresh_listed(&self) {
+        let until = Instant::now() + CHANGED_LIST_WAIT;
+        let changed: Vec<_> = {
+            let mut inner = self.lock_inner();
+            let slots = inner.slots.iter_mut().enumerate();
+            slots
+                .filter_map(|(idx, slot)| {
+                    let ServerState::Connected { client, .. } = &slot.state else {
+                        return None;
+                    };
+                    let generation = client.tools_generation();
+                    if slot.tools_generation >= generation || client.gone().is_some() {
+                        return None;
+                    }
+                    let asked = (slot.tools_tried < generation).then(|| {
+                        let (client, (tx, rx)) = (Arc::clone(client), mpsc::channel());
+                        std::thread::spawn(move || {
+                            let _ = client.tools();
+                            let _ = tx.send(());
+                        });
+                        rx
+                    });
+                    let client = Arc::clone(client);
+                    slot.tools_tried = generation;
+                    Some((idx, client, asked))
+                })
+                .collect()
+        };
+        for (idx, client, asked) in changed {
+            if let Some(asked) = asked {
+                let _ = asked.recv_timeout(until.saturating_duration_since(Instant::now()));
+            }
+            let Some((tools, generation)) = client.known_tools() else {
+                continue;
+            };
+            let mut inner = self.lock_inner();
+            let slot = inner.slots.get_mut(idx).filter(|slot| slot.is_on(&client));
+            if let Some(slot) = slot.filter(|slot| slot.tools_generation < generation) {
+                slot.list(tools, generation);
+                inner.rebuild_routes();
+            }
+        }
+    }
+}
+
 impl ToolExecutor for McpClientTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.ensure_connected();
+        self.refresh_listed();
         let guard = self.lock_inner();
         let mut out = Vec::new();
         // Two tools can share an exposed name (`a.b` and `a_b`). A call reaches the last listed, as
@@ -3810,10 +4136,11 @@ impl McpClientTools {
                 problems.join("; ")
             ));
         }
-        let planned = route.contract;
+        let tool = route.contract.name;
         let cleared = ctx.approved || cancel.is_granted();
+        let within = Within::new(limit);
 
-        let mut first = match self.live_client(route.server_idx, &planned.name, None) {
+        let first = match self.live_now(route.server_idx, &tool, None, cancel, within) {
             Ok(live) => live,
             Err(not) => {
                 return self.failure(&format!(
@@ -3824,7 +4151,7 @@ impl McpClientTools {
         };
         // A server that came back since the call was planned may list the tool differently,
         // or not at all: the call is sent only under what this connection lists.
-        let contract = match recheck(first.contract.take(), &args, cleared, cancel.is_look()) {
+        let contract = match first.recheck(&args, cleared, cancel.is_look()) {
             Ok(contract) => contract,
             Err(breach) => {
                 return self.failure(&not_sent(
@@ -3844,6 +4171,7 @@ impl McpClientTools {
             ctx,
             cancel,
             limit,
+            within,
             server: &server,
             server_idx: route.server_idx,
             revival,
@@ -4132,6 +4460,7 @@ impl McpClientTools {
             ctx,
             cancel,
             limit,
+            within,
             server,
             server_idx,
             revival,
@@ -4141,38 +4470,210 @@ impl McpClientTools {
         let (limit, revival) = (*limit, *revival);
         let known = |out| (out, false);
         let unknown = |why: &str| (self.failure(why), true);
-        let lost = match first.client.call_tool_with(
-            &contract.name,
-            args.clone(),
-            self.meta_for(sending, &contract),
-            Some(cancel),
-            limit,
-        ) {
-            Ok(result) => {
-                let open =
-                    contract.trades() && result.is_error && unanswered::leaves_open(&result.text());
-                let note = first.restarted_because.map(|why| {
-                    format!(
-                        "[Ouro {} the `{server}` MCP server for this call because it was down: {why}. {}]",
-                        revival.done, revival.lost
-                    )
-                });
-                let mut out = self.outcome(&result, note);
-                if open {
-                    out.content
-                        .push_str("\n\n[Whether it took effect is unknown.]");
-                }
-                return (out, open);
+        let within = *within;
+        let cleared = ctx.approved || cancel.is_granted();
+        let tool = contract.name;
+        let mut first = Some(first);
+        let mut restarted_because = None;
+        // The connection the last send failed on, and the send that may have taken effect.
+        let mut lost: Option<Lost> = None;
+        let mut cut: Option<CutOff> = None;
+        let mut sessions_ended = 0;
+        // Every send, the first and any after it, goes through the same check of the list of the
+        // connection it goes out on.
+        loop {
+            let cut_now = lost.is_some() && cut.is_some() && sessions_ended == 0;
+            let live = match first.take() {
+                Some(first) => self
+                    .live_now(*server_idx, &tool, None, cancel, within)
+                    .map(|mut live| {
+                        live.restarted_because = live.restarted_because.or(first.restarted_because);
+                        live
+                    }),
+                None => self.live_now(*server_idx, &tool, lost.take(), cancel, within),
+            };
+            if let Some(cut) = cut.as_mut().filter(|_| cut_now) {
+                let why = match &live {
+                    Ok(live) => live.restarted_because.clone(),
+                    Err(not) => Some(not.down.clone()),
+                };
+                cut.why = why.unwrap_or_else(|| std::mem::take(&mut cut.why));
             }
-            Err(e) => match lost_connection(&first.client, &e) {
-                Some(reason) => reason,
-                None if matches!(&e, McpError::Timeout { method } if method == "initialize") => {
+            let head = cut.as_ref().map(|cut| {
+                format!(
+                    "`{}` may not have finished, because the `{server}` MCP server stopped during the call: {}.",
+                    call.name, cut.why
+                )
+            });
+            if cancel.is_cancelled() {
+                return (
+                    self.failure(&match head {
+                        Some(head) => {
+                            format!(
+                                "{head} Ouro did not run it again, because the turn was stopped."
+                            )
+                        }
+                        None => format!(
+                            "`{}` did not run, because the turn was stopped first.",
+                            call.name
+                        ),
+                    }),
+                    cut.is_some(),
+                );
+            }
+            let live = match (live, &head) {
+                (Ok(live), _) => live,
+                (Err(not), Some(head)) => return unknown(&format!("{head} {}", not.outcome)),
+                (Err(not), None) => {
                     return known(self.failure(&format!(
-                        "`{}` did not run: the `{server}` MCP server had ended its session and did not start a new one in time.",
-                        call.name
+                        "`{}` did not run because the `{server}` MCP server is down: {}. {}",
+                        call.name, not.down, not.outcome
                     )));
                 }
-                None if matches!(e, McpError::Timeout { .. }) => {
+            };
+            // A session that ended is not an outage: nobody needs to hear of it.
+            restarted_because = (live.restarted_because.clone())
+                .filter(|why| why != SESSION_ENDED)
+                .or(restarted_because);
+            if let (Some(head), Some(cut)) = (&head, &cut) {
+                // Whether the first send took effect is unknown: the call runs again only when the
+                // tool said that repeating it is safe, and still says so.
+                let unsafe_because = if !cut.repeatable {
+                    Some(format!(
+                        "`{}` is not marked read-only or idempotent",
+                        call.name
+                    ))
+                } else if live
+                    .contract
+                    .as_ref()
+                    .is_some_and(|listed| !listed.repeatable)
+                {
+                    Some(format!(
+                        "it no longer marks `{}` read-only or idempotent",
+                        call.name
+                    ))
+                } else {
+                    None
+                };
+                if let Some(why) = unsafe_because {
+                    return unknown(&format!(
+                        "{head} Ouro {} it and it is running again, but did not run the call again, because {why}. Check whether it took effect before you call it again.",
+                        revival.done
+                    ));
+                }
+            }
+            if let Some(limit) = within.spent().map(human_duration) {
+                return (self.failure(&match head {
+                    Some(head) => format!("{head} Ouro did not run it again, because its {limit} were over."),
+                    None => format!(
+                        "`{}` did not run, because its {limit} were over before the `{server}` MCP server was ready.",
+                        call.name
+                    ),
+                }), cut.is_some());
+            }
+            // A server that came back or changed its tools since the call was planned may list the
+            // tool differently, or not at all: the call is sent only under what it lists now.
+            let contract = match live.recheck(args, cleared, cancel.is_look()) {
+                Ok(contract) => contract,
+                Err(breach) => {
+                    return (
+                        self.failure(&match &head {
+                            Some(head) => not_run_again(head, &call.name, revival, &breach),
+                            None => not_sent(
+                                &call.name,
+                                &server,
+                                revival,
+                                restarted_because.as_deref(),
+                                &breach,
+                            ),
+                        }),
+                        cut.is_some(),
+                    );
+                }
+            };
+            if let Some(why) = contract.below_family(&call.name, &args, ctx.trust) {
+                return (
+                    self.failure(&match head {
+                        Some(head) => format!("{head} {why}"),
+                        None => why,
+                    }),
+                    cut.is_some(),
+                );
+            }
+            let answer = live.client.call_tool_with(
+                &contract.name,
+                args.clone(),
+                self.meta_for(sending, &contract),
+                Some(cancel),
+                within.left(),
+            );
+            let error = match answer {
+                Ok(result) => {
+                    let note = match &cut {
+                        Some(cut) => Some(format!(
+                            "[The `{server}` MCP server stopped during this call: {}. Ouro {} it and ran the call again, which is safe because `{}` is marked read-only or idempotent. {}]",
+                            cut.why, revival.done, call.name, revival.lost
+                        )),
+                        None => restarted_because.map(|why| {
+                            format!(
+                                "[Ouro {} the `{server}` MCP server for this call because it was down: {why}. {}]",
+                                revival.done, revival.lost
+                            )
+                        }),
+                    };
+                    let open = result.is_error
+                        && (cut.is_some()
+                            || (contract.trades() && unanswered::leaves_open(&result.text())));
+                    let mut out = self.outcome(&result, note);
+                    if open {
+                        out.content
+                            .push_str("\n\n[Whether it took effect is unknown.]");
+                    }
+                    return (out, open);
+                }
+                Err(error) => error,
+            };
+            // The server had ended the session, so this send did not run. The call goes out once more
+            // on a new session, checked against that one's list.
+            if matches!(error, McpError::SessionExpired) {
+                sessions_ended += 1;
+                if sessions_ended > 1 {
+                    return (self.failure(&match head {
+                        Some(head) => format!(
+                            "{head} Ouro did not run it again, because the server then ended its session twice in a row."
+                        ),
+                        None => format!(
+                            "`{}` did not run: the `{server}` MCP server ended its session twice in a row. Call it again to try a new one.",
+                            call.name
+                        ),
+                    }), cut.is_some());
+                }
+                lost = Some(Lost {
+                    client: live.client,
+                    reason: SESSION_ENDED.into(),
+                });
+                continue;
+            }
+            if let Some(head) = head {
+                return unknown(&format!(
+                    "{head} Ouro {} it and ran the call again, and that failed too: {error}",
+                    revival.done
+                ));
+            }
+            if let Some(reason) = lost_connection(&live.client, &error) {
+                cut = Some(CutOff {
+                    why: reason.clone(),
+                    repeatable: contract.repeatable,
+                });
+                sessions_ended = 0;
+                lost = Some(Lost {
+                    client: live.client,
+                    reason,
+                });
+                continue;
+            }
+            match error {
+                McpError::Timeout { .. } => {
                     let how = match limit {
                         Some(limit) => format!("did not finish within {}", human_duration(limit)),
                         None => {
@@ -4185,95 +4686,14 @@ impl McpClientTools {
                         call.name
                     ));
                 }
-                None => {
-                    let failed = format!("MCP call failed: {e}");
-                    if leaves_call_open(&e) || (contract.trades() && rpc_leaves_open(&e)) {
+                error => {
+                    let failed = format!("MCP call failed: {error}");
+                    if leaves_call_open(&error) || (contract.trades() && rpc_leaves_open(&error)) {
                         return unknown(&format!("{failed}. Whether it took effect is unknown."));
                     }
                     return known(self.failure(&failed));
                 }
-            },
-        };
-
-        // The server stopped while the call was running, so whether the call took effect is
-        // unknown: it runs again only when the tool says repeating it is safe.
-        let second = self.live_client(
-            *server_idx,
-            &contract.name,
-            Some(Lost {
-                client: &first.client,
-                reason: lost.clone(),
-            }),
-        );
-        let why = match &second {
-            Ok(live) => live.restarted_because.clone().unwrap_or(lost),
-            Err(not) => not.down.clone(),
-        };
-        let head = format!(
-            "`{}` may not have finished, because the `{server}` MCP server stopped during the call: {why}.",
-            call.name
-        );
-        let second = match second {
-            Ok(live) => live,
-            Err(not) => return unknown(&format!("{head} {}", not.outcome)),
-        };
-        if !contract.repeatable {
-            return unknown(&format!(
-                "{head} Ouro {} it and it is running again, but did not run the call again, because `{}` is not marked read-only or idempotent. Check whether it took effect before you call it again.",
-                revival.done, call.name
-            ));
-        }
-        // Repeating is safe only if the server still says so as it lists the tool now, and the
-        // call still fits what it lists.
-        let again = match second.contract {
-            Some(listed) if !listed.repeatable => {
-                return unknown(&format!(
-                    "{head} Ouro {} it and it is running again, but did not run the call again, because it no longer marks `{}` read-only or idempotent. Check whether it took effect before you call it again.",
-                    revival.done, call.name
-                ));
-            }
-            listed => match recheck(
-                listed,
-                args,
-                ctx.approved || cancel.is_granted(),
-                cancel.is_look(),
-            ) {
-                Ok(again) => again,
-                Err(breach) => {
-                    return unknown(&not_run_again(&head, &call.name, revival, &breach));
-                }
-            },
-        };
-        if let Some(why) = again.below_family(&call.name, args, ctx.trust) {
-            return unknown(&format!("{head} {why}"));
-        }
-        match second.client.call_tool_with(
-            &again.name,
-            args.clone(),
-            self.meta_for(sending, &again),
-            Some(cancel),
-            limit,
-        ) {
-            Ok(result) => {
-                let mut out = self.outcome(
-                    &result,
-                    Some(format!(
-                        "[The `{server}` MCP server stopped during this call: {why}. Ouro {} it and ran the call again, which is safe because `{}` is marked read-only or idempotent. {}]",
-                        revival.done, call.name, revival.lost
-                    )),
-                );
-                // An error here is about the second try and says nothing of the first.
-                let open = again.once && result.is_error;
-                if open {
-                    out.content
-                        .push_str("\n\n[Whether the first try took effect is unknown.]");
-                }
-                (out, open)
-            }
-            Err(e) => unknown(&format!(
-                "{head} Ouro {} it and ran the call again, and that failed too: {e}",
-                revival.done
-            )),
+            };
         }
     }
 }
@@ -5408,11 +5828,11 @@ mod tests {
                 None,
                 &Breach::NeedsApproval
             ),
-            "`mcp__mock__do_thing` did not run, because the `mock` MCP server now marks it destructive, so calling it needs approval. Its tools changed when Ouro reconnected to it. Call `mcp__mock__do_thing` again to ask for approval."
+            "`mcp__mock__do_thing` did not run, because the `mock` MCP server now marks it destructive, so calling it needs approval. Call `mcp__mock__do_thing` again to ask for approval."
         );
         assert_eq!(
             not_sent("mcp__mock__read_item", "mock", restart, None, &arguments),
-            "`mcp__mock__read_item` did not run, because the `mock` MCP server changed what it takes: $.version: missing required field; $.id: expected a string, got an integer. Its tools changed when Ouro restarted it. Call `mcp__mock__read_item` again with arguments that fit its new input schema."
+            "`mcp__mock__read_item` did not run, because the `mock` MCP server changed what it takes: $.version: missing required field; $.id: expected a string, got an integer. Call `mcp__mock__read_item` again with arguments that fit its new input schema."
         );
 
         let head = "`mcp__mock__x` may not have finished, because the `mock` MCP server stopped during the call: the connection closed.";
