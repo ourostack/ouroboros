@@ -5,7 +5,7 @@
 
 use crate::common::*;
 use ouro_arc::InboundEvent;
-use ouro_core::exec::{ManualClock, Trust};
+use ouro_core::exec::{Clock, ManualClock, Trust};
 use ouro_sense_host::host::Said;
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::runner::{REFUSAL_REPLY, TurnReply, TurnRequest};
@@ -1273,7 +1273,10 @@ fn a_replayed_hand_back_finds_its_tool_send_in_the_thread_or_the_legacy_session(
         let mut said = inbound("chat-dm", "c1", "alice-ext", "k1", "what time's the van?");
         said.transport_meta = json!({"message_id": "m1", "reply_to": {"message_id": "van"}});
         // A side turn took the unread message and wrote with a tool just before restart.
-        rig.store.answer_beside(&side, FIRST, 1).unwrap();
+        let before_restart = clock.now_ms();
+        rig.store
+            .answer_beside(&side, FIRST, before_restart)
+            .unwrap();
         for (key, turn) in [
             (FIRST.to_string(), None),
             (format!("back:{FIRST}"), Some(&side)),
@@ -1287,7 +1290,7 @@ fn a_replayed_hand_back_finds_its_tool_send_in_the_thread_or_the_legacy_session(
                 idempotency_key: &key,
                 payload: &payload,
             };
-            rig.store.record_inbound(&event, 1).unwrap();
+            rig.store.record_inbound(&event, before_restart).unwrap();
         }
         let (client, _) = connect(&rig.host, "chat", "tok-chat", typing());
         assert!(client.wait_connected(T));
