@@ -997,7 +997,8 @@ fn the_ouro_v2_binary_boots_a_synthetic_bundle_end_to_end() {
     assert_eq!(v["data"]["mode"], "local", "{v}");
     let said = String::from_utf8_lossy(&turn.stderr);
     assert!(said.contains("daemon isn't running"), "{said}");
-    assert!(said.contains(&format!("ouro-v2 up --bundle {b}")), "{said}");
+    let up = format!("ouro-v2 up --bundle {}", ouro_core::ouro_cli::shell_word(b));
+    assert!(said.contains(&up), "{said}");
 
     // Whoever asks for a local turn isn't told of it.
     let asked = run_bin(&["run-turn", "--bundle", b, "--local", "--message", "hi"]);
@@ -1447,7 +1448,7 @@ fn run_turn_reaches_an_agent_by_name() {
         v["next"][0]["command"],
         format!(
             "ouro-v2 run-turn --bundle {} --session orca-worker --message <next> --json",
-            agent_home.join("aria.ouro").display()
+            ouro_core::ouro_cli::path_word(&agent_home.join("aria.ouro"))
         )
     );
 
@@ -3067,4 +3068,110 @@ fn the_undo_runs_with_the_daemon_dead() {
     assert!(!out.status.success(), "{said}");
     assert!(said.contains("only an agent kept in"), "{said}");
     assert!(!elsewhere.join("state/undo.json").exists());
+}
+
+/// #5060: what `ouro-v2` says to run next works when it is pasted into any of the system's shells.
+#[test]
+fn a_suggested_command_runs_in_every_shell() {
+    let folder = Path::new(env!("CARGO_BIN_EXE_ouro-v2")).parent().unwrap();
+    let mut dirs = vec![folder.to_path_buf()];
+    dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(dirs).unwrap();
+    #[cfg(unix)]
+    let shells: [(&str, &[&str], &str); 1] = [("sh", &[], "exit $?")];
+    #[cfg(windows)]
+    let shells: [(&str, &[&str], &str); 3] = [
+        ("cmd", &["/D", "/Q"], "exit %errorlevel%"),
+        (
+            "powershell",
+            &["-NoProfile", "-Command", "-"],
+            "exit $LASTEXITCODE",
+        ),
+        (
+            "pwsh",
+            &["-NoProfile", "-Command", "-"],
+            "exit $LASTEXITCODE",
+        ),
+    ];
+    let paste = |(shell, args, end): (&str, &[&str], &str), command: &str| {
+        let mut child = Command::new(shell)
+            .args(args)
+            .env("PATH", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut typed = child.stdin.take().unwrap();
+        let line_end = if cfg!(windows) { "\r\n" } else { "\n" };
+        let lines = format!("{command}{line_end}{end}{line_end}");
+        std::io::Write::write_all(&mut typed, lines.as_bytes()).unwrap();
+        drop(typed);
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let problem = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{shell}: {command}\n{said}{problem}");
+        said
+    };
+    // Short, because a Mac allows a socket 104 bytes of path.
+    for name in ["agents", "my (b)"] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(name);
+        std::fs::create_dir(&home).unwrap();
+        let root = bundle(&home, "synthetic");
+        let program = home.join(
+            Path::new(env!("CARGO_BIN_EXE_ouro-v2"))
+                .file_name()
+                .unwrap(),
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_ouro-v2"), &program).unwrap();
+        #[cfg(windows)]
+        std::fs::copy(env!("CARGO_BIN_EXE_ouro-v2"), &program).unwrap();
+
+        let moved = call(&["migrate-arc", "--bundle", root.to_str().unwrap()]);
+        assert_eq!(moved.exit, 0);
+        let turn = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["run-turn", "--message", "hi", "--bundle"])
+            .arg(&root)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&turn.stderr);
+        let start = said.split("To start the daemon: `").nth(1).expect(&said);
+        let start = start.split('`').next().unwrap();
+        for shell in shells {
+            let started = paste(shell, &format!("{start} --synthetic --json"));
+            assert!(started.contains("synthetic"), "{start}: {started}");
+            let down = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+                .args(["down", "--bundle"])
+                .arg(&root)
+                .status();
+            assert!(down.unwrap().success());
+            let version = format!("{} --version", ouro_core::ouro_cli::program_word(&program));
+            assert!(paste(shell, &version).contains("ouro-v2"), "{version}");
+            let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+                .args(["up", "--synthetic", "--json", "--bundle"])
+                .arg(&root)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let up: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(out.status.success(), "{up}");
+            let next: Vec<&str> = up["next"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|step| step["command"].as_str().unwrap())
+                .collect();
+            let (status, down) = (next[0], next[1]);
+            assert!(
+                status.contains(" status ") && down.contains(" down "),
+                "{up}"
+            );
+            println!("{}: {status}", shell.0);
+            assert!(paste(shell, status).contains("synthetic"));
+            assert!(paste(shell, down).contains("synthetic"));
+        }
+    }
 }

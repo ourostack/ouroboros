@@ -2181,7 +2181,7 @@ pub(crate) fn daemon_for(
     wait_for_daemon(root, ANSWERS_WITHIN).map_err(|problem| {
         let fix = format!(
             "nothing was done; try again once `{TOOL_NAME} status --bundle {}` answers",
-            root.display()
+            memory_cli::path_word(root)
         );
         let failed = failure(&p.command, "daemon_not_answering", problem, fix);
         Box::new(backup_cli::reply(failed, String::new()))
@@ -2402,8 +2402,9 @@ fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeB
                 thing: action.into(),
                 problem: format!("{early}{why}{text}"),
                 fix: Some(format!(
-                    "read what it did with `{TOOL_NAME} sessions --bundle {} --show {session}` before you ask again",
-                    root.display()
+                    "read what it did with `{TOOL_NAME} sessions --bundle {} --show {}` before you ask again",
+                    memory_cli::path_word(root),
+                    memory_cli::shell_word(session)
                 )),
                 actor: Some("agent-runnable".into()),
                 valid: None,
@@ -2425,8 +2426,9 @@ fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeB
         let digest = a["digest"].as_str().unwrap_or("");
         let tool = a["tool"].as_str().unwrap_or("tool");
         let resume_cmd = format!(
-            "{TOOL_NAME} approvals --bundle {} --session {session} --checkpoint {cp} --digest {digest} --json",
-            root.display()
+            "{TOOL_NAME} approvals --bundle {} --session {} --checkpoint {cp} --digest {digest} --json",
+            memory_cli::path_word(root),
+            memory_cli::shell_word(session)
         );
         out.state = OutcomeState::NeedsHuman;
         out.summary = format!("Turn paused awaiting digest-bound approval for `{tool}`.");
@@ -2454,8 +2456,9 @@ fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeB
         };
         out.next = vec![next_step(
             format!(
-                "{TOOL_NAME} run-turn --bundle {} --session {session} --message <next> --json",
-                root.display()
+                "{TOOL_NAME} run-turn --bundle {} --session {} --message <next> --json",
+                memory_cli::path_word(root),
+                memory_cli::shell_word(session)
             ),
             "continue the same conversation",
         )];
@@ -2666,11 +2669,17 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         }));
         out.next = vec![
             next_step(
-                format!("{TOOL_NAME} status --bundle {} --json", root.display()),
+                format!(
+                    "{TOOL_NAME} status --bundle {} --json",
+                    memory_cli::path_word(&root)
+                ),
                 "check daemon status",
             ),
             next_step(
-                format!("{TOOL_NAME} down --bundle {} --json", root.display()),
+                format!(
+                    "{TOOL_NAME} down --bundle {} --json",
+                    memory_cli::path_word(&root)
+                ),
                 "stop the daemon",
             ),
         ];
@@ -2991,7 +3000,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                     problem: format!("failed to launch background daemon: {e}"),
                     fix: Some(format!(
                         "run `{TOOL_NAME} up --foreground --bundle {}`",
-                        root.display()
+                        memory_cli::path_word(&root)
                     )),
                     actor: Some("agent-runnable".into()),
                     valid: None,
@@ -3043,11 +3052,17 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             }));
             out.next = vec![
                 next_step(
-                    format!("{TOOL_NAME} status --bundle {} --json", root.display()),
+                    format!(
+                        "{TOOL_NAME} status --bundle {} --json",
+                        memory_cli::path_word(&root)
+                    ),
                     "check daemon status",
                 ),
                 next_step(
-                    format!("{TOOL_NAME} down --bundle {} --json", root.display()),
+                    format!(
+                        "{TOOL_NAME} down --bundle {} --json",
+                        memory_cli::path_word(&root)
+                    ),
                     "stop the daemon",
                 ),
             ];
@@ -3085,7 +3100,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                         format!("the daemon stopped while starting{how} and left no reason{again}"),
                         format!(
                             "run `{TOOL_NAME} up --foreground --bundle {}` to see what it says",
-                            root.display()
+                            memory_cli::path_word(&root)
                         ),
                     );
                     return refused(Box::new(inspect));
@@ -3107,7 +3122,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             ),
             fix: Some(format!(
                 "run `{TOOL_NAME} doctor --bundle {} --json` or `{TOOL_NAME} up --foreground` to inspect startup",
-                root.display()
+                memory_cli::path_word(&root)
             )),
             actor: Some("agent-runnable".into()),
             valid: None,
@@ -3397,7 +3412,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         Err(problem) => {
             let fix = format!(
                 "run `{TOOL_NAME} down --bundle {}` outside any command sandbox",
-                root.display()
+                memory_cli::path_word(root)
             );
             return refused(Box::new(failure("down", "stop_failed", problem, fix)));
         }
@@ -3431,7 +3446,10 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit}),
         );
         out.next = vec![next_step(
-            format!("{TOOL_NAME} up --bundle {} --json", root.display()),
+            format!(
+                "{TOOL_NAME} up --bundle {} --json",
+                memory_cli::path_word(root)
+            ),
             "start the daemon",
         )];
         return ExecResult::Outcome {
@@ -3466,7 +3484,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         let pid = desc.pid;
         let fix = format!(
             "it was asked to stop and may do so once it catches up; check with `{TOOL_NAME} status --bundle {}`. If it never does, end process {pid}",
-            root.display()
+            memory_cli::path_word(root)
         );
         let problem = format!("the daemon for `{agent}` is still running (pid {pid}).{stays}");
         return refused(Box::new(failure("down", "still_running", problem, fix)));
@@ -3489,7 +3507,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
                 ),
                 format!(
                     "check the bundle and socket path before retrying `{TOOL_NAME} down --bundle {}`; for a custom socket, start with the original `--sense-socket` path",
-                    root.display()
+                    memory_cli::path_word(root)
                 ),
             )));
         }
@@ -3502,7 +3520,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             format!("could not remove the daemon record for `{agent}`: {error}"),
             format!(
                 "check `{TOOL_NAME} status --bundle {}` before retrying",
-                root.display()
+                memory_cli::path_word(root)
             ),
         )));
     }
@@ -3540,7 +3558,10 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         "systemd_unit": systemd_unit,
     }));
     out.next = vec![next_step(
-        format!("{TOOL_NAME} up --bundle {} --json", root.display()),
+        format!(
+            "{TOOL_NAME} up --bundle {} --json",
+            memory_cli::path_word(root)
+        ),
         "start the daemon again",
     )];
     ExecResult::Outcome {
@@ -3712,7 +3733,8 @@ fn auth_from_vault(
             return auth_refused(
                 format!("this machine's `{provider}` credential is unchanged: {e}"),
                 format!(
-                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {agent}`), then run this again"
+                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {}`), then run this again",
+                    memory_cli::shell_word(agent)
                 ),
                 "human-required",
             );
@@ -3805,7 +3827,8 @@ fn run_auth(
             return auth_refused(
                 format!("the second Copilot sign-in is still stored: {e}"),
                 format!(
-                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {agent}`), then run this again"
+                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {}`), then run this again",
+                    memory_cli::shell_word(agent)
                 ),
                 "agent-runnable",
             );
@@ -4010,14 +4033,6 @@ pub fn cli_version() -> &'static str {
     ouro_core::build::VERSION
 }
 
-fn update_word(value: &str) -> String {
-    #[cfg(windows)]
-    if value.contains('\'') {
-        return format!("'{}'", value.replace('\'', "''"));
-    }
-    memory_cli::shell_word(value)
-}
-
 fn update_command(p: &Parsed, version: Option<&str>) -> String {
     let mut command = format!("{TOOL_NAME} update");
     if let Some(tag) = version {
@@ -4025,7 +4040,7 @@ fn update_command(p: &Parsed, version: Option<&str>) -> String {
     }
     for name in ["repo", "install-dir"] {
         if let Some(value) = flag(p, name) {
-            command.push_str(&format!(" --{name} {}", update_word(value)));
+            command.push_str(&format!(" --{name} {}", memory_cli::shell_word(value)));
         }
     }
     command
@@ -4045,8 +4060,7 @@ fn runnable(program: &Path, path: Option<std::ffi::OsString>) -> String {
     {
         return TOOL_NAME.into();
     }
-    let invoke = if cfg!(windows) { "& " } else { "" };
-    format!("{invoke}{}", update_word(&program.to_string_lossy()))
+    ouro_core::ouro_cli::program_word(program)
 }
 
 /// `command`, which starts with this tool's name, as the terminal that is open now can run it.
@@ -4146,7 +4160,7 @@ fn restart_in(
                 next_step(
                     format!(
                         "{TOOL_NAME} doctor --bundle {} --json",
-                        update_word(&root.to_string_lossy())
+                        memory_cli::shell_word(&root.to_string_lossy())
                     ),
                     "confirm the daemon and its senses run the installed build",
                 ),
@@ -4931,12 +4945,8 @@ fn execute(
                 };
                 out.data = Some(ins.to_json());
                 let binary = ins.install_dir.join(target.main_binary_name());
-                let invoke = if cfg!(windows) { "& " } else { "" };
                 out.next = vec![next_step(
-                    format!(
-                        "{invoke}{} --version",
-                        update_word(&binary.to_string_lossy())
-                    ),
+                    format!("{} --version", ouro_core::ouro_cli::program_word(&binary)),
                     "confirm the installed binary version",
                 )];
                 restart_onto(&ins.install_dir, None, &mut out, &mut text);
@@ -4968,13 +4978,9 @@ fn execute(
                     how: "read the same release from every unpacked program's build record, copied them all and atomically placed them".into(),
                 };
                 out.data = Some(ins.to_json());
-                let invoke = if cfg!(windows) { "& " } else { "" };
                 out.next = vec![
                     next_step(
-                        format!(
-                            "{invoke}{} --version",
-                            update_word(&binary.to_string_lossy())
-                        ),
+                        format!("{} --version", ouro_core::ouro_cli::program_word(&binary)),
                         "confirm the installed binary version",
                     ),
                     next_step(again, "check for a newer release later"),
@@ -6191,7 +6197,7 @@ fn execute_for_bundle(
                             ),
                             format!(
                                 "run `{TOOL_NAME} senses --bundle {} --json` to see how it is now",
-                                root.display()
+                                memory_cli::path_word(root)
                             ),
                         ))
                     }
@@ -6216,7 +6222,7 @@ fn execute_for_bundle(
                                 ),
                                 format!(
                                     "run `{TOOL_NAME} senses --bundle {} {flag} --json` again",
-                                    root.display()
+                                    memory_cli::path_word(root)
                                 ),
                             )
                         } else {
@@ -6319,7 +6325,7 @@ fn execute_for_bundle(
                 next_step(
                     format!(
                         "{TOOL_NAME} senses --bundle {} {} --json",
-                        root.display(),
+                        memory_cli::path_word(root),
                         if pause { "--pause" } else { "--resume" }
                     ),
                     "ask again once the daemon answers, so it confirms this",
@@ -6583,8 +6589,9 @@ fn execute_for_bundle(
                                 thing: "run-turn".into(),
                                 problem: msg,
                                 fix: Some(format!(
-                                    "run `{TOOL_NAME} doctor --json`: if it lists the turn as still running, let it finish or stop it with `{TOOL_NAME} cancel --bundle {0} --session {session}`; otherwise look for the reply with `{TOOL_NAME} sessions --bundle {0} --show {session}` before you send it again",
-                                    daemon.bundle().root().display()
+                                    "run `{TOOL_NAME} doctor --json`: if it lists the turn as still running, let it finish or stop it with `{TOOL_NAME} cancel --bundle {0} --session {1}`; otherwise look for the reply with `{TOOL_NAME} sessions --bundle {0} --show {1}` before you send it again",
+                                    memory_cli::path_word(daemon.bundle().root()),
+                                    memory_cli::shell_word(session)
                                 )),
                                 actor: Some("agent-runnable".into()),
                                 valid: None,
@@ -6604,7 +6611,7 @@ fn execute_for_bundle(
                 }
             } else {
                 if !asked_local {
-                    let root = daemon.bundle().root().display();
+                    let root = memory_cli::path_word(daemon.bundle().root());
                     eprintln!(
                         "{TOOL_NAME}: {agent}'s daemon isn't running, so this command runs the turn itself. To start the daemon: `{TOOL_NAME} up --bundle {root}`"
                     );
@@ -6751,7 +6758,10 @@ fn execute_for_bundle(
                 };
                 out.data = Some(summary.to_data_json());
                 out.next = vec![next_step(
-                    format!("{TOOL_NAME} chat --session {}", summary.session),
+                    format!(
+                        "{TOOL_NAME} chat --session {}",
+                        memory_cli::shell_word(&summary.session)
+                    ),
                     "resume this chat session",
                 )];
                 ExecResult::Outcome {
@@ -7285,11 +7295,22 @@ fn name_agent_in_command(command: &str, who: &str) -> String {
     let Some(rest) = command.strip_prefix(&start) else {
         return command.to_string();
     };
-    let named = rest
+    let mut quote = None;
+    let unquoted: String = rest
         .replace(r"\'", "")
-        .split('\'')
-        .step_by(2)
-        .flat_map(str::split_whitespace)
+        .chars()
+        .filter(|&c| {
+            match quote {
+                Some(open) if open == c => quote = None,
+                None if matches!(c, '\'' | '"') => quote = Some(c),
+                None => return true,
+                _ => {}
+            }
+            false
+        })
+        .collect();
+    let named = unquoted
+        .split_whitespace()
         .any(|word| ["--bundle", "--agent", "--fleet"].contains(&word));
     let name = COMMANDS
         .iter()
@@ -7425,13 +7446,14 @@ mod tests {
             .path()
             .join(format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&program, "").unwrap();
-        assert!(runnable(&program, None).contains(&*program.to_string_lossy()));
+        let whole = ouro_core::ouro_cli::program_word(&program);
+        assert_eq!(runnable(&program, None), whole);
         let other = tempfile::tempdir().unwrap();
         std::fs::write(other.path().join(program.file_name().unwrap()), "").unwrap();
         let on_path = |dirs: &[&Path]| Some(std::env::join_paths(dirs).unwrap());
         assert_eq!(runnable(&program, on_path(&[dir.path()])), TOOL_NAME);
         let shadowed = runnable(&program, on_path(&[other.path(), dir.path()]));
-        assert!(shadowed.contains(&*program.to_string_lossy()), "{shadowed}");
+        assert_eq!(shadowed, whole);
     }
 
     #[test]
@@ -7933,6 +7955,7 @@ mod tests {
     #[test]
     fn update_follow_up_keeps_the_selected_repo_and_install_directory() {
         for dir in ["/opt/shared bin", r"C:\Program Files\Ouro"] {
+            let shown = memory_cli::shell_word(dir);
             let args = [
                 "update",
                 "--repo",
@@ -7947,12 +7970,12 @@ mod tests {
             };
             assert_eq!(
                 suggested_install(&p, updater::NOT_INSTALLED, "v2-alpha.20"),
-                format!("ouro-v2 update --repo owner/repo --install-dir '{dir}'")
+                format!("ouro-v2 update --repo owner/repo --install-dir {shown}")
             );
             assert_eq!(
                 update_command(&p, Some("v2-alpha.20")),
                 format!(
-                    "ouro-v2 update --version v2-alpha.20 --repo owner/repo --install-dir '{dir}'"
+                    "ouro-v2 update --version v2-alpha.20 --repo owner/repo --install-dir {shown}"
                 )
             );
         }
@@ -8160,6 +8183,7 @@ mod follow_up_tests {
             "'why `ouro-v2 status` failed'",
             "'what --agent does'",
             r"'it'\''s --bundle'",
+            r#""it's --bundle""#,
         ] {
             assert_eq!(
                 named(&format!("ouro-v2 memory search {words} --json")),

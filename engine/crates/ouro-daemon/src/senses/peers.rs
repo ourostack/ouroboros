@@ -794,14 +794,19 @@ pub fn check(
 
 /// What the agent is told when lines of a peer's doctor turned red.
 fn red_prompt(name: &str, host: &str, agent: &str, fresh: &[String]) -> String {
+    let look = format!(
+        "~/.local/bin/ouro-v2 doctor --bundle ~/AgentBundles/{}.ouro",
+        ouro_core::ouro_cli::posix_word(agent)
+    );
     format!(
         "{name}'s own doctor on {host} has {} line(s) that turned red:\n{}\n{name} may not have \
          noticed. Ask it whether it is on this, and help where you can. Reminders after {} \
          hours skip fixes that need a person. Now: \
-         `ssh {host} '~/.local/bin/ouro-v2 doctor --bundle ~/AgentBundles/{agent}.ouro'`.",
+         `ssh {host} {}`.",
         fresh.len(),
         fresh.join("\n"),
         SAY_AGAIN.as_secs() / 3600,
+        ouro_core::ouro_cli::shell_word(&look),
     )
 }
 
