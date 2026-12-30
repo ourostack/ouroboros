@@ -254,6 +254,25 @@ impl Record {
     }
 }
 
+struct StoppedProbe(File);
+
+impl StoppedProbe {
+    fn acquire(lock: File) -> io::Result<Option<Self>> {
+        match lock.try_lock_shared() {
+            Ok(()) => Ok(Some(Self(lock))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+impl Drop for StoppedProbe {
+    fn drop(&mut self) {
+        // A fork can retain a copy of the description after this status read.
+        let _ = self.0.unlock();
+    }
+}
+
 fn latest(root: &Path) -> io::Result<Option<Interruption>> {
     // Windows won't let a reader inspect an exclusively locked file. Lock beside the
     // record, not on it, and never create either file for a status request.
@@ -262,17 +281,19 @@ fn latest(root: &Path) -> io::Result<Option<Interruption>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let stopped = match lock.try_lock_shared() {
-        Ok(()) => true,
-        Err(std::fs::TryLockError::WouldBlock) => false,
-        Err(std::fs::TryLockError::Error(e)) => return Err(e),
-    };
+    latest_with_lock(root, lock)
+}
+
+fn latest_with_lock(root: &Path, lock: File) -> io::Result<Option<Interruption>> {
+    let stopped = StoppedProbe::acquire(lock)?;
     let record = Record::read(root)?;
     // During startup the lock can already belong to the replacement, while the
     // record still names the process that died.
     let died = record.panicked.or_else(|| {
         (record.active).filter(|run| {
-            stopped || run.panic_at_ms.is_some() || !ouro_core::turn::is_os_pid_alive(run.pid)
+            stopped.is_some()
+                || run.panic_at_ms.is_some()
+                || !ouro_core::turn::is_os_pid_alive(run.pid)
         })
     });
     if let Some(run) = died {
@@ -285,14 +306,49 @@ fn latest(root: &Path) -> io::Result<Option<Interruption>> {
 /// install panic hooks, take the run lock or deliver notices.
 pub(crate) struct Foreground {
     root: PathBuf,
-    lock: File,
+    lock: ForegroundLock,
     run: Run,
     serving: OnceLock<Record>,
     seen_at_ms: AtomicU64,
     finished: OnceLock<()>,
 }
 
+struct ForegroundLock(File);
+
+impl Drop for ForegroundLock {
+    fn drop(&mut self) {
+        // A fork can retain a copy during setup or beyond the foreground's lifetime.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Foreground {
+    fn prepare(
+        root: &Path,
+        lock: ForegroundLock,
+        run: impl FnOnce() -> io::Result<Run>,
+    ) -> io::Result<Arc<Self>> {
+        // This start may panic too, and there is one panic file. Keep what it says of a run that
+        // served.
+        if let Ok(record) = Record::read(root)
+            && record.panicked.is_none()
+            && record
+                .active
+                .as_ref()
+                .is_some_and(|run| run.panic_at_ms.is_some())
+        {
+            save(root, RECORD, &record)?;
+        }
+        Ok(Arc::new(Self {
+            root: root.to_owned(),
+            lock,
+            run: run()?,
+            serving: OnceLock::new(),
+            seen_at_ms: AtomicU64::new(0),
+            finished: OnceLock::new(),
+        }))
+    }
+
     fn watch(self: &Arc<Self>) {
         let active = Arc::downgrade(self);
         let previous = std::panic::take_hook();
@@ -361,32 +417,17 @@ impl Daemon {
                 e => return Err(e.into()),
             }
         }
-        // This start may panic too, and there is one panic file. Keep what it says of a run that
-        // served.
-        if let Ok(record) = Record::read(root)
-            && record.panicked.is_none()
-            && record
-                .active
-                .as_ref()
-                .is_some_and(|run| run.panic_at_ms.is_some())
-        {
-            save(root, RECORD, &record)?;
-        }
-        Ok(Arc::new(Foreground {
-            root: root.to_owned(),
-            lock,
-            run: Run {
+        let lock = ForegroundLock(lock);
+        Foreground::prepare(root, lock, || {
+            Ok(Run {
                 id: getrandom::u64().map_err(|e| io::Error::other(e.to_string()))?,
                 pid: std::process::id(),
                 started_at_ms: self.clock().now_ms(),
                 panic_at_ms: None,
                 panic_at: None,
                 frozen: None,
-            },
-            serving: OnceLock::new(),
-            seen_at_ms: AtomicU64::new(0),
-            finished: OnceLock::new(),
-        }))
+            })
+        })
     }
 
     /// Tells the agent of an interruption, then records this run in its place.
@@ -441,7 +482,7 @@ impl Daemon {
             // Either way round, since a clock can be set back.
             if active.seen_at_ms.load(Ordering::Relaxed).abs_diff(now) >= SEEN_EVERY_MS {
                 active.seen_at_ms.store(now, Ordering::Relaxed);
-                let _ = (active.lock).set_modified(UNIX_EPOCH + Duration::from_millis(now));
+                let _ = (active.lock.0).set_modified(UNIX_EPOCH + Duration::from_millis(now));
             }
         }
     }
@@ -465,7 +506,7 @@ impl Daemon {
                         "Could not record the daemon exit in {RECORD}: {e}"
                     );
                 }
-                if let Err(e) = active.lock.unlock() {
+                if let Err(e) = active.lock.0.unlock() {
                     let _ = writeln!(io::stderr(), "Could not release {LOCK}: {e}");
                 }
             });
@@ -480,5 +521,155 @@ impl Daemon {
                 status["last_interruption_error"] = json!(format!("Cannot read {RECORD}: {e}"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("state")).unwrap();
+        File::create(root.path().join(LOCK)).unwrap();
+        root
+    }
+
+    fn open(root: &Path) -> File {
+        File::options()
+            .read(true)
+            .write(true)
+            .open(root.join(LOCK))
+            .unwrap()
+    }
+
+    fn assert_excluded(file: &File) {
+        assert!(matches!(
+            file.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    fn active_record() -> Record {
+        Record {
+            active: Some(Run {
+                id: 1,
+                pid: std::process::id(),
+                started_at_ms: 1,
+                panic_at_ms: None,
+                panic_at: None,
+                frozen: None,
+            }),
+            ..Record::default()
+        }
+    }
+
+    #[test]
+    fn foreground_setup_and_drop_release_with_copied_files_retained() {
+        for failure in [false, true] {
+            let root = fixture();
+            let file = open(root.path());
+            file.try_lock().unwrap();
+            let copy = file.try_clone().unwrap();
+            let lock = ForegroundLock(file);
+            let observer = open(root.path());
+            assert_excluded(&observer);
+            let foreground = Foreground::prepare(root.path(), lock, || {
+                assert_excluded(&observer);
+                if failure {
+                    return Err(io::Error::other("synthetic run identity failure"));
+                }
+                Ok(active_record().active.unwrap())
+            });
+            if failure {
+                assert!(foreground.is_err());
+            } else {
+                let foreground = foreground.unwrap();
+                assert_excluded(&observer);
+                drop(foreground);
+            }
+            observer.try_lock().unwrap();
+            drop(copy);
+            let contender = open(root.path());
+            assert_excluded(&contender);
+            observer.unlock().unwrap();
+            contender.try_lock().unwrap();
+            contender.unlock().unwrap();
+        }
+    }
+
+    #[test]
+    fn stopped_probes_release_with_copied_files_retained() {
+        let root = fixture();
+        let first = StoppedProbe::acquire(open(root.path())).unwrap().unwrap();
+        let first_copy = first.0.try_clone().unwrap();
+        let second = StoppedProbe::acquire(open(root.path())).unwrap().unwrap();
+        let second_copy = second.0.try_clone().unwrap();
+        let observer = open(root.path());
+        assert_excluded(&observer);
+        let independent = fixture();
+        let other = open(independent.path());
+        other.try_lock().unwrap();
+        other.unlock().unwrap();
+        drop(first);
+        assert_excluded(&observer);
+        drop(second);
+        observer.try_lock().unwrap();
+        drop(first_copy);
+        drop(second_copy);
+        let contender = open(root.path());
+        assert_excluded(&contender);
+        observer.unlock().unwrap();
+        contender.try_lock().unwrap();
+        contender.unlock().unwrap();
+    }
+
+    #[test]
+    fn latest_releases_copied_probe_on_success_and_read_errors() {
+        for malformed in [None, Some(RECORD), Some(PANIC), Some(FROZEN)] {
+            for active in [false, true] {
+                let root = fixture();
+                if active {
+                    save(root.path(), RECORD, &active_record()).unwrap();
+                }
+                if let Some(path) = malformed {
+                    std::fs::write(root.path().join(path), "invalid").unwrap();
+                }
+                let probe = open(root.path());
+                let copy = probe.try_clone().unwrap();
+                let result = latest_with_lock(root.path(), probe);
+                if malformed.is_some_and(|path| path != FROZEN || active) {
+                    assert!(result.is_err());
+                } else {
+                    assert_eq!(result.unwrap().is_some(), active);
+                }
+                let successor = open(root.path());
+                successor.try_lock().unwrap();
+                drop(copy);
+                let observer = open(root.path());
+                assert_excluded(&observer);
+                successor.unlock().unwrap();
+                observer.try_lock().unwrap();
+                observer.unlock().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn refused_status_probe_never_unlocks_an_active_owner() {
+        let root = fixture();
+        save(root.path(), RECORD, &active_record()).unwrap();
+        let owner = open(root.path());
+        owner.try_lock().unwrap();
+        assert!(latest(root.path()).unwrap().is_none());
+        let observer = open(root.path());
+        assert_excluded(&observer);
+        std::fs::write(root.path().join(RECORD), "invalid").unwrap();
+        assert!(latest(root.path()).is_err());
+        assert_excluded(&observer);
+        owner.unlock().unwrap();
+        observer.try_lock().unwrap();
+        observer.unlock().unwrap();
     }
 }

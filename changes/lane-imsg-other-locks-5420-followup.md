@@ -1,0 +1,1 @@
+Prevent inherited file handles from keeping completed local operations locked. History maintenance, first backups, agent setup, minder setup, daemon startup and status checks, friction processing, and sealed A2A key storage now release their coordination locks explicitly while preserving existing ownership, serialization, and storage safeguards.
