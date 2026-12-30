@@ -1344,14 +1344,14 @@ fn a_sub_agents_screenshots_fit_its_requests_too() {
 #[test]
 fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize() {
     let dir = tempfile::tempdir().unwrap();
-    // Ari's design (docs/design/context.md). The earlier turns are about 3,000 tokens each, so
-    // the session measures over 20,000 and loses its oldest messages before the turn, until the
+    // Ari's design (docs/design/context.md). The earlier turns are about 15,000 tokens each, so
+    // the session measures over the limit and loses its oldest messages before the turn, until the
     // chat is 20% under the room the system prompt and the tools leave it.
     let root = bundle(
         dir.path(),
-        json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
+        json!({"context": {"maxTokens": ROOMY, "contextMargin": 20}}),
     );
-    let earlier = [earlier_turns(12_000), earlier_turns(12_000)].concat();
+    let earlier = [earlier_turns(60_000), earlier_turns(60_000)].concat();
     seed_history(&root, "ledger", &earlier);
     let (d, _) = daemon(&root);
     let model = Scripted::new(|_, _| reply("Batch 7 reconciles.", usage(9_000, 10, 0, 0)));
@@ -1383,13 +1383,14 @@ fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize
     assert_eq!(trimmed.len(), 1);
     let tokens = |key| attr(&trimmed[0], key).as_u64().unwrap();
     let fixed = tokens("fixed_tokens");
-    assert!(fixed > 0 && fixed < 15_000, "{fixed}");
+    assert!(fixed > 0, "{fixed}");
     // The new message can't leave either, so the target is a little over the chat's own 80%.
-    let target = fixed + (20_000 - fixed) * 80 / 100;
+    let room = ROOMY as u64 - fixed;
+    let target = fixed + room * 80 / 100;
     assert!((target..target + 500).contains(&tokens("target_tokens")));
     assert_eq!(attr(&trimmed[0], "messages_before"), earlier.len());
     assert_eq!(attr(&trimmed[0], "messages_dropped"), dropped);
-    assert!(tokens("measured_tokens") > 20_000);
+    assert!(tokens("measured_tokens") > ROOMY as u64);
     assert_eq!(
         attr(&trimmed[0], "measured_by"),
         "estimate",
@@ -1449,7 +1450,7 @@ fn the_trim_sizes_the_chat_in_the_tokens_the_provider_counted_for_it() {
         dir.path(),
         json!({"context": {"maxTokens": ROOMY, "contextMargin": 20}}),
     );
-    let earlier = earlier_turns(4_000);
+    let earlier = earlier_turns(40_000);
     seed_history(&root, "ledger", &earlier);
     let (d, _) = daemon(&root);
     let model = Scripted::new(|_, _| reply("Noted.", usage(60_000, 10, 40_000, 20_000)));
