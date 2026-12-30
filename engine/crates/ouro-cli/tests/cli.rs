@@ -96,6 +96,47 @@ fn help_json_describes_every_command_with_flags_effects_and_refusals() {
     assert_eq!(json_of(&call(&["--help", "--json"]))["tool"], "ouro-v2");
 }
 
+/// macOS's `security` prints the record of the item it removes.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn removing_a_credential_prints_only_our_own_answer() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let root = bundle(home, "anthropic");
+    for tool in ["security", "secret-tool"] {
+        let rel = format!("bin/{tool}");
+        write(
+            home,
+            &rel,
+            "#!/bin/sh\ncase \"$1\" in\n\
+             delete-generic-password|clear) echo \"$1\" >> \"$HOME/asked\"; echo 'keychain: \"login\"'; echo 'password has been deleted.' >&2;;\n\
+             lookup) exit 1;;\n\
+             *) exit 44;;\n\
+             esac\n",
+        );
+        let mode = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(home.join(rel), mode).unwrap();
+    }
+    let path = format!("{}/bin:{}", home.display(), std::env::var("PATH").unwrap());
+    let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["auth", "--provider", "anthropic", "--delete", "--json"])
+        .arg("--bundle")
+        .arg(&root)
+        .env("HOME", home)
+        .env("PATH", path)
+        .env_remove("OURO_AGENT_HOME")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(home.join("asked").exists(), "{out:?}");
+    let answer: Value =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert_eq!(answer["data"]["deleted"], true);
+    assert!(out.stderr.is_empty(), "{out:?}");
+}
+
 #[test]
 fn usage_errors_name_the_valid_choices_and_exit_2() {
     let out = call(&["frobnicate", "--json"]);

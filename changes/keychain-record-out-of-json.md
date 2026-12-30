@@ -1,0 +1,1 @@
+On a Mac, `ouro-v2 auth --delete --json` and a `hatch` that puts things back print only their own answer. The Keychain's record of the removed item used to come before it, so a program couldn't read the JSON.
