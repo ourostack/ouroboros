@@ -2,7 +2,7 @@
 
 use crate::common::*;
 use ouro_arc::TurnStatus;
-use ouro_core::Trust;
+use ouro_core::exec::{ManualClock, Trust};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::relay::RelayContext;
 use ouro_sense_host::relay::{Handed, Relayed};
@@ -773,29 +773,38 @@ fn a_line_told_before_a_turn_stood_still_stays_told() {
     }
 }
 
+/// A turn reads a line and loses its model. If it wrote to the chat in between, it may have told
+/// the line, so the line waits for it to be tried again, and gets its own turn if it is given up.
 #[test]
-fn a_line_told_before_an_outage_is_not_told_again() {
+fn a_line_read_before_an_outage_is_told_by_one_turn() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    for (told, turns) in [(true, 0), (false, 1)] {
+    for (wrote, answers, turns) in [(true, true, 0), (true, false, 1), (false, true, 1)] {
+        let case = format!("wrote: {wrote}, answers: {answers}");
         let (reading, read) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
         let (reads, goes) = (Arc::clone(&reading), Arc::clone(&read));
         let own = Arc::new(AtomicUsize::new(0));
         let alone = Arc::clone(&own);
+        let asked = AtomicUsize::new(0);
         let runner = FnRunner::new(move |req, _| {
             if req.text.contains("Checked: nine.") {
                 alone.fetch_add(1, SeqCst);
                 return TurnReply::Text("It comes at nine.".into());
             }
-            reads.pass();
-            assert_eq!(req.cancel.take_steering().len(), 1);
-            goes.pass();
+            if asked.fetch_add(1, SeqCst) == 0 {
+                reads.pass();
+                assert_eq!(req.cancel.take_steering().len(), 1);
+                goes.pass();
+            } else if answers {
+                return TurnReply::Text("At nine.".into());
+            }
             TurnReply::Failed {
                 retryable: true,
                 outage: true,
                 detail: "the provider is down".into(),
             }
         });
-        let rig = rig_with(runner, |_| {});
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let rig = rig_on(clock.clone(), runner, |_| {});
         let (client, _) = connect(&rig.host, "chat", "tok-chat", text_caps());
         assert!(client.wait_connected(T));
         let person = inbound("chat-dm", "c1", "alice-ext", "ask", "When is the van?");
@@ -813,15 +822,23 @@ fn a_line_told_before_an_outage_is_not_told_again() {
         );
         reading.release();
         read.wait_reached(1);
-        if told {
+        if wrote {
             rig.host.turn_wrote("chat-dm:c1");
         }
         read.release();
-        wait_for("the line to be settled", || {
+        let settled = || {
             let turn = rig.store.turn_attempt("chat:chat-dm:relay:van-result");
             (turn.unwrap()).is_some_and(|t| t.status == TurnStatus::Completed)
+        };
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(settled(), !wrote, "{case}: before the turn is tried again");
+        wait_for("the line to be settled", || {
+            clock.advance(60_000);
+            rig.host.poll_outage_replays();
+            assert!(rig.host.wait_idle(T));
+            settled()
         });
-        assert_eq!(own.load(SeqCst), turns, "told: {told}");
+        assert_eq!(own.load(SeqCst), turns, "{case}");
         client.shutdown();
     }
 }

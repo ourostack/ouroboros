@@ -1628,6 +1628,32 @@ fn a_resumed_answer_that_tells_a_hand_off_goes_though_another_copy_answered() {
     client.shutdown();
 }
 
+/// The turn wrote something after it read the line and was cut off, then another copy answers
+/// `k2`. Those words may have been about something else, so the line still gets its own turn.
+#[test]
+fn a_hand_off_read_before_other_words_still_goes_when_another_copy_answers() {
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let copies = Arc::new(Judges::default());
+    copies.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    *copies.verdict.lock().unwrap() = Some(Say::Done);
+    let rig = cut_off_with_a_line(&clock, copies, || {});
+    rig.store.mark_handed_told(LINE, clock.now_ms()).unwrap();
+    let (client, rec) = connect(&rig.host, "imessage", "tok-im", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("both to be settled", || {
+        clock.advance(60_000);
+        rig.host.poll_outage_replays();
+        assert!(rig.host.wait_idle(T));
+        completed(&rig, ASKED) && completed(&rig, LINE)
+    });
+    let texts = rec.texts();
+    assert!(
+        matches!(&texts[..], [one] if one.starts_with("News:") && one.contains(LINK)),
+        "{texts:?}"
+    );
+    client.shutdown();
+}
+
 /// The turn that read the line stopped for a yes, and nobody knows whether its card arrived. It
 /// may never go on, so the line doesn't wait for it.
 #[test]
