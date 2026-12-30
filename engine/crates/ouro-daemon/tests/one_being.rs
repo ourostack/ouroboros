@@ -2056,6 +2056,41 @@ fn a_step_they_were_told_about_stays_open_until_that_is_compared() {
     assert_eq!(step(3)["status"], "kept");
 }
 
+/// The agent may leave a held step open for good, so that reply has to give the rows too.
+#[test]
+fn a_step_left_open_to_compare_still_gets_its_asks_parts_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    write(
+        &root,
+        "desk/site/launch/task.md",
+        "---\nstatus: processing\n---\n\n## Steps\n\n\
+         | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+         | book-room | - | - | pending | - |\n",
+    );
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    inbound(&d, "ask", OWNER_CHAT, OWNER, None, "hi");
+    let kind = ouro_arc::KIND_OBLIGATIONS;
+    let ask = json!({"status":"asked", "words":"share photos and tidy up", "keptBy":"site/launch",
+        "steps":[{"step":"share photos"}, {"step":"tidy the garage"}],
+        "createdAt":"2026-07-01T10:00:00Z", "origin":{"friendId":"friend-owner"}});
+    let arc = d.arc_store().unwrap();
+    arc.put_record(kind, "older", &ask).unwrap();
+    clock.advance(MIN);
+    delivered(&d, "album", OWNER_CHAT, "you'll get your own Photos album");
+
+    let input = json!({"action":"step", "id":"older", "step_number":1, "note":"I can email them"});
+    let held = call(&d, "planner", "track_promise", input);
+    assert_eq!(held["still_open"], "share photos", "{held}");
+    assert_eq!(held["card_updates"].as_array().unwrap().len(), 2, "{held}");
+    let next = held["next"].as_str().unwrap();
+    assert!(next.starts_with("not ticked yet"), "{next}");
+    let saved = arc.get_record(kind, "older").unwrap().unwrap().body;
+    assert_eq!(saved["steps"][0]["keptBy"], "site/launch#share-photos");
+    assert_eq!(saved["steps"][1]["keptBy"], "site/launch#tidy-the-garage");
+}
+
 #[test]
 fn a_busy_board_keeps_every_gap_on_its_asks_line() {
     let dir = tempfile::tempdir().unwrap();

@@ -693,14 +693,17 @@ impl MemoryTools {
             body["steps"][number - 1]["compared"] =
                 json!({"in": ctx.session_id, "newest": told.newest});
             body["updatedAt"] = json!(now);
+            let named = self.name_parts(&id, &mut body, false)?;
             self.store
                 .cas_update(kind, &id, record.generation, &body)
                 .map_err(|e| e.to_string())?;
             self.after_write();
-            return Ok(self.redacted_json(&json!({
+            let mut reply = json!({
                 "still_open": wanted, "step_number": number, "id": id,
                 "you_told_them": told.said, "next": told.next,
-            })));
+            });
+            self.card_updates(&mut reply, &body, &named);
+            return Ok(self.redacted_json(&reply));
         }
         let on_card = rows::Cards::default().unfinished(&self.bundle_root, &body, number);
         let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
