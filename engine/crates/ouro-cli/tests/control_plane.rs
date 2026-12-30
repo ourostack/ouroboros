@@ -401,12 +401,7 @@ fn check_mcp_refusal(response: ouro_providers::FakeResponse, trust: Trust) {
     assert_eq!(data["silent"], false);
     let text = reply_text(reply).to_lowercase().replace('’', "'");
     eprintln!("{}", reply_text(reply));
-    assert!(
-        text.contains("received")
-            && text.contains("refused")
-            && text.contains("don't send it again"),
-        "{text}"
-    );
+    assert_eq!(reply_text(reply), ouro_daemon::REFUSAL_REPLY);
     assert!(!text.contains("request_only") && !text.contains("500"));
     assert_eq!(reply_text(&results[1]), "no pending messages");
     assert_eq!(wire.request_count(), 1);
