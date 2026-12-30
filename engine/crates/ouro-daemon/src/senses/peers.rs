@@ -1362,6 +1362,72 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_confirmation_is_separate_and_only_for_an_unknown_timeout() {
+        for (error, confirmed, expected_confirmations) in [
+            ("connection timed out", true, 1),
+            ("connection timed out", false, 1),
+            ("connection refused", true, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::create_dir_all(root.join("psyche")).unwrap();
+            std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+            std::fs::write(
+                root.join("agent.json"),
+                json!({
+                    "name":"watcher",
+                    "outward":{"provider":"synthetic","model":"synthetic"},
+                    "inner":{"provider":"synthetic","model":"synthetic"},
+                    "senses":{"a2a":{"enabled":true}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let peers = root.join("state/senses/a2a");
+            std::fs::create_dir_all(&peers).unwrap();
+            std::fs::write(
+                peers.join("peers.json"),
+                json!([{"name":"Fern","did":"did:key:fern","url":"http://fern.example.invalid:9"}])
+                    .to_string(),
+            )
+            .unwrap();
+            let daemon = Daemon::open(root).unwrap();
+            let confirmations = std::cell::Cell::new(0);
+            let confirm = |_: &Peer| {
+                confirmations.set(confirmations.get() + 1);
+                if confirmed {
+                    Ok(json!({}))
+                } else {
+                    Err("still unavailable".into())
+                }
+            };
+            for _ in 0..DARK_AFTER {
+                check_confirming(
+                    &daemon,
+                    &|_| Err(error.into()),
+                    &confirm,
+                    &|_, _| None,
+                    &|_| Some(String::new()),
+                    &|_| false,
+                    &|_, _| Err("unavailable".into()),
+                    &|| Err("unavailable".into()),
+                )
+                .unwrap();
+            }
+            assert_eq!(confirmations.get(), expected_confirmations);
+            assert_eq!(
+                daemon
+                    .arc_store()
+                    .unwrap()
+                    .list_scheduled_tasks()
+                    .unwrap()
+                    .len(),
+                usize::from(!confirmed || expected_confirmations == 0)
+            );
+        }
+    }
+
+    #[test]
     fn peer_reminders_keep_the_first_notice_but_skip_fixes_that_need_a_person()
     -> serde_json::Result<()> {
         let required = json!({"area":"custody","ok":false,"actor":"human-required",
