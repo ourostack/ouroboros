@@ -1632,7 +1632,7 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
 
     if help_flag {
         let topic = words.strip_prefix(&["help"]).unwrap_or(&words).join(" ");
-        return Ok(Parsed {
+        return with_known_topic(Parsed {
             bundle: std::cell::OnceCell::new(),
             json,
             command: "help".into(),
@@ -1670,7 +1670,18 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
     let Some((command, consumed)) = lookup(&words) else {
         return Err((unknown_command(&words), UNKNOWN_COMMAND));
     };
-    parse_command(command, consumed, &words, raw_flags, json).map_err(|u| (u, command.name))
+    parse_command(command, consumed, &words, raw_flags, json)
+        .map_err(|u| (u, command.name))
+        .and_then(with_known_topic)
+}
+
+/// Refuses `help` about a command there isn't, here where a refusal still finds the agent whose
+/// usage ledger counts it.
+fn with_known_topic(p: Parsed) -> std::result::Result<Parsed, (Usage, &'static str)> {
+    if p.command == "help" {
+        help(p.args.get("command").map(String::as_str)).map_err(|u| (u, "help"))?;
+    }
+    Ok(p)
 }
 
 /// The rest of [`parse`], once `command` is known to be the first `consumed` of `words`.
