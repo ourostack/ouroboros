@@ -5157,7 +5157,7 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
         assert!(w.clock.now_ms() < due + 10 * MINUTE);
         a.copies.beat();
         b.copies.beat();
-        let leave = a.copies.tasks_to_leave().unwrap();
+        let leave = a.copies.tasks_to_leave(&[]).unwrap();
         let now = w.clock.now_ms();
         let run = a.store.claim_due_scheduled_task(now, "run", false, &leave);
         claimed += usize::from(run.unwrap().is_some());
@@ -5167,7 +5167,7 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
         a.copies.beat();
         b.copies.beat();
         b.copies.take_in_tasks().unwrap();
-        let leave = b.copies.tasks_to_leave().unwrap();
+        let leave = b.copies.tasks_to_leave(&[]).unwrap();
         for id in ["bins", "post"] {
             assert!(
                 leave.contains(&id.to_string()),
@@ -5176,6 +5176,31 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
         }
         w.clock.advance(15 * SECOND);
     }
+}
+
+/// What lets a person's turn go first here is left to the other copy, and holds up nothing due
+/// after it.
+#[test]
+fn a_task_held_back_here_lets_the_next_one_run() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(5 * MINUTE, &[&a, &b]);
+    let due = w.clock.now_ms() + MINUTE;
+    a.remind("bins", due);
+    a.remind("post", due + 1);
+    w.clock.advance(2 * MINUTE);
+    let held = ["bins".to_string()];
+    for _ in 0..40 {
+        a.copies.beat();
+        b.copies.beat();
+        let leave = a.copies.tasks_to_leave(&held).unwrap();
+        assert!(leave.contains(&held[0]), "{leave:?}");
+        if !leave.contains(&"post".to_string()) {
+            return;
+        }
+        w.clock.advance(15 * SECOND);
+    }
+    panic!("the held task kept the next one waiting");
 }
 
 /// The result of `tool` called on `daemon` from a Family turn.

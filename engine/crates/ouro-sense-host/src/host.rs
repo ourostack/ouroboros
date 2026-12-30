@@ -381,6 +381,8 @@ struct Turn {
     started_ms: u64,
     /// Open while the turn's model loop runs.
     mailbox: Option<Mailbox>,
+    /// Its model loop has ended, so with no mailbox it isn't one that has yet to begin.
+    closed: bool,
     /// Steering messages the turn took in. They settle with it: completed when it completes,
     /// otherwise left for replay like it.
     absorbed: Vec<Job>,
@@ -460,6 +462,7 @@ impl Turn {
             attempt: None,
             started_ms: now_ms,
             mailbox: None,
+            closed: false,
             absorbed: Vec::new(),
             written_through: 0,
             spoken_through: 0,
@@ -635,6 +638,7 @@ impl Conv {
             turn_key: self.turn.key.clone(),
             ..Unseen::default()
         };
+        self.turn.closed = true;
         let Some(mailbox) = self.turn.mailbox.take() else {
             return unseen;
         };
@@ -1345,6 +1349,24 @@ impl Host {
             ))
         });
         turns
+    }
+
+    /// Whether someone's turn is still getting ready to ask its model, `within_ms` of when the host
+    /// took it up. Another agent's doesn't count, nor what this agent's own sessions hand a chat.
+    pub fn someone_waits(&self, within_ms: u64) -> bool {
+        let now = self.now();
+        lock(&self.inner.convs).values().any(|conv| {
+            let turn = &conv.turn;
+            let getting_ready = match &turn.mailbox {
+                Some(mailbox) => mailbox.token.getting_ready(),
+                None => !turn.closed,
+            };
+            getting_ready
+                && turn.transport != "a2a"
+                && !turn.opening.is_handed()
+                && !turn.opening.is_control()
+                && now.saturating_sub(turn.started_ms) < within_ms
+        })
     }
 
     /// Queues `message` as guidance for the turn running in a conversation: the turn sees it as

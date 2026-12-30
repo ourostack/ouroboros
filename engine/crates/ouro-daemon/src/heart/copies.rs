@@ -1734,8 +1734,9 @@ impl Copies {
     }
 
     /// The due tasks to leave for now, asked before each run: all but the first that is this
-    /// copy's to run.
-    pub fn tasks_to_leave(&self) -> ouro_arc::Result<Vec<String>> {
+    /// copy's to run. Those in `held` wait here, so none of them is that one: another copy can run
+    /// it, and what comes after it goes on.
+    pub fn tasks_to_leave(&self, held: &[String]) -> ouro_arc::Result<Vec<String>> {
         let mut leave = Vec::new();
         let holding = self.store.held_reminders()?;
         let now = self.clock.now_ms();
@@ -1774,7 +1775,8 @@ impl Copies {
                 continue;
             }
             let home = task.machine_id.as_deref();
-            if holding.contains_key(&key)
+            if held.contains(&task.id)
+                || holding.contains_key(&key)
                 || on.is_some()
                 || self.turn_of(&key, &chat, None, home) == Say::Wait
             {
