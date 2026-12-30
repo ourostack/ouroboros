@@ -584,7 +584,9 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
             'assigned', json_extract(i.payload, '$.scheduled_steps')))
          FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
          WHERE t.status != 'pending'
-           AND json_extract(i.payload, '$.stepped') > 0
+           -- A handed-off job was given the work, even when its first turn finished no step.
+           AND (json_extract(i.payload, '$.stepped') > 0
+             OR json_extract(i.payload, '$.session') GLOB 'scheduled:handoff-*')
            AND (instr(json_extract(i.payload, '$.message'), 'Promise-Step: ') > 0
                 OR json_array_length(i.payload, '$.scheduled_steps') > 0)
            AND (instr(json_extract(i.payload, '$.session'), ':') = 0
@@ -1095,6 +1097,71 @@ fn stop_detail(ask: &str) -> String {
     )
 }
 
+/// The model refused continuation `task_id`. A further round would put the same request to it, so
+/// there is none. Kept before the task is settled, so no copy sees it over without this.
+pub(crate) fn refused(arc: &ArcStore, task_id: &str, now: u64) -> ouro_arc::Result<()> {
+    let Some((id, _)) = task_id.rsplit_once('-').filter(|_| is_carry(task_id)) else {
+        return Ok(());
+    };
+    let _publication = publication_lock()?;
+    let stopped = arc.transaction(|tx| {
+        let Some(record) = tx.get_record(KIND, id)? else {
+            return Ok(None);
+        };
+        let mut state: Carry = serde_json::from_value(record.body)?;
+        if state.closed || state.task.as_deref() != Some(task_id) {
+            return Ok(None);
+        }
+        let left = match state.step {
+            0 => "tell them the result it already has",
+            _ => "tell them what is left as far as you know",
+        };
+        state.stop_reason = Some(format!(
+            "The model refused to carry on promise {}, so no follow-up has it. Agent-runnable: \
+             {left}. Don't repeat, reword or retry what was refused.",
+            state.ask
+        ));
+        state.ended.insert(state.round);
+        state.task = None;
+        save(tx, id, Some(record.generation), &state)?;
+        Ok(Some(format!("{}#{}", state.ask, state.step)))
+    })?;
+    match stopped {
+        Some(key) => hand_off::gave_up(arc, &key, now),
+        None => Ok(()),
+    }
+}
+
+/// Whether step `key` (`id#n`) has had a follow-up made since `since_ms` and isn't given up on:
+/// then what became of its work is that follow-up's to tell.
+pub(crate) fn followed_up(arc: &ArcStore, key: &str, since_ms: u64) -> bool {
+    let Some(stem) = key
+        .rsplit_once('#')
+        .and_then(|(ask, n)| Some(stem(ask, n.parse().ok()?)))
+    else {
+        return false;
+    };
+    // Another copy may have given up on it, and has no job here to mark.
+    let state = arc.get_record(KIND, &stem).ok().flatten();
+    if state.is_some_and(|r| !r.body["stop_reason"].is_null()) {
+        return false;
+    }
+    let made = |round: u32| arc.get_scheduled_task(&format!("{stem}-{round}")).ok()?;
+    (0..)
+        .map_while(made)
+        .any(|task| task.body.created_at_ms >= Some(since_ms))
+}
+
+/// Whether step `key` is done, or its ask is over.
+pub(crate) fn is_over(arc: &ArcStore, key: &str) -> bool {
+    let over = key.rsplit_once('#').and_then(|(ask, n)| {
+        let ask = arc.get_record(KIND_OBLIGATIONS, ask).ok()??.body;
+        let step = &ask["steps"][n.parse::<usize>().ok()?.checked_sub(1)?];
+        Some(ask["status"] != ASKED || !step["done"].is_null())
+    });
+    over == Some(true)
+}
+
 /// Keep only the delivery identity and its assignment. A failed bookkeeping write
 /// must not turn a delivered message into an invitation to send it again.
 pub(crate) fn record_delivery(arc: &ArcStore, session: &str, part: &str, receipt: &mut Value) {
@@ -1293,6 +1360,9 @@ fn carry(
     {
         if let Some(session) = ask.body["origin"]["key"].as_str() {
             arc.record_steer(&format!("{stem}:stopped"), session, reason, now)?;
+        }
+        if changed > 0 {
+            hand_off::gave_up(arc, &format!("{}#{step}", ask.id), now)?;
         }
         return Err(ouro_arc::ArcError::Invalid {
             what: "promise continuation",
@@ -1581,6 +1651,7 @@ pub(crate) fn ready(daemon: &Daemon, task: &ScheduledTask, now: u64) -> crate::R
         if let Some(session) = ask.body["origin"]["key"].as_str() {
             arc.record_steer(&format!("{id}:stopped"), session, &detail, now)?;
         }
+        hand_off::gave_up(&arc, &format!("{}#{}", state.ask, state.step), now)?;
         return Err(ouro_arc::ArcError::Invalid {
             what: "promise continuation",
             detail,

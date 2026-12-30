@@ -144,6 +144,7 @@ impl Asks {
         let unheard: Vec<String> = super::hand_off::unheard(arc)
             .into_iter()
             .filter(|job| job.plain == super::hand_off::Plain::Owed)
+            .filter(|job| job.not_before_ms <= now)
             .map(|job| job.id)
             .collect();
         lock(&self.later).retain(|id, _| {

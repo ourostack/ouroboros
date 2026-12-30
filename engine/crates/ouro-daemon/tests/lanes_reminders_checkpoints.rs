@@ -108,6 +108,11 @@ impl ScriptedModel {
         })
     }
 
+    /// What it would answer its `n`th request with, asked by another model's script.
+    pub(crate) fn script(&self, n: usize, request: &ModelRequest) -> Reply {
+        (self.script)(n, request)
+    }
+
     fn replying(text: &'static str) -> Arc<Self> {
         Self::new(move |_, _| Ok(say(text)))
     }
