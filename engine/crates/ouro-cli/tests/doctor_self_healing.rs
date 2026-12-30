@@ -457,7 +457,7 @@ fn doctor_says_a_mac_that_gets_texts_lacks_the_job_that_finds_a_dead_line_to_app
         for asked in health.incoming() {
             let mut asked = asked.unwrap();
             let _ = asked.read(&mut [0; 4096]);
-            let body = json!({"ok": true, "apple_push": "receiving"}).to_string();
+            let body = json!({"ok": true, "consecutive_send_failures": 0, "rejected_webhooks": 0, "apple_push": "receiving"}).to_string();
             let _ = write!(
                 asked,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
