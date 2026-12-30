@@ -1,0 +1,87 @@
+name: Retained file lock proof
+
+on:
+  push:
+    branches: [probe/imsg-update-lock-5420]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    # Match the existing rust-v2 macOS test budget for the same daemon suite.
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: engine
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+      RUST_TEST_THREADS: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 3aca188c301c7acde58b86de26127fd4f3c7de3e
+          fetch-depth: 10
+      - name: Record the tested source
+        run: |
+          git rev-parse HEAD | tee "$RUNNER_TEMP/tested-sha"
+          git status --porcelain
+          echo "Tested source: $(cat "$RUNNER_TEMP/tested-sha")" >> "$GITHUB_STEP_SUMMARY"
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Restore main's cargo cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-macos-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-macos-latest-
+      - name: Reproduce with the original close-only lock
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import subprocess
+
+          path = pathlib.Path("crates/ouro-daemon/src/hands/messages.rs")
+          fixed = path.read_bytes()
+          baseline = "8d39eadd49f7bc6e968b1487934adbcdf78541be"
+          old = subprocess.check_output([
+              "git", "show", f"{baseline}:engine/{path.as_posix()}"
+          ]).decode()
+          start = "/// Keeps every other daemon and `connect-messages`"
+          end = "fn plist(home:"
+          current = fixed.decode()
+          old_lock = old[old.index(start):old.index(end)]
+          red = current[:current.index(start)] + old_lock + current[current.index(end):]
+          assert red.count("updating.0.try_clone()") == 1
+          red = red.replace("updating.0.try_clone()", "updating.try_clone()")
+          test = "hands::messages::tests::a_dropped_update_lock_is_free_while_a_copy_of_its_file_is_open"
+          try:
+              path.write_text(red)
+              result = subprocess.run(
+                  ["cargo", "test", "--locked", "-p", "ouro-daemon", "--lib", test,
+                   "--", "--exact", "--nocapture"],
+                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+              print(result.stdout)
+              assert result.returncode != 0, "close-only lock unexpectedly passed"
+              assert f"test {test} ... FAILED" in result.stdout, "test did not run and fail"
+              assert "operation would block" in result.stdout, "failure was not retained ownership"
+          finally:
+              path.write_bytes(fixed)
+          print(f"Confirmed: original lock at {baseline} fails the copied-file regression.")
+          PY
+      - name: Check format and lint
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p ouro-daemon -p ouro-arc -p ouro-cli --all-targets -- -D warnings
+      - name: Test the actual daemon and history store
+        run: cargo test --locked -p ouro-daemon -p ouro-arc
+      - name: Test the first-backup guard
+        run: cargo test --locked -p ouro-cli --lib first_backup
+      - name: Verify the tested tree was restored
+        run: |
+          test -z "$(git status --porcelain)"
+          echo "The original close-only lock failed the retained-file regression; the corrected daemon, history and first-backup tests passed on hosted macOS using disposable synthetic fixtures." >> "$GITHUB_STEP_SUMMARY"
