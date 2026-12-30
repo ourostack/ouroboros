@@ -12,3 +12,4 @@ mod tool_ergonomics;
 #[cfg(unix)]
 mod tool_file_modes;
 mod tools;
+mod clock_probe;

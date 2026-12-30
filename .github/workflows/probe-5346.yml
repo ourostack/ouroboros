@@ -1,0 +1,25 @@
+name: probe-5346
+on:
+  push:
+    branches: [probe/5346-clock-step]
+permissions:
+  contents: read
+jobs:
+  clock:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo test -p ouro-hands --test main --no-run
+      - name: Jobs across real clock steps and new processes
+        run: bash ../.github/probe-5346.sh clock
+      - name: Jobs across a real change of time zone
+        run: bash ../.github/probe-5346.sh zone
