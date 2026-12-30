@@ -1396,13 +1396,6 @@ fn address_of(account: &Value) -> Option<String> {
 fn free_to_listen(at: SocketAddr, here: SocketAddr) -> Result<(), Stop> {
     let another_port = || "choose another port with `--port`, or stop what uses that one".into();
     let cant = |why: String| format!("this can't listen on {at}: {why}; nothing was changed");
-    // macOS lets two programs share a port when one listens on every address.
-    if answers(here) {
-        return Err((
-            cant("another program already uses that port".into()),
-            another_port(),
-        ));
-    }
     std::net::TcpListener::bind(at)
         .map(drop)
         .map_err(|e| match e.kind() {
@@ -1413,14 +1406,32 @@ fn free_to_listen(at: SocketAddr, here: SocketAddr) -> Result<(), Stop> {
                 ),
                 "give `--host` an address of this Mac, such as 127.0.0.1".into(),
             ),
+            std::io::ErrorKind::AddrInUse => (
+                cant("another program already uses that port".into()),
+                another_port(),
+            ),
             _ => (cant(e.to_string()), another_port()),
-        })
+        })?;
+    // macOS lets two programs share a port when one listens on every address.
+    if answers(here) {
+        return Err((
+            cant("another program already uses that port".into()),
+            another_port(),
+        ));
+    }
+    Ok(())
 }
 
-/// Whether a program on this Mac listens on `at`.
+/// Whether a program may be listening on `at`.
 fn answers(at: SocketAddr) -> bool {
     // 1 s: Claude 12-24, for this Mac answering itself; guess, not measured.
-    std::net::TcpStream::connect_timeout(&at, Duration::from_secs(1)).is_ok()
+    answers_with(at, |at| {
+        std::net::TcpStream::connect_timeout(&at, Duration::from_secs(1)).map(drop)
+    })
+}
+
+fn answers_with(at: SocketAddr, connect: impl FnOnce(SocketAddr) -> std::io::Result<()>) -> bool {
+    !connect(at).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 /// The port of this Mac that `url` leads to.
@@ -2090,6 +2101,26 @@ mod tests {
             assert!(said.contains(why), "{said}");
             mac.untouched();
         }
+    }
+
+    #[test]
+    fn a_slow_listener_is_not_mistaken_for_a_gone_one() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        assert!(answers(at));
+        assert!(answers_with(at, |address| {
+            assert_eq!(address, at);
+            assert_eq!(listener.local_addr().unwrap(), at);
+            Err(std::io::ErrorKind::TimedOut.into())
+        }));
+        assert!(answers_with(at, |_| Err(
+            std::io::ErrorKind::PermissionDenied.into()
+        )));
+        assert!(!answers_with(at, |_| Err(
+            std::io::ErrorKind::ConnectionRefused.into()
+        )));
+        drop(listener);
+        assert!(!answers(at));
     }
 
     #[test]
