@@ -357,6 +357,10 @@ struct ServerSlot {
     /// The last generation asked for on behalf of the model's tool list, so a server that can't
     /// answer holds up one step per change, not every step.
     tools_tried: u64,
+    /// How many reads of the connection's list calls have begun, and which of them `tools` is from:
+    /// an answer that comes late never replaces a newer one.
+    reads_begun: u64,
+    read_kept: u64,
     /// Restarts since the daemon started, failed ones included.
     restarts: u32,
     /// When the restarts inside the policy window happened, oldest first.
@@ -387,6 +391,8 @@ impl ServerSlot {
             tools: Vec::new(),
             tools_generation: 0,
             tools_tried: 0,
+            reads_begun: 0,
+            read_kept: 0,
             restarts: 0,
             recent_restarts: VecDeque::new(),
             last_error: None,
@@ -431,10 +437,27 @@ impl ServerSlot {
     /// the list leaves it out. While the server is connected, the list is that connection's.
     /// A name listed twice reads as its last listing, as the routes keep it.
     fn contract(&self, tool: &str) -> Option<ToolContract> {
-        self.tools
+        self.contract_in(&self.tools, tool)
+    }
+
+    /// [`Self::contract`], by another list of the server.
+    fn contract_in(&self, tools: &[Tool], tool: &str) -> Option<ToolContract> {
+        tools
             .iter()
             .rfind(|t| t.name == tool)
             .map(|t| ToolContract::of(t, self.entry.require_approval))
+    }
+
+    /// Makes `conn` its connection, with that connection's list, and returns the state before.
+    fn install(&mut self, conn: Connection) -> ServerState {
+        self.list(conn.tools, conn.tools_generation);
+        std::mem::replace(
+            &mut self.state,
+            ServerState::Connected {
+                client: conn.client,
+                stdio: conn.stdio,
+            },
+        )
     }
 
     /// Whether `client` is the connection it has now.
@@ -1757,6 +1780,9 @@ struct BootOutcome {
 /// One budget per server, including lookups and writes that have no RPC timeout.
 struct Startup {
     deadline: Instant,
+    /// How long this start may take.
+    limit: Duration,
+    /// How long a request may take on the connection it opens.
     timeout: Duration,
     /// For the connection it opens: [`ClientOptions::call_timeout`].
     call_timeout: Duration,
@@ -1774,10 +1800,21 @@ impl Startup {
     fn new(timeout: Duration, call_timeout: Duration) -> Self {
         Self {
             deadline: Instant::now() + timeout,
+            limit: timeout,
             timeout,
             call_timeout,
             child: Mutex::new(StartupChild::Pending),
         }
+    }
+
+    /// Ends the start sooner, for a call with only `left` to go. The connection serves other calls
+    /// too, so its requests keep their full time.
+    fn within(mut self, left: Option<Duration>) -> Self {
+        if let Some(left) = left.filter(|left| *left < self.limit) {
+            self.deadline = Instant::now() + left;
+            self.limit = left;
+        }
+        self
     }
 
     fn remaining(&self) -> Duration {
@@ -1787,7 +1824,7 @@ impl Startup {
     fn timeout_error(&self) -> StartFailure {
         StartFailure::plain(format!(
             "MCP startup timed out after {}",
-            human_duration(self.timeout)
+            human_duration(self.limit)
         ))
     }
 
@@ -2403,11 +2440,7 @@ impl McpClientTools {
                 slot.boot_failures = 0;
                 slot.boot_retry_at = None;
                 slot.stderr_file = self.keep_stderr(&slot.entry.name, None);
-                slot.list(conn.tools, conn.tools_generation);
-                slot.state = ServerState::Connected {
-                    client: conn.client,
-                    stdio: conn.stdio,
-                };
+                slot.install(conn);
                 guard.rebuild_routes();
             }
             Err(failure) => {
@@ -2670,9 +2703,8 @@ impl McpClientTools {
                     if !session_ended {
                         slot.spend_restart(now, self.restart_policy.window);
                     }
-                    let limit = self.start_limit();
-                    let limit = within.left().map_or(limit, |left| left.min(limit));
-                    let startup = Arc::new(Startup::new(limit, self.call_timeout));
+                    let startup = Startup::new(self.start_limit(), self.call_timeout);
+                    let startup = Arc::new(startup.within(within.left()));
                     slot.previous_start = Arc::downgrade(&startup);
                     slot.state = ServerState::Starting(Arc::clone(&startup));
                     break (slot.entry.clone(), down, startup);
@@ -2715,11 +2747,8 @@ impl McpClientTools {
                 let Some(slot) = inner.slots.get_mut(idx) else {
                     return Err(shut_down());
                 };
-                slot.list(conn.tools, conn.tools_generation);
-                slot.state = ServerState::Connected {
-                    client: Arc::clone(&conn.client),
-                    stdio: conn.stdio,
-                };
+                let client = Arc::clone(&conn.client);
+                slot.install(conn);
                 if session_ended {
                     slot.last_error = last_failure;
                 }
@@ -2728,7 +2757,7 @@ impl McpClientTools {
                 let contract = slot.contract(tool);
                 inner.rebuild_routes();
                 Ok(Live {
-                    client: conn.client,
+                    client,
                     restarted_because: Some(down),
                     contract,
                     unread: None,
@@ -3209,14 +3238,16 @@ impl McpClientTools {
         let mut last = None;
         loop {
             let generation = client.tools_generation();
-            {
-                let inner = self.lock_inner();
-                let slot = inner.slots.get(idx).filter(|slot| slot.is_on(client));
+            let read = {
+                let mut inner = self.lock_inner();
+                let slot = inner.slots.get_mut(idx).filter(|slot| slot.is_on(client));
                 let slot = slot.ok_or(McpError::Closed)?;
                 if !deaf && slot.tools_generation >= generation {
                     return Ok(slot.contract(tool));
                 }
-            }
+                slot.reads_begun += 1;
+                slot.reads_begun
+            };
             let left = patience.left().unwrap_or_default();
             let tools = match client.read_tools(cancel, left) {
                 Ok(tools) => tools,
@@ -3230,13 +3261,17 @@ impl McpClientTools {
                 let mut inner = self.lock_inner();
                 let slot = inner.slots.get_mut(idx).filter(|slot| slot.is_on(client));
                 let slot = slot.ok_or(McpError::Closed)?;
-                if slot.tools_generation <= generation {
+                let contract = slot.contract_in(&tools, tool);
+                if slot.tools_generation <= generation && slot.read_kept < read {
                     slot.list(tools, generation);
+                    slot.read_kept = read;
+                    inner.rebuild_routes();
                 }
-                let contract = slot.contract(tool);
-                inner.rebuild_routes();
                 contract
             };
+            if client.tools_generation() == generation {
+                return Ok(contract);
+            }
             // A change announced during the read takes another look. A server that announces one
             // each time is taken at its word once it lists the tool the same way twice.
             if reads >= 4 && last.as_ref() == Some(&contract) {

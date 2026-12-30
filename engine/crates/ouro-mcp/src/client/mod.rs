@@ -78,6 +78,8 @@ struct Cache<T> {
     generation: u64,
     /// The [`Transport::unheard`] that `generation` counts in.
     unheard: u64,
+    /// How many reads of the list are under way.
+    reading: usize,
 }
 
 impl<T> Default for Cache<T> {
@@ -88,6 +90,7 @@ impl<T> Default for Cache<T> {
             stale: false,
             generation: 0,
             unheard: 0,
+            reading: 0,
         }
     }
 }
@@ -531,10 +534,14 @@ impl Inner {
             _ => None,
         };
         if let Some((kind, event)) = kind {
-            self.mark_stale(kind);
+            let reading = self.mark_stale(kind);
             self.emit(event);
-            let me = Arc::clone(self);
-            std::thread::spawn(move || me.refresh(kind));
+            // A server may announce a change whenever its list is read: reading it again for that
+            // would never end. The next use of the list reads it.
+            if !reading {
+                let me = Arc::clone(self);
+                std::thread::spawn(move || me.refresh(kind));
+            }
         } else if method == "notifications/resources/updated" {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
             self.emit(ClientEvent::ResourceUpdated(uri.to_string()));
@@ -562,11 +569,13 @@ impl Inner {
         c.generation
     }
 
-    fn mark_stale(&self, kind: ListKind) {
-        fn mark<T>(c: &Mutex<Cache<T>>) {
+    /// Marks a list stale and says whether it is being read now.
+    fn mark_stale(&self, kind: ListKind) -> bool {
+        fn mark<T>(c: &Mutex<Cache<T>>) -> bool {
             let mut c = lock(c);
             c.stale = true;
             c.generation += 1;
+            c.reading > 0
         }
         match kind {
             ListKind::Tools => mark(&self.tools),
@@ -612,9 +621,15 @@ impl Inner {
         cancel: Option<&CancelToken>,
         limit: Option<Duration>,
     ) -> Result<Vec<T>> {
-        let generation = lock(cache).generation;
-        let items: Vec<T> = self.list(method, key, cancel, limit)?;
+        let generation = {
+            let mut c = lock(cache);
+            c.reading += 1;
+            c.generation
+        };
+        let read = self.list(method, key, cancel, limit);
         let mut c = lock(cache);
+        c.reading -= 1;
+        let items: Vec<T> = read?;
         c.items = items.clone();
         c.loaded = true;
         // A notification that arrived while fetching leaves the cache stale for the next reader.

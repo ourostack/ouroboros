@@ -452,6 +452,8 @@ struct HttpMock {
     cuts_then_expires: bool,
     /// Gives out one session and refuses any other.
     refuses_renewal: bool,
+    /// Takes this long to say that a session ended, and to list its tools once they changed.
+    slow: Duration,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -473,6 +475,8 @@ struct HttpState {
     refused_streams: AtomicUsize,
     /// Whether a `tools/list` waits for its answer.
     list_held: AtomicBool,
+    /// How often the tools were asked for.
+    lists: AtomicUsize,
 }
 
 struct MockHttpServer {
@@ -563,6 +567,9 @@ impl HttpMock {
             }
             let message: Value = serde_json::from_reader(request.as_reader()).unwrap();
             let first_session = session == 1;
+            if message["method"] == "tools/list" {
+                state.lists.fetch_add(1, Ordering::SeqCst);
+            }
             let changed = state.changed.load(Ordering::SeqCst);
             let answer = |result: Value| {
                 json!({"jsonrpc": "2.0", "id": message["id"], "result": result}).to_string()
@@ -608,6 +615,9 @@ impl HttpMock {
                         v1_tools()
                     };
                     let listed = answer(json!({"tools": tools}));
+                    if state.changed.load(Ordering::SeqCst) {
+                        std::thread::sleep(self.slow);
+                    }
                     if self.always_announces {
                         let notice =
                             json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
@@ -625,6 +635,7 @@ impl HttpMock {
                     if self.expires_on == Some(tool) && (first_session || self.keeps_expiring)
                         || cuts && session == 2
                     {
+                        std::thread::sleep(self.slow);
                         let _ = request.respond(Response::empty(404));
                         continue;
                     }
@@ -1658,9 +1669,34 @@ fn a_server_that_announces_a_change_with_every_list_still_takes_calls() {
         ..HttpMock::default()
     });
     let mcp = http_tools(dir.path(), &server);
-    let out = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
-    assert_eq!(out.content, "do_thing");
-    assert_eq!(server.executed(), ["do_thing"]);
+    for _ in 0..3 {
+        let out = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+        assert_eq!(out.content, "do_thing");
+    }
+    assert_eq!(server.executed(), ["do_thing"; 3]);
+    // Once nothing uses the list, nobody asks for it.
+    let asked = server.state.lists.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(server.state.lists.load(Ordering::SeqCst), asked);
+}
+
+#[test]
+fn a_connection_opened_late_in_one_of_ouros_own_calls_gives_later_calls_their_full_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockHttpServer::start(HttpMock {
+        expires_on: Some("ping"),
+        loses_stream: true,
+        slow: Duration::from_secs(5),
+        ..HttpMock::default()
+    });
+    let mcp = http_tools(dir.path(), &server)
+        .with_timeout(Duration::from_secs(8))
+        .with_call_timeout(Duration::from_secs(12));
+    // Its session is found ended after 5 seconds, so the next one starts with 3 to go.
+    mcp.call("guarded", "ping", json!({})).unwrap().unwrap();
+    server.change_unheard();
+    let refused = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+    assert_eq!(refused.content, NOW_NEEDS_APPROVAL);
 }
 
 #[test]

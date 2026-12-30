@@ -425,7 +425,6 @@ impl Transport for HttpTransport {
         let shared = Arc::clone(&self.shared);
         std::thread::spawn(move || {
             run_listener(&shared);
-            shared.deaf.store(false, Ordering::SeqCst);
             shared.listening.store(false, Ordering::SeqCst);
         });
     }
@@ -476,7 +475,12 @@ fn run_listener(shared: &Shared) {
     let mut offered = false;
     let mut failures = 0u32;
     let mut retry_ms = LISTENER_RETRY_MS;
-    while !shared.closed.load(Ordering::SeqCst) && !shared.session_ended.load(Ordering::SeqCst) {
+    while !shared.closed.load(Ordering::SeqCst) {
+        if shared.session_ended.load(Ordering::SeqCst) {
+            // Until a new session starts, or the client closes.
+            sleep_unless_closed(shared, Duration::from_millis(retry_ms.clamp(10, 1_000)));
+            continue;
+        }
         let token = shared.token().ok().flatten();
         let session = lock(&shared.session_id).clone();
         let mut req = shared.request("GET", "text/event-stream", token.as_deref());
@@ -497,14 +501,21 @@ fn run_listener(shared: &Shared) {
                     *lock(&shared.last_event_id) = ended.last_id;
                 }
             }
-            // A server that never offered a stream may say so with any status, 404 included.
             Err(ureq::Error::Status(404, _)) if offered && session.is_some() => {
                 shared.end_session(session.as_deref());
             }
-            Ok(_) | Err(ureq::Error::Status(405, _)) => return,
-            Err(ureq::Error::Status(_, _)) if !offered => return,
-            Err(_) => {
-                shared.deaf.store(true, Ordering::SeqCst);
+            // Once offered, a stream is missed whatever the answer: a proxy may give any in an outage.
+            // Before that, only a proxy's own errors leave open whether there is one, and every
+            // other status, 404 included, says that there isn't.
+            reply => {
+                let proxy_error = matches!(reply, Err(ureq::Error::Status(502..=504, _)));
+                let unreached = matches!(reply, Err(ureq::Error::Transport(_)));
+                if !offered && !proxy_error && !unreached {
+                    return;
+                }
+                if offered || proxy_error {
+                    shared.deaf.store(true, Ordering::SeqCst);
+                }
                 failures = failures.saturating_add(1);
             }
         }

@@ -1,4 +1,5 @@
 use crate::common::{Response, Script, TestBackend, init_result, server};
+use ouro_core::exec::CancelToken;
 use ouro_mcp::{
     BearerSource, Client, ClientEvent, ClientOptions, DefaultHandler, HttpServer, HttpTransport,
     HttpTransportOptions, McpError,
@@ -8,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn connect(url: &str, options: HttpTransportOptions) -> Result<Client, McpError> {
     let transport = HttpTransport::new(url, options);
@@ -392,20 +393,46 @@ fn streaming(get: impl Fn(usize) -> Response + Send + Sync + 'static) -> Script 
 
 #[test]
 fn a_lost_message_stream_is_tried_until_it_is_back_and_the_tools_read_again() {
-    let script = streaming(|n| match n {
-        0 => Response::sse(&["retry: 10\n\n"]),
-        1..=6 => Response::empty(503),
-        7 => Response::sse(&[
-            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}\n\n",
-        ]),
-        _ => Response::empty(405),
-    });
-    let client = connect(&script.url("/mcp"), HttpTransportOptions::default()).unwrap();
-    let events = client.events();
-    let event = events.recv_timeout(Duration::from_secs(20)).unwrap();
-    assert_eq!(event, ClientEvent::ResourcesChanged);
-    // It opened twice, and either time a change may have been announced before.
-    assert_eq!(client.tools_generation(), 2);
+    // Lost after it had opened, whatever the server or its proxy answers then, and lost before.
+    for opened_before in [true, false] {
+        let (back, refused) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (is_back, count) = (Arc::clone(&back), Arc::clone(&refused));
+        let script = streaming(move |n| {
+            if n == 0 && opened_before {
+                return Response::sse(&["retry: 10\n\n"]);
+            }
+            if is_back.load(Ordering::SeqCst) {
+                return Response::sse(&[
+                    "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}\n\n",
+                ]);
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            match n % 3 {
+                1 if opened_before => Response::empty(405),
+                2 if opened_before => Response::json(200, &json!({"maintenance": true})),
+                _ => Response::empty(503),
+            }
+        });
+        let client = connect(&script.url("/mcp"), HttpTransportOptions::default()).unwrap();
+        let events = client.events();
+        let outage = if opened_before { 6 } else { 1 };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while refused.load(Ordering::SeqCst) < outage || !client.deaf() {
+            assert!(Instant::now() < deadline, "the stream was given up");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let limit = Duration::from_secs(20);
+        client.read_tools(&CancelToken::new(), limit).unwrap();
+        assert!(client.known_tools().is_some());
+        back.store(true, Ordering::SeqCst);
+        let event = events.recv_timeout(limit).unwrap();
+        assert_eq!(event, ClientEvent::ResourcesChanged);
+        // A change may have been announced before it opened again.
+        assert!(client.known_tools().is_none());
+    }
 }
 
 #[test]
