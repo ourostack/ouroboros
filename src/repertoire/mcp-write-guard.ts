@@ -102,7 +102,7 @@ interface TurnCaller {
   name?: string
   /** When the shell command these details went to is stopped, in epoch milliseconds. */
   until?: number
-  /** Where ouro-v2 writes a later `until` once a paused command goes on, and the key it signs that with, so the command can't write its own. */
+  /** Where ouro-v2 writes a later `until` when a pause or the computer's sleep moves it, and the key it signs that with, so the command can't write its own. */
   moved?: { file: string; key: string }
 }
 

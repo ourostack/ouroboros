@@ -209,22 +209,22 @@ impl Sandbox {
         cancel: &CancelToken,
         overflow_dir: Option<&Path>,
     ) -> Result<RunOutput, SandboxError> {
-        self.run_pausable(spec, cmd, cancel, overflow_dir, &|_| {})
+        self.run_pausable(spec, cmd, cancel, overflow_dir, &|_, _| {})
     }
 
-    /// [`Self::run`], calling `carries_on` before a paused `cmd` goes on, with how long it has been
-    /// paused in all. Its timeout has moved on by as much.
+    /// [`Self::run`], telling `stops_in` all the while how much is left of `cmd`'s time, and whether
+    /// it is paused, when none of that goes by. A paused `cmd` goes on only after it was told.
     pub fn run_pausable(
         &self,
         spec: &SandboxSpec,
         cmd: &CommandSpec,
         cancel: &CancelToken,
         overflow_dir: Option<&Path>,
-        carries_on: &dyn Fn(Duration),
+        stops_in: &dyn Fn(Duration, bool),
     ) -> Result<RunOutput, SandboxError> {
         let (launch, fell_back) = self.launch(spec, cmd)?;
         let limits = &spec.limits;
-        exec::run(launch, fell_back, limits, cancel, overflow_dir, carries_on)
+        exec::run(launch, fell_back, limits, cancel, overflow_dir, stops_in)
     }
 
     /// Starts `cmd` under `spec` with output appended to `log` and returns at once. The child

@@ -33,7 +33,7 @@ fn run_script(
         &spec.limits,
         &CancelToken::new(),
         None,
-        &|_| {},
+        &|_, _| {},
     )
     .ok()?;
     Some((out.stdout, out.stderr))

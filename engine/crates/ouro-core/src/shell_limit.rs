@@ -1,15 +1,17 @@
 //! When Ouro stops a foreground shell command, as the command's own `ouro mcp call` can read it.
 //!
 //! The first limit goes in [`Trust::SHELL_ENV`], which can't change once the command runs, and a
-//! pause moves the real one on. So the variable also names a folder where Ouro then writes the new
-//! limit, signed with a key made for this one command. The key never leaves Ouro's memory: a
-//! command that may write there, as Family's may anywhere, can't give itself longer.
+//! pause or the computer's sleep moves the real one on. So the variable also names a folder where
+//! Ouro then writes the new limit, signed with a key made for this one command. The key never
+//! leaves Ouro's memory: a command that may write there, as Family's may anywhere, can't give
+//! itself longer.
 
 use crate::exec::{OsRng, Rng, Trust};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,6 +20,12 @@ const FILE: &str = "until.json";
 /// Longer than any limit Ouro writes, so a file put in its place isn't read to its end.
 // 1 KiB: agent slugger-mini 2026-12-30, ouroboros#5473, what Ouro writes is about 130 bytes; sure
 const MOST_BYTES: u64 = 1024;
+/// How far ahead the limit of a paused command is kept. Windows can't freeze one, so it runs on.
+// 10 s: agent slugger-mini 2026-12-30, ouroboros#5473, outlasts a busy computer's stalls; a guess
+const PAUSED_MS: u64 = 10_000;
+/// A limit this close to the real one stands, so a command nobody pauses seldom needs a file.
+// 100 ms: agent slugger-mini 2026-12-30, ouroboros#5473, more than starting one takes; a guess
+const CLOSE_MS: u64 = 100;
 
 /// What is signed. `readTurn` in `src/repertoire/mcp-write-guard.ts` checks the same words.
 fn words(until_ms: u64) -> String {
@@ -26,19 +34,22 @@ fn words(until_ms: u64) -> String {
 
 /// One foreground command's time limit. Dropping it, when the call ends, takes back any longer one.
 pub struct ShellLimit {
-    until_ms: u64,
+    first_ms: u64,
+    /// The one its command reads now.
+    until_ms: Cell<u64>,
     moves: Option<(PathBuf, SigningKey)>,
 }
 
 impl ShellLimit {
-    /// A command that Ouro stops at `until_ms` unless it is paused. `dir`, a new folder, holds the
+    /// A command that Ouro stops at `until_ms`, as far as it knows yet. `dir`, a new folder, holds the
     /// later limit. Without it the command loses its turn's trust at the first one.
     pub fn new(until_ms: u64, dir: PathBuf) -> Self {
         let mut seed = [0; 32];
         OsRng.fill(&mut seed);
         let made = crate::private_files::create_dir(&dir);
         Self {
-            until_ms,
+            first_ms: until_ms,
+            until_ms: Cell::new(until_ms),
             moves: made.is_ok().then(|| (dir, SigningKey::from_bytes(&seed))),
         }
     }
@@ -48,25 +59,37 @@ impl ShellLimit {
         self.moves.as_ref().map(|(dir, _)| dir.as_path())
     }
 
-    /// Moves the limit to `paused` after the first one: how long the command has been paused in all.
-    pub fn move_on(&self, paused: Duration) -> io::Result<()> {
+    /// Keeps the limit where it really is: `left` from `now_ms`. That much is left of the command's
+    /// time, and none of it goes by while it is `paused`.
+    pub fn stops_in(&self, left: Duration, paused: bool, now_ms: u64) -> io::Result<()> {
         let Some((dir, key)) = &self.moves else {
             return Ok(());
         };
-        let paused = u64::try_from(paused.as_millis()).unwrap_or(u64::MAX);
-        let until_ms = self.until_ms.saturating_add(paused);
+        let left = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+        let real = now_ms.saturating_add(left);
+        let ahead = real.saturating_add(PAUSED_MS);
+        let (until_ms, stands) = if paused {
+            let half = real.saturating_add(PAUSED_MS / 2);
+            (ahead, (half..=ahead).contains(&self.until_ms.get()))
+        } else {
+            (real, self.until_ms.get().abs_diff(real) <= CLOSE_MS)
+        };
+        if stands {
+            return Ok(());
+        }
         let signature = key.sign(words(until_ms).as_bytes()).to_bytes();
         let said = json!({"until": until_ms, "signature": URL_SAFE_NO_PAD.encode(signature)});
         // Renamed into place, so nobody reads half of it or has Ouro write through a link.
         let mut new = tempfile::NamedTempFile::new_in(dir)?;
         io::Write::write_all(&mut new, said.to_string().as_bytes())?;
         new.persist(dir.join(FILE))?;
+        self.until_ms.set(until_ms);
         Ok(())
     }
 
     /// What [`Trust::SHELL_ENV`] holds for this command in a turn at `trust`.
     pub fn for_shell(&self, trust: Trust) -> String {
-        let mut turn = json!({"trust": trust.as_str(), "until": self.until_ms});
+        let mut turn = json!({"trust": trust.as_str(), "until": self.first_ms});
         if let Some((dir, key)) = &self.moves {
             turn["moved"] = json!({
                 "file": dir.join(FILE).to_string_lossy(),
