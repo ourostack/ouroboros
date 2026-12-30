@@ -2347,8 +2347,9 @@ fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeB
                 thing: action.into(),
                 problem: format!("{early}{why}{text}"),
                 fix: Some(format!(
-                    "read what it did with `{TOOL_NAME} sessions --bundle {} --show {session}` before you ask again",
-                    memory_cli::path_word(root)
+                    "read what it did with `{TOOL_NAME} sessions --bundle {} --show {}` before you ask again",
+                    memory_cli::path_word(root),
+                    memory_cli::shell_word(session)
                 )),
                 actor: Some("agent-runnable".into()),
                 valid: None,
@@ -2370,8 +2371,9 @@ fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeB
         let digest = a["digest"].as_str().unwrap_or("");
         let tool = a["tool"].as_str().unwrap_or("tool");
         let resume_cmd = format!(
-            "{TOOL_NAME} approvals --bundle {} --session {session} --checkpoint {cp} --digest {digest} --json",
-            memory_cli::path_word(root)
+            "{TOOL_NAME} approvals --bundle {} --session {} --checkpoint {cp} --digest {digest} --json",
+            memory_cli::path_word(root),
+            memory_cli::shell_word(session)
         );
         out.state = OutcomeState::NeedsHuman;
         out.summary = format!("Turn paused awaiting digest-bound approval for `{tool}`.");
@@ -2399,8 +2401,9 @@ fn turn_outcome(action: &str, root: &Path, session: &str, r: &Value) -> OutcomeB
         };
         out.next = vec![next_step(
             format!(
-                "{TOOL_NAME} run-turn --bundle {} --session {session} --message <next> --json",
-                memory_cli::path_word(root)
+                "{TOOL_NAME} run-turn --bundle {} --session {} --message <next> --json",
+                memory_cli::path_word(root),
+                memory_cli::shell_word(session)
             ),
             "continue the same conversation",
         )];
@@ -6515,8 +6518,9 @@ fn execute_for_bundle(
                                 thing: "run-turn".into(),
                                 problem: msg,
                                 fix: Some(format!(
-                                    "run `{TOOL_NAME} doctor --json`: if it lists the turn as still running, let it finish or stop it with `{TOOL_NAME} cancel --bundle {0} --session {session}`; otherwise look for the reply with `{TOOL_NAME} sessions --bundle {0} --show {session}` before you send it again",
-                                    memory_cli::path_word(daemon.bundle().root())
+                                    "run `{TOOL_NAME} doctor --json`: if it lists the turn as still running, let it finish or stop it with `{TOOL_NAME} cancel --bundle {0} --session {1}`; otherwise look for the reply with `{TOOL_NAME} sessions --bundle {0} --show {1}` before you send it again",
+                                    memory_cli::path_word(daemon.bundle().root()),
+                                    memory_cli::shell_word(&session)
                                 )),
                                 actor: Some("agent-runnable".into()),
                                 valid: None,
@@ -6683,7 +6687,10 @@ fn execute_for_bundle(
                 };
                 out.data = Some(summary.to_data_json());
                 out.next = vec![next_step(
-                    format!("{TOOL_NAME} chat --session {}", summary.session),
+                    format!(
+                        "{TOOL_NAME} chat --session {}",
+                        memory_cli::shell_word(&summary.session)
+                    ),
                     "resume this chat session",
                 )];
                 ExecResult::Outcome {

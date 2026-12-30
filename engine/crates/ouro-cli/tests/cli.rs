@@ -2914,7 +2914,8 @@ fn a_suggested_command_runs_in_every_shell() {
         let start = said.split("To start the daemon: `").nth(1).expect(&said);
         let start = start.split('`').next().unwrap();
         for shell in shells {
-            paste(shell, &format!("{start} --synthetic --json"));
+            let started = paste(shell, &format!("{start} --synthetic --json"));
+            assert!(started.contains("synthetic"), "{start}: {started}");
             let down = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
                 .args(["down", "--bundle"])
                 .arg(&root)

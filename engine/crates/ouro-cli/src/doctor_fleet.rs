@@ -566,7 +566,7 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
                 format!("{host} answered with something that isn't doctor's JSON: {e}"),
                 format!(
                     "run `ssh {host} {}` and read what it prints",
-                    remote_command(m, mode)
+                    ouro_core::ouro_cli::shell_word(&remote_command(m, mode))
                 ),
             )],
         },

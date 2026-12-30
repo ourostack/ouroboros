@@ -3121,8 +3121,9 @@ fn waiting_note(backend: &ChatBackend<'_>, session: &str, bundle: &Path) -> Opti
         return None;
     }
     let note = format!(
-        "note: {} approval(s) in session `{session}` still wait; `/cancel` in `ouro-v2 chat --session {session}` declines them, or decide with `ouro-v2 approvals --session {session}`",
-        waiting.len()
+        "note: {0} approval(s) in session `{session}` still wait; `/cancel` in `ouro-v2 chat --session {1}` declines them, or decide with `ouro-v2 approvals --session {1}`",
+        waiting.len(),
+        ouro_core::ouro_cli::shell_word(session)
     );
     Some(crate::name_agent_in_commands(
         &note,
