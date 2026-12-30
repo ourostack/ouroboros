@@ -23,6 +23,7 @@ on:
       - .github/workflows/moments.yml
       - .github/moments/**
       - engine/crates/ouro-daemon/examples/moments/**
+      - engine/crates/ouro-daemon/examples/tool_gap.rs
       - engine/crates/ouro-daemon/examples/on_a_call.rs
       - engine/crates/ouro-daemon/examples/repeated_send.rs
       - engine/crates/ouro-daemon/examples/shared_lookup.rs
@@ -56,6 +57,9 @@ jobs:
           - { tool: send_message, example: repeated_send, version: now, insists: 1 }
           - { tool: rest, example: on_a_call, version: before, ref: 1d8ebd63722dceff798f5271b48ec8cbba9e133f, insists: 1 } # before #3892
           - { tool: rest, example: on_a_call, version: now, insists: 0 }
+          # Here `insists` is 1 where the version tells the agent to report a tool that let it down.
+          - { tool: report_friction, example: tool_gap, version: before, ref: 78204f58d757ff73bb744d83da8dc57875429f98, insists: 0 } # before #4103
+          - { tool: report_friction, example: tool_gap, version: now, insists: 1 }
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C debuginfo=0"
