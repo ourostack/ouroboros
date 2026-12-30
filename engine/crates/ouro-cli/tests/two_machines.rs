@@ -692,6 +692,9 @@ fn a_clone_never_makes_two_that_answer_and_takes_a_new_sign_in() {
     assert_eq!(code(&said), "sync_off_there", "{said}");
     let fix = said["error"]["fix"].as_str().unwrap();
     assert!(fix.contains(" --stopped-there`"), "{fix}");
+    // An agent known only from its first backup never syncs, so it has to stop for good there.
+    assert!(fix.contains("no git remote called `origin`"), "{fix}");
+    assert!(fix.contains("bot.ouro.v2.ada.minder.plist"), "{fix}");
     assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 0);
 
     // A vault never opens for an agent kept elsewhere.
@@ -714,9 +717,22 @@ fn a_clone_never_makes_two_that_answer_and_takes_a_new_sign_in() {
     assert_eq!(code(&said), "already_here", "{said}");
     let fix = said["error"]["fix"].as_str().unwrap();
     assert!(fix.contains("--agent ada`"), "{fix}");
+    // It goes on through `clone`, whose checks `up` would skip.
     let (_, said) = clone_with(&home, &[remote], &elsewhere);
     assert_eq!(code(&said), "already_here", "{said}");
+    let fix = said["error"]["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("unset OURO_AGENT_HOME, then run `ouro-v2 clone "),
+        "{fix}"
+    );
     assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1);
+
+    // A folder somebody set aside is no agent, so it doesn't stand in the way.
+    let aside = kept.join("ada.ouro.old");
+    std::fs::rename(kept.join("ada.ouro"), &aside).unwrap();
+    let (_, said) = clone_to(&home, &[remote, "--stopped-there"]);
+    assert_eq!(code(&said), "vault_locked", "{said}");
+    assert!(aside.is_dir() && kept.join("ada.ouro").is_dir());
 
     // It goes on once the old computer has turned its sync on.
     let (_, said) = clone_to(&home, &[remote]);

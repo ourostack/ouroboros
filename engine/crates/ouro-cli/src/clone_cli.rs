@@ -17,6 +17,7 @@ use crate::{
 use ouro_daemon::control_api::{ControlClient, read_descriptor};
 use ouro_daemon::heart::copies;
 use ouro_daemon::heart::git::{git_in, run_until};
+use ouro_daemon::heart::launchd::label_for;
 use ouro_vault::{AgentVault, VaultErrorKind};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -60,7 +61,6 @@ fn without_secret(text: &str) -> String {
     while let Some(at) = rest.find("://") {
         let (scheme, address) = rest.split_at(at + 3);
         out += scheme;
-        rest = address;
         let ends = |c: char| c == '/' || c.is_whitespace() || "'\"`".contains(c);
         let host = address.find(ends).unwrap_or(address.len());
         out += &bare(scheme, &address[..host]);
@@ -146,6 +146,8 @@ fn all_here() -> Vec<PathBuf> {
     folders.extend(agent_folders(agent_home.as_deref(), None));
     let inside = folders.iter().filter_map(|folder| folder.read_dir().ok());
     let inside = inside.flatten().flatten().map(|entry| entry.path());
+    // As every command does, so that a folder somebody set aside is no agent.
+    let inside = inside.filter(|folder| folder.extension().is_some_and(|e| e == "ouro"));
     let mut all: Vec<PathBuf> = agent_home.into_iter().chain(inside).collect();
     all.retain(|bundle| bundle.join("agent.json").is_file());
     all.sort();
@@ -364,19 +366,33 @@ impl Coming {
         let Some(there) = all_here().into_iter().find(same) else {
             return Ok(());
         };
-        let name = there.file_name().unwrap_or_default().to_string_lossy();
-        let name = name.strip_suffix(".ouro").unwrap_or(&name);
-        let fix = if there.parent() == self.bundle.parent() {
-            self.with_sign_in(format!(
-                "to go on with that one, run `{TOOL_NAME} clone {} --agent {}`",
-                shell_word(&self.shown),
-                shell_word(name)
-            ))
+        let file = there.file_name().unwrap_or_default().to_string_lossy();
+        let folder = there.parent();
+        let ours = agent_folders(None, user_home_dir().as_deref());
+        let first = if folder == self.bundle.parent() {
+            String::new()
+        } else if folder.is_some() && folder == ours.first().map(PathBuf::as_path) {
+            "unset OURO_AGENT_HOME, then ".into()
         } else {
-            format!(
-                "to start that one, run `{TOOL_NAME} up --bundle {}`",
+            let folder = folder.unwrap_or(&there).display().to_string();
+            format!("set OURO_AGENT_HOME to {}, then ", shell_word(&folder))
+        };
+        let fix = match file.strip_suffix(".ouro") {
+            // Not `up`, which would start one that an earlier `clone` stopped before it was safe.
+            Some(name) => self.with_sign_in(format!(
+                "to go on with that one, {first}run `{TOOL_NAME} clone {} --agent {}{}`",
+                shell_word(&self.shown),
+                shell_word(name),
+                if self.stopped_there {
+                    " --stopped-there"
+                } else {
+                    ""
+                }
+            )),
+            None => format!(
+                "to use that one, run `{TOOL_NAME} status --bundle {}`",
                 shell_word(&there.display().to_string())
-            )
+            ),
         };
         refuse(
             "already_here",
@@ -409,6 +425,7 @@ impl Coming {
         if self.stopped_there || syncs(pushed) {
             return Ok(());
         }
+        let job = label_for(&self.name);
         refuse(
             "sync_off_there",
             format!(
@@ -416,8 +433,11 @@ impl Coming {
                 self.name, self.shown
             ),
             format!(
-                "on the computer that runs it, set `sync.enabled` to true in its agent.json and restart it, and a few minutes later {}. If no other computer runs it any more, {}",
+                "on the computer that runs it, set `sync.enabled` to true in its agent.json and restart it, and a few minutes later {}. If its folder there has no git remote called `origin`, as when only its first backup was made, its sync can't reach {}: stop it there for good (`{TOOL_NAME} down --agent {}` and, on a Mac, `rm -f ~/Library/LaunchAgents/{job}.plist ~/Library/LaunchAgents/{job}.minder.plist`, or it starts again at the next login); it then goes on here from what {} holds. Once no other computer runs it, {}",
                 self.once_more(),
+                self.shown,
+                shell_word(&self.name),
+                self.shown,
                 self.vouched()
             ),
         )
