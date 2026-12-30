@@ -204,7 +204,7 @@ fn recall_memory_tool_indexes_ranks_redacts_secrets_and_enforces_trust() {
         let mut low = own(r#"/tool recall_memory {"query":"FTS5"}"#);
         low.trust = trust;
         let denied = d.run_turn(&low, &SyntheticModel).unwrap().text;
-        assert!(denied.contains("can show other people's"), "{denied}");
+        assert!(denied.contains("needs Own or Family trust"), "{denied}");
     }
 }
 
