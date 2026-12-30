@@ -1319,6 +1319,9 @@ fn the_work_of_a_job_that_died_is_finished_by_another_session() {
     }
 }
 
+const GAVE_UP: &str = "Part of something you asked me for is still open, and I've stopped trying to \
+                       finish it by myself. Ask me where it stands.";
+
 const STOPPED: &str =
     "Something you asked me for stopped before it was done, and it isn't running now.";
 
@@ -1328,14 +1331,15 @@ fn refuses() -> Reply {
 
 #[test]
 fn work_that_is_refused_again_stops_and_its_chat_is_told_once() {
-    let w = world(carried_on(|_| refuses(), |_| refuses()));
+    let refused = ModelError::Refused("safety".into());
+    let w = world(carried_on(a_step_then(refused), |_| refuses()));
     let id = w.hand_off_noras_step();
     for _ in 0..12 {
         w.run_on();
     }
     assert!(!w.step_is_done());
     assert_eq!(w.carried_on().len(), 1, "a refusal isn't tried again");
-    assert_eq!(w.sent(), [STOPPED]);
+    assert_eq!(w.sent(), [GAVE_UP]);
     assert!(w.board().contains(&format!("- job {id} from ")));
 
     // Handed off again by hand, it dies again: nobody carries on, so that is told too.
@@ -1343,24 +1347,73 @@ fn work_that_is_refused_again_stops_and_its_chat_is_told_once() {
     for _ in 0..4 {
         w.run_on();
     }
-    assert_eq!(w.sent(), [STOPPED, STOPPED]);
+    assert_eq!(w.sent(), [GAVE_UP, STOPPED]);
 }
 
 #[test]
-fn a_chat_that_was_told_it_goes_on_hears_when_it_does_not() {
-    let w = world(model(|_, _| refuses()));
+fn a_chat_that_heard_the_job_end_hears_when_the_agent_gives_up() {
+    // Refused, or finished with its step never ticked: each try at one step, told of together.
+    for finishes in [false, true] {
+        let w = world(model(move |prompt, _| {
+            match finishes && !prompt.contains(CARRIES_ON) {
+                true => Ok(say("Tram A is 2 euros cheaper.")),
+                false => refuses(),
+            }
+        }));
+        w.asks(&["compare the fares"]);
+        let mut job = noras_job("Promise-Step: trams#1\n");
+        job["tries"] = json!(3);
+        w.hand_off(&job);
+        for _ in 0..4 {
+            w.run_on();
+        }
+        let sent = w.sent();
+        assert_eq!(sent.len(), 2, "{finishes}: {sent:#?}");
+        assert!(sent[0].contains("All 3 tries are over."), "{}", sent[0]);
+        assert_eq!(sent[1], GAVE_UP);
+    }
+}
+
+#[test]
+fn the_agent_giving_up_is_told_after_the_job_itself() {
+    let tries = AtomicUsize::new(0);
+    let sends = model(|_, _| refuses());
+    let w = world(ScriptedModel::new(move |n, request| {
+        // The job's own reminder fails once and is tried again minutes later.
+        let first = newest_prompt(request).contains(WAKE)
+            && !has_result(request)
+            && tries.fetch_add(1, Ordering::SeqCst) == 0;
+        match first {
+            true => Err(ModelError::Invalid("the connection broke".into())),
+            false => sends.script(n, request),
+        }
+    }));
     w.hand_off_noras_step();
-    for _ in 0..4 {
+    for _ in 0..6 {
         w.run_on();
     }
     let sent = w.sent();
     assert_eq!(sent.len(), 2, "{sent:#?}");
-    assert!(
-        sent[0].contains("another session of yours takes up what is left"),
-        "{}",
-        sent[0]
-    );
-    assert_eq!(sent[1], STOPPED);
+    assert!(sent[0].contains("It stopped early"), "{}", sent[0]);
+    assert_eq!(sent[1], GAVE_UP);
+}
+
+#[test]
+fn a_job_that_ticked_its_step_and_then_died_is_still_told_of() {
+    let w = world(carried_on(
+        |request| match has_result(request) {
+            true => refuses(),
+            false => finishes(request),
+        },
+        |_| refuses(),
+    ));
+    w.hand_off_noras_step();
+    for _ in 0..4 {
+        w.run_on();
+    }
+    assert!(w.step_is_done());
+    assert_eq!(w.carried_on(), Vec::<String>::new());
+    assert_eq!(w.sent(), [STOPPED]);
 }
 
 #[test]
@@ -1395,5 +1448,5 @@ fn several_steps_given_up_on_are_told_in_one_line() {
         w.run_on();
     }
     assert_eq!(w.carried_on().len(), 2);
-    assert_eq!(w.sent(), [STOPPED]);
+    assert_eq!(w.sent(), [GAVE_UP]);
 }

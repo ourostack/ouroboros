@@ -141,9 +141,10 @@ impl Asks {
                 return Vec::new();
             }
         };
-        let unheard: Vec<String> = super::hand_off::unheard(arc, now)
+        let unheard: Vec<String> = super::hand_off::unheard(arc)
             .into_iter()
             .filter(|job| job.plain == super::hand_off::Plain::Owed)
+            .filter(|job| job.not_before_ms <= now)
             .map(|job| job.id)
             .collect();
         lock(&self.later).retain(|id, _| {
@@ -445,9 +446,7 @@ fn tell_plainly(daemon: &Daemon, arc: &ArcStore, host: &Host, id: &str) -> Resul
     use super::hand_off::Plain;
     use crate::hands::outbound_record::{Sent, sent_text};
     let mut how = Plain::Unsure;
-    if let Some(word) =
-        super::hand_off::plain_word(arc, &daemon.redactor(), id, daemon.clock().now_ms())
-    {
+    if let Some(word) = super::hand_off::plain_word(arc, &daemon.redactor(), id) {
         let said = daemon.redactor().redact(&word.text);
         let sent = daemon
             .outbound_recorder("a job of yours nobody had heard from")

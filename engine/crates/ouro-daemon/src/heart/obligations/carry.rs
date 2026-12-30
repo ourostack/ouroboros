@@ -3,7 +3,7 @@
 
 use super::{ASKED, step_refs, title};
 use crate::Daemon;
-use crate::heart::monitors;
+use crate::heart::{hand_off, monitors};
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, KIND_SCHEDULED_TASKS, ScheduledTask};
 use ouro_core::Trust;
 use ouro_core::telemetry::TelemetrySink;
@@ -56,13 +56,6 @@ struct Carry {
     report_version: u64,
     /// No issue or live wait is confirmed. This is a failure, never a successful escalation.
     stop_reason: Option<String>,
-    /// When it last stopped with a [`Self::stop_reason`]; 0 when an older build did it.
-    #[serde(skip_serializing_if = "is_zero")]
-    stop_ms: u64,
-}
-
-fn is_zero(n: &u64) -> bool {
-    *n == 0
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +107,6 @@ impl Carry {
             self.task.clone_from(&other.task);
         }
         self.stop_reason = self.stop_reason.clone().max(other.stop_reason.clone());
-        self.stop_ms = self.stop_ms.max(other.stop_ms);
         if self.stop_reason.is_some() {
             self.task = None;
         }
@@ -1072,70 +1064,52 @@ pub(crate) fn refused(arc: &ArcStore, task_id: &str, now: u64) -> ouro_arc::Resu
         return Ok(());
     };
     let _publication = publication_lock()?;
-    arc.transaction(|tx| {
+    let stopped = arc.transaction(|tx| {
         let Some(record) = tx.get_record(KIND, id)? else {
-            return Ok(());
+            return Ok(None);
         };
         let mut state: Carry = serde_json::from_value(record.body)?;
         if state.closed || state.task.as_deref() != Some(task_id) {
-            return Ok(());
+            return Ok(None);
         }
+        let left = match state.step {
+            0 => "tell them the result it already has",
+            _ => "tell them what is left as far as you know",
+        };
         state.stop_reason = Some(format!(
-            "The model refused to carry on promise {}, so nobody is on it. Agent-runnable: tell \
-             them it stopped and what is left as far as you know. Don't repeat, reword or retry \
-             what was refused.",
+            "The model refused to carry on promise {}, so no follow-up has it. Agent-runnable: \
+             {left}. Don't repeat, reword or retry what was refused.",
             state.ask
         ));
-        state.stop_ms = now;
         state.ended.insert(state.round);
         state.task = None;
-        save(tx, id, Some(record.generation), &state)
-    })
+        save(tx, id, Some(record.generation), &state)?;
+        Ok(Some(format!("{}#{}", state.ask, state.step)))
+    })?;
+    match stopped {
+        Some(key) => hand_off::gave_up(arc, &key, now),
+        None => Ok(()),
+    }
 }
 
-/// How a step of an ask stands, for whoever last had it and stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stands {
-    /// Done, or nobody waits for it any more.
-    Over,
-    /// Somebody has it, or its next follow-up is being made.
-    InHand,
-    /// Nobody has it. When its follow-ups were given up on, if they were.
-    Left(Option<u64>),
+/// Whether step `key` (`id#n`) has had a follow-up made since `since_ms`: then what became of its
+/// work is that follow-up's to tell, or [`hand_off::gave_up`]'s.
+pub(crate) fn followed_up(arc: &ArcStore, key: &str, since_ms: u64) -> bool {
+    let first = key.rsplit_once('#').and_then(|(ask, n)| {
+        let id = format!("{}-0", stem(ask, n.parse().ok()?));
+        arc.get_scheduled_task(&id).ok()?
+    });
+    first.is_some_and(|task| task.body.created_at_ms >= Some(since_ms))
 }
 
-/// How the step `key` (`id#n`) stands. `tasks` are all the agent's scheduled tasks.
-pub(crate) fn stands(arc: &ArcStore, tasks: &[ScheduledTask], key: &str) -> Stands {
-    let step = key
-        .rsplit_once('#')
-        .and_then(|(ask, n)| Some((ask, n.parse::<usize>().ok()?)));
-    let Some((ask, n)) = step else {
-        return Stands::Left(None);
-    };
-    let body = match arc.get_record(KIND_OBLIGATIONS, ask) {
-        Ok(Some(ask)) => ask.body,
-        _ => return Stands::Left(None),
-    };
-    let row = n.checked_sub(1).map(|i| &body["steps"][i]);
-    if body["status"] != ASKED || row.is_some_and(|row| !row["done"].is_null()) {
-        return Stands::Over;
-    }
-    let live = |task: &ScheduledTask| {
-        monitors::assigned_steps(task).any(|named| named == key)
-            && task.status != ouro_arc::TASK_PAUSED
-            && monitors::live_on_board(task, monitors::of(arc, &task.id).as_ref(), false)
-    };
-    if tasks.iter().any(live) {
-        return Stands::InHand;
-    }
-    let carry = arc.get_record(KIND, &stem(ask, n)).ok().flatten();
-    let carry = carry.and_then(|r| serde_json::from_value::<Carry>(r.body).ok());
-    match carry {
-        Some(carry) if carry.stop_reason.is_some() => Stands::Left(Some(carry.stop_ms)),
-        // Between two rounds: a scan makes the next one, or gives up, in one write.
-        Some(carry) if carry.task.is_some() => Stands::InHand,
-        _ => Stands::Left(None),
-    }
+/// Whether step `key` is done, or its ask is over.
+pub(crate) fn is_over(arc: &ArcStore, key: &str) -> bool {
+    let over = key.rsplit_once('#').and_then(|(ask, n)| {
+        let ask = arc.get_record(KIND_OBLIGATIONS, ask).ok()??.body;
+        let step = &ask["steps"][n.parse::<usize>().ok()?.checked_sub(1)?];
+        Some(ask["status"] != ASKED || !step["done"].is_null())
+    });
+    over == Some(true)
 }
 
 /// Keep only the delivery identity and its assignment. A failed bookkeeping write
@@ -1276,7 +1250,6 @@ fn carry(
         }
         if state.unchanged >= STOP_AFTER {
             state.stop_reason = Some(stop_detail(&ask.id));
-            state.stop_ms = now;
             save(tx, &stem, generation, &state)?;
             return Ok(1);
         }
@@ -1337,6 +1310,9 @@ fn carry(
     {
         if let Some(session) = ask.body["origin"]["key"].as_str() {
             arc.record_steer(&format!("{stem}:stopped"), session, reason, now)?;
+        }
+        if changed > 0 {
+            hand_off::gave_up(arc, &format!("{}#{step}", ask.id), now)?;
         }
         return Err(ouro_arc::ArcError::Invalid {
             what: "promise continuation",
@@ -1617,9 +1593,6 @@ pub(crate) fn ready(daemon: &Daemon, task: &ScheduledTask, now: u64) -> crate::R
             .stop_reason
             .clone()
             .unwrap_or_else(|| stop_detail(&state.ask));
-        if state.stop_reason.is_none() {
-            state.stop_ms = now;
-        }
         state.stop_reason = Some(detail.clone());
         state.task = None;
         arc.transaction(|tx| save(tx, id, Some(record.generation), &state))?;
@@ -1628,6 +1601,7 @@ pub(crate) fn ready(daemon: &Daemon, task: &ScheduledTask, now: u64) -> crate::R
         if let Some(session) = ask.body["origin"]["key"].as_str() {
             arc.record_steer(&format!("{id}:stopped"), session, &detail, now)?;
         }
+        hand_off::gave_up(&arc, &format!("{}#{}", state.ask, state.step), now)?;
         return Err(ouro_arc::ArcError::Invalid {
             what: "promise continuation",
             detail,

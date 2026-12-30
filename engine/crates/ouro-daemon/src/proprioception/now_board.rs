@@ -171,7 +171,7 @@ impl View<'_> {
                 Err(_) => board.family_requests_unknown = true,
             }
             board.problems = self.problems();
-            board.unheard = crate::heart::hand_off::unheard(arc, now_ms)
+            board.unheard = crate::heart::hand_off::unheard(arc)
                 .into_iter()
                 .map(|job| ouro_mind::now::Unheard {
                     chat: labels.session(&job.asker),
