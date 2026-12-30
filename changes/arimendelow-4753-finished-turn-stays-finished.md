@@ -1,0 +1,1 @@
+A scheduled task, reminder or habit that has already answered or chosen to rest is no longer marked failed and run again when the agent's database is briefly locked. It keeps its one finished receipt, including after a restart, and the next one runs on time. If the database is locked before a scheduled run starts, the run waits and tries again.
