@@ -628,8 +628,16 @@ fn who_asked_can_take_back_a_call_only_someone_else_can_approve() {
         name: "deploy".into(),
         input: json!({}),
     };
-    let mut asked =
-        ApprovalCheckpoint::new(&SeqRng::default(), "b", "s", &call, 0, u64::MAX, 0, vec![]);
+    let mut asked = ApprovalCheckpoint::new(
+        &SeqRng::default(),
+        "b",
+        "s",
+        &call,
+        0,
+        i64::MAX as u64,
+        0,
+        vec![],
+    );
     asked.id = "cp1".into();
     asked.digest = "dig1".into();
     asked.min_approver_trust = Trust::Own;

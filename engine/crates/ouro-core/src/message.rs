@@ -873,6 +873,10 @@ pub struct ToolDescriptor {
     /// Arguments that need more, as JSON pointers: a call that passes one needs the trust beside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub needs_with: Vec<(String, Trust)>,
+    /// What needs more once a call says what it opens, such as a private file, in words a refusal
+    /// can use. Nothing reads it from the arguments, so it sets no approver.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs_for: Vec<(String, Trust)>,
     /// It changes something and is still quick enough for the turn that talks with a person.
     #[serde(default)]
     pub in_chat: bool,
@@ -940,6 +944,7 @@ impl ToolDescriptor {
             refuses_guests: false,
             needs: None,
             needs_with: Vec::new(),
+            needs_for: Vec::new(),
             in_chat: false,
         }
     }
@@ -981,6 +986,12 @@ impl ToolDescriptor {
     /// Says that a call which passes the argument at `pointer` needs at least `trust`.
     pub fn needing_with(mut self, pointer: impl Into<String>, trust: Trust) -> Self {
         self.needs_with.push((pointer.into(), trust));
+        self
+    }
+
+    /// Says that `what`, which no argument's presence shows, needs at least `trust`.
+    pub fn needing_for(mut self, what: impl Into<String>, trust: Trust) -> Self {
+        self.needs_for.push((what.into(), trust));
         self
     }
 

@@ -1037,6 +1037,19 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
         refused("mcp__mock__onboard", seat.clone())
             .starts_with("`mcp__mock__onboard` with `trustLevel` needs Family trust")
     );
+    // Own trust would not do either, so a friend hears the level that would.
+    let friend = call_as(
+        Trust::Friend,
+        &mcp,
+        "mcp__mock__onboard",
+        seat.clone(),
+        false,
+    );
+    assert!(
+        friend.is_error && friend.content.contains("needs Family trust"),
+        "{}",
+        friend.content
+    );
     // A value Ouro doesn't know asks for more trust, never less.
     refused("mcp__mock__misspelled", json!({}));
     assert!(calls(dir.path()).is_empty());

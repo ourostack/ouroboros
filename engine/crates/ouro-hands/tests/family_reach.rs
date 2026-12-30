@@ -138,7 +138,9 @@ fn only_family_writes_what_acts_for_the_owner() {
         for trust in [Trust::Friend, Trust::Own] {
             let refused = write(&bundle, trust, path);
             assert!(refused.is_error, "{path}");
-            assert!(refused.content.contains("Fix: "), "{}", refused.content);
+            for says in ["needs Family trust", "Fix: "] {
+                assert!(refused.content.contains(says), "{}", refused.content);
+            }
             assert!(write(&home, trust, &nested).is_error, "{nested}");
         }
     }

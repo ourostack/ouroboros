@@ -778,7 +778,7 @@ fn a_refusal_names_the_trust_that_would_let_the_call_through() {
         (
             "schedule_task",
             watch,
-            "`schedule_task` with `on_event` needs Own or Family trust",
+            "`schedule_task` needs Friend trust or higher, and Own or Family trust for a watch (`on_event`)",
         ),
         (
             "send_message",
@@ -794,6 +794,16 @@ fn a_refusal_names_the_trust_that_would_let_the_call_through() {
             "schedule_task",
             later,
             "`schedule_task` needs Friend trust or higher",
+        ),
+        (
+            "write_file",
+            json!({"path": "arc/notes.md", "content": "x"}),
+            "`write_file` needs Friend trust or higher, and Own or Family trust for a private file, and Family trust for a file outside the workspace",
+        ),
+        (
+            "set_time_zone",
+            json!({"friend_id": "robin", "time_zone": "Europe/London"}),
+            "and Family trust for anyone but the person in this 1:1 chat",
         ),
     ] {
         let (said, failed) = w.call(SAM, Trust::Acquaintance, tool, input);

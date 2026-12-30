@@ -1129,8 +1129,14 @@ impl PolicyEngine {
             let (needed, with) = desc.needed_trust(&call.input);
             let needed = needed.unwrap_or(Trust::Friend).max(Trust::Friend);
             let with = with.map(|name| format!(" with `{name}`"));
+            let more: String = desc
+                .needs_for
+                .iter()
+                .filter(|(_, trust)| *trust > needed)
+                .map(|(what, trust)| format!(", and {} for {what}", trust.at_least()))
+                .collect();
             return PolicyDecision::Deny(format!(
-                "`{}`{} needs {}; this turn has {trust:?} trust",
+                "`{}`{} needs {}{more}; this turn has {trust:?} trust",
                 desc.name,
                 with.unwrap_or_default(),
                 needed.at_least(),

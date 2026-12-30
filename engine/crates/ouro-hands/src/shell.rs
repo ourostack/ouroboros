@@ -428,6 +428,7 @@ impl ToolExecutor for ShellTools {
                 }),
             )
             .with_effect(Effect::Consequential, false)
+            .needing_for("reading a vault item", Trust::Family)
             .with_repeatable(),
             ToolDescriptor::new(
                 "job_status",

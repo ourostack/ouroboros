@@ -218,11 +218,7 @@ fn web_search_tool_is_registered_and_trust_gated_in_daemon() {
     let mut stranger = TurnRequest::new("stranger:ws", r#"/tool web_search {"query":"rust 2024"}"#);
     stranger.trust = Trust::Stranger;
     let out = d.run_turn(&stranger, &SyntheticModel).unwrap();
-    assert!(
-        out.text.contains("friend trust") || out.text.contains("Friend or Family trust"),
-        "{}",
-        out.text
-    );
+    assert!(out.text.contains("Friend trust or higher"), "{}", out.text);
 
     // Friend trust reaches the tool and triggers clean input validation (still zero network).
     let mut friend = TurnRequest::new("friend:ws", r#"/tool web_search {"query":"   "}"#);

@@ -411,6 +411,18 @@ pub(crate) fn reach(
         Err(e) if e.ends_with("outside the workspace") => Err(format!(
             "{e}, which is all a {trust:?}-trust turn can reach. Fix: use a path inside the workspace; the owner's own chats (Family trust) reach any file."
         )),
+        // Before the private check: Own trust would not be enough for a file that is both.
+        Ok(path)
+            if trust < Trust::Family
+                && access == Access::Write
+                && !own_temp
+                && place.is_owners(&path) =>
+        {
+            Err(format!(
+                "changing `{requested}` needs Family trust, and this turn has {trust:?} trust: it decides trust, runs as code or instructs the agent in the owner's turns. Fix: write in `{}`, use `schedule_task` for work that repeats, or have the owner ask in their own chat.",
+                place.temp(ctx).display()
+            ))
+        }
         _ if trust.is_guest()
             && place.is_private(&at)
             && !own_temp
@@ -421,21 +433,18 @@ pub(crate) fn reach(
                 place.temp(ctx).display()
             ))
         }
-        Ok(path)
-            if trust < Trust::Family
-                && access == Access::Write
-                && !own_temp
-                && place.is_owners(&path) =>
-        {
-            Err(format!(
-                "`{requested}` can't be changed in a {trust:?}-trust turn: it decides trust, runs as code or instructs the agent in the owner's turns. Fix: write in `{}`, use `schedule_task` for work that repeats, or have the owner ask in their own chat.",
-                place.temp(ctx).display()
-            ))
-        }
         found => found,
     }?;
     not_live_db(&found).map_err(|e| e.to_string())?;
     Ok(found)
+}
+
+/// `tool`, which changes files, saying which files need more trust than the rest.
+pub(crate) fn changes_files(tool: ToolDescriptor) -> ToolDescriptor {
+    tool.needing_for("a private file", Trust::Own).needing_for(
+        "a file outside the workspace or one that instructs you",
+        Trust::Family,
+    )
 }
 
 fn is_sent_here(place: &Place, ctx: &ToolContext, path: &Path) -> bool {
@@ -1050,7 +1059,7 @@ impl ToolExecutor for FsTools {
                     }),
                 ),
             ),
-            ToolDescriptor::new(
+            changes_files(ToolDescriptor::new(
                 "write_file",
                 "Create or overwrite a UTF-8 text file, creating parent directories. Returns the bytes written and replaced. To add to a file, use append_file. For a new habit, write habits/<id>.md under your agent bundle with --- frontmatter; the harness records who asked, not you.",
                 schema(
@@ -1061,8 +1070,8 @@ impl ToolExecutor for FsTools {
                     }),
                 ),
             )
-            .with_effect(Effect::Write, false),
-            ToolDescriptor::new(
+            .with_effect(Effect::Write, false)),
+            changes_files(ToolDescriptor::new(
                 "append_file",
                 "Add UTF-8 text to the end of a file, on a new line, creating it if missing. For a file too long for one call: write_file its start, then append_file each next part. Returns the bytes added.",
                 schema(
@@ -1073,8 +1082,8 @@ impl ToolExecutor for FsTools {
                     }),
                 ),
             )
-            .with_effect(Effect::Write, false),
-            ToolDescriptor::new(
+            .with_effect(Effect::Write, false)),
+            changes_files(ToolDescriptor::new(
                 "edit_file",
                 "Replace exact text in a file. It fails when `old` is missing, or matches more than once without replace_all; a miss shows the closest lines and what differs. Returns the count and the line each replacement starts on.",
                 schema(
@@ -1087,7 +1096,7 @@ impl ToolExecutor for FsTools {
                     }),
                 ),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)),
             ToolDescriptor::new(
                 "glob",
                 "List workspace files matching a glob (`*` and `?` within one segment, `**` across directories, `{a,b}` either one), sorted, skipping `.git`, at most 500.",

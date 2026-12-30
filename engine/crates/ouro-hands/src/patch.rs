@@ -1173,7 +1173,7 @@ fn parse_unified_diff(lines: &[&str]) -> Result<Vec<FileOp>, String> {
 impl ToolExecutor for PatchTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![
-            ToolDescriptor::new(
+            crate::fs::changes_files(ToolDescriptor::new(
                 "apply_patch",
                 "Apply a unified diff or a Codex Begin Patch to workspace files, creating, changing, moving or deleting them. Every hunk is checked before any file is written, so a failure changes nothing and shows the closest lines and what differs.",
                 json!({
@@ -1187,7 +1187,7 @@ impl ToolExecutor for PatchTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)),
         ]
     }
 

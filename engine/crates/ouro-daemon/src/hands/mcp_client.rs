@@ -3090,7 +3090,13 @@ impl McpClientTools {
         limit: Option<Duration>,
     ) -> ToolOutcome {
         if let Err(why) = ctx.needs_own(&call.name) {
-            return ToolOutcome::error(why);
+            // Own trust would not be enough for a call its server keeps to Family.
+            let guard = self.lock_inner();
+            let kept = guard.routes.get(&call.name).and_then(|route| {
+                let contract = &route.contract;
+                contract.below_family(&call.name, &call.input, ctx.trust)
+            });
+            return ToolOutcome::error(kept.unwrap_or(why));
         }
         self.ensure_connected();
         let found = {

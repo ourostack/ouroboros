@@ -1273,7 +1273,7 @@ impl ToolExecutor for ScheduleTools {
             )
             .with_effect(Effect::Write, false)
             .needing(Trust::Friend)
-            .needing_with("/on_event", Trust::Own)
+            .needing_for("a watch (`on_event`)", Trust::Own)
             .in_chat(),
             ToolDescriptor::new(
                 "hand_off",
@@ -1372,7 +1372,8 @@ impl ToolExecutor for ScheduleTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing_for("a habit that runs with it, as most do", Trust::Family),
         ]
     }
 
