@@ -188,6 +188,11 @@ fn opening(store: &ArcStore, key: &str) -> ouro_arc::Result<Option<Opening>> {
     }))
 }
 
+/// Whether the `result` of a send that went says its service hasn't confirmed it arrived.
+fn unconfirmed(result: &str) -> bool {
+    serde_json::from_str::<Value>(result).is_ok_and(|said| said["confirmed"] == false)
+}
+
 /// What the turn's own `send_message` calls said to the chat `here` accepts, or `None` when one
 /// may have arrived and nothing says whether it did. The model was told such a send failed, so
 /// the turn alone can't tell it from one that never left, and the journal may have its receipt.
@@ -202,6 +207,9 @@ fn tool_sends(
     for call in crate::send_calls(turn) {
         if let Some(sent) = call.delivered() {
             if here(&sent.sense, &sent.conversation_id) {
+                if unconfirmed(call.result) {
+                    return Ok(None);
+                }
                 texts.push(crate::said_with(call.input, call.result));
             }
             continue;
@@ -224,6 +232,9 @@ fn tool_sends(
         if let Some(receipt) =
             tools::sent_receipt(store, session, key, call.step, call.id, call.input)?
         {
+            if unconfirmed(&receipt) {
+                return Ok(None);
+            }
             texts.push(crate::said_with(call.input, &receipt));
         } else if !store.flag(&format!("refused:{send}"))? {
             // A cleared send says no more than that, and one with no row may have been refused
@@ -251,50 +262,57 @@ fn replies(
         in_reply_to: None,
     };
     let mut texts = Vec::new();
-    let delivered = |texts: &mut Vec<String>, prefix: &str, notice: bool| -> ouro_arc::Result<()> {
-        for n in 1.. {
-            let id = format!("{prefix}:{n}");
-            let (Some(mut receipt), Some(mut sent)) = store.get_side_effect_and_payload(&id)?
-            else {
-                break;
-            };
-            if receipt.receipt.is_none()
-                && let (Some(whole), Some(payload)) =
-                    store.get_side_effect_and_payload(&format!("{id}:whole"))?
-            {
-                receipt = whole;
-                sent = payload;
+    // False when one of them may not have arrived.
+    let delivered =
+        |texts: &mut Vec<String>, prefix: &str, notice: bool| -> ouro_arc::Result<bool> {
+            for n in 1.. {
+                let id = format!("{prefix}:{n}");
+                let (Some(mut receipt), Some(mut sent)) = store.get_side_effect_and_payload(&id)?
+                else {
+                    break;
+                };
+                if receipt.receipt.is_none()
+                    && let (Some(whole), Some(payload)) =
+                        store.get_side_effect_and_payload(&format!("{id}:whole"))?
+                {
+                    receipt = whole;
+                    sent = payload;
+                }
+                let body = &sent.payload;
+                if receipt.receipt.is_none()
+                    || receipt.action != ouro_sense_sdk::method::OUTBOUND
+                    || sent.kind != ouro_arc::SideEffectPayloadKind::NonApproval
+                    || body["transport"] != p.transport
+                    || body["conversation_id"] != p.conversation_id
+                    || body["thread_id"] != json!(p.thread_id)
+                {
+                    continue;
+                }
+                let Some(text) = body["text"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                // A finished pre-tool message is a notice too. Unlike housekeeping it's in the turn.
+                if !notice
+                    || body["kind"] == "stream_final"
+                        && turn
+                            .iter()
+                            .any(|m| m.role == Role::Assistant && m.text().trim() == text.trim())
+                {
+                    if (receipt.receipt.as_ref()).is_some_and(outbound_record::is_unconfirmed) {
+                        return Ok(false);
+                    }
+                    texts.push(text.into());
+                }
             }
-            let body = &sent.payload;
-            if receipt.receipt.is_none()
-                || receipt.action != ouro_sense_sdk::method::OUTBOUND
-                || sent.kind != ouro_arc::SideEffectPayloadKind::NonApproval
-                || body["transport"] != p.transport
-                || body["conversation_id"] != p.conversation_id
-                || body["thread_id"] != json!(p.thread_id)
-            {
-                continue;
-            }
-            let Some(text) = body["text"].as_str().filter(|s| !s.trim().is_empty()) else {
-                continue;
-            };
-            // A finished pre-tool message is a notice too. Unlike housekeeping it's in the turn.
-            if !notice
-                || body["kind"] == "stream_final"
-                    && turn
-                        .iter()
-                        .any(|m| m.role == Role::Assistant && m.text().trim() == text.trim())
-            {
-                texts.push(text.into());
-            }
-        }
-        Ok(())
-    };
+            Ok(true)
+        };
     if turn.iter().any(Message::has_tool_use)
         && let Some(attempt) = store.turn_attempt(key)?
     {
         for n in 1..=attempt.attempts {
-            delivered(&mut texts, &format!("notice:{key}:{n}"), true)?;
+            if !delivered(&mut texts, &format!("notice:{key}:{n}"), true)? {
+                return Ok(None);
+            }
         }
     }
     if thread(p).is_none() {
@@ -311,8 +329,8 @@ fn replies(
         };
         texts.extend(sent);
     }
-    delivered(&mut texts, &format!("out:{key}"), false)?;
-    Ok(Some(texts))
+    let arrived = delivered(&mut texts, &format!("out:{key}"), false)?;
+    Ok(arrived.then_some(texts))
 }
 
 impl Copies {

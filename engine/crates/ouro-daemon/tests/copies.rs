@@ -3494,6 +3494,9 @@ fn conversation_distinguishes_a_delivered_reply_from_an_unconfirmed_one() {
     );
 }
 
+/// What the phone passes on without hearing that it arrived.
+const SLOW: &str = "the van is late";
+
 /// A phone that can't tell whether the words `of` arrived until `arrived` says so.
 struct Unsure {
     of: &'static str,
@@ -3516,6 +3519,12 @@ impl SenseHandler for Unsure {
         if text == self.of {
             return Err(RpcError::new(code::UNCONFIRMED, "no answer"));
         }
+        if text == SLOW {
+            return Ok(DeliveryReceipt {
+                delivered_at: ouro_sense_sdk::DELIVERY_UNCONFIRMED,
+                ..receipt("passed-on")
+            });
+        }
         Ok(receipt("said"))
     }
 
@@ -3535,7 +3544,8 @@ impl SenseHandler for Unsure {
 const UNSURE: &str = "the spare is blue";
 
 /// One copy answers "question one", and "question again" if there are two `texts`, with a
-/// `send_message` to the chat, by the name `to` if it's given, and ends each turn with `last`.
+/// `send_message` to the chat, by the name `to` if it's given, and ends each turn with `last`. An
+/// empty text sends nothing before that.
 /// Returns what it posted, and what the other copy is shown when it's asked next, before and
 /// after a check says whether the message `arrived`, or can't tell.
 fn asked_after_an_unsure_send(
@@ -3612,7 +3622,7 @@ fn asked_after_an_unsure_send(
     for (id, text) in ["one", "again"].into_iter().zip(texts) {
         let to = to.unwrap_or(&chat);
         let input = json!({"sense": sense, "conversation_id": to, "text": text});
-        *w.tool.lock().unwrap() = Some(("send_message", input));
+        *w.tool.lock().unwrap() = (!text.is_empty()).then_some(("send_message", input));
         *w.says.lock().unwrap() = Some(last.into());
         ask(&a, &here, id);
     }
@@ -3656,6 +3666,20 @@ fn conversation_shows_a_gap_while_nobody_knows_if_an_imessage_arrived() {
                 "{settled}"
             );
         }
+    }
+}
+
+#[test]
+fn conversation_shows_a_gap_for_an_imessage_that_went_but_may_not_have_arrived() {
+    // Sent by the tool, which answers in place of the turn's last words, and as those words.
+    for (sent, last) in [(SLOW, "ask me later"), ("", SLOW)] {
+        let (posted, asked, _) =
+            asked_after_an_unsure_send("imessage", None, &[sent], last, Some(true));
+        assert_eq!(posted, [SLOW]);
+        assert!(
+            !asked.contains(SLOW) && asked.contains("history may be missing"),
+            "{asked}"
+        );
     }
 }
 
