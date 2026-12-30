@@ -2881,6 +2881,11 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             }
         };
         early_end::clear(&root);
+        // A service can start this process directly, with no `up` waiting for it to answer.
+        let minder = minded();
+        if !minder.is_empty() {
+            eprintln!("{TOOL_NAME}: {}", minder.trim());
+        }
         if let Err(e) = starting.set_phase(DaemonPhase::Running) {
             return refused(Box::new(failure(
                 "up",
@@ -2888,11 +2893,6 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
                 format!("cannot record the running daemon: {e}"),
                 format!("check `{TOOL_NAME} status` and that state/ is writable"),
             )));
-        }
-        // A service can start this process directly, with no `up` waiting for it to answer.
-        let minder = minded();
-        if !minder.is_empty() {
-            eprintln!("{TOOL_NAME}: {}", minder.trim());
         }
         let syncing = sync::start(daemon.bundle().root());
         let mut marked_stopping = false;
