@@ -19,10 +19,15 @@ const HELD_UNTIL_SPOKEN = `${NEVER_RAN} held:`
 /** How much of a call's arguments the agent is shown. The held batch above it in history has them in full, so this only has to say which call it is. */
 const SHOWN_ARGUMENTS = 300
 
+/** How many later calls to the same tool the agent is shown beside a held one: the latest are likeliest to have done its job, and history has the rest. */
+const SHOWN_SINCE = 3
+
+/** Calls that end a turn. A refused one isn't kept in the history. */
+const TURN_ENDS = new Set(["settle", "observe", "rest"])
+
 interface OwedCall {
   readonly name: string
   readonly key: string
-  readonly lookup: boolean
   readonly shown: string
   /** The held answer itself, so each hold is asked about once however the provider reuses call ids. */
   readonly answer: object
@@ -40,11 +45,21 @@ function parsedArguments(raw: string): Record<string, string> {
 }
 
 /**
- * The calls held in this turn that still haven't run, read from the history, so an approval that pauses the turn loses none.
- * A change is made again only with the same arguments: reading a setting isn't putting it back. A lookup may be reworded, and
- * each one made again accounts for one that was held.
+ * Where in the history the turn that is starting began: at the end, or, when it goes on after an approval, after the turn before
+ * it. A user message doesn't mark it, because a follow-up or a tool's image can add one in the middle of a turn.
  */
-export function heldCallsNotRun(messages: readonly OpenAI.ChatCompletionMessageParam[], isLookup: (name: string, args: Record<string, string>) => boolean): OwedCall[] {
+export function turnBegan(messages: readonly OpenAI.ChatCompletionMessageParam[]): number {
+  if (messages.at(-1)?.role !== "tool") return messages.length
+  return 1 + messages.findLastIndex((message) => message.role === "assistant"
+    && (!message.tool_calls?.length || message.tool_calls.some((call) => call.type === "function" && TURN_ENDS.has(call.function.name))))
+}
+
+/**
+ * The calls held in this turn that still haven't run, read from the history, so an approval that pauses the turn loses none.
+ * Only the same call with the same arguments counts as making it again: reading a setting isn't putting it back, and reading one
+ * file isn't reading another. A call made in other words may well have done the job, so the agent is shown it and decides.
+ */
+export function heldCallsNotRun(messages: readonly OpenAI.ChatCompletionMessageParam[]): OwedCall[] {
   let owed: OwedCall[] = []
   let calls = new Map<string, { name: string; arguments: string }>()
   for (const message of messages) {
@@ -55,18 +70,15 @@ export function heldCallsNotRun(messages: readonly OpenAI.ChatCompletionMessageP
     if (message.role !== "tool" || typeof message.content !== "string") continue
     const call = calls.get(message.tool_call_id)
     if (!call || !isHeldWork(call.name)) continue
-    const args = parsedArguments(call.arguments)
-    const lookup = isLookup(call.name, args)
-    const { expectedVersion: _version, ...compared } = args
+    const { expectedVersion: _version, ...compared } = parsedArguments(call.arguments)
     const key = digestJson({ name: call.name, args: compared })
     const shown = `${call.name} ${call.arguments.length > SHOWN_ARGUMENTS ? `${call.arguments.slice(0, SHOWN_ARGUMENTS)}…` : call.arguments}`
     if (message.content.startsWith(HELD_UNTIL_SPOKEN)) {
-      owed = [...owed.filter((entry) => entry.key !== key), { name: call.name, key, lookup, shown, answer: message, ranSince: [] }]
+      owed = [...owed.filter((entry) => entry.key !== key), { name: call.name, key, shown, answer: message, ranSince: [] }]
       continue
     }
     if (NEVER_RAN_RESULT.test(message.content)) continue
-    const madeAgain = owed.find((entry) => entry.key === key) ?? (lookup ? owed.find((entry) => entry.lookup && entry.name === call.name) : undefined)
-    if (madeAgain) owed = owed.filter((entry) => entry !== madeAgain)
+    owed = owed.filter((entry) => entry.key !== key)
     for (const entry of owed) if (entry.name === call.name) entry.ranSince.push(shown)
   }
   return owed
@@ -75,7 +87,8 @@ export function heldCallsNotRun(messages: readonly OpenAI.ChatCompletionMessageP
 /**
  * What the agent is told when its turn is about to end while calls held in it never ran, or null. An agent told "make these calls
  * again" can take the held call for one that ran, and answer "Reverted" with nothing changed (#5267, 2 of 33 tries with a small
- * model). It hears this once for each hold; after that it has decided. `asked` remembers which holds it has heard about.
+ * model). It hears this once for each hold; after that it has decided. `asked` remembers which holds it has heard about, and starts
+ * empty when a turn goes on after an approval, so it can hear about one again then.
  */
 export function heldCallsReminder(owed: readonly OwedCall[], asked: WeakSet<object>): string | null {
   const unasked = owed.filter((entry) => !asked.has(entry.answer))
@@ -83,6 +96,6 @@ export function heldCallsReminder(owed: readonly OwedCall[], asked: WeakSet<obje
   for (const entry of unasked) asked.add(entry.answer)
   emitNervesEvent({ level: "warn", component: "engine", event: "engine.turn_end_skips_held_calls", message: "turn about to end with held calls that never ran; telling the agent once", meta: { held: unasked.length, tools: unasked.map((entry) => entry.name) } })
   return unasked
-    .map((entry) => `- ${entry.shown}${entry.ranSince.length > 0 ? `\n  since then you ran: ${entry.ranSince.join("; ")}` : ""}`)
+    .map((entry) => `- ${entry.shown}${entry.ranSince.length > 0 ? `\n  since then you ran: ${entry.ranSince.slice(-SHOWN_SINCE).join("; ")}` : ""}`)
     .join("\n")
 }

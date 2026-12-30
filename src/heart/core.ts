@@ -15,7 +15,7 @@ import { shellCommandLooksUp } from "../repertoire/guardrails";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
-import { heldCallsNotRun, heldCallsReminder, neverRan, NEVER_RAN_RESULT } from "./held-calls";
+import { heldCallsNotRun, heldCallsReminder, neverRan, NEVER_RAN_RESULT, turnBegan } from "./held-calls";
 import { createKeepInTouch, offersMidTurnSpeech, type KeepInTouch } from "./keep-in-touch";
 import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type ToolCallImages } from "./tool-images";
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
@@ -2285,15 +2285,14 @@ async function runCountedTurn(
     if (searchLeftUnused) return FLOW_TOOL_REFUSALS.settleSearchedWithoutReport
     return reportNudge === "search" ? FLOW_TOOL_REFUSALS.answerSaysNoTool : FLOW_TOOL_REFUSALS.settleBlockedWithoutReport
   }
-  // The holds the agent has already been told about. A turn resumed after an approval still holds what its first part left.
+  // The holds the agent has already been told about.
   const heldCallsAsked = new WeakSet<object>()
-  const heldCallsFrom = Math.max(0, messages.findLastIndex((message) => message.role === "user"))
+  const heldCallsFrom = turnBegan(messages)
+  const heldCallsUnasked = (): string | null => heldCallsReminder(heldCallsNotRun(messages.slice(heldCallsFrom)), heldCallsAsked)
   /** Why a turn about to end goes back while calls held in it never ran, or null. The last progress report can't go back. */
-  const heldCallNudge = (selection: ToolSelection): string | null => {
-    if (stepReportIteration !== null) return null
-    const owed = heldCallsNotRun(messages.slice(heldCallsFrom), (name, args) => independentRead(name, args, selection))
-    const calls = heldCallsReminder(owed, heldCallsAsked)
-    return calls ? FLOW_TOOL_REFUSALS.heldCallsNotRun(calls) : null
+  const heldCallNudge = (ending: "answer" | "silence"): string | null => {
+    const calls = stepReportIteration === null ? heldCallsUnasked() : null
+    return calls ? FLOW_TOOL_REFUSALS.heldCallsNotRun(calls, ending) : null
   }
   // The tools this step offered, so a whole-batch rejection can carry the step-budget note too.
   let budgetNoteToolNames: ReadonlySet<string> = new Set()
@@ -2865,9 +2864,11 @@ async function runCountedTurn(
         streamCallbackBuffer?.discard()
         stepReportIteration = providerIterations + 1
         stepReportTool = wrapUpTool
+        // This report can't go back, so the agent hears now which held calls it mustn't report as done.
+        const heldAtStop = heldCallsUnasked()
         rejectAttempt(msg, [
           ...result.toolCalls.map((tc) => ({ role: "tool" as const, tool_call_id: tc.id, content: "not executed: the step budget for this turn is used up." })),
-          { role: "user", content: `${wrapUpTool === "settle" ? STEP_BUDGET_REPORT_INSTRUCTION : STEP_BUDGET_REST_INSTRUCTION}${candidateToolNames.has("report_failure") ? " if something is broken and you have not reported it, call report_failure first, alone; it still goes through." : ""}` },
+          { role: "user", content: `${wrapUpTool === "settle" ? STEP_BUDGET_REPORT_INSTRUCTION : STEP_BUDGET_REST_INSTRUCTION}${candidateToolNames.has("report_failure") ? " if something is broken and you have not reported it, call report_failure first, alone; it still goes through." : ""}${heldAtStop ? ` these calls were held until you'd spoken and never ran, so don't say or imply they did:\n${heldAtStop}` : ""}` },
         ])
         callbacks.onClearText?.()
         turnTally.stepBudgetExhausted()
@@ -3043,11 +3044,14 @@ async function runCountedTurn(
         }
         // A plain-text reply reaches the person just as a settle answer does, so the answer gates hold it too.
         const textAnswer = isPrivateRuntimeChannel ? "" : stripThinkBlocksForViolationCheck(result.content).trim()
-        const textHeldNudge = textAnswer ? heldCallNudge(toolSelection) : null
+        // An empty reply ends the turn too, and what the agent said before it stands.
+        const textHeldNudge = isPrivateRuntimeChannel ? null : heldCallNudge(textAnswer ? "answer" : "silence")
         if (textHeldNudge) {
+          // A provider refuses an assistant message with nothing in it.
+          if (!msg.content) msg.content = "(nothing was sent)"
           streamCallbackBuffer?.discard();
           callbacks.onClearText?.();
-          rejectAttempt(msg, [{ role: "user", content: privateGateNote(textHeldNudge) }]);
+          rejectAttempt(msg, [{ role: "user", content: textAnswer ? privateGateNote(textHeldNudge) : textHeldNudge }]);
           continue;
         }
         const textVerdict = textAnswer ? answerGateVerdict(textAnswer) : null
@@ -3331,7 +3335,7 @@ async function runCountedTurn(
           // answer before ordinary settle handling reaches this point.
           const deliveredAnswer = answer as string
           // Before the other gates: they keep the draft they turn down as one that may still go out, and this one may be untrue.
-          const skipsHeldCalls = heldCallNudge(toolSelection)
+          const skipsHeldCalls = heldCallNudge("answer")
           // Never spend the last provider iteration on this optional retry: delivering the recap beats delivering nothing.
           const contentMismatch = skipsHeldCalls !== null || sawSettleContentMismatch || providerIterations >= stepBudget - 1 ? null : settleContentMismatchError(msg.content, deliveredAnswer)
           if (contentMismatch) {
@@ -3467,7 +3471,7 @@ async function runCountedTurn(
           let reason: string | undefined;
           if (typeof observeArgs?.reason === "string") reason = observeArgs.reason;
           callbacks.onToolStart("observe", observeArgs);
-          const observeHeldNudge = heldCallNudge(toolSelection)
+          const observeHeldNudge = heldCallNudge("silence")
           if (observeHeldNudge) {
             callbacks.onToolEnd("observe", summarizeArgs("observe", observeArgs, toolSelection), false);
             rejectToolBatch(msg, [observeHeldNudge]);
