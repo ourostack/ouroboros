@@ -208,6 +208,7 @@ impl Drop for Transport {
 
 fn message(key: &str) -> OutboundParams {
     OutboundParams {
+        asked_by: None,
         meta: HostMeta {
             nonce: "synthetic".into(),
             seq: 1,
