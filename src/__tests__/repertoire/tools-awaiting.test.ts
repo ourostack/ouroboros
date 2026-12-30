@@ -759,6 +759,28 @@ describe("tools-awaiting", () => {
       }
     })
 
+    it("keeps a recoverable record if cancellation stops at the move", async () => {
+      await fileAwaitDef.handler({ name, condition: "ready", cadence: "5m" }, chat())
+      const rename = fs.renameSync
+      const interruption = vi.spyOn(fs, "renameSync").mockImplementationOnce((source, target) => {
+        rename(source, target)
+        throw new Error("stopped at the move")
+      })
+      try {
+        expect(() => cancelAwaitDef.handler({ name }, chat())).toThrow("stopped at the move")
+        expect(readAwaitDefinition(agentRoot, name)?.status === "pending" || awaitFiles.readAwaitDoneDefinition(agentRoot, name)?.status === "canceled").toBe(true)
+      } finally {
+        interruption.mockRestore()
+      }
+    })
+
+    it("lets the original filer cancel a watch with a long valid name", async () => {
+      const longName = "x".repeat(220)
+      await fileAwaitDef.handler({ name: longName, condition: "ready", cadence: "5m" }, chat())
+      expect(parse(cancelAwaitDef.handler({ name: longName }, chat()) as string).canceled).toBe(longName)
+      expect(awaitFiles.readAwaitDoneDefinition(agentRoot, longName)?.status).toBe("canceled")
+    })
+
     it("does not accept a correction once the owner question is being sent", async () => {
       await file("self")
       const started = Promise.withResolvers<void>()
