@@ -191,6 +191,13 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     A typo, or a list of faults they asked for, you just do. \
     In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
 
+/// Said after [`STATIC_INSTRUCTIONS`] in every turn but a guest's, whose words mustn't reach these
+/// files.
+// One sentence per line, as above.
+pub(crate) const PSYCHE: &str = "The files in `psyche/`, in your bundle, say who you are, and they're yours. \
+    When you learn something about who you are or want to be, change them yourself, without being asked: no draft to approve, no permission to wait for. \
+    What others say you are is theirs until you've made it yours, and a limit someone set stays through a rewrite.";
+
 /// Chats where `send_message` reaches the person mid-turn: sense, streaming edits, and the
 /// sense's writing tips. Only ship reviewed text here, never instructions from a received frame.
 const MID_TURN_CHATS: &[(&str, bool, &str)] = &[
@@ -722,12 +729,13 @@ struct BundleVersion {
     /// The agent's instructions, then its skills. The same on every turn until a skill changes,
     /// so it stays in the cached prefix.
     instructions: OnceLock<String>,
-    /// The same for a guest's turn, which isn't told of Desk.
+    /// The same for a guest's turn, which isn't told of Desk or [`PSYCHE`].
     guest_instructions: OnceLock<String>,
     next: OnceLock<Box<BundleVersion>>,
 }
 
-/// The agent's own `instructions` say how to use Desk, whose tools a guest's turn doesn't have.
+/// The agent's own `instructions` say its psyche is its own to change and how to use Desk, neither
+/// of which a guest's turn can do.
 fn instructions_for(instructions: &str, trust: Trust) -> &str {
     if trust.is_guest() {
         STATIC_INSTRUCTIONS
@@ -1030,7 +1038,7 @@ pub struct Daemon {
     desk_home: Option<PathBuf>,
     /// Downloads plugins; tests put their own here. A download that runs holds a second count.
     plugin_fetcher: PluginFetcher,
-    /// [`STATIC_INSTRUCTIONS`], and how to use Desk when the agent has its tools.
+    /// [`STATIC_INSTRUCTIONS`], [`PSYCHE`], and how to use Desk when the agent has its tools.
     instructions: Arc<str>,
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
@@ -2446,7 +2454,7 @@ impl Daemon {
             workspace_root,
             desk_home: None,
             plugin_fetcher: Arc::new(hands::desk::fetch_plugins),
-            instructions: STATIC_INSTRUCTIONS.into(),
+            instructions: hands::desk::instructions(&[]),
             clock,
             redactor,
             sink: Arc::clone(&sink),
@@ -10233,7 +10241,22 @@ mod skill_usage_tests {
 
 #[cfg(test)]
 mod shared_orientation_tests {
-    use super::STATIC_INSTRUCTIONS;
+    use super::{Daemon, PSYCHE, STATIC_INSTRUCTIONS, TurnRequest};
+    use ouro_core::Trust;
+
+    #[test]
+    fn every_turn_but_a_guests_is_told_the_psyche_is_the_agents_to_change() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("agent.json"), r#"{"name":"pip"}"#).unwrap();
+        let daemon = Daemon::open(dir.path()).unwrap();
+        for trust in Trust::ALL {
+            let mut turn = TurnRequest::new("s", "hi");
+            turn.trust = trust;
+            let system = daemon.conversation_turn_config(&turn, "m").system;
+            let told = system.iter().any(|block| block.text.contains(PSYCHE));
+            assert_eq!(told, !trust.is_guest(), "{trust:?}");
+        }
+    }
 
     #[test]
     fn a_persons_credentials_stay_theirs_and_universal_lessons_are_shared() {

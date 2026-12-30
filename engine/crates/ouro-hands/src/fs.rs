@@ -193,8 +193,18 @@ impl Place {
     /// Whether `path` is one of the bundle's [`OWNERS`]. Names are compared without case, since a new
     /// `Hooks.json` is `hooks.json` on most Macs.
     fn is_owners(&self, path: &Path) -> bool {
-        let top = self.top(path).map(|t| t.to_uppercase().to_lowercase());
-        top.is_some_and(|t| OWNERS.contains(&t.as_str()))
+        self.top_folded(path)
+            .is_some_and(|t| OWNERS.contains(&t.as_str()))
+    }
+
+    /// Whether `path` is in the agent's description of itself.
+    fn is_psyche(&self, path: &Path) -> bool {
+        self.top_folded(path).as_deref() == Some("psyche")
+    }
+
+    /// [`Place::top`] with its case folded.
+    fn top_folded(&self, path: &Path) -> Option<String> {
+        self.top(path).map(|t| t.to_uppercase().to_lowercase())
     }
 
     /// Whether `path` is in the bundle and isn't [`SHARED`] with guests.
@@ -427,10 +437,17 @@ pub(crate) fn reach(
                 && !own_temp
                 && place.is_owners(&path) =>
         {
-            Err(format!(
-                "`{requested}` can't be changed in a {trust:?}-trust turn: it decides trust, runs as code or instructs the agent in the owner's turns. Fix: write in `{}`, use `schedule_task` for work that repeats, or have the owner ask in their own chat.",
-                place.temp(ctx).display()
-            ))
+            let why = format!("`{requested}` can't be changed in a {trust:?}-trust turn");
+            Err(if place.is_psyche(&path) {
+                format!(
+                    "{why}: such a turn may have read a stranger's words, and these files instruct you in your owner's turns. They're still yours to change. Fix: put what you'd change in your diary with `desk_record_write`, and make the change from a Family turn of your own, such as your heartbeat."
+                )
+            } else {
+                format!(
+                    "{why}: it decides trust, runs as code or instructs the agent in the owner's turns. Fix: write in `{}`, use `schedule_task` for work that repeats, or have the owner ask in their own chat.",
+                    place.temp(ctx).display()
+                )
+            })
         }
         found => found,
     }?;
