@@ -445,7 +445,9 @@ jobs:
             python3 engine/tools/release_mac.py take --run "$GITHUB_RUN_ID" | tee "$RUNNER_TEMP/take.txt"
             echo "publish=true" >> "$RUNNER_TEMP/take.txt"
           elif [ "$GITHUB_REF" = refs/heads/main ]; then
-            printf '%s\n' "commit=$GITHUB_SHA" "run=$GITHUB_RUN_ID" "publish=true" "$(python3 engine/tools/release_mac.py version | grep '^version=')" | tee "$RUNNER_TEMP/take.txt"
+            python3 engine/tools/release_mac.py version | tee "$RUNNER_TEMP/version.txt"
+            grep -qx 'released=' "$RUNNER_TEMP/version.txt" # `resolve-version` says which release has it
+            printf '%s\n' "commit=$GITHUB_SHA" "run=$GITHUB_RUN_ID" "publish=true" "$(grep '^version=' "$RUNNER_TEMP/version.txt")" | tee "$RUNNER_TEMP/take.txt"
           else
             printf '%s\n' "commit=$GITHUB_SHA" "run=$GITHUB_RUN_ID" "publish=false" "version=v2-0.0.0-${GITHUB_SHA::7}" | tee "$RUNNER_TEMP/take.txt"
           fi
@@ -453,7 +455,7 @@ jobs:
 
       # Tells the next Mac that this one has it. It isn't a lock: one that stops halfway leaves the commit free again.
       - name: Say which commit this Mac has
-        if: steps.take.outputs.commit
+        if: steps.take.outputs.commit && steps.take.outputs.publish == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: mac-takes-${{ steps.take.outputs.commit }}
@@ -748,19 +750,6 @@ jobs:
           test "$(find . -type f | wc -l)" -eq 5
           test "$(find . -type f -name "ouro-v2-$VERSION-*" | wc -l)" -eq 5
 
-      # A newer one can go out while this one builds, and an older one never follows it.
-      - name: See whether it's still unreleased
-        id: still
-        run: |
-          PUBLISH=${{ needs.build-macos.outputs.publish }}
-          git fetch --quiet --tags origin
-          HAS_IT="$(git tag --list 'v2-*' --contains "$COMMIT" | tail -n 1)"
-          if [ "$PUBLISH" = true ] && [ -n "$HAS_IT" ]; then
-            echo "::notice::$HAS_IT already has this commit, so nothing is published."
-            PUBLISH=false
-          fi
-          echo "publish=$PUBLISH" | tee -a "$GITHUB_OUTPUT"
-
       - name: Generate and verify SHA256SUMS.txt
         run: |
           DIST="${{ runner.temp }}/release-dist"
@@ -788,7 +777,7 @@ jobs:
           retention-days: 14
 
       - name: Attest build provenance
-        if: steps.still.outputs.publish == 'true'
+        if: needs.build-macos.outputs.publish == 'true'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
@@ -797,12 +786,19 @@ jobs:
             ${{ runner.temp }}/release-dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        if: steps.still.outputs.publish == 'true'
+        if: needs.build-macos.outputs.publish == 'true'
         run: |
           DIST="${{ runner.temp }}/release-dist"
           # The page opens with what the README says about v2's state, then lists the changes.
           sed -n '/<!-- v2-state:start -->/,/<!-- v2-state:end -->/{/<!--/!p;}' README.md > "$RUNNER_TEMP/state.md"
           test -s "$RUNNER_TEMP/state.md" || { echo "::error::README.md has no text between its v2-state markers"; exit 1; }
+          # A newer one can go out while this one builds, and an older one never follows it.
+          git fetch --quiet --tags origin
+          HAS_IT="$(git tag --list 'v2-*' --contains "$COMMIT" | tail -n 1)"
+          if [ -n "$HAS_IT" ]; then
+            echo "::notice::$HAS_IT already has this commit, so nothing is published."
+            exit 0
+          fi
           PREVIOUS="$(git tag --merged "$COMMIT" --list 'v2-*' | grep -xE 'v2-[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)"
           # This creates the tag. Never "Latest": that is v1's npm release, which coverage.yml reads.
           gh release create "$VERSION" "$DIST"/ouro-v2-* "$DIST/SHA256SUMS.txt" \
