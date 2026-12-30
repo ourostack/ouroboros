@@ -769,17 +769,19 @@ fn doctor_finds_a_sibling_without_notes_until_down_confirms_its_stop() {
         Duration::from_secs(20),
         || {
             let data = doctor();
-            data["local_copies"][0]["failed_since_ms"]
-                .is_u64()
+            // It reads before it publishes, so the missing remote can be the reason at first.
+            data["local_copies"][0]["note_problem"]
+                .as_str()
+                .is_some_and(|why| why.contains("no key"))
                 .then_some(data)
         },
     );
     let record = &first["local_copies"][0];
+    assert!(record["failed_since_ms"].is_u64());
     assert_eq!(record["machine"], "machine_desk");
     assert_eq!(record["name"], "desk.local");
     assert!(record["build"].as_str().unwrap().contains("ouro-v2"));
     assert_eq!(record["test_copy"], false);
-    assert!(record["note_problem"].as_str().unwrap().contains("no key"));
     assert_eq!(record["silent"], false);
     assert!(record["stopped_ms"].is_null());
     assert!(
