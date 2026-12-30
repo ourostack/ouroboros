@@ -1,0 +1,1 @@
+On macOS and Linux, stopping an `ouro-v2` shell call now also ends what moved to another process group, including what `timeout` runs when it is called by its full path. Before, that kept running after the call had ended.

@@ -426,8 +426,8 @@ fn signal_group_by(
 
 /// Signals the process `to`, or the group `-to` when it is negative.
 #[cfg(unix)]
-fn send(to: i32, signal: i32) -> std::io::Result<()> {
-    // SAFETY: `kill` takes plain integers and no pointers, and the one caller passes neither 0,
+pub(crate) fn send(to: i32, signal: i32) -> std::io::Result<()> {
+    // SAFETY: `kill` takes plain integers and no pointers, and the callers pass neither 0,
     // 1 nor -1, so this can never signal every process.
     #[allow(unsafe_code)]
     if unsafe { libc::kill(to, signal) } == 0 {
