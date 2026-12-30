@@ -1507,7 +1507,7 @@ fn quiet_model_binding_preserves_runtime_names_history_and_ordering() {
             1
         );
         assert!(!request.tools.iter().any(|t| t.name == "rest"));
-        assert_eq!(texts(&request.messages[0]), [words.clone()]);
+        assert_eq!(texts(&request.messages[0]), std::slice::from_ref(&words));
         assert!(
             request
                 .messages
