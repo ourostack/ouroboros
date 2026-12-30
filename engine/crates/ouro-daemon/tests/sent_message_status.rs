@@ -664,27 +664,6 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
         let duplicate = call(&tools, &ctx, "send_message", input.clone());
         assert!(duplicate.is_error && duplicate.content.contains("queued by the relay"));
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
-        let api = ControlServer::start(
-            daemon.clone(),
-            Arc::new(Unavailable::default()),
-            Some(host.clone()),
-            ControlConfig::default(),
-        )
-        .unwrap();
-        let (_, events) = api.events().subscribe();
-        let sent = api
-            .client()
-            .send_sense_message(
-                "a2a",
-                &json!({"conversation_id": receiver.did,"text":"API relay submission"}),
-            )
-            .unwrap();
-        assert_eq!(sent["submission"], "relay_queued");
-        assert!(sent["delivered"].is_null());
-        let event: Value = serde_json::from_str(&events.recv_timeout(WAIT).unwrap()).unwrap();
-        assert_eq!(event["type"], "sense_outbound");
-        assert_eq!(event["data"], sent);
-        assert_eq!(accepted.load(Ordering::SeqCst), 2);
         use ouro_daemon::heart::scheduler::{BackgroundScheduler, SchedulerConfig};
         let mut task = crate::lanes_reminders_checkpoints::reminder("relay-reminder", RECEIVED_AT);
         task.target_sense = Some("a2a".into());
@@ -700,6 +679,8 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
         store.create_scheduled_task(&task).unwrap();
         let mut scheduled_input = input;
         scheduled_input["text"] = json!("Scheduled relay submission");
+        let bus = Arc::new(ouro_daemon::control_api::EventBus::new());
+        let (_, events) = bus.subscribe();
         let scheduler = BackgroundScheduler::new(
             daemon.clone(),
             Arc::new(Sending {
@@ -708,8 +689,10 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
             }),
             SchedulerConfig::default(),
         )
-        .with_events(api.events());
-        assert_eq!(scheduler.tick().tasks_ran, ["relay-reminder"]);
+        .with_events(bus);
+        let tick = scheduler.tick();
+        assert!(tick.errors.is_empty(), "{:?}", tick.errors);
+        assert_eq!(tick.tasks_ran, ["relay-reminder"]);
         let frame = events
             .try_iter()
             .map(|event| serde_json::from_str::<Value>(&event).unwrap())
@@ -718,7 +701,7 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
         assert_eq!(frame["data"]["submission"], "relay_queued");
         assert_eq!(frame["data"]["delivered"], false);
         assert!(frame["data"]["retry_at_ms"].is_null());
-        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
         assert_eq!(
             store
                 .get_scheduled_task("relay-reminder")
@@ -729,7 +712,9 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
             "submitted"
         );
         let run = format!("scheduled:busy-relay:{RECEIVED_AT}");
-        let send_key = sent["idempotency_key"].as_str().unwrap();
+        let (_, send_key) =
+            ouro_sense_sdk::A2aSubmission::from_receipt(replay["message_id"].as_str().unwrap())
+                .unwrap();
         task.id = "busy-relay".into();
         store.create_scheduled_task(&task).unwrap();
         store
@@ -747,23 +732,22 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
             )
             .unwrap();
         store.begin_turn(&run, 3, RECEIVED_AT).unwrap();
+        let relay_key = "a2a:a2a:relay:synthetic-busy-relay";
         store
             .record_inbound_for_reminder(
                 &ouro_arc::InboundEvent {
                     transport: "a2a",
-                    idempotency_key: "a2a:a2a:relay:synthetic-busy-relay",
+                    idempotency_key: relay_key,
                     payload: &json!({"sense_id":"a2a","params":{"conversation_id":receiver.did}}),
                 },
                 RECEIVED_AT,
                 Some((&run, send_key)),
             )
             .unwrap();
+        store.begin_turn(relay_key, 3, RECEIVED_AT).unwrap();
+        store.complete_turn(relay_key).unwrap();
         store
-            .set_flag(
-                "relay-sent:a2a:a2a:relay:synthetic-busy-relay",
-                true,
-                RECEIVED_AT,
-            )
+            .set_flag(&format!("relay-sent:{relay_key}"), true, RECEIVED_AT)
             .unwrap();
         store.complete_turn(&run).unwrap();
         store
@@ -809,6 +793,28 @@ fn sent_message_status_keeps_relay_submission_distinct_in_reports_and_recovered_
                 .status,
             "submitted"
         );
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        // The API starts its own scheduler. Keep it separate from the manual ticks above.
+        let api = ControlServer::start(
+            daemon.clone(),
+            Arc::new(Unavailable::default()),
+            Some(host.clone()),
+            ControlConfig::default(),
+        )
+        .unwrap();
+        let (_, api_events) = api.events().subscribe();
+        let sent = api
+            .client()
+            .send_sense_message(
+                "a2a",
+                &json!({"conversation_id": receiver.did,"text":"API relay submission"}),
+            )
+            .unwrap();
+        assert_eq!(sent["submission"], "relay_queued");
+        assert!(sent["delivered"].is_null());
+        let event: Value = serde_json::from_str(&api_events.recv_timeout(WAIT).unwrap()).unwrap();
+        assert_eq!(event["type"], "sense_outbound");
+        assert_eq!(event["data"], sent);
         assert_eq!(accepted.load(Ordering::SeqCst), 3);
         sense.stop();
         drop(stop_on_exit);
