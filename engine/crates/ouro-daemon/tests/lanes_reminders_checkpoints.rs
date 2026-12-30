@@ -1048,6 +1048,63 @@ fn a_habit_started_by_hand_whose_history_is_refused_tells_its_next_run() {
     );
 }
 
+/// Its instructions count in the size of a refused chat, as they do in any other turn: without
+/// them the count looks too low to be right, and the chat is cut twice as hard.
+#[test]
+fn a_habit_started_by_hand_keeps_as_much_of_a_refused_chat_as_its_size_allows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "long-habit-agent", json!({}));
+    write_pulse_habit(&root);
+    let long = "I check the pulse and say what changed. ".repeat(7_500);
+    write_file(&root, "psyche/SOUL.md", &long);
+    let clock = Arc::new(ManualClock::new(ms("2026-12-10T08:15:00Z")));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+    let note = "earlier pulse was fine ";
+    let earlier: Vec<Message> = (0..10)
+        .flat_map(|_| {
+            let text = note.repeat(9_000 / note.len());
+            [Message::user_text(&*text), Message::assistant_text(&*text)]
+        })
+        .collect();
+    daemon
+        .arc_store()
+        .unwrap()
+        .put_session_history_blob_cas("habit:pulse", &serde_json::to_string(&earlier).unwrap(), 0)
+        .unwrap()
+        .unwrap();
+    let inner = ScriptedModel::new(|step, _| match step {
+        0 => Ok(vec![
+            ModelEvent::Block(ContentBlock::tool_use("look", "sense_status", json!({}))),
+            ModelEvent::Usage(Usage {
+                input_tokens: 195_000,
+                output_tokens: 8,
+                ..Usage::default()
+            }),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]),
+        1 => Err(ModelError::ContextOverflow("prompt is too long".into())),
+        _ => Ok(say("Pulse checked.")),
+    });
+    let model = Arc::clone(&inner) as Arc<dyn ModelExecutor>;
+    daemon.set_lane_executors(LaneExecutorRegistry::new(Arc::clone(&model)).with_inner(model));
+    let mut by_hand = TurnRequest::new("chat", r#"/tool run_habit_now {"id":"pulse"}"#);
+    by_hand.trust = Trust::Family;
+    daemon.run_turn(&by_hand, &SyntheticModel).unwrap();
+
+    let kept: Vec<usize> = inner
+        .requests()
+        .iter()
+        .map(|r| {
+            let old = r.messages.iter().filter(|m| m.text().starts_with(note));
+            old.count()
+        })
+        .collect();
+    assert_eq!(kept.len(), 3, "one refused step, one retry");
+    assert_eq!(kept[..2], [20, 20]);
+    // The hard cut keeps about a quarter.
+    assert!((7..=12).contains(&kept[2]), "{kept:?}");
+}
+
 #[test]
 fn a_reminder_whose_turn_fails_after_the_send_is_not_sent_again() {
     let dir = tempfile::tempdir().unwrap();

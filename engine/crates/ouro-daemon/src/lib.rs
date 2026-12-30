@@ -2164,12 +2164,11 @@ struct TrimState {
     overflow_retries: u32,
     /// What this turn tells of cuts, including any made before the loop started.
     notice: Option<TrimNotice>,
-    /// The prompt tokens the provider measured for the latest request without thinking (0 until
-    /// one reports).
-    last_prompt_tokens: Arc<AtomicU64>,
-    /// What that request was estimated at.
-    last_estimate: usize,
-    /// Whether the latest request left out some of the history, so that measures only a part.
+    /// The turn's latest measure: of a request without thinking that held the whole history. It
+    /// stays until the provider counts another, so a refusal inside a stream, which counts
+    /// nothing, doesn't lose it.
+    measured: Arc<Mutex<Option<Measure>>>,
+    /// Whether the latest request left out some of the history.
     partial: bool,
     /// The message the latest request's refusal pointed at, and where it is in the loop's
     /// history.
@@ -2328,18 +2327,13 @@ impl<'a> TrimmingExecutor<'a> {
         self.state().dropped
     }
 
-    /// The provider's measure of the turn's last request without thinking, if it reported one and
-    /// the request held the whole history.
+    /// The turn's latest [`Measure`], if the provider has reported one.
     fn measure(&self) -> Option<Measure> {
         Self::latest_measure(&self.state())
     }
 
     fn latest_measure(state: &TrimState) -> Option<Measure> {
-        let prompt_tokens = state.last_prompt_tokens.load(Ordering::SeqCst);
-        (prompt_tokens > 0 && !state.partial).then_some(Measure {
-            prompt_tokens,
-            estimated_tokens: state.last_estimate,
-        })
+        *(state.measured.lock()).unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The message the turn's last request was refused for, if the provider pointed at one,
@@ -2387,7 +2381,7 @@ impl<'a> TrimmingExecutor<'a> {
         let carried = messages.unwrap_or(&request.messages);
         // A provider can count more thinking than it shows, and the next turn sends none of it.
         let thinks = |m: &Message| m.content.iter().any(ContentBlock::is_thinking);
-        let estimate = (!carried.iter().any(thinks)).then(|| {
+        let estimate = (!state.partial && !carried.iter().any(thinks)).then(|| {
             request_overhead_tokens(&request.system, &request.tools) + estimate_sent_tokens(carried)
         });
         let stream = match (messages, &mut state.notice) {
@@ -2416,13 +2410,18 @@ impl<'a> TrimmingExecutor<'a> {
         };
         // A request's whole prompt is its uncached input plus what it read from and wrote to
         // the cache: every provider wire reports it that way.
-        let measured = Arc::clone(&state.last_prompt_tokens);
-        measured.store(0, Ordering::SeqCst);
-        state.last_estimate = estimate;
+        let measured = Arc::clone(&state.measured);
+        let mut most = 0;
         let stream: ModelStream = Box::new(stream.inspect(move |event| {
             if let Ok(ModelEvent::Usage(u)) = event {
                 let prompt = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
-                measured.fetch_max(prompt, Ordering::SeqCst);
+                if prompt > most {
+                    most = prompt;
+                    *measured.lock().unwrap_or_else(PoisonError::into_inner) = Some(Measure {
+                        prompt_tokens: prompt,
+                        estimated_tokens: estimate,
+                    });
+                }
             }
         }));
         until_first_output(stream)
@@ -2472,13 +2471,21 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             }
         };
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
-        let budget = self.budget.after_refusal();
-        let known = Self::latest_measure(&state)
-            .or(self.earlier_measure)
+        // Sized from the request itself, so every caller's instructions and tools count.
+        let overhead = request_overhead_tokens(&request.system, &request.tools);
+        let mut budget = self.budget.after_refusal().with_fixed(overhead);
+        let measure = Self::latest_measure(&state).or(self.earlier_measure);
+        let known = measure
             .map(|m| {
-                budget.fixed_tokens + (estimate_sent_tokens(&working) as f64 * m.scale()) as usize
+                let scaled = |estimate: usize| (estimate as f64 * m.scale()) as usize;
+                let fixed = scaled(overhead);
+                (fixed, fixed + scaled(estimate_sent_tokens(&working)))
             })
-            .filter(|known| budget.explains_refusal(*known));
+            .filter(|(_, size)| budget.explains_refusal(*size))
+            .map(|(fixed, size)| {
+                budget.fixed_tokens = fixed;
+                size
+            });
         // First by the size the provider's counts give, which can be too low: it may count thinking
         // it doesn't show. Refused again, or without such a size, as if the chat were far too long.
         for size in known.map(Some).into_iter().chain([None]) {
