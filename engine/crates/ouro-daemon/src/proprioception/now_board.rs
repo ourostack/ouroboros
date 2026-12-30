@@ -184,6 +184,23 @@ impl View<'_> {
                 Err(_) => board.family_requests_unknown = true,
             }
             board.problems = self.problems();
+            board.unheard = crate::heart::hand_off::unheard(arc)
+                .into_iter()
+                .map(|job| ouro_mind::now::Unheard {
+                    chat: labels.session(&job.asker),
+                    ago_ms: now_ms.saturating_sub(job.since_ms),
+                    id: job.id,
+                    wake: job.wake,
+                    asks: job.asks,
+                    stopped: job.stopped,
+                    refused: job.refused,
+                    told: match job.plain {
+                        crate::heart::hand_off::Plain::Owed => Some(false),
+                        crate::heart::hand_off::Plain::Sent => Some(true),
+                        crate::heart::hand_off::Plain::Unsure => None,
+                    },
+                })
+                .collect();
             let cards;
             let open = match desk {
                 Some(desk) => &desk.open,

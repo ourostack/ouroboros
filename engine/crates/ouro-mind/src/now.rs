@@ -301,6 +301,23 @@ pub struct Untold {
     pub left: Vec<String>,
 }
 
+/// A handed-off job whose own reminder was refused or kept failing, so no turn has dealt with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unheard {
+    pub id: String,
+    /// The reminder that was lost, which holds the news.
+    pub wake: String,
+    pub chat: Named,
+    pub ago_ms: u64,
+    /// It waits for an answer, rather than having ended.
+    pub asks: bool,
+    pub stopped: bool,
+    /// The model refused it, so its brief isn't one to read again.
+    pub refused: bool,
+    /// Whether its chat got a fixed line about it; `None` when that isn't known or it has none.
+    pub told: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rested {
     pub chat: Named,
@@ -449,6 +466,8 @@ pub struct NowBoard {
     pub rested: Vec<Rested>,
     pub asked: Vec<Asked>,
     pub untold: Vec<Untold>,
+    /// Handed-off jobs whose end or question no turn has dealt with, where only Family reads.
+    pub unheard: Vec<Unheard>,
     /// Where only Family reads: work keeping asks, and other open cards with nothing live.
     pub work: Vec<Work>,
     pub problems: Problems,
@@ -492,6 +511,7 @@ impl NowBoard {
             && self.untold.is_empty()
             && (!self.all_family
                 || (self.work.is_empty()
+                    && self.unheard.is_empty()
                     && self.paused_watches.is_empty()
                     && self.family_requests.is_empty()
                     && !self.family_requests_unknown
@@ -562,6 +582,36 @@ impl NowBoard {
         let mut left = Left::default();
         self.show_asks(&mut out, Some(&mut left));
         self.show_untold(&mut out);
+        for u in self.unheard.iter().filter(|_| self.all_family) {
+            let how = match (u.asks, u.stopped) {
+                (true, _) => "waits for an answer nobody was asked for",
+                (_, true) => "stopped before it was done",
+                (_, false) => "finished, and its result reached nobody",
+            };
+            let told = match u.told {
+                Some(true) => "its chat got only a fixed line",
+                Some(false) => "its chat hasn't been told yet",
+                None => "whoever waits for it may not know",
+            };
+            let id = clean(&u.id);
+            let look = match u.refused {
+                true => {
+                    "A model refused it: don't read its brief or its session, or retry it.".into()
+                }
+                false => {
+                    format!(
+                        "Its news is in list_scheduled_tasks {{\"id\": \"{}\"}}.",
+                        clean(&u.wake)
+                    )
+                }
+            };
+            out.push(format!(
+                "- job {id} from {} {how} {} ago; {told}. {look} This stays until `hand_off` tells it to go on or \
+                 `cancel_scheduled_task` ends it.",
+                clean(&u.chat.to_string()),
+                ago(u.ago_ms),
+            ));
+        }
         if self.all_family {
             if self.family_requests_unknown {
                 out.push(

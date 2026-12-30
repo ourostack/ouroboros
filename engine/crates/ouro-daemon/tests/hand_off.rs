@@ -1462,3 +1462,180 @@ fn a_habit_a_job_makes_says_who_asked_for_the_job() {
         "{origin}"
     );
 }
+
+const WAKE: &str = "[Scheduled Task: A job you handed off";
+
+/// A model that refuses every wake, and does the jobs with `job`.
+fn refuses_wakes(
+    job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static,
+) -> Arc<ScriptedModel> {
+    ScriptedModel::new(move |_, request| {
+        let prompt = newest_prompt(request);
+        match prompt.contains(WAKE) {
+            true => Err(ModelError::Refused("safety".into())),
+            false => job(&prompt, request),
+        }
+    })
+}
+
+impl World {
+    /// Lets the scheduler do all that is due for a while, whatever fails.
+    fn run_on(&self) {
+        for _ in 0..6 {
+            self.clock.advance(MINUTE);
+            self.scheduler.tick();
+        }
+    }
+
+    /// Hands `input` off from Nora's own chat.
+    fn hand_off_from_noras_chat(&self, trust: Trust, input: &Value) -> String {
+        let mut req = TurnRequest::new("teams:conv-nora", &format!("/tool hand_off {input}"));
+        req.trust = trust;
+        self.daemon
+            .run_turn_arc(&req, Arc::new(SyntheticModel))
+            .unwrap();
+        let jobs = self.arc().list(ouro_arc::KIND_HAND_OFFS).unwrap();
+        jobs.last().unwrap().id.clone()
+    }
+
+    /// What the next turn of the owner's own session reads before it starts.
+    fn board(&self) -> String {
+        let mut req = TurnRequest::new("cli:later", "Anything new?");
+        req.trust = Trust::Family;
+        let model = ScriptedModel::new(|_, _| Ok(say("No.")));
+        self.daemon.run_turn_arc(&req, model.clone()).unwrap();
+        newest_prompt(&model.requests()[0])
+    }
+}
+
+#[test]
+fn a_refused_job_whose_wake_is_refused_too_still_reaches_its_chat() {
+    let w = world(refuses_wakes(|_, _| {
+        Err(ModelError::Refused("safety".into()))
+    }));
+    let id = w.hand_off_from_noras_chat(Trust::Family, &comparison());
+    w.run_on();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "told once: {sent:#?}");
+    assert_eq!(
+        sent[0],
+        "Something you asked me for stopped before it was done, and it isn't running now. You \
+         asked: \"Compare the two trams — \"really\" compare, fares too 🙂\""
+    );
+    let asked = w.model.requests();
+    assert_eq!(asked.len(), 2, "one try at the job and one at the wake");
+    let wake = newest_prompt(&asked[1]);
+    let (_, wake) = wake.split_once("[Scheduled Task: ").unwrap();
+    // The lines of the chat it shows are the chat's own.
+    let own = wake.lines().filter(|line| !line.starts_with("- "));
+    let own = own.collect::<Vec<_>>().join("\n");
+    assert!(
+        !own.contains("Compare tram A and tram B.") && own.contains(&id),
+        "what was refused isn't put to a model again: {own}"
+    );
+
+    let board = w.board();
+    let row = format!("- job {id} from ");
+    let line = board.lines().find(|l| l.starts_with(&row)).unwrap();
+    assert!(
+        line.contains("stopped before it was done")
+            && line.contains("its chat got only a fixed line")
+            && !line.contains("tram"),
+        "{line}"
+    );
+
+    let (text, is_error) = w.tool(Trust::Family, "cancel_scheduled_task", &json!({"id": id}));
+    assert!(!is_error, "{text}");
+    assert!(!w.board().contains(&row));
+    w.run_on();
+    assert_eq!(w.sent().len(), 1, "and never again");
+}
+
+#[test]
+fn a_result_whose_wake_is_refused_is_said_to_be_finished() {
+    let w = world(refuses_wakes(|_, _| Ok(say("Tram A is cheaper."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.run_on();
+    // Handed off outside Nora's chat, so her words aren't said back there.
+    assert_eq!(
+        w.sent(),
+        [
+            "Something you asked me for has finished, but I couldn't write up the result. Ask me \
+             for it."
+        ]
+    );
+    let board = w.board();
+    let news = format!("Its news is in list_scheduled_tasks {{\"id\": \"wake-{id}-1\"}}");
+    assert!(board.contains(&news), "{board}");
+    w.say(&id, "Add the night fares");
+    assert!(!w.board().contains(&format!("- job {id} from ")));
+}
+
+#[test]
+fn a_lost_question_is_told_and_a_lost_wake_waits_for_its_sense() {
+    let mut w = world(refuses_wakes(|_, request| {
+        Ok(match has_result(request) {
+            true => say("Waiting."),
+            false => call("ask", "hand_off", json!({"ask": "Which day?"})),
+        })
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.teams.take().unwrap().close(&w.daemon);
+    w.run_on();
+    assert!(w.board().contains("its chat hasn't been told"));
+    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.run_on();
+    assert_eq!(
+        w.sent(),
+        [
+            "Something you asked me for is waiting on a question I couldn't pass on. Ask me what it is."
+        ]
+    );
+    assert!(w.board().contains(&format!("- job {id} from ")));
+}
+
+#[test]
+fn a_less_trusted_job_is_told_only_in_the_chat_it_came_from() {
+    let w = world(refuses_wakes(|_, _| {
+        Err(ModelError::Refused("safety".into()))
+    }));
+    let (text, is_error) = w.hand_off_as(Trust::Friend, &comparison());
+    assert!(!is_error, "{text}");
+    w.run_on();
+    assert_eq!(w.sent(), Vec::<String>::new());
+    let board = w.board();
+    assert!(
+        board.contains("whoever waits for it may not know"),
+        "{board}"
+    );
+    assert!(!board.contains("Its news is in"));
+
+    w.hand_off_from_noras_chat(Trust::Friend, &comparison());
+    w.run_on();
+    assert_eq!(w.sent().len(), 1);
+}
+
+#[test]
+fn a_try_that_finished_is_told_though_another_was_refused() {
+    let w = world(model(|prompt, _| {
+        match prompt.contains("This is try 1 of 2") {
+            true => Err(ModelError::Refused("safety".into())),
+            false => Ok(say("Tram A is 2 euros cheaper.")),
+        }
+    }));
+    let mut job = comparison();
+    job["tries"] = json!(2);
+    w.hand_off(&job);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    for part in [
+        "Try 1 (`",
+        "the model refused its turn",
+        "Tram A is 2 euros cheaper.",
+        "Give them the result above",
+    ] {
+        assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+    }
+    assert!(!sent[0].contains("Tell them it stopped"), "{}", sent[0]);
+}

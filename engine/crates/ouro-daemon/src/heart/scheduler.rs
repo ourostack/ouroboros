@@ -1825,6 +1825,12 @@ impl BackgroundScheduler {
             Some(ReminderVerdict::Undelivered {
                 diagnostic: text, ..
             }) => {
+                // One held for approval may still tell them once it is decided.
+                if waiting_on.is_none()
+                    && let Err(e) = hand_off::wake_lost(arc, &claimed.task.id, finished_ms)
+                {
+                    report.errors.push(e);
+                }
                 if let Err(e) = arc.complete_scheduled_task(
                     &claimed.task.id,
                     &claimed.claim_token,
@@ -1861,6 +1867,7 @@ impl BackgroundScheduler {
                     .or(again)
                     .map(|wait_ms| finished_ms.saturating_add(wait_ms));
                 let (id, claim) = (&claimed.task.id, &claimed.claim_token);
+                let held = waiting_on.is_some();
                 if let Some(job) = &job {
                     let stopped = match (failed, waiting_on, outcome_str.as_str()) {
                         (Some(why), ..) => Some(why),
@@ -1874,11 +1881,21 @@ impl BackgroundScheduler {
                         key: &key,
                         text: wrote.as_deref(),
                         stopped,
+                        refused: outcome_str == "refused",
                         again: again.is_some(),
                     };
                     report
                         .errors
                         .extend(hand_off::went(arc, id, job, went).err());
+                }
+                // The wake of a job no chat waits for: only the board is left to say so.
+                if verdict.is_none()
+                    && again.is_none()
+                    && !held
+                    && !matches!(task_outcome.as_str(), "completed" | "rested")
+                    && let Err(e) = hand_off::wake_lost(arc, id, finished_ms)
+                {
+                    report.errors.push(e);
                 }
                 let settled = match again {
                     Some(at_ms) => arc.retry_scheduled_task(id, claim, at_ms).map(|_| ()),
