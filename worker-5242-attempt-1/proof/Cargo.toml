@@ -1,0 +1,6 @@
+[package]
+name = "minder-retry-5242-proof"
+version = "0.0.0"
+edition = "2021"
+
+[workspace]
