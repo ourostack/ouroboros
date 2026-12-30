@@ -1,0 +1,24 @@
+name: probe-5230-released
+on:
+  push:
+    branches: [probe/5230-released]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: [v2-2.0.50]
+    steps:
+      - uses: actions/checkout@v6
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir rel
+          gh release download ${{ matrix.tag }} -p '*x86_64-unknown-linux-gnu*' -D rel
+          tar xzf rel/*.tar.gz -C rel
+          gcc -shared -fPIC -o slow.so probe/slow.c -ldl
+          python3 probe/check.py "$(find rel -name ouro-v2 -type f)" slow.so
