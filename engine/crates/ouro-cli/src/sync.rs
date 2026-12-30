@@ -3895,9 +3895,9 @@ esac"#
         fs::create_dir_all(&dir).unwrap();
         let body = json!({
             "id": "heartbeat", "file": "heartbeat.md", "source": "habits/heartbeat.md",
-            "title": "Heartbeat", "cadence": cadence, "status": "active",
+            "title": "Heartbeat", "cadence": cadence, "status": null,
             "lastRun": last, "frontmatter": {
-                "title": "Heartbeat", "cadence": cadence, "status": "active", "lastRun": last
+                "title": "Heartbeat", "cadence": cadence
             }, "body": words
         });
         fs::write(
@@ -3930,7 +3930,7 @@ esac"#
         let remote = w.sh("git -C remote.git show main:arc/habits/heartbeat.json");
         let record: Value = serde_json::from_str(&remote).unwrap();
         assert_eq!(record["lastRun"], "2026-01-01T00:00:02Z");
-        assert_eq!(record["frontmatter"]["lastRun"], record["lastRun"]);
+        assert!(record["frontmatter"].get("lastRun").is_none());
         w.sh("echo later > other/desk.md");
         assert!(sync_other(&w));
         assert!(w.sync());
