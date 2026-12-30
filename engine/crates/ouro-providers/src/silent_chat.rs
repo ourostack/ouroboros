@@ -220,7 +220,7 @@ impl Race {
         asked: &mut Vec<Asked<'scope>>,
         out: &Out,
     ) -> Option<usize> {
-        let mut beats = self.cancel.beats();
+        let mut times = self.cancel.times_heard();
         let mut heard = 0;
         let mut again = true;
         loop {
@@ -230,10 +230,10 @@ impl Race {
             }
             let now = self.model.now_ms();
             let reply = incoming.recv_timeout(LOOK_EVERY);
-            let beaten = self.cancel.beats();
+            let times_now = self.cancel.times_heard();
             // A request's end says nothing about the other one.
-            if matches!(reply, Ok((_, Some(Ok(_))))) || beaten != beats {
-                (beats, heard) = (beaten, now);
+            if matches!(reply, Ok((_, Some(Ok(_))))) || times_now != times {
+                (times, heard) = (times_now, now);
             }
             if let Ok((id, event)) = reply {
                 let request = &mut asked[id];
@@ -251,18 +251,18 @@ impl Race {
                     }
                 }
             }
-            let silent_since = |request: &Asked<'_>| {
-                (request.tries.out_since()).filter(|_| request.ended.is_none())
-            };
             let is_silent = |since: u64| now.saturating_sub(since.max(heard)) >= SILENT_MS;
             if let Some(ended) = &asked[0].ended {
-                let second = asked.get(1).and_then(silent_since);
-                if !(is_lost(ended) && second.is_some_and(|since| !is_silent(since))) {
+                let at_work = |second: &Asked<'_>| {
+                    second.ended.is_none()
+                        && !second.tries.unanswered_since().is_some_and(is_silent)
+                };
+                if !(is_lost(ended) && asked.get(1).is_some_and(at_work)) {
                     return Some(0);
                 }
             }
             // One that waits to try again is not silent: it already knows to ask again.
-            if again && silent_since(&asked[0]).is_some_and(is_silent) {
+            if again && asked[0].tries.out_since().is_some_and(is_silent) {
                 again = false;
                 match self.ask(scope, 1, replies) {
                     Ok(second) => {
@@ -341,10 +341,11 @@ impl Race {
     }
 }
 
-/// Whether a request failed in a way that asking again as things are, or changing the request or the
-/// sign-in, won't mend. The turn does the rest itself, so it hears of those at once.
+/// Whether a request failed in a way that only the other one's answer can mend. The turn hears of
+/// the rest at once, because it changes the request or waits for a sign-in itself.
 fn is_lost(ended: &Result<(), ModelError>) -> bool {
-    matches!(ended, Err(error) if error.is_outage() || matches!(error, ModelError::Invalid(_)))
+    matches!(ended, Err(error) if error.is_outage()
+        || matches!(error, ModelError::Invalid(_) | ModelError::Refused(_)))
 }
 
 /// Whether `event` is part of an answer: words or a tool call, not thinking or a bare ending.

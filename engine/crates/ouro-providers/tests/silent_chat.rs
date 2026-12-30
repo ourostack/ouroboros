@@ -634,7 +634,11 @@ fn a_second_still_at_work_can_answer_after_the_first_gave_up() {
         // Longer than a request waits.
         retry_after_ms: Some(600_000),
     };
-    for ending in ["answers", "fails", "goes silent"] {
+    let refused = || ModelError::Refused("synthetic".into());
+    for (error, ending) in [busy(), refused()]
+        .into_iter()
+        .flat_map(|error| ["answers", "fails", "goes silent"].map(|e| (error.clone(), e)))
+    {
         let rig = Rig::new(None);
         let stream = rig.stream(true);
         rig.start();
@@ -642,7 +646,7 @@ fn a_second_still_at_work_can_answer_after_the_first_gave_up() {
         rig.start();
         rig.send(2, ModelEvent::ThinkingDelta("hm".into()));
         rig.clock.settle();
-        rig.events[0].send(Some(Err(busy()))).unwrap();
+        rig.events[0].send(Some(Err(error.clone()))).unwrap();
         rig.clock.settle();
         rig.clock.set(50_000);
         rig.send(2, ModelEvent::ThinkingDelta("nearly".into()));
@@ -659,7 +663,75 @@ fn a_second_still_at_work_can_answer_after_the_first_gave_up() {
             // It isn't waited for past the 30 s that count as silence.
             _ => rig.clock.now.store(80_000, Ordering::SeqCst),
         }
-        assert_eq!(collect_response(stream), Err(busy()), "{ending}");
+        assert_eq!(collect_response(stream), Err(error), "{ending}");
+    }
+}
+
+/// Holds a refused request in its wait until the test lets it try again.
+struct Paused {
+    waits: mpsc::Sender<()>,
+    over: Mutex<mpsc::Receiver<()>>,
+}
+
+impl ouro_providers::Sleeper for Paused {
+    fn sleep(&self, _: u64, cancel: &CancelToken) -> bool {
+        self.waits.send(()).unwrap();
+        self.over.lock().unwrap().recv_timeout(WATCHDOG).unwrap();
+        !cancel.is_cancelled()
+    }
+}
+
+#[test]
+fn a_second_that_waits_to_try_again_can_answer_after_the_first_gave_up() {
+    let busy = |retry_after_ms| ModelError::RateLimited {
+        // Longer than a request waits.
+        retry_after_ms: Some(retry_after_ms),
+    };
+    for first_fails_first in [false, true] {
+        for answers in [true, false] {
+            let mut rig = Rig::new(None);
+            let (waits, waiting) = mpsc::channel();
+            let (go_on, over) = mpsc::channel();
+            rig.executor = RetryingExecutor::new(
+                rig.model.clone(),
+                RetryPolicy::default(),
+                rig.clock.clone(),
+                Arc::new(SeqRng::default()),
+                Arc::new(Paused {
+                    waits,
+                    over: Mutex::new(over),
+                }),
+                rig.sink.clone(),
+            );
+            let stream = rig.stream(true);
+            rig.start();
+            rig.clock.set(30_000);
+            rig.start();
+            let give_up = || {
+                rig.events[0].send(Some(Err(busy(600_000)))).unwrap();
+                rig.clock.settle();
+            };
+            if first_fails_first {
+                give_up();
+            }
+            rig.events[1].send(Some(Err(outage()))).unwrap();
+            waiting.recv_timeout(WATCHDOG).unwrap();
+            if !first_fails_first {
+                give_up();
+            }
+            // A wait that a provider asked for isn't silence, however long.
+            rig.clock.set(90_000);
+            go_on.send(()).unwrap();
+            rig.start();
+            if answers {
+                rig.send(3, ModelEvent::TextDelta("the second".into()));
+                rig.end(3);
+                assert_eq!(collect_response(stream).unwrap().text(), "the second");
+            } else {
+                rig.events[2].send(Some(Err(busy(700_000)))).unwrap();
+                assert_eq!(collect_response(stream), Err(busy(600_000)));
+            }
+        }
     }
 }
 
@@ -1231,4 +1303,61 @@ fn thirty_seconds_spent_failing_to_connect_are_silence_too() {
         .recv_timeout(WATCHDOG)
         .expect("not asked again after 30 s");
     rig.cancel.cancel();
+}
+
+/// Fails with `error` 10 s after it was asked.
+struct FailsAfterAWait {
+    clock: Arc<TestClock>,
+    error: ModelError,
+}
+
+impl ModelExecutor for FailsAfterAWait {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let now = self.clock.now.load(Ordering::SeqCst);
+        self.clock.set(now + 10_000);
+        Err(self.error.clone())
+    }
+}
+
+#[test]
+fn moving_to_a_fallback_ends_the_silence_only_when_the_first_provider_answered() {
+    for (error, second_at) in [
+        (ModelError::Unreachable("synthetic".into()), 30_000),
+        (outage(), 40_000),
+    ] {
+        let rig = Rig::new(None);
+        let entry = |model: &str, executor: Arc<dyn ModelExecutor>| {
+            ouro_providers::FailoverEntry::new("outward", "synthetic", model, executor)
+        };
+        let down = FailsAfterAWait {
+            clock: rig.clock.clone(),
+            error,
+        };
+        let chain = ouro_providers::FailoverChain::new(
+            "outward",
+            vec![
+                entry("synthetic", Arc::new(down)),
+                entry("fallback", rig.model.clone()),
+            ],
+            Arc::new(MemorySink::default()),
+            rig.clock.clone(),
+        )
+        .unwrap();
+        let stream = ask_by(&rig, chain, &rig.sink, &rig.cancel);
+        rig.start();
+        rig.clock.settle();
+        let asked_twice = || {
+            let names = rig.sink.memory.names();
+            names.iter().any(|n| n == "silent_chat_second_attempt")
+        };
+        rig.clock.set(second_at - 1);
+        assert!(!asked_twice(), "asked again before {second_at}");
+        rig.clock.set(second_at);
+        assert!(asked_twice(), "not asked again at {second_at}");
+        rig.start();
+        rig.send(2, ModelEvent::TextDelta("answer".into()));
+        rig.end(2);
+        assert_eq!(collect_response(stream).unwrap().text(), "answer");
+        rig.end(1);
+    }
 }

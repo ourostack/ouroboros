@@ -237,6 +237,8 @@ struct TurnSignals {
     approval_stop: Option<ApprovalStop>,
     steering: Mutex<Steering>,
     beats: AtomicU64,
+    /// How many times something came back from a model's provider.
+    heard: AtomicU64,
     beat_at: BeatAt,
     /// Each tool call under way that can say nothing for long.
     limits: Mutex<Vec<Limit>>,
@@ -487,6 +489,19 @@ impl CancelToken {
         if !self.0.dropped() {
             self.0.root().beat();
         }
+    }
+
+    /// Marks that something came back from a model's provider, were it only a refusal. A beat too.
+    pub fn heard(&self) {
+        if !self.0.dropped() {
+            self.0.root().heard.fetch_add(1, Ordering::SeqCst);
+            self.beat();
+        }
+    }
+
+    /// How many times the turn has heard from a model's provider.
+    pub fn times_heard(&self) -> u64 {
+        self.0.root().heard.load(Ordering::SeqCst)
     }
 
     /// Says that a request under this token now asks `model`.

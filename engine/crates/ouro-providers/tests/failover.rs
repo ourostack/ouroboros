@@ -291,7 +291,7 @@ fn a_cancelled_request_is_no_failure_of_its_provider() {
 
 #[test]
 fn moving_to_the_next_provider_is_heard_as_a_beat() {
-    let a = Scripted::new(vec![Err(ModelError::Unavailable("a down".into()))]);
+    let a = Scripted::new(vec![Err(ModelError::Unreachable("a down".into()))]);
     let b = Scripted::new(vec![Scripted::ok("from b")]);
     let (c, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
     let cancel = CancelToken::new();

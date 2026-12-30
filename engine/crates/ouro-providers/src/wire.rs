@@ -898,7 +898,7 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
                 Ok(0) => self.eof(),
                 Ok(n) => {
                     // A model can think for long without an event to show for it.
-                    self.cancel.beat();
+                    self.cancel.heard();
                     if !self.started
                         && let Some(first) = buf[..n].iter().find(|b| !b.is_ascii_whitespace())
                     {

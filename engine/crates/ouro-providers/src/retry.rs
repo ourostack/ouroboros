@@ -290,6 +290,13 @@ impl Tries {
             .load(Ordering::SeqCst)
             .then(|| self.asked_ms.load(Ordering::SeqCst))
     }
+
+    /// Since when no provider has answered it, waits between failed connections included. `None`
+    /// before its first try, and while it waits to try again after a refusal.
+    pub(crate) fn unanswered_since(&self) -> Option<u64> {
+        (self.out.load(Ordering::SeqCst) || self.unreached.load(Ordering::SeqCst))
+            .then(|| self.asked_ms.load(Ordering::SeqCst))
+    }
 }
 
 impl RetryingExecutor {

@@ -189,6 +189,13 @@ pub(crate) fn continuation_request(original: &ModelRequest, emitted_text: &str) 
     req
 }
 
+/// A provider that refused a request was heard from; one that couldn't be reached was not.
+fn note_answer(error: &ModelError, cancel: &CancelToken) {
+    if !matches!(error, ModelError::Unreachable(_)) {
+        cancel.heard();
+    }
+}
+
 impl FailoverStream {
     fn switch_after_outage(&mut self, initial_err: ModelError) -> Result<(), ModelError> {
         // The next model can think as long before its first words as the first one did.
@@ -201,6 +208,7 @@ impl FailoverStream {
             true,
             None,
         );
+        note_answer(&initial_err, &self.cancel);
         let mut last = initial_err;
         for next_idx in (self.index + 1)..self.state.entries.len() {
             let entry = &self.state.entries[next_idx];
@@ -208,7 +216,7 @@ impl FailoverStream {
             req.model.clone_from(&entry.model);
             self.cancel.asks_model(&entry.model);
             let asked = Some(self.state.clock.now_ms());
-            // How long this one is silent counts from here.
+            // How long the turn has stood still counts from here.
             self.cancel.beat();
             match entry
                 .executor
@@ -223,6 +231,7 @@ impl FailoverStream {
                 // Nobody waits for a cancelled request, so its end is no failure to tell of.
                 Err(e) if self.cancel.is_cancelled() => return Err(e),
                 Err(e) if e.fails_over() => {
+                    note_answer(&e, &self.cancel);
                     self.state
                         .record(entry, self.state.entries.get(next_idx + 1), &e, true, asked);
                     last = e;
@@ -305,7 +314,7 @@ impl ModelExecutor for FailoverChain {
             cancel.asks_model(&entry.model);
             let asked = Some(self.state.clock.now_ms());
             if i > 0 {
-                // How long this one is silent counts from here.
+                // How long the turn has stood still counts from here.
                 cancel.beat();
             }
             match entry.executor.complete(&req, cancel).and_then(prime_stream) {
@@ -324,6 +333,7 @@ impl ModelExecutor for FailoverChain {
                 // Nobody waits for a cancelled request, so its end is no failure to tell of.
                 Err(e) if cancel.is_cancelled() => return Err(e),
                 Err(mut e) if e.fails_over() => {
+                    note_answer(&e, cancel);
                     if let ModelError::SignInRefused { provider, .. } = &mut e {
                         provider.get_or_insert_with(|| entry.provider.clone());
                     }
