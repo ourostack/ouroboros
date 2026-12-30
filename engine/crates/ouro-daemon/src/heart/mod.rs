@@ -10,6 +10,7 @@ pub mod launchd;
 pub mod monitors;
 pub(crate) mod notes;
 pub mod obligations;
+pub mod progress;
 pub(crate) mod refused_sign_in;
 pub mod schedule_tools;
 pub mod scheduler;

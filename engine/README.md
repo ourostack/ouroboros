@@ -285,6 +285,15 @@ A daemon can freeze and keep running, and launchd and systemd only start one aga
 
 Each look gives the daemon 30 seconds to answer `/v1/health` (`--wait` changes that) and checks that its scheduler went round in the last 5 minutes (`scheduler_tick_ms_ago`). Any answer counts as alive, even a 503 from a daemon with too many callers. After three failed looks in a row, each at least 45 seconds after the one before, the minder stops the daemon with SIGKILL and has it started again: by launchd where a LaunchAgent runs it, by `up` where a plain `up` did, or by the systemd service it runs in. It first checks that the process is this agent's daemon and that one of those will start it. If not, it stops nothing, and `mind` fails and says why.
 
+A daemon short of processor time or memory can miss a look and still be working, so a look with no answer also reads `state/progress.json`. The daemon writes that file every 10 seconds: how often its loops went round, when it last answered anyone (even too late), when its scheduler last got through a step, and when it wrote this. What the look finds decides what happens, and `minder.log` says what it went by and how old the record was:
+
+- **It moved since the look before, and did both of the others in the last 5 minutes:** the log says "slow, not frozen", and that look is look 1 of 3 again. Two more looks without a move stop it, and the log then says "frozen for 2 looks after" however many slow ones.
+- **Nothing moved, or there is no record of this daemon's that can be read:** the look counts as frozen, so the third stops it.
+- **It moved but had answered nobody for 5 minutes:** it is stopped at that look if at least two before it had no answer either.
+- **It moved but its scheduler stood still for 5 minutes:** the look counts as frozen.
+
+If the daemon can't write the file, its own log says so once (`progress_not_written`).
+
 If the restart fails, `mind` says so and keeps trying until a daemon answers or someone runs `down`, even if the old process took several tries to stop. It lets systemd handle its own restarts. If the service fails with `start-limit-hit`, the minder clears that service's failure and asks the same systemd manager to start it again. It starts an inactive service only to finish a start request interrupted or refused after clearing the limit. Turns go on from their last saved step. When the same build freezes twice in ten minutes, the minder first puts back the release before it, as `ouro-v2 rollback` does, but only when that release is older.
 
 If an agent of the same name elsewhere already has the job, `up` leaves it alone and says so. A daemon stopped with `down` stays stopped, unless a change set with `undo-later` (below) is undone. The minder writes to `state/minder.log` (the journal on Linux) only when it finds something wrong, and keeps its count in `state/minder.json`. To stop minding an agent, unload or disable that job; the next `up` puts it back.
