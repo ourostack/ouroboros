@@ -3461,7 +3461,7 @@ impl Host {
             reply
         };
         ctx.cut_off = barged_in;
-        self.finish_reply(ctx, ck, reply, Some(stream))
+        self.finish_reply(ctx, ck, session_id, reply, Some(stream))
     }
 
     fn typing_renewal(&self) -> Duration {
@@ -3611,6 +3611,7 @@ impl Host {
         &self,
         ctx: &mut Ctx<'_>,
         ck: &str,
+        session: &str,
         reply: TurnReply,
         stream: Option<StreamState>,
     ) -> bool {
@@ -3745,6 +3746,9 @@ impl Host {
                         );
                     }
                 }
+                // An approval can be answered in another thread, and recovery has no open
+                // mailbox, so use the session the decision belongs to.
+                self.inner.runner.refusal_settled(session);
                 true
             }
             TurnReply::Text(t) => {
@@ -3884,8 +3888,12 @@ impl Host {
         self.note_outage(&ctx.job.key, outage);
         // Only a retryable failure goes back to `pending` for another attempt. Any other is
         // settled now: the turn stays `running`, keeps why it failed, and `process` completes it.
-        let status = if retryable {
-            Some(self.inner.store.fail_turn(&ctx.job.key, &detail, max))
+        // One out of attempts stays `running` too while a clean start answers for it below.
+        let store = &self.inner.store;
+        let status = if retryable && outage {
+            Some(store.fail_turn(&ctx.job.key, &detail, max))
+        } else if retryable {
+            Some(store.fail_turn_before_clean_start(&ctx.job.key, &detail, max))
         } else {
             if let Err(e) = self.inner.store.note_turn_error(&ctx.job.key, &detail) {
                 // Settled without it, the failure would pass for an answer.
@@ -3947,6 +3955,10 @@ impl Host {
             // Settled without an answer: a recovery turn decides what to do about it, in the
             // agent's own words. If it fails too, `on_failure` runs again with `recovering`.
             self.recover(ctx, &detail, streak);
+            if abandoned {
+                // A bound of no attempts abandons it now, unless the clean start was refused.
+                let _ = store.fail_turn(&ctx.job.key, &detail, 0);
+            }
             return finished;
         }
         // Told at its first try that it will be tried again, they know: it still will be.
@@ -4704,7 +4716,13 @@ impl Host {
             for member in handled {
                 self.release(&member.key);
             }
-            self.finish_reply(ctx, ck, TurnReply::RefusalUnconfirmed, None);
+            self.finish_reply(
+                ctx,
+                ck,
+                &approved.session_id,
+                TurnReply::RefusalUnconfirmed,
+                None,
+            );
             return stop == ApprovalStop::Recorded && self.complete_stopped_answer(ctx);
         }
         self.close_mailbox(ck, &resumed.reply, &cancel, None);
@@ -4747,6 +4765,7 @@ impl Host {
                     return self.finish_reply(
                         ctx,
                         ck,
+                        &approved.session_id,
                         unless_cancelled(
                             &cancel,
                             TurnReply::Failed {
@@ -4760,7 +4779,13 @@ impl Host {
                         None,
                     );
                 }
-                return self.finish_reply(ctx, ck, unless_cancelled(&cancel, resumed.reply), None);
+                return self.finish_reply(
+                    ctx,
+                    ck,
+                    &approved.session_id,
+                    unless_cancelled(&cancel, resumed.reply),
+                    None,
+                );
             }
         };
         // Never mark the approval spent if its checkpoint is still retained in ArcStore
@@ -4804,7 +4829,13 @@ impl Host {
                                 ("how", json!("reconciled_next_approval")),
                             ],
                         );
-                        return self.finish_reply(ctx, ck, TurnReply::NeedsApproval(prompt), None);
+                        return self.finish_reply(
+                            ctx,
+                            ck,
+                            &approved.session_id,
+                            TurnReply::NeedsApproval(prompt),
+                            None,
+                        );
                     }
                     let how = if resumed.checkpoint_already_claimed
                         || is_already_claimed_approval_reply(&resumed.reply)
@@ -4831,6 +4862,7 @@ impl Host {
                     return self.finish_reply(
                         ctx,
                         ck,
+                        &approved.session_id,
                         unless_cancelled(
                             &cancel,
                             TurnReply::Failed {
@@ -4845,7 +4877,13 @@ impl Host {
                 (None, None) => {}
             }
         }
-        self.finish_reply(ctx, ck, unless_cancelled(&cancel, resumed.reply), None)
+        self.finish_reply(
+            ctx,
+            ck,
+            &approved.session_id,
+            unless_cancelled(&cancel, resumed.reply),
+            None,
+        )
     }
 
     /// A retired checkpoint can have a confirmed tool effect and a refused continuation.
@@ -4882,6 +4920,7 @@ impl Host {
         Some(self.finish_reply(
             ctx,
             ck,
+            &approved.session_id,
             TurnReply::Refused {
                 reason,
                 already_sent,
@@ -5021,7 +5060,13 @@ impl Host {
                 Level::Info,
                 &[("kind", json!("approval")), ("how", json!("next_approval"))],
             );
-            return self.finish_reply(ctx, ck, TurnReply::NeedsApproval(prompt), None);
+            return self.finish_reply(
+                ctx,
+                ck,
+                &approved.session_id,
+                TurnReply::NeedsApproval(prompt),
+                None,
+            );
         }
         self.emit(
             "decision_replayed",
