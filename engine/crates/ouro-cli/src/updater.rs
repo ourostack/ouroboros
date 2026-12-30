@@ -1509,8 +1509,8 @@ const UNVERIFIED: &str = "installed release unverified; automatic update refused
 /// Plain doctor asks only for metadata. Never fetch assets or retry through the installer's
 /// longer HTTP path. A failed lookup is not evidence that an older release is current.
 pub(crate) fn release_for_doctor() -> Option<ReleaseMeta> {
-    // 10 s: Copilot, 2026-12-27 (#3918), based on the updater's then-current timeout.
-    // An estimate for the whole interactive lookup so unpublished tags don't multiply the wait.
+    // 10 s: Copilot 2026-12-27, one budget so unpublished tags don't multiply Doctor's wait;
+    // derived from the updater's timeout at the time (#3918), not measured for Doctor.
     const DOCTOR_GH_BUDGET: Duration = Duration::from_secs(10);
     let start = Instant::now();
     latest_release_with(DEFAULT_REPO, |path| {
