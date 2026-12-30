@@ -104,7 +104,7 @@ pub struct HostConfig {
     /// quick burst runs as one. Mid-turn messages don't wait.
     pub settle_ms: u64,
     /// The build this host runs: its release version and commit. A chat's owed messages are
-    /// replayed once per build, so a new build (often the one with the fix) answers them.
+    /// tried at once on a new build (often the one with the fix), and at growing waits after.
     pub build: String,
 }
 

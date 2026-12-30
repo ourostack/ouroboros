@@ -6,7 +6,8 @@
 use ouro_sense_sdk::telemetry::TelemetrySink;
 use ouro_sense_sdk::testing::MockHost;
 use ouro_sense_sdk::{
-    ClientError, InboundAck, InboundParams, Limits, MemorySink, NullSink, method,
+    ClientError, Frame, HostMeta, InboundAck, InboundParams, Limits, MemorySink, NullSink,
+    SenseHandler, TypingParams, TypingState, method,
 };
 use sense_imessage::{
     BlueBubblesApi, BlueBubblesConfig, CatchUp, IMessageConfig, IMessageSense, InboundSink,
@@ -385,6 +386,9 @@ fn refusal_partial_pages_and_duplicate_rows_hold_the_cursor_and_recover_after_re
     bb.refuse.store(true, Ordering::SeqCst);
     rig.catch_up.pass();
     rig.catch_up.pass();
+    let problem = rig.catch_up.problem().unwrap();
+    assert!(problem.contains("BlueBubbles could not return its messages"));
+    assert!(!problem.contains("cannot be reached"));
     assert_eq!(
         rig.logged("catch_up_failed"),
         1,
@@ -402,6 +406,7 @@ fn refusal_partial_pages_and_duplicate_rows_hold_the_cursor_and_recover_after_re
 
     host.down.store(true, Ordering::SeqCst);
     rig.catch_up.pass();
+    assert!(rig.catch_up.problem().is_none());
     let waiting = std::fs::read_to_string(&path).unwrap();
     rig.catch_up.pass();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), waiting);
@@ -755,6 +760,149 @@ fn bluebubbles_being_down_is_logged_once_per_outage() {
     rig.catch_up.pass();
     rig.catch_up.pass();
     assert_eq!(rig.logged("catch_up_failed"), 1);
+}
+
+/// Answers every call well, and with 500 for a message list when `refuse_list`.
+/// `calls` gets each call's method and path.
+fn serve(
+    server: tiny_http::Server,
+    refuse_list: bool,
+    calls: Arc<Mutex<Vec<String>>>,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop);
+    let thread = std::thread::spawn(move || {
+        while !stopping.load(Ordering::SeqCst) {
+            if let Some(mut req) = server.recv_timeout(Duration::from_millis(10)).unwrap() {
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body).unwrap();
+                let ask: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let reply = json!({"status": 200, "data": [], "metadata": {
+                    "offset": 0, "count": 0, "total": 0, "limit": ask["limit"]
+                }});
+                let call = format!("{} {}", req.method(), req.url());
+                let refused = refuse_list && call.contains("/message/query");
+                calls.lock().unwrap().push(call);
+                let reply = tiny_http::Response::from_string(reply.to_string())
+                    .with_status_code(if refused { 500 } else { 200 });
+                let _ = req.respond(reply);
+            }
+        }
+    });
+    (stop, thread)
+}
+
+/// The next heartbeat that says `status`.
+fn health(host: &MockHost, status: &str) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let frame = host
+            .recv_method(method::HEALTH, left)
+            .expect("health heartbeat");
+        if let Frame::Notification { params, .. } = frame
+            && params["status"] == status
+        {
+            return params;
+        }
+    }
+}
+
+/// A running sense on `addr`'s BlueBubbles that looks for missed messages every 50 ms.
+fn running(addr: std::net::SocketAddr, dir: &std::path::Path) -> (MockHost, IMessageSense) {
+    let limits = Limits {
+        heartbeat_interval_ms: 50,
+        ..Limits::default()
+    };
+    let (host, connector) = MockHost::new("tok", limits, true);
+    let mut cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{addr}"),
+        "bb-pass",
+        "s",
+        dir.to_path_buf(),
+    );
+    cfg.catch_up_every = Duration::from_millis(50);
+    let sense = IMessageSense::start(cfg, "tok", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(5)));
+    (host, sense)
+}
+
+#[test]
+fn sense_reports_bluebubbles_down_and_recovers_when_it_returns() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let (stop, thread) = serve(server, false, Arc::default());
+    let dir = tempfile::tempdir().unwrap();
+    let (host, sense) = running(addr, dir.path());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !dir.path().join("catch-up.json").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "catch-up did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    thread.join().unwrap();
+    let down = health(&host, "error");
+    let detail = down["detail"].as_str().unwrap();
+    assert!(detail.contains("BlueBubbles cannot be reached"), "{detail}");
+    assert!(detail.contains("ouro doctor"), "{detail}");
+    assert!(!detail.contains("bb-pass"), "{detail}");
+
+    let (stop, thread) = serve(
+        tiny_http::Server::http(addr).unwrap(),
+        false,
+        Arc::default(),
+    );
+    let recovered = health(&host, "running");
+    assert!(recovered["detail"].is_null());
+    assert_eq!(sense.send_health().snapshot().consecutive_send_failures, 0);
+    sense.stop();
+    stop.store(true, Ordering::SeqCst);
+    thread.join().unwrap();
+}
+
+#[test]
+fn an_unreadable_message_list_leaves_typing_up_while_replies_still_work() {
+    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let (stop, thread) = serve(server, true, Arc::clone(&calls));
+    let dir = tempfile::tempdir().unwrap();
+    let (host, sense) = running(addr, dir.path());
+    let detail = health(&host, "error")["detail"].to_string();
+    assert!(detail.contains("could not return its messages"), "{detail}");
+
+    sense.handler().typing(TypingParams {
+        meta: HostMeta {
+            nonce: "n".into(),
+            seq: 1,
+        },
+        transport: "imessage".into(),
+        conversation_id: "iMessage;-;friend@example.test".into(),
+        thread_id: None,
+        state: TypingState::Start,
+    });
+    // The upkeep loop looks every 500 ms.
+    std::thread::sleep(Duration::from_millis(1_300));
+    let typing: Vec<String> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.contains("/typing"))
+        .cloned()
+        .collect();
+    assert!(!typing.is_empty(), "typing was never shown");
+    assert!(
+        !typing.iter().any(|c| c.starts_with("DELETE")),
+        "{typing:?}"
+    );
+    sense.stop();
+    stop.store(true, Ordering::SeqCst);
+    thread.join().unwrap();
 }
 
 #[test]

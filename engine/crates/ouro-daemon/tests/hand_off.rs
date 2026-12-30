@@ -237,6 +237,29 @@ fn the_words_arrive_exactly() {
     assert!(prompts[1].contains(&words), "the wake: {}", prompts[1]);
 }
 
+/// On 2026-12-29 a job started beside the plan that already covered it. The turn that handed it off
+/// had seen a link to that plan and never opened it, and nothing asked.
+#[test]
+fn a_job_starts_from_the_plan_it_is_part_of() {
+    let w = world(model(|_, _| Ok(say("Tram A is 2 euros cheaper."))));
+    let mut placed = comparison();
+    placed["part_of"] = json!("trips/lisbon, getting about");
+    let (text, _) = w.hand_off_as(Trust::Family, &placed);
+    assert!(!text.contains("which plan"), "{text}");
+    w.settle();
+    let prompts = w.model.prompts();
+    let told = "Part of: trips/lisbon, getting about\nIf that names a plan, read it first";
+    assert!(prompts[0].contains(told), "the job: {}", prompts[0]);
+    let told = "Part of: trips/lisbon, getting about\n";
+    assert!(prompts[1].contains(told), "the wake: {}", prompts[1]);
+
+    // Without one it starts all the same, and the turn that handed it off is asked to look.
+    let (text, is_error) = w.hand_off_as(Trust::Family, &comparison());
+    assert!(!is_error && text.contains("which plan"), "{text}");
+    w.settle();
+    assert_eq!(w.sent().len(), 2);
+}
+
 #[test]
 fn a_strand_that_asks_wakes_it_too() {
     let w = world(model(|prompt, request| {

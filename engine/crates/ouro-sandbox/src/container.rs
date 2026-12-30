@@ -7,9 +7,10 @@ use crate::probe::{ContainerObservation, ContainerProbe};
 use crate::spec::{
     BackendKind, CommandSpec, ContainerConfig, NetworkScope, SandboxError, SandboxSpec,
 };
+use ouro_core::exec::OutputOnceEnded;
 use ouro_core::{CancelToken, OsRng, random_hex};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Where a host path appears inside the container. Unix paths are mounted at the same place;
 /// a Windows `C:\a\b` becomes `/c/a/b` (the form Docker Desktop and Podman machines accept).
@@ -125,12 +126,7 @@ pub fn prepare(
 }
 
 fn succeeds(runtime: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(runtime)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let out = Command::new(runtime).args(args).output_once_ended().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())

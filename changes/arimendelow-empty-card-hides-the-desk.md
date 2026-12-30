@@ -1,0 +1,1 @@
+- One card with no text in it no longer stops an agent from seeing what the rest of its desk says. On Macs with Apple silicon, a card made and left empty hid every other card from every turn, so an agent could start work without being shown the plan that already covered it.

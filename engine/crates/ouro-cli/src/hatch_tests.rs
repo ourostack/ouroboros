@@ -66,7 +66,11 @@ impl Here {
                 if self.fails.get() == "busy" {
                     out.state = OutcomeState::Queued;
                 }
-                out.data = Some(json!({"bot": "@juniper_bot"}));
+                let startup = match self.fails.get() {
+                    "startup" => "Couldn't confirm automatic startup: no systemd.",
+                    _ => "",
+                };
+                out.data = Some(json!({"bot": "@juniper_bot", "startup": startup}));
                 return ExecResult::Outcome {
                     outcome: Box::new(out),
                     text: String::new(),
@@ -247,6 +251,21 @@ fn a_setup_cut_off_carries_on_from_there() {
     let error = here.hatch(&answers()).error.unwrap();
     assert!(error.problem.contains("didn't start"), "{}", error.problem);
     assert_eq!(error.fix.unwrap(), "mend start");
+}
+
+#[test]
+fn a_restart_the_agent_may_not_come_back_from_is_told() {
+    let here = Here::new();
+    let trouble = " Couldn't confirm automatic startup: no systemd.";
+    here.fails.set("startup");
+    let first = here.hatch(&answers()).summary;
+    assert!(first.contains(trouble), "{first}");
+    let again = here.hatch(&answers()).summary;
+    assert!(again.contains("already set up"), "{again}");
+    assert!(again.contains(trouble), "{again}");
+    here.fails.set("");
+    let fine = here.hatch(&answers()).summary;
+    assert!(fine.ends_with("Nothing in it was changed."), "{fine}");
 }
 
 #[test]

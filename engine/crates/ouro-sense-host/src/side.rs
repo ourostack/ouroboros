@@ -524,8 +524,10 @@ impl Host {
             TurnReply::Silent => return "said nothing",
             _ => return "failed",
         };
-        // The busy turn had these too, and has spoken: a second answer would only repeat it.
-        if !errand.takes() && self.reached(p, began).is_some() {
+        // The busy turn had these too, and has spoken: a second answer would only repeat it. A
+        // notice that it failed is no answer.
+        let said = self.inner.store.last_said(&p.conversation_id, began);
+        if !errand.takes() && said.is_ok_and(|at| at.is_some()) {
             return "overtaken";
         }
         let handed = Handed {
@@ -637,15 +639,61 @@ impl Host {
         })
     }
 
-    /// What side turns wrote in the chat `ck` about the message `job` answers, for a turn that goes
-    /// on after it failed, and whether any of it is known to have arrived. `None` when nothing went
-    /// out.
-    pub(super) fn told_beside(&self, ck: &str, job: &Job) -> Option<(bool, String)> {
-        let message = ouro_arc::answers(&job.key);
+    /// What side turns sent the chat about the owed message `m`: the words, when they are known,
+    /// and whether they arrived. Neither is known here of what one sent with a tool: the turn is
+    /// shown those that arrived, and warned of the others, elsewhere.
+    pub(super) fn sent_beside(&self, m: &OwedMessage) -> Vec<Option<(bool, String)>> {
+        let params = &m.payload["params"];
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let conversation_id = text(&params["conversation_id"]);
+        let ck = conv_key(&text(&params["transport"]), &conversation_id);
+        let to = ReplyTo {
+            sense: text(&m.payload["sense_id"]),
+            conversation_id,
+            message_id: None,
+            in_reply_to: None,
+        };
+        let store = &self.inner.store;
+        let message = (m.inbound_key.strip_prefix(BACK)).unwrap_or(&m.inbound_key);
+        let sides = [message.to_string(), back_key(message)]
+            .into_iter()
+            .flat_map(|key| store.answered_beside(&key).unwrap_or_default());
+        sides
+            .filter_map(|side| match self.side_words(&side) {
+                Some((receipt, words)) => {
+                    let sent = store.get_side_effect(&side).ok().flatten();
+                    let receipt = receipt
+                        .then(|| sent.and_then(|sent| sent.receipt))
+                        .flatten();
+                    let arrived = receipt.is_some_and(|receipt| {
+                        receipt["delivered_at"].as_u64()
+                            != Some(ouro_sense_sdk::DELIVERY_UNCONFIRMED)
+                    });
+                    Some(Some((arrived, clip(&words, RECOVERY_SEND_CHARS))))
+                }
+                None => (self.inner.runner)
+                    .already_sent(&session(&ck), &side, &to)
+                    .unwrap_or(false)
+                    .then_some(None),
+            })
+            .collect()
+    }
+
+    /// What side turns wrote in the chat `ck` about the message that the turn `key` answers, for a
+    /// turn that goes on after it failed, and whether any of it is known to have arrived. `None`
+    /// when nothing went out.
+    pub(super) fn told_beside(
+        &self,
+        ck: &str,
+        key: &str,
+        sense_id: &str,
+        conversation_id: &str,
+    ) -> Option<(bool, String)> {
+        let message = ouro_arc::answers(key);
         let message = message.strip_prefix(BACK).unwrap_or(message);
         let to = ReplyTo {
-            sense: job.sense_id.clone(),
-            conversation_id: job.params.conversation_id.clone(),
+            sense: sense_id.to_string(),
+            conversation_id: conversation_id.to_string(),
             message_id: None,
             in_reply_to: None,
         };
