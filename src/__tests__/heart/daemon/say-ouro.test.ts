@@ -33,6 +33,7 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     ["ouro-v2 connect-messages", "ouro connect-messages"],
     ["ouro-v2 time-turns", "ouro time-turns"],
     ["ouro-v2 time-turns --count 100", "ouro time-turns --count 100"],
+    ["ouro-v2 hatch --answers '/a b/hatch.json'", "ouro hatch --answers '/a b/hatch.json'"],
     ["ouro-v2 auth --bundle /b/ada.ouro --provider minimax --credential-stdin", "ouro auth --agent ada --provider minimax --api-key-file /dev/stdin"],
     ["ouro-v2 auth --provider github-copilot", "ouro auth --agent ada --provider github-copilot"],
   ])("%s becomes %s, which ouro takes", (v2, instead) => {
@@ -52,6 +53,7 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     "ouro-v2 chat --session pay",
     "ouro-v2 auth --provider tavily --credential-stdin",
     "ouro-v2 auth --provider github-copilot --credential-stdin",
+    "ouro-v2 hatch",
     "ouro-v2 rollback",
     "ouro-v2 restart --bundle",
     "ouro-v2 restart --bundle /b/bo.ouro",
@@ -98,13 +100,13 @@ describe("what ouro passes on from ouro-v2", () => {
   })
 
   /** Runs a stand-in ouro-v2 whose script is `script`, and gives what reached the terminal through `ouro`. */
-  async function passedOn(name: string, args: string[], script: string): Promise<{ out: string; err: string; exitCode: number | null }> {
+  async function passedOn(name: string, args: string[], script: string, aboutAgent?: string): Promise<{ out: string; err: string; exitCode: number | null }> {
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), "say-ouro-"))
     folders.push(folder)
     fs.writeFileSync(path.join(folder, "ouro-v2"), `#!/bin/sh\n${script}\n`, { mode: 0o755 })
     const out = vi.spyOn(process.stdout, "write").mockReturnValue(true)
     const err = vi.spyOn(process.stderr, "write").mockReturnValue(true)
-    const exitCode = await runV2Command(name, args, { searchPath: folder, homeDir: folder })
+    const exitCode = await runV2Command(name, args, { searchPath: folder, homeDir: folder, ...(aboutAgent === undefined ? {} : { aboutAgent }) })
     const text = { out: out.mock.calls.map(([chunk]) => String(chunk)).join(""), err: err.mock.calls.map(([chunk]) => String(chunk)).join("") }
     vi.restoreAllMocks()
     return { ...text, exitCode }
@@ -126,6 +128,11 @@ describe("what ouro passes on from ouro-v2", () => {
     const said = await passedOn(name, [name, "--bundle", "/b/ada.ouro"], `echo '${message}' >&2; exit 1`)
     expect(said.err).toContain(expected)
     expect(said.exitCode).toBe(1)
+  })
+
+  it.skipIf(process.platform === "win32")("names ouro commands for an agent its arguments don't name", async () => {
+    const said = await passedOn("hatch", ["hatch", "--answers", "h.json"], "echo 'talk to it with `ouro-v2 chat --agent Ada`'; echo 'then run `ouro-v2 hatch --answers h.json`, which carries on' >&2", "Ada")
+    expect(said).toMatchObject({ out: "talk to it with `ouro chat Ada`\n", err: "then run `ouro hatch --answers h.json`, which carries on\n" })
   })
 
   // Its output goes straight to this process's own, so there is nothing for the stand-ins to see.
