@@ -589,11 +589,20 @@ describe("installRelease beside a version with the same dependencies", () => {
     expect(m.npm).toHaveBeenCalledTimes(1)
   })
 
-  it("does not count a different dependency lock as an install error when npm times out", async () => {
-    const m = machine({ lock: lock(VERSION, "14.0.0") })
+  it.each(["", lock(VERSION, "14.0.0")])("ignores an absent or different dependency lock when npm times out (%#)", async shrinkwrap => {
+    const m = machine({ lock: shrinkwrap })
     m.npm.mockRejectedValue(new ReleaseTimeout("npm install deadline"))
     await expect(installRelease(VERSION, m.npmjs, m.cliHome, m.deps)).rejects.toMatchObject({ allTimedOut: true })
     expect(fs.readFileSync(path.join(root(m.cliHome, INSTALLED), "dist", "ouro.js"), "utf8")).toBe("old")
+  })
+
+  it("keeps an extraction error when the archive contains the lock and npm times out", async () => {
+    const m = machine({ ink: true })
+    m.deps.execFile.mockRejectedValueOnce(new Error("cannot extract shrinkwrap: disk full"))
+    m.npm.mockRejectedValue(new ReleaseTimeout("npm install deadline"))
+    await expect(installRelease(VERSION, m.npmjs, m.cliHome, m.deps)).rejects.toMatchObject({
+      allTimedOut: false, firstHardFailure: expect.stringContaining("disk full"),
+    })
   })
 
   it.each([new ReleaseTimeout("download deadline"), new Error("digest mismatch")])(

@@ -795,6 +795,32 @@ describe("runSelfUpdate", () => {
     if (process.env.GITHUB_ACTIONS) process.stdout.write(`${output[0]}\n${output.at(-1)}\n`)
   })
 
+  it("reports a completed npm error to the watchdog before waiting on the next source", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-attempt-"))
+    vi.stubEnv("OURO_UNATTENDED", "1")
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true)
+    const metadata = vi.spyOn(releaseSourceDeps, "fetchJson").mockRejectedValue(new DOMException("deadline", "TimeoutError"))
+    try {
+      const version = "0.1.0-alpha.896"
+      const install = createDefaultSelfUpdateDeps({ homeDir }).install
+      let beforeRetry: string[] = []
+      runCommand.mockImplementationOnce((_cmd, _args, _opts, done) => {
+        done(Object.assign(new Error("npm failed"), { code: 1 }), "", "npm error code ETIMEDOUT")
+      }).mockImplementationOnce((_cmd, _args, _opts, done) => {
+        beforeRetry = stderr.mock.calls.map(([line]) => String(line))
+        done(null, "", "")
+      })
+      await expect(install(version, { latestVersion: version, answers: [] }, () => {}, () => {})).resolves.toBe("npmjs")
+      expect(beforeRetry).toEqual(["self-update attempt failed: npm-registry: npm install failed: npm error code ETIMEDOUT\n"])
+    } finally {
+      metadata.mockRestore()
+      stderr.mockRestore()
+      runCommand.mockReset()
+      vi.unstubAllEnvs()
+      fs.rmSync(homeDir, { recursive: true, force: true })
+    }
+  })
+
   it.each([0, 1, 2])("keeps a completed error at source %i visible among install timeouts", async failed => {
     const m = machine()
     simulateInstalls(m.deps, failed)

@@ -647,6 +647,18 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
     }
 
     #[test]
+    fn a_pass_deadline_after_a_completed_install_error_is_red_at_once() {
+        let failed = "echo 'self-update attempt failed: npm-registry: npm install failed: npm error code ETIMEDOUT' >&2";
+        let home = Home::new(&format!("{failed}\nexec sleep 60"), &[v2(json!({}))]);
+        let detail = run_within(home.path(), &[], &no_job, 1_000, Duration::from_millis(500)).unwrap();
+        assert!(home.red() && detail.contains("ETIMEDOUT") && detail.contains("was stopped"), "{detail}");
+
+        home.install(&format!("{failed}\necho 'self-update: updated: a -> b'"));
+        assert_eq!(home.run().unwrap(), "updated: a -> b");
+        assert!(!home.red());
+    }
+
+    #[test]
     fn a_whole_pass_deadline_is_red_only_on_the_third_pass() {
         let home = Home::new("exec sleep 60", &[v2(json!({}))]);
         let red = [1, 2, 3].map(|hour| {
