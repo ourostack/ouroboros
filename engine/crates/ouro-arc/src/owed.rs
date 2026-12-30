@@ -68,8 +68,9 @@ pub(crate) fn waited_flag(reader: &str, member: &str) -> String {
     format!("waited:{member}\n{reader}")
 }
 
-/// The flag that says the side turn `side_turn` answers `inbound_key`. Apart from `joined:`, since
-/// the busy turn may have the message as well and its end decides whether it is owed.
+/// The flag an older version left to say that its side turn `side_turn` answers `inbound_key`. Apart
+/// from `joined:`, since the busy turn may have had the message as well, and its end decides
+/// whether it is owed.
 fn beside_flag(side_turn: &str, inbound_key: &str) -> String {
     format!("beside:{inbound_key}\n{side_turn}")
 }
@@ -114,7 +115,8 @@ impl OwedChat {
     }
 }
 
-/// Starts the key of a side turn, which answers one person while the chat's own turn is busy.
+/// Starts the key of a side turn. Older versions ran those, to answer one person while the chat's
+/// own turn was busy.
 pub const SIDE_TURN_PREFIX: &str = "side:";
 
 /// The messages since `?3` in the chat of message `?1`, and whether turn `?2`, which answers it,
@@ -200,7 +202,8 @@ answered AS MATERIALIZED (
     coalesce((
       SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest
       AND substr(c.k, 1, 5) <> 'owed:'
-      AND (c.settled OR (NOT c.lost AND (c.replied
+      -- One that another turn read settles only itself: somebody else's before it can still wait.
+      AND ((c.settled AND c.attempts > 0) OR (NOT c.lost AND (c.replied
          OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
              AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
              AND c.words))))
@@ -313,6 +316,7 @@ impl ArcStore {
     }
 
     /// Records that the side turn `side_turn` answers `inbound_key`, for [`Self::read_by_answer`].
+    /// Only older versions ran those, so this is for the tests of reading what they left.
     pub fn answer_beside(&self, side_turn: &str, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&beside_flag(side_turn, inbound_key), true, now_ms)
     }
@@ -654,6 +658,41 @@ mod tests {
         assert_eq!(side.unwrap(), ["m42", "m45"]);
     }
 
+    /// Alice's turn had read what she wrote after Bob did. Settling that says nothing of his.
+    #[test]
+    fn settling_what_a_turn_had_read_leaves_an_earlier_message_of_somebody_else_owed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        for key in ["alice", "bob", "alice again"] {
+            let payload = json!({"params": {"conversation_id": "group",
+                "content_blocks": [{"kind": "text", "text": "hello"}]}});
+            let ev = InboundEvent {
+                transport: "chat",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            store.record_inbound(&ev, 1_000).unwrap();
+            if key != "alice again" {
+                store.begin_turn(key, 1, 2_000).unwrap();
+            }
+            store.fail_turn(key, "it stopped", 0).unwrap();
+        }
+        let owed = || {
+            let chats = store.owed_inbound(0).unwrap();
+            let messages = chats.into_iter().flat_map(|chat| chat.messages);
+            messages.map(|m| m.inbound_key).collect::<Vec<_>>()
+        };
+        assert_eq!(owed(), ["alice", "bob", "alice again"]);
+        store.settle_owed("alice", 3_000).unwrap();
+        store.settle_owed("alice again", 3_000).unwrap();
+        assert_eq!(owed(), ["bob"]);
+        // An answer of its own still covers what came before it.
+        store.reopen_failed("alice again", 1, 4_000).unwrap();
+        store.begin_turn("alice again", 1, 4_000).unwrap();
+        store.fail_turn("alice again", "it stopped", 0).unwrap();
+        assert_eq!(owed(), [""; 0]);
+    }
+
     #[test]
     fn only_a_turn_an_outage_ended_is_reopened_and_once_for_each_outage() {
         let dir = tempfile::tempdir().unwrap();
@@ -748,7 +787,8 @@ mod tests {
         assert_eq!(steps(0), steps(500));
     }
 
-    /// The query before it stopped opening every message, which says who is owed.
+    /// The query before it stopped opening every message, which says who is owed. It has changed
+    /// since only where what is owed did.
     const EVERY_MESSAGE_SQL: &str = "\
 WITH turns AS (
   -- The flag is sought by its name (see `joined_flag`): a join would walk every one for each turn.
@@ -796,7 +836,7 @@ answered AS (
       SELECT m.seq FROM inbound_journal m
       WHERE m.idempotency_key = substr(k, 6 + instr(substr(k, 6), ':'))) ELSE seq END) AS s
   FROM chat
-  WHERE settled OR (NOT lost AND (replied
+  WHERE (settled AND (attempts > 0 OR substr(k, 1, 5) = 'owed:')) OR (NOT lost AND (replied
      OR (status = 'completed' AND last_error IS NULL AND attempts > 0
          AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
          AND (words OR substr(k, 1, 5) = 'owed:'))))

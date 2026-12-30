@@ -406,7 +406,7 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
         assert!(!failed, "{text}");
         serde_json::from_str::<Value>(&text).unwrap()
     };
-    let board = |w: &World, session: &str, trust, beside| {
+    let board = |w: &World, session: &str, trust| {
         let model = ScriptedModel::new(Box::new(|_, _| {
             Ok(vec![
                 ModelEvent::Block(ContentBlock::text("Reading only.")),
@@ -416,7 +416,6 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
         w.clock.advance(10);
         let mut turn = TurnRequest::new(session, "What's waiting?");
         turn.trust = trust;
-        turn.beside = beside;
         if session == "habit:heartbeat" {
             turn.transport = Some("habit".into());
             turn.lane = ouro_daemon::scheduler_lane(&w.daemon);
@@ -424,9 +423,6 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
         w.daemon.run_turn(&turn, &model).unwrap();
         let seen = model.requests();
         assert_eq!(seen.len(), 1);
-        if beside == Some(false) {
-            assert!(!seen[0].tools.iter().any(|t| t.name == "family_request"));
-        }
         seen[0]
             .messages
             .iter()
@@ -440,7 +436,7 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
     assert_eq!(first["status"], "pending");
     let check = json!({"id": id});
     w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
-    let waiting = board(&w, "habit:heartbeat", Trust::Family, None);
+    let waiting = board(&w, "habit:heartbeat", Trust::Family);
     assert!(
         waiting.contains("lower-trust") && waiting.contains("family_request"),
         "{waiting}"
@@ -459,10 +455,8 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
         request(&w, "cli", Trust::Family, json!({}))["pending"],
         json!([id])
     );
-    assert!(!board(&w, SAM, Trust::Friend, None).contains(id));
-    assert!(!board(&w, "other", Trust::Own, None).contains(id));
-    let side = board(&w, "chat:owner#side", Trust::Family, Some(false));
-    assert!(!side.contains("family_request"), "{side}");
+    assert!(!board(&w, SAM, Trust::Friend).contains(id));
+    assert!(!board(&w, "other", Trust::Own).contains(id));
     let seen = request(
         &w,
         "cli",
@@ -485,7 +479,7 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
     );
     assert!(!seen.to_string().contains("fake-vault-value"));
     assert!(!seen.to_string().contains("</turn_context>"));
-    assert!(board(&w, "cli", Trust::Family, None).contains(id));
+    assert!(board(&w, "cli", Trust::Family).contains(id));
     let decline = json!({"id": id, "status": "declined", "reason": "The alert still matters."});
     for (session, trust, input) in [
         (doctor, Trust::Friend, decline.clone()),
@@ -512,7 +506,7 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
     let result = request(&w, "cli", Trust::Family, decline.clone());
     assert_eq!(result["status"], "declined");
     w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
-    assert!(!board(&w, "habit:heartbeat", Trust::Family, None).contains(id));
+    assert!(!board(&w, "habit:heartbeat", Trust::Family).contains(id));
     let received = request(&w, doctor, Trust::Friend, check.clone());
     assert_eq!(received["status"], "declined");
     assert_eq!(received["reason"], decline["reason"]);

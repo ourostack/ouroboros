@@ -137,9 +137,9 @@ HOOK_NOTE = "Owner note from a hook: travelling this week."
 # Scenario M: the Markdown markers its reply holds before `sense-imessage` formats it for a phone,
 # and none after (the reply has no `#` of its own, so any `#` left is a heading marker).
 MARKDOWN_MARKERS = ("#", "**", "](")
-# Scenario N: how long the tool has run when the friend writes, and how soon they hear something.
+# Scenario N: how long the tool goes on after the friend's second message. Older versions answered it
+# from a second turn within a minute (ouroboros#5463).
 BUSY_SECONDS = 120.0
-WORD_WITHIN_SECONDS = 60.0
 # How soon a text is answered while a job works (AE). Ari asked on 2026-12-29 that slow replies be
 # fixed first; ouroboros#4683 reads that as seconds, and this leaves room for a busy runner.
 ANSWER_WHILE_WORKING_SECONDS = 15.0
@@ -3910,55 +3910,47 @@ def scenario_n(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("N", TITLES["N"])
     ask, second = "Tell me when the photo archive is copied.", "what time's the van?"
     note = "The van comes at 15:40."
-    answer = f"{note} The photos are still copying."
-    last = "The photo archive is copied."
-    first = "Watching it now."
-    side = when_user_says("You are answering beside yourself.")
+    answer = f"The photo archive is copied. {note}"
     with World("N", ctx) as w:
         w._run.mkdir(w.bundle / "notes")
         (w.bundle / "notes" / "van.md").write_text(note + "\n")
         copied = w.root / "copied"
         # A look-up that is slow: work this long would be handed off, as in AE.
         w.set_agent_setting("mcpServers", {MCP_SERVER: write_mcp_server(w.root / "mcp")})
-        # Half a minute in, they have heard nothing about the photos either.
-        w.model.add_rule("side", lambda q: side(q) and second not in q.final_text(),
-                         Reply(text=first))
-        w.model.add_rule("side-van", side, Reply(
-            tool_name="read_file", tool_args={"path": "notes/van.md"}))
-        # As slow as the side replies that came after the minute in ouroboros#3756.
-        w.model.add_rule("noted", when_tool_returns(note), Reply(
-            chunks=[note, " The photos are still copying."], chunk_delay_s=16))
         w.model.add_rule("ask", when_user_ends_with(ask), Reply(
             tool_name=MCP_TOOL, tool_args={"until": str(copied)}))
-        w.model.add_rule("copied", lambda _: True, Reply(text=last))
+        w.model.add_rule("noted", when_tool_returns(note), Reply(text=answer))
+        w.model.add_rule("copied", lambda _: True, Reply(
+            tool_name="read_file", tool_args={"path": "notes/van.md"}))
+        def said() -> List[str]:
+            return [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
         w.start()
         w.deliver("li-n-1", ask)
         asked = wait_until(lambda: w.model.asked(ask), 30)
-        time.sleep(BUSY_SECONDS)
         w.deliver("li-n-2", second)
-        wrote = time.monotonic()
-        heard = wait_until(lambda: w.bb.agent_bubbles_after("li-n-2"),
-                           WORD_WITHIN_SECONDS + SETTLE_SECONDS, 0.25)
-        seconds = round(time.monotonic() - wrote, 1) if heard else None
+        time.sleep(BUSY_SECONDS)
+        meanwhile = said()
+        asked_meanwhile = [q.rule for q in w.model.requests_where(lambda _: True)]
         busy = w.turn_status(imessage_turn_key("li-n-1"))
         copied.touch()
-        done = wait_until(lambda: w.bb.agent_bubbles_with(last), 45)
+        done = wait_until(lambda: w.bb.agent_bubbles_with(answer), 45)
+        settled = [w.wait_turn_settled(imessage_turn_key(guid)) for guid in ("li-n-1", "li-n-2")]
         time.sleep(GRACE_SECONDS)
-        bubbles = [b.text for b in w.bb.agent_bubbles_after("li-n-2")]
-        everything = [b.text for b in w.bb.agent_bubbles_after("li-n-1")] + bubbles
+        sees = said()
+        rules = [q.rule for q in w.model.requests_where(lambda _: True)]
         told = [q for q in w.model.requests_where(lambda q: q.rule == "copied")
-                if any(answer in text for text in q.all_texts())]
-        r.metrics.update({"seconds_to_first_word": seconds, "person_sees": everything,
-                          "model_calls": [q.rule for q in w.model.requests_where(lambda _: True)]})
+                if any(second in text for text in q.all_texts())]
+        r.metrics.update({"person_sees": sees, "model_calls": rules})
         r.check("the_tool_was_still_running", asked and busy not in (None, "completed"),
-                f"the first turn was {busy!r} when the second message had been answered or given up")
-        r.check("heard_within_a_minute", heard and seconds <= WORD_WITHIN_SECONDS,
-                f"the first word came after {seconds}s" if heard else "they heard nothing")
-        r.check("the_word_is_true", bubbles[:1] == [answer], f"they saw {bubbles!r}")
-        r.check("the_busy_turn_is_told", told, "the first turn read what was said meanwhile"
-                if told else "the first turn never saw what was said meanwhile")
-        r.check("each_thing_is_said_once", done and everything == [first, answer, last],
-                f"they saw {everything!r}")
+                f"the first turn was {busy!r} after {BUSY_SECONDS:g}s")
+        r.check("nobody_answers_beside_it", meanwhile == [] and asked_meanwhile == ["ask"],
+                f"while the tool ran they saw {meanwhile!r}, and the model was asked "
+                f"{asked_meanwhile!r}")
+        r.check("the_running_turn_reads_it", told, "the first turn read the second message once "
+                "the tool had answered" if told else "the first turn never saw the second message")
+        r.check("both_are_answered_once", done and all(settled) and sees == [answer]
+                and rules == ["ask", "copied", "noted"],
+                f"they saw {sees!r}, the model was asked {rules!r}, and the turns settled {settled}")
     return r
 
 
@@ -5879,7 +5871,7 @@ TITLES = {
     "K": "The doctor counts work in flight, then finds nothing left to repair",
     "L": "Edits to the psyche and hooks reach the next turn without a restart",
     "M": "A Markdown reply reads cleanly on a phone, and a tapback wakes no reply",
-    "N": "A friend who writes while a tool runs for minutes hears a true answer within a minute",
+    "N": "A friend who writes while a tool runs for minutes gets one answer, from the turn that runs",
     "O": "A rate limit, then a stream cut mid-tool-call, never run a partial call or lose the answer",
     "P": "An MCP server that crashes after a call is restarted by the next one, in the same ouro-v2",
     "R": "doctor --fix previews, then makes, exactly the repairs a restored bundle needs",

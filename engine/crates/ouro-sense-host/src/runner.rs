@@ -250,16 +250,6 @@ pub struct FrictionNote {
     pub evidence: String,
 }
 
-/// The busy turn that [`TurnRunner::run_beside`] answers for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Beside {
-    /// Its session.
-    pub chat: String,
-    /// Whether it has read none of the messages, so what they ask may be done here. Otherwise
-    /// this turn only looks things up.
-    pub takes: bool,
-}
-
 /// The chat's replies since this particular line was handed over, oldest first.
 pub struct Omission<'a> {
     pub line: Handed<'a>,
@@ -322,13 +312,8 @@ pub trait TurnRunner: Send + Sync {
     ) -> TurnReply {
         self.run(req, on_delta)
     }
-    /// Answers a person whose chat's own turn is busy or stuck, beside that turn. Only its reply
-    /// goes out: it shows nothing while it runs, and can't ask for an approval.
-    fn run_beside(&self, req: &TurnRequest, _beside: &Beside) -> TurnReply {
-        self.run(req, &mut |_| {})
-    }
-    /// The tool calls the side turn `key` made in `session`, for whoever takes over what it left.
-    /// `None` when that can't be known.
+    /// The tool calls the side turn `key`, from a version that ran those, made in `session`, for
+    /// whoever takes over what it left. `None` when that can't be known.
     fn did_beside(&self, _session: &str, _key: &str) -> Option<Vec<String>> {
         None
     }

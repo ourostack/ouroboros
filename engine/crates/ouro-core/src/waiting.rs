@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 /// `send_message`.
 pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_message this turn, so only send_message reaches it. If that text says anything they don't have yet, send that part, then call rest.]";
 
-/// What the session of a turn that answers beside a chat's busy one adds to the chat's own.
+/// What an older version's side turn, which answered beside a chat's busy one, added to the chat's
+/// session for its own.
 pub const BESIDE: &str = "#side";
 
 /// The chat a turn answers, where `send_message` reaches it mid-turn.
