@@ -394,9 +394,19 @@ fn streaming(get: impl Fn(usize) -> Response + Send + Sync + 'static) -> Script 
 #[test]
 fn a_lost_message_stream_is_tried_until_it_is_back_and_the_tools_read_again() {
     // Lost after it had opened, whatever the server or its proxy answers then, and before, by an error
-    // that says nothing of whether it is offered. 0 is no HTTP status, so that answer can't be read.
-    for first_error in [None, Some(0), Some(429), Some(500), Some(520)] {
-        let opened_before = first_error.is_none();
+    // that says nothing of whether it is offered, or by an answer that may be a proxy's. 0 is no HTTP
+    // status, so that answer can't be read.
+    for first_answer in [
+        None,
+        Some(0),
+        Some(429),
+        Some(500),
+        Some(520),
+        Some(404),
+        Some(200),
+    ] {
+        let opened_before = first_answer.is_none();
+        let deaf = !matches!(first_answer, Some(404 | 200));
         let (back, refused) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicUsize::new(0)),
@@ -415,14 +425,14 @@ fn a_lost_message_stream_is_tried_until_it_is_back_and_the_tools_read_again() {
             match n % 3 {
                 1 if opened_before => Response::empty(405),
                 2 if opened_before => Response::json(200, &json!({"maintenance": true})),
-                _ => Response::empty(first_error.unwrap_or(503)),
+                _ => Response::empty(first_answer.unwrap_or(503)),
             }
         });
         let client = connect(&script.url("/mcp"), HttpTransportOptions::default()).unwrap();
         let events = client.events();
         let outage = if opened_before { 6 } else { 1 };
         let deadline = Instant::now() + Duration::from_secs(20);
-        while refused.load(Ordering::SeqCst) < outage || !client.deaf() {
+        while refused.load(Ordering::SeqCst) < outage || client.deaf() != deaf {
             assert!(Instant::now() < deadline, "the stream was given up");
             std::thread::sleep(Duration::from_millis(5));
         }

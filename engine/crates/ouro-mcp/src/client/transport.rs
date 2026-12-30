@@ -22,7 +22,7 @@ pub trait Transport: Send + Sync {
         false
     }
     /// How often the server may have changed something while nobody heard of it: once each time its
-    /// message stream opens, or turns out not to be offered after all.
+    /// message stream opens, or turns out not to be offered.
     fn unheard(&self) -> u64 {
         0
     }

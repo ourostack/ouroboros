@@ -457,6 +457,8 @@ struct HttpMock {
     loses_stream: bool,
     /// Answers 500 whenever its message stream is asked for.
     fails_stream: bool,
+    /// Never answers when its message stream is asked for.
+    holds_stream: bool,
     /// What `tools/list` meets in the first session after [`MockHttpServer::change`].
     list_after_change: AfterChange,
     /// Takes `do_thing` in the first session and drops the connection's answer, and answers 404 to it
@@ -489,8 +491,10 @@ struct HttpState {
     list_held: AtomicBool,
     /// How often the tools were asked for.
     lists: AtomicUsize,
-    /// The next `tools/list` is answered as things are now, but only once `released`.
+    /// The next `tools/list` is answered only once `released`: with the tools as they are now, or as
+    /// they are then when it `reaches_late`.
     holds_next_list: AtomicBool,
+    reaches_late: AtomicBool,
     released: AtomicBool,
 }
 
@@ -553,11 +557,18 @@ impl HttpMock {
         let mut streamed = 0;
         let mut announced = false;
         let mut unanswered: Vec<Request> = Vec::new();
-        let mut late: Vec<(Request, String)> = Vec::new();
+        let mut late: Vec<(Request, Value, bool)> = Vec::new();
         while !state.stop.load(Ordering::SeqCst) {
             if state.released.load(Ordering::SeqCst) {
-                for (request, listed) in late.drain(..) {
-                    let _ = request.respond(Response::from_string(listed));
+                for (request, id, changed) in late.drain(..) {
+                    let changed = changed || state.reaches_late.load(Ordering::SeqCst);
+                    let tools = if changed {
+                        v2_tools(DESTRUCTIVE)
+                    } else {
+                        v1_tools()
+                    };
+                    let listed = json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools}});
+                    let _ = request.respond(Response::from_string(listed.to_string()));
                 }
             }
             let Ok(Some(mut request)) = server.recv_timeout(Duration::from_millis(20)) else {
@@ -580,6 +591,11 @@ impl HttpMock {
                     }
                     request.respond(Response::empty(503))
                 };
+                continue;
+            }
+            if request.method() == &Method::Get && self.holds_stream {
+                state.refused_streams.fetch_add(1, Ordering::SeqCst);
+                unanswered.push(request);
                 continue;
             }
             if request.method() == &Method::Get && self.fails_stream {
@@ -642,7 +658,7 @@ impl HttpMock {
                     };
                     let listed = answer(json!({"tools": tools}));
                     if state.holds_next_list.swap(false, Ordering::SeqCst) {
-                        late.push((request, listed));
+                        late.push((request, message["id"].clone(), changed));
                         state.list_held.store(true, Ordering::SeqCst);
                         continue;
                     }
@@ -1643,42 +1659,58 @@ fn a_change_nobody_heard_of_is_found_before_a_call_is_sent() {
 
 #[test]
 fn a_change_is_found_while_it_is_unknown_whether_the_server_offers_a_message_stream() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = MockHttpServer::start(HttpMock {
-        fails_stream: true,
-        ..HttpMock::default()
-    });
-    let mcp = http_tools(dir.path(), &server);
-    assert!(!call(&mcp, "mcp__guarded__ping", json!({}), false).is_error);
-    // Asked twice, it has taken in the first answer.
-    wait_for(|| server.state.refused_streams.load(Ordering::SeqCst) > 1);
-    server.change_unheard();
-    let refused = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
-    assert_eq!(refused.content, NOW_NEEDS_APPROVAL);
-    assert_eq!(server.executed(), ["ping"]);
+    for holds_stream in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockHttpServer::start(HttpMock {
+            fails_stream: !holds_stream,
+            holds_stream,
+            ..HttpMock::default()
+        });
+        let mcp = http_tools(dir.path(), &server);
+        assert!(!call(&mcp, "mcp__guarded__ping", json!({}), false).is_error);
+        server.change_unheard();
+        let refused = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+        assert_eq!(refused.content, NOW_NEEDS_APPROVAL);
+        assert_eq!(server.executed(), ["ping"]);
+    }
 }
 
 #[test]
-fn a_call_whose_list_comes_late_is_checked_against_the_newer_one_another_call_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = MockHttpServer::start(HttpMock {
-        loses_stream: true,
-        ..HttpMock::default()
-    });
-    let mcp = http_tools(dir.path(), &server);
-    assert!(!call(&mcp, "mcp__guarded__ping", json!({}), false).is_error);
-    wait_for(|| server.state.refused_streams.load(Ordering::SeqCst) > 0);
-    server.state.holds_next_list.store(true, Ordering::SeqCst);
-    let do_thing = || call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false).content;
-    std::thread::scope(|scope| {
-        let early = scope.spawn(do_thing);
-        wait_for(|| server.state.list_held.load(Ordering::SeqCst));
-        server.change_unheard();
-        assert_eq!(do_thing(), NOW_NEEDS_APPROVAL);
-        server.state.released.store(true, Ordering::SeqCst);
-        assert_eq!(early.join().unwrap(), NOW_NEEDS_APPROVAL);
-    });
-    assert_eq!(server.executed(), ["ping"]);
+fn of_two_calls_that_read_the_list_at_once_neither_misses_the_change_the_other_saw() {
+    // The first call's list comes late: its answer took long, or its request did.
+    for reaches_late in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockHttpServer::start(HttpMock {
+            loses_stream: true,
+            ..HttpMock::default()
+        });
+        let mcp = http_tools(dir.path(), &server);
+        assert!(!call(&mcp, "mcp__guarded__ping", json!({}), false).is_error);
+        wait_for(|| server.state.refused_streams.load(Ordering::SeqCst) > 0);
+        let state = &server.state;
+        state.reaches_late.store(reaches_late, Ordering::SeqCst);
+        state.holds_next_list.store(true, Ordering::SeqCst);
+        let call_it = |tool: &str| call(&mcp, tool, json!({"id": "a"}), false).content;
+        std::thread::scope(|scope| {
+            let early = scope.spawn(|| call_it("mcp__guarded__do_thing"));
+            wait_for(|| state.list_held.load(Ordering::SeqCst));
+            if reaches_late {
+                assert_eq!(call_it("mcp__guarded__do_thing"), "do_thing");
+                server.change_unheard();
+            } else {
+                server.change_unheard();
+                assert_eq!(call_it("mcp__guarded__do_thing"), NOW_NEEDS_APPROVAL);
+            }
+            state.released.store(true, Ordering::SeqCst);
+            assert_eq!(early.join().unwrap(), NOW_NEEDS_APPROVAL);
+        });
+        let ran: &[&str] = if reaches_late {
+            &["ping", "do_thing"]
+        } else {
+            &["ping"]
+        };
+        assert_eq!(server.executed(), ran);
+    }
 }
 
 #[test]
@@ -1696,8 +1728,14 @@ fn a_start_cut_short_by_one_of_ouros_own_calls_leaves_the_restart_to_the_next_ca
     assert!(mcp.call("guarded", "ping", json!({})).unwrap().is_err());
     let status = || server(&mcp, "guarded");
     assert_eq!(status()["restarts"], 0, "{}", status());
-    wait_for(|| !status()["error"].to_string().contains("still hangs"));
-    let out = call(&mcp, "mcp__guarded__ping", json!({}), false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let out = loop {
+        let out = call(&mcp, "mcp__guarded__ping", json!({}), false);
+        if !out.content.contains("still stopping") || Instant::now() > deadline {
+            break out;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert!(!out.is_error, "{}", out.content);
     assert_eq!(status()["restarts"], 1, "{}", status());
 }

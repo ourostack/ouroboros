@@ -31,8 +31,8 @@ struct Shared {
     session_ended: AtomicBool,
     /// Whether a thread reads the GET stream, or tries to.
     listening: AtomicBool,
-    /// How often the GET stream opened, or turned out not to be offered after answers that left it
-    /// open: what changed before that went unheard.
+    /// How often the GET stream opened, or turned out not to be offered: what changed before that
+    /// went unheard.
     opened: AtomicU64,
     /// The GET stream isn't open, and the server hasn't said that it offers none.
     deaf: AtomicBool,
@@ -423,6 +423,7 @@ impl Transport for HttpTransport {
         {
             return;
         }
+        self.shared.deaf.store(true, Ordering::SeqCst);
         let shared = Arc::clone(&self.shared);
         std::thread::spawn(move || {
             run_listener(&shared);
@@ -506,8 +507,8 @@ fn run_listener(shared: &Shared) {
                 shared.end_session(session.as_deref());
             }
             // Once offered, a stream is missed whatever the answer: a proxy may give any in an outage.
-            // Before that, a passing error leaves open whether there is one, and every other
-            // status, 404 included, says that there isn't.
+            // Before that, a passing error leaves open whether there is one, and every other answer
+            // says that there isn't. A 404 or a page may be a proxy's too, so it is asked again.
             reply => {
                 let passing = match reply {
                     Err(ureq::Error::Status(code, _)) => {
@@ -516,14 +517,17 @@ fn run_listener(shared: &Shared) {
                     Err(ureq::Error::Transport(_)) => true,
                     Ok(_) => false,
                 };
-                if !offered && !passing {
+                if offered || passing {
+                    shared.deaf.store(true, Ordering::SeqCst);
+                } else {
                     if shared.deaf.load(Ordering::SeqCst) {
                         shared.opened.fetch_add(1, Ordering::SeqCst);
                         shared.deaf.store(false, Ordering::SeqCst);
                     }
-                    return;
+                    if !matches!(reply, Ok(_) | Err(ureq::Error::Status(404, _))) {
+                        return;
+                    }
                 }
-                shared.deaf.store(true, Ordering::SeqCst);
                 failures = failures.saturating_add(1);
             }
         }

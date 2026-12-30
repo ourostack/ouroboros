@@ -437,7 +437,12 @@ impl ServerSlot {
     /// the list leaves it out. While the server is connected, the list is that connection's.
     /// A name listed twice reads as its last listing, as the routes keep it.
     fn contract(&self, tool: &str) -> Option<ToolContract> {
-        self.tools
+        self.contract_in(&self.tools, tool)
+    }
+
+    /// [`Self::contract`], by another list of the server.
+    fn contract_in(&self, tools: &[Tool], tool: &str) -> Option<ToolContract> {
+        tools
             .iter()
             .rfind(|t| t.name == tool)
             .map(|t| ToolContract::of(t, self.entry.require_approval))
@@ -2768,9 +2773,10 @@ impl McpClientTools {
                 let next = match inner.slots.get_mut(idx) {
                     Some(slot) => {
                         slot.fail(failure.error.clone(), None);
-                        // The call's time cut this start short, so it says nothing of the server,
-                        // and the calls after it keep the restart.
-                        if within.is_over() && !failure.crashed && !session_ended {
+                        // Cut short by a call that left it less than half its time, the start says
+                        // nothing of the server, and the calls after it keep the restart.
+                        let cut_short = within.is_over() && startup.limit < self.start_limit() / 2;
+                        if cut_short && !failure.crashed && !session_ended {
                             slot.return_restart();
                         }
                         match restart_gate(
@@ -3263,28 +3269,29 @@ impl McpClientTools {
             };
             deaf = false;
             reads += 1;
-            let contract = {
+            let (contract, settled) = {
                 let mut inner = self.lock_inner();
                 let slot = inner.slots.get_mut(idx).filter(|slot| slot.is_on(client));
                 let slot = slot.ok_or(McpError::Closed)?;
-                // A list that another call asked for later and already has is the newer one.
-                let newest = slot.tools_generation <= generation && slot.read_kept < read;
-                if newest {
+                let contract = slot.contract_in(&tools, tool);
+                if slot.tools_generation <= generation && slot.read_kept < read {
                     slot.list(tools, generation);
                     slot.read_kept = read;
-                }
-                let contract = slot.contract(tool);
-                if newest {
                     inner.rebuild_routes();
+                    (contract, true)
+                } else {
+                    // Another call asked later and was answered sooner. Which list is the newer one
+                    // is unknown, so where they differ the server is asked again.
+                    let settled = contract == slot.contract(tool);
+                    (contract, settled)
                 }
-                contract
             };
-            if client.tools_generation() == generation {
+            if settled && client.tools_generation() == generation {
                 return Ok(contract);
             }
             // A change announced during the read takes another look. A server that announces one
             // each time is taken at its word once it lists the tool the same way twice.
-            if reads >= 4 && last.as_ref() == Some(&contract) {
+            if settled && reads >= 4 && last.as_ref() == Some(&contract) {
                 return Ok(contract);
             }
             if reads >= 8 {
