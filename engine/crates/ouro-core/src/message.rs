@@ -796,9 +796,9 @@ pub fn apply_conversation_cache_checkpoint(
 
 /// Sensible byte-equivalent budget for an inline image (~1,600 tokens) so raw base64 payloads
 /// do not falsely blow past compaction thresholds.
-const ESTIMATED_MEDIA_BYTES: usize = 6_400;
+pub(crate) const ESTIMATED_MEDIA_BYTES: usize = 6_400;
 
-fn estimate_block_bytes(b: &ContentBlock) -> usize {
+pub(crate) fn estimate_block_bytes(b: &ContentBlock) -> usize {
     match b {
         ContentBlock::Text { text, .. } => text.len(),
         ContentBlock::ToolUse { name, input, .. } => name.len() + input.to_string().len(),
@@ -867,6 +867,10 @@ pub struct ToolDescriptor {
     /// It changes something and is still quick enough for the turn that talks with a person.
     #[serde(default)]
     pub in_chat: bool,
+    /// The tool only looks something up on the web. It is no [`Effect::Read`], because the
+    /// request itself leaves the machine, so it needs Friend trust.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub looks_up_web: bool,
 }
 
 /// The argument a call sets when running it twice does no harm.
@@ -930,6 +934,7 @@ impl ToolDescriptor {
             takes_repeatable: false,
             refuses_guests: false,
             in_chat: false,
+            looks_up_web: false,
         }
     }
 
@@ -937,6 +942,12 @@ impl ToolDescriptor {
     pub fn with_repeatable(mut self) -> Self {
         self.takes_repeatable = true;
         self
+    }
+
+    /// Marks a tool that [looks things up on the web](Self::looks_up_web).
+    pub fn for_web_lookup(mut self) -> Self {
+        self.looks_up_web = true;
+        self.with_effect(Effect::Write, false)
     }
 
     /// Whether a call with `input` waits for guidance that arrived before it ran.
