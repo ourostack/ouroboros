@@ -120,6 +120,7 @@ mod tests {
             session_id: "s".into(),
             trust: ouro_core::Trust::Own,
             approved: true,
+            granted: false,
             subagent_depth: 0,
             action_key: None,
         };

@@ -529,6 +529,7 @@ mod tests {
                     session_id: "cli:kit".into(),
                     trust: Trust::Family,
                     approved: false,
+                    granted: false,
                     subagent_depth: 0,
                     action_key: None,
                 },

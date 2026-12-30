@@ -268,6 +268,10 @@ impl Client {
         c.stale || !c.loaded
     }
 
+    pub fn tools_generation(&self) -> u64 {
+        lock(&self.inner.tools).generation
+    }
+
     pub fn call_tool(&self, name: &str, arguments: Value) -> Result<ToolResult> {
         self.call_tool_keyed(name, arguments, None, None, None)
     }
@@ -297,7 +301,10 @@ impl Client {
         if let Some(key) = key {
             params["_meta"] = json!({"bot.ouroboros/idempotency-key": key});
         }
-        decode(self.inner.request("tools/call", params, cancel, limit)?)
+        decode(
+            self.inner
+                .request_with_retry("tools/call", params, cancel, limit, false)?,
+        )
     }
 
     pub fn list_resources(&self) -> Result<Vec<Resource>> {
@@ -577,6 +584,17 @@ impl Inner {
         cancel: Option<&CancelToken>,
         limit: Option<Duration>,
     ) -> Result<Value> {
+        self.request_with_retry(method, params, cancel, limit, true)
+    }
+
+    fn request_with_retry(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+        cancel: Option<&CancelToken>,
+        limit: Option<Duration>,
+        retry_expired: bool,
+    ) -> Result<Value> {
         match self.request_once(method, &params, cancel, limit) {
             Err(McpError::SessionExpired) => {
                 {
@@ -587,7 +605,11 @@ impl Inner {
                 for kind in [ListKind::Tools, ListKind::Resources, ListKind::Prompts] {
                     self.mark_stale(kind);
                 }
-                self.request_once(method, &params, cancel, limit)
+                if retry_expired {
+                    self.request_once(method, &params, cancel, limit)
+                } else {
+                    Err(McpError::SessionExpired)
+                }
             }
             other => other,
         }

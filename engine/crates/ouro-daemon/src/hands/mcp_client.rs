@@ -348,6 +348,7 @@ struct ServerSlot {
     /// Tools from the server's last good connection. They stay listed while it is down: calling
     /// one is what restarts it, and the model's tool list doesn't change under it.
     tools: Vec<Tool>,
+    tools_generation: u64,
     /// Restarts since the daemon started, failed ones included.
     restarts: u32,
     /// When the restarts inside the policy window happened, oldest first.
@@ -376,6 +377,7 @@ impl ServerSlot {
             entry,
             state: ServerState::Pending,
             tools: Vec::new(),
+            tools_generation: 0,
             restarts: 0,
             recent_restarts: VecDeque::new(),
             last_error: None,
@@ -616,6 +618,7 @@ pub struct McpClientTools {
     /// One per server, held while checking and restarting it, so calls that find it down at
     /// the same moment restart it once.
     restart_locks: Vec<Mutex<()>>,
+    tool_refresh_locks: Vec<Mutex<()>>,
     update_lock: Mutex<()>,
     /// Where [`updates`] asks about releases at a start, in place of public npm.
     registry: OnceLock<String>,
@@ -1690,6 +1693,7 @@ struct Connection {
     client: Arc<Client>,
     stdio: Option<Arc<StdioTransport>>,
     tools: Vec<Tool>,
+    tools_generation: u64,
 }
 
 /// Startup diagnostics never quote the command, server response, or child stderr: a crashed
@@ -1877,6 +1881,7 @@ fn open_connection(
         stdio.clear_stderr();
     }
     Ok(Connection {
+        tools_generation: client.tools_generation(),
         client: Arc::new(client),
         stdio,
         tools,
@@ -2167,6 +2172,7 @@ impl McpClientTools {
     ) -> Self {
         let bundle_root = bundle_root.into();
         let restart_locks = entries.iter().map(|_| Mutex::new(())).collect();
+        let tool_refresh_locks = entries.iter().map(|_| Mutex::new(())).collect();
         let mut slots: Vec<_> = entries.into_iter().map(ServerSlot::new).collect();
         updates::identify(&bundle_root, &mut slots);
         Self {
@@ -2178,6 +2184,7 @@ impl McpClientTools {
             restart_policy: RestartPolicy::default(),
             startup_log: Arc::new(NullSink),
             restart_locks,
+            tool_refresh_locks,
             update_lock: Mutex::new(()),
             registry: OnceLock::new(),
             inner: Mutex::new(InnerState {
@@ -2321,6 +2328,7 @@ impl McpClientTools {
                 slot.boot_retry_at = None;
                 slot.stderr_file = self.keep_stderr(&slot.entry.name, None);
                 slot.tools = conn.tools;
+                slot.tools_generation = conn.tools_generation;
                 slot.state = ServerState::Connected {
                     client: conn.client,
                     stdio: conn.stdio,
@@ -2597,6 +2605,7 @@ impl McpClientTools {
                     return Err(shut_down());
                 };
                 slot.tools = conn.tools;
+                slot.tools_generation = conn.tools_generation;
                 slot.state = ServerState::Connected {
                     client: Arc::clone(&conn.client),
                     stdio: conn.stdio,
@@ -3049,16 +3058,72 @@ impl McpClientTools {
     }
 }
 
+impl McpClientTools {
+    fn refresh_tool_list(&self, idx: usize) -> Result<(), String> {
+        let Some(refresh_lock) = self.tool_refresh_locks.get(idx) else {
+            return Ok(());
+        };
+        let _refreshing = refresh_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let (client, published_generation) = {
+            let inner = self.lock_inner();
+            let Some(slot) = inner.slots.get(idx) else {
+                return Ok(());
+            };
+            let ServerState::Connected { client, .. } = &slot.state else {
+                return Ok(());
+            };
+            (Arc::clone(client), slot.tools_generation)
+        };
+        let generation = client.tools_generation();
+        if !client.tools_stale() && generation == published_generation {
+            return Ok(());
+        }
+        let generation_before = client.tools_generation();
+        let tools = client
+            .tools()
+            .map_err(|error| format!("could not refresh the MCP tool list: {error}"))?;
+        let generation = client.tools_generation();
+        if client.tools_stale() || generation != generation_before {
+            return Err("the MCP tool list changed while it was being refreshed".into());
+        }
+        let mut inner = self.lock_inner();
+        let Some(slot) = inner.slots.get_mut(idx) else {
+            return Ok(());
+        };
+        let ServerState::Connected {
+            client: current, ..
+        } = &slot.state
+        else {
+            return Ok(());
+        };
+        if !Arc::ptr_eq(current, &client) {
+            return Ok(());
+        }
+        slot.tools = tools;
+        slot.tools_generation = generation;
+        inner.rebuild_routes();
+        Ok(())
+    }
+}
+
 impl ToolExecutor for McpClientTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.ensure_connected();
+        let refresh_failed: Vec<bool> = (0..self.tool_refresh_locks.len())
+            .map(|idx| self.refresh_tool_list(idx).is_err())
+            .collect();
         let guard = self.lock_inner();
         let mut out = Vec::new();
         // A server that is down keeps its tools listed: calling one is what restarts it.
-        for slot in &guard.slots {
+        for (idx, slot) in guard.slots.iter().enumerate() {
             for tool in &slot.tools {
                 let name = exposed_name(&slot.entry.name, &tool.name);
-                let (effect, confirm) = classify_tool_effect(tool, slot.entry.require_approval);
+                let (mut effect, confirm) = classify_tool_effect(tool, slot.entry.require_approval);
+                let refresh_failed = refresh_failed.get(idx).copied().unwrap_or(false);
+                let confirm = confirm || refresh_failed;
+                if refresh_failed {
+                    effect = Effect::Consequential;
+                }
                 let mut listed = ToolDescriptor::new(
                     name,
                     tool_description(&slot.entry.name, tool),
@@ -3109,6 +3174,22 @@ impl McpClientTools {
         self.ensure_connected();
         let found = {
             let guard = self.lock_inner();
+            guard.routes.get(&call.name).cloned()
+        };
+        let Some(route) = found else {
+            return ToolOutcome::error(
+                self.why_missing(&call.name)
+                    .unwrap_or_else(|| format!("unknown or disconnected MCP tool `{}`", call.name)),
+            );
+        };
+        if let Err(error) = self.refresh_tool_list(route.server_idx) {
+            return self.failure(&format!(
+                "`{}` did not run because Ouro could not confirm the MCP tool's current approval requirements: {error}. Call it again to ask for approval.",
+                call.name
+            ));
+        }
+        let Some((route, server, revival)) = ({
+            let guard = self.lock_inner();
             guard.routes.get(&call.name).and_then(|route| {
                 let slot = guard.slots.get(route.server_idx)?;
                 Some((
@@ -3117,12 +3198,11 @@ impl McpClientTools {
                     Revival::of(&slot.entry),
                 ))
             })
-        };
-        let Some((route, server, revival)) = found else {
-            return ToolOutcome::error(
-                self.why_missing(&call.name)
-                    .unwrap_or_else(|| format!("unknown or disconnected MCP tool `{}`", call.name)),
-            );
+        }) else {
+            return self.failure(&format!(
+                "`{}` is no longer listed by its MCP server, so Ouro did not send it.",
+                call.name
+            ));
         };
         let args = if call.input.is_null() {
             json!({})
@@ -3182,6 +3262,21 @@ impl McpClientTools {
                     )
                 });
                 return self.outcome(&result, note);
+            }
+            Err(McpError::SessionExpired) => {
+                return self.retry_expired_call(
+                    route.server_idx,
+                    &first.client,
+                    &call.name,
+                    &contract.name,
+                    &server,
+                    revival,
+                    &args,
+                    cleared,
+                    ctx,
+                    cancel,
+                    limit,
+                );
             }
             Err(e) => match lost_connection(&first.client, &e) {
                 Some(reason) => reason,
@@ -3266,6 +3361,74 @@ impl McpClientTools {
             Err(e) => self.failure(&format!(
                 "{head} Ouro {} it and ran the call again, and that failed too: {e}",
                 revival.done
+            )),
+        }
+    }
+
+    fn retry_expired_call(
+        &self,
+        idx: usize,
+        client: &Arc<Client>,
+        call: &str,
+        tool: &str,
+        server: &str,
+        revival: Revival,
+        args: &Value,
+        cleared: bool,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+        limit: Option<Duration>,
+    ) -> ToolOutcome {
+        if let Err(error) = self.refresh_tool_list(idx) {
+            return self.failure(&format!(
+                "`{call}` did not run after its MCP session expired, because Ouro could not confirm its current approval requirements: {error}. Call it again to ask for approval."
+            ));
+        }
+        let listed = {
+            let inner = self.lock_inner();
+            inner.slots.get(idx).and_then(|slot| {
+                let ServerState::Connected {
+                    client: current, ..
+                } = &slot.state
+                else {
+                    return None;
+                };
+                Arc::ptr_eq(current, client)
+                    .then(|| slot.contract(tool))
+                    .flatten()
+            })
+        };
+        let contract = match recheck(listed, args, cleared) {
+            Ok(contract) => contract,
+            Err(breach) => {
+                return self.failure(&not_sent(
+                    call,
+                    server,
+                    revival,
+                    Some("the MCP session expired and Ouro reconnected"),
+                    &breach,
+                ));
+            }
+        };
+        if let Some(why) = contract.below_family(call, args, ctx.trust) {
+            return self.failure(&why);
+        }
+        match client.call_tool_keyed(
+            &contract.name,
+            args.clone(),
+            ctx.action_key.as_deref(),
+            Some(cancel),
+            limit,
+        ) {
+            Ok(result) => self.outcome(
+                &result,
+                Some(format!(
+                    "[Ouro reconnected to the `{server}` MCP server after its session expired, confirmed the current tool list, and retried this call. {}]",
+                    revival.lost
+                )),
+            ),
+            Err(error) => self.failure(&format!(
+                "`{call}` did not run after the MCP session expired; its one checked retry failed: {error}"
             )),
         }
     }
