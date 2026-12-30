@@ -283,8 +283,9 @@ struct Capture {
     probe: Option<VecDeque<TelemetryEvent>>,
 }
 
-/// The daemon keeps recent event names for turn reports. Only warnings, errors and
-/// engine turn boundaries go to the database, separately from the usage counters.
+/// The daemon keeps recent event names for turn reports. Only warnings, errors,
+/// engine turn boundaries and how long turns took to get ready go to the database, separately from
+/// the usage counters.
 #[derive(Default)]
 pub struct LedgerSink {
     capture: Mutex<Capture>,

@@ -2092,6 +2092,8 @@ fn a_cut_off_turn_answers_with_what_it_saved() {
     wait_for_approval(&store, "asks");
     assert_eq!(run("asks", false).status, "awaiting_approval");
     assert!(model.1.lock().unwrap().is_empty(), "the model isn't asked");
+    let told = daemon.telemetry();
+    assert!(told.iter().all(|event| event.name != "turn_preparation"));
 
     // The turn that answers for one that failed starts from its own message.
     save(&store, "failed", &[asked("k"), call("note", json!({}))]);

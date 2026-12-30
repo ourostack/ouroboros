@@ -38,17 +38,19 @@ pub struct TelemetryEvent {
 
 #[derive(Clone, Copy)]
 pub enum PreparationPhase {
-    /// What the sense host does first: waiting for a model, checking the sender and gathering
-    /// what a side turn is told.
+    /// What the sense host does first: waiting for a model, checking the sender, reading
+    /// attachments and gathering what a side turn is told.
     Host,
     Refresh,
     Ready,
     State,
     Journal,
     ModelWait,
-    /// Claiming session ownership, adopting its executor, and acquiring its lock.
+    /// Waiting for whatever else has the session, and claiming it.
     SessionAdmission,
     History,
+    /// Waiting for word of what became of a text an earlier attempt sent.
+    EarlierSend,
     Evidence,
     Desk,
     Board,
@@ -61,7 +63,7 @@ pub enum PreparationPhase {
 }
 
 impl PreparationPhase {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Host,
         Self::Refresh,
         Self::Ready,
@@ -70,6 +72,7 @@ impl PreparationPhase {
         Self::ModelWait,
         Self::SessionAdmission,
         Self::History,
+        Self::EarlierSend,
         Self::Evidence,
         Self::Desk,
         Self::Board,
@@ -91,6 +94,7 @@ impl PreparationPhase {
             Self::ModelWait => "model_wait",
             Self::SessionAdmission => "session_admission",
             Self::History => "history",
+            Self::EarlierSend => "earlier_send",
             Self::Evidence => "evidence",
             Self::Desk => "desk",
             Self::Board => "board",
