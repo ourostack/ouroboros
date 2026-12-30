@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const { execSync } = require("child_process")
+const { execFileSync, execSync } = require("child_process")
 const path = require("path")
 const fs = require("fs")
 const semver = require("semver")
@@ -118,10 +118,6 @@ function formatOperationalContractMessages(operationalContracts) {
     : []
 }
 
-function shellQuote(value) {
-  return `'${value.replace(/'/g, "'\\''")}'`
-}
-
 function formatPathList(files) {
   const shown = files.slice(0, 8).join(", ")
   return files.length > 8 ? `${shown}, and ${files.length - 8} more` : shown
@@ -133,12 +129,12 @@ const DROP_BUMP_HINT =
 
 // What the branch started from: its merge base's version, intentional debt, changelog versions and change notes, and the
 // notes on the base ref's tip, whose names a new note must not take.
-function readBaseState(baseRef, execSyncImpl) {
-  const quiet = { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }
-  const mergeBase = execSyncImpl(`git merge-base ${shellQuote(baseRef)} HEAD`, quiet).trim()
+function readBaseState(baseRef, execFileSyncImpl) {
+  const git = (...args) => execFileSyncImpl("git", args, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] })
+  const mergeBase = git("merge-base", baseRef, "HEAD").trim()
   const show = (file) => {
     try {
-      return execSyncImpl(`git show ${shellQuote(`${mergeBase}:${file}`)}`, quiet)
+      return git("show", `${mergeBase}:${file}`)
     } catch {
       return null
     }
@@ -157,15 +153,15 @@ function readBaseState(baseRef, execSyncImpl) {
   const versions = changelog ? JSON.parse(changelog).versions : undefined
   const versionOf = (spec) => {
     try {
-      return JSON.parse(execSyncImpl(`git show ${shellQuote(spec)}`, quiet)).version
+      return JSON.parse(git("show", spec)).version
     } catch {
       return undefined
     }
   }
   // Every commit a rebase merge would replay that changes package.json's version, even one a later commit undoes.
-  const versionCommits = splitLines(execSyncImpl(
-    `git log -G ${shellQuote('^  "version": ')} --format=%H%x1f%s ${shellQuote(`${baseRef}..HEAD`)} -- package.json`, quiet,
-  )).flatMap((line) => {
+  const versionCommits = splitLines(
+    git("log", "-G", '^  "version": ', "--format=%H%x1f%s", `${baseRef}..HEAD`, "--", "package.json"),
+  ).flatMap((line) => {
     const [sha, subject] = line.split("\x1f")
     const to = versionOf(`${sha}:package.json`)
     const from = versionOf(`${sha}^1:package.json`)
@@ -177,8 +173,8 @@ function readBaseState(baseRef, execSyncImpl) {
     debt,
     version: packageJson ? JSON.parse(packageJson).version : undefined,
     changelogVersions: Array.isArray(versions) ? versions.map((entry) => entry?.version) : undefined,
-    notes: new Set(splitLines(execSyncImpl(`git ls-tree -r --name-only ${shellQuote(mergeBase)} -- changes/`, quiet))),
-    tipNotes: new Set(splitLines(execSyncImpl(`git ls-tree -r --name-only ${shellQuote(baseRef)} -- changes/`, quiet))),
+    notes: new Set(splitLines(git("ls-tree", "-r", "--name-only", mergeBase, "--", "changes/"))),
+    tipNotes: new Set(splitLines(git("ls-tree", "-r", "--name-only", baseRef, "--", "changes/"))),
     versionCommits,
   }
 }
@@ -343,16 +339,11 @@ function assessChangeNote(input) {
   }
 }
 
-function collectChangedFiles(baseRef, execSyncImpl) {
-  const committedFiles = splitLines(
-    execSyncImpl(`git diff --name-only --no-renames "${baseRef}...HEAD"`, { encoding: "utf-8" }),
-  )
-  const workingTreeFiles = splitLines(
-    execSyncImpl("git diff --name-only --no-renames HEAD", { encoding: "utf-8" }),
-  )
-  const untrackedFiles = splitLines(
-    execSyncImpl("git ls-files --others --exclude-standard", { encoding: "utf-8" }),
-  )
+function collectChangedFiles(baseRef, execFileSyncImpl) {
+  const git = (...args) => splitLines(execFileSyncImpl("git", args, { encoding: "utf-8" }))
+  const committedFiles = git("diff", "--name-only", "--no-renames", `${baseRef}...HEAD`)
+  const workingTreeFiles = git("diff", "--name-only", "--no-renames", "HEAD")
+  const untrackedFiles = git("ls-files", "--others", "--exclude-standard")
 
   return Array.from(new Set([...committedFiles, ...workingTreeFiles, ...untrackedFiles])).sort()
 }
@@ -557,6 +548,7 @@ function errorOutputText(value) {
 function runReleasePreflight(options = {}, deps = {}) {
   const baseRef = options.baseRef ?? "origin/main"
   const execSyncImpl = deps.execSyncImpl ?? execSync
+  const execFileSyncImpl = deps.execFileSyncImpl ?? execFileSync
   const readFileSyncImpl = deps.readFileSyncImpl ?? fs.readFileSync
   const packageJsonPath = deps.packageJsonPath ?? path.resolve(__dirname, "../package.json")
   const packageLockPath = deps.packageLockPath ?? path.resolve(__dirname, "../package-lock.json")
@@ -567,7 +559,7 @@ function runReleasePreflight(options = {}, deps = {}) {
   const changelogPath = deps.changelogPath ?? path.resolve(__dirname, "../changelog.json")
   const intentionalDebtPath = deps.intentionalDebtPath ?? path.resolve(__dirname, "../docs/intentional-debt.json")
 
-  const changedFiles = collectChangedFiles(baseRef, execSyncImpl)
+  const changedFiles = collectChangedFiles(baseRef, execFileSyncImpl)
   const releasableChanged = versionBumpRequired(changedFiles)
   const packageJson = readJson(packageJsonPath, readFileSyncImpl)
   const packageLock = readJson(packageLockPath, readFileSyncImpl)
@@ -589,7 +581,7 @@ function runReleasePreflight(options = {}, deps = {}) {
     ? "releasable changes: the release job on main publishes the next version when this lands"
     : "no releasable changes: landing this publishes no new version")
 
-  const baseState = readBaseState(baseRef, execSyncImpl)
+  const baseState = readBaseState(baseRef, execFileSyncImpl)
   const versionResult = assessReleaseVersionUnchanged({ baseVersion: baseState.version, headVersion: packageJson.version })
   if (!versionResult.ok) {
     errors.push(versionResult.message)
@@ -622,7 +614,7 @@ function runReleasePreflight(options = {}, deps = {}) {
     baseChangelogVersions: baseState.changelogVersions,
     changelog,
     readNote: (file) => readFileSyncImpl(path.join(packageRoot, file), "utf8"),
-    readBaseNote: (file) => execSyncImpl(`git show ${shellQuote(`${baseState.mergeBase}:${file}`)}`, { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }),
+    readBaseNote: (file) => execFileSyncImpl("git", ["show", `${baseState.mergeBase}:${file}`], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }),
   })
   if (!changeNoteResult.ok) {
     errors.push(changeNoteResult.message)
