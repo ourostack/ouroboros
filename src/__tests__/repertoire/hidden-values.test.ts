@@ -1,4 +1,4 @@
-import { exec, spawn } from "node:child_process"
+import { spawn } from "node:child_process"
 import { EventEmitter } from "node:events"
 import * as fs from "node:fs"
 import * as os from "node:os"
@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("child_process")>()
-  return { ...actual, exec: vi.fn(actual.exec), spawn: vi.fn(actual.spawn) }
+  return { ...actual, spawn: vi.fn(actual.spawn) }
 })
 
 import { getAgentRoot } from "../../heart/identity"
@@ -71,10 +71,16 @@ describe("the values a product hides", () => {
     JSON.stringify({ Authorization: "Basic Zml4dHVyZS11c2VyOm9sZHB3LW5ldy1zZWNyZXQ=", status: "connection refused" }),
   ].map((output) => output.replaceAll("/", "\\/"))
   const mockCommand = (stdout: string, stderr = "", error: Error | null = null) => {
-    vi.mocked(exec).mockImplementationOnce(((_command: string, _options: unknown, callback: (error: Error | null, stdout: string, stderr: string) => void) => {
-      queueMicrotask(() => callback(error, stdout, stderr))
-      return { stdin: { end: vi.fn() } }
-    }) as typeof exec)
+    vi.mocked(spawn).mockImplementationOnce((() => {
+      const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() })
+      queueMicrotask(() => {
+        child.stdout.emit("data", Buffer.from(stdout))
+        child.stderr.emit("data", Buffer.from(stderr))
+        if (error) child.emit("error", error)
+        child.emit("close", error ? 1 : 0, null)
+      })
+      return child
+    }) as never)
   }
 
   it.each(["fixture-reader", "another-reader", "reader with spaces"])("hide sign-in headers for %s without needing a saved value", (username) => {
@@ -123,7 +129,7 @@ describe("the values a product hides", () => {
     const auth = fabricatedHeader("command-reader")
     mockCommand(`connected\n> Authorization: ${auth}\napiKey: ${KEY}\nHTTP/1.1 200 OK\n`)
     expect(await shell(command)).toBe(`connected\n> Authorization: Basic ${authorizationHidden}\napiKey: ${HIDDEN}\nHTTP/1.1 200 OK\n`)
-    expect(exec).toHaveBeenLastCalledWith(command, expect.any(Object), expect.any(Function))
+    expect(spawn).toHaveBeenLastCalledWith("/bin/sh", expect.arrayContaining([command]), expect.any(Object))
     expect(valueHider(ctx).replacementIn(`Authorization: Basic ${authorizationHidden}`)).toBe(authorizationHidden)
   })
 
