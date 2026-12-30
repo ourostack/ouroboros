@@ -248,8 +248,8 @@ impl Ask {
                 .is_some_and(|d| d.state == State::Talking)
         {
             line = format!(
-                "Discussion result: a reply that answers the person's question or explains the proposal. \
-                 The proposal is not work to execute without a go. {line}"
+                "Discussion scope: answering questions and explaining the proposal are permitted without a go. \
+                 A go is needed to do the proposed work. {line}"
             );
         }
         json!({"state":state,"covers":covers,"decision":line})

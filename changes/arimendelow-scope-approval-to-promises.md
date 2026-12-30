@@ -13,3 +13,5 @@ Models see the quiet choice as `leave_without_reply`, not an ambiguous finish ac
 The shared discussion card names its result positively: a reply answering the question or explaining the proposal, not execution without a go. It does not assert that another reply is owed on an already-answered discussion or reopen earlier work. Existing state, evidence privacy and approval boundaries are unchanged.
 
 Synthetic phone comparisons now preserve an interrupted attempt's observed calls and phone effects before propagating its error or retrying. Model, turn and record errors remain distinct, and a timed-out snapshot is explicitly unconfirmed rather than treated as a completed call. Phone behavior and retry rules are unchanged.
+
+Discussion scope explicitly permits answering and explaining without granting permission to implement. The quiet choice leads with when no final reply is wanted rather than an instruction to choose silence, and no longer suggests a sender that might not be offered. Intentional quiet, actual reply routes and construction authority are unchanged.

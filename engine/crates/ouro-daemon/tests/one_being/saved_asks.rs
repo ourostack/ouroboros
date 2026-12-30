@@ -102,7 +102,8 @@ fn an_idea_being_talked_through_says_so_to_the_next_strand() {
     let board = c.next_turn();
     assert!(
         board.contains("still talking: proposal only; no go to start work")
-            && board.contains("Discussion result: a reply that answers the person's question")
+            && board.contains("Discussion scope: answering questions and explaining the proposal")
+            && board.contains("are permitted without a go")
             && board.contains("shorter queues"),
         "{board}"
     );
@@ -143,7 +144,7 @@ fn an_idea_being_talked_through_says_so_to_the_next_strand() {
 
 #[test]
 fn answering_a_discussion_is_not_permission_to_build_or_an_instruction_on_closed_history() {
-    let guidance = "Discussion result: a reply that answers the person's question";
+    let guidance = "Discussion scope: answering questions and explaining the proposal are permitted without a go";
     for (state, words, sourced) in [
         ("talking", IDEA, true),
         ("talking", "my inference about the shop", false),
@@ -233,7 +234,7 @@ fn a_discussion_result_does_not_reopen_prior_work_or_assert_another_reply_is_owe
         assert_eq!(lookup["decision"], detail["decision"]);
         let line = detail["decision"].as_str().unwrap();
         assert!(
-            line.starts_with("Discussion result: a reply that answers the person's question"),
+            line.starts_with("Discussion scope: answering questions and explaining the proposal"),
             "{history}: {line}"
         );
         assert!(
@@ -466,7 +467,7 @@ fn a_standing_yes_from_a_co_owner_keeps_its_own_source_and_the_original_return_c
     let limited = turn_context(&model.0.lock().unwrap()[0]);
     for board in [&family, &limited] {
         assert!(
-            board.contains("Discussion result: a reply that answers the person's question")
+            board.contains("Discussion scope: answering questions and explaining the proposal")
                 && board.contains("still talking: no current go for more work"),
             "{board}"
         );
