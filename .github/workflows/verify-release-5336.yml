@@ -19,12 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {suite: minimax, version: 0.1.0-alpha.3466}
-          - {suite: minimax, version: 0.1.0-alpha.3530}
-          - {suite: habits, version: 0.1.0-alpha.3486}
-          - {suite: habits, version: 0.1.0-alpha.3530}
-          - {suite: daemon, version: 0.1.0-alpha.3501}
-          - {suite: daemon, version: 0.1.0-alpha.3530}
+          - {suite: invalid, version: 0.1.0-alpha.3479}
+          - {suite: invalid, version: 0.1.0-alpha.3530}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6

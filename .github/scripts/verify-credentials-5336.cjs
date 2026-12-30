@@ -9,6 +9,21 @@ const version = JSON.parse(fs.readFileSync(path.join(pkg, "package.json"), "utf8
 identity.setAgentName("pip");
 
 async function main() {
+  if (mode === "invalid-runtime") {
+    const runtime = require(path.join(pkg, "dist/heart/runtime-credentials.js"));
+    for (const raw of ["SYNTHETIC_INVALID_RUNTIME_JSON", "!"]) {
+      for (const kind of ["portable", "machine"]) {
+        const item = kind === "portable" ? "runtime/config" : runtime.machineRuntimeConfigItemName("synthetic-5336");
+        await getCredentialStore("pip").store(item, { username: item, password: raw });
+        const result = kind === "portable"
+          ? await runtime.refreshRuntimeCredentialConfig("pip")
+          : await runtime.refreshMachineRuntimeCredentialConfig("pip", "synthetic-5336");
+        console.log(JSON.stringify({ version, mode, kind, rejected: !result.ok, error: result.error }));
+        if (result.ok) throw new Error("The runtime accepted a malformed configuration");
+      }
+    }
+    return;
+  }
   if (mode === "seed") {
     const record = providers.createProviderCredentialRecord({
       provider: "openai-codex",

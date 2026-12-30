@@ -252,6 +252,7 @@ for value in SYNTHETIC-NOT-JSON-4704 '!'; do
   if grep -Fq "$value" answer.txt; then echo "RECORD_TEXT_LEAKED=true"; else echo "RECORD_TEXT_LEAKED=false"; fi
   echo "invalid-provider exit $code"
 done
+node "${path.join(__dirname, "verify-credentials-5336.cjs")}" "$P" invalid-runtime
 docker rm -f vw >/dev/null
 `;
   fs.writeFileSync(path.join(work, "invalid.sh"), script);
