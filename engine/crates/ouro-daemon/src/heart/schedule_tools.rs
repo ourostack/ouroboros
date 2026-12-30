@@ -1075,6 +1075,9 @@ impl ScheduleTools {
             task.prompt = ouro_core::redact::hide_link_keys(&task.prompt);
             // A watch's holds its pattern.
             task.schedule = ouro_core::redact::hide_link_keys(&task.schedule);
+            for lines in unsent.values_mut() {
+                *lines = ouro_core::redact::hide_link_keys_in(lines);
+            }
         }
         let mut payload = json!({
             "cancelled": true,
@@ -1094,10 +1097,8 @@ impl ScheduleTools {
                 payload["machine"] = json!(on.name);
             }
         }
-        if payload["task"]
-            .to_string()
-            .contains(ouro_core::redact::LINK_KEY)
-        {
+        let hidden = |shown: &Value| shown.to_string().contains(ouro_core::redact::LINK_KEY);
+        if hidden(&payload["task"]) || unsent.values().any(hidden) {
             payload["hidden"] = json!(WHOLE_TASK);
         }
         for (key, lines) in unsent {
