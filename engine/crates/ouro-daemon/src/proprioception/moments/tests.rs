@@ -585,6 +585,21 @@ fn a_side_turn_and_its_chat_save_the_original_message_once() {
     assert_eq!(kept["place"], "imessage:book");
     assert_eq!(kept["received_ms"], NOON);
     assert_eq!(pip.call("book", input.clone()).unwrap(), receipt);
+    pip.store
+        .refuse_turn(
+            &back,
+            "safety",
+            None,
+            &[],
+            &Default::default(),
+            NOON + 31_000,
+        )
+        .unwrap();
+    assert_eq!(pip.call("book", input.clone()).unwrap(), receipt);
+    pip.store
+        .refuse_turn(key, "safety", None, &[], &Default::default(), NOON + 32_000)
+        .unwrap();
+    assert!(pip.call("book", input.clone()).is_err());
     let mut copy = input;
     copy["message"] = json!(back);
     assert!(pip.call("book", copy).is_err());
@@ -634,6 +649,10 @@ fn late_file_notices_share_the_message_id_but_are_not_the_caption() {
             )
             .unwrap();
         assert!(ask(&journal).is_err());
+        assert_eq!(pip.read(&ask("photo").unwrap()["saved"])["said"], caption);
+        pip.store
+            .refuse_turn(&journal, "safety", None, &[], &Default::default(), NOON)
+            .unwrap();
     }
     let receipt = ask("photo").unwrap();
     assert_eq!(pip.read(&receipt["saved"])["said"], caption);

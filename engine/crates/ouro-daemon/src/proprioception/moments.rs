@@ -123,30 +123,27 @@ fn source(root: &Path, store: &ArcStore, session: &str, message: &str) -> Result
     let found = store
         .moments_named(message, Some(session))
         .map_err(|e| e.to_string())?;
-    // The timeline includes placeholders for refused messages and attachments.
-    // Only the actual inbound text can be someone's words.
-    let sql = "SELECT payload FROM inbound_journal
-               WHERE idempotency_key = ?1 AND json_type(payload, '$.params') = 'object'
+    // A handback and late media share the original id. Skip those rows even if
+    // refused. A refused original must instead fail the lookup without reading its words.
+    let sql = "SELECT CASE WHEN EXISTS (
+                   SELECT 1 FROM control_flags WHERE name = 'turn-refused:' || ?1 AND value = 1
+               ) THEN 'null' ELSE json_extract(payload, '$.params') END
+               FROM inbound_journal WHERE idempotency_key = ?1
+               AND json_extract(payload, '$.side_turn') IS NULL
+               AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NOT 1
+               AND NOT (transport = 'imessage' AND json_extract(payload, '$.params.idempotency_key') GLOB 'late-file:*')
+               AND json_type(payload, '$.params') = 'object'
                AND transport = json_extract(payload, '$.params.transport')
-               AND json_type(payload, '$.params.transport_meta.relay') IS NULL
-               AND NOT EXISTS (SELECT 1 FROM control_flags WHERE name = 'turn-refused:' || ?1 AND value = 1)";
+               AND json_type(payload, '$.params.transport_meta.relay') IS NULL";
     let mut original = None;
     for event in found.into_iter().filter(|m| m.kind == MomentKind::Received) {
-        let mut row = store
+        let Some(raw) = store
             .find_payload(sql, &[&event.key])
             .map_err(|e| e.to_string())?
-            .ok_or(missing)?;
-        // A side turn's handback and late media reuse the original message id.
-        // Only the original journal key may identify a lesson.
-        if !row["side_turn"].is_null() {
+        else {
             continue;
-        }
-        let p: InboundParams = serde_json::from_value(row["params"].take()).map_err(|_| missing)?;
-        if p.transport_meta["late_transcript"] == true
-            || (p.transport == "imessage" && p.idempotency_key.starts_with("late-file:"))
-        {
-            continue;
-        }
+        };
+        let p: InboundParams = serde_json::from_value(raw).map_err(|_| missing)?;
         if original.replace((event, p)).is_some() {
             return Err(missing.into());
         }
