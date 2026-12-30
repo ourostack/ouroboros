@@ -18,8 +18,8 @@ jobs:
         include:
           - {suite: credentials, version: 0.1.0-alpha.3466}
           - {suite: credentials, version: 0.1.0-alpha.3530}
-          - {suite: vault, version: 0.1.0-alpha.3495}
-          - {suite: vault, version: 0.1.0-alpha.3530}
+          - {suite: guide, version: 0.1.0-alpha.3474}
+          - {suite: guide, version: 0.1.0-alpha.3530}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6

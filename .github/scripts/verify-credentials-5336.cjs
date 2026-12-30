@@ -21,9 +21,9 @@ async function main() {
       config: {},
       provenance: { source: "manual" },
     });
-    await getCredentialStore("pip").store("providers/openai-codex", {
-      username: "openai-codex", password: JSON.stringify(record),
-    });
+    const password = JSON.stringify({ schemaVersion: 1, kind: "provider-credential", ...record });
+    providers.parseProviderCredentialRecord(password, "openai-codex");
+    await getCredentialStore("pip").store("providers/openai-codex", { username: "openai-codex", password });
     console.log(JSON.stringify({ version, mode, stored: true }));
     return;
   }

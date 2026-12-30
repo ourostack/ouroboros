@@ -10,20 +10,24 @@ identity.setAgentName("pip");
 
 async function seed(variant) {
   const { getCredentialStore } = require(path.join(pkg, "dist/repertoire/credential-access.js"));
-  const { createProviderCredentialRecord } = require(path.join(pkg, "dist/heart/provider-credentials.js"));
+  const { createProviderCredentialRecord, parseProviderCredentialRecord } = require(path.join(pkg, "dist/heart/provider-credentials.js"));
   const candidates = [
     { provider: "anthropic", credentials: variant === "sign-in" ? { setupToken: "sk-ant-oat01-" + "a".repeat(90) } : { apiKey: "SYNTHETIC_ANTHROPIC_KEY" }, config: variant === "proxy" ? { baseUrl: "https://proxy.example.invalid" } : {} },
     { provider: "minimax", credentials: { apiKey: "SYNTHETIC_MINIMAX_KEY" }, config: {} },
-    { provider: "openai-codex", credentials: { apiKey: "SYNTHETIC_OPENAI_KEY", oauthAccessToken: "SYNTHETIC_SIGN_IN", refreshToken: "SYNTHETIC_REFRESH", expiresAt: "2030-01-01T00:00:00.000Z" }, config: {} },
+    { provider: "openai-codex", credentials: { apiKey: "SYNTHETIC_OPENAI_KEY", oauthAccessToken: "SYNTHETIC_SIGN_IN", refreshToken: "SYNTHETIC_REFRESH", expiresAt: 1893456000000 }, config: {} },
     { provider: "github-copilot", credentials: { githubToken: "SYNTHETIC_COPILOT_TOKEN", baseUrl: "https://copilot.example.invalid" }, config: { baseUrl: "https://copilot.example.invalid" } },
     { provider: "azure", credentials: { apiKey: "SYNTHETIC_AZURE_KEY" }, config: { endpoint: "https://azure.example.invalid", deployment: "synthetic" } },
   ];
   for (const candidate of candidates) {
     const record = createProviderCredentialRecord({ ...candidate, provenance: { source: "manual" } });
-    await getCredentialStore("pip").store("providers/" + candidate.provider, {
-      username: candidate.provider, password: JSON.stringify(record),
-    });
+    const password = JSON.stringify({ schemaVersion: 1, kind: "provider-credential", ...record });
+    parseProviderCredentialRecord(password, candidate.provider);
+    await getCredentialStore("pip").store("providers/" + candidate.provider, { username: candidate.provider, password });
   }
+  const { discoverInstalledAgentCredentials } = require(path.join(pkg, "dist/heart/daemon/provider-discovery.js"));
+  const discovered = await discoverInstalledAgentCredentials(["pip"]);
+  console.log(JSON.stringify({ discoveredProviders: discovered.map((candidate) => candidate.provider) }));
+  if (discovered.length !== candidates.length) throw new Error("The guide cannot see all five saved fixture credentials");
 }
 
 async function menu(forV2) {
@@ -34,7 +38,7 @@ async function menu(forV2) {
     return original(input, init);
   };
   const { defaultRunSerpentGuide } = require(path.join(pkg, "dist/heart/daemon/cli-defaults.js"));
-  const result = await defaultRunSerpentGuide(forV2);
+  const result = await defaultRunSerpentGuide(forV2 ? { keep: async () => { throw new Error("This menu-only comparison must not adopt an agent"); } } : undefined);
   console.log(JSON.stringify({ version, forV2, cancelled: result === null }));
 }
 
