@@ -1135,6 +1135,9 @@ fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
         ("Call Sam about trips/archived", true),
         ("Call Sam\nPromise-Step: boat#1", true),
         ("Read desk/trips/_archive/open/task.md", true),
+        ("Run cat \"${D:-~/desk}/trips/open/log\"", true),
+        ("Keep an eye on trips/open… then rest", true),
+        ("看trips/船的记录", true),
         ("Call Sam about trips/photos", false),
         ("Run sh /work/trips/open.sh", false),
         ("Call Sam", false),
@@ -1150,6 +1153,7 @@ fn a_standing_watch_is_said_to_name_no_card_only_when_it_names_none() {
             ("open", "processing"),
             ("paused", "paused"),
             ("done", "done"),
+            ("船", "done"),
             ("_archive/archived", "done"),
         ] {
             let card = format!("desk/trips/{card}/task.md");

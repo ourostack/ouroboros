@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 /// The agent's desks, read once for all the texts of a turn or a note.
 pub(crate) struct CardDesks {
     roots: Vec<PathBuf>,
-    /// What can come before `track/slug` in a path to a card.
-    folders: Vec<String>,
 }
 
 /// A text, in the form its cards are looked for in.
@@ -19,19 +17,9 @@ pub(crate) struct CardWords<'a> {
 
 impl CardDesks {
     pub(crate) fn read(bundle_root: &Path) -> Self {
-        let mut roots = Vec::new();
-        let mut folders = [".", "..", "_archive", "desk"].map(String::from).to_vec();
-        for (name, root) in ouro_mind::bundle::desk_roots(bundle_root) {
-            let folder = root.file_name().map(|f| f.to_string_lossy().into_owned());
-            folders.extend(
-                [name, folder]
-                    .into_iter()
-                    .flatten()
-                    .map(|f| f.to_lowercase()),
-            );
-            roots.push(root);
-        }
-        Self { roots, folders }
+        let roots = ouro_mind::bundle::desk_roots(bundle_root);
+        let roots = roots.into_iter().map(|(_, root)| root).collect();
+        Self { roots }
     }
 
     pub(crate) fn words(&self, text: &str) -> CardWords<'_> {
@@ -45,33 +33,16 @@ impl CardDesks {
 }
 
 impl CardWords<'_> {
-    /// Whether the text names the card `id`, not a longer name or another folder's file.
+    /// Whether the text names the card `id`, not a longer name or a file such as `boat.sh`.
     pub(crate) fn name(&self, id: &str) -> bool {
         let id = id.to_lowercase();
-        let (Some(first), Some(last)) = (id.chars().next(), id.chars().next_back()) else {
-            return false;
-        };
         self.text.match_indices(&id).any(|(at, _)| {
             let (before, after) = (&self.text[..at], &self.text[at + id.len()..]);
-            let starts = match before.strip_suffix('/') {
-                Some(path) => self.on_a_desk(path),
-                None => !before.ends_with(|c| joins(first, c)),
-            };
-            let longer = after
+            let file = after
                 .strip_prefix('.')
                 .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric()));
-            starts && !longer && !after.starts_with(|c| joins(last, c))
+            !file && !before.ends_with(joins) && !after.starts_with(joins)
         })
-    }
-
-    /// Whether the folder `path` ends in can be a desk. A shell variable may hold one.
-    fn on_a_desk(&self, path: &str) -> bool {
-        let path = path.trim_end_matches(['"', '\'']);
-        let folder = path
-            .rsplit(|c: char| c.is_whitespace() || "/\"'`()[]<>=,;:".contains(c))
-            .next()
-            .unwrap_or_default();
-        folder.contains(['$', '%']) || self.desks.folders.iter().any(|f| f == folder)
     }
 
     /// The cards that exist and that the text names, whatever their state and archived or not.
@@ -103,11 +74,15 @@ impl CardWords<'_> {
     }
 }
 
-/// Whether `c`, beside a name's outermost character `edge`, makes it a longer name. Chinese,
-/// Japanese, Korean and Thai put no space around one. A cut text ends in `…`.
-fn joins(edge: char, c: char) -> bool {
-    const UNSPACED: char = '\u{e00}';
-    matches!(c, '-' | '_' | '…') || (c.is_alphanumeric() && (c < UNSPACED || edge >= UNSPACED))
+/// Whether `c`, beside a name, makes it a longer one. Text in Thai, Lao, Burmese, Khmer, Chinese,
+/// Japanese or Korean can touch a name with no space between.
+fn joins(c: char) -> bool {
+    let touches = matches!(
+        c,
+        '\u{e00}'..='\u{eff}' | '\u{1000}'..='\u{109f}' | '\u{1780}'..='\u{17ff}' | '\u{2e80}'..
+    );
+    let accent = ('\u{300}'..='\u{36f}').contains(&c);
+    "-_".contains(c) || accent || (c.is_alphanumeric() && !touches)
 }
 
 fn folders(dir: &Path) -> Vec<String> {
@@ -128,7 +103,7 @@ mod tests {
     fn text_names_each_card_that_exists_however_it_is_spelled_and_nothing_else() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let config = json!({"desks": {"team": root.join("shared")}});
+        let config = json!({"desks": {"team": root.join("Team Notes")}});
         fs::write(root.join("agent.json"), config.to_string()).unwrap();
         for card in [
             "desk/trips/boat",
@@ -136,10 +111,13 @@ mod tests {
             "desk/trips/v2",
             "desk/trips/v2.1",
             "desk/trips/café",
+            "desk/trips/bi",
+            "desk/trips/biển",
+            "desk/trips/船",
             "desk/trips/_archive/ferry",
             "desk/_archive/old/train",
             "desk/_archive/old/_archive/tram",
-            "shared/home/garden",
+            "Team Notes/home/garden",
         ] {
             fs::create_dir_all(root.join(card)).unwrap();
             fs::write(root.join(card).join("task.md"), "").unwrap();
@@ -152,7 +130,25 @@ mod tests {
             (r"type C:\me\desk\trips\boat\task.md", &["trips/boat"]),
             ("cat \"$DESK\"/trips/boat/task.md", &["trips/boat"]),
             ("cat ${DESK}/trips/boat/log.md", &["trips/boat"]),
+            (
+                "cat \"${DESK:-$HOME/desk}/trips/boat/log.md\"",
+                &["trips/boat"],
+            ),
+            (
+                r#"bash -c "cat \"$DESK\"/trips/boat/log.md""#,
+                &["trips/boat"],
+            ),
+            ("cat $DESK//trips/boat/log.md", &["trips/boat"]),
+            (
+                "https://github.com/me/desk/blob/main/trips/boat/task.md",
+                &["trips/boat"],
+            ),
+            ("Watch …trips/boat… then tell Sam", &["trips/boat"]),
+            ("trips/boat...", &["trips/boat"]),
             ("读trips/boat的记录", &["trips/boat"]),
+            ("看trips/船的记录", &["trips/船"]),
+            ("trips/biển", &["trips/biển"]),
+            ("trips/bi", &["trips/bi"]),
             ("Trips/Boat", &["trips/boat"]),
             ("`trips/boat-hire`", &["trips/boat-hire"]),
             ("(trips/v2.1)", &["trips/v2.1"]),
@@ -163,13 +159,14 @@ mod tests {
             ("cat desk/trips/_archive/boat/task.md", &["trips/boat"]),
             ("old/train and old/tram", &["old/train", "old/tram"]),
             ("team/home/garden", &["home/garden"]),
-            ("~/shared/home/garden/task.md", &["home/garden"]),
+            (
+                "cat '/Users/me/Team Notes/home/garden/task.md'",
+                &["home/garden"],
+            ),
             ("home/garden or trips/boat", &["home/garden", "trips/boat"]),
             ("trips/photos, trips/boats, daytrips/boat", &[]),
             ("sh /work/trips/boat.sh; cat docs/trips/boat.md", &[]),
-            ("cd /work/trips/boat", &[]),
             ("cat trips/boat.md", &[]),
-            ("Look at trips/caf…", &[]),
             ("ls src/main.rs /tmp", &[]),
             ("Call Sam about the boat", &[]),
         ] {

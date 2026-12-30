@@ -2329,6 +2329,19 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
         ("Follow trips/boat", "Call Sam", "wait", true),
         ("Watch", "Call Sam about trips/boat", "wait", true),
         ("Watch", "Call Sam", "cat desk/trips/boat/log", true),
+        (
+            "Watch",
+            "Call Sam",
+            "cat \"${D:-~/desk}/trips/boat/log\"",
+            true,
+        ),
+        (
+            "Watch",
+            "Keep an eye on trips/boat… then rest",
+            "wait",
+            true,
+        ),
+        ("Watch", "看trips/boat的记录", "wait", true),
         ("Watch", "Call Sam", "sh /work/trips/boat.sh", false),
     ] {
         let restart = json!({"input":{"title":title, "prompt":prompt, "command":command}});
@@ -2338,7 +2351,10 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     }
     let old = |what: &str| covered(json!({"what":what, "cards":[], "standing":true}));
     assert!(old("Call Sam about trips/boat"));
+    assert!(old("Call Sam about trips/boat, then …"));
     assert!(!old("Call Sam about trips/boat…"));
+    let cut = format!("Call Sam about trips/boat{}", ouro_mind::now::CUT);
+    assert!(!old(&cut));
     std::fs::remove_dir_all(&dir).unwrap();
 
     note["watching"] = json!([{"what":"Promise-Step: proof#2", "cards":[], "standing":true}]);

@@ -1008,7 +1008,10 @@ impl Watched {
     pub(crate) fn words(&self) -> String {
         let input = &self.restart["input"];
         if input.is_null() {
-            return self.what.clone();
+            // Where it was cut short, what comes just before may be part of a longer name.
+            let cut = self.what.strip_suffix(ouro_mind::now::CUT);
+            let cut = cut.or_else(|| self.what.strip_suffix('…'));
+            return cut.map_or_else(|| self.what.clone(), |start| format!("{start}-"));
         }
         ["title", "prompt", "command"]
             .map(|field| input[field].as_str().unwrap_or_default())
