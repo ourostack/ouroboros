@@ -1,0 +1,42 @@
+name: probe-5188
+on:
+  push:
+    branches: ['probe/5188-**']
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: ${{ matrix.os }} ${{ matrix.fix }} the fix
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        fix: [with]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: engine
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 20
+      - name: Take the fix out
+        if: matrix.fix == 'without'
+        run: git checkout b320a7e068f55a48e571d6fdd92ac0956480e69a -- crates/ouro-hands/src/jobs.rs crates/ouro-hands/src/shell.rs crates/ouro-daemon/src/lib.rs crates/ouro-daemon/src/heart/monitors.rs crates/ouro-arc/src/jobs.rs
+      - name: Daemon tests
+        run: |
+          times=8
+          if [ "${{ matrix.fix }}" = without ]; then times=1; fi
+          for i in $(seq $times); do
+            cargo test -p ouro-daemon --test ouro-daemon -- monitors::a_watch_that_lost monitors::a_shell_lost monitors::a_new_job_neither monitors::a_watch_whose_command_finished monitors::a_standing_watch monitors::a_pause || exit 1
+          done
+      - name: Job and process tests, over and over
+        if: matrix.fix == 'with'
+        run: |
+          for i in 1 2 3 4 5; do
+            cargo test -p ouro-hands --lib jobs || exit 1
+            cargo test -p ouro-sandbox --lib procinfo || exit 1
+          done
