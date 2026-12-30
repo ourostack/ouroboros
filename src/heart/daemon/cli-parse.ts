@@ -473,7 +473,7 @@ export function usage(): string {
     "  ouro friction add --component <what> --severity <level> [--evidence <text>] [--suggested-fix <text>] [--fingerprint <id>] [--agent <name>] <what got in the way>",
     "  ouro db compact [--agent <name>] [--retain-days <n>] [--max-rows <n>] [--dry-run] [--apply-history <token>] [--json]",
     "  ouro migrate-arc [--agent <name>] [--export [--prune-stale]] [--json]",
-    "  ouro connect-messages [--json]",
+    "  ouro connect-messages [--for <login> | --from <login>] [--json]",
     ...mailboxUsageLines().map((line) => `  ${line}`),
     "  ouro mailbox handle set <person> <handle> [--agent <name>]",
     "  ouro mcp list",

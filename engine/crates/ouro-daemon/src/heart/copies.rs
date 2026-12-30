@@ -245,9 +245,9 @@ impl Here {
         if host.is_some_and(crate::hands::tools::finds_people) {
             answers.push(For::Whereabouts.tool().into());
         }
-        let messages_home = daemon.messages_home.clone();
-        let messages_home = messages_home.filter(|home| messages::is_set_up(home));
-        if messages_home.is_some() {
+        let home = daemon.messages_home.as_ref();
+        let messages_home = home.filter(|home| messages::is_set_up(home)).cloned();
+        if home.is_some_and(|home| messages::can_ask_here(home)) {
             answers.push(For::ReadChat.tool().into());
         }
         Self {

@@ -237,7 +237,8 @@ impl World {
 
     /// The home folder of the person whose Messages `machine` may have.
     fn home(&self, machine: &str) -> PathBuf {
-        self.dir.path().join(format!("{machine}-h"))
+        // Short, as macOS takes a socket's path only up to 103 bytes.
+        self.dir.path().join(&machine[..1]).join("agent")
     }
 
     fn bundle(&self, machine: &str) {
@@ -7093,6 +7094,148 @@ mod only_one_has {
         assert!(
             why.starts_with("mini can't be asked: it was last heard"),
             "{why}"
+        );
+    }
+
+    /// Answers `imsg`'s reads in the home folder `home` with what `has` holds by then.
+    fn imsg_in(home: &Path, has: &Arc<Mutex<Value>>) {
+        let folder = home.join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&folder).unwrap();
+        let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+        let has = Arc::clone(has);
+        std::thread::spawn(move || {
+            for mut stream in imsg.incoming().flatten() {
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let answer = json!({"result": *has.lock().unwrap()});
+                let _ = writeln!(stream, "{answer}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_person_with_a_login_here_is_read_here_first_and_on_the_other_mac_for_the_rest() {
+        use ouro_daemon::hands::messages::door;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let w = World::new();
+        let chat = |id: u64, name: &str, at: &str| json!({"id": id, "display_name": name, "participants": ["+15550142", "lee@example.com"], "last_message_at": at});
+        let message =
+            |at: &str, says: &str| json!({"created_at": at, "sender": "+15550142", "text": says});
+        let far = Arc::new(Mutex::new(json!({
+            "chats": [chat(7, "Ski trip", "2026-12-20T09:00:00Z")],
+            "messages": [message("2026-12-20T09:00:00Z", "older words")],
+        })));
+        imsg_in(&w.home("mini"), &far);
+
+        // On studio the person has a login of their own, which lets the agent's in.
+        let agent = w.home("studio");
+        std::fs::create_dir_all(&agent).unwrap();
+        let person = agent.with_file_name("pat");
+        let near = Arc::new(Mutex::new(json!({
+            "chats": [chat(2, "Ski trip", "2026-12-22T09:00:00Z")],
+            "messages": [message("2026-12-22T09:00:00Z", "newer words")],
+        })));
+        imsg_in(&person, &near);
+        let me = agent.metadata().unwrap().uid();
+        let theirs = agent
+            .with_file_name("Shared")
+            .join(format!("ouro-messages-{me}-for-{me}"));
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // And the agent said yes to reading from that login.
+        let id = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        let login = String::from_utf8(id.stdout).unwrap();
+        let reads = agent.join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&reads).unwrap();
+        std::fs::write(reads.join("reads-from"), format!("{me} {login}")).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(theirs.join("sock")).unwrap();
+        std::thread::spawn(move || {
+            let id = |_: &str, _: &[&str]| Ok(me.to_string());
+            let named = door::Named {
+                login: "agent".into(),
+                uid: me,
+            };
+            for stream in listener.incoming().flatten() {
+                let _ = door::serve(&id, &person, &named, &stream);
+            }
+        });
+
+        let (mini, studio) = (w.start("mini"), w.start("studio"));
+        let up = [&mini, &studio];
+        w.pass(MINUTE, &up);
+        let read = |input: Value| {
+            let said = until_sent(&w, &up, asks(&studio, "read_chat", input));
+            said.map(|said| said.as_str().unwrap().to_string())
+        };
+
+        // The near one has all that was asked for.
+        let here = read(json!({"chat": "ski trip", "limit": 1})).unwrap();
+        assert!(
+            here.starts_with("Messages of the login `") && here.contains("` on studio."),
+            "{here}"
+        );
+        assert!(here.contains("newer words") && !here.contains("older words"));
+
+        // It starts later than what was asked for, so the other Mac gives what came before.
+        let both = read(json!({"chat": "ski trip"})).unwrap();
+        let at = |part: &str| both.find(part).unwrap_or_else(|| panic!("{part}: {both}"));
+        assert!(at("Read on mini") < at("older words") && at("older words") < at("newer words"));
+        assert!(
+            at("` on mini.") < at("The newer part:") && at("The newer part:") < at("` on studio.")
+        );
+        assert!(both.contains("goes back only to 2026-12-22T09:00:00Z"));
+
+        // A chat with someone else in it is never joined to this one.
+        far.lock().unwrap()["chats"][0]["participants"] =
+            json!(["+15550142", "lee@example.com", "+15550143"]);
+        let one = read(json!({"chat": "ski trip"})).unwrap();
+        assert!(
+            one.starts_with("This may not be all") && one.contains("mini: it isn't sure"),
+            "{one}"
+        );
+        assert!(!one.contains("older words"), "{one}");
+
+        // Nor is one with the same people that is called something else.
+        far.lock().unwrap()["chats"] = json!([chat(7, "Ski trip 2019", "2026-12-20T09:00:00Z")]);
+        let one = read(json!({"chat": "ski trip"})).unwrap();
+        assert!(one.contains("mini: it isn't sure"), "{one}");
+        assert!(!one.contains("older words"), "{one}");
+
+        // The near one doesn't have the chat, so the other Mac is read. Its numbers need its name.
+        far.lock().unwrap()["chats"] = json!([chat(7, "Book club", "2026-12-20T09:00:00Z")]);
+        let there = read(json!({"chat": "book club"})).unwrap();
+        assert!(there.starts_with("Read on mini"), "{there}");
+        assert!(there.contains("give `from` \"mini\""), "{there}");
+        let by_number = read(json!({"chat": 7, "from": "mini"})).unwrap();
+        assert!(by_number.starts_with("Read on mini"), "{by_number}");
+        let not_here = read(json!({"chat": 7})).unwrap_err();
+        assert!(!not_here.contains("mini"), "{not_here}");
+        assert!(
+            read(json!({"from": "attic"}))
+                .unwrap_err()
+                .contains("no place to read is called")
+        );
+
+        // Nobody has it: each says why.
+        let neither = read(json!({"chat": "chess"})).unwrap_err();
+        assert!(
+            neither.contains("mini said: no chat on this Mac"),
+            "{neither}"
+        );
+        assert!(neither.contains("Here, no chat in `"), "{neither}");
+
+        // The person's login is closed: the socket's file is still there, and nobody answers.
+        std::fs::remove_file(theirs.join("sock")).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(theirs.join("sock")).unwrap());
+        let there = read(json!({"chat": "book club"})).unwrap();
+        assert!(there.starts_with("Read on mini"), "{there}");
+        let neither = read(json!({"chat": "chess"})).unwrap_err();
+        assert!(
+            neither.contains("mini said: ") && neither.contains("login on this Mac isn't open"),
+            "{neither}"
         );
     }
 }
