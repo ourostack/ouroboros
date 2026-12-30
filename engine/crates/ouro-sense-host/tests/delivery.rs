@@ -1256,6 +1256,70 @@ fn a_late_word_that_nothing_was_sent_is_kept_and_lets_the_words_go_again() {
 }
 
 #[test]
+fn a_threaded_send_waits_out_a_failed_lookup_but_no_other_refusal() {
+    struct Stalled {
+        failures: Mutex<usize>,
+        marked: bool,
+        asked: Mutex<Vec<(String, Option<String>)>>,
+    }
+    impl SenseHandler for Stalled {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            (self.asked.lock().unwrap()).push((p.idempotency_key, p.in_reply_to));
+            let mut left = self.failures.lock().unwrap();
+            if *left == 0 {
+                return Ok(DeliveryReceipt {
+                    external_message_id: "landed".into(),
+                    delivered_at: 1,
+                    other_message_ids: vec![],
+                });
+            }
+            *left -= 1;
+            let mut error = RpcError::new(code::RETRYABLE, "Nothing was sent. No lookup");
+            error.data = Some(
+                serde_json::json!({"nothing_sent": true, "target_not_looked_up": self.marked}),
+            );
+            Err(error)
+        }
+    }
+    let key = "tool:send_message:trip:1:d";
+    // How many sends fail, whether only the lookup did, how often it is asked, whether it lands.
+    for (failures, marked, asked, lands) in [
+        (2, true, 3, true),
+        (9, true, 4, false),
+        (1, false, 1, false),
+    ] {
+        let rig = rig_with(FnRunner::new(|_, _| TurnReply::Silent), |c| {
+            imessage(c);
+            c.outbound_retry_ms = vec![0, 0, 0];
+        });
+        let phone = Arc::new(Stalled {
+            failures: Mutex::new(failures),
+            marked,
+            asked: Mutex::default(),
+        });
+        let client = connect_as(&rig, "imessage", phone.clone());
+        let sent = rig.host.send_proactive_with_receipt(
+            "imessage",
+            "room",
+            Some("question"),
+            ANSWER,
+            &[],
+            key,
+        );
+        assert_eq!(sent.is_ok(), lands, "{sent:?}");
+        if let Err(why) = sent {
+            assert!(why.contains("Nothing was sent"), "{why}");
+        }
+        assert_eq!(
+            *phone.asked.lock().unwrap(),
+            vec![(key.to_string(), Some("question".to_string())); asked]
+        );
+        client.shutdown();
+        rig.host.shutdown();
+    }
+}
+
+#[test]
 fn a_definitive_imessage_recovery_refusal_releases_the_words_but_not_the_key() {
     use ouro_core::{Clock, ManualClock};
     use std::sync::atomic::AtomicUsize;

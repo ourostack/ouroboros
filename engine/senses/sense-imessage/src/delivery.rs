@@ -462,8 +462,8 @@ impl Delivery<'_> {
         tx.commit().map_err(storage)
     }
 
-    /// The host asks again with a recovery request, which sends only what the book knows. A real
-    /// plan is saved before the first post, so this record proves there was none.
+    /// After a restart the host asks with a recovery request, which sends only what the book
+    /// knows. A real plan is saved before the first post, so this record proves there was none.
     fn save_not_started(&self) -> Result<(), RpcError> {
         self.db
             .execute(

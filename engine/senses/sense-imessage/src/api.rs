@@ -150,7 +150,7 @@ pub(crate) fn target_not_looked_up(why: &str) -> RpcError {
         message: format!(
             "Nothing was sent. BlueBubbles could not look up the message this is for: {why}. The message ID may be right; try again in a moment."
         ),
-        data: Some(json!({"nothing_sent": true})),
+        data: Some(json!({"nothing_sent": true, "target_not_looked_up": true})),
     }
 }
 
