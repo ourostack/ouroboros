@@ -1,0 +1,1 @@
+Regression coverage checks that a request keeps its own saved words and refusal through two approvals when other messages are answered in the same chat, and that another chat's `peek_session` hides only the refused request.
