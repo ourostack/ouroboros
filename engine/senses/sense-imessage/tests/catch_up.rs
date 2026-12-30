@@ -768,7 +768,7 @@ fn serve(
     server: tiny_http::Server,
     refuse_list: bool,
     calls: Arc<Mutex<Vec<String>>>,
-) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<tiny_http::Server>) {
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = Arc::clone(&stop);
     let thread = std::thread::spawn(move || {
@@ -788,12 +788,13 @@ fn serve(
                 let _ = req.respond(reply);
             }
         }
+        server
     });
     (stop, thread)
 }
 
-/// The next heartbeat that says `status`.
-fn health(host: &MockHost, status: &str) -> Value {
+/// The next heartbeat with `status` whose detail contains `says`.
+fn health(host: &MockHost, status: &str, says: &str) -> Value {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -802,6 +803,7 @@ fn health(host: &MockHost, status: &str) -> Value {
             .expect("health heartbeat");
         if let Frame::Notification { params, .. } = frame
             && params["status"] == status
+            && params["detail"].as_str().unwrap_or("").contains(says)
         {
             return params;
         }
@@ -823,6 +825,8 @@ fn running(addr: std::net::SocketAddr, dir: &std::path::Path) -> (MockHost, IMes
         dir.to_path_buf(),
     );
     cfg.catch_up_every = Duration::from_millis(50);
+    // Shorter than `health` waits, so a request nobody answers can't outlast it.
+    cfg.request_timeout = Duration::from_secs(1);
     let sense = IMessageSense::start(cfg, "tok", Arc::new(connector), Arc::new(NullSink)).unwrap();
     assert!(sense.client().wait_connected(Duration::from_secs(5)));
     (host, sense)
@@ -845,19 +849,25 @@ fn sense_reports_bluebubbles_down_and_recovers_when_it_returns() {
     }
 
     stop.store(true, Ordering::SeqCst);
-    thread.join().unwrap();
-    let down = health(&host, "error");
+    let server = thread.join().unwrap();
+    // A server can stop with a request it took and never answers.
+    let unanswered = server
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .expect("a catch-up request");
+    drop(server);
+    let down = health(&host, "error", "BlueBubbles cannot be reached");
     let detail = down["detail"].as_str().unwrap();
-    assert!(detail.contains("BlueBubbles cannot be reached"), "{detail}");
     assert!(detail.contains("ouro doctor"), "{detail}");
     assert!(!detail.contains("bb-pass"), "{detail}");
 
+    drop(unanswered);
     let (stop, thread) = serve(
         tiny_http::Server::http(addr).unwrap(),
         false,
         Arc::default(),
     );
-    let recovered = health(&host, "running");
+    let recovered = health(&host, "running", "");
     assert!(recovered["detail"].is_null());
     assert_eq!(sense.send_health().snapshot().consecutive_send_failures, 0);
     sense.stop();
@@ -873,8 +883,7 @@ fn an_unreadable_message_list_leaves_typing_up_while_replies_still_work() {
     let (stop, thread) = serve(server, true, Arc::clone(&calls));
     let dir = tempfile::tempdir().unwrap();
     let (host, sense) = running(addr, dir.path());
-    let detail = health(&host, "error")["detail"].to_string();
-    assert!(detail.contains("could not return its messages"), "{detail}");
+    health(&host, "error", "could not return its messages");
 
     sense.handler().typing(TypingParams {
         meta: HostMeta {
