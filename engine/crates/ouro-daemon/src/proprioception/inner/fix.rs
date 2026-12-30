@@ -160,6 +160,7 @@ pub(crate) fn dispatch(
     daemon: &Daemon,
     arc: &ArcStore,
     model: Arc<dyn ModelExecutor>,
+    admit: impl FnOnce() -> bool,
 ) -> crate::Result<bool> {
     let now = daemon.clock().now_ms();
     let chats = arc.owed_inbound(now.saturating_sub(OWED_WINDOW_MS))?;
@@ -179,7 +180,7 @@ pub(crate) fn dispatch(
         "Check the child record before retrying.",
         true,
     );
-    let Some(generation) = arc.reserve_habit_turn(&receipt)? else {
+    let Some(generation) = arc.reserve_habit_turn(&receipt, admit)? else {
         return Ok(false);
     };
     let incident = &key(&[&streak.id])[..12];
@@ -312,12 +313,45 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let first = HabitReceipt::new("same", "body-fix", "subagent", 1, "reserved", 0, "", true);
+        assert!(arc.reserve_habit_turn(&first, || false).unwrap().is_none());
+        assert!(arc.list_habit_receipts(None).unwrap().is_empty());
+        let admitted = std::sync::atomic::AtomicUsize::new(0);
+        let admit = || {
+            admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        };
         std::thread::scope(|scope| {
-            let a = scope.spawn(|| arc.reserve_habit_turn(&first).unwrap());
-            let b = scope.spawn(|| arc.reserve_habit_turn(&first).unwrap());
+            let a = scope.spawn(|| arc.reserve_habit_turn(&first, admit).unwrap());
+            let b = scope.spawn(|| arc.reserve_habit_turn(&first, admit).unwrap());
             assert_ne!(a.join().unwrap().is_some(), b.join().unwrap().is_some());
         });
         let other = ArcStore::open_bundle(dir.path()).unwrap();
-        assert!(other.reserve_habit_turn(&first).unwrap().is_none());
+        assert!(other.reserve_habit_turn(&first, admit).unwrap().is_none());
+        assert_eq!(admitted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_heartbeat_with_no_repair_work_consumes_no_followup_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("agent.json"),
+            r#"{"name":"synthetic","outward":{"provider":"synthetic","model":"synthetic-1"},"inner":{"provider":"synthetic","model":"synthetic-1"}}"#,
+        ).unwrap();
+        let daemon = Daemon::open(dir.path()).unwrap();
+        let arc = daemon.arc_store().unwrap();
+        let admitted = std::sync::atomic::AtomicUsize::new(0);
+        assert!(
+            !dispatch(&daemon, &arc, Arc::new(crate::SyntheticModel), || {
+                admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                true
+            })
+            .unwrap()
+        );
+        assert_eq!(admitted.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            arc.list_habit_receipts(Some("body-fix"))
+                .unwrap()
+                .is_empty()
+        );
     }
 }
