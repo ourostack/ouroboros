@@ -731,32 +731,14 @@ impl ArcStore {
     /// When this machine last sent something to `conversation_id`, of what it sent since
     /// `since_ms`.
     pub fn last_sent(&self, conversation_id: &str, since_ms: u64) -> Result<Option<u64>> {
-        self.last_sent_of(conversation_id, since_ms, true)
-    }
-
-    /// [`Self::last_sent`] without the host's own notices that a turn failed: they answer nobody.
-    /// A notice that closes a stream may carry the agent's own words, and then it counts.
-    pub fn last_said(&self, conversation_id: &str, since_ms: u64) -> Result<Option<u64>> {
-        self.last_sent_of(conversation_id, since_ms, false)
-    }
-
-    fn last_sent_of(
-        &self,
-        conversation_id: &str,
-        since_ms: u64,
-        notices: bool,
-    ) -> Result<Option<u64>> {
         let since = to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
             let last: Option<i64> = tx.conn().query_row(
                 "SELECT max(j.resolved_at_ms) FROM side_effect_journal j
                  JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
                  WHERE j.attempted_at_ms >= ?1 AND j.receipt IS NOT NULL
-                 AND (?3 OR substr(j.idempotency_key, 1, 7) <> 'notice:'
-                      OR (json_extract(p.payload, '$.kind') <> 'message'
-                          AND trim(coalesce(json_extract(p.payload, '$.text'), '')) <> ''))
                  AND json_extract(p.payload, '$.conversation_id') = ?2",
-                params![since, conversation_id, notices],
+                params![since, conversation_id],
                 |r| r.get(0),
             )?;
             Ok(last.and_then(|ms| u64::try_from(ms).ok()))

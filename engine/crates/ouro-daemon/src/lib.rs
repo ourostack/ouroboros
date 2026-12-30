@@ -69,8 +69,8 @@ use ouro_core::turn::{
 use ouro_core::{
     Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
     ModelExecutor, ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock,
-    ToolContext, ToolDescriptor, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint,
-    estimate_tokens, offered_tools, random_hex, sort_tool_descriptors,
+    ToolContext, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint, estimate_tokens,
+    offered_tools, random_hex, sort_tool_descriptors,
 };
 use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
@@ -214,12 +214,10 @@ const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It 
 
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited, since `since_ms`.
-/// A side turn's own words are seen only once it ends, so it is told of nobody waiting.
 fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiting> {
     let to = req.reply_to.as_ref()?;
     let chat = MID_TURN_CHATS.iter().find(|(s, ..)| *s == to.sense);
-    let waits =
-        chat.is_some() && req.group.is_none() && req.trust >= Trust::Friend && req.beside.is_none();
+    let waits = chat.is_some() && req.group.is_none() && req.trust >= Trust::Friend;
     let who = req
         .sender_name
         .as_deref()
@@ -251,7 +249,6 @@ fn hands_off(req: &TurnRequest) -> bool {
 
 /// The `tools` a turn for `req` holds. One in a chat has those that read and those marked for it.
 fn chat_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
-    let tools = beside_tools(req, tools);
     if !hands_off(req) {
         return tools;
     }
@@ -264,18 +261,6 @@ fn held_in_chat(tools: Arc<dyn ToolExecutor>, approved: Option<&str>) -> Arc<dyn
     kept.retain(|d| d.effect == Effect::Read || d.in_chat || Some(d.name.as_str()) == approved);
     let kept = kept.into_iter().map(|d| d.name).collect();
     Arc::new(NarrowedTools::new(tools, kept))
-}
-
-/// The `tools` a turn for `req` holds: a side turn has none that asks for an approval, and only
-/// those that read when what it was asked is the busy turn's to do.
-fn beside_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
-    let Some(takes) = req.beside else {
-        return tools;
-    };
-    let may = |d: &ToolDescriptor| d.effect == Effect::Read || (takes && !d.confirm);
-    let allowed = tools.descriptors().into_iter().filter(may);
-    let allowed = allowed.map(|d| d.name).collect();
-    Arc::new(NarrowedTools::new(tools, allowed))
 }
 
 /// Whether one person who may be written to mid-turn sees the turn's text as it is written.
@@ -447,11 +432,6 @@ pub struct TurnRequest {
     /// A handed-off job owes a result; only its scheduler binds this, not the job's model.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     expects_result: bool,
-    /// Set for a turn that answers beside a chat's busy one: whether what the messages ask is its
-    /// to do (see `ouro_sense_host::runner::Beside::takes`). Otherwise it holds tools that only
-    /// read, and never one that needs an approval.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub beside: Option<bool>,
 }
 
 impl TurnRequest {
@@ -479,7 +459,6 @@ impl TurnRequest {
             habit_origin: None,
             clean_context: false,
             expects_result: false,
-            beside: None,
         }
     }
 }
@@ -6098,8 +6077,7 @@ impl Daemon {
         if seen_as_written(req) {
             lines.push(SEEN_AS_WRITTEN.into());
         }
-        // A turn beside a busy one leaves the work to that one.
-        if hands_off(req) && req.beside.is_none() {
+        if hands_off(req) {
             lines.push(HANDS_OFF.into());
         }
         match (
@@ -6465,11 +6443,6 @@ impl Daemon {
                    FROM inbound_journal WHERE idempotency_key = ?1";
         let asked = (req.inbound_key.as_deref()).and_then(|key| {
             let arc = self.arc_store().ok()?;
-            let key = if req.beside.is_some() {
-                key.strip_prefix("side:").unwrap_or(key)
-            } else {
-                key
-            };
             arc.find_payload(sql, &[ouro_arc::answers(key)]).ok()?
         });
         let times = asked.as_ref().and_then(Value::as_array).into_iter();
@@ -7301,12 +7274,7 @@ impl Daemon {
         let inner_model =
             (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
         if !private_notice && inner_model.is_none() {
-            let mut board = view.board(now_ms, desk.as_ref());
-            // A read-only side turn has no family_request tool. The next full turn still sees it.
-            if req.beside == Some(false) {
-                board.family_requests.clear();
-                board.family_requests_unknown = false;
-            }
+            let board = view.board(now_ms, desk.as_ref());
             if let Some(text) = board.render() {
                 push_line(&mut evidence, &self.redactor.redact_elsewhere(&text));
             }
@@ -7343,7 +7311,7 @@ impl Daemon {
             saved
         };
         let hooks = Arc::new(self.hooks()?);
-        let child_model = child_model.filter(|_| req.beside.is_none() && !hands_off(req));
+        let child_model = child_model.filter(|_| !hands_off(req));
         let mut cfg = self.conversation_turn_config(req, model_name);
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
