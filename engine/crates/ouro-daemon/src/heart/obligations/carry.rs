@@ -53,7 +53,7 @@ struct Carry {
     report: Option<Value>,
     /// A corrected outcome can owe a new report. A closure only settles its own
     /// revision and earlier ones, even when another copy still has the old outcome.
-    report_version: (u64, u64),
+    report_version: u64,
     /// No issue or live wait is confirmed. This is a failure, never a successful escalation.
     stop_reason: Option<String>,
 }
@@ -148,9 +148,8 @@ impl Carry {
 
     fn occurrence(&self, round: u32) -> String {
         let id = stem(&self.ask, self.step);
-        if self.step == 0 && self.report_version != (0, 0) {
-            let (revision, at) = self.report_version;
-            format!("{id}-{revision}.{at}.{round}")
+        if self.step == 0 && self.report_version != 0 {
+            format!("{id}-{}.{round}", self.report_version)
         } else {
             format!("{id}-{round}")
         }
@@ -741,7 +740,7 @@ fn remember_closures(arc: &ArcStore, ask: &ouro_arc::Record) -> ouro_arc::Result
                     report_version: if step == 0 {
                         report_version(&current)
                     } else {
-                        (0, 0)
+                        0
                     },
                     ..Default::default()
                 };
@@ -994,16 +993,9 @@ fn report_needed(body: &Value) -> bool {
     body["status"] == "kept" && body["told"] == false
 }
 
-fn report_version(ask: &ouro_arc::Record) -> (u64, u64) {
-    body_version(&ask.body)
-}
-
-fn body_version(body: &Value) -> (u64, u64) {
-    let at = body["closedAt"]
-        .as_str()
-        .and_then(|time| ouro_arc::parse_iso8601_utc_ms(time).ok())
-        .unwrap_or_default();
-    (body["outcomeRevision"].as_u64().unwrap_or(0), at)
+// Neither a machine's clock nor its local database generation orders peer outcomes.
+fn report_version(ask: &ouro_arc::Record) -> u64 {
+    ask.body["outcomeRevision"].as_u64().unwrap_or(0)
 }
 
 /// A peer can finish reporting a corrected outcome before the original ask syncs.
@@ -1019,20 +1011,19 @@ pub(crate) fn inherit_report_revision(
         let reporting = session
             .strip_prefix("scheduled:")
             .filter(|task| task.starts_with(&format!("{}-", record.id)));
-        if reporting.is_some_and(|task| {
-            state.task.as_deref() != Some(task) || state.report_version < body_version(body)
-        }) {
+        let local = body["outcomeRevision"].as_u64().unwrap_or(0);
+        if reporting
+            .is_some_and(|task| state.task.as_deref() != Some(task) || state.report_version < local)
+        {
             return Err(ouro_arc::ArcError::Invalid {
                 what: "promise report",
                 detail: "This report was superseded. Check the current result with `track_promise` before reporting it. Do not repeat the earlier send.".into(),
             });
         }
-        if state.report_version.0 > body["outcomeRevision"].as_u64().unwrap_or(0)
-            || (body["status"] == ASKED && state.report.is_some())
-        {
-            body["outcomeRevision"] = Value::from(state.report_version.0);
+        if state.report_version > local || (body["status"] == ASKED && state.report.is_some()) {
+            body["outcomeRevision"] = Value::from(state.report_version);
         }
-        return Ok(reporting.map(|_| state.report_version.0));
+        return Ok(reporting.map(|_| state.report_version));
     }
     Ok(None)
 }
@@ -2672,18 +2663,81 @@ mod tests {
             .is_err()
         );
         assert!(ready(&other.daemon, &tasks[0], NOW).unwrap());
-        update(
-            &other.arc,
-            &format!("scheduled:{}", tasks[0].id),
-            "kept",
-            "Reported.",
-            json!("synthetic-receipt"),
+        // The reporting copy's clock is behind the source. Its local ask still has
+        // the locker-23 receipt, but its current assigned task reports locker 42.
+        use ouro_core::{ToolCall, ToolContext, ToolExecutor};
+        let root = delayed.dir.path();
+        std::fs::create_dir_all(root.join("friends")).unwrap();
+        std::fs::write(
+            root.join("friends/synthetic-person.json"),
+            json!({
+                "id":"synthetic-person","name":"Synthetic Pat","trustLevel":"family",
+                "externalIds":[{"provider":"imessage","externalId":"+15550112345"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let when = ouro_arc::parse_iso8601_utc_ms("2026-12-28T23:59:59Z").unwrap();
+        let tools = crate::MemoryTools::new(
+            root.to_path_buf(),
+            Arc::new(delayed.arc.clone()),
+            Arc::new(ManualClock::new(when)),
+            Arc::new(ouro_core::redact::SecretRedactor::new()),
         );
-        scan(&other.daemon).unwrap();
-        assert!(other.wakes().iter().all(|task| !task.enabled));
-        for value in share(&other.arc).unwrap() {
+        delayed.arc.record_inbound(&InboundEvent {
+            transport:"imessage", idempotency_key:"source",
+            payload:&json!({"friend_id":"synthetic-person","params":{
+                "transport":"imessage","conversation_id":"synthetic-chat","sender_external_id":"+15550112345",
+                "content_blocks":[{"kind":"text","text":"Bring the proofs and let me know."}]
+            }}),
+        }, when-1000).unwrap();
+        for (key, words) in [("old-receipt", "Locker 23"), ("new-receipt", "Locker 42")] {
+            delayed.arc.begin_side_effect_with_payload(&SideEffectAttempt {
+                idempotency_key:key, action:"sense.outbound", digest:"proof", supports_idempotency:true, can_reconcile:false
+            }, &json!({"transport":"imessage","conversation_id":"synthetic-chat","kind":"message","text":words}), None, when).unwrap();
+            delayed
+                .arc
+                .record_receipt(
+                    key,
+                    &json!({"delivered_at":when,"external_message_id":key}),
+                    when,
+                )
+                .unwrap();
+        }
+        let close = |told: Value| {
+            tools.execute(
+                &ToolCall {
+                    id: "close".into(),
+                    name: "track_promise".into(),
+                    input: json!({"action":"close","id":"proof","outcome":"kept","told":told}),
+                },
+                &ToolContext {
+                    bundle_id: "carry-proof".into(),
+                    session_id: format!("scheduled:{}", tasks[0].id),
+                    trust: Trust::Own,
+                    approved: false,
+                    subagent_depth: 0,
+                    action_key: None,
+                },
+            )
+        };
+        for invalid in [Value::Null, json!("missing"), json!("old-receipt")] {
+            let result = close(invalid);
+            assert!(
+                result.is_error && result.content.contains("own receipt"),
+                "{}",
+                result.content
+            );
+            scan(&delayed.daemon).unwrap();
+            assert!(ready(&delayed.daemon, &tasks[0], NOW).unwrap());
+        }
+        let result = close(json!("new-receipt"));
+        assert!(!result.is_error, "{}", result.content);
+        scan(&delayed.daemon).unwrap();
+        assert!(delayed.wakes().iter().all(|task| !task.enabled));
+        for value in share(&delayed.arc).unwrap() {
             learn(&arc, &read_shared(&value).unwrap()).unwrap();
-            learn(&delayed.arc, &read_shared(&value).unwrap()).unwrap();
+            learn(&other.arc, &read_shared(&value).unwrap()).unwrap();
         }
         scan(&delayed.daemon).unwrap();
         assert!(delayed.wakes().iter().all(|task| !task.enabled));

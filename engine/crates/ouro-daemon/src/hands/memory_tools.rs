@@ -836,11 +836,22 @@ impl MemoryTools {
             ))
         });
         close_obligation(obj, &now, outcome, note.as_deref());
+        if reporting.is_some() {
+            // A stale copy may still hold the receipt for an earlier result.
+            body["told"] = json!(false);
+        }
         let told = if outcome == "kept" {
             self.told(&mut body, input)?
         } else {
             Value::Null
         };
+        if reporting.is_some()
+            && outcome == "kept"
+            && (!body["told"].is_string()
+                || (body["told"] != NOT_NEEDED && body["told"] == record.body["told"]))
+        {
+            return Err("The current result still needs its own receipt. Check the chat, then close with the message ID that delivered this result. Do not resend a message that already went.".into());
+        }
         crate::heart::obligations::carry::acknowledge_report(&mut body, reporting);
         let title = current
             .first()
