@@ -527,14 +527,24 @@ impl Connect<'_> {
                 self.teams(&secret(SECRET)?, &bot)
             }
             "voice" => {
+                // Someone may have set the line up here since, and chosen otherwise.
+                let here = |name: &str| self.option(name).filter(|_| set_up);
+                let kept = |name: &str| here(name).or_else(|| option(name).map(str::to_string));
+                let account = kept("--twilio-account-sid");
+                let at = kept("--listen").unwrap_or_default();
+                let (public, voice) = (kept("--public-base-url"), kept("--voice"));
+                let speech = match set_up {
+                    true => here("--speech-model"),
+                    false => kept("--speech-model"),
+                };
                 let line = Line {
-                    account: option("--twilio-account-sid"),
-                    listen,
-                    public: option("--public-base-url"),
+                    account: account.as_deref(),
+                    listen: &at,
+                    public: public.as_deref(),
                     number: None,
-                    voice: option("--voice"),
+                    voice: voice.as_deref(),
                     // A line that had none comes as it was, not as a new one.
-                    speech_model: option("--speech-model").or((!set_up).then_some("none")),
+                    speech_model: speech.as_deref().or(Some("none")),
                 };
                 let given = json!({"twilioToken": secret(voice::TWILIO_ACCOUNT)?,
                     "openaiKey": secret(voice::OPENAI_ACCOUNT)?});

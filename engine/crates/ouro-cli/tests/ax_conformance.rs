@@ -574,6 +574,12 @@ fn errors_follow_deterministic_exit_codes_and_one_line_fix_format() {
     assert_one_line_error_with_fix(&bad_lane);
 
     // Conflicting flags (--pause --resume) -> exit 2.
+    let unused = call(&["senses", "--bundle", b, "--bring", "--speech-model", "none"]);
+    assert_eq!(unused.0, 2, "{unused:?}");
+    assert!(
+        format!("{unused:?}").contains("does not take it"),
+        "{unused:?}"
+    );
     let conflict = call(&["senses", "--bundle", b, "--pause", "--resume"]);
     assert_eq!(conflict.exit, EXIT_USAGE);
     assert_one_line_error_with_fix(&conflict);
