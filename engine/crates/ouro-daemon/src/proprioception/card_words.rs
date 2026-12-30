@@ -56,6 +56,7 @@ impl CardDesks {
 }
 
 /// Where `text` has the card `id`, and not a longer word or a file such as `boat.sh`.
+/// Any folder may come before it, as another machine can keep the desk anywhere.
 fn places(text: &str, id: &str) -> Vec<Range<usize>> {
     let id = id.to_lowercase();
     let all = text.match_indices(&id).map(|(at, _)| at..at + id.len());
