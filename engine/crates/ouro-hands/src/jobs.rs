@@ -195,7 +195,7 @@ impl JobManager {
         // `\c`. Looked for here because a container may have none.
         const RUN: &str = r#"umask 022 && if [ -x /bin/bash ]; then exec /bin/bash -c "$1"; else exec /bin/sh -c "$1"; fi"#;
         let mut cmd = if cfg!(windows) {
-            CommandSpec::new("cmd", &["/C", command], cwd)
+            CommandSpec::new("cmd", &["/S", "/C", command], cwd)
         } else if let Some(exit) = exit {
             CommandSpec::new(
                 "/bin/sh",
