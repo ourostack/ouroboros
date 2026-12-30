@@ -665,9 +665,9 @@ fn relaunch(
     let trust = crate::heart::scheduler::resolve_task_trust(task);
     let now = |e: crate::DaemonError| NotStarted::Now(e.to_string());
     if daemon
-        .refuses_unattended(trust, &call)
+        .clears_unattended(trust, &call)
         .map_err(now)?
-        .is_some()
+        .is_err()
     {
         return Err(NotStarted::ForGood);
     }
