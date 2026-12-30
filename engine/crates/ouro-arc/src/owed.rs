@@ -185,16 +185,17 @@ owed AS MATERIALIZED (
   FROM failed CROSS JOIN chat c ON c.seq = failed.seq
   WHERE c.words AND c.conv IS NOT NULL AND NOT c.settled AND (c.lost OR NOT c.replied)
 ),
--- The newest answer in each chat that has one of those.
+-- The newest answer in each chat that has one of those. One before all of them settles none, so
+-- the search ends there: the chat may be long.
 answered AS MATERIALIZED (
   SELECT o.tr, o.conv, (
-    SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv
+    SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest
     AND (c.settled OR (NOT c.lost AND (c.replied
        OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
            AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
            AND (c.words OR substr(c.k, 1, 5) = 'owed:')))))
     ORDER BY c.seq DESC LIMIT 1) AS s
-  FROM (SELECT DISTINCT tr, conv FROM owed) o
+  FROM (SELECT tr, conv, min(seq) AS oldest FROM owed GROUP BY tr, conv) o
 )
 SELECT o.k, o.tr, o.conv, i.payload, o.at, CASE WHEN o.lost THEN ?2 ELSE o.last_error END, o.machine_id
 FROM owed o JOIN inbound_journal i ON i.seq = o.seq
@@ -692,51 +693,35 @@ ORDER BY c.seq";
         assert!(owed > 100, "only {owed} were owed, too few to compare");
     }
 
-    /// SQLite's steps for finding the one failed message since 1,000 among `old` messages before
-    /// that, each in its own chat and with `blocks` parts.
-    fn steps_among(old: usize, blocks: usize) -> i32 {
-        let dir = tempfile::tempdir().unwrap();
-        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
-        let part = json!({"kind": "image"});
-        let write = |key: &str, at: i64, error: Option<&str>| {
-            let mut content = vec![part.clone(); blocks];
-            content.push(json!({"kind": "text", "text": "hello"}));
-            let payload = json!({"params": {"conversation_id": key, "content_blocks": content}});
-            let conn = store.lock_conn();
-            conn.execute(
-                "INSERT INTO inbound_journal (idempotency_key, transport, payload, received_at_ms) \
-                 VALUES (?1, 'chat', ?2, ?3)",
-                params![key, payload.to_string(), at],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO turn_attempts (inbound_key, attempts, status, last_error, generation) \
-                 VALUES (?1, 1, 'completed', ?2, 1)",
-                params![key, error],
-            )
-            .unwrap();
-        };
-        for n in 0..old {
-            write(&format!("old:{n}"), 1, None);
-        }
-        for n in 0..20 {
-            write(&format!("went well:{n}"), 1_000, None);
-        }
-        let fail = store.lock_conn().execute(
-            "INSERT INTO inbound_journal (idempotency_key, transport, payload, received_at_ms) \
-             VALUES ('failed', 'chat', ?1, 1000)",
-            [json!({"params": {"conversation_id": "failed",
-                "content_blocks": [{"kind": "text", "text": "hello"}]}})
-            .to_string()],
-        );
-        fail.unwrap();
+    /// Writes a chat message received at `at`, whose turn completed with `error`.
+    fn heard(store: &ArcStore, key: &str, chat: &str, at: i64, error: Option<&str>) {
+        let payload = json!({"params": {"conversation_id": chat,
+            "content_blocks": [{"kind": "text", "text": "hello"}]}});
         let conn = store.lock_conn();
         conn.execute(
-            "INSERT INTO turn_attempts (inbound_key, attempts, status, last_error, generation) \
-             VALUES ('failed', 1, 'completed', 'broke', 1)",
-            [],
+            "INSERT INTO inbound_journal (idempotency_key, transport, payload, received_at_ms) \
+             VALUES (?1, 'chat', ?2, ?3)",
+            params![key, payload.to_string(), at],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO turn_attempts (inbound_key, attempts, status, last_error, generation) \
+             VALUES (?1, 1, 'completed', ?2, 1)",
+            params![key, error],
+        )
+        .unwrap();
+    }
+
+    /// SQLite's steps for finding the one message owed since 1,000, in chat `c`, after `earlier`
+    /// messages in the chat `chat` received at `at` whose turns went well.
+    fn steps_after(earlier: usize, chat: &str, at: i64) -> i32 {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        for n in 0..earlier {
+            heard(&store, &format!("earlier:{n}"), chat, at, None);
+        }
+        heard(&store, "failed", "c", 1_000, Some("broke"));
+        let conn = store.lock_conn();
         let mut stmt = conn.prepare(OWED_SQL).unwrap();
         let mut rows = stmt.query(params![1_000, REPLY_UNCONFIRMED]).unwrap();
         assert!(rows.next().unwrap().is_some(), "one failed");
@@ -748,13 +733,32 @@ ORDER BY c.seq";
     /// Every turn asks this before the model is asked, and on a long history reading every message
     /// of a week kept people waiting (ouroboros#5206).
     #[test]
-    fn looking_for_owed_messages_opens_neither_old_ones_nor_those_whose_turn_went_well() {
-        assert_eq!(steps_among(0, 0), steps_among(500, 0), "older messages");
-        assert_eq!(
-            steps_among(0, 0),
-            steps_among(0, 50),
-            "long messages that went well"
-        );
+    fn looking_for_owed_messages_costs_no_more_after_a_long_history() {
+        let none = steps_after(0, "c", 1);
+        assert_eq!(none, steps_after(500, "another", 1), "in another chat");
+        assert_eq!(none, steps_after(500, "c", 1), "in the same chat");
+    }
+
+    /// SQLite counts reading a message as one step however long it is, so here reading one fails.
+    #[test]
+    fn looking_for_owed_messages_opens_none_whose_turn_went_well() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        for n in 0..5 {
+            heard(&store, &format!("went well:{n}"), "c", 1_000, None);
+        }
+        // These two indexes read each message as it is written.
+        store
+            .lock_conn()
+            .execute_batch(
+                "DROP INDEX inbound_chat; DROP INDEX inbound_activity; \
+                 UPDATE inbound_journal SET payload = 'unreadable';",
+            )
+            .unwrap();
+        heard(&store, "failed", "c", 1_000, Some("broke"));
+        let owed = store.owed_anywhere(1_000).unwrap();
+        assert_eq!(owed.len(), 1);
+        assert_eq!(owed[0].messages[0].inbound_key, "failed");
     }
 
     /// A database an older build made has no such index until it is opened.
