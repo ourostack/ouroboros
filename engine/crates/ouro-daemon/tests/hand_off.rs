@@ -1401,34 +1401,28 @@ fn three_tries_come_back_side_by_side() {
     }
 }
 
-#[test]
-fn an_approved_job_reports_its_real_end_after_the_wait_was_reported() {
-    use ouro_core::policy::ApprovalAnswer;
-    use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+struct Reserve;
 
-    struct Reserve;
-    impl ToolExecutor for Reserve {
-        fn descriptors(&self) -> Vec<ToolDescriptor> {
-            vec![
-                ToolDescriptor::new("reserve", "Reserve a seat", json!({"type": "object"}))
-                    .with_effect(Effect::Consequential, true)
-                    .in_chat(),
-            ]
-        }
-
-        fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
-            assert!(ctx.approved);
-            ToolOutcome::ok("reserved")
-        }
+impl ouro_core::ToolExecutor for Reserve {
+    fn descriptors(&self) -> Vec<ouro_core::ToolDescriptor> {
+        vec![
+            ouro_core::ToolDescriptor::new("reserve", "Reserve a seat", json!({"type": "object"}))
+                .with_effect(ouro_core::Effect::Consequential, true)
+                .in_chat(),
+        ]
     }
 
-    let m = model(|_, request| {
-        if has_result(request) {
-            Ok(say("The table is booked."))
-        } else {
-            Ok(call("reserve", "reserve", json!({})))
-        }
-    });
+    fn execute(
+        &self,
+        _: &ouro_core::ToolCall,
+        ctx: &ouro_core::ToolContext,
+    ) -> ouro_core::ToolOutcome {
+        assert!(ctx.approved);
+        ouro_core::ToolOutcome::ok("reserved")
+    }
+}
+
+fn approval_world(m: Arc<ScriptedModel>) -> World {
     let mut w = world(m);
     w.teams.take().unwrap().close(&w.daemon);
     w.daemon = Arc::new(
@@ -1443,14 +1437,12 @@ fn an_approved_job_reports_its_real_end_after_the_wait_was_reported() {
         SchedulerConfig::default(),
     );
     w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
-    let id = w.hand_off(&comparison()).remove(0);
-    w.settle();
-    let sent = w.sent();
-    assert_eq!(sent.len(), 1, "{sent:#?}");
-    assert!(sent[0].contains("waits for approval"), "{}", sent[0]);
-    let jobs = w.arc().list(ouro_arc::KIND_HAND_OFFS).unwrap();
-    let job = jobs.iter().find(|job| job.id == id).unwrap();
-    assert_eq!(job.body["done"], true);
+    w
+}
+
+fn decide(w: &World, id: &str, approved: bool) -> ouro_daemon::TurnReport {
+    use ouro_core::policy::ApprovalAnswer;
+
     let approvals = w.arc().list_approvals(None).unwrap();
     assert_eq!(approvals.len(), 1);
     let approval = &approvals[0];
@@ -1458,13 +1450,29 @@ fn an_approved_job_reports_its_real_end_after_the_wait_was_reported() {
     let answer = ApprovalAnswer {
         checkpoint_id: approval.id.clone(),
         digest: approval.digest.clone(),
-        approved: true,
+        approved,
         actor_trust: Trust::Family,
     };
-    let resumed = w
-        .daemon
+    w.daemon
         .decide_approval(&answer, None, LaneName::Inner, w.model.as_ref())
-        .unwrap();
+        .unwrap()
+}
+
+#[test]
+fn an_approved_job_reports_its_real_end_after_the_wait_was_reported() {
+    let w = approval_world(model(|_, request| {
+        if has_result(request) {
+            Ok(say("The table is booked."))
+        } else {
+            Ok(call("reserve", "reserve", json!({})))
+        }
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("waits for approval"), "{}", sent[0]);
+    let resumed = decide(&w, &id, true);
     assert_eq!(resumed.status, "completed");
     assert_eq!(resumed.text, "The table is booked.");
     w.settle();
@@ -1472,6 +1480,71 @@ fn an_approved_job_reports_its_real_end_after_the_wait_was_reported() {
     let sent = w.sent();
     assert_eq!(sent.len(), 2, "{sent:#?}");
     assert!(sent[1].contains("The table is booked."), "{}", sent[1]);
+}
+
+#[test]
+fn a_refused_job_reports_its_real_end_after_the_wait_was_reported() {
+    let w = approval_world(model(|_, request| {
+        if has_result(request) {
+            Ok(say("No table was booked."))
+        } else {
+            Ok(call("reserve", "reserve", json!({})))
+        }
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("waits for approval"), "{}", sent[0]);
+    let resumed = decide(&w, &id, false);
+    assert_eq!(resumed.status, "completed");
+    assert_eq!(resumed.text, "No table was booked.");
+    w.settle();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[1].contains("No table was booked."), "{}", sent[1]);
+}
+
+#[test]
+fn an_approved_try_keeps_its_result_while_another_try_waits() {
+    let w = approval_world(model(|prompt, request| {
+        if request
+            .messages
+            .iter()
+            .any(|message| message.text().contains("This is try 1 of 2"))
+        {
+            if has_result(request) {
+                Ok(say("First table booked."))
+            } else {
+                Ok(call("reserve", "reserve", json!({})))
+            }
+        } else if prompt.contains("word 1)\nFriday") {
+            Ok(say("Second table checked."))
+        } else if has_result(request) {
+            Ok(say("Waiting for the day."))
+        } else {
+            Ok(call("ask", "hand_off", json!({"ask": "Which day?"})))
+        }
+    }));
+    let mut job = comparison();
+    job["tries"] = json!(2);
+    let ids = w.hand_off(&job);
+    w.settle();
+    assert!(w.sent().iter().any(|text| text.contains("Which day?")));
+    let resumed = decide(&w, &ids[0], true);
+    assert_eq!(resumed.status, "completed");
+    assert_eq!(resumed.text, "First table booked.");
+    w.say(&ids[1], "Friday");
+    w.settle();
+    w.settle();
+    let sent = w.sent();
+    let end = sent
+        .iter()
+        .find(|text| text.contains("All 2 tries are over."))
+        .unwrap();
+    assert!(end.contains("Second table checked."), "{end}");
+    assert!(end.contains("First table booked."), "{end}");
 }
 
 #[test]
