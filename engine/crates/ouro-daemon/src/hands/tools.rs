@@ -1266,6 +1266,33 @@ impl DaemonTools {
         Err(note)
     }
 
+    /// Refuses the send `key`, announced by now, when it gives way to another copy's
+    /// ([`Copies::gives_way`]). When the agent may make the call again, it then goes.
+    #[allow(clippy::too_many_arguments)]
+    fn gives_way_to_a_copy(
+        &self,
+        copies: &Copies,
+        session: &str,
+        to: &Destination<'_>,
+        text: &str,
+        said: &str,
+        key: &str,
+        mut known: Vec<String>,
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        let Some((why, other)) = copies.gives_way(key, session, &known, cancel) else {
+            return Ok(());
+        };
+        copies.gave_way(key);
+        if let Some(other) = other {
+            known.push(other);
+            let call = format!("copy\0{}\0{said}", sent_content(to, text));
+            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+            told.insert((session.to_string(), call), known);
+        }
+        Err(why)
+    }
+
     fn send_message(
         &self,
         input: &Value,
@@ -1355,11 +1382,11 @@ impl DaemonTools {
                         text,
                         &said,
                     );
-                    if announced.is_ok()
-                        && let Some(why) = copies.gives_way(&idempotency_key, from, &known, cancel)
-                    {
-                        copies.gave_way(&idempotency_key);
-                        return Err(why);
+                    if announced.is_ok() {
+                        let key = &idempotency_key;
+                        self.gives_way_to_a_copy(
+                            copies, from, &to, text, &said, key, known, cancel,
+                        )?;
                     }
                 }
                 let sent = copies.send_through_another(
@@ -1458,11 +1485,9 @@ impl DaemonTools {
             let from = &ctx.session_id;
             (copies.before_send(&idempotency_key, sense, conversation_id, from, text, &said)).err()
         });
-        if let Some(copies) = copies.filter(|_| unannounced.is_none())
-            && let Some(why) = copies.gives_way(&idempotency_key, &ctx.session_id, &known, cancel)
-        {
-            copies.gave_way(&idempotency_key);
-            return Err(why);
+        if let Some(copies) = copies.filter(|_| unannounced.is_none()) {
+            let (session, key) = (&ctx.session_id, &idempotency_key);
+            self.gives_way_to_a_copy(copies, session, &to, text, &said, key, known, cancel)?;
         }
         if attachments.is_empty() {
             let handed = Handed {

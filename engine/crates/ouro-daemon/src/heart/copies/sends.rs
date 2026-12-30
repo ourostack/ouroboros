@@ -257,6 +257,14 @@ impl Copies {
         sends
     }
 
+    /// Whether the scheduled task `id` wrote, or may have written, to the chat it was asked in.
+    pub(super) fn told_the_asker(&self, id: &str, now: u64) -> bool {
+        self.sends_here(now).iter().any(|s| {
+            let task = sender_of(&s.key).and_then(|from| from.strip_prefix("scheduled:"));
+            task == Some(id) && (s.open() || s.state == SENT) && in_chat(&s.from, &s.sense, &s.to)
+        })
+    }
+
     /// The sends this copy made before it restarted: those its own last note among `notes` told
     /// of, and those of the last day in the journal, since a copy that was alone publishes few
     /// notes. One that was on its way then may have arrived. One made here for another machine is
@@ -493,14 +501,15 @@ impl Copies {
     /// way to that copy's send to the same person, and what to tell the agent then. Both announce
     /// before they look, so at least one sees the other. The later in a fixed order gives way at
     /// once; the first waits to hear that it did, or that its send went. `known` are the sends
-    /// the agent was told of and chose to follow with its own.
+    /// the agent was told of and chose to follow with its own. With the word comes the other send,
+    /// when the agent may still follow that one with its own.
     pub(crate) fn gives_way(
         &self,
         key: &str,
         session: &str,
         known: &[String],
         cancel: &CancelToken,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<String>)> {
         let now = self.clock.now_ms();
         let mine = {
             let state = lock(&self.state);
@@ -551,10 +560,11 @@ impl Copies {
             };
             let ((machine, name), send) = theirs.filter(|(_, s)| s.state != NOT_SENT)?;
             let gives = |how: &str| {
-                Some(format!(
+                let why = format!(
                     "not sent: your copy on {name} is on the same job and {how}. Leave this one to \
                      it and go on with what is left."
-                ))
+                );
+                Some((why, None))
             };
             match send.state.as_str() {
                 SENT => return gives("already wrote to this chat"),
@@ -567,11 +577,12 @@ impl Copies {
                 return gives("is writing to this chat now");
             }
             if cancel.is_cancelled() || Instant::now() >= end {
-                return Some(format!(
+                let why = format!(
                     "not sent yet: your copy on {name} is on the same job and was about to write \
                      to this chat, but hasn't said how that went. Look in the chat first. If it \
                      isn't there, make the same call again."
-                ));
+                );
+                return Some((why, Some(send.key)));
             }
             met = Some((machine, send.key));
             std::thread::sleep(Duration::from_millis(500));

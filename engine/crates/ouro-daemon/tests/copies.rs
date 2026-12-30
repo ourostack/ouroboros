@@ -1313,8 +1313,31 @@ mod promises {
     }
 
     #[test]
-    fn a_message_that_joined_a_turn_is_answered_with_it_and_only_once() {
-        let (w, a, b, heard, teams, hangs) = asked_in_teams();
+    fn a_late_answer_isnt_given_again_by_a_copy_that_tries_again_after_failing() {
+        let (w, a, b, heard, _teams, hangs) = asked_in_teams();
+        b.model.refused.store(true, SeqCst);
+        while b.asked("question one") == 0 {
+            assert!(w.clock.now_ms() < T0 + 30 * MINUTE, "nobody took it up");
+            w.clock.advance(15 * SECOND);
+            b.copies.beat();
+            b.scheduler.tick();
+        }
+        assert_eq!(carrying_task(&b).unwrap().status, "active");
+        b.copies.beat();
+        let tried = b.asked("question one");
+        hangs.store(false, SeqCst);
+        assert!(a.host.wait_idle(Duration::from_secs(30)));
+        assert_eq!(heard.0.lock().unwrap().len(), 1, "nobody answered");
+        w.clock.advance(1);
+        a.copies.beat();
+        b.model.refused.store(false, SeqCst);
+        w.pass(20 * MINUTE, &[&a, &b]);
+        assert_eq!(carrying_task(&b).unwrap().status, "completed");
+        assert_eq!(b.asked("question one"), tried, "answered twice");
+    }
+
+    /// The asker writes again while `a` is on the first question, and that joins its turn.
+    fn asks_again(w: &World, a: &Copy, teams: &SenseClient) {
         let two = InboundParams {
             idempotency_key: "teams:chat:two".into(),
             content_blocks: w.message("two").content_blocks,
@@ -1331,6 +1354,45 @@ mod promises {
             assert!(std::time::Instant::now() < until, "it never joined");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_message_that_joined_after_the_last_note_is_answered_by_the_copy_that_is_back() {
+        let (w, a, b, heard, teams, hangs) = asked_in_teams();
+        asks_again(&w, &a, &teams);
+        drop((teams, a));
+        w.pass(5 * MINUTE, &[&b]);
+        assert_eq!(b.asked("question one"), 1, "nobody took it up");
+        assert_eq!(b.asked("question two"), 0);
+
+        let back = w.start("mini");
+        let _teams = w.connect(&back, Capabilities::default(), heard.clone());
+        for _ in 0..12 {
+            w.pass(15 * SECOND, &[&back, &b]);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        assert!(back.host.wait_idle(Duration::from_secs(30)));
+        assert!(back.asked("question two") > 0, "nobody answered it");
+        assert_eq!(heard.0.lock().unwrap().len(), 1);
+        hangs.store(false, SeqCst);
+    }
+
+    #[test]
+    fn a_message_that_joined_after_the_last_note_is_answered_by_the_copy_that_slept() {
+        let (w, a, b, heard, teams, hangs) = asked_in_teams();
+        asks_again(&w, &a, &teams);
+        w.pass(5 * MINUTE, &[&b]);
+        assert_eq!(b.asked("question one"), 1, "nobody took it up");
+        hangs.store(false, SeqCst);
+        assert!(a.host.wait_idle(Duration::from_secs(30)));
+        assert!(a.asked("question two") > 0, "nobody answered it");
+        assert_eq!(heard.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_message_that_joined_a_turn_is_answered_with_it_and_only_once() {
+        let (w, a, b, heard, teams, hangs) = asked_in_teams();
+        asks_again(&w, &a, &teams);
         w.clock.advance(1);
         a.copies.beat();
         drop((teams, a));

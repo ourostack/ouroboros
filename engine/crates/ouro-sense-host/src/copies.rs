@@ -53,6 +53,11 @@ pub trait Copies: Send + Sync {
     fn taken_up(&self, _key: &str) -> bool {
         false
     }
+    /// Whether the copy that took up this one's turn `turn` had been told that the message `key`
+    /// joined it, so that it answers that too.
+    fn covers(&self, _turn: &str, _key: &str) -> bool {
+        true
+    }
     /// Whether another copy gave an answer to the message `key`: `Done` when it did, `Wait` while
     /// its note can't be known yet, else `Act`.
     fn given(&self, key: &str) -> Say;
@@ -139,6 +144,7 @@ impl Host {
                     continue;
                 }
                 if say == Say::Act {
+                    self.leave_carried_turn(copies, &job);
                     self.start(job.clone());
                 } else {
                     let _ = self.inner.store.complete_turn(&job.key);
@@ -168,10 +174,48 @@ impl Host {
         })
     }
 
+    /// A message the copy that took up its turn never heard of is answered here, so that turn's
+    /// end says nothing of it.
+    fn leave_carried_turn(&self, copies: &dyn Copies, job: &Job) {
+        let turn = self.begun_as(job).filter(|turn| *turn != job.key);
+        if let Some(turn) = turn.filter(|turn| copies.carried_on(turn) == Say::Done) {
+            let _ = self.inner.store.leave_turn(&turn, &job.key);
+        }
+    }
+
+    /// Gives back what joined the turn of `job` after the copy that took it up last heard of it,
+    /// so that it is answered next. What this turn wrote after reading it has answered it.
+    fn give_back_uncovered(&self, copies: &dyn Copies, job: &Job) {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let joined: Vec<String> = {
+            let mut convs = lock(&self.inner.convs);
+            let Some(conv) = convs.get_mut(&ck).filter(|c| c.turn.key == job.key) else {
+                return;
+            };
+            self.had_its_say(conv);
+            conv.turn.absorbed.iter().map(|j| j.key.clone()).collect()
+        };
+        // The copies ask this host what it is on, so its chats are free meanwhile.
+        let (covered, left): (Vec<_>, Vec<_>) = joined
+            .into_iter()
+            .partition(|key| copies.covers(&job.key, key));
+        if left.is_empty() {
+            return;
+        }
+        if let Some(conv) = lock(&self.inner.convs).get_mut(&ck) {
+            let written = conv.turn.written_through;
+            conv.give_back(|at, j| at < written || j.is_handed() || covered.contains(&j.key));
+        }
+        for key in left {
+            let _ = self.inner.store.leave_turn(&job.key, &key);
+        }
+    }
+
     fn judge(&self, copies: &dyn Copies, job: &Job, chat: &str) -> Say {
         if job.came_from.is_none() && !job.every_copy_hears() {
             let begun = self.begun_as(job);
-            return begun.map_or(Say::Act, |turn| copies.carried_on(&turn));
+            // Asked of the message, as the copy that took the turn up may not know it joined.
+            return begun.map_or(Say::Act, |_| copies.carried_on(&job.key));
         }
         let p = &job.params;
         // What this copy failed to answer may have been answered by another one since.
@@ -236,7 +280,9 @@ impl Host {
     /// makes an answer late or double, never lost.
     pub(super) fn answered_elsewhere(&self, job: &Job) -> bool {
         let copies = self.inner.copies.get();
-        if copies.is_some_and(|c| !owed::is_owed_replay(&job.key) && c.taken_up(&job.key)) {
+        let taken = copies.filter(|c| !owed::is_owed_replay(&job.key) && c.taken_up(&job.key));
+        if let Some(copies) = taken {
+            self.give_back_uncovered(copies.as_ref(), job);
             self.emit(
                 "taken_up_by_another_copy",
                 Level::Info,

@@ -529,6 +529,8 @@ struct State {
     sending: HashMap<String, sends::Sent>,
     /// What this copy's last note before it restarted said it was in the middle of.
     was_on: Vec<carry_on::Unfinished>,
+    /// What its last note that went out says it is in the middle of.
+    told_of: Vec<carry_on::Unfinished>,
     /// A copy that went quiet left something to carry on, so it has to hear of it when it is back.
     carries_on: bool,
 }
@@ -1160,7 +1162,7 @@ impl Copies {
         let note = self.note(now, stopped)?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
-        let (senses, teams) = (note.senses, note.teams);
+        let (senses, teams, unfinished) = (note.senses, note.teams, note.unfinished);
         // The remote can show the note before push returns, even if the reply is lost.
         for (sense, ms) in note.without {
             if ms >= SILENT {
@@ -1181,6 +1183,11 @@ impl Copies {
         self.git(&["push", "-q", &self.place.remote, &to], None)?;
         let tidy = {
             let mut state = lock(&self.state);
+            // Whoever took a turn of this one up while it was silent went by the note before.
+            if state.was_silent(now) {
+                state.was_on = std::mem::take(&mut state.told_of);
+            }
+            state.told_of = unfinished;
             state.noted_ms = now;
             state.promises.send_all = false;
             state.told_teams = teams;
@@ -2032,6 +2039,10 @@ impl OtherCopies for Copies {
             let _ = self.read(&(self.here)().senses);
         }
         self.carried(key)
+    }
+
+    fn covers(&self, turn: &str, key: &str) -> bool {
+        self.told_of_joining(turn, key)
     }
 
     fn given(&self, key: &str) -> Say {
