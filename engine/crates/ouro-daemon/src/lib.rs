@@ -4902,7 +4902,7 @@ impl Daemon {
                 })?;
                 let jobs = self.job_manager()?;
                 let job = jobs
-                    .kill(job_id)
+                    .stop(job_id)
                     .map_err(|e| DaemonError::InvalidActionInput(e.to_string()))?;
                 Ok(json!({
                     "ok": true,

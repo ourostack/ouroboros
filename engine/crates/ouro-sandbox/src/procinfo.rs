@@ -432,63 +432,65 @@ fn send(to: i32, signal: i32) -> std::io::Result<()> {
 /// Whether any process of the group still runs, whoever owns it.
 #[cfg(target_os = "macos")]
 fn group_runs(group: i32) -> bool {
-    running_in(group).map_or(true, |pids| !pids.is_empty())
-}
-
-/// The processes that still run in the group process `group` led, whoever owns them. While there is
-/// one, no new process gets that id. An error means the look itself failed.
-#[cfg(unix)]
-pub fn group_members(group: u32) -> std::io::Result<Vec<u32>> {
-    let Ok(group @ 2..) = i32::try_from(group) else {
-        return Ok(Vec::new());
-    };
-    // SAFETY: `kill` takes plain integers, and signal 0 only asks whether the group is there.
-    #[allow(unsafe_code)]
-    let asked = unsafe { libc::kill(-group, 0) };
-    if asked != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-        return Ok(Vec::new());
-    }
-    running_in(group)
-}
-
-/// Windows has no process groups, and nothing there names the children of a process that is gone.
-#[cfg(windows)]
-pub fn group_members(_: u32) -> std::io::Result<Vec<u32>> {
-    Ok(Vec::new())
-}
-
-#[cfg(target_os = "macos")]
-fn running_in(group: i32) -> std::io::Result<Vec<u32>> {
     /// `PROC_PIDT_SHORTBSDINFO` (<sys/proc_info.h>): answers for any user's process, and for none
     /// that has ended.
     const SHORT_INFO: libc::c_int = 13;
     let mut pids = [0 as libc::pid_t; 1024];
     let mut info = [0u8; 64];
-    // SAFETY: each call writes at most the size it is given of the live buffer it points to, and
-    // `__error` is this thread's own `errno`: a failed listing answers 0 and says so only there.
+    // SAFETY: each call writes at most the size it is given of the live buffer it points to.
     #[allow(unsafe_code)]
     unsafe {
         let size = std::mem::size_of_val(&pids) as libc::c_int;
-        *libc::__error() = 0;
         let found = libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size);
-        if found <= 0 {
-            let e = std::io::Error::last_os_error();
-            return match e.raw_os_error() {
-                Some(0) => Ok(Vec::new()),
-                _ => Err(e),
-            };
-        }
-        let runs = |pid: &libc::pid_t| {
+        let Ok(found) = usize::try_from(found) else {
+            return true;
+        };
+        pids.iter().take(found).any(|pid| {
             let buffer = info.as_mut_ptr().cast();
             libc::proc_pidinfo(*pid, SHORT_INFO, 0, buffer, info.len() as libc::c_int) > 0
-        };
-        let found = pids.into_iter().take(found.unsigned_abs() as usize);
-        Ok(found.filter(runs).map(i32::unsigned_abs).collect())
+        })
     }
 }
 
+/// The processes that still run in the session or the group that process `first` started, whoever
+/// owns them. While there is one, no new process gets that id. A command can leave the group, as
+/// `timeout` does, and stay in the session. An error means the look itself failed.
+#[cfg(target_os = "macos")]
+pub fn members(first: u32) -> std::io::Result<Vec<u32>> {
+    /// As in [`group_runs`]: it answers for none that has ended.
+    const SHORT_INFO: libc::c_int = 13;
+    let Ok(first @ 2..) = libc::pid_t::try_from(first) else {
+        return Ok(Vec::new());
+    };
+    let mut info = [0u8; 64];
+    // SAFETY: each call takes plain integers, or writes at most the size it is given of the live
+    // buffer it points to. Without a buffer, the listing only says how many there are.
+    #[allow(unsafe_code)]
+    unsafe {
+        let count = libc::proc_listallpids(std::ptr::null_mut(), 0);
+        // Some start between the two calls.
+        let mut pids = vec![0 as libc::pid_t; usize::try_from(count).unwrap_or(0) + 256];
+        let size = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
+        let found = libc::proc_listallpids(pids.as_mut_ptr().cast(), size);
+        if count <= 0 || found <= 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        pids.truncate(found.unsigned_abs() as usize);
+        pids.retain(|pid| {
+            let buffer = info.as_mut_ptr().cast();
+            *pid > 1
+                && (libc::getsid(*pid) == first || libc::getpgid(*pid) == first)
+                && libc::proc_pidinfo(*pid, SHORT_INFO, 0, buffer, info.len() as libc::c_int) > 0
+        });
+        Ok(pids.into_iter().map(i32::unsigned_abs).collect())
+    }
+}
+
+/// The processes that still run in the session or the group that process `first` started, whoever
+/// owns them. While there is one, no new process gets that id. A command can leave the group, as
+/// `timeout` does, and stay in the session. An error means the look itself failed.
 #[cfg(target_os = "linux")]
-fn running_in(group: i32) -> std::io::Result<Vec<u32>> {
+pub fn members(first: u32) -> std::io::Result<Vec<u32>> {
     let mut running = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let name = entry?.file_name();
@@ -500,7 +502,9 @@ fn running_in(group: i32) -> std::io::Result<Vec<u32>> {
             continue;
         };
         let stat = String::from_utf8_lossy(&stat);
-        if linux_group(&stat) == Some(group) && parse_linux_stat(&stat).is_some_and(|p| !p.zombie) {
+        if linux_group_and_session(&stat).is_some_and(|ids| ids.contains(&first))
+            && parse_linux_stat(&stat).is_some_and(|p| !p.zombie)
+        {
             running.push(pid);
         }
     }
@@ -508,15 +512,50 @@ fn running_in(group: i32) -> std::io::Result<Vec<u32>> {
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn running_in(_: i32) -> std::io::Result<Vec<u32>> {
+pub fn members(_: u32) -> std::io::Result<Vec<u32>> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// The process group in `/proc/<pid>/stat`, two fields after the state.
+/// Windows has no process groups or sessions like these.
+#[cfg(windows)]
+pub fn members(_: u32) -> std::io::Result<Vec<u32>> {
+    Ok(Vec::new())
+}
+
+/// The process group and session in `/proc/<pid>/stat`, two and three fields after the state.
 #[cfg(any(target_os = "linux", test))]
-fn linux_group(stat: &str) -> Option<i32> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(2)?.parse().ok()
+fn linux_group_and_session(stat: &str) -> Option<[u32; 2]> {
+    let mut rest = stat[stat.rfind(')')? + 1..].split_whitespace().skip(2);
+    Some([rest.next()?.parse().ok()?, rest.next()?.parse().ok()?])
+}
+
+/// Waits until `child` has ended, without reaping it (see [`exited`]), and says whether a signal
+/// ended it.
+#[cfg(unix)]
+pub fn ended_by_signal(child: &std::process::Child) -> bool {
+    loop {
+        // SAFETY: `waitid` writes only the `siginfo_t` it is given, which is plain C data that may
+        // be all zeroes.
+        #[allow(unsafe_code)]
+        let (answer, how) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOWAIT;
+            let answer = libc::waitid(libc::P_PID, child.id(), &mut info, flags);
+            (answer, info.si_code)
+        };
+        if answer == 0 {
+            return how == libc::CLD_KILLED || how == libc::CLD_DUMPED;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+/// Windows ends a process with a code alone, so there it can't be told.
+#[cfg(windows)]
+pub fn ended_by_signal(_: &std::process::Child) -> bool {
+    false
 }
 
 /// Whether process `pid` has `file` open. `false` also when this system can't say.
@@ -580,6 +619,21 @@ pub fn kill_group(pid: u32) {
     let _ = signal_group(pid, libc::SIGKILL);
 }
 
+/// Kills the group process `pid` started, and what left that group and stayed in its session.
+pub(crate) fn kill_session(pid: u32) {
+    // Listed first: the group's end can leave nothing that names the session.
+    let left = members(pid).unwrap_or_default();
+    kill_group(pid);
+    #[cfg(unix)]
+    for member in left {
+        if let Ok(member @ 2..) = i32::try_from(member) {
+            let _ = send(member, libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    drop(left);
+}
+
 #[cfg(windows)]
 pub fn kill_group(pid: u32) {
     let _ = std::process::Command::new("taskkill")
@@ -594,16 +648,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_process_group_is_read_past_any_name() {
+    fn a_process_group_and_session_are_read_past_any_name() {
         let stat = "41 (a) b (c) S 1 40 39 0 -1 4194560";
-        assert_eq!(linux_group(stat), Some(40));
-        assert_eq!(linux_group("41 (a"), None);
+        assert_eq!(linux_group_and_session(stat), Some([40, 39]));
+        assert_eq!(linux_group_and_session("41 (a"), None);
     }
 
     /// Checks the fixed offsets into the kernel's answers against real processes.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn a_group_outlives_its_first_process_and_names_who_holds_a_file() {
+    fn what_a_process_left_running_is_found_and_says_who_holds_a_file() {
         use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let (log, other) = (dir.path().join("log"), dir.path().join("other"));
@@ -614,16 +668,17 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
-        let group = first.id();
+        let id = first.id();
+        assert!(!ended_by_signal(&first));
         first.wait().unwrap();
-        let left = group_members(group).unwrap();
+        let left = members(id).unwrap();
         assert_eq!(left.len(), 1);
-        assert_ne!(left, [group]);
+        assert_ne!(left, [id]);
         assert!(holds_open(left[0], &log));
         assert!(!holds_open(left[0], &other));
-        kill_group(group);
+        kill_session(id);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !group_members(group).unwrap().is_empty() {
+        while !members(id).unwrap().is_empty() {
             assert!(std::time::Instant::now() < until);
             std::thread::sleep(std::time::Duration::from_millis(10));
         }

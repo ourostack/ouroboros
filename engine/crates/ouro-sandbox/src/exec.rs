@@ -109,13 +109,13 @@ fn clip(text: &str, max_chars: usize) -> (String, bool) {
 
 /// Terminates the whole process tree (and the named container, when there is one).
 pub fn kill_tree(pid: u32, container: Option<&ContainerHandle>) {
-    procinfo::kill_group(pid);
+    procinfo::kill_session(pid);
     if let Some(c) = container {
         remove_container(c);
     }
 }
 
-pub fn remove_container(c: &ContainerHandle) {
+pub(crate) fn remove_container(c: &ContainerHandle) {
     let _ = Command::new(c.runtime.binary())
         .args(["rm", "-f", &c.name])
         .stdout(Stdio::null())
@@ -240,7 +240,8 @@ fn write_overflow(dir: &Path, out: &str, err: &str) -> Option<PathBuf> {
 }
 
 /// Starts the command with output going to `log` and returns without waiting. The process
-/// is its own group leader so it survives the caller and can be killed as a tree.
+/// leads its own session, and so its own group: it survives the caller, and what it starts can be
+/// found and killed with it, also where a command such as `timeout` makes a group of its own.
 pub fn spawn_detached(
     launch: Launch,
     fell_back: bool,
@@ -261,7 +262,24 @@ pub fn spawn_detached(
         .stdin(if held { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(again));
-    let child = start(&mut launch.command).map_err(|e| SandboxError::Spawn(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: the closure runs between fork and exec and only makes one direct syscall.
+        #[allow(unsafe_code)]
+        unsafe {
+            launch.command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let child = launch
+        .command
+        .spawn()
+        .map_err(|e| SandboxError::Spawn(e.to_string()))?;
     let pid = child.id();
     Ok(Detached {
         pid,

@@ -458,7 +458,7 @@ impl ToolExecutor for ShellTools {
                 job.map(|job| self.show_job(&job, ctx.trust.is_guest(), 8000))
             }
             "job_kill" => ctx.needs_friend("job_kill").and_then(|()| {
-                let job = self.jobs.kill(&self.job(&call.input, ctx)?.job_id);
+                let job = self.jobs.stop(&self.job(&call.input, ctx)?.job_id);
                 Ok(self.show_job(&job.map_err(|e| e.to_string())?, ctx.trust.is_guest(), 2000))
             }),
             other => Err(format!("unknown tool `{other}`")),

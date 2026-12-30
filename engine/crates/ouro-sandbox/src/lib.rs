@@ -40,9 +40,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 pub use container::{RealContainerProbe, args as container_args, container_path};
-pub use exec::{
-    ContainerHandle, Detached, Launch, RunOutput, exit_code, kill_tree, remove_container,
-};
+pub use exec::{ContainerHandle, Detached, Launch, RunOutput, exit_code, kill_tree};
 pub use landlock::{
     MAX_KNOWN_ABI, RulesetPlan, file_only, handled_fs, plan as landlock_plan, read_rights,
     write_rights,
@@ -57,8 +55,8 @@ pub use probe::{
     windows_report,
 };
 pub use procinfo::{
-    ProcInfo, booted_at, group_members, holds_lock, holds_open, inspect as inspect_process,
-    is_alive, kill_group, parse_linux_stat, parse_ps,
+    ProcInfo, booted_at, ended_by_signal, holds_lock, holds_open, inspect as inspect_process,
+    is_alive, kill_group, members, parse_linux_stat, parse_ps,
 };
 pub use seatbelt::{GUEST_PROGRAMS, profile as seatbelt_profile};
 pub use seccomp::{
