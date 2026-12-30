@@ -27,6 +27,7 @@ use crate::canonical_session;
 use crate::hands::messages;
 use crate::heart::asks;
 use crate::heart::git::{address, git_in, run_until};
+use crate::heart::habit_pause;
 use crate::heart::monitors::{self, Watched};
 use crate::senses::peers;
 use crate::senses::teams_endpoint::{self, Word};
@@ -1054,8 +1055,12 @@ impl Copies {
             &tasks,
             store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
         );
-        // A watch or a handed-off job is told of only by its own machine.
-        tasks.retain(|t| !paused_here(t) && !crate::heart::hand_off::stays(store, &t.id));
+        // A watch or a handed-off job is told of only by its own machine. A stale pause
+        // question rests only here: another copy can still have the current file.
+        tasks.retain(|t| {
+            let stale = t.status == "rested" && t.id.starts_with(habit_pause::PREFIX);
+            !stale && !paused_here(t) && !crate::heart::hand_off::stays(store, &t.id)
+        });
         // Until the task is settled, how its run ended is not the last word on it.
         for t in tasks.iter().filter(|t| t.status == "running") {
             let mut runs = turns.iter_mut();
@@ -1591,6 +1596,14 @@ impl Copies {
                     }
                 }
                 None => {
+                    // Task notes can arrive before the file. Leave the question with its sender
+                    // until this copy can verify the pause, but always learn a final decision.
+                    if task.enabled
+                        && task.id.starts_with(habit_pause::PREFIX)
+                        && habit_pause::current(&self.store, &task.id)?.is_none()
+                    {
+                        continue;
+                    }
                     self.store.create_scheduled_task(&task)?;
                     learn(&task)?;
                 }

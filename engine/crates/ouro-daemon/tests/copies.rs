@@ -1489,6 +1489,64 @@ fn a_good_morning_sent_meanwhile_does_not_swallow_the_answer() {
 }
 
 #[test]
+fn a_pause_question_can_reach_its_machine_before_the_habit_file() {
+    let w = World::new();
+    let pause = "---\nstatus: paused\nmachine: studio\npause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nRun the errand.\n";
+    let file = |machine| w.root(machine).join("habits/errand.md");
+    std::fs::write(file("mini"), pause).unwrap();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let both = [&a, &b];
+    let question = "habit `errand` back on?";
+
+    // Exchange task notes while the habit file is still on the first machine only.
+    a.remind("later", T0 + 30 * MINUTE);
+    w.pass(2 * MINUTE, &both);
+    assert!(b.store.get_scheduled_task("later").unwrap().is_some());
+    assert_eq!(total(&both, question), 0);
+
+    std::fs::write(file("studio"), pause).unwrap();
+    w.pass(3 * MINUTE, &both);
+    assert_eq!(total(&both, question), 1);
+    assert_eq!(b.asked(question), 1);
+    assert_eq!(total(&both, "Run the errand."), 0);
+    for copy in both {
+        assert_eq!(std::fs::read_to_string(file(copy.machine)).unwrap(), pause);
+    }
+}
+
+#[test]
+fn a_copied_database_without_the_habit_file_cannot_retire_the_original_question() {
+    let w = World::new();
+    std::fs::write(
+        w.root("mini").join("habits/errand.md"),
+        "---\nstatus: paused\npause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nRun the errand.\n",
+    )
+    .unwrap();
+    let a = w.start("mini");
+    assert!(a.scheduler.tick().errors.is_empty());
+    w.copy_database();
+    let b = w.start("studio");
+    // The backup hears the original task, but its own copy of the file is missing.
+    for _ in 0..8 {
+        w.clock.advance(15 * SECOND);
+        a.copies.beat();
+        b.copies.beat();
+        assert!(b.scheduler.tick().errors.is_empty());
+    }
+    assert!(
+        b.store
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .any(|task| task.status == "rested")
+    );
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(a.asked("habit `errand` back on?"), 1);
+    assert_eq!(b.asked("habit `errand` back on?"), 0);
+    assert_eq!(total(&[&a, &b], "Run the errand."), 0);
+}
+
+#[test]
 fn a_task_cancelled_on_one_copy_runs_on_none() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));

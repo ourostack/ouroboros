@@ -239,6 +239,14 @@ pub(super) fn save(
     .map_err(|e| e.to_string())
 }
 
+pub(super) fn current(arc: &ArcStore, task: &str) -> ouro_arc::Result<Option<ouro_arc::Record>> {
+    let id = task.strip_suffix("-why").unwrap_or(task);
+    Ok(arc
+        .list(KIND_HABITS)?
+        .into_iter()
+        .find(|rec| Pause::read(&rec.body).is_some_and(|p| p.task_id(&rec.id) == id)))
+}
+
 /// Recheck at delivery: another turn may have changed the pause or lowered the habit's trust.
 pub(super) fn retire_if_stale(
     arc: &ArcStore,
@@ -246,10 +254,7 @@ pub(super) fn retire_if_stale(
 ) -> ouro_arc::Result<bool> {
     let task = &claimed.task.id;
     let id = task.strip_suffix("-why").unwrap_or(task);
-    let current = arc
-        .list(KIND_HABITS)?
-        .into_iter()
-        .find(|rec| Pause::read(&rec.body).is_some_and(|p| p.task_id(&rec.id) == id));
+    let current = current(arc, task)?;
     // A cancellation or a new owner can get here between the claim and the worker starting.
     if !arc.get_scheduled_task(task)?.is_some_and(|saved| {
         saved.body.status == "running"
