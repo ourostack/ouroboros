@@ -743,7 +743,7 @@ fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<MonitorWake> {
 }
 
 /// Held while monitors are scanned or a wake is settled, so no two act on one monitor at once.
-pub(super) fn scanning() -> MutexGuard<'static, ()> {
+pub(crate) fn scanning() -> MutexGuard<'static, ()> {
     static SCANNING: Mutex<()> = Mutex::new(());
     SCANNING.lock().unwrap_or_else(PoisonError::into_inner)
 }

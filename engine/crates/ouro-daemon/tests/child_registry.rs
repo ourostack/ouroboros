@@ -590,17 +590,17 @@ fn only_the_sub_agents_of_the_chat_that_said_wait_are_held() {
     };
     assert_eq!(running("chat-1"), ["HOLD: draft the long report"]);
 
-    assert!(!runner.pause_jobs("chat-3", Hold::All));
+    assert!(!runner.pause_jobs("chat-3", Hold::All, None));
     // It does nothing now that can't be undone.
-    assert!(!runner.pause_jobs("chat-1", Hold::CannotUndo));
-    assert!(runner.pause_jobs("chat-1", Hold::All));
+    assert!(!runner.pause_jobs("chat-1", Hold::CannotUndo, None));
+    assert!(runner.pause_jobs("chat-1", Hold::All, None));
     assert!(running("chat-1").is_empty());
     let elsewhere = work("chat-2", json!({"do": "stop"}));
     assert!(!elsewhere.contains("Stopped"), "{elsewhere}");
     let on = work("chat-1", json!({"do": "carry_on", "job": theirs}));
     assert!(on.contains(&format!("Carrying on: {theirs}")), "{on}");
 
-    assert!(runner.pause_jobs("chat-1", Hold::All));
+    assert!(runner.pause_jobs("chat-1", Hold::All, None));
     let off = work("chat-1", json!({"do": "stop"}));
     assert!(off.contains(&format!("Stopped: {theirs}")), "{off}");
     let ended = |session: &str, id: &str| {
@@ -610,4 +610,33 @@ fn only_the_sub_agents_of_the_chat_that_said_wait_are_held() {
     assert_eq!(ended("chat-1", &theirs), "cancelled");
     gate.open();
     assert_eq!(ended("chat-2", &other), "completed");
+}
+
+/// A job may be over, or not have begun, while a sub-agent it started works on.
+#[test]
+fn the_sub_agents_of_a_job_are_held_with_the_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Arc::new(Daemon::open(synthetic_bundle(dir.path())).unwrap());
+    let (gate, model) = gated_model();
+    let job = json!({"job": "Compare the trams.", "done_when": "Every fare is in the table."});
+    let handed = call(&daemon, &model, "chat-1", "hand_off", job);
+    let id = handed["handed_off"][0].as_str().unwrap().to_string();
+    let session = format!("scheduled:{id}");
+    let child = spawn_child(&daemon, &model, &session, "HOLD: read the fares");
+    gate.wait_until_holding(1);
+    let runner = DaemonTurnRunner::new(Arc::clone(&daemon), Arc::clone(&model), LaneName::Outward);
+    let work = |input: Value| call(&daemon, &model, "chat-1", "paused_work", input).to_string();
+
+    assert!(runner.pause_jobs("chat-1", Hold::All, None));
+    assert!(runner.jobs(&session).is_empty(), "its sub-agent runs on");
+    let off = work(json!({"do": "stop"}));
+    assert!(off.contains(&format!("Stopped: {id}")), "{off}");
+    // No turn of a dropped job runs any more, so its own session can't be asked.
+    let give_up = Instant::now() + Duration::from_secs(60);
+    while record(&daemon, &child)["state"] == "running" {
+        assert!(Instant::now() < give_up, "its sub-agent never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(record(&daemon, &child)["result"]["status"], "cancelled");
+    gate.open();
 }

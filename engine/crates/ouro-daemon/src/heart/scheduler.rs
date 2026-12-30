@@ -58,7 +58,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError, Weak};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 /// How often the scheduler thread reads job monitors between ticks.
@@ -822,6 +822,10 @@ pub fn run_habit_now_on_daemon(
 const TASKS: usize = 0;
 const HABITS: usize = 1;
 
+/// How long a stop waits for the call a job on hold is in.
+// 10 s: this lane 12-29, ouroboros#4105, most calls end sooner, and a frozen command never does; guess, not measured
+const HELD_CALL_ENDS: Duration = Duration::from_secs(10);
+
 /// Starts a claimed task's turn beside the loop that claimed it, given the pass's time.
 type StartRun<'a> = &'a dyn Fn(&ArcStore, &ClaimedScheduledTask, u64) -> std::io::Result<()>;
 
@@ -1224,6 +1228,15 @@ impl BackgroundScheduler {
                 c.tasks_to_leave()
             });
             match left {
+                Ok(ids) => skipped_task_ids.extend(ids),
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    return;
+                }
+            }
+            // A job on hold isn't started only to be paused: each start without a step counts
+            // against it, and it would be given up after a few restarts.
+            match hand_off::on_hold(arc) {
                 Ok(ids) => skipped_task_ids.extend(ids),
                 Err(e) => {
                     report.errors.push(e.to_string());
@@ -1821,6 +1834,7 @@ impl BackgroundScheduler {
                     };
                     let went = Went {
                         key: &key,
+                        now_ms: finished_ms,
                         text: wrote.as_deref(),
                         stopped,
                         again: again.is_some(),
@@ -2119,7 +2133,14 @@ impl BackgroundScheduler {
                     !*stopped
                 };
                 let (kicked, never) = (AtomicBool::new(run_on_start), AtomicBool::new(false));
-                let this = &self;
+                let this = Arc::new(self);
+                let runs = Mutex::new(Vec::new());
+                // Stopping waits for these, by the job each is of.
+                let keep = |job: String, run: JoinHandle<()>| {
+                    let mut runs = runs.lock().unwrap_or_else(PoisonError::into_inner);
+                    runs.retain(|(_, run): &(String, JoinHandle<()>)| !run.is_finished());
+                    runs.push((job, run));
+                };
                 std::thread::scope(|threads| {
                     // Job monitors are read every second on a thread of their own, so a slow pass
                     // doesn't hold them up, and one that fires has its task claimed at once.
@@ -2128,17 +2149,20 @@ impl BackgroundScheduler {
                             // Each on a thread of its own: one goes on for as long as its turn.
                             for (arc, due) in this.asks_due() {
                                 let id = due.id().to_string();
-                                let started = std::thread::Builder::new()
+                                let job = due.job().unwrap_or_default().to_string();
+                                let asks = Arc::clone(&this);
+                                let run = std::thread::Builder::new()
                                     .name("ouro-job-ask".into())
-                                    .spawn_scoped(threads, move || {
-                                        this.asks.work(&this.daemon, &arc, &this.lanes, &due);
+                                    .spawn(move || {
+                                        asks.asks.work(&asks.daemon, &arc, &asks.lanes, &due);
                                     });
-                                if started.is_err() {
-                                    this.asks.leave(&id);
+                                match run {
+                                    Ok(run) => keep(job, run),
+                                    Err(_) => this.asks.leave(&id),
                                 }
                             }
-                            let now_ms = self.daemon.clock().now_ms();
-                            if !crate::heart::monitors::scan(&self.daemon, now_ms)
+                            let now_ms = this.daemon.clock().now_ms();
+                            if !crate::heart::monitors::scan(&this.daemon, now_ms)
                                 .fired
                                 .is_empty()
                             {
@@ -2153,19 +2177,21 @@ impl BackgroundScheduler {
                     threads.spawn(|| {
                         let start = AtomicBool::new(run_on_start);
                         while wait(interval, &start) {
-                            self.tick_habits(&mut TickReport::default());
+                            this.tick_habits(&mut TickReport::default());
                         }
                     });
                     // This thread alone claims tasks, and each turn it starts gets its own, so a
-                    // long one holds up no other. Stopping waits for the turns still going.
+                    // long one holds up no other.
                     let start = |arc: &ArcStore, claimed: &ClaimedScheduledTask, now_ms: u64| {
                         let (arc, claimed) = (arc.clone(), claimed.clone());
-                        std::thread::Builder::new()
+                        let (this, id) = (Arc::clone(&this), claimed.task.id.clone());
+                        let run = std::thread::Builder::new()
                             .name("ouro-task-run".into())
-                            .spawn_scoped(threads, move || {
+                            .spawn(move || {
                                 this.run_task(&arc, claimed, now_ms, &mut TickReport::default());
-                            })
-                            .map(|_| ())
+                            })?;
+                        keep(id, run);
+                        Ok(())
                     };
                     let ticked =
                         || TICKED_MS.store(this.daemon.clock().now_ms(), Ordering::Relaxed);
@@ -2175,6 +2201,20 @@ impl BackgroundScheduler {
                         ticked();
                     }
                 });
+                // Stopping waits for the turns still going, but not for a job on hold, which may
+                // stay so for days. It is cut off as by a restart, and is still on hold after it.
+                // A call it is in gets a while to end, since a command it froze never does.
+                let calls_until = Instant::now() + HELD_CALL_ENDS;
+                let going = |(id, run): &(String, JoinHandle<()>)| {
+                    let held = this.daemon.held_job(id);
+                    let waits_for =
+                        |held: CancelToken| held.has_call() && Instant::now() < calls_until;
+                    !run.is_finished() && held.is_none_or(waits_for)
+                };
+                let runs = runs.into_inner().unwrap_or_else(PoisonError::into_inner);
+                while runs.iter().any(going) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             })
             .ok();
 
@@ -2483,7 +2523,7 @@ impl HabitRunner for LiveHabitRunner {
                 );
             }
         };
-        let handed_off = InTurn::begin(&self.store, &self.redactor, &session, trust);
+        let handed_off = InTurn::begin(&self.store, &self.redactor, &session, trust, None, false);
         let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());
@@ -2508,10 +2548,7 @@ impl HabitRunner for LiveHabitRunner {
             &history,
             outcome.as_ref().is_ok_and(crate::answered_or_waits),
         );
-        handed_off.end(
-            &history,
-            outcome.as_ref().is_ok_and(crate::answered_or_waits),
-        );
+        handed_off.end(&history, outcome.as_ref().ok(), self.clock.now_ms());
         let outcome = outcome.map_err(|e| e.to_string())?;
         let new_gen = persist_session_history_cas(
             &self.store,

@@ -4432,7 +4432,9 @@ impl Daemon {
                     "tool": c.tool_call.name,
                     "arguments": c.tool_call.input,
                     "digest": c.digest,
-                    "expires_at_ms": c.expires_at_ms,
+                    // The time to answer stands still while its job is on hold.
+                    "expires_at_ms": c.left_ms.map_or(c.expires_at_ms, |left| now + left),
+                    "on_hold": c.left_ms.is_some(),
                     "min_approver_trust": c.min_approver_trust,
                 })
             })
@@ -5363,7 +5365,20 @@ impl Daemon {
             Some(scope) => token.with_foreground_scope(scope),
             None => token,
         };
+        if let Ok(store) = self.arc_store() {
+            paused_work::begin(&store, session, &token);
+        }
         (token, listing)
+    }
+
+    /// What works beside the turns of a chat, which its people can tell to wait.
+    pub(crate) fn background(&self, store: &ArcStore) -> paused_work::Background {
+        paused_work::Background::new(store, &self.steering, &self.clock)
+    }
+
+    /// The control handle of the turn of the handed-off job `id`, while that is on hold.
+    pub(crate) fn held_job(&self, id: &str) -> Option<CancelToken> {
+        paused_work::turn_of(&self.steering, id).filter(CancelToken::is_paused)
     }
 
     /// Every turn running now, oldest first: the sense host's conversations (`sense_host`, else
@@ -7241,7 +7256,10 @@ impl Daemon {
                         ),
                     )),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
-                    Arc::new(paused_work::PausedWork::new(req, &shared.arc)),
+                    Arc::new(paused_work::PausedWork::new(
+                        req,
+                        self.background(&shared.arc),
+                    )),
                 ])),
             )
         };
@@ -7467,7 +7485,14 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
-        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
+        let handed_off = InTurn::begin(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            req.trust,
+            req.inbound_key.as_deref(),
+            heart::asks::goes_on(req.inbound_key.as_deref()),
+        );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -7513,7 +7538,7 @@ impl Daemon {
             _ => None,
         };
         own_jobs.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
-        handed_off.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
+        handed_off.end(&history, outcome.as_ref().ok(), self.clock.now_ms());
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
         if let Some(result) = refused {
             return result.map(|r| self.finish(&cfg, r));
@@ -8152,7 +8177,14 @@ impl Daemon {
         cancel.beat();
         let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
         cancel.beat();
-        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
+        let handed_off = InTurn::begin(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            req.trust,
+            original_key.as_deref(),
+            true,
+        );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -8249,7 +8281,7 @@ impl Daemon {
         };
         let finished = resume.result.as_ref().is_ok_and(answered_or_waits);
         own_jobs.end(&history, finished);
-        handed_off.end(&history, finished);
+        handed_off.end(&history, resume.result.as_ref().ok(), self.clock.now_ms());
         ouro_core::turn::turn_end(&deps, &cfg, turn_sense(req), &resume.result);
         let undelivered = listing.as_mut().map_or(0, OwnTurnListing::settle);
         let disposition = resume.disposition;

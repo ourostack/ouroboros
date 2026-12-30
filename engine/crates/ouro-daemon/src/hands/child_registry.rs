@@ -23,7 +23,7 @@
 use super::SUBAGENT_ARC_KIND;
 use ouro_arc::{ArcStore, Record};
 use ouro_core::{
-    CancelToken, OsRng, SubagentResult, SubagentState, SubagentStatus, Usage, random_hex,
+    CancelToken, OsRng, SubagentResult, SubagentState, SubagentStatus, Trust, Usage, random_hex,
 };
 use ouro_sandbox::{ProcInfo, inspect_process};
 use ouro_sense_host::runner::{Hold, RunningJob, cannot_undo};
@@ -172,6 +172,31 @@ struct Child {
     result: Option<SubagentResult>,
     /// Whether `result` is saved too, so the entry can go and the store answer for it.
     saved: bool,
+    /// The chat that hasn't been told of the hold.
+    untold: Option<Owed>,
+}
+
+#[derive(Clone)]
+struct Owed {
+    chat: String,
+    /// The `send_message` arguments that reach the person there.
+    to: Option<Value>,
+    /// How often the child had gone on when it was held.
+    nth: u64,
+}
+
+/// A held sub-agent whose chat hasn't been told.
+pub(crate) struct Untold {
+    pub(crate) id: String,
+    /// Which of its holds this is.
+    pub(crate) nth: u64,
+    pub(crate) chat: String,
+    /// The `send_message` arguments that reach the person there.
+    pub(crate) to: Option<Value>,
+    /// The session that started it.
+    pub(crate) session: String,
+    pub(crate) task: String,
+    pub(crate) trust: Trust,
 }
 
 impl Child {
@@ -241,6 +266,7 @@ impl ChildRegistry {
                     record: record.clone(),
                     result: None,
                     saved: false,
+                    untold: None,
                 },
             );
         }
@@ -356,22 +382,27 @@ impl ChildRegistry {
 
     /// Holds the children of `session` that run here, all or just `which`. Whether any is held
     /// now.
-    pub(crate) fn pause(&self, session: &str, which: Hold) -> bool {
+    pub(crate) fn pause(&self, session: &str, which: Hold, those: Option<&[String]>) -> bool {
         let children = self.lock();
-        let running = children.values().filter(|c| c.runs_for(session));
-        let held = running.filter(|c| which == Hold::All || cannot_undo(&c.cancel.under_way()));
-        held.map(|child| child.cancel.pause()).count() > 0
+        let running = children.iter().filter(|(id, child)| {
+            child.runs_for(session) && those.is_none_or(|those| those.contains(id))
+        });
+        let held =
+            running.filter(|(_, c)| which == Hold::All || cannot_undo(&c.cancel.under_way()));
+        held.map(|(_, child)| child.cancel.pause()).count() > 0
     }
 
     /// The children of `session` that run here and aren't held.
     pub(crate) fn running(&self, session: &str) -> Vec<RunningJob> {
         let children = self.lock();
-        let running = children.values().filter(|c| c.runs_for(session));
-        let running = running.filter(|c| !c.cancel.is_paused());
+        let running = children.iter().filter(|(_, c)| c.runs_for(session));
+        let running = running.filter(|(_, c)| !c.cancel.is_paused());
         running
-            .map(|c| RunningJob {
+            .map(|(id, c)| RunningJob {
+                id: id.clone(),
                 task: c.record["task"].as_str().unwrap_or_default().to_string(),
                 calls: c.cancel.under_way(),
+                ..RunningJob::default()
             })
             .collect()
     }
@@ -387,6 +418,57 @@ impl ChildRegistry {
             false => {
                 child.cancel.carry_on();
             }
+        }
+    }
+
+    /// `chat` is to be told of the held children of `session`, of `those` when given.
+    pub(crate) fn tell(
+        &self,
+        chat: &str,
+        session: &str,
+        those: Option<&[String]>,
+        to: Option<Value>,
+    ) {
+        for (id, child) in self.lock().iter_mut() {
+            let named = those.is_none_or(|those| those.contains(id));
+            if named && child.runs_for(session) && child.cancel.is_paused() {
+                child.untold = Some(Owed {
+                    chat: chat.into(),
+                    to: to.clone(),
+                    nth: child.cancel.went_on(),
+                });
+            }
+        }
+    }
+
+    /// The held children whose chat is still to be told, oldest first.
+    pub(crate) fn untold(&self) -> Vec<Untold> {
+        let children = self.lock();
+        let untold = children.iter().filter_map(|(id, child)| {
+            let Owed { chat, to, nth } = child.untold.clone()?;
+            let holds = child.runs_for(&child.session)
+                && child.cancel.is_paused()
+                && child.cancel.went_on() == nth;
+            let text = |key: &str| child.record[key].as_str().unwrap_or_default();
+            holds.then(|| Untold {
+                id: id.clone(),
+                nth,
+                chat,
+                to,
+                session: child.session.clone(),
+                task: text("task").into(),
+                trust: Trust::parse(text("trust")).unwrap_or(Trust::Stranger),
+            })
+        });
+        let mut untold: Vec<_> = untold.collect();
+        untold.sort_by(|a, b| a.id.cmp(&b.id));
+        untold
+    }
+
+    /// The chat has been told of `held`, or is about to be.
+    pub(crate) fn told(&self, held: &Untold) {
+        if let Some(child) = self.lock().get_mut(&held.id) {
+            child.untold.take_if(|owed| owed.nth == held.nth);
         }
     }
 
@@ -696,6 +778,7 @@ mod tests {
                 record: json!({"id": "sub-mem"}),
                 result: None,
                 saved: false,
+                untold: None,
             },
         );
         let waiter = {
@@ -830,7 +913,7 @@ mod tests {
         };
         let (reads, _reading) = start("sub-reads", false);
         let (sends, _sending) = start("sub-sends", true);
-        assert!(registry.pause("s", Hold::CannotUndo));
+        assert!(registry.pause("s", Hold::CannotUndo, None));
         assert!(sends.is_paused() && !reads.is_paused());
     }
 

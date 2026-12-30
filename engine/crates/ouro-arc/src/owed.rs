@@ -331,6 +331,11 @@ impl ArcStore {
         })
     }
 
+    /// Whether the side turn `side_turn` answers `inbound_key`, as [`Self::answer_beside`] keeps it.
+    pub fn answers_beside(&self, side_turn: &str, inbound_key: &str) -> Result<bool> {
+        self.flag(&beside_flag(side_turn, inbound_key))
+    }
+
     /// Takes back [`Self::join_turn`]: the turn ended without an answer for it.
     pub fn leave_turn(&self, turn_key: &str, inbound_key: &str) -> Result<()> {
         self.transaction(|tx| {
@@ -649,6 +654,9 @@ mod tests {
 
         write("taken", "c1", json!("m45"));
         store.answer_beside("side:asked", "taken", 1_000).unwrap();
+        assert!(store.answers_beside("side:asked", "taken").unwrap());
+        assert!(!store.answers_beside("side:taken", "taken").unwrap());
+        assert!(!store.answers_beside("side:asked", "asked").unwrap());
         assert_eq!(read().unwrap(), ["41", "m42", "m44"]);
         let side = store.read_by_answer("side:asked", "asked", 0).unwrap();
         assert_eq!(side.unwrap(), ["m42", "m45"]);

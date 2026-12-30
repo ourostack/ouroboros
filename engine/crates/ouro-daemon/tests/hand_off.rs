@@ -9,12 +9,16 @@ use ouro_core::{
     Clock, ContentBlock, ManualClock, Message, ModelError, ModelExecutor, ModelRequest, Role, Trust,
 };
 use ouro_daemon::heart::monitors::scan;
-use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
-use ouro_sense_host::runner::ReplyTo;
+use ouro_daemon::{
+    BackgroundScheduler, Daemon, DaemonTurnRunner, SchedulerConfig, SyntheticModel, TurnRequest,
+};
+use ouro_mind::LaneName;
+use ouro_sense_host::runner::{Hold, ReplyTo, TurnRunner};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
 const MINUTE: u64 = 60_000;
@@ -1460,4 +1464,418 @@ fn a_habit_a_job_makes_says_who_asked_for_the_job() {
         origin.contains("Nora (friend_id: friend-nora)") && origin.contains("teams:conv-nora"),
         "{origin}"
     );
+}
+
+/// Lets what waits at it on only once the test says so.
+#[derive(Default)]
+struct Door {
+    /// How many have come to it, and whether it is open.
+    state: Mutex<(usize, bool)>,
+    moved: Condvar,
+}
+
+impl Door {
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        self.moved.notify_all();
+        let shut = |state: &mut (usize, bool)| !state.1;
+        let (_open, late) = self.moved.wait_timeout_while(state, LONG, shut).unwrap();
+        assert!(!late.timed_out(), "nobody opened the door");
+    }
+
+    fn wait_for_someone(&self) {
+        let state = self.state.lock().unwrap();
+        let nobody = |state: &mut (usize, bool)| state.0 == 0;
+        let (_state, late) = self.moved.wait_timeout_while(state, LONG, nobody).unwrap();
+        assert!(!late.timed_out(), "nobody came to the door");
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.moved.notify_all();
+    }
+}
+
+const LONG: Duration = Duration::from_secs(60);
+
+/// Lets the job go on however the test ends, so that a failed one doesn't hang.
+struct LetGo<'a>(&'a World, &'a Door);
+
+impl Drop for LetGo<'_> {
+    fn drop(&mut self) {
+        self.1.open();
+        self.0.runner().carry_on_jobs("cli");
+    }
+}
+
+/// A job whose first step waits at the door, and that reads its schedule before it is done.
+fn at_the_door() -> (World, Arc<Door>) {
+    let door = Arc::new(Door::default());
+    let waits = Arc::clone(&door);
+    let w = world(model(move |_, request| {
+        if has_result(request) {
+            return Ok(say("Tram A is 2 euros cheaper."));
+        }
+        waits.pass();
+        Ok(call("look", "list_scheduled_tasks", json!({})))
+    }));
+    (w, door)
+}
+
+impl World {
+    /// What the sense host asks of the daemon for a chat.
+    fn runner(&self) -> DaemonTurnRunner {
+        let model = Arc::clone(&self.model) as Arc<dyn ModelExecutor>;
+        DaemonTurnRunner::new(Arc::clone(&self.daemon), model, LaneName::Outward)
+    }
+
+    fn paused_work(&self, input: &Value) -> String {
+        let (text, is_error) = self.tool(Trust::Family, "paused_work", input);
+        assert!(!is_error, "{text}");
+        text
+    }
+
+    /// Runs `during` while the one job handed off is held in its first step, whose tool call
+    /// would come next.
+    fn while_held(&self, door: &Door, during: impl FnOnce(&str)) {
+        let id = self.hand_off(&comparison()).remove(0);
+        std::thread::scope(|threads| {
+            threads.spawn(|| self.scheduler.tick());
+            let _ends = LetGo(self, door);
+            door.wait_for_someone();
+            assert!(self.runner().pause_jobs("cli", Hold::All, None));
+            assert!(self.runner().jobs("cli").is_empty());
+            door.open();
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(self.model.requests().len(), 1, "it went on");
+            during(&id);
+        });
+    }
+}
+
+#[test]
+fn a_handed_off_job_waits_when_they_say_so_and_carries_on_from_there() {
+    let (w, door) = at_the_door();
+    w.while_held(&door, |id| {
+        let said = w.paused_work(&json!({"do": "carry_on", "job": id}));
+        assert!(said.contains(&format!("Carrying on: {id}")), "{said}");
+    });
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("Tram A is 2 euros cheaper."), "{sent:#?}");
+}
+
+#[test]
+fn a_bare_carry_on_lets_a_held_job_go_on() {
+    let (w, door) = at_the_door();
+    w.while_held(&door, |_| w.runner().carry_on_jobs("cli"));
+    w.settle();
+    assert_eq!(w.sent().len(), 1);
+}
+
+#[test]
+fn a_held_job_that_is_stopped_or_cancelled_ends_and_wakes_nobody() {
+    for tool in ["paused_work", "cancel_scheduled_task"] {
+        let (w, door) = at_the_door();
+        w.while_held(&door, |id| match tool {
+            "paused_work" => {
+                let said = w.paused_work(&json!({"do": "stop"}));
+                assert!(said.contains(&format!("Stopped: {id}")), "{said}");
+                assert!(said.contains("hand it off again"), "{said}");
+            }
+            _ => {
+                let (text, is_error) = w.tool(Trust::Family, tool, &json!({"id": id}));
+                assert!(!is_error, "{text}");
+            }
+        });
+        w.settle();
+        assert_eq!(w.sent(), Vec::<String>::new(), "{tool}");
+        assert!(!w.runner().pause_jobs("cli", Hold::All, None), "{tool}");
+    }
+}
+
+/// What a side turn started may be what the messages it had asked for.
+#[test]
+fn a_job_says_which_side_turn_handed_it_off() {
+    let (w, door) = at_the_door();
+    let mut req = TurnRequest::new("cli#side", &format!("/tool hand_off {}", comparison()));
+    req.trust = Trust::Family;
+    req.beside = Some(true);
+    req.inbound_key = Some("side:k2".into());
+    let side = w.daemon.run_turn_arc(&req, Arc::new(SyntheticModel));
+    side.unwrap();
+    w.hand_off(&comparison());
+    std::thread::scope(|threads| {
+        threads.spawn(|| w.scheduler.tick());
+        door.wait_for_someone();
+        let jobs = w.runner().jobs("cli");
+        let started: Vec<_> = jobs.iter().map(|job| job.beside.as_deref()).collect();
+        assert_eq!(started, [Some("side:k2"), None]);
+        door.open();
+    });
+    w.settle();
+}
+
+#[test]
+fn only_the_jobs_of_the_chat_that_said_wait_are_held() {
+    let (w, door) = at_the_door();
+    w.hand_off(&comparison());
+    std::thread::scope(|threads| {
+        threads.spawn(|| w.scheduler.tick());
+        door.wait_for_someone();
+        let jobs = w.runner().jobs("cli");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].task, "Compare tram A and tram B.");
+        assert!(w.runner().jobs("another-chat").is_empty());
+        assert!(!w.runner().pause_jobs("another-chat", Hold::All, None));
+        // It only thinks, and that can be undone.
+        assert!(!w.runner().pause_jobs("cli", Hold::CannotUndo, None));
+        door.open();
+    });
+    w.settle();
+    assert_eq!(w.sent().len(), 1);
+}
+
+/// Starts count against a turn that finishes no step, so one on hold must not be started.
+#[test]
+fn a_job_told_to_wait_is_still_on_hold_after_any_number_of_restarts() {
+    let mut w = world(model(|_, _| Ok(say("Tram B, after all."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    assert!(w.runner().pause_jobs("cli", Hold::All, None));
+    for _ in 0..5 {
+        w.teams.take().unwrap().close(&w.daemon);
+        (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
+        w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+        w.settle();
+        assert_eq!(w.model.requests().len(), 0, "it went on");
+        assert!(w.runner().jobs("cli").is_empty());
+        assert_eq!(w.sent(), Vec::<String>::new());
+    }
+    let said = w.paused_work(&json!({"do": "carry_on"}));
+    assert!(said.contains(&id), "{said}");
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("Tram B, after all."));
+}
+
+/// The step it was in may still end and be saved, which is no reason not to tell of the hold.
+#[test]
+fn a_hold_the_turn_could_not_tell_of_is_told_once() {
+    let (w, door) = at_the_door();
+    let id = w.hand_off(&comparison()).remove(0);
+    std::thread::scope(|threads| {
+        threads.spawn(|| w.scheduler.tick());
+        let _ends = LetGo(&w, &door);
+        door.wait_for_someone();
+        assert!(w.runner().pause_jobs("cli", Hold::All, None));
+        let those = [id.clone()];
+        w.runner().say_jobs_held("cli", &those, false, None);
+        w.runner().say_jobs_held("cli", &those, false, None);
+        door.open();
+        std::thread::sleep(Duration::from_millis(500));
+        w.settle();
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(sent[0].contains("so it is on hold"), "{sent:#?}");
+    });
+}
+
+#[test]
+fn only_the_jobs_named_are_held() {
+    let (w, door) = at_the_door();
+    let wrong = w.hand_off(&comparison()).remove(0);
+    let right = w.hand_off(&comparison()).remove(0);
+    door.open();
+    assert!(
+        w.runner()
+            .pause_jobs("cli", Hold::All, Some(std::slice::from_ref(&wrong)))
+    );
+    let running = w.runner().jobs("cli");
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].id, right);
+    w.settle();
+    assert_eq!(w.sent().len(), 1);
+    w.paused_work(&json!({"do": "stop", "job": wrong}));
+}
+
+#[test]
+fn a_job_on_hold_does_not_hold_up_a_stop() {
+    let (w, door) = at_the_door();
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&w.daemon),
+        Arc::clone(&w.model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig {
+            tick_interval: Duration::from_millis(10),
+            ..SchedulerConfig::default()
+        },
+    );
+    let id = w.hand_off(&comparison()).remove(0);
+    w.clock.advance(1_000);
+    let running = scheduler.spawn();
+    door.wait_for_someone();
+    assert!(w.runner().pause_jobs("cli", Hold::All, None));
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        running.stop();
+        tell.send(()).unwrap();
+    });
+    told.recv_timeout(LONG).expect("the stop waited for it");
+    assert_eq!(w.status(&id), "running", "as after a crash");
+    door.open();
+    // Its turn is still there in this process, and ends with it.
+    w.paused_work(&json!({"do": "stop"}));
+}
+
+#[test]
+fn a_job_left_on_hold_is_asked_about_once_and_reads_new_words_when_it_goes_on() {
+    let (w, door) = at_the_door();
+    w.while_held(&door, |id| {
+        let (text, is_error) = w.hand_off_as(
+            Trust::Family,
+            &json!({"id": id, "say": "Student fares too"}),
+        );
+        assert!(!is_error && text.contains("on hold"), "{text}");
+        for _ in 0..2 {
+            w.clock.advance(40 * MINUTE);
+            w.settle();
+        }
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(sent[0].contains("still on hold"), "{sent:#?}");
+        assert!(sent[0].contains("carry on or be dropped"), "{sent:#?}");
+        w.paused_work(&json!({"do": "carry_on"}));
+    });
+    w.settle();
+    // Only the job itself is told so.
+    let read = w.model.requests().iter().any(|request| {
+        let mut texts = request.messages.iter().map(|m| m.text());
+        texts.any(|text| {
+            text.contains("this job came from tells you") && text.contains("Student fares too")
+        })
+    });
+    assert!(read, "it never read it: {:#?}", w.model.prompts());
+    assert_eq!(w.sent().len(), 2);
+}
+
+impl World {
+    /// Has a turn of `session` start a sub-agent that waits at the door.
+    fn spawn_at(&self, door: &Arc<Door>, session: &str) {
+        let mut req = TurnRequest::new(session, "/tool subagent_spawn");
+        req.trust = Trust::Family;
+        // The sub-agent runs on the model of the turn that starts it.
+        let waits = Arc::clone(door);
+        let caller = ScriptedModel::new(move |_, request| {
+            if has_result(request) {
+                return Ok(say("Started."));
+            }
+            if newest_prompt(request).contains("/tool subagent_spawn") {
+                let input = json!({"task": "read the fares"});
+                return Ok(call("spawn", "subagent_spawn", input));
+            }
+            waits.pass();
+            Ok(say("Two euros."))
+        });
+        self.daemon.run_turn_arc(&req, caller).unwrap();
+        door.wait_for_someone();
+    }
+
+    /// How often a turn was opened to tell that sub-agents are on hold.
+    fn told_of_sub_agents(&self) -> usize {
+        let requests = self.model.requests();
+        let told = requests.iter().filter(|request| {
+            newest_prompt(request).contains("sub-agents are on hold")
+                && newest_prompt(request).contains("read the fares")
+        });
+        told.count()
+    }
+}
+
+/// Its own turn is over, but a sub-agent it started isn't.
+#[test]
+fn a_job_is_on_hold_while_any_sub_agent_of_it_is() {
+    let door = Arc::new(Door::default());
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    let those = std::slice::from_ref(&id);
+    w.spawn_at(&door, &format!("scheduled:{id}"));
+    let _ends = LetGo(&w, &door);
+    w.clock.advance(1_000);
+    w.scheduler.tick();
+    assert_eq!(w.status(&id), "completed");
+    assert!(w.runner().pause_jobs("cli", Hold::All, None));
+    w.runner().say_jobs_held("cli", those, true, None);
+    w.settle();
+    w.settle();
+    assert_eq!(w.told_of_sub_agents(), 1);
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "its result comes too: {sent:#?}");
+    assert!(sent[0].contains("Tram A."), "{sent:#?}");
+    assert!(w.runner().jobs("cli").is_empty(), "it is shown as running");
+    let said = w.paused_work(&json!({"do": "carry_on", "job": id}));
+    assert!(said.contains(&format!("Carrying on: {id}")), "{said}");
+    assert_eq!(w.runner().jobs("cli").len(), 1);
+
+    // Held again, now that they have the result.
+    assert!(w.runner().pause_jobs("cli", Hold::All, None));
+    w.runner().say_jobs_held("cli", those, true, None);
+    w.settle();
+    assert_eq!(w.told_of_sub_agents(), 2);
+
+    // Given more to do, it works while its sub-agent waits, and dropping that doesn't end it.
+    let more = json!({"id": id, "say": "Student fares too"});
+    let (text, is_error) = w.hand_off_as(Trust::Family, &more);
+    assert!(!is_error, "{text}");
+    let running = w.runner().jobs("cli");
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].id, id);
+    w.paused_work(&json!({"do": "stop"}));
+    w.settle();
+    assert_eq!(w.sent().len(), 2, "its new work was dropped too");
+}
+
+#[test]
+fn a_held_sub_agent_nobody_decided_on_stays_held_and_is_told_of_once() {
+    let door = Arc::new(Door::default());
+    let failed = AtomicBool::new(false);
+    // The first wake writes to nobody.
+    let w = world(model(move |prompt, request| {
+        let Some((_, to)) = prompt.split_once("plus `text`: ") else {
+            return Ok(say("Nothing to do."));
+        };
+        if !failed.swap(true, Ordering::SeqCst) || has_result(request) {
+            return Ok(say("Told them."));
+        }
+        let mut input: Value = serde_json::from_str(to.lines().next().unwrap()).unwrap();
+        input["text"] = json!("Your fares are on hold. Carry on?");
+        Ok(call("send", "send_message", input))
+    }));
+    let nora = ReplyTo {
+        sense: "teams".into(),
+        conversation_id: "conv-nora".into(),
+        message_id: Some("msg-7".into()),
+        in_reply_to: Some("msg-7".into()),
+    };
+    w.spawn_at(&door, "cli");
+    let _ends = LetGo(&w, &door);
+    let those = [w.runner().jobs("cli").remove(0).id];
+    assert!(w.runner().pause_jobs("cli", Hold::All, None));
+    w.runner().say_jobs_held("cli", &those, true, Some(&nora));
+    let wake = json!({"id": format!("wake-handoff-{}-0", those[0])});
+    w.clock.advance(1_000);
+    w.scheduler.tick();
+    let (text, is_error) = w.tool(Trust::Friend, "cancel_scheduled_task", &wake);
+    assert!(is_error, "{text}");
+    assert_eq!(w.sent(), Vec::<String>::new());
+    for _ in 0..3 {
+        w.clock.advance(10 * MINUTE);
+        w.settle();
+    }
+    assert_eq!(w.sent(), ["Your fares are on hold. Carry on?"]);
+    assert!(w.runner().jobs("cli").is_empty(), "it went on");
+    // A turn that read what they wrote has answered since, and let it be.
+    w.runner().say_jobs_held("cli", &those, false, None);
+    assert_eq!(w.runner().jobs("cli").len(), 1);
 }

@@ -803,6 +803,13 @@ impl CancelToken {
         })
     }
 
+    /// Queues words that may change what the turn is about to do. Until it has read them, no call it
+    /// decided on starts, and an answer that isn't showing yet goes back to it.
+    pub fn steer_first(&self, text: &str) {
+        self.pause_state().unread = true;
+        self.steer(text);
+    }
+
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
     pub fn note(&self, text: impl Into<String>) {
         self.queue(text.into(), Vec::new(), false, None, None);

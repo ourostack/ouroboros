@@ -7,7 +7,7 @@
 use super::{Host, InboundApprovalBinding, reply_target, unified_threads};
 use crate::identity;
 use crate::runner::ApprovalPrompt;
-use ouro_arc::SideEffectStatus;
+use ouro_arc::{ArcStore, SideEffectStatus};
 use ouro_core::exec::Trust;
 use ouro_core::policy::ApprovalCheckpoint;
 use ouro_sense_sdk::{ContentBlock, InboundParams};
@@ -111,6 +111,27 @@ fn words_of(text: &str) -> Option<Words> {
     })
 }
 
+/// The question for `checkpoint_id` kept in `store`, if one was put.
+pub fn asked_in(store: &ArcStore, checkpoint_id: &str) -> Result<Option<Ask>, String> {
+    fact_in(store, &ask_key(checkpoint_id))
+}
+
+/// What a person answered to the question for `checkpoint_id` kept in `store`.
+pub fn answer_in(store: &ArcStore, checkpoint_id: &str) -> Result<Option<AskAnswer>, String> {
+    fact_in(store, &answer_key(checkpoint_id))
+}
+
+fn fact_in<T: serde::de::DeserializeOwned>(
+    store: &ArcStore,
+    key: &str,
+) -> Result<Option<T>, String> {
+    let found = store.side_effect_payload(key);
+    let found = found.map_err(|e| e.to_string())?;
+    found
+        .map(|body| serde_json::from_value(body).map_err(|e| e.to_string()))
+        .transpose()
+}
+
 impl Host {
     /// The question `checkpoint` puts to `conversation`: `title` names the job. Asking again
     /// gives the same one.
@@ -166,7 +187,7 @@ impl Host {
 
     /// The question already made for `checkpoint_id`, sent or not.
     pub fn asked(&self, checkpoint_id: &str) -> Result<Option<Ask>, String> {
-        self.ask_fact(&ask_key(checkpoint_id))
+        asked_in(&self.inner.store, checkpoint_id)
     }
 
     /// What a person answered the question for `checkpoint_id`.
@@ -175,11 +196,7 @@ impl Host {
     }
 
     fn ask_fact<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>, String> {
-        let found = self.inner.store.side_effect_payload(key);
-        let found = found.map_err(|e| e.to_string())?;
-        found
-            .map(|body| serde_json::from_value(body).map_err(|e| e.to_string()))
-            .transpose()
+        fact_in(&self.inner.store, key)
     }
 
     /// The questions open in `p`'s chat, each with the id of the message that asked it, or `None`
@@ -317,12 +334,16 @@ impl Host {
             true => "approved",
             false => "denied",
         };
+        let next = match self.inner.runner.is_on_hold(&ask.session) {
+            true => {
+                "is on hold, because they said to wait: it keeps the answer, and nothing runs \
+                 until `paused_work` lets it carry on. Don't do it here."
+            }
+            false => "has the answer and goes on in its own session, so don't do it here.",
+        };
         AskReading {
             answers: Some((ask.checkpoint_id.clone(), AskAnswer { approved, trust })),
-            note: format!(
-                "[This {did} request {number} ({summary}). The job that asked has the answer and \
-                 goes on in its own session, so don't do it here.]"
-            ),
+            note: format!("[This {did} request {number} ({summary}). The job that asked {next}]"),
         }
     }
 
