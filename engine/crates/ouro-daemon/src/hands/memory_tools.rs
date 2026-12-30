@@ -1210,7 +1210,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "recall_memory",
-                "Search what I remember: continuity records, diary, friend notes and profiles, and `kept_words`: what people said, word for word, kept from each day read back. A guest's turn, or a mixed group's, finds only its own chat's. This is history: for how something stands now, check its live source, such as App Store Connect, `gh` or CI. Hits with every word of `query` come newest first, cited like `[obligation:<id> status=pending]`; `newer_entry: <date>` marks one that may be out of date. The closest others follow. `found_as` marks a `warning`, which could keep somebody from harm, so read it whatever you were asked, and a `close` hit, which may be about something else. Read-only and redacts secrets.",
+                "Search continuity, diary, notes, profiles and `kept_words` (daily, verbatim chat lines). Guests and mixed groups see only their chat's lines. History, not live status: check `gh`, CI or the service for that. Hits matching every `query` word come newest first, cited like `[obligation:<id> status=pending]`; `newer_entry: <date>` marks one that may be out of date. Others follow: `found_as: warning` may prevent harm, so read it whatever was asked; `close` may be about something else. Read-only; secrets redacted.",
                 json!({
                     "type": "object",
                     "properties": {
