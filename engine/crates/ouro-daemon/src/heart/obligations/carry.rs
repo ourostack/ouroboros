@@ -3,7 +3,7 @@
 
 use super::{ASKED, step_refs, title};
 use crate::Daemon;
-use crate::heart::monitors;
+use crate::heart::{hand_off, monitors};
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS, KIND_SCHEDULED_TASKS, ScheduledTask};
 use ouro_core::Trust;
 use ouro_core::telemetry::TelemetrySink;
@@ -931,7 +931,9 @@ fn covered(
         {
             continue;
         }
-        if task_live(arc, task, now, false, over)? {
+        // A job that has just ended has its reminder made next, which tells of it.
+        let ends = matches!(task.status.as_str(), "completed" | "failed");
+        if task_live(arc, task, now, false, over)? || (ends && hand_off::is_untold(arc, &task.id)) {
             return Ok(true);
         }
     }
@@ -1037,6 +1039,44 @@ pub(crate) fn acknowledge_report(body: &mut Value, sent: Option<u64>) {
     {
         body["outcomeRevision"] = Value::from(revision);
     }
+}
+
+/// The reminder of a handed-off job reached the chat that asked, as `told`, or was left unsent
+/// because they don't need it. That is the report of every ask its steps finished: a turn of its
+/// own would say it again.
+pub(crate) fn reminder_told(
+    arc: &ArcStore,
+    task: &ScheduledTask,
+    chat: &str,
+    told: &str,
+) -> ouro_arc::Result<()> {
+    if hand_off::is_job(&task.id) || !hand_off::is_of_one(&task.id) {
+        return Ok(());
+    }
+    let _publication = publication_lock()?;
+    let named: BTreeSet<&str> = step_refs(&task.prompt).collect();
+    let asks: BTreeSet<&str> = named
+        .iter()
+        .filter_map(|key| Some(key.rsplit_once('#')?.0))
+        .collect();
+    for id in asks {
+        arc.transaction(|tx| {
+            let Some(ask) = tx.get_record(KIND_OBLIGATIONS, id)? else {
+                return Ok(());
+            };
+            let steps = ask.body["steps"].as_array().map_or(0, Vec::len);
+            // One that had only a part can't speak for the rest.
+            let whole = (1..=steps).all(|n| named.contains(format!("{id}#{n}").as_str()));
+            if !whole || !report_needed(&ask.body) || ask.body["origin"]["key"] != chat {
+                return Ok(());
+            }
+            let mut body = ask.body;
+            body["told"] = Value::from(told);
+            tx.cas_update(KIND_OBLIGATIONS, id, ask.generation, &body)?;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn report_ended(body: &Value) -> bool {
@@ -1642,7 +1682,7 @@ fn tidy(
         }
         // A handed-off job that ticks its last step still has its result to give, and its reminder
         // quotes the brief that names the step. Cancelling either would lose the result.
-        if crate::heart::hand_off::is_of_one(&task.id) {
+        if hand_off::is_of_one(&task.id) {
             continue;
         }
         let keys: Vec<_> = monitors::assigned_steps(task).collect();

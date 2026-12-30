@@ -984,32 +984,55 @@ fn a_habit_a_job_makes_says_who_asked_for_the_job() {
 }
 
 #[test]
-fn a_job_that_ticks_its_steps_goes_on_and_tells_its_result() {
+fn a_job_that_ticks_its_steps_goes_on_and_tells_its_result_once() {
     let tick = |n: u64| {
         let input = json!({"action": "step", "id": "trams", "step_number": n, "note": "Done."});
         Ok(call(&format!("tick-{n}"), "track_promise", input))
     };
-    let w = world(model(move |_, request| {
-        let answers = request.messages.iter();
-        match answers.filter(|m| m.role == Role::Assistant).count() {
-            0 => tick(1),
-            1 => tick(2),
-            _ => Ok(say("Both are done.")),
-        }
-    }));
-    let steps = ["compare the fares", "tell her", "book it"];
-    let steps = steps.map(|s| json!({"step": s, "done": null}));
-    let ask = json!({
-        "status": "asked", "words": "Which tram is cheaper?", "createdAt": "2026-12-27T16:00:00Z",
-        "origin": {"friendId": "nora", "channel": "teams", "key": "teams:conv-nora"},
-        "steps": steps,
-    });
-    w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
-    let mut job = comparison();
-    job["job"] = json!("Compare them, tell her.\nPromise-Step: trams#1\nPromise-Step: trams#2");
-    w.hand_off(&job);
-    w.settle();
-    let sent = w.sent();
-    assert_eq!(sent.len(), 1, "{sent:#?}");
-    assert!(sent[0].contains("Both are done."), "{}", sent[0]);
+    // With a third step still open, or with the whole ask done and so owed a report.
+    for steps in [
+        &["compare the fares", "tell her", "book it"][..],
+        &["compare the fares", "tell her"][..],
+    ] {
+        let w = world(model(move |prompt, request| {
+            assert!(
+                !prompt.contains("nobody has been told"),
+                "told already: {prompt}"
+            );
+            let answers = request.messages.iter();
+            match answers.filter(|m| m.role == Role::Assistant).count() {
+                0 => tick(1),
+                1 => tick(2),
+                _ => Ok(say("Both are done.")),
+            }
+        }));
+        let nora = json!({
+            "schemaVersion": 1, "id": "nora", "name": "Nora", "kind": "human",
+            "trustLevel": "family", "externalIds": [], "notes": {},
+        });
+        std::fs::create_dir_all(w.root.join("friends")).unwrap();
+        std::fs::write(w.root.join("friends/nora.json"), nora.to_string()).unwrap();
+        let left: Vec<Value> = (steps.iter())
+            .map(|s| json!({"step": s, "done": null}))
+            .collect();
+        let ask = json!({
+            "status": "asked", "words": "Which tram is cheaper?",
+            "createdAt": "2026-12-27T16:00:00Z",
+            "origin": {"friendId": "nora", "channel": "teams", "key": "teams:conv-nora"},
+            "steps": left,
+        });
+        w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
+        let mut job = comparison();
+        job["job"] = json!("Compare them.\nPromise-Step: trams#1\nPromise-Step: trams#2");
+        w.hand_off(&job);
+        w.settle();
+        w.settle();
+        let sent = w.sent();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(sent[0].contains("Both are done."), "{}", sent[0]);
+        let ask = w.arc().get_record(KIND_OBLIGATIONS, "trams").unwrap();
+        let ask = ask.unwrap().body;
+        assert_eq!(ask["status"] == "kept", steps.len() == 2, "{ask}");
+        assert_eq!(ask["told"].is_string(), steps.len() == 2, "{ask}");
+    }
 }

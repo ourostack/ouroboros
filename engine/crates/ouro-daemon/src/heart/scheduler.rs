@@ -1720,6 +1720,29 @@ impl BackgroundScheduler {
             }
         });
 
+        if let (Some((sense, conv)), Some(verdict)) = (&target, &verdict) {
+            let sent = delivered
+                .iter()
+                .rev()
+                .find(|d| d.is_to(sense, conv))
+                .and_then(|d| d.message_id.as_deref());
+            let told = match verdict {
+                ReminderVerdict::Delivered => Some(sent.unwrap_or("the job's reminder")),
+                ReminderVerdict::Rested(_) => Some("not needed"),
+                _ => None,
+            };
+            if let Some(told) = told
+                && let Err(e) = super::obligations::carry::reminder_told(
+                    arc,
+                    &claimed.task,
+                    &format!("{sense}:{conv}"),
+                    told,
+                )
+            {
+                report.errors.push(e.to_string());
+            }
+        }
+
         // A reminder's state follows its delivery, not just how the turn ended.
         let task_outcome = match verdict {
             Some(ReminderVerdict::Delivered) => "completed".to_string(),

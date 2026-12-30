@@ -217,6 +217,11 @@ pub(crate) fn is_job(id: &str) -> bool {
     id.starts_with(PREFIX)
 }
 
+/// Whether task `id` is a handed-off job whose end hasn't been passed on yet.
+pub(crate) fn is_untold(arc: &ArcStore, id: &str) -> bool {
+    is_job(id) && of(arc, id).is_some_and(|job| !job.done)
+}
+
 /// Whether a turn with `trust` may see `task`: a handed-off job and its wake, only with the trust
 /// it was handed off with.
 pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
