@@ -471,32 +471,12 @@ function archiveAwait(agentRoot: string, name: string, updates: Record<string, u
   }
   /* v8 ignore stop */
 
-  // Claim the exact file before cancelling. A new watch can take its name while the archive is written.
-  const claimed = expected ? `${source}.${randomUUID()}.closing` : source
-  if (expected) fs.renameSync(source, claimed)
-  let saved = false
-  try {
-    const current = parseAwaitFile(fs.readFileSync(claimed, "utf-8"), source)
-    if (expected && !isDeepStrictEqual(current, expected)) {
-      return { ok: false, error: "The await changed before cancellation. I left it alone. Confirm which watch is still needed." }
-    }
-    writeAwaitArchive(agentRoot, name, current, updates)
-    saved = true
-  } finally {
-    // Restore without overwriting a replacement. If the name was taken, keep the claimed file and surface the error.
-    if (expected && !saved) {
-      fs.linkSync(claimed, source)
-      fs.unlinkSync(claimed)
-    }
+  const content = fs.readFileSync(source, "utf-8")
+  const current = parseAwaitFile(content, source)
+  if (expected && !isDeepStrictEqual(current, expected)) {
+    return { ok: false, error: "The await changed before cancellation. I left it alone. Confirm which watch is still needed." }
   }
-  fs.unlinkSync(claimed)
 
-  const archivedContent = fs.readFileSync(awaitDoneFilePath(agentRoot, name), "utf-8")
-  const archived = parseAwaitFile(archivedContent, awaitDoneFilePath(agentRoot, name))
-  return { ok: true, file: archived }
-}
-
-function writeAwaitArchive(agentRoot: string, name: string, current: AwaitFile, updates: Record<string, unknown>): void {
   // merge frontmatter from the parsed file with updates
   const merged: Record<string, unknown> = {
     condition: current.condition,
@@ -522,6 +502,20 @@ function writeAwaitArchive(agentRoot: string, name: string, current: AwaitFile, 
   const rendered = renderAwaitFile(cappedMerged, capStructuredRecordString(current.body))
   fs.mkdirSync(awaitingDoneDir(agentRoot), { recursive: true })
   fs.writeFileSync(awaitDoneFilePath(agentRoot, name), rendered, "utf-8")
+  if (expected) {
+    // Only retire the active file once the cancellation is on disk. If another watch took
+    // the name during the write, put it back without overwriting a subsequent filing.
+    const claimed = path.join(awaitingDoneDir(agentRoot), `${randomUUID()}.closing`)
+    fs.renameSync(source, claimed)
+    if (fs.readFileSync(claimed, "utf8") !== content) fs.linkSync(claimed, source)
+    fs.unlinkSync(claimed)
+  } else {
+    fs.unlinkSync(source)
+  }
+
+  const archivedContent = fs.readFileSync(awaitDoneFilePath(agentRoot, name), "utf-8")
+  const archived = parseAwaitFile(archivedContent, awaitDoneFilePath(agentRoot, name))
+  return { ok: true, file: archived }
 }
 
 function fulfillAwaitObligation(agentRoot: string, awaitFile: AwaitFile): void {
