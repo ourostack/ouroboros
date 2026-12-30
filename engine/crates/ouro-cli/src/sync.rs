@@ -1108,7 +1108,7 @@ impl Repo<'_> {
             let Some(name) = path.strip_prefix("arc/habits/") else {
                 continue;
             };
-            if *what != CHANGED_BOTH || !name.ends_with(".json") || name.contains(['/', '~']) {
+            if *what != CHANGED_BOTH || !name.ends_with(".json") {
                 continue;
             }
             let (Some(here), Some(there)) = (self.entry(ours, path)?, self.entry(theirs, path)?)
@@ -3957,6 +3957,28 @@ esac"#
         let remote = w.sh("git -C remote.git show main:arc/habits/heartbeat.json");
         let record: Value = serde_json::from_str(&remote).unwrap();
         assert_eq!(record["lastRun"], "2026-01-01T00:00:05Z");
+    }
+
+    #[test]
+    fn a_habit_with_a_tilde_in_its_name_syncs_too() {
+        let w = World::new();
+        for (copy, last) in [
+            ("twin.ouro", "2026-01-01T00:00:01Z"),
+            ("other", "2026-01-01T00:00:02Z"),
+        ] {
+            habit(&w, copy, last, "30m", "Check in.");
+            let dir = w.dir.path().join(copy).join("arc/habits");
+            let text = fs::read_to_string(dir.join("heartbeat.json"))
+                .unwrap()
+                .replace("heartbeat", "pulse~daily");
+            fs::remove_file(dir.join("heartbeat.json")).unwrap();
+            fs::write(dir.join("pulse~daily.json"), text).unwrap();
+        }
+        assert!(w.sync());
+        assert!(sync_other(&w));
+        let remote = w.sh("git -C remote.git show main:arc/habits/pulse~daily.json");
+        let record: Value = serde_json::from_str(&remote).unwrap();
+        assert_eq!(record["lastRun"], "2026-01-01T00:00:02Z");
     }
 
     #[test]
