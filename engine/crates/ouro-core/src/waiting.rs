@@ -10,6 +10,7 @@
 
 use crate::exec::ToolCall;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// What the model is told when it ends with text in a chat it already wrote to with
 /// `send_message`.
@@ -17,6 +18,23 @@ pub const NOT_SENT: &str = "[Not sent: you already wrote to this chat with send_
 
 /// What the session of a turn that answers beside a chat's busy one adds to the chat's own.
 pub const BESIDE: &str = "#side";
+
+/// Each reply thread needs its own session lock while the main chat's turn is busy.
+pub fn beside_session(chat: &str, thread: Option<&str>) -> String {
+    match thread {
+        None => format!("{chat}{BESIDE}"),
+        Some(root) => format!("{chat}{BESIDE}:{:x}", Sha256::digest(root.as_bytes())),
+    }
+}
+
+/// The chat a side turn belongs to, including when it answers in a thread.
+pub fn beside_chat(session: &str) -> Option<&str> {
+    let (chat, suffix) = session.rsplit_once(BESIDE)?;
+    let threaded = suffix.strip_prefix(':').is_some_and(|id| {
+        id.len() == Sha256::output_size() * 2 && id.bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    (suffix.is_empty() || threaded).then_some(chat)
+}
 
 /// The chat a turn answers, where `send_message` reaches it mid-turn.
 #[derive(Debug, Clone, PartialEq, Eq)]

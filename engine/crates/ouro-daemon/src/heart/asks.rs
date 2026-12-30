@@ -100,7 +100,7 @@ pub(super) fn chat_of(arc: &ArcStore, task: &ScheduledTask) -> Option<(String, S
         made_by = arc.get_scheduled_task(id).ok()??.body.created_by_session?;
     }
     // A side turn speaks in the chat it runs beside.
-    let made_by = (made_by.strip_suffix(ouro_core::waiting::BESIDE)).unwrap_or(&made_by);
+    let made_by = ouro_core::waiting::beside_chat(&made_by).unwrap_or(&made_by);
     let (sense, chat) = made_by.split_once(':')?;
     let thread = chat.contains('#') && !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&sense);
     (!matches!(sense, "cli" | "mcp" | "habit") && !chat.is_empty() && !thread)
