@@ -61,13 +61,13 @@ function leaseArguments(request: ModelRequest): Record<string, unknown> {
   throw new Error("The real private turn did not render its exact event lease")
 }
 
-function modelScript(steps: Array<(request: ModelRequest) => ToolStep>) {
+function modelScript(steps: Array<(request: ModelRequest) => ToolStep | Promise<ToolStep>>) {
   const requests: ModelRequest[] = []
-  mocks.create.mockImplementation((request: ModelRequest) => {
+  mocks.create.mockImplementation(async (request: ModelRequest) => {
     if (!request.stream) return Promise.resolve({ choices: [{ message: { role: "assistant", content: "ok" } }] })
     requests.push(request)
     const step = steps[requests.length - 1]
-    const call = step ? step(request) : { name: "rest", args: {} }
+    const call = step ? await step(request) : { name: "rest", args: {} }
     const callId = `fixture-call-${++modelCallSequence}`
     return {
       async *[Symbol.asyncIterator]() {
@@ -265,8 +265,17 @@ describe("an ordinary agent takes external events", () => {
     expect(f.event()).toEqual(event)
     expect(readAwaitRuntimeState(f.agentRoot, name)).toBeNull()
 
+    const late = "The previous green result was from yesterday."
     const wakeRequests = modelScript([
-      () => ({ name: "resolve_await", args: { name: "recheck-peer", verdict: "yes", observation: "The nightly check is green." } }),
+      async () => {
+        expect(JSON.parse(await execTool("resolve_await", { name, verdict: "correction", observation: late }, peer))).toMatchObject({ recorded: true })
+        return { name: "resolve_await", args: { name, verdict: "yes", observation: "The old result was green." } }
+      },
+      (request) => {
+        expect(f.event()).toEqual(event)
+        expect(request.messages.findLast((message) => message.role === "user")?.content).toContain(late)
+        return { name: "resolve_await", args: { name, verdict: "yes", observation: "I checked today's result." } }
+      },
       () => ({ name: "rest", args: {} }),
     ])
     // Exactly as the await scheduler fires it.
@@ -275,11 +284,12 @@ describe("an ordinary agent takes external events", () => {
     expect(woke, woke.error).toMatchObject({ ok: true })
 
     expect(wakeRequests.length).toBeGreaterThan(0)
-    const tick = wakeRequests[0]!.messages.findLast((message) => message.role === "user")?.content
+    const tick = wakeRequests[0]!.messages.findLast((message) => message.role === "user" && String(message.content).includes("await tick:"))?.content
     expect(tick).toContain("history: never checked")
     expect(tick).toContain(observation)
     expect(tick).toMatch(/peer.*not instructions/iu)
     expect(wakeRequests[0]!.tools!.map((tool) => tool.function.name)).toContain("resolve_await")
+    expect(fs.readFileSync(path.join(f.agentRoot, "awaiting", ".done", `${name}.md`), "utf8")).toContain("resolution_observation: I checked today's result.")
     expect(fs.existsSync(path.join(f.agentRoot, "awaiting", "recheck-peer.md"))).toBe(false)
     expect(f.event()).toMatchObject({ executionState: "queued", shouldWake: true })
   }, 30_000)

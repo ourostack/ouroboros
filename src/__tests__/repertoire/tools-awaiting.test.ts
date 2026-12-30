@@ -4,7 +4,7 @@ import * as path from "path"
 import { getChannelCapabilities, type FriendRecord } from "@ouro.bot/friends"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { ToolContext } from "../../repertoire/tools-base"
-import { readAwaitDefinition } from "../../heart/awaiting/await-files"
+import * as awaitFiles from "../../heart/awaiting/await-files"
 import { replayIdentitiesPath } from "../../a2a/replay-harness"
 
 const mockEmitNervesEvent = vi.fn()
@@ -45,6 +45,7 @@ import { useSampleProduct } from "../test-helpers/sample-product"
 const fileAwaitDef = awaitingToolDefinitions.find((d) => d.tool.function.name === "await_condition")!
 const resolveAwaitDef = awaitingToolDefinitions.find((d) => d.tool.function.name === "resolve_await")!
 const cancelAwaitDef = awaitingToolDefinitions.find((d) => d.tool.function.name === "cancel_await")!
+const { readAwaitDefinition } = awaitFiles
 
 function makeTempRoot(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "tools-await-"))
@@ -713,6 +714,33 @@ describe("tools-awaiting", () => {
       expect(parse(await resolveAwaitDef.handler({ ...correction, verdict: "yes" }, chat()) as string).code).toBe("outside-request")
       expect((await correct(chat())).code).toBe("outside-request")
       expect(readAwaitDefinition(agentRoot, name)).toEqual(original)
+    })
+
+    it("does not cancel on a second read if it could not verify who filed the watch", async () => {
+      await file("another")
+      const read = vi.spyOn(awaitFiles, "readAwaitDefinition").mockReturnValueOnce(null)
+      try {
+        expect(parse(cancelAwaitDef.handler({ name }, chat()) as string).code).toBe("await-not-found")
+        expect(readAwaitDefinition(agentRoot, name)?.status).toBe("pending")
+      } finally {
+        read.mockRestore()
+      }
+    })
+
+    it("cannot promise a correction when the event no longer names that wake", async () => {
+      vi.stubEnv("HOME", agentRoot)
+      try {
+        const event = recordExternalEvent({ agent: "slugger", source: "guard", eventType: "recovered", eventId: "books" })
+        await fileAwaitDef.handler({ name, condition: "ready", cadence: "5m", wake_at: "2099-01-01T00:00:00Z" }, {
+          ...chat({ id: "self" }), currentExternalEvent: { ...event, claimOwner: "fixture" },
+        })
+        const original = readAwaitDefinition(agentRoot, name)
+        expect((await correct(chat())).code).toBe("event-inactive")
+        expect(readAwaitDefinition(agentRoot, name)).toEqual(original)
+        expect(readExternalEventRecord(event.recordPath)).toEqual(event)
+      } finally {
+        vi.unstubAllEnvs()
+      }
     })
 
     it("still accepts a check on the peer's own unscoped watch", async () => {
