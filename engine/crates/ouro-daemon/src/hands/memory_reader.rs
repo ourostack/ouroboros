@@ -155,8 +155,8 @@ fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
         let numbered = said
             .trim_start_matches([' ', ':', '*', '`'])
             .starts_with(|c: char| c.is_ascii_digit());
-        let bare = line.starts_with(|c: char| c.is_ascii_digit())
-            && !line.contains(char::is_alphabetic);
+        let bare =
+            line.starts_with(|c: char| c.is_ascii_digit()) && !line.contains(char::is_alphabetic);
         let replaces = numbered || bare || list.starts_with('[');
         (replaces || (own_line && (none || !prose))).then_some(list)
     });
