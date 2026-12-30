@@ -225,6 +225,17 @@ fn spoken(mime: &str) -> Option<&'static str> {
     }
 }
 
+fn needs_ffmpeg(m: &StagedMedia) -> bool {
+    m.mime.starts_with("video/")
+        || (!cfg!(target_os = "macos") && !m.vlm_safe && m.mime.starts_with("image/"))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PhotoSetup {
+    pub missing: Option<String>,
+    pub failure: Option<String>,
+}
+
 /// The thread that runs one chat's turns, one after the other.
 const CHAT_WORKER: &str = "ouro-chat";
 
@@ -765,6 +776,8 @@ struct Inner {
     unheard: Mutex<HashSet<String>>,
     /// Why the last try to get what opening files needs failed.
     cannot_open: Mutex<String>,
+    /// Doctor may be running with a different PATH. None until the daemon has checked.
+    photo_setup: Mutex<Option<PhotoSetup>>,
     closed: AtomicBool,
     recovering: AtomicUsize,
     idle: (Mutex<HashSet<String>>, Condvar),
@@ -1066,6 +1079,7 @@ impl Host {
                 held: Mutex::new(Vec::new()),
                 unheard: Mutex::new(HashSet::new()),
                 cannot_open: Mutex::new(String::new()),
+                photo_setup: Mutex::new(None),
                 closed: AtomicBool::new(false),
                 recovering: AtomicUsize::new(0),
                 idle: (Mutex::new(HashSet::new()), Condvar::new()),
@@ -1925,17 +1939,26 @@ impl Host {
             }
         };
         let mut notes = vec![m.describe()];
-        let later = self.later(job, att, &m);
-        let (follows, cannot_see) = (later.is_some(), self.no_ffmpeg_yet(&m));
+        let policy = &self.inner.config.media;
+        let decoder = needs_ffmpeg(&m).then(|| policy.decoder(&m.mime));
+        if let Some(result) = &decoder
+            && media::needs_photo_decoder(&m.mime)
+        {
+            self.checked_photos(result.as_ref().err().cloned());
+        }
+        let cannot_see =
+            policy.get_ffmpeg.is_some() && decoder.as_ref().is_some_and(Result::is_err);
+        let later = self.later(job, att, &m, cannot_see);
+        let follows = later.is_some();
         // What can be opened now is: a video is heard while ffmpeg is still coming.
         if !follows || (cannot_see && !self.no_ear_yet(&m)) {
             notes.extend(self.hear(&m));
         }
         notes.extend(later);
-        let picture = if follows && cannot_see {
+        let picture = if follows && (cannot_see || m.mime.starts_with("image/")) {
             Ok(None)
         } else {
-            self.look(&m).and_then(|picture| {
+            self.look(&m, decoder).and_then(|picture| {
                 let Some(picture) = picture else {
                     return Ok(None);
                 };
@@ -1966,11 +1989,29 @@ impl Host {
         format!("[{what}: no picture of it, {why}]")
     }
 
-    /// Whether seeing `m` takes an ffmpeg this computer is still getting.
+    /// The daemon's last check, without starting any programs on the status path.
+    pub fn photo_setup(&self) -> Option<PhotoSetup> {
+        lock(&self.inner.photo_setup).clone()
+    }
+
+    fn checked_photos(&self, missing: Option<String>) {
+        *lock(&self.inner.photo_setup) = Some(PhotoSetup {
+            missing,
+            failure: None,
+        });
+    }
+
+    /// Only startup and a photo need the newer pair. An actual video can still use
+    /// an older installation, even if it waited for a transcript.
     fn no_ffmpeg_yet(&self, m: &StagedMedia) -> bool {
         let media = &self.inner.config.media;
-        // Only a Mac gets one, and it makes pictures of images without.
-        m.mime.starts_with("video/") && media.get_ffmpeg.is_some() && (media.ffmpeg)().is_err()
+        if cfg!(target_os = "linux") && media::needs_photo_decoder(&m.mime) {
+            let missing = (media.ffmpeg)().err();
+            let waiting = missing.is_some() && media.get_ffmpeg.is_some();
+            self.checked_photos(missing);
+            return waiting;
+        }
+        media.get_ffmpeg.is_some() && needs_ffmpeg(m) && media.decoder(&m.mime).is_err()
     }
 
     /// Whether hearing `m` takes something this computer is still getting.
@@ -1979,15 +2020,29 @@ impl Host {
         spoken(&m.mime).is_some() && transcriber.is_some_and(|t| !t.ready())
     }
 
-    /// Old AHP follow-ups kept the chat, item and mode, but not the original key. A
-    /// steering message can read its file ahead of a turn. Ties go in journal order.
-    fn legacy_ahp_follow_up(&self, job: &Job, att: &AttachmentRef) -> ouro_arc::Result<bool> {
+    /// Old follow-ups kept the sender and transport metadata but not the original key.
+    fn legacy_follow_up(&self, job: &Job, att: &AttachmentRef) -> ouro_arc::Result<bool> {
         let p = &job.params;
+        let prefix = format!("{}:{}", job.sense_id, p.transport);
+        let key = format!("{prefix}:heard:{}", att.handle);
+        if p.transport == "a2a" {
+            let Some(id) = p.transport_meta["binding_id"].as_str() else {
+                return Ok(false);
+            };
+            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1 \
+                       AND json_extract(payload, '$.params.sender_external_id') = ?2 \
+                       AND json_extract(payload, '$.params.transport_meta.binding_id') = ?3";
+            return Ok(self
+                .inner
+                .store
+                .find_payload(sql, &[&key, &p.sender_external_id, id])?
+                .is_some());
+        }
+        // AHP steering can read its file ahead of a turn. Ties go in journal order.
         let Some(item) = p.transport_meta["ahp"]["item_id"].as_str() else {
             return Ok(false);
         };
         let chat = &p.conversation_id;
-        let prefix = format!("{}:{}", job.sense_id, p.transport);
         let sql = "SELECT json_quote(original.idempotency_key) FROM inbound_journal AS late \
              JOIN inbound_journal AS original ON original.seq < late.seq \
              WHERE late.idempotency_key = ?1 \
@@ -2002,7 +2057,7 @@ impl Host {
         let original = self.inner.store.find_payload(
             sql,
             &[
-                &format!("{prefix}:heard:{}", att.handle),
+                &key,
                 chat,
                 item,
                 &format!("{prefix}:ahp:{chat}:{item}"),
@@ -2016,18 +2071,29 @@ impl Host {
     /// While what opens a file is still being set up, its message goes ahead without what is in
     /// it. That follows as an inbound of its own, journaled so that a restart loses nothing.
     /// The line that says so.
-    fn later(&self, job: &Job, att: &AttachmentRef, m: &StagedMedia) -> Option<String> {
+    fn later(
+        &self,
+        job: &Job,
+        att: &AttachmentRef,
+        m: &StagedMedia,
+        cannot_see: bool,
+    ) -> Option<String> {
         if job.is_late_file() {
             return None;
         }
-        let video = m.mime.starts_with("video/");
-        let what = if video { "video" } else { "voice note" };
-        let mut key = format!("heard:{}", att.handle);
-        if job.params.transport == "ahp" && spoken(&m.mime).is_some() {
-            // AHP reuses the same handle for identical bytes in different messages.
-            match self.legacy_ahp_follow_up(job, att) {
-                Ok(true) => {}
-                Ok(false) => key = format!("heard:{}:{}", job.params.idempotency_key, att.handle),
+        let what = match m.mime.split_once('/') {
+            Some(("video", _)) => "video",
+            Some(("image", _)) => "image",
+            _ => "voice note",
+        };
+        // AHP and A2A reuse handles for identical bytes. Only sound has legacy
+        // follow-ups from before photos could wait for the decoder.
+        let mut per_message = m.mime.starts_with("image/");
+        if (job.params.transport == "ahp" && spoken(&m.mime).is_some())
+            || (job.params.transport == "a2a" && m.mime.starts_with("video/"))
+        {
+            match self.legacy_follow_up(job, att) {
+                Ok(legacy) => per_message = !legacy,
                 Err(e) => {
                     self.emit(
                         "media_follow_up_failed",
@@ -2040,12 +2106,17 @@ impl Host {
                 }
             }
         }
+        let key = if per_message {
+            format!("heard:{}:{}", job.params.idempotency_key, att.handle)
+        } else {
+            format!("heard:{}", att.handle)
+        };
         let follows = || {
             let row = format!("{}:{}:{key}", job.sense_id, job.params.transport);
             let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
             self.recall_payload(sql, &[&row]).is_some()
         };
-        if !self.no_ffmpeg_yet(m) && !self.no_ear_yet(m) && !follows() {
+        if !cannot_see && !self.no_ear_yet(m) && !follows() {
             return None;
         }
         let mut p = job.params.clone();
@@ -2100,7 +2171,7 @@ impl Host {
     /// it waits for the first voice note or video, unless an earlier download is still to finish.
     pub fn get_ready_for_files(&self) {
         // A video takes all of it: something to hear with and something to see with.
-        const ALL: &str = "video/quicktime";
+        const ALL: &str = media::ALL_PREVIEWS;
         let all = StagedMedia::of_type(ALL);
         let ear = self.inner.config.media.transcriber.as_ref();
         let hear = ear.is_some_and(|t| t.begun()) && self.no_ear_yet(&all);
@@ -2133,6 +2204,17 @@ impl Host {
             }
             // ffmpeg first: it comes in seconds, the model that hears in minutes.
             let sees = media.get_ffmpeg.filter(|_| see).map_or(Ok(()), |get| get());
+            if media::needs_photo_decoder(mime)
+                && see
+                && let Some(setup) = lock(&self.inner.photo_setup).as_mut()
+            {
+                if let Err(why) = &sees {
+                    setup.failure = Some(why.clone());
+                } else {
+                    setup.missing = None;
+                    setup.failure = None;
+                }
+            }
             let ear = media.transcriber.as_ref().filter(|_| hear);
             let hears = ear.map_or(Ok(()), |ear| ear.set_up());
             let why = sees.and(hears).err().unwrap_or_default();
@@ -2151,7 +2233,11 @@ impl Host {
     /// The picture the model sees for an attachment: an image as it is when a vision model takes
     /// it, else a JPEG of it, or for a video a contact sheet of its frames. `Err` is the line
     /// saying why there is none.
-    fn look(&self, m: &StagedMedia) -> Result<Option<StagedMedia>, String> {
+    fn look(
+        &self,
+        m: &StagedMedia,
+        decoder: Option<Result<crate::preview::Ffmpeg, String>>,
+    ) -> Result<Option<StagedMedia>, String> {
         if m.vlm_safe {
             return Ok(Some(m.clone()));
         }
@@ -2162,7 +2248,11 @@ impl Host {
         let policy = &self.inner.config.media;
         let what = if video { "video" } else { "image" };
         let no_picture = |why: String| self.no_picture(what, &why);
-        let ffmpeg = || (policy.ffmpeg)().map_err(no_picture);
+        let ffmpeg = || {
+            decoder
+                .ok_or_else(|| no_picture("no decoder".into()))?
+                .map_err(no_picture)
+        };
         let (name, made) = if video {
             let ffmpeg = ffmpeg()?;
             let seconds = ffmpeg.seconds(&m.original).map_err(no_picture)?;
