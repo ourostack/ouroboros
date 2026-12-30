@@ -194,7 +194,7 @@ type Read = Vec<(Member, Vec<Line>)>;
 /// While it isn't, another problem may only hide this one, so the notice doesn't call it over. Nor
 /// does it call an area green that doctor calls unproven, or of which something in `held` was told
 /// and has not cleared. One with no line at all may not have been looked at, as when a sense is off
-/// or no daemon runs to ask. Only `work` is always looked at and has a line only while it is red.
+/// or no daemon runs to ask.
 fn cleared_line(
     key: &str,
     told: &str,
@@ -214,7 +214,7 @@ fn cleared_line(
         "still red, but no longer for this"
     } else if any(Line::unproven) || held.iter().any(|k| k.starts_with(&format!("{name}: "))) {
         "no longer red for this, but not proven green"
-    } else if any(|_| true) || name.ends_with(" work") {
+    } else if any(|_| true) {
         "green now"
     } else {
         "no longer listed"
@@ -702,7 +702,8 @@ mod tests {
         failed.problem = Some("turn_failed imessage:1".into());
         let lanes = line("lanes", true, "ok");
         let red = vec![(member("slugger"), vec![lanes.clone(), failed])];
-        let green = vec![(member("slugger"), vec![lanes])];
+        let work = line("work", true, "nothing stuck");
+        let green = vec![(member("slugger"), vec![lanes, work])];
         let path = said(runs.home.path());
         // Makes what was told `ms` older, and answers when that was.
         let age = |ms: u64| {
@@ -1000,7 +1001,7 @@ mod tests {
         runs.run(None, &both, &both);
         let one = read(vec![failed("b")]);
         assert_eq!(runs.run(None, &one, &one)["cleared"], 1);
-        let green = read(vec![]);
+        let green = read(vec![line("work", true, "nothing stuck")]);
         assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
         let sent = runs.sent.borrow();
         assert!(
