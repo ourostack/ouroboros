@@ -808,8 +808,22 @@ fn keep(memory: &Path, told: &Told) -> Result<(), String> {
         .map_err(|e| format!("can't write {}: {e}", memory.display()))
 }
 
-/// Looks until the flight is over, saying each change on `out`. `wait` sleeps that many
-/// milliseconds and `clock` tells the time. `Err` says why it gave up.
+/// Says `lines` on `out`, and answers whether anybody still reads it.
+fn say(out: &mut dyn Write, ask: &Ask, lines: &[String]) -> Result<bool, String> {
+    let said = lines
+        .iter()
+        .try_for_each(|line| writeln!(out, "{}: {line}", ask.name()))
+        .and_then(|()| out.flush());
+    match said {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Looks until the flight is over or nobody reads `out`, saying each change on `out`. `wait` sleeps that many
+/// milliseconds and `clock` tells the time. Answers whether the flight is over. `Err` says why it
+/// gave up.
 fn watch(
     src: &Sources,
     ask: &Ask,
@@ -817,7 +831,7 @@ fn watch(
     out: &mut dyn Write,
     wait: &mut dyn FnMut(u64),
     clock: &dyn Fn() -> u64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let kept = std::fs::read(memory).ok();
     let mut told: Option<Told> = kept.and_then(|kept| serde_json::from_slice(&kept).ok());
     let mut misses = 0;
@@ -892,13 +906,12 @@ fn watch(
             lines.push("Lost track of it: it never showed as landed. Ask the airline.".into());
             over = true;
         }
-        for line in lines {
-            writeln!(out, "{}: {line}", ask.name()).map_err(|e| e.to_string())?;
+        if !say(out, ask, &lines)? {
+            return Ok(false);
         }
-        out.flush().map_err(|e| e.to_string())?;
         // Said before it is kept: after a crash between the two it is said twice rather than never.
         if over {
-            return Ok(());
+            return Ok(true);
         }
         if let Some(told) = &told {
             keep(memory, told)?;
@@ -923,9 +936,10 @@ fn watch(
             }
             let before = t.clone();
             let plane = src.plane(&under, t, now);
-            if let Some(line) = plane.and_then(|p| plane_news(t, f, &p, src, now)) {
-                writeln!(out, "{}: {line}", ask.name()).map_err(|e| e.to_string())?;
-                out.flush().map_err(|e| e.to_string())?;
+            if let Some(line) = plane.and_then(|p| plane_news(t, f, &p, src, now))
+                && !say(out, ask, &[line])?
+            {
+                return Ok(false);
             }
             if *t != before {
                 keep(memory, t)?;
@@ -1016,9 +1030,12 @@ fn answer(
             }
         };
         let ended = watch(src, ask, &memory, &mut out, &mut wait, &now_ms);
-        let _ = std::fs::remove_file(&memory);
+        // With its reader gone, the same watch run again says what this one couldn't.
+        if ended != Ok(false) {
+            let _ = std::fs::remove_file(&memory);
+        }
         return match ended {
-            Ok(()) => ExecResult::ProtocolDone,
+            Ok(_) => ExecResult::ProtocolDone,
             Err(problem) => {
                 let problem = format!("the watch on {} ended: {problem}", ask.name());
                 refuse(
@@ -1221,24 +1238,28 @@ mod tests {
         }
 
         /// Watches until it is over, and returns its lines without the flight's name.
-        fn watch(&self) -> (Vec<String>, Result<(), String>) {
+        fn watch(&self) -> (Vec<String>, Result<bool, String>) {
             let mut out = Vec::new();
-            let ended = watch(
-                &self.src,
-                &ask(),
-                &self.dir.path().join("flights/w.json"),
-                &mut out,
-                &mut |ms| {
-                    self.now.fetch_add(ms, Ordering::SeqCst);
-                },
-                &|| self.now.load(Ordering::SeqCst),
-            );
+            let ended = self.watch_to(&mut out);
             let lines = String::from_utf8(out).unwrap();
             let lines = lines.lines().map(|l| {
                 let said = l.strip_prefix("ZZ12 on 2027-03-04: ");
                 said.unwrap().to_string()
             });
             (lines.collect(), ended)
+        }
+
+        fn watch_to(&self, out: &mut dyn Write) -> Result<bool, String> {
+            watch(
+                &self.src,
+                &ask(),
+                &self.dir.path().join("flights/w.json"),
+                out,
+                &mut |ms| {
+                    self.now.fetch_add(ms, Ordering::SeqCst);
+                },
+                &|| self.now.load(Ordering::SeqCst),
+            )
         }
 
         fn looks(&self) -> usize {
@@ -1280,7 +1301,7 @@ mod tests {
             })
         });
         let (lines, ended) = w.watch();
-        assert_eq!(ended, Ok(()));
+        assert_eq!(ended, Ok(true));
         assert_eq!(
             lines,
             [
@@ -1290,6 +1311,23 @@ mod tests {
             ]
         );
         assert!(w.looks() <= 30, "{} lookups", w.looks());
+    }
+
+    #[test]
+    fn a_watch_ends_quietly_once_its_reader_has_gone_and_says_any_other_failed_write() {
+        // It has landed, which is said at once, and no bag belt is known yet.
+        let landed = || {
+            World::new(at("18:00"), |url, _| {
+                only(url, || flight("arrived", "12:05", "17:55"))
+            })
+        };
+        let (read, mut write) = std::io::pipe().unwrap();
+        drop(read);
+        let w = landed();
+        assert_eq!(w.watch_to(&mut write), Ok(false));
+        assert_eq!(w.looks(), 1);
+        let mut full: &mut [u8] = &mut [];
+        assert!(landed().watch_to(&mut full).is_err());
     }
 
     /// The lines, and when each plane line came, for a flight FlightByte is slow about.
@@ -1777,7 +1815,7 @@ mod tests {
             })
         });
         let (lines, ended) = w.watch();
-        assert_eq!(ended, Ok(()));
+        assert_eq!(ended, Ok(true));
         assert_eq!(lines, ["Landed: at SEA 18:00 UTC.", "Bags at 7."]);
     }
 
@@ -1871,7 +1909,7 @@ mod tests {
             only(url, || flight("en_route", "12:00", "18:00"))
         });
         let (lines, ended) = w.watch();
-        assert_eq!(ended, Ok(()));
+        assert_eq!(ended, Ok(true));
         assert_eq!(
             lines,
             ["Lost track of it: it never showed as landed. Ask the airline."]
