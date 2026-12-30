@@ -1,0 +1,19 @@
+name: probe 5274 live
+on: { push: { branches: ["probe/5274-live"] } }
+permissions: { contents: read }
+jobs:
+  live:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { ref: lane/devbox-ouroboros-5023-r41233c7cebe784324eaab005, path: src }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - working-directory: src
+        run: git log -1 --format=%H && npm ci --no-audit --no-fund --loglevel=error && npm run build
+      - run: python3 keychain5274.py
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: shots, path: "${{ runner.temp }}/shots" }
