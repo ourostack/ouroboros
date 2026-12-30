@@ -1638,14 +1638,14 @@ impl ToolContext {
         ))
     }
 
-    /// Refuses to a guest's turn a `tool` that can answer with other people's words or the
-    /// agent's private notes.
+    /// Refuses a `tool` to turns below Own trust.
     pub fn needs_own(&self, tool: &str) -> Result<(), String> {
         if !self.trust.is_guest() {
             return Ok(());
         }
+        let trust = self.trust;
         Err(format!(
-            "`{tool}` can show other people's messages or your private notes, so a guest's turn can't use it. Fix: answer from this chat and its files, or have the owner ask in their own chat."
+            "`{tool}` needs Own or Family trust; this turn has {trust:?} trust. Fix: answer from this chat and its files, or have the owner ask in their own chat."
         ))
     }
 }

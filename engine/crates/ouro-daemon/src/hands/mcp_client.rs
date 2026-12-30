@@ -1683,7 +1683,7 @@ fn tool_description(server: &str, tool: &Tool) -> String {
         format!("{base}.")
     };
     format!(
-        "{ended} Runs through the configured `{server}` MCP server (`{}`). A guest's turn can't use it, and all returned outputs are scrubbed through SecretRedactor. Prefer this over shell or fetch_url when interacting with capabilities owned by `{server}`.",
+        "{ended} Runs through the configured `{server}` MCP server (`{}`). Needs Own or Family trust, and all returned outputs are scrubbed through SecretRedactor. Prefer this over shell or fetch_url when interacting with capabilities owned by `{server}`.",
         tool.name
     )
 }
@@ -3382,6 +3382,19 @@ mod tests {
 
     fn tool(value: Value) -> Tool {
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn mcp_tool_description_names_who_can_use_it() {
+        let description = tool_description(
+            "example",
+            &tool(json!({"name": "lookup", "inputSchema": {}})),
+        );
+        assert!(
+            description.contains("Needs Own or Family trust"),
+            "{description}"
+        );
+        assert!(!description.contains("guest"), "{description}");
     }
 
     fn entry(transport: McpEntryTransport, require_approval: bool) -> McpServerEntry {

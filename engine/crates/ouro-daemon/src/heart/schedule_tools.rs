@@ -1325,7 +1325,7 @@ impl ToolExecutor for ScheduleTools {
         vec![
             ToolDescriptor::new(
                 "schedule_task",
-                "Wake yourself with a model turn later, on a repeat, or when an event happens. Use it when every wake needs your judgement; to check, filter or route, run a script with `shell` wake_on: line, which costs a turn only when it prints. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. An on_event watch hears only events sent to you; read its `warning` or `note`. target_sense and target_conversation_id say where to report. It runs at its time, day or night. Hold a message only when the person asks: a one-shot at the time they gave.",
+                "Wake with a model turn later, on a repeat, or on an event. Use when every wake needs judgement; to check, filter or route, run a `shell` wake_on: line script, which costs a turn only when it prints. Needs title, prompt and one of run_at, in_minutes, every_minutes, cron (UTC unless time_zone says) or on_event. Needs Friend or Family trust; on_event needs Own or Family trust. An on_event watch hears only events sent to you; read its `warning` or `note`. target_sense and target_conversation_id say where to report. Runs day or night. Hold a message only when asked: a one-shot at the time given.",
                 json!({
                     "type": "object",
                     "required": ["title", "prompt"],
