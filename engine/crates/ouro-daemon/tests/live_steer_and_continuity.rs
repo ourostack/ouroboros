@@ -1146,7 +1146,8 @@ fn what_an_older_versions_side_turn_did_can_still_be_read() {
     let runner = DaemonTurnRunner::new(Arc::new(daemon), trip_model(), LaneName::Outward);
     gate.release();
     let (side, key) = (format!("{SAM_SESSION}#side"), "side:imessage:k2");
-    let ask = from_sam(&side, Some("friend-sam"), "and book it for two");
+    let mut ask = from_sam(&side, Some("friend-sam"), "and book it for two");
+    ask.inbound_key = Some(key.into());
     runner.run_inbound(&ask, key, &mut |_| {});
     let did = runner.did_beside(&side, key);
     assert_eq!(did, Some(vec!["lookup {}".into(), "book {}".into()]));

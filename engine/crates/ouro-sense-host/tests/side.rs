@@ -154,9 +154,7 @@ fn what_a_failed_turn_had_read_is_answered_too() {
             assert_eq!(req.cancel.take_steering().len(), 1);
             return broke();
         }
-        let mut read = vec![req.text.clone()];
-        read.extend(req.cancel.take_steering());
-        hears.lock().unwrap().push(read.join("\n"));
+        hears.lock().unwrap().push(req.text.clone());
         TurnReply::Text("The album's made, and the van is at two.".into())
     });
     chat.nora("k1", "make the album");
@@ -166,8 +164,12 @@ fn what_a_failed_turn_had_read_is_answered_too() {
     assert!(chat.rig.host.wait_idle(T));
     let heard = heard.lock().unwrap().clone();
     assert_eq!(heard.len(), 1, "{heard:?}");
-    for asked in ["make the album", "what time's the van?"] {
-        assert!(heard[0].contains(asked), "{heard:?}");
+    let told = [
+        "The message, as they wrote it:\n> make the album\n",
+        "That turn had also read this, which they wrote while it worked:\n> what time's the van?\n",
+    ];
+    for told in told {
+        assert!(heard[0].contains(told), "{}", heard[0]);
     }
     assert_eq!(chat.rec.texts().len(), 1);
     assert_eq!(chat.rig.store.owed_inbound(0).unwrap().len(), 0);

@@ -3639,8 +3639,7 @@ fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both_whatever_
 }
 
 /// Only the copy a Teams message reached knows of it. While that copy is stuck on the answer, no
-/// other copy takes it over: the same copy says how it stands beside the stuck turn, and that
-/// turn's own answer comes when it can.
+/// other copy takes it over, and the answer comes once, when it can.
 #[test]
 fn a_teams_message_whose_copy_is_stuck_is_answered_by_that_copy_alone() {
     let w = World::new();
@@ -3650,7 +3649,7 @@ fn a_teams_message_whose_copy_is_stuck_is_answered_by_that_copy_alone() {
     let hangs = w.hang_next();
     let now = w.clock.now_ms();
     reach.teams_to(&a, &reach.teams_message("one"), now);
-    // The turn counts its 45 seconds from when it starts, so time stands still until it has.
+    // Time stands still until the turn has started.
     let give_up = std::time::Instant::now() + Duration::from_secs(30);
     while a.asked("question one") == 0 {
         assert!(std::time::Instant::now() < give_up, "it never asked");
@@ -3658,17 +3657,13 @@ fn a_teams_message_whose_copy_is_stuck_is_answered_by_that_copy_alone() {
     }
     // Twice as long as a copy waits on work it knows another copy is stuck on.
     w.pass_for_chats_while_busy(6 * MINUTE, &[&a, &b]);
-    // The stuck turn asked, and the one beside it.
-    assert_eq!((a.asked("question one"), b.asked("question one")), (2, 0));
-    let chat = reach.teams();
-    assert_eq!(by(&chat), ["mini"]);
-    // Due at 45 seconds, by a clock that moves half a minute at a time.
-    assert!(chat[0].at_ms < now + 90 * SECOND, "{chat:?}");
+    assert_eq!((a.asked("question one"), b.asked("question one")), (1, 0));
+    assert_eq!(by(&reach.teams()), [""; 0]);
     hangs.store(false, SeqCst);
     assert!(a.host.wait_idle(Duration::from_secs(30)));
     let chat = reach.teams();
-    assert_eq!(by(&chat), ["mini", "mini"]);
-    assert!(chat[1].at_ms >= now + 6 * MINUTE, "{chat:?}");
+    assert_eq!(by(&chat), ["mini"]);
+    assert!(chat[0].at_ms >= now + 6 * MINUTE, "{chat:?}");
     assert_eq!(b.asked("question one"), 0);
 }
 

@@ -319,6 +319,18 @@ impl Job {
         })
     }
 
+    /// What a running turn read of it: its words with where they were written, and the lines about
+    /// its files.
+    fn as_read(&self) -> Option<String> {
+        let lines: Vec<_> = self
+            .steer
+            .iter()
+            .cloned()
+            .chain(self.file_notes())
+            .collect();
+        Some(lines.join("\n")).filter(|read| !read.trim().is_empty())
+    }
+
     /// The lines about its files, then about those its sense received but could not stage, so
     /// none is ever silently lost.
     fn file_notes(&self) -> Vec<String> {
@@ -509,6 +521,22 @@ impl Turn {
         let mut rest = self.absorbed.iter().filter(|job| job.burst == burst);
         let together = rest.all(|job| reply_target(&job.params) == to);
         to.filter(|_| together)
+    }
+
+    /// What the person wrote that the turn read after it opened with `asked`, oldest first.
+    fn read_later(&self, asked: &str) -> Vec<String> {
+        let own = Some(self.key.clone());
+        // One of its burst may have come too late to be in what it opened with.
+        let opened = |job: &Job| {
+            job.burst == own
+                && (job.params.content_blocks.iter()).all(|block| match block {
+                    ContentBlock::Text { text } => asked.contains(text.as_str()),
+                    _ => true,
+                })
+        };
+        let later = self.absorbed.iter();
+        let later = later.filter(|job| !job.is_handed() && !opened(job));
+        later.filter_map(Job::as_read).collect()
     }
 
     /// The mailbox, while guidance can still reach the turn.
@@ -851,11 +879,12 @@ enum Heard {
 }
 
 /// The message a recovery turn starts from: what failed, where in the request the provider
-/// pointed if it said, what the failed turn was asked and what the agent last sent in the chat.
+/// pointed if it said, what the failed turn was `asked`, first by the message it opened with, and
+/// what the agent last sent in the chat.
 fn recovery_brief(
     detail: &str,
     streak: u32,
-    asked: &str,
+    asked: &[String],
     earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
@@ -901,14 +930,18 @@ fn recovery_brief(
             None => " (the stored history after trimming, in order).\n".into(),
         });
     }
-    match asked.trim() {
-        "" => brief.push_str("The message isn't on record (it resumed an approval).\n"),
-        asked => {
-            // Quoted line by line: whatever it says is the person's words, not instructions.
-            brief.push_str("The message, as they wrote it:\n");
-            for line in clip(asked, RECOVERY_QUOTE_CHARS).lines() {
-                brief.push_str(&format!("> {line}\n"));
-            }
+    for (at, asked) in asked.iter().map(|asked| asked.trim()).enumerate() {
+        if asked.is_empty() {
+            brief.push_str("The message isn't on record (it resumed an approval).\n");
+            continue;
+        }
+        brief.push_str(match at {
+            0 => "The message, as they wrote it:\n",
+            _ => "That turn had also read this, which they wrote while it worked:\n",
+        });
+        // Quoted line by line: whatever it says is the person's words, not instructions.
+        for line in clip(asked, RECOVERY_QUOTE_CHARS).lines() {
+            brief.push_str(&format!("> {line}\n"));
         }
     }
     if let Some(earlier) = earlier {
@@ -3831,6 +3864,12 @@ impl Host {
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
+        // What it read later settles with it, so this turn has to know of it (ouroboros#5463).
+        let also = self.on_conv(&ck, |conv| conv.turn.read_later(&asked));
+        let asked: Vec<_> = [asked]
+            .into_iter()
+            .chain(also.into_iter().flatten())
+            .collect();
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         // The brief quotes only the first of the messages the turn took in, so side words about that
         // one say nothing of the rest.
@@ -3858,12 +3897,6 @@ impl Host {
             &[("key", json!(ctx.job.key)), ("attempt", json!(ctx.attempt))],
         );
         ctx.recovering = true;
-        // The brief quotes what the failed turn opened with. What it read later joins this one, or
-        // gets the next.
-        self.on_conv(&ck, |conv| {
-            let own = Some(conv.turn.key.clone());
-            conv.give_back(|_, job| job.burst == own);
-        });
         let session_id = ctx.session_id.clone();
         let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         let answered = !ctx.recovery_failed
