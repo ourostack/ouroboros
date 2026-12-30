@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows_spawn::{Child, Job};
 
-/// The foreground commands running now. Held while one starts, so none is missed.
+/// The foreground commands running now. Held while one is let run, so none is missed.
 static RUNNING: Mutex<Vec<Arc<Running>>> = Mutex::new(Vec::new());
 
 struct Running {
@@ -74,6 +74,88 @@ fn note(pid: u32, container: Option<&ContainerHandle>) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Starts `launch` once `note` has written its process down. Until then the process only waits,
+/// and it ends without running anything if this one dies first: a command that ran before it was
+/// written down would be missed by [`stop_left_behind`], and the turn that goes on would repeat
+/// it. One that can't be written down (a full disk, or a `ps` that fails) still runs. `launch`
+/// can't be started again.
+#[cfg(unix)]
+fn start_noted(
+    launch: &mut Launch,
+    note: impl FnOnce(u32, Option<&ContainerHandle>) -> Option<PathBuf> + Send,
+) -> std::io::Result<(Child, Foreground)> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let (mut pid, mut tell) = std::io::pipe()?;
+    let (wait, mut go) = std::io::pipe()?;
+    let parent = std::process::id();
+    let (tell_fd, wait_fd, go_fd) = (tell.as_raw_fd(), wait.as_raw_fd(), go.as_raw_fd());
+    // SAFETY: the closure runs between fork and exec and only makes direct syscalls, with no
+    // allocation and no lock, on descriptors this function keeps open until the process has them.
+    #[allow(unsafe_code)]
+    unsafe {
+        launch.command.pre_exec(move || {
+            // The parent's death closes the end it answers on, once this copy is gone.
+            libc::close(go_fd);
+            let own = libc::getpid().to_ne_bytes();
+            if libc::write(tell_fd, own.as_ptr().cast(), own.len()) != own.len() as isize {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut answer = 0u8;
+            loop {
+                let mut asked = libc::pollfd {
+                    fd: wait_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // Another process started at the same moment can hold a copy of that end too, so
+                // each second this also looks whether its parent is still there.
+                let told = libc::poll(&raw mut asked, 1, 1_000) > 0;
+                match told.then(|| libc::read(wait_fd, (&raw mut answer).cast(), 1)) {
+                    Some(1) => return Ok(()),
+                    Some(0) => return Err(std::io::Error::from_raw_os_error(libc::ECANCELED)),
+                    _ if libc::getppid() as u32 != parent => {
+                        return Err(std::io::Error::from_raw_os_error(libc::ECANCELED));
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    let container = launch.container.take();
+    std::thread::scope(|scope| {
+        // `spawn` answers only once the command itself runs, so another thread writes it down.
+        let noting = scope.spawn(move || {
+            let mut bytes = [0; 4];
+            pid.read_exact(&mut bytes).ok()?;
+            let pid = u32::from_ne_bytes(bytes);
+            if pid == 0 {
+                return None;
+            }
+            let path = note(pid, container.as_ref());
+            let command = Arc::new(Running { pid, container });
+            // [`stop_foreground`] keeps this lock until the process ends, and then nothing is let go.
+            let mut running = running();
+            running.push(Arc::clone(&command));
+            let _ = go.write_all(&[1]);
+            drop(running);
+            Some(Foreground(command, path))
+        });
+        let started = crate::exec::start(&mut launch.command);
+        // It may have ended before it told its id. After an id, nobody reads this.
+        let _ = tell.write_all(&0u32.to_ne_bytes());
+        let foreground = noting.join().ok().flatten();
+        let mut child = started?;
+        let Some(foreground) = foreground else {
+            let _ = child.wait();
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        };
+        Ok((child, foreground))
+    })
+}
+
 /// Kills each foreground command written down in `dir` whose owner `gone` says has ended, and
 /// answers how many still ran. A process is killed only while it is the very one written down;
 /// Windows ends foreground jobs when their owner dies; it never relies on a saved pid.
@@ -120,32 +202,29 @@ impl Foreground {
         _cancel: &ouro_core::CancelToken,
         #[cfg(windows)] deadline: std::time::Instant,
     ) -> Result<(Child, Self), SandboxError> {
-        Self::start_after(
-            launch,
-            #[cfg(windows)]
-            _cancel,
-            #[cfg(windows)]
-            deadline,
-            #[cfg(windows)]
-            |_| {},
-        )
+        #[cfg(windows)]
+        {
+            Self::start_after(launch, _cancel, deadline, |_| {})
+        }
+        #[cfg(unix)]
+        {
+            start_noted(launch, note).map_err(|e| SandboxError::Spawn(e.to_string()))
+        }
     }
 
+    #[cfg(windows)]
     fn start_after(
         launch: &mut Launch,
-        #[cfg(windows)] _cancel: &ouro_core::CancelToken,
-        #[cfg(windows)] deadline: std::time::Instant,
-        #[cfg(windows)] prepared: impl FnOnce(&windows_spawn::SuspendedChild),
+        _cancel: &ouro_core::CancelToken,
+        deadline: std::time::Instant,
+        prepared: impl FnOnce(&windows_spawn::SuspendedChild),
     ) -> Result<(Child, Self), SandboxError> {
-        #[cfg(windows)]
         let (suspended, job, observer) =
             crate::windows::prepare_foreground(&launch.command, _cancel, deadline)
                 .map_err(|e| SandboxError::Spawn(e.to_string()))?;
-        #[cfg(windows)]
         prepared(&suspended);
         // A slow observer must not hold the process-wide shutdown lock.
         let mut running = running();
-        #[cfg(windows)]
         if _cancel.is_cancelled() || std::time::Instant::now() >= deadline {
             drop(running);
             // No thread has been resumed. Drop both the suspended process and
@@ -164,31 +243,19 @@ impl Foreground {
             };
             return Err(SandboxError::Spawn(reason.into()));
         }
-        #[cfg(windows)]
         let child = suspended
             .resume()
-            .map_err(|e| SandboxError::Spawn(e.to_string()))?;
-        #[cfg(not(windows))]
-        let child = crate::exec::start(&mut launch.command)
             .map_err(|e| SandboxError::Spawn(e.to_string()))?;
         let command = Arc::new(Running {
             pid: child.id(),
             container: launch.container.take(),
-            #[cfg(windows)]
             job: Mutex::new(Some(job)),
         });
         running.push(Arc::clone(&command));
         drop(running);
+        // Windows ends the command with this process, so nothing is missed in between.
         let path = note(command.pid, command.container.as_ref());
-        Ok((
-            child,
-            Self(
-                command,
-                path,
-                #[cfg(windows)]
-                observer,
-            ),
-        ))
+        Ok((child, Self(command, path, observer)))
     }
 
     /// Close the job before joining the readers: a descendant may still hold a pipe open.
@@ -354,5 +421,103 @@ pub fn stop_if_told(last: impl FnOnce()) {
         unsafe {
             libc::raise(signal);
         }
+    }
+}
+
+#[cfg(all(unix, test))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn touch(marker: &Path) -> Launch {
+        let marker = marker.to_str().unwrap();
+        crate::exec::unsandboxed(&crate::CommandSpec::new(
+            "/bin/sh",
+            &["-c", "touch \"$0\"", marker],
+            "/",
+        ))
+    }
+
+    #[test]
+    fn a_command_does_nothing_until_it_is_written_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (marker, noted) = (dir.path().join("ran"), dir.path().join("noted"));
+        let mut told = 0;
+        let (mut child, foreground) = start_noted(&mut touch(&marker), |pid, _| {
+            told = pid;
+            assert!(procinfo::is_alive(pid));
+            // Far longer than `touch` takes to run when nothing holds it back.
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!marker.exists(), "it ran before it was written down");
+            std::fs::write(&noted, "").unwrap();
+            Some(noted.clone())
+        })
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(marker.exists() && noted.exists());
+        assert_eq!(told, child.id());
+        drop(foreground);
+        assert!(!noted.exists());
+    }
+
+    #[test]
+    #[ignore = "run and killed by a_command_whose_daemon_dies_before_writing_it_down_never_runs"]
+    fn a_daemon_that_is_writing_a_command_down() {
+        let _ = start_noted(
+            &mut touch(&std::env::current_dir().unwrap().join("ran")),
+            |pid, _| {
+                std::fs::write("pid.new", pid.to_string()).unwrap();
+                std::fs::rename("pid.new", "pid").unwrap();
+                std::thread::sleep(Duration::from_secs(120));
+                None
+            },
+        );
+    }
+
+    #[test]
+    fn a_command_whose_daemon_dies_before_writing_it_down_never_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "stop::tests::a_daemon_that_is_writing_a_command_down",
+            ])
+            .current_dir(dir.path())
+            .spawn()
+            .unwrap();
+        let give_up = Instant::now() + Duration::from_secs(60);
+        let pid = loop {
+            if let Ok(pid) = std::fs::read_to_string(dir.path().join("pid")) {
+                break pid.parse().unwrap();
+            }
+            assert!(Instant::now() < give_up, "it never started the command");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(procinfo::is_alive(pid));
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        let give_up = Instant::now() + Duration::from_secs(60);
+        while procinfo::is_alive(pid) {
+            assert!(Instant::now() < give_up, "the command outlived its daemon");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!dir.path().join("ran").exists());
+    }
+
+    #[test]
+    fn a_command_that_cannot_start_leaves_no_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let noted = dir.path().join("noted");
+        let spec = crate::CommandSpec::new("/no/such/program", &[], "/");
+        let failed = start_noted(&mut crate::exec::unsandboxed(&spec), |_, _| {
+            std::fs::write(&noted, "").unwrap();
+            Some(noted.clone())
+        });
+        assert!(failed.is_err());
+        assert!(!noted.exists());
+        let gone = crate::CommandSpec::new("/bin/sh", &["-c", "true"], "/no/such/folder");
+        let failed = start_noted(&mut crate::exec::unsandboxed(&gone), |_, _| None);
+        assert!(failed.is_err());
     }
 }
