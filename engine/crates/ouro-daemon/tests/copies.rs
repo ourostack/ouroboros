@@ -6230,10 +6230,18 @@ mod only_one_has {
         let me = agent.metadata().unwrap().uid();
         let theirs = agent
             .with_file_name("Shared")
-            .join(format!("ouro-messages-{me}"));
+            .join(format!("ouro-messages-{me}-for-{me}"));
         std::fs::create_dir_all(&theirs).unwrap();
         std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(theirs.join("for"), me.to_string()).unwrap();
+        // And the agent said yes to reading from that login.
+        let id = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        let login = String::from_utf8(id.stdout).unwrap();
+        let reads = agent.join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&reads).unwrap();
+        std::fs::write(reads.join("reads-from"), format!("{me} {login}")).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(theirs.join("sock")).unwrap();
         std::thread::spawn(move || {
             let id = |_: &str, _: &[&str]| Ok(me.to_string());
