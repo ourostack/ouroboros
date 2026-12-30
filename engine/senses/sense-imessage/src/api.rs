@@ -105,6 +105,8 @@ pub(crate) struct SendTo<'a> {
 struct Unsent {
     error: RpcError,
     unanswered: bool,
+    /// Whether BlueBubbles got it, so the chat may hold a message of it.
+    reached: bool,
 }
 
 impl From<RpcError> for Unsent {
@@ -112,6 +114,7 @@ impl From<RpcError> for Unsent {
         Self {
             error,
             unanswered: false,
+            reached: false,
         }
     }
 }
@@ -441,7 +444,8 @@ impl BlueBubblesApi {
         let now = now_ms();
         let reply = to.reply.map(ReplyTarget::guid);
         let content = (outcome.is_err() || self.send_health.has_unanswered()).then(content);
-        if let Some(content) = &content {
+        let reached = outcome.as_ref().err().is_none_or(|unsent| unsent.reached);
+        if let Some(content) = content.as_ref().filter(|_| reached) {
             self.send_health.sent_again(to.chat, reply, content, began);
         }
         match outcome {
@@ -452,6 +456,7 @@ impl BlueBubblesApi {
             Err(Unsent {
                 error,
                 unanswered: false,
+                ..
             }) => {
                 self.send_health.record_failure(now, &error.message);
                 Err(error)
@@ -1146,11 +1151,16 @@ fn message_response(
 ) -> Result<Value, Unsent> {
     let send = temp.map(|temp| (to.chat, temp));
     let mut timed_out = false;
+    let reached = !matches!(&resp, Err(ureq::Error::Transport(t)) if never_connected(t));
     json_response(path, resp, password, send, || timed_out = true).map_err(|mut error| {
         let message_post = matches!(path, "api/v1/message/text" | "api/v1/message/attachment");
         let uncertain = timed_out || ((message_post || to.reply.is_some()) && error.is_retryable());
         if !uncertain || error.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
-            return error.into();
+            return Unsent {
+                error,
+                unanswered: false,
+                reached,
+            };
         }
         // Only report what the service said. A disconnected helper is
         // not proof of a crash, and neither proves non-delivery.
@@ -1170,6 +1180,7 @@ fn message_response(
         Unsent {
             error,
             unanswered: timed_out,
+            reached,
         }
     })
 }
@@ -1329,12 +1340,16 @@ fn transport_cause(t: &ureq::Transport) -> Option<String> {
     cause.map(|c| sanitize_error_message(&c, &[]))
 }
 
-fn classify_transport(path: &str, t: &ureq::Transport) -> RpcError {
-    let mut err = classify_transport_kind(path, t);
-    if matches!(
+fn never_connected(t: &ureq::Transport) -> bool {
+    matches!(
         t.kind(),
         ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed
-    ) {
+    )
+}
+
+fn classify_transport(path: &str, t: &ureq::Transport) -> RpcError {
+    let mut err = classify_transport_kind(path, t);
+    if never_connected(t) {
         err.data = Some(json!({"not_sent": true}));
     }
     if let Some(cause) = transport_cause(t) {
