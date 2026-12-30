@@ -21,6 +21,7 @@ import * as identity from "../../heart/identity"
 import * as events from "../../heart/external-events/router"
 import { continuityToolDefinitions } from "../../repertoire/tools-continuity"
 import { awaitingToolDefinitions, resetAwaitToolDeps, setAwaitToolDeps } from "../../repertoire/tools-awaiting"
+import { createA2AAwaitOwnerDeliverer } from "../../heart/awaiting/a2a-await-delivery"
 
 useSampleProduct()
 
@@ -101,6 +102,13 @@ describe("approval cards go to the primary agent over A2A first", () => {
       await fileAwait.handler({ name, condition: "a check completes", cadence: "30m" }, undefined)
       return JSON.parse(await resolveAwait.handler({ name, verdict: "ask_owner", observation: "A decision is needed.", question: "Continue?", choices: ["yes", "no"] }, undefined) as string)
     }
+    const resolve = async (name: string, app: typeof routed) => {
+      const notify = async (input: { noticeId: string; text: string }) => (await app.sendOwnerNoticeWithDetail(input)).detail
+      setAwaitToolDeps({ buildDeliveryDeps: () => ({ agentName: "fern", queuePending: vi.fn(), deliverers: { a2a: createA2AAwaitOwnerDeliverer("fern", notify) } }) })
+      const context = { currentSession: { friendId: "peer", channel: "a2a", key: "conversation", sessionPath: "" }, relationshipAuthorization: { requestId: "request", authorizedContextScopes: [], advertisedToolNames: ["await_condition", "resolve_await"], authorizeTool: vi.fn() } } as never
+      await fileAwait.handler({ name, condition: "a check completes", cadence: "30m", alert: "a2a" }, context)
+      return JSON.parse(await resolveAwait.handler({ name, verdict: "yes", observation: "The check completed." }, context) as string)
+    }
     const tool = continuityToolDefinitions.find((definition) => definition.tool.function.name === "external_event_disposition")!
     const report = async (eventId: string, app: typeof routed) => {
       const event = events.recordExternalEvent({ agent: "fern", source: "fixture", eventType: "check.observed", eventId, observationRevision: "rev-1", transition: "opened", evidence: ["check"] }, { root: eventRoot })
@@ -116,15 +124,18 @@ describe("approval cards go to the primary agent over A2A first", () => {
     const sent = await report("routed", routed)
     expect(sent).toMatchObject({ status: "sent", detail: "Sent to Maple, the owner's main agent; the owner may not have seen it." })
     expect(await ask("routed", routed)).toMatchObject({ ownerMessage: sent.detail })
-    expect(primary.heard).toHaveLength(2)
+    expect(await resolve("routed-return", routed)).toMatchObject({ alert: { detail: sent.detail } })
+    expect(primary.heard).toHaveLength(3)
     await expect(routed.sendExternalEventDecision({ source: "fixture", eventId: "routed", generation: 1, text: "Another message." })).resolves.toMatchObject({ status: "already_sent", detail: "Previously sent to the owner's main agent; the owner may not have seen it. The original recipient's name was not recorded." })
     await primary.stop()
     const held = await report("held", routed)
     expect(held).toMatchObject({ status: "sent", detail: "Held until Maple, the owner's main agent, can be reached; the owner has not been sent this message." })
     expect(await ask("held", routed)).toMatchObject({ ownerMessage: held.detail })
+    expect(await resolve("held-return", routed)).toMatchObject({ alert: { detail: held.detail } })
     await expect(routed.sendExternalEventDecision({ source: "fixture", eventId: "held", generation: 1, text: "Another message." })).resolves.toMatchObject({ status: "already_sent", detail: held.detail })
     expect(await report("direct", direct)).toMatchObject({ status: "sent", detail: "Sent to the owner; the owner may not have seen it yet." })
     expect(await ask("direct", direct)).toMatchObject({ ownerMessage: "Sent to the owner; the owner may not have seen it yet." })
+    expect(await resolve("direct-return", direct)).toMatchObject({ alert: { detail: "Sent to the owner; the owner may not have seen it yet." } })
   })
 
   it("sends a tool approval's prompt to the primary agent and the card to Telegram silently, or loudly with the fallback line when it is down", async () => {

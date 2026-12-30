@@ -602,7 +602,7 @@ async function resolveAwaitTool(name: string, verdict: string, observation: stri
   return JSON.stringify({
     verdict: "yes",
     archived: awaitDoneFilePath(agentRoot, name),
-    alert: alert ? { attempted: alert.attempted, status: alert.delivery?.status ?? null, skipped: alert.skipped ?? null } : null,
+    alert: alert ? { attempted: alert.attempted, status: alert.delivery?.status ?? null, skipped: alert.skipped ?? null, ...(existing.filed_from === "a2a" && alert.delivery?.detail ? { detail: alert.delivery.detail } : {}) } : null,
     advancedExternalEvents: advancedEvents.map((event) => event.recordPath),
   })
 }
