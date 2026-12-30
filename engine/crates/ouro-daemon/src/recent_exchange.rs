@@ -47,16 +47,25 @@ struct Said {
 /// rendered at `now_ms` and redacted. History that can't be read is said in one line.
 /// `viewer` is whose turn reads it: a guest's is given only what [`heard_by`] lets it hear.
 pub fn recent_exchange(daemon: &Daemon, session: &str, viewer: Trust, now_ms: u64) -> String {
+    recent_exchange_in(daemon, session, room_in(session).as_ref(), viewer, now_ms)
+}
+
+pub(crate) fn recent_exchange_in(
+    daemon: &Daemon,
+    session: &str,
+    room: Option<&ReplyTo>,
+    viewer: Trust,
+    now_ms: u64,
+) -> String {
     let history = daemon
         .arc_store()
         .map_err(|e| e.to_string())
         .and_then(|arc| chat_history(&arc, daemon.bundle().root(), session));
     let text = match history {
         Ok(messages) => {
-            let room = room_in(session);
             let heard = heard_by(
                 viewer,
-                room.as_ref(),
+                room,
                 &messages,
                 messages.len(),
                 &TakenSends::of(&messages),

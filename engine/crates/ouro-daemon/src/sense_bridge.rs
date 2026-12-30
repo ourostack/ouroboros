@@ -206,7 +206,7 @@ impl Drop for AllSaid<'_> {
 
 /// An approval can resume without `reply_to`. Count a fallback for its original thread,
 /// but not an unrelated send to the main chat.
-fn wrote_to(sent: &[crate::Delivered], req: &TurnRequest) -> bool {
+pub(crate) fn wrote_to(sent: &[crate::Delivered], req: &TurnRequest) -> bool {
     sent.iter().any(|d| match &req.reply_to {
         Some(to) => d.answers(&to.sense, &to.conversation_id),
         None => d.thread_session.as_deref() == Some(req.session.as_str()),

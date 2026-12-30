@@ -3488,7 +3488,42 @@ fn a_threaded_send_cut_off_after_delivery_recovers_its_own_receipt() {
     };
     let first = run();
     assert_eq!(first.delivered.len(), 1);
-    // Leave the real journal intact and restore the checkpoint before the tool returned.
+    cut_off_after_send(&a, &req);
+    let again = run();
+    assert_eq!(again.delivered, first.delivered);
+    assert_eq!(reach.peer().0.len(), 1);
+}
+
+#[test]
+fn a_recovered_thread_fallback_does_not_stream_a_second_answer() {
+    let w = World::new();
+    let a = w.start("mini");
+    let teams = w.teams_with_streaming(&a, false, true);
+    let input = json!({"sense":"teams","conversation_id":"teams:a:chat#topic","text":"Ready."});
+    let mut req = TurnRequest::new("teams:a:chat#topic", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.transport = Some("teams".into());
+    req.inbound_key = Some("teams:retry".into());
+    let first = a
+        .daemon
+        .run_turn_unjournaled(&req, &SyntheticModel, CancelToken::new())
+        .unwrap();
+    assert_eq!(first.delivered.len(), 1);
+    cut_off_after_send(&a, &req);
+    let mut streamed = String::new();
+    let again = a
+        .daemon
+        .run_turn_unjournaled_streaming(&req, &SyntheticModel, CancelToken::new(), &mut |s| {
+            streamed.push_str(s)
+        })
+        .unwrap();
+    assert_eq!(again.delivered, first.delivered);
+    assert_eq!(*teams.sent.lock().unwrap(), ["Ready."]);
+    assert!(streamed.is_empty(), "{streamed}");
+}
+
+/// Leave the real journal intact and restore the checkpoint before the tool returned.
+fn cut_off_after_send(a: &Copy, req: &TurnRequest) {
     let saved = a
         .store
         .session_history_blob_with_generation(&req.session)
@@ -3508,9 +3543,6 @@ fn a_threaded_send_cut_off_after_delivery_recovers_its_own_receipt() {
         )
         .unwrap()
         .unwrap();
-    let again = run();
-    assert_eq!(again.delivered, first.delivered);
-    assert_eq!(reach.peer().0.len(), 1);
 }
 
 #[cfg(unix)]

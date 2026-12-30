@@ -28,7 +28,7 @@ use crate::heart::copies::turn_of;
 use crate::heart::hand_off::{self, InTurn, Went};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
-use crate::recent_exchange::recent_exchange;
+use crate::recent_exchange::recent_exchange_in;
 use crate::{
     Daemon, DaemonError, Result, SYNTHETIC_PROVIDER, SessionMediaExecutor, SyntheticModel,
     TurnReport, TurnRequest, append_volatile_block, format_trust, format_utc_iso8601,
@@ -627,15 +627,14 @@ pub(crate) fn reminder_target(task: &ScheduledTask) -> Option<(&str, &str)> {
     (!sense.is_empty() && !conversation.is_empty()).then_some((sense, conversation))
 }
 
-/// The session a task's target chat runs its turns in, `{sense}:{conversation_id}`.
-fn task_target_session(task: &ScheduledTask) -> Option<String> {
-    match (&task.target_sense, &task.target_conversation_id) {
-        (Some(sense), Some(conv)) => {
-            let chat = session_chat(sense, conv).unwrap_or(conv);
-            Some(format!("{sense}:{chat}"))
-        }
-        _ => None,
-    }
+/// Keep the original address: a native id and a thread can have the same display name.
+fn task_target(task: &ScheduledTask) -> Option<ouro_sense_host::runner::ReplyTo> {
+    Some(ouro_sense_host::runner::ReplyTo {
+        sense: task.target_sense.clone()?,
+        conversation_id: task.target_conversation_id.clone()?,
+        message_id: None,
+        in_reply_to: None,
+    })
 }
 
 /// How long a task that runs once waits when nothing on its lane could answer. An outage lasts as
@@ -1453,14 +1452,16 @@ impl BackgroundScheduler {
             1
         };
         // A guest's task reads only the chat it was made in.
-        let shown = task_target_session(&claimed.task).filter(|chat| {
+        let shown = task_target(&claimed.task).filter(|room| {
             !resolve_task_trust(&claimed.task).is_guest()
-                || claimed.task.created_by_session.as_ref() == Some(chat)
+                || claimed.task.created_by_session.as_ref() == Some(&room.session())
         });
-        let recent = shown.map(|chat| {
-            let mut recent = recent_exchange(
+        let recent = shown.map(|room| {
+            let chat = room.session();
+            let mut recent = recent_exchange_in(
                 &self.daemon,
                 &chat,
+                Some(&room),
                 resolve_task_trust(&claimed.task),
                 now_ms,
             );

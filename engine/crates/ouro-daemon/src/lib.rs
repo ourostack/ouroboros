@@ -7193,13 +7193,19 @@ impl Daemon {
                 ])),
             )
         };
-        if cut_off.is_some() {
+        let on_delta = if cut_off.is_some() {
             resume::restore_send_calls(&history, key, &cfg);
-            wrote_already(&mut cfg, &resume::delivered(&history, key));
+            let sent = resume::delivered(&history, key);
+            wrote_already(&mut cfg, &sent);
             if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
                 w.wait = wait;
             }
-        }
+            // A fallback has no waiting address. The retry prompt now follows its
+            // receipt, so the turn loop cannot see it in the last tool batch.
+            on_delta.filter(|_| !sense_bridge::wrote_to(&sent, req))
+        } else {
+            on_delta
+        };
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
             model,
