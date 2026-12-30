@@ -763,7 +763,7 @@ impl MessagesTools {
             Some(_) => self.nothing_older(),
             None if reader.login.is_some() => format!("No messages here. {SINCE_SIGN_IN}"),
             None if wants.is_some() => "No such files here.".into(),
-            None => "No messages here.".into(),
+            None => format!("No messages here. {}", self.nothing_older()),
         };
         let mut head = format!("{fresh}\n{}\n{older}\n", chats.line(chat));
         if wants.is_some() {

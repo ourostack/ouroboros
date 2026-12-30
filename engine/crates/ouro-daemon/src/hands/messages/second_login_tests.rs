@@ -379,6 +379,31 @@ fn an_agents_own_messages_say_where_another_logins_are() {
 }
 
 #[test]
+fn an_empty_page_of_an_agents_own_says_where_another_logins_are() {
+    let homes = Homes::new();
+    let mut answers = chats("Ski trip");
+    answers["messages.history"]["result"]["messages"] = json!([]);
+    homes.imsg("agent", answers);
+    homes.open_door(homes.me);
+    let early = json!({"chat": "ski trip", "before": "2025-01-01T00:00:00Z"});
+    let said = homes.read(early).unwrap();
+    assert!(said.contains("\nNo messages here. "), "{said}");
+    assert!(said.contains(" on this Mac\"."), "{said}");
+}
+
+#[test]
+fn a_chat_only_listed_in_an_answer_doesnt_pass_for_the_one_it_read() {
+    let people = ["+15550142".to_string(), "+15550143".to_string()];
+    let ours = "chat 5: \"Ski trip\" with +15550142, +15550143, last message 2026-12-22";
+    let other = "chat 9: \"Ski trip\" with +15550142, +15550144, last message 2026-12-21";
+    let is_ours = |said: &str| places::is_chat(said, Some("Ski trip"), &people);
+    assert!(is_ours(ours));
+    assert!(!is_ours(&format!(
+        "This may not be all: {CHOOSE}:\n{ours}\n{other}"
+    )));
+}
+
+#[test]
 fn letting_a_login_in_adds_a_door_beside_the_private_socket_and_leaving_it_out_removes_it() {
     let homes = Homes::new();
     let pat = homes.home("pat");

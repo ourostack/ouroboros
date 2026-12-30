@@ -421,7 +421,10 @@ impl MessagesTools {
             Some(people) if !is_chat(said, short.title.as_deref(), people) => {
                 Err("it isn't sure its chat is the same one")
             }
-            Some(_) if said.contains("\nNo messages here.") => Err("it has no older ones"),
+            // Its answer may be in two parts, and the older one always has messages.
+            Some(_) if said.contains("\nNo messages here.") && !said.contains(NEWER_PART) => {
+                Err("it has no older ones")
+            }
             _ => Ok(()),
         };
         let nobody = short.people.as_ref().is_some_and(Vec::is_empty);
@@ -459,7 +462,7 @@ impl MessagesTools {
         }
         match (found, why.is_empty()) {
             (Some(older), _) if short.people.is_some() => format!(
-                "This is in two parts, from two places, the older messages first.\n\n{older}\n\nThe newer part:\n{said}"
+                "This is in two parts, from two places, the older messages first.\n\n{older}{NEWER_PART}{said}"
             ),
             (Some(more), _) => format!(
                 "This is two lists, from two places; a chat can be in both.\n\n{said}\n\nThe other list:\n{more}"
@@ -487,15 +490,25 @@ fn is_number(chat: &Value) -> bool {
     written.parse::<u64>().is_ok() && phone(&written).is_none()
 }
 
-/// Whether the chat `said` tells of is called `title` and has exactly `people`, by their numbers and
-/// emails. Anything it can't make out is a no.
-fn is_chat(said: &str, title: Option<&str>, people: &[String]) -> bool {
-    let chat = said.lines().find_map(|line| {
+/// Between the two parts of a chat read from two places.
+const NEWER_PART: &str = "\n\nThe newer part:\n";
+
+/// Whether every chat `said` tells of is called `title` and has exactly `people`, by their numbers
+/// and emails. Another Mac's answer can list chats it didn't read before the one it did, so one that
+/// fits isn't enough. Anything it can't make out is a no.
+pub(super) fn is_chat(said: &str, title: Option<&str>, people: &[String]) -> bool {
+    let mut chats = said.lines().filter_map(|line| {
         let (number, chat) = line.strip_prefix("chat ")?.split_once(": ")?;
         number.parse::<u64>().ok()?;
         Some(chat.rsplit_once(", last message ")?.0)
     });
-    let Some(chat) = chat else { return false };
+    let Some(first) = chats.next() else {
+        return false;
+    };
+    is_called(first, title, people) && chats.all(|chat| is_called(chat, title, people))
+}
+
+fn is_called(chat: &str, title: Option<&str>, people: &[String]) -> bool {
     let (called, chat) = match chat.strip_prefix('"').map(|c| c.rsplit_once("\" with ")) {
         None => (None, chat),
         Some(Some((called, chat))) => (Some(called), chat),
