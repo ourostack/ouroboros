@@ -1117,6 +1117,52 @@ mod tests {
     }
 
     #[test]
+    fn lf_and_crlf_card_inventory_preserves_the_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("agent.json"), "{}").unwrap();
+        for ending in ["\n", "\r\n"] {
+            for (slug, status) in [
+                ("open", "processing"),
+                ("paused", "paused"),
+                ("done", "done"),
+                ("cancelled", "cancelled"),
+            ] {
+                let dir = root.join("desk/site").join(slug);
+                fs::create_dir_all(&dir).unwrap();
+                let body = "## Steps\n\n| Step | State |\n|---|---|\n| paint | pending |\n"
+                    .replace('\n', ending);
+                let raw = format!(
+                    "---\ntitle: 'Paint the gate'\nstatus: {status}\n\
+                     updated: 2026-12-20T14:30:00Z\n---\n"
+                )
+                .replace('\n', ending)
+                    + &body;
+                let path = dir.join("task.md");
+                fs::write(&path, &raw).unwrap();
+                let page = Page::read(&dir).expect("a readable card in either encoding");
+                assert_eq!(page.field("title").as_deref(), Some("Paint the gate"));
+                assert_eq!(page.body, body);
+                assert_eq!(fs::read(path).unwrap(), raw.as_bytes());
+            }
+            let (open, folders) = OpenCards::read(root, |_, _, _| {});
+            assert!(!open.partial, "{ending:?}");
+            assert_eq!(folders.len(), 4);
+            assert_eq!(open.updated.len(), 1);
+            assert_eq!(open.updated["site/open"], Some(1_797_777_000_000));
+            assert_eq!(open.paused.len(), 1);
+            assert!(open.paused.contains("site/paused"));
+        }
+        for malformed in [
+            "status: processing\n",
+            "---\r\nstatus: processing\r\n",
+            "---\nstatus: processing\n---not-a-delimiter\n",
+        ] {
+            assert!(Page::parse(malformed).is_none());
+        }
+    }
+
+    #[test]
     fn the_first_readable_card_decides_even_when_paused_or_finished() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
