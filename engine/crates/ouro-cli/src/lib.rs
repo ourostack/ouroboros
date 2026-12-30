@@ -6520,7 +6520,7 @@ fn execute_for_bundle(
                                 fix: Some(format!(
                                     "run `{TOOL_NAME} doctor --json`: if it lists the turn as still running, let it finish or stop it with `{TOOL_NAME} cancel --bundle {0} --session {1}`; otherwise look for the reply with `{TOOL_NAME} sessions --bundle {0} --show {1}` before you send it again",
                                     memory_cli::path_word(daemon.bundle().root()),
-                                    memory_cli::shell_word(&session)
+                                    memory_cli::shell_word(session)
                                 )),
                                 actor: Some("agent-runnable".into()),
                                 valid: None,
