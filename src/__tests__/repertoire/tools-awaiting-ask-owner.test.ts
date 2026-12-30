@@ -33,6 +33,7 @@ vi.mock("../../senses/telegram", () => ({ sendTelegramOwnerNoticeWithDetail: moc
 import { FileFriendStore } from "@ouro.bot/friends"
 import { readVerifiedPendingObligations } from "../../arc/obligations"
 import { awaitingToolDefinitions, readOwnerAskForAwait, resetAwaitToolDeps, setAwaitToolDeps } from "../../repertoire/tools-awaiting"
+import type { OwnerReach } from "../../heart/cross-chat-delivery"
 import { useRelationshipRoles } from "../test-helpers/relationship-roles"
 
 useRelationshipRoles()
@@ -70,7 +71,7 @@ const a2aCtx = requestCtx("peer", "a2a", "conv-1", "req-1")
 const kimCtx = requestCtx("kim", "telegram", "telegram:kim", "req-kim")
 
 describe("resolve_await ask_owner", () => {
-  const notifyOwner = vi.fn(async (_input: { noticeId: string; text: string }) => undefined)
+  const notifyOwner = vi.fn(async (_input: { noticeId: string; text: string }): Promise<{ reached: OwnerReach; detail: string } | undefined> => undefined)
   const a2a = vi.fn(async (_request: any): Promise<{ status: any; detail: string }> => ({ status: "delivered_now", detail: "ok" }))
   const telegram = vi.fn(async (_request: any): Promise<{ status: any; detail: string }> => ({ status: "delivered_now", detail: "ok" }))
 
@@ -269,6 +270,15 @@ describe("resolve_await ask_owner", () => {
       expect(telegram.mock.calls[0]![0]).toMatchObject({ friendId: "kim", key: "telegram:kim", deliveryId: `await:chef:asked_owner:${created}:filer`, content: 'About "Chef S2 landed": I have asked the owner how to proceed and will let you know what they decide.' })
       expect(telegram.mock.calls[0]![0].content).not.toContain(QUESTION)
       expect(readVerifiedPendingObligations(agentRoot)).toHaveLength(0)
+    })
+
+    it.each(["main_agent", "held"] as const)("tells the filing friend only that the question is on its way when it is %s", async (reached) => {
+      await fileAwaitDef.handler({ name: "chef", condition: "Chef S2 landed", cadence: "30m", alert: "telegram" }, kimCtx)
+      notifyOwner.mockResolvedValueOnce({ reached, detail: "where it is" })
+      const result = parse(await resolveAwaitDef.handler({ name: "chef", ...ASK }, kimCtx))
+      expect(result).toMatchObject({ asked: false, ownerMessage: "where it is", note: expect.stringContaining("don't ask it again") })
+      expect(telegram.mock.calls[0]![0].content).toBe('About "Chef S2 landed": this needs the owner\'s decision. My question is on its way to them, and I\'ll let you know what they decide.')
+      expect(doneFile("chef")).toContain("status: asked_owner")
     })
 
     it("keeps the obligation open when the filing friend could not be told", async () => {

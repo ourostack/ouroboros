@@ -16,12 +16,12 @@ import {
 } from "../heart/awaiting/await-alert"
 import { clearAwaitAlertContent, pinAwaitAlertContent } from "../heart/awaiting/await-runtime-state"
 import { FileFriendStore } from "@ouro.bot/friends"
-import { askedOwnerText, createA2AAwaitOwnerDeliverer, defaultNotifyOwner, type NotifyOwner } from "../heart/awaiting/a2a-await-delivery"
+import { askedOwnerText, createA2AAwaitOwnerDeliverer, defaultNotifyOwner, tellPeerAboutQuestion, type NotifyOwner } from "../heart/awaiting/a2a-await-delivery"
 import type { AttentionItem } from "../arc/attention-types"
 import { getPendingDir, getPrivateRuntimePendingDir, queuePendingMessageOnce } from "../mind/pending"
 import type { PendingMessage } from "../mind/pending"
 import type { ToolContext, ToolDefinition } from "./tools-base"
-import type { CrossChatDeliveryDeps, CrossChatDeliveryRequest, CrossChatDirectDeliveryResult } from "../heart/cross-chat-delivery"
+import type { CrossChatDeliveryDeps, CrossChatDeliveryRequest, CrossChatDirectDeliveryResult, OwnerReach } from "../heart/cross-chat-delivery"
 import { advanceExternalEventFromAwait, externalEventAwaitRecordPath, getExternalEventRoot, readExternalEventRecord } from "../heart/external-events/router"
 import { advanceObligation, createObligation, fulfillObligation, readVerifiedObligations, readVerifiedPendingObligations } from "../arc/obligations"
 import { parseCadenceToMs } from "../heart/daemon/cadence"
@@ -262,6 +262,14 @@ function delivered(alert: AwaitAlertResult | null): boolean {
   return alert?.delivery?.status === "delivered_now" || alert?.delivery?.status === "queued_for_later"
 }
 
+/** The delivery status the agent reads: an owner notice that isn't with the owner never reads as delivered. */
+function alertStatus(alert: AwaitAlertResult): string | null {
+  const reached = alert.delivery?.reached
+  if (reached === "main_agent") return "sent_to_main_agent"
+  if (reached === "held") return "held"
+  return alert.delivery?.status ?? null
+}
+
 /**
  * The await's condition cannot be met without the owner deciding. The owner is asked once, as the agent, in the
  * owner's own chat, and only then is the await archived as asked_owner. One notice id per await instance ties every
@@ -269,7 +277,8 @@ function delivered(alert: AwaitAlertResult | null): boolean {
  * a crash between send and archive sends nothing twice. An await filed from A2A goes through the A2A owner delivery,
  * which writes the owner notice (or the replay sink during a replay window); the direct notice is only the fallback
  * when that path blocked or failed. When someone other than the owner filed the await, the text says whose request it is
- * about, and a non-A2A filer is also told that the owner was asked (the obligation stays open if that could not be said).
+ * about, and a non-A2A filer is also told that the owner was asked, or that the question is on its way to them when the
+ * owner's main agent has it or it is held (the obligation stays open if that could not be said).
  */
 async function askOwnerTool(name: string, observation: string, question: unknown, choices: unknown, existing: AwaitFile, agentRoot: string, agentName: string): Promise<string> {
   const parsed = parseAskOwner(question, choices)
@@ -294,6 +303,7 @@ async function askOwnerTool(name: string, observation: string, question: unknown
     let alert: AwaitAlertResult | null = null
     let sent = false
     let ownerMessage: string | undefined
+    let reached: OwnerReach = "owner"
     if (isA2A) {
       try {
         alert = await deliverAwaitAlert({ awaitFile: { ...existing, alert: "a2a" }, reason: "asked_owner", observation: question, content: question, deliveryId: noticeId, agentRoot, agentName, deliveryDeps: resolveDeliveryDeps(agentName) })
@@ -301,21 +311,27 @@ async function askOwnerTool(name: string, observation: string, question: unknown
         emitNervesEvent({ level: "error", component: "repertoire", event: "repertoire.await_alert_error", message: "await alert delivery threw", meta: { agent: agentName, name, error: error instanceof Error ? error.message : String(error) } })
       }
       sent = delivered(alert)
-      if (sent) ownerMessage = alert?.delivery?.detail
+      if (sent) {
+        ownerMessage = alert?.delivery?.detail
+        reached = alert?.delivery?.reached ?? "owner"
+      }
     }
     if (!sent) {
       try {
-        ownerMessage = (await (injected.notifyOwner ? injected.notifyOwner(agentName) : defaultNotifyOwner(agentName))({ noticeId, text: ownerText })) ?? undefined
+        const notice = await (injected.notifyOwner ? injected.notifyOwner(agentName) : defaultNotifyOwner(agentName))({ noticeId, text: ownerText })
+        ownerMessage = notice?.detail
+        reached = notice?.reached ?? "owner"
       } catch (error) {
         return failedAskOwner(agentName, name, error)
       }
+      if (isA2A && filerId && !existing.request_id) await tellPeerAboutQuestion(agentName, filerId, noticeId, reached)
     }
 
     let friendNotice: AwaitAlertResult | null = null
     const tellsFriend = !isA2A && !filer.isOwner && Boolean(filerId)
     if (tellsFriend) {
       try {
-        friendNotice = await deliverAwaitAlert({ awaitFile: existing, reason: "asked_owner", observation: observation.trim(), content: `About "${existing.condition ?? name}": I have asked the owner how to proceed and will let you know what they decide.`, deliveryId: `${noticeId}:filer`, agentRoot, agentName, deliveryDeps: resolveDeliveryDeps(agentName) })
+        friendNotice = await deliverAwaitAlert({ awaitFile: existing, reason: "asked_owner", observation: observation.trim(), content: `About "${existing.condition ?? name}": ${reached === "owner" ? "I have asked the owner how to proceed and will let you know what they decide." : "this needs the owner's decision. My question is on its way to them, and I'll let you know what they decide."}`, deliveryId: `${noticeId}:filer`, agentRoot, agentName, deliveryDeps: resolveDeliveryDeps(agentName) })
       } catch (error) {
         emitNervesEvent({ level: "error", component: "repertoire", event: "repertoire.await_alert_error", message: "await alert delivery threw", meta: { agent: agentName, name, error: error instanceof Error ? error.message : String(error) } })
       }
@@ -341,14 +357,15 @@ async function askOwnerTool(name: string, observation: string, question: unknown
       meta: { agent: agentName, name, choices: parsed.choices.length },
     })
 
-    const summary = (result: AwaitAlertResult | null) => result ? { attempted: result.attempted, status: result.delivery?.status ?? null, skipped: result.skipped ?? null } : null
+    const summary = (result: AwaitAlertResult | null) => result ? { attempted: result.attempted, status: alertStatus(result), skipped: result.skipped ?? null } : null
     return JSON.stringify({
       verdict: "ask_owner",
-      asked: true,
+      asked: reached === "owner",
       ...(ownerMessage ? { ownerMessage } : {}),
       archived: awaitDoneFilePath(agentRoot, name),
       alert: summary(alert),
       ...(tellsFriend ? { filerNotice: summary(friendNotice) } : {}),
+      ...(reached === "owner" ? {} : { note: "The question is on its way and this await is closed, so don't ask it again." }),
     })
   } finally {
     askOwnerInFlight.delete(inFlightKey)
@@ -602,7 +619,7 @@ async function resolveAwaitTool(name: string, verdict: string, observation: stri
   return JSON.stringify({
     verdict: "yes",
     archived: awaitDoneFilePath(agentRoot, name),
-    alert: alert ? { attempted: alert.attempted, status: alert.delivery?.status ?? null, skipped: alert.skipped ?? null, ...(existing.filed_from === "a2a" && alert.delivery?.detail ? { detail: alert.delivery.detail } : {}) } : null,
+    alert: alert ? { attempted: alert.attempted, status: alertStatus(alert), skipped: alert.skipped ?? null, ...(existing.filed_from === "a2a" && alert.delivery?.detail ? { detail: alert.delivery.detail } : {}) } : null,
     advancedExternalEvents: advancedEvents.map((event) => event.recordPath),
   })
 }

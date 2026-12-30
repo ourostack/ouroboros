@@ -92,6 +92,14 @@ describe("A2A await owner delivery", () => {
       expect(new FileOutboxStore(agentRoot).list("peer").entries[0]).toMatchObject({ body: "I've asked my owner and will let you know.", meta: { outcome: "asked_owner" } })
     })
 
+    it("still reports where the question went when the peer's outbox can't be written", async () => {
+      fs.mkdirSync(path.join(agentRoot, "state"), { recursive: true })
+      fs.writeFileSync(path.join(agentRoot, "state", "outbox"), "not a directory")
+      const notify = vi.fn(async () => ({ reached: "held" as const, detail: "Held for Maple." }))
+      await expect(createA2AAwaitOwnerDeliverer("sanctuary", notify)({ ...plainRequest, noticeKind: "asked_owner" })).resolves.toEqual({ status: "delivered_now", reached: "held", detail: "Held for Maple." })
+      expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "daemon.await_a2a_peer_question_error" }))
+    })
+
     it("posts to the peer's outbox during a replay window too, and keeps the owner question in the sink", async () => {
       const dir = path.dirname(replayWindowPath(agentRoot))
       fs.mkdirSync(dir, { recursive: true })
