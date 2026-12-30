@@ -55,7 +55,7 @@ mod calls;
 pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) mod cancels;
-mod habit_cancels;
+pub(crate) mod habit_cancels;
 pub(crate) mod loss;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
@@ -189,8 +189,8 @@ struct Note {
     #[serde(default)]
     takes_cancels: bool,
     /// Habits cancelled there ([`habit_cancels`]).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    habit_cancels: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    habit_cancels: Vec<habit_cancels::HabitCancel>,
     /// Its build reads the others' `habit_cancels`.
     #[serde(default)]
     takes_habit_cancels: bool,
@@ -1136,7 +1136,7 @@ impl Copies {
             },
             cancels: cancels::ids(store).map_err(err)?.into_iter().collect(),
             takes_cancels: true,
-            habit_cancels: habit_cancels::said(store).map_err(err)?,
+            habit_cancels: habit_cancels::said(store, now).map_err(err)?,
             takes_habit_cancels: true,
             addresses: here.addresses,
             shown: self.shown_lately(now),

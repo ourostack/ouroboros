@@ -2,39 +2,75 @@
 //! Git remote, say which habits were cancelled here, so a copy that comes back cancels them too,
 //! whether or not the bundle's files have reached it.
 
-use super::{Copies, Note};
-use crate::heart::schedule_tools::{HABIT_STATUS_REVISION, cancel_habit_here};
+use super::{Copies, FORGOTTEN, Note};
+use crate::heart::schedule_tools::{HABIT_STATUS_REVISION, cancel_habit_here, revised_at_ms};
 use crate::heart::scheduler::habit_cancelled;
-use ouro_arc::{ArcError, ArcStore, KIND_HABITS, extract_habit_status};
+use ouro_arc::{ArcError, ArcStore, HABIT_ORIGIN, KIND_HABITS, Record, extract_habit_status};
 use ouro_core::telemetry::{Level, TelemetryEvent};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
 
-/// The cancels this copy has carried out. Each counts once, so a new habit under an old name
-/// isn't cancelled by what a copy that was away still says of the old one.
+/// The cancels this copy has carried out. Each counts once, and outlives the habit's file.
 const KIND: &str = "habit_cancels";
 
-fn key(id: &str, revision: &str) -> String {
-    format!("{id}:{revision}")
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HabitCancel {
+    pub id: String,
+    /// What `tune_habit` gave the cancel.
+    pub revision: String,
+    /// The habit's own `habit_origin`, which a new habit under the old name doesn't share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
-fn know(store: &ArcStore, id: &str, revision: &str) -> ouro_arc::Result<()> {
-    match store.put_record(KIND, &key(id, revision), &json!({})) {
-        Ok(_) | Err(ArcError::AlreadyExists { .. }) => Ok(()),
-        Err(e) => Err(e),
+impl HabitCancel {
+    /// The cancel `habit` carries.
+    fn of(habit: &Record) -> Option<Self> {
+        if !habit_cancelled(extract_habit_status(&habit.body)) {
+            return None;
+        }
+        let field = |key: &str| habit.body["frontmatter"][key].as_str().map(str::to_string);
+        Some(Self {
+            id: habit.id.clone(),
+            revision: field(HABIT_STATUS_REVISION)?,
+            origin: field(HABIT_ORIGIN),
+        })
+    }
+
+    fn key(&self) -> String {
+        format!("{}:{}", self.id, self.revision)
+    }
+
+    fn know(&self, store: &ArcStore) -> ouro_arc::Result<()> {
+        match store.put_record(KIND, &self.key(), &json!(self)) {
+            Ok(_) | Err(ArcError::AlreadyExists { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 
-/// The habits cancelled here, each with the revision `tune_habit` gave it.
-pub(super) fn said(store: &ArcStore) -> ouro_arc::Result<BTreeMap<String, String>> {
-    let mut said = BTreeMap::new();
+/// Remembers that `habit` was cancelled here, if it was.
+pub(crate) fn know(store: &ArcStore, habit: &Record) -> ouro_arc::Result<()> {
+    HabitCancel::of(habit).map_or(Ok(()), |cancel| cancel.know(store))
+}
+
+/// The cancels of habits still here, and of those deleted since for as long as a copy that is
+/// away is waited for.
+pub(super) fn said(store: &ArcStore, now_ms: u64) -> ouro_arc::Result<Vec<HabitCancel>> {
+    let mut said = Vec::new();
     for habit in store.list(KIND_HABITS)? {
-        let revision = habit.body["frontmatter"][HABIT_STATUS_REVISION].as_str();
-        if let Some(revision) = revision
-            && habit_cancelled(extract_habit_status(&habit.body))
+        if let Some(cancel) = HabitCancel::of(&habit) {
+            cancel.know(store)?;
+            said.push(cancel);
+        }
+    }
+    for known in store.list(KIND)? {
+        if let Ok(cancel) = serde_json::from_value::<HabitCancel>(known.body)
+            && revised_at_ms(&cancel.revision)
+                .is_some_and(|at| now_ms.saturating_sub(at) < FORGOTTEN)
+            && !said.contains(&cancel)
         {
-            know(store, &habit.id, revision)?;
-            said.insert(habit.id, revision.to_string());
+            said.push(cancel);
         }
     }
     Ok(said)
@@ -45,23 +81,22 @@ impl Copies {
     pub(super) fn learn_habit_cancels(&self, notes: &[Note]) -> Result<(), String> {
         let others = notes.iter().filter(|n| n.machine != self.place.machine);
         let mut all = Ok(());
-        for (id, revision) in others.flat_map(|n| &n.habit_cancels) {
+        for cancel in others.flat_map(|n| &n.habit_cancels) {
             // One that fails doesn't keep the rest running.
-            all = all.and(self.learn_habit_cancel(id, revision));
+            all = all.and(self.learn_habit_cancel(cancel));
         }
         all
     }
 
-    fn learn_habit_cancel(&self, id: &str, revision: &str) -> Result<(), String> {
-        let known = self.store.get_record(KIND, &key(id, revision));
+    fn learn_habit_cancel(&self, cancel: &HabitCancel) -> Result<(), String> {
+        let known = self.store.get_record(KIND, &cancel.key());
         if known.map_err(|e| e.to_string())?.is_some() {
             return Ok(());
         }
-        let Some(changed) = cancel_habit_here(&self.place.bundle, &self.store, id, revision)?
-        else {
+        let Some(changed) = cancel_habit_here(&self.place.bundle, &self.store, cancel)? else {
             return Ok(());
         };
-        know(&self.store, id, revision).map_err(|e| e.to_string())?;
+        cancel.know(&self.store).map_err(|e| e.to_string())?;
         if changed {
             self.log.emit(
                 TelemetryEvent::new(
@@ -70,7 +105,7 @@ impl Copies {
                     Level::Info,
                     self.clock.now_ms(),
                 )
-                .attr("habit_id", id),
+                .attr("habit_id", cancel.id.clone()),
             );
         }
         Ok(())

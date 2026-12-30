@@ -4,6 +4,7 @@
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
+use super::copies::habit_cancels::{self, HabitCancel};
 use super::hand_off;
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
@@ -14,9 +15,10 @@ use crate::heart::scheduler::{
 use crate::heart::{asks, monitors};
 use crate::senses::events::Coverage;
 use ouro_arc::{
-    ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
-    ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
-    parse_interval_ms, parse_iso8601_utc_ms, sync_bundle_habits_dir,
+    ArcStore, CronExpr, HABIT_ORIGIN, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS,
+    ScheduleExpr, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status,
+    format_iso8601_utc, habit_frontmatter, parse_interval_ms, parse_iso8601_utc_ms,
+    sync_bundle_habits_dir,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -1214,6 +1216,8 @@ impl ScheduleTools {
             "next_run": next,
             "also_on": [],
         });
+        // While no other habit can take the name.
+        habit_cancels::know(&self.store, &rec).map_err(|e| e.to_string())?;
         drop(_habit_write);
         if !made_for_another
             && let Some(status) = requested_status
@@ -1444,7 +1448,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), run it after people stop messaging you (`after_activity`), pause or resume it, permanently cancel it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. A status change also reaches every connected copy and names any copy that could not confirm it. `later_on` names the copies that cancel the habit by themselves once they are back; until then they may run it. A cancelled habit cannot be resumed; create a new habit to replace it. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change one of your habits: its rhythm (`cadence`, or `after_activity` to run after people stop messaging you), its `status` (pause, resume, or cancel for good), or the `machine` it belongs to. Only the keys you pass change in `habits/<id>.md`. A status change also reaches every connected copy and names any that couldn't confirm it; `later_on` names copies that cancel the habit by themselves once they are back, and may run it until then. A cancelled habit can't be resumed: create a new one. Returns the rhythm and next run. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -1560,14 +1564,14 @@ fn write_out_builtin_habit(store: &ArcStore, id: &str, path: &std::path::Path) -
     Some(text)
 }
 
-/// Cancels habit `id` here as another copy did at `revision`, and says whether that changed
-/// anything. `None` when this copy has no such habit, or `revision` isn't one.
+/// Carries out here the `cancel` another copy made, and says whether that changed anything.
+/// `None` when this copy doesn't have that habit, or the revision isn't one.
 pub(super) fn cancel_habit_here(
     root: &std::path::Path,
     store: &ArcStore,
-    id: &str,
-    revision: &str,
+    cancel: &HabitCancel,
 ) -> Result<Option<bool>, String> {
+    let (id, revision) = (&*cancel.id, &*cancel.revision);
     if status_revision_parts(revision).is_none() {
         return Ok(None);
     }
@@ -1579,6 +1583,9 @@ pub(super) fn cancel_habit_here(
     let Some(habit) = habit else {
         return Ok(None);
     };
+    if habit.body["frontmatter"][HABIT_ORIGIN].as_str() != cancel.origin.as_deref() {
+        return Ok(None);
+    }
     // With the cancel's own revision, somebody has changed the file by hand since.
     if habit_cancelled(extract_habit_status(&habit.body))
         || habit.body["frontmatter"][HABIT_STATUS_REVISION].as_str() == Some(revision)
@@ -1603,7 +1610,7 @@ pub(super) fn cancel_habit_here(
 pub(super) const HABIT_STATUS_REVISION: &str = "_ouro_status_revision";
 
 fn habit_status_revision(text: &str) -> Option<&str> {
-    let head = text.strip_prefix("---\n")?.split_once("\n---")?.0;
+    let (_, head, _) = habit_frontmatter(text)?;
     head.lines().find_map(|line| {
         let (key, value) = line.split_once(':')?;
         (key.trim() == HABIT_STATUS_REVISION)
@@ -1621,6 +1628,11 @@ fn status_revision_parts(revision: &str) -> Option<(u64, &str)> {
         return None;
     }
     Some((counter.parse().ok()?, event))
+}
+
+/// When the change with this `revision` was made.
+pub(super) fn revised_at_ms(revision: &str) -> Option<u64> {
+    Some(status_revision_parts(revision)?.0)
 }
 
 fn status_revision_is_newer(candidate: &str, current: Option<&str>) -> bool {
@@ -1652,10 +1664,13 @@ fn next_status_revision(current: Option<&str>, now_ms: u64) -> Result<String, St
 /// where the key is, added where it isn't, removed when the value is empty. `None` without
 /// frontmatter.
 fn set_frontmatter(text: &str, changes: &[(&str, String)]) -> Option<String> {
-    let rest = text.strip_prefix("---\n")?;
-    let end = rest.find("\n---")?;
-    let (fm, tail) = rest.split_at(end);
-    let mut lines: Vec<String> = fm.lines().map(str::to_string).collect();
+    let (opening, head, tail) = habit_frontmatter(text)?;
+    let ending = if opening.ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines: Vec<String> = head.lines().map(str::to_string).collect();
     for (key, value) in changes {
         let at = lines
             .iter()
@@ -1666,7 +1681,8 @@ fn set_frontmatter(text: &str, changes: &[(&str, String)]) -> Option<String> {
             lines.insert(at, format!("{key}: {value}"));
         }
     }
-    Some(format!("---\n{}{tail}", lines.join("\n")))
+    let head: String = lines.iter().map(|l| format!("{l}{ending}")).collect();
+    Some(format!("{opening}{head}{tail}"))
 }
 
 #[cfg(test)]

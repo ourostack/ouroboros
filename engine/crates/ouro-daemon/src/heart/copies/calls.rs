@@ -596,7 +596,6 @@ impl Copies {
 
         let mut changed_on = Vec::new();
         for (name, reads, result) in results {
-            let unconfirmed = if reads { &mut later } else { &mut failures };
             match result {
                 Ok(Ok(result))
                     if result["status"]
@@ -608,13 +607,17 @@ impl Copies {
                 {
                     changed_on.push(name)
                 }
-                Ok(Ok(result)) => unconfirmed.push(format!(
+                Ok(Ok(result)) => failures.push(format!(
                     "{name} retained status `{}` instead of `{}`",
                     result["status"].as_str().unwrap_or("unknown"),
                     input["status"].as_str().unwrap_or("requested")
                 )),
-                Ok(Err(error)) => unconfirmed.push(format!("{name}: {}", error.why)),
-                Err(_) => unconfirmed.push(format!("{name} did not finish the habit change")),
+                // What it answered with would stop it again when it reads the note.
+                Ok(Err(error)) if reads && !error.said => {
+                    later.push(format!("{name}: {}", error.why))
+                }
+                Ok(Err(error)) => failures.push(format!("{name}: {}", error.why)),
+                Err(_) => failures.push(format!("{name} did not finish the habit change")),
             }
         }
         // A copy that hears no other writes a note only now and then.

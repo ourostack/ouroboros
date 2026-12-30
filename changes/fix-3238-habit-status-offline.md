@@ -1,1 +1,1 @@
-When you cancel a habit while one of the agent's machines is off, that machine now cancels it as soon as it is back, before the habit can run there again. `tune_habit` names such a machine under `later_on` instead of failing. A run already at work finishes and is the last.
+When you cancel a habit while one of the agent's machines is off, that machine now cancels it by itself once it is back and can reach the Git remote. `tune_habit` names such a machine under `later_on` instead of failing. A run already at work finishes and is the last.

@@ -39,7 +39,8 @@ pub enum HabitOrigin {
     SelfMade,
 }
 
-const ORIGIN: &str = "habit_origin";
+pub const HABIT_ORIGIN: &str = "habit_origin";
+const ORIGIN: &str = HABIT_ORIGIN;
 
 impl HabitOrigin {
     pub fn from_record(body: &Value) -> Option<Self> {
@@ -123,7 +124,8 @@ fn unquote(s: &str) -> String {
     s.to_string()
 }
 
-fn frontmatter(text: &str) -> Option<(&str, &str, &str)> {
+/// `text`'s opening `---` line, its frontmatter's lines, and the rest from the closing `---`.
+pub fn habit_frontmatter(text: &str) -> Option<(&str, &str, &str)> {
     let mut lines = text.split_inclusive('\n');
     let first = lines.next()?;
     if first.strip_prefix('\u{feff}').unwrap_or(first).trim_end() != "---" {
@@ -146,7 +148,7 @@ pub fn with_habit_origin<'a>(
     previous: Option<&str>,
     origin: Option<&HabitOrigin>,
 ) -> Cow<'a, str> {
-    let Some((opening, head, tail)) = frontmatter(text) else {
+    let Some((opening, head, tail)) = habit_frontmatter(text) else {
         return Cow::Borrowed(text);
     };
     fn key(line: &str) -> Option<&str> {
@@ -157,7 +159,7 @@ pub fn with_habit_origin<'a>(
     let is_origin = |line: &&str| key(line) == Some(ORIGIN);
     let definition = |head: &str| head.lines().filter_map(key).any(|k| k != ORIGIN);
     let old = previous
-        .and_then(frontmatter)
+        .and_then(habit_frontmatter)
         .filter(|(_, head, _)| definition(head));
     let original = match old {
         Some((_, head, _)) => head.lines().rfind(is_origin).map(str::to_owned),
@@ -195,13 +197,13 @@ pub fn with_habit_origin<'a>(
 /// part that closes it couldn't tell whose habit it had been.
 pub fn cuts_habit_header(previous: &str, text: &str) -> bool {
     let first = text.lines().next().unwrap_or_default();
-    frontmatter(previous).is_some()
+    habit_frontmatter(previous).is_some()
         && first.trim_start_matches('\u{feff}').trim_end() == "---"
-        && frontmatter(text).is_none()
+        && habit_frontmatter(text).is_none()
 }
 
 fn split_frontmatter(text: &str) -> Option<(BTreeMap<String, String>, String)> {
-    let (_, head, tail) = frontmatter(text)?;
+    let (_, head, tail) = habit_frontmatter(text)?;
     let mut fm = BTreeMap::new();
     for line in head.lines() {
         if let Some((k, v)) = line.split_once(':') {
