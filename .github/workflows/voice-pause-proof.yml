@@ -1,0 +1,65 @@
+name: voice pause proof
+
+on:
+  push:
+    branches: [lane/voice-pause-5441]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # Worker on #5441, 2026-12-30: allow a cold build, then bounded local-only fixtures.
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+          shared-key: voice-pause
+      - name: Formatting and focused lint
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p sense-voice -p sense-ahp -p ouro-sense-sdk --all-targets -- -D warnings
+      - name: Reproduce both failures without the correction
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp senses/sense-voice/src/media_stream.rs "$RUNNER_TEMP/media_stream.rs"
+          cp senses/sense-ahp/src/conn.rs "$RUNNER_TEMP/conn.rs"
+          trap 'cp "$RUNNER_TEMP/media_stream.rs" senses/sense-voice/src/media_stream.rs; cp "$RUNNER_TEMP/conn.rs" senses/sense-ahp/src/conn.rs' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          for name in ("senses/sense-voice/src/media_stream.rs", "senses/sense-ahp/src/conn.rs"):
+              p = Path(name)
+              text = p.read_text()
+              before = "| std::io::ErrorKind::Interrupted"
+              assert text.count(before) == 1
+              p.write_text(text.replace(before, ""))
+          PY
+          cargo test --locked -p sense-voice -p sense-ahp --no-run
+          for package in sense-voice sense-ahp; do
+            if cargo test --locked -p "$package" --test "$package" a_short_pause -- --nocapture > "$RUNNER_TEMP/$package-before.log" 2>&1; then
+              cat "$RUNNER_TEMP/$package-before.log"
+              echo "The negative control did not reproduce the failure"
+              exit 1
+            fi
+            cat "$RUNNER_TEMP/$package-before.log"
+            grep -q 'test result: FAILED' "$RUNNER_TEMP/$package-before.log"
+          done
+          echo 'Both uncorrected readers dropped their paused synthetic connection.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Corrected readers, real closure, and SDK interruption
+        run: |
+          cargo test --locked -p sense-voice -p sense-ahp -p ouro-sense-sdk
+          echo 'Voice: uninterrupted and paused calls kept one model connection; a real close ended the call. AHP: the same connection answered after pauses and completed its close handshake. SDK: Interrupted propagated, subsequent data arrived, and real EOF remained EOF. All owned child processes were reaped.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: voice-pause-negative-controls
+          path: ${{ runner.temp }}/*-before.log
