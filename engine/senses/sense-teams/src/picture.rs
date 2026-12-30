@@ -15,8 +15,9 @@ const MAX_SIDE: u32 = 1024;
 const MAX_BYTES: usize = 1024 * 1024;
 /// The host allows a file up to 25 MB; nothing bigger is read here.
 const MAX_READ: u64 = 25 * 1024 * 1024;
-/// Making a picture smaller takes about a second; past this the program is stuck.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// Making a picture smaller takes about a second. Every Teams chat waits meanwhile, and the host
+/// allows this much for each picture (`receipt_timeout`).
+const PATIENCE: Duration = Duration::from_secs(12);
 
 /// The message attachment showing `a`, or why Teams can't show it.
 pub(crate) fn inline(a: &AttachmentRef) -> Result<Value, String> {
@@ -35,10 +36,11 @@ pub(crate) fn inline(a: &AttachmentRef) -> Result<Value, String> {
         (mime, bytes)
     } else {
         // Lines and words stay sharp in a PNG, so a PNG only turns into a JPEG to get small enough.
-        let as_png = (mime == "image/png").then(|| smaller(path, "image/png"));
+        let until = Instant::now() + PATIENCE;
+        let as_png = (mime == "image/png").then(|| smaller(path, "image/png", until));
         match as_png {
             Some(Ok(png)) if fits("image/png", &png) => ("image/png", png),
-            _ => ("image/jpeg", smaller(path, "image/jpeg")?),
+            _ => ("image/jpeg", smaller(path, "image/jpeg", until)?),
         }
     };
     if !fits(mime, &bytes) {
@@ -94,7 +96,7 @@ fn size(b: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// The picture at `path`, the right way up and at most [`MAX_SIDE`] pixels on a side, as `mime`.
-fn smaller(path: &Path, mime: &str) -> Result<Vec<u8>, String> {
+fn smaller(path: &Path, mime: &str, until: Instant) -> Result<Vec<u8>, String> {
     let work = tempfile::tempdir().map_err(|e| format!("no scratch folder: {e}"))?;
     let out = work
         .path()
@@ -128,11 +130,10 @@ fn smaller(path: &Path, mime: &str) -> Result<Vec<u8>, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| failed(format!("{}: {e}", cmd.get_program().to_string_lossy())))?;
-    let started = Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < PATIENCE => {
+            Ok(None) if Instant::now() < until => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             _ => {

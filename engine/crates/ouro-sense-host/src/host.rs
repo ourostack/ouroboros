@@ -108,8 +108,10 @@ fn receipt_timeout(transport: &str, attachments: &[AttachmentRef]) -> Duration {
     }
     // #4015, 2026-12-27: allow a second send for the caption if an older peer
     // declines files. One window can expire after a card lookup and two routes.
+    // Teams gets the words, then makes each picture fit and posts it.
     let sends = match transport {
         "a2a" if files > 0 => files.max(2),
+        "teams" => 1 + files * 2,
         _ => files.max(1),
     };
     SEND_TIMEOUT * u32::try_from(sends).unwrap_or(u32::MAX)
@@ -9408,6 +9410,8 @@ mod card_tests {
             SEND_TIMEOUT * 12
         );
         assert!(receipt_timeout("a2a", &files(1, 9)) >= SEND_TIMEOUT * 2);
+        assert_eq!(receipt_timeout("teams", &[]), SEND_TIMEOUT);
+        assert_eq!(receipt_timeout("teams", &files(2, 9)), SEND_TIMEOUT * 5);
         assert_eq!(receipt_timeout("telegram", &[]), SEND_TIMEOUT);
         // 20 MB at 2 Mbps takes 80 s, and a picture may go twice.
         let twice = Duration::from_secs(160);
