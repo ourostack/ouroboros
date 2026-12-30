@@ -25,11 +25,11 @@ class BB(http.server.BaseHTTPRequestHandler):
         path = self.path.split('?')[0]
         try: ask = json.loads(raw)
         except ValueError: ask = {}
-        status, data = 200, []
+        status, data, extra = 200, [], {}
         if path == '/api/v1/message/text':
             posts.append((time.time(), ask.get('chatGuid', ''), ask.get('message', '')))
             data = {"guid": f"SENT-{len(posts)}", "error": 0}
-        elif path == '/api/v1/message/query': data = []
+        elif path == '/api/v1/message/query': extra = {'metadata': {'offset': 0, 'limit': ask.get('limit'), 'count': 0, 'total': 0}}
         elif path.startswith('/api/v1/message/SENT-'):
             at, chat, _ = posts[int(path.rsplit('-', 1)[1])-1]
             data = {"guid": path.rsplit('/', 1)[1], "error": 0, "dateDelivered": None if chat.endswith(JO) else int(at*1000)}
@@ -37,7 +37,7 @@ class BB(http.server.BaseHTTPRequestHandler):
         elif path == '/api/v1/icloud/account': data = {"apple_id": "bot@example.com", "active_alias": "bot@example.com"}
         elif path.startswith('/api/v1/webhook'): data = [{"url": f"http://127.0.0.1:{hook}/webhook"}]
         else: other.append(path)
-        body = json.dumps({"status": status, "data": data}).encode()
+        body = json.dumps({"status": status, "data": data, **extra}).encode()
         self.send_response(status); self.send_header('content-type', 'application/json')
         self.send_header('content-length', str(len(body))); self.end_headers(); self.wfile.write(body)
     do_GET = do_POST = do_PUT = do_DELETE = answer
@@ -96,8 +96,9 @@ try:
     def doctor(what):
         t = time.time(); r = subprocess.run([exe, 'doctor', '--bundle', str(root), '--json'], env=env, capture_output=True, text=True, timeout=300)
         print(f'\n## doctor, {what}: {time.time()-t:.1f} s, exit {r.returncode}')
-        try: found = [d for d in json.loads(r.stdout)['diagnostics'] if d['code'] == 'imessage_arrived_late']
+        try: found = [d for d in json.loads(r.stdout)['data']['diagnostics'] if d['code'] == 'imessage_arrived_late']
         except (ValueError, KeyError): print(r.stdout[-1500:], r.stderr[-1500:]); return
+        print('imessage says:', [x['says'] for x in json.loads(r.stdout)['data']['senses']])
         for d in found: print(json.dumps(d, indent=1))
         if not found: print('no late-text finding')
         sys.stdout.flush()
