@@ -6874,6 +6874,84 @@ impl Daemon {
         }
     }
 
+    fn imessage_news(
+        &self,
+        req: &TurnRequest,
+        shared: &SharedState,
+        sends: &[ouro_arc::Moment],
+        history: &[Message],
+    ) -> Result<String> {
+        let mine = format!("trust: {} (", format_trust(req.trust));
+        let told: Vec<&str> = history
+            .iter()
+            .filter(|message| message.removed.is_none())
+            .filter_map(turn_context_of)
+            .filter(|block| {
+                !req.trust.is_guest() || block.lines().any(|line| line.starts_with(&mine))
+            })
+            .collect();
+        let mut news = String::new();
+        for send in sends.iter().rev() {
+            let at = format_utc_iso8601(send.at_ms);
+            let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
+            let settled = send.kind != ouro_arc::MomentKind::Unconfirmed;
+            let status = match &send.message_id {
+                _ if send.kind == ouro_arc::MomentKind::NotSent => {
+                    "not sent after all: it reached nobody".into()
+                }
+                Some(id) => format!("now confirmed (message {id})"),
+                None => format!(
+                    "delivery unconfirmed. {}",
+                    ouro_sense_host::host::CHECK_IMESSAGE
+                ),
+            };
+            let clean =
+                |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
+            // A file's name, why a part failed and the sending session aren't a guest's.
+            let (from, said) = if req.trust.is_guest() {
+                let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
+                let said = stored
+                    .map(|s| said_in(&s.payload, &Value::Null))
+                    .unwrap_or_default();
+                let parts = (!settled).then(|| parts_in(&send.text)).flatten();
+                (String::new(), parts.unwrap_or_default() + &said)
+            } else {
+                (format!(" from {from}"), send.text.clone())
+            };
+            let attempt = clean(&format!("[Outgoing iMessage{from} at {at}: "));
+            let header = format!("{attempt}{}]", clean(&status));
+            let words = clean(&said);
+            let seen = |prefix: &str| {
+                told.iter()
+                    .any(|text| text.contains(prefix) && text.contains(&words))
+            };
+            if settled && seen(&attempt) {
+                // The earlier turn already holds the actual words. Only add
+                // the change of verdict, not another copy of the message.
+                if !told.iter().any(|text| text.contains(&header)) {
+                    push_line(&mut news, &header);
+                }
+            } else if !seen(&header) {
+                let when = format!(" at {at}: ");
+                let on_record = history
+                    .iter()
+                    .filter(|message| message.removed.is_none())
+                    .any(|message| {
+                        turn_context_of(message).is_some_and(|text| {
+                            text.lines().any(|line| {
+                                line.starts_with("[Outgoing iMessage") && line.contains(&when)
+                            })
+                        })
+                    });
+                let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
+                if !stale_news(send.kind, old, || on_record) {
+                    push_line(&mut news, &format!("{header} {words}"));
+                }
+            }
+        }
+        Ok(news)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attempt(
         &self,
@@ -6973,78 +7051,14 @@ impl Daemon {
         };
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
-        if req.session.starts_with("imessage:") {
-            let sends = match self.sense_host() {
+        let imessage_sends = if req.session.starts_with("imessage:") {
+            Some(match self.sense_host() {
                 Some(host) => host.check_imessage_sends(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
-            };
-            // What this turn's model will be sent. A guest's turn gets no other trust's evidence, and
-            // a clean one gets no history, so what only they left out has to be said again.
-            let mine = format!("trust: {} (", format_trust(req.trust));
-            let told: Vec<&str> = history
-                .iter()
-                .filter(|_| !req.clean_context)
-                .filter_map(turn_context_of)
-                .filter(|block| {
-                    !req.trust.is_guest() || block.lines().any(|line| line.starts_with(&mine))
-                })
-                .collect();
-            for send in sends.iter().rev() {
-                let at = format_utc_iso8601(send.at_ms);
-                let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
-                let settled = send.kind != ouro_arc::MomentKind::Unconfirmed;
-                let status = match &send.message_id {
-                    _ if send.kind == ouro_arc::MomentKind::NotSent => {
-                        "not sent after all: it reached nobody".into()
-                    }
-                    Some(id) => format!("now confirmed (message {id})"),
-                    None => format!(
-                        "delivery unconfirmed. {}",
-                        ouro_sense_host::host::CHECK_IMESSAGE
-                    ),
-                };
-                let clean =
-                    |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
-                // A file's name, why a part failed and the sending session aren't a guest's.
-                let (from, said) = if req.trust.is_guest() {
-                    let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
-                    let said = stored
-                        .map(|s| said_in(&s.payload, &Value::Null))
-                        .unwrap_or_default();
-                    let parts = (!settled).then(|| parts_in(&send.text)).flatten();
-                    (String::new(), parts.unwrap_or_default() + &said)
-                } else {
-                    (format!(" from {from}"), send.text.clone())
-                };
-                let attempt = clean(&format!("[Outgoing iMessage{from} at {at}: "));
-                let header = format!("{attempt}{}]", clean(&status));
-                let words = clean(&said);
-                let seen = |prefix: &str| {
-                    told.iter()
-                        .any(|text| text.contains(prefix) && text.contains(&words))
-                };
-                if settled && seen(&attempt) {
-                    // The earlier turn already holds the actual words. Only add
-                    // the change of verdict, not another copy of the message.
-                    if !told.iter().any(|text| text.contains(&header)) {
-                        push_line(&mut evidence, &header);
-                    }
-                } else if !seen(&header) {
-                    let on_record = || {
-                        let when = format!(" at {at}: ");
-                        history.iter().filter_map(turn_context_of).any(|text| {
-                            text.lines().any(|line| {
-                                line.starts_with("[Outgoing iMessage") && line.contains(&when)
-                            })
-                        })
-                    };
-                    let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
-                    if !stale_news(send.kind, old, on_record) {
-                        push_line(&mut evidence, &format!("{header} {words}"));
-                    }
-                }
-            }
-        }
+            })
+        } else {
+            None
+        };
         let view = self.view(req, &shared.arc, &req.session);
         let now_ms = self.clock.now_ms();
         // The board and the topic lookup share one reading of the desk for the whole turn.
@@ -7204,16 +7218,18 @@ impl Daemon {
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         self.append_caller_claims(req, &mut evidence);
-        let user_message = attach_turn_context(&user_message, &evidence);
+        let base_evidence = evidence.clone();
+        let turn_message = user_message;
+        let mut user_message = attach_turn_context(&turn_message, &evidence);
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
         // the estimate only when the session has no measure yet.
-        let new_message = estimate_tokens(std::slice::from_ref(&user_message));
-        let (measured, measured_by) = match self.measured_prompt_tokens(&req.session) {
+        let base_new_message = estimate_tokens(std::slice::from_ref(&user_message));
+        let (base_measured, measured_by) = match self.measured_prompt_tokens(&req.session) {
             Some(prompt) => (
                 usize::try_from(prompt)
                     .unwrap_or(usize::MAX)
-                    .saturating_add(new_message),
+                    .saturating_add(base_new_message),
                 "provider",
             ),
             None => (
@@ -7222,13 +7238,61 @@ impl Daemon {
                     &offered_tools(active_tools.as_ref(), cfg.trust),
                 ) + session_media_estimate_gap(&history)
                     + estimate_tokens(&history)
-                    + new_message,
+                    + base_new_message,
                 "estimate",
             ),
         };
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
-        let trim = trim_report(&history, &history, &budget, measured, own, own);
+        let source_history = history.clone();
+        let mut measured = base_measured;
+        let mut trim = trim_report(
+            &source_history,
+            &source_history,
+            &budget,
+            measured,
+            own,
+            own,
+        );
+        if let Some(sends) = &imessage_sends {
+            let mut imessage_news = String::new();
+            // Its added evidence can itself trim the opening that held the earlier notice.
+            loop {
+                let mut visible_history = source_history.clone();
+                if trim.trimmed() {
+                    drop_tool_outputs(
+                        &mut visible_history,
+                        trim.outputs_before,
+                        self.bundle().root(),
+                    );
+                    visible_history.drain(..trim.messages_dropped);
+                }
+                if req.clean_context {
+                    visible_history.clear();
+                } else {
+                    visible_history.retain(|message| message.removed.is_none());
+                }
+                let next_news = self.imessage_news(req, shared, sends, &visible_history)?;
+                if next_news == imessage_news {
+                    break;
+                }
+                imessage_news = next_news;
+                evidence = base_evidence.clone();
+                push_line(&mut evidence, &imessage_news);
+                user_message = attach_turn_context(&turn_message, &evidence);
+                let new_message = estimate_tokens(std::slice::from_ref(&user_message));
+                measured =
+                    base_measured.saturating_add(new_message.saturating_sub(base_new_message));
+                trim = trim_report(
+                    &source_history,
+                    &source_history,
+                    &budget,
+                    measured,
+                    own,
+                    own,
+                );
+            }
+        }
         if trim.trimmed() {
             drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
             history.drain(..trim.messages_dropped);

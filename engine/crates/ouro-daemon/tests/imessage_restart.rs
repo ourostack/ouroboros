@@ -1136,26 +1136,26 @@ fn each_trust_is_told_once_what_became_of_an_unconfirmed_imessage() {
 
 #[test]
 fn an_unconfirmed_imessage_is_told_again_after_a_tool_turn_is_refused() {
-    live_send(
-        Some(History::MissingLast),
-        2,
-        |daemon, _, error, _, _| {
-            assert!(error);
-            let refused = refused_turn(daemon, "refused-unconfirmed");
-            let original = turn_context_of(refused.last().unwrap()).unwrap();
-            assert!(original.contains("Map attached.") && original.contains("delivery unconfirmed"));
+    live_send(Some(History::MissingLast), 2, |daemon, _, error, _, _| {
+        assert!(error);
+        let refused = refused_turn(daemon, "refused-unconfirmed");
+        let original = turn_context_of(refused.last().unwrap()).unwrap();
+        assert!(original.contains("Map attached.") && original.contains("delivery unconfirmed"));
 
-            let next = next_turn_as(daemon, "after-refusal", Trust::Family);
-            let evidence = turn_context_of(next.last().unwrap()).unwrap();
-            assert_eq!(evidence.matches("Map attached.").count(), 1, "{evidence}");
-            assert_eq!(
-                evidence.matches("delivery unconfirmed").count(),
-                1,
-                "{evidence}"
-            );
-            assert!(!evidence.contains("withheld refused reply"), "{evidence}");
-        },
-    );
+        let next = next_turn_as(daemon, "after-refusal", Trust::Family);
+        let evidence = turn_context_of(next.last().unwrap()).unwrap();
+        assert_eq!(evidence.matches("Map attached.").count(), 1, "{evidence}");
+        assert_eq!(
+            evidence.matches("delivery unconfirmed").count(),
+            1,
+            "{evidence}"
+        );
+        assert!(
+            next.iter()
+                .all(|message| !message.text().contains("withheld refused reply")),
+            "{next:?}"
+        );
+    });
 }
 
 #[test]
@@ -1235,18 +1235,19 @@ fn a_trimmed_opening_does_not_count_as_the_next_turn_hearing_the_imessage() {
                 .iter()
                 .filter_map(turn_context_of)
                 .collect();
+            let current = turn_context_of(request.messages.last().unwrap()).unwrap();
             assert!(
-                contexts.iter().any(|context| context.contains("Map attached.")),
-                "{contexts:?}"
-            );
-            assert_eq!(
-                contexts
+                !contexts
                     .iter()
-                    .flat_map(|context| context.matches("Map attached."))
-                    .count(),
-                1,
-                "{contexts:?}"
+                    .take(contexts.len().saturating_sub(1))
+                    .any(|context| context.contains("Map attached.")),
+                "the old opening should be cut: {contexts:?}"
             );
+            assert!(
+                current.contains("Map attached."),
+                "current turn context: {current}"
+            );
+            assert_eq!(current.matches("Map attached.").count(), 1, "{current}");
         },
     );
 }
