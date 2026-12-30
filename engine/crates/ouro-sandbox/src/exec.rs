@@ -253,6 +253,48 @@ pub(crate) fn on_container(c: &ContainerHandle, verb: &str) -> std::io::Result<(
     }
 }
 
+/// How long the runtime gets to list its containers.
+// 10s: agent slugger-mini 2026-12-30, ouroboros#4820, a list takes well under a second, and a
+// runtime that is stuck must not hold up the daemon's start; guess
+const LIST_WAIT: Duration = Duration::from_secs(10);
+
+/// Whether the container still runs, or `None` when its runtime can't say: it isn't installed, it
+/// isn't up, or it doesn't answer in time.
+pub fn container_running(c: &ContainerHandle) -> Option<bool> {
+    let mut list = Command::new(c.runtime.binary());
+    list.args(["ps", "--format", "{{.Names}}"]);
+    listed(&mut list, &c.name, LIST_WAIT)
+}
+
+fn listed(list: &mut Command, name: &str, wait: Duration) -> Option<bool> {
+    let mut child = list
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tell, told) = std::sync::mpsc::channel();
+    // Read on its own thread, so neither a long list nor a stuck runtime can block this one.
+    std::thread::spawn(move || {
+        let mut names = String::new();
+        let read = out.read_to_string(&mut names);
+        let _ = tell.send(read.map(|_| names));
+    });
+    let names = told.recv_timeout(wait);
+    if names.is_err() {
+        let _ = child.kill();
+    }
+    let ended = child.wait().ok()?;
+    let names = names.ok()?.ok()?;
+    ended.success().then(|| {
+        names
+            .lines()
+            .flat_map(|l| l.split(','))
+            .any(|n| n.trim() == name)
+    })
+}
+
 pub(crate) fn start(command: &mut Command) -> std::io::Result<Child> {
     #[cfg(unix)]
     {
@@ -512,6 +554,22 @@ pub fn spawn_detached(
 mod tests {
     use super::*;
     use ouro_core::Pause;
+
+    #[test]
+    fn a_container_is_gone_only_when_its_runtime_says_so() {
+        let ask = |script: &str, wait| {
+            let mut list = Command::new("/bin/sh");
+            list.args(["-c", script]);
+            listed(&mut list, "ouro-a", Duration::from_millis(wait))
+        };
+        assert_eq!(ask("printf 'ouro-ab\nouro-a\n'", 60_000), Some(true));
+        assert_eq!(ask("echo ouro-ab", 60_000), Some(false));
+        assert_eq!(ask("true", 60_000), Some(false));
+        assert_eq!(ask("echo ouro-ab; exit 1", 60_000), None);
+        assert_eq!(ask("exec sleep 60", 50), None);
+        let mut missing = Command::new("/no/such/runtime");
+        assert_eq!(listed(&mut missing, "ouro-a", LIST_WAIT), None);
+    }
 
     fn worker(script: &str, turn: &CancelToken, timeout_ms: u64) -> RunOutput {
         #[cfg(target_os = "macos")]

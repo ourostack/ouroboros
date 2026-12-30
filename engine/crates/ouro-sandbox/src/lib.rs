@@ -60,7 +60,7 @@ pub use apart::{Apart, Asked, Ended, Stands};
 pub use container::{RealContainerProbe, args as container_args, container_path};
 /// Runs a command that a stop of this process ends, with all it started ([`stop_foreground`]).
 pub use exec::run as run_foreground;
-pub use exec::{ContainerHandle, Detached, Launch, RunOutput, exit_code, kill_tree, try_kill_tree};
+pub use exec::{ContainerHandle, Detached, Launch, RunOutput, container_running, remove_container, exit_code, kill_tree, try_kill_tree};
 pub use landlock::{
     MAX_KNOWN_ABI, RulesetPlan, file_only, handled_fs, plan as landlock_plan, read_rights,
     write_rights,
