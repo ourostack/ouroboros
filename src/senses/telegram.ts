@@ -150,7 +150,7 @@ export interface ExternalEventDecisionInput extends ExternalEventIdentity {
   relatedEvents?: readonly ExternalEventIdentity[]
   signal?: AbortSignal
 }
-/** `sent`: this call delivered the message. `already_sent`: a retry; the earlier message stands. `covered`: another batch member's message stands. */
+/** `sent`: this call handled the message, including holding it. `already_sent`: a retry; `covered`: another batch member's message stands. */
 export interface ExternalEventOwnerDelivery { status: "sent" | "already_sent" | "covered"; effectKey: string; detail?: string }
 
 export interface TelegramSenseApp {
@@ -1144,9 +1144,8 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   const releasedHeldKeysPath = path.join(agentRoot, "state", "telegram", "released-held-keys.json")
   const routedKeysPath = path.join(agentRoot, "state", "telegram", "routed-owner-notices.json")
   /**
-   * Offers a self-started message to the owner route. Returns null when it is handled (the peer has it, or it waits in the
-   * held file for the peer), or the text Telegram should send: the message itself with no route, or, for an urgent message
-   * the peer can't take, the message marked as a fallback.
+   * Offers a self-started message to the owner route. A null text means the peer has it or it waits in the held file;
+   * otherwise the text goes to Telegram, marked as a fallback if an urgent message could not reach the peer.
    */
   const routeSelfStarted = async (text: string, key: string, critical = isCriticalNoticeKey(key), signal?: AbortSignal): Promise<{ text: string | null; detail: string }> => {
     if (!options.ownerRoute) return { text, detail: "Sent to the owner; the owner may not have seen it yet." }
@@ -2199,7 +2198,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
           if (held.some((notice) => notice.key === candidate)) return options.ownerRoute
             ? `Held until ${routeWords().peer}, the owner's main agent, can be reached; the owner has not been sent this message.`
             : "Held while the owner's chat is handed off; the owner has not been sent this message."
-          if (routedKeys.includes(candidate)) return `Sent to ${routeWords().peer}, the owner's main agent; the owner may not have seen it.`
+          if (routedKeys.includes(candidate)) return "Previously sent to the owner's main agent; the owner may not have seen it. The original recipient's name was not recorded."
           if (releasedKeys.includes(candidate)) return "The earlier message was released; the owner may not have seen it."
           return "Sent to the owner; the owner may not have seen it yet."
         }

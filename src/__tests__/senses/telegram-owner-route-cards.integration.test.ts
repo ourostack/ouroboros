@@ -117,7 +117,7 @@ describe("approval cards go to the primary agent over A2A first", () => {
     expect(sent).toMatchObject({ status: "sent", detail: "Sent to Maple, the owner's main agent; the owner may not have seen it." })
     expect(await ask("routed", routed)).toMatchObject({ ownerMessage: sent.detail })
     expect(primary.heard).toHaveLength(2)
-    await expect(routed.sendExternalEventDecision({ source: "fixture", eventId: "routed", generation: 1, text: "Another message." })).resolves.toMatchObject({ status: "already_sent", detail: sent.detail })
+    await expect(routed.sendExternalEventDecision({ source: "fixture", eventId: "routed", generation: 1, text: "Another message." })).resolves.toMatchObject({ status: "already_sent", detail: "Previously sent to the owner's main agent; the owner may not have seen it. The original recipient's name was not recorded." })
     await primary.stop()
     const held = await report("held", routed)
     expect(held).toMatchObject({ status: "sent", detail: "Held until Maple, the owner's main agent, can be reached; the owner has not been sent this message." })
