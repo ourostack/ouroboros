@@ -1155,6 +1155,79 @@ fn three_tries_come_back_side_by_side() {
 }
 
 #[test]
+fn an_approved_job_reports_its_real_end_after_the_wait_was_reported() {
+    use ouro_core::policy::ApprovalAnswer;
+    use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+
+    struct Reserve;
+    impl ToolExecutor for Reserve {
+        fn descriptors(&self) -> Vec<ToolDescriptor> {
+            vec![
+                ToolDescriptor::new("reserve", "Reserve a seat", json!({"type": "object"}))
+                    .with_effect(Effect::Consequential, true)
+                    .in_chat(),
+            ]
+        }
+
+        fn execute(&self, _: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+            assert!(ctx.approved);
+            ToolOutcome::ok("reserved")
+        }
+    }
+
+    let m = model(|_, request| {
+        if has_result(request) {
+            Ok(say("The table is booked."))
+        } else {
+            Ok(call("reserve", "reserve", json!({})))
+        }
+    });
+    let mut w = world(m);
+    w.teams.take().unwrap().close(&w.daemon);
+    w.daemon = Arc::new(
+        Daemon::open(&w.root)
+            .unwrap()
+            .with_clock(w.clock.clone())
+            .with_extra_tools(Arc::new(Reserve)),
+    );
+    w.scheduler = BackgroundScheduler::new(
+        w.daemon.clone(),
+        w.model.clone(),
+        SchedulerConfig::default(),
+    );
+    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("waits for approval"), "{}", sent[0]);
+    let jobs = w.arc().list(ouro_arc::KIND_HAND_OFFS).unwrap();
+    let job = jobs.iter().find(|job| job.id == id).unwrap();
+    assert_eq!(job.body["done"], true);
+    let approvals = w.arc().list_approvals(None).unwrap();
+    assert_eq!(approvals.len(), 1);
+    let approval = &approvals[0];
+    assert_eq!(approval.session_id, format!("scheduled:{id}"));
+    let answer = ApprovalAnswer {
+        checkpoint_id: approval.id.clone(),
+        digest: approval.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let resumed = w
+        .daemon
+        .decide_approval(&answer, None, LaneName::Inner, w.model.as_ref())
+        .unwrap();
+    assert_eq!(resumed.status, "completed");
+    assert_eq!(resumed.text, "The table is booked.");
+    w.settle();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[1].contains("The table is booked."), "{}", sent[1]);
+}
+
+#[test]
 fn one_that_stops_early_says_why_and_can_go_on() {
     let w = world(model(|prompt, request| {
         if prompt.contains("word 1)\nThe site is back") {
