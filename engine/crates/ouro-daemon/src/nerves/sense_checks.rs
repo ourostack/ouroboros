@@ -557,8 +557,10 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
     // Keys carry the sense id (`<id>:<transport>:...` in, `out:<id>:...` out); a payload's
     // `transport` need not be the id (sense-voice says `voice_pstn`). A `send_message` key names
     // the session that called it: one the latest message's own chat sent to itself answers it. So does
-    // one from the turn that runs beside a busy one there, and that turn's own words
-    // (`side:<id>:...`, or `side:back:<id>:...@<ms>` once a message it took has come back).
+    // one from the turn that runs beside a busy one there. That turn's own words answer only the
+    // messages it was given (`beside:<message>\n<side turn>`), not one that came while it ran.
+    // Which those were is forgotten after a week, and unknown from an older version. Then they
+    // answer whatever came before they were sent.
     let call_over = match id {
         "voice" => now_ms.saturating_sub(CALL_OVER_AFTER_MS),
         _ => 0,
@@ -606,13 +608,18 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
            FROM latest JOIN side_effect_journal j JOIN side_effect_payloads p USING (idempotency_key) \
            WHERE j.action = 'sense.outbound' AND j.status = 'receipt' \
              AND json_extract(p.payload, '$.conversation_id') = conv \
+         ), own AS ( \
+           SELECT k AS key FROM latest UNION ALL SELECT 'back:' || k FROM latest \
          ), told AS ( \
            SELECT MAX(wrote.at) AS at FROM wrote, latest \
            WHERE instr(sent, 'tool:send_message:' || tr || ':' || conv || ':') = 1 \
              OR instr(sent, 'tool:send_message:' || tr || ':' || conv || '{BESIDE}:') = 1 \
-             OR instr(sent, 'side:{id}:') = 1 OR instr(sent, 'side:back:{id}:') = 1 \
-         ), own AS ( \
-           SELECT k AS key FROM latest UNION ALL SELECT 'back:' || k FROM latest \
+             OR ((instr(sent, 'side:{id}:') = 1 OR instr(sent, 'side:back:{id}:') = 1) \
+               AND (EXISTS (SELECT 1 FROM own JOIN control_flags f \
+                   ON f.name = 'beside:' || key || char(10) || sent AND f.value = 1) \
+                 OR NOT EXISTS (SELECT 1 FROM control_flags f \
+                   WHERE f.name > 'beside:' AND f.name < 'beside;' \
+                     AND substr(f.name, instr(f.name, char(10)) + 1) = sent))) \
          ), missed AS ( \
            SELECT status, attempted_at_ms AS at, resolved_at_ms AS settled FROM side_effect_journal \
            WHERE {ours} AND status <> 'receipt' AND attempted_at_ms > COALESCE((SELECT at FROM reply), 0) \
@@ -1110,17 +1117,22 @@ mod tests {
 
         // What a side turn of another chat wrote answers nobody here.
         came("3", NOW - 10 * MIN - 20_000);
-        let side = |to: &str, at: u64| {
+        let side = |to: &str, answers: &str, at: u64| {
             let key = format!("side:imessage:imessage:{to}@{at}");
+            arc.answer_beside(&key, &format!("imessage:imessage:{answers}"), at)
+                .unwrap();
             arc.save_side_effect_payload(&key, &json!({"conversation_id": to}))
                 .unwrap();
             reply(&arc, &key, at, true);
         };
-        side("any;-;jordan", NOW - 9 * MIN);
+        side("any;-;jordan", "9", NOW - 9 * MIN);
         assert!(!run(&b, &db, Some(&l))[0].ok());
 
         // 2026-12-28: a side turn had answered in this one, and doctor still called it unanswered.
-        side(chat, NOW - 10 * MIN - 10_000);
+        // One that was already running when this came in was answering an earlier message.
+        side(chat, "2", NOW - 10 * MIN - 15_000);
+        assert!(!run(&b, &db, Some(&l))[0].ok());
+        side(chat, "3", NOW - 10 * MIN - 10_000);
         let answered = &run(&b, &db, Some(&l))[0];
         assert!(answered.ok(), "{}", answered.says);
 
@@ -1134,7 +1146,9 @@ mod tests {
         // One that follows up on a message a side turn gave back has a key of its own.
         came("5", NOW - 11 * MIN);
         let back = |key: &str, to: &str, received: bool| {
-            let key = format!("side:back:imessage:imessage:{key}@7");
+            let back = format!("back:imessage:imessage:{key}");
+            let key = format!("side:{back}@7");
+            arc.answer_beside(&key, &back, NOW - 7 * MIN).unwrap();
             arc.save_side_effect_payload(&key, &json!({"conversation_id": to}))
                 .unwrap();
             reply(&arc, &key, NOW - 7 * MIN, received);
@@ -1349,6 +1363,7 @@ mod tests {
 
         // Written but never delivered, it answers nobody.
         let side = format!("side:{key}");
+        arc.answer_beside(&side, key, NOW - 39 * MIN).unwrap();
         arc.save_side_effect_payload(&side, &json!({"conversation_id": chat}))
             .unwrap();
         reply(&arc, &side, NOW - 35 * MIN, false);
@@ -1364,6 +1379,10 @@ mod tests {
         let answered = look();
         assert!(answered.ok(), "{}", answered.says);
         assert_eq!(answered.activity.latest_turn.as_deref(), Some("abandoned"));
+
+        // Nor does it go red once nobody remembers which messages that side turn had.
+        arc.forget_answers(NOW).unwrap();
+        assert!(look().ok());
     }
 
     #[test]
