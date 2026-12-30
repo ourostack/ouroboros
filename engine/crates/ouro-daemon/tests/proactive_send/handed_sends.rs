@@ -119,6 +119,11 @@ fn a_later_live_push_does_not_overtake_an_earlier_provisional_send() {
     check_refused_approval(Refusal::LiveWindow);
 }
 
+#[test]
+fn a_trim_before_the_refusal_is_settled_keeps_the_turn_hidden_and_its_send_in_place() {
+    check_refused_approval(Refusal::TrimWindow);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Refusal {
     Direct,
@@ -129,10 +134,13 @@ enum Refusal {
     OwnStepsToo,
     HostWindow,
     LiveWindow,
+    /// The live window, with a trim that takes the refused turn's opening.
+    TrimWindow,
 }
 
 fn check_refused_approval(case: Refusal) {
     let (world, clock) = World::at_send_time();
+    let live = matches!(case, Refusal::LiveWindow | Refusal::TrimWindow);
     let own_steps = matches!(case, Refusal::OwnSteps | Refusal::OwnStepsToo);
     let overflow = own_steps || matches!(case, Refusal::Overflow | Refusal::Retry);
     let overflows = 1 + usize::from(case == Refusal::OwnStepsToo);
@@ -223,7 +231,7 @@ fn check_refused_approval(case: Refusal) {
         Err(ModelError::Refused("safety".into()))
     }));
     let store = world.daemon.arc_store().unwrap();
-    let report = if matches!(case, Refusal::HostWindow | Refusal::LiveWindow) {
+    let report = if live || case == Refusal::HostWindow {
         let cancel = CancelToken::new();
         let report = world
             .daemon
@@ -238,7 +246,12 @@ fn check_refused_approval(case: Refusal) {
             Some("safety")
         );
         let host = world.daemon.sense_host().unwrap();
-        if case == Refusal::LiveWindow {
+        if case == Refusal::TrimWindow {
+            let file = ouro_arc::session_file_stem(CHAT);
+            let usage = format!("state/session-usage/{file}.json");
+            super::write_file(&world.root, &usage, r#"{"prompt_tokens":175000}"#);
+        }
+        if live {
             // A second turn acquires the lock before the first owner journals refusal.
             let ask = format!(r#"/tool sense_status {{"note":"{HOLD}"}}"#);
             assert!(world.deliver_from(FAMILY_PHONE, "bridge", &ask));
@@ -256,7 +269,7 @@ fn check_refused_approval(case: Refusal) {
                 Some("cli:w"),
             )
             .unwrap();
-        if case == Refusal::LiveWindow {
+        if live {
             assert!(later.steered);
             *world.model.after_hold.lock().unwrap() = Some(ScriptedModel::new(Box::new(|_, _| {
                 Ok(vec![
@@ -266,6 +279,10 @@ fn check_refused_approval(case: Refusal) {
             })));
             world.model.release();
             assert!(host.wait_idle(WAIT));
+            let requests = world.model.requests.lock().unwrap();
+            let shows = |text| requests[0].messages.iter().any(|m| m.text().contains(text));
+            assert_eq!(shows("PRIVATE booking"), case == Refusal::LiveWindow);
+            assert!(shows("PRIVATE partial reply"));
         }
         store
             .refuse_turn(
@@ -280,7 +297,13 @@ fn check_refused_approval(case: Refusal) {
         DaemonTurnRunner::new(world.daemon.clone(), world.model.clone(), LaneName::Outward)
             .refusal_settled(CHAT);
         assert_eq!(world.outbox.sent().len(), 2);
-        if case == Refusal::LiveWindow {
+        if live {
+            let saved = store.session_history_blob(CHAT).unwrap().unwrap();
+            let saved: Vec<ouro_core::Message> = serde_json::from_str(&saved).unwrap();
+            let is_send = |m: &&ouro_core::Message| m.proactive_outbound && m.text().contains(LINE);
+            assert_eq!(saved.iter().filter(is_send).count(), 1);
+            let seen = world.history(CHAT);
+            assert!(!seen.iter().any(|(_, text)| text.contains("PRIVATE")));
             let physical: Vec<_> = world
                 .outbox
                 .sent()
