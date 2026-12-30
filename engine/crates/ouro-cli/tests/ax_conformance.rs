@@ -739,8 +739,8 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
     // A refused command counts too, for the agent it was about: named, or the one it was run in.
     // A word that isn't a command isn't kept.
     let refused = [
-        &["sessions", "some-id", "--bundle", b][..],
-        &["obligations", "--all"],
+        &["sessions", "some-id", "extra", "--bundle", b][..],
+        &["obligations", "--all", "--status", "pending"],
         &["obligations", "--limit", "100"],
         &["cofee", "--bundle", b],
         &["memory", "teapot"],

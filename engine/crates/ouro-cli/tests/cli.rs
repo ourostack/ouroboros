@@ -97,6 +97,47 @@ fn help_json_describes_every_command_with_flags_effects_and_refusals() {
 }
 
 #[test]
+fn each_command_has_focused_help_from_its_catalog() {
+    let catalog = ouro_cli::help_json();
+    for command in catalog["commands"].as_array().unwrap() {
+        let name = command["name"].as_str().unwrap();
+        let mut words: Vec<&str> = name.split_whitespace().collect();
+        words.push("--help");
+        let out = call(&words);
+        assert_eq!(out.exit, EXIT_DONE, "{name}");
+        assert!(
+            out.stdout.contains(command["usage"].as_str().unwrap()),
+            "{name}: {}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains(command["example"].as_str().unwrap()),
+            "{name}"
+        );
+        for flag in command["flags"].as_array().unwrap() {
+            assert!(
+                out.stdout.contains(flag["name"].as_str().unwrap()),
+                "{name}: {flag}"
+            );
+        }
+        words.push("--json");
+        let help = json_of(&call(&words));
+        assert_eq!(help["name"], name);
+    }
+    let help = call(&["friction", "add", "--help"]);
+    assert!(help.stdout.contains("local"));
+    assert!(help.stdout.contains("maintainer"));
+    let group = call(&["friction", "--help"]);
+    assert!(group.stdout.contains("friction add"));
+    assert!(group.stdout.contains("maintainer"));
+    assert_eq!(call(&["not-a-command", "--help"]).exit, EXIT_USAGE);
+    assert_eq!(
+        json_of(&call(&["promises", "-h", "--json"]))["name"],
+        "obligations"
+    );
+}
+
+#[test]
 fn usage_errors_name_the_valid_choices_and_exit_2() {
     let out = call(&["frobnicate", "--json"]);
     assert_eq!(out.exit, EXIT_USAGE);

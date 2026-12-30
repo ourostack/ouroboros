@@ -966,6 +966,8 @@ const COMMANDS: &[Command] = &[
                 "friend",
                 "Only promises to this friend: a friend id, or a name only one friend has",
             ),
+            Flag::str_opt("to", "Alias for --friend"),
+            Flag::bool_opt("all", "Include closed promises, like --status all"),
             Flag::number(
                 "limit",
                 1,
@@ -990,7 +992,13 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
-        args: &[],
+        args: &[Arg {
+            name: "session-id",
+            description: "Show this saved session, like --show",
+            required: false,
+            rest: false,
+            listed_by: None,
+        }],
         flags: &[
             BUNDLE,
             AGENT,
@@ -999,6 +1007,7 @@ const COMMANDS: &[Command] = &[
                 "Show this session's most recent messages instead of the list",
             )
             .shown_as("session-id"),
+            Flag::str_opt("session", "Alias for --show").shown_as("session-id"),
             Flag::str_opt(
                 "message",
                 "Print only this message's text, whole and as it was sent, to pipe or pass on",
@@ -1109,7 +1118,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "friction add",
         aliases: &[],
-        summary: "Record friction in desk/_friction/ as the agent's report_friction tool does: deduplicated by fingerprint, reopened if it was closed, secrets redacted",
+        summary: "Record friction locally in desk/_friction/ as the agent's report_friction tool does. A maintainer is not guaranteed to receive it; the receipt says whether a worker accepted it.",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -1513,7 +1522,9 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
                 raw_flags.push((name.to_string(), Some(val.to_string())));
             } else {
                 let next = args.get(i + 1).map(String::as_str);
-                if any_flag_takes_value(rest) && next.is_some_and(|n| !n.starts_with("--")) {
+                if any_flag_takes_value(rest)
+                    && next.is_some_and(|n| !n.starts_with("--") && n != "-h")
+                {
                     raw_flags.push((rest.to_string(), next.map(str::to_string)));
                     i += 1;
                 } else {
@@ -1527,12 +1538,34 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, (Usage, &'static str)> 
     }
 
     if help_flag {
+        let target = lookup(&words).map(|(command, _)| command.name.to_string());
+        let mut help_args = BTreeMap::new();
+        if let Some(target) = target {
+            help_args.insert("command".into(), target);
+        } else if let Some(first) = words.first() {
+            if COMMANDS
+                .iter()
+                .any(|command| command.name.starts_with(&format!("{first} ")))
+            {
+                help_args.insert("group".into(), (*first).to_string());
+            } else {
+                return Err((
+                    Usage {
+                        thing: (*first).to_string(),
+                        problem: format!("unknown command `{first}`"),
+                        fix: format!("run `{TOOL_NAME} --help` to list valid commands"),
+                        valid: COMMANDS.iter().map(|c| c.name.to_string()).collect(),
+                    },
+                    UNKNOWN_COMMAND,
+                ));
+            }
+        }
         return Ok(Parsed {
             bundle: std::cell::OnceCell::new(),
             json,
             command: "help".into(),
             invoked_as: "help".into(),
-            args: BTreeMap::new(),
+            args: help_args,
             flags: BTreeMap::new(),
         });
     }
@@ -1717,6 +1750,53 @@ fn parse_command(
             });
         }
         flags.insert(name, value);
+    }
+
+    if command.name == "obligations" {
+        if let Some(to) = flags.remove("to") {
+            if flags.contains_key("friend") {
+                return Err(Usage {
+                    thing: "--to".into(),
+                    problem: "--to and --friend both select a friend".into(),
+                    fix: "pass only one of --to and --friend".into(),
+                    valid: vec!["--friend <friend>".into()],
+                });
+            }
+            flags.insert("friend".into(), to);
+        }
+        if flags.remove("all").is_some() {
+            if flags
+                .get("status")
+                .is_some_and(|s| s.as_deref() != Some("all"))
+            {
+                return Err(Usage {
+                    thing: "--all".into(),
+                    problem: "--all conflicts with --status".into(),
+                    fix: "drop --all or use --status all".into(),
+                    valid: vec!["--status all".into()],
+                });
+            }
+            flags.insert("status".into(), Some("all".into()));
+        }
+    }
+    if command.name == "sessions" {
+        let positional = args.remove("session-id");
+        let alias = flags.remove("session").flatten();
+        if usize::from(positional.is_some())
+            + usize::from(alias.is_some())
+            + usize::from(flags.contains_key("show"))
+            > 1
+        {
+            return Err(Usage {
+                thing: "sessions".into(),
+                problem: "more than one session selector was given".into(),
+                fix: "pass one session id, --session or --show".into(),
+                valid: vec!["--show <session-id>".into()],
+            });
+        }
+        if let Some(session) = positional.or(alias) {
+            flags.insert("show".into(), Some(session));
+        }
     }
 
     // Check required flags declared in the catalog.
@@ -4611,6 +4691,60 @@ fn execute(
     stdout: Stdout,
 ) -> std::result::Result<ExecResult, Usage> {
     if p.command == "help" {
+        if let Some(command) = arg(p, "command")
+            && let Some((c, _)) = lookup(&command.split_whitespace().collect::<Vec<_>>())
+        {
+            let mut lines = vec![command_usage(c), String::new(), c.summary.to_string()];
+            if !c.aliases.is_empty() {
+                lines.push(format!("Aliases: {}", c.aliases.join(", ")));
+            }
+            for a in c.args {
+                lines.push(format!("  <{}>: {}", a.name, a.description));
+            }
+            for f in c.flags {
+                let values = if !f.values.is_empty() {
+                    format!(" (values: {})", f.values.join(", "))
+                } else if let Some((min, max)) = f.range {
+                    format!(" (range: {min} to {max})")
+                } else {
+                    String::new()
+                };
+                let required = if f.required { " (required)" } else { "" };
+                lines.push(format!(
+                    "  --{}: {}{values}{required}",
+                    f.name, f.description
+                ));
+            }
+            lines.push("  --json: Print JSON output".into());
+            lines.push("  --help, -h: Show this help".into());
+            lines.push(format!("Example: {}", c.example));
+            return Ok(ExecResult::Help {
+                text: lines.join("\n"),
+                json: command_manifest(c),
+            });
+        }
+        if let Some(group) = arg(p, "group") {
+            let commands: Vec<&Command> = COMMANDS
+                .iter()
+                .filter(|c| c.name.starts_with(&format!("{group} ")))
+                .collect();
+            let text = commands
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}\n{}\nExample: {}",
+                        command_usage(c),
+                        c.summary,
+                        c.example
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            return Ok(ExecResult::Help {
+                text,
+                json: json!({"tool": TOOL_NAME, "commands": commands.iter().map(|c| command_manifest(c)).collect::<Vec<_>>() }),
+            });
+        }
         let text = COMMANDS
             .iter()
             .map(|c| format!("{:<18}{}", c.name, c.summary))

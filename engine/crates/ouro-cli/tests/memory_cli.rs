@@ -281,7 +281,7 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
     let obligations = command("obligations");
     assert_eq!(
         obligations["usage"],
-        "ouro-v2 obligations [--bundle <bundle>] [--agent <agent>] [--show <promise-id>] [--status pending|closed|all] [--friend <friend>] [--limit <N>]"
+        "ouro-v2 obligations [--bundle <bundle>] [--agent <agent>] [--show <promise-id>] [--status pending|closed|all] [--friend <friend>] [--to <to>] [--all] [--limit <N>]"
     );
     assert_eq!(obligations["aliases"], json!(["promises"]));
     assert_eq!(obligations["readOnly"], true);
@@ -304,7 +304,7 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
     let sessions = command("sessions");
     assert_eq!(
         sessions["usage"],
-        "ouro-v2 sessions [--bundle <bundle>] [--agent <agent>] [--show <session-id>] [--message <message-id>] [--limit <N>]"
+        "ouro-v2 sessions [<session-id>] [--bundle <bundle>] [--agent <agent>] [--show <session-id>] [--session <session-id>] [--message <message-id>] [--limit <N>]"
     );
     assert_eq!(sessions["readOnly"], true);
     assert_eq!(
@@ -343,6 +343,35 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
                 .any(|line| line.starts_with(&format!("{name} "))),
             "{text}"
         );
+    }
+}
+
+#[test]
+fn first_guess_session_and_obligation_selectors_work_and_reject_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    seed_memory(&root);
+    save_session(&root, "texts-sam", &coffee_chat(), JUN_2026);
+    let b = root.to_str().unwrap();
+    let (_, expected) = call_json(&["sessions", "--show", "texts-sam", "--bundle", b]);
+    for selector in [&["texts-sam"][..], &["--session", "texts-sam"]] {
+        let mut args = vec!["sessions"];
+        args.extend_from_slice(selector);
+        args.extend_from_slice(&["--bundle", b]);
+        let (out, result) = call_json(&args);
+        assert_eq!(out.exit, EXIT_DONE);
+        assert_eq!(result["data"], expected["data"]);
+    }
+    let (out, result) = call_json(&["obligations", "--all", "--to", "Sam", "--bundle", b]);
+    assert_eq!(out.exit, EXIT_DONE);
+    assert_eq!(ids(&result["data"]["obligations"]), ["obl-book"]);
+    for args in [
+        &["sessions", "texts-sam", "--show", "other"][..],
+        &["sessions", "--session", "texts-sam", "--show", "other"],
+        &["obligations", "--all", "--status", "pending"],
+        &["obligations", "--to", "Sam", "--friend", "jordan"],
+    ] {
+        assert_eq!(call(args).exit, EXIT_USAGE, "{args:?}");
     }
 }
 
