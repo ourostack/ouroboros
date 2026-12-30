@@ -1,0 +1,2 @@
+- Connecting iMessage no longer takes another agent's texts when the Mac is too busy for that agent to answer, or when it listens on the Mac's IPv6 address.
+- Connecting iMessage, Teams or agent-to-agent (A2A), or mail with `--port`, now stops and says why when it can't tell whether another program already uses the port. It used to go ahead.
