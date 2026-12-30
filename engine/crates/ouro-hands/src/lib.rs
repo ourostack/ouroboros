@@ -6,6 +6,7 @@ pub mod alarms;
 mod amazon;
 mod diagnose;
 pub mod fs;
+mod github;
 mod grep;
 pub mod hackamore;
 pub mod jobs;

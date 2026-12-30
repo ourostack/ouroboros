@@ -178,7 +178,7 @@ Every inbound turn and tool call is governed by a host-owned trust lattice for p
 |---|---|---|---|---|---|
 | **Public Read / Introspection** | `sense_status`, `list_skills` | Allow | Allow | Allow | Allow |
 | **The agent's notes and other chats** (`ToolContext::needs_own`) | `desk_search`, `recall_memory`, `arc_query` (`SQLITE_OPEN_READ_ONLY` + `query_only`), `track_promise`, `schedule_task` with `on_event`, `mcp__*` | Allow (redacted) | **Deny** | **Deny** | **Deny** |
-| **Local Write / Outreach / Web** | `desk_record_write`, `friend_note_write`, `report_friction`, `resolve_friction`, `chat_history`, `send_message`, `fetch_url` (SSRF-hardened; a private address the call names opens for Family only) | Allow | Allow | **Deny** | **Deny** |
+| **Local Write / Outreach / Web** | `desk_record_write`, `friend_note_write`, `report_friction`, `resolve_friction`, `chat_history`, `send_message`, `fetch_url` (SSRF-hardened; a private address the call names, and GitHub through the owner's `gh`, open for Family only) | Allow | Allow | **Deny** | **Deny** |
 | **Consequential (No Confirm)** | `shell` (OS-sandboxed below Family) | Allow | Allow | **Deny** | **Deny** |
 | **Consequential (Confirm)** | Tools with `Effect::Consequential, confirm: true` (or `requireApproval: true` MCP) | **Digest-bound approval** (or standing grant) | **Digest-bound approval** (or standing grant) | **Deny** | **Deny** |
 

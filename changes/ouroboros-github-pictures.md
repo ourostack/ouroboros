@@ -1,0 +1,1 @@
+An agent can now see a picture from a link: `fetch_url` shows a picture instead of saying it is binary. In a Family turn, a link to a GitHub issue, pull request or comment opens with the words and pictures in it, private repositories included, read through the `gh` the computer is signed in to.
