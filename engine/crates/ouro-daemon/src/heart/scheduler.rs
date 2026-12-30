@@ -1086,8 +1086,8 @@ impl BackgroundScheduler {
         }
     }
 
-    /// Asks GitHub about what the parts of open asks wait for, on a thread of its own: a slow answer
-    /// must not hold up what is due.
+    /// Asks GitHub about what the parts of open asks wait for and records how each wait stands, on a
+    /// thread of its own: a slow answer must not hold up what is due.
     fn check_waits(&self, arc: &ArcStore) {
         use crate::heart::obligations::waits;
         let root = self.daemon.bundle().root().to_path_buf();
@@ -1103,6 +1103,7 @@ impl BackgroundScheduler {
             Err(e) => return failed(e.to_string()),
         };
         let (github, checking) = (self.github, self.checking_waits.clone());
+        let (daemon, arc) = (Arc::clone(&self.daemon), arc.clone());
         std::thread::spawn(move || {
             let _one = match checking.try_lock() {
                 Err(TryLockError::WouldBlock) => return,
@@ -1110,6 +1111,11 @@ impl BackgroundScheduler {
             };
             if let Err(e) = waits::check(&root, &open, &github) {
                 failed(e.to_string());
+            }
+            match waits::record(&arc, &root, daemon.clock().now_ms()) {
+                Ok(true) => daemon.mark_snapshots_dirty(),
+                Ok(false) => {}
+                Err(e) => failed(e.to_string()),
             }
         });
     }
