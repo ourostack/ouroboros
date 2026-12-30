@@ -11,6 +11,7 @@ use ouro_sense_host::runner::{
 };
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,7 @@ pub struct Recorder {
     /// What an action answers in place of its result, while it is set.
     pub action_error: Mutex<Option<RpcError>>,
     pub action_result: Mutex<Option<serde_json::Value>>,
+    pub vouches: Mutex<VecDeque<Result<bool, RpcError>>>,
     pub cancelled: Mutex<Vec<String>>,
     /// What `sense.probe` answers; `None` keeps the SDK's "no round trip" default, and an
     /// error starting "unknown method" answers as a sense built before `sense.probe` would.
@@ -88,6 +90,14 @@ impl SenseHandler for Recorder {
     }
     fn execute_action(&self, r: &ActionRequest) -> ActionResult {
         self.executed.lock().unwrap().push(r.request_id.clone());
+        if r.action == ActionName::PersonVouch
+            && let Some(result) = self.vouches.lock().unwrap().pop_front()
+        {
+            return match result {
+                Ok(known) => ActionResult::ok(&r.request_id, serde_json::json!({"known": known})),
+                Err(error) => ActionResult::error(&r.request_id, error),
+            };
+        }
         if let Some(error) = self.action_error.lock().unwrap().clone() {
             return ActionResult::error(&r.request_id, error);
         }

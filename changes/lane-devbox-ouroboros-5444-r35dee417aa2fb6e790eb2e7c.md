@@ -1,0 +1,1 @@
+When a sense cannot check whether a first-time sender is known, the message waits for spaced checks instead of being dropped. A confirmed stranger still starts no turn, and retries of previously failed messages keep their existing schedule.
