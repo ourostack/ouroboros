@@ -10,7 +10,8 @@
 //! in flight is cleared again once it lands.
 
 use crate::api::{
-    BlueBubblesApi, ReplyTarget, SendTo, canonical_to_tapback, goes_separately, target_not_looked_up,
+    BlueBubblesApi, ReplyTarget, SendTo, canonical_to_tapback, goes_separately,
+    target_not_looked_up,
 };
 use crate::delivery::{Book, Delivery, Part, hash, storage, uncertain};
 use crate::find_my;
