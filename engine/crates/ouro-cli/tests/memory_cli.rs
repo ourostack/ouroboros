@@ -2196,8 +2196,9 @@ fn a_promise_is_due_on_the_owners_day() {
     write(
         &root,
         "friends/robin.json",
-        &json!({"id": "robin", "name": "Robin", "kind": "human", "trustLevel": "family"})
-            .to_string(),
+        &json!({"id": "robin", "name": "Robin", "kind": "human", "trustLevel": "family",
+            "externalIds": [{"provider": "local", "externalId": "robin"}]})
+        .to_string(),
     );
     write(
         &root,
@@ -2212,6 +2213,8 @@ fn a_promise_is_due_on_the_owners_day() {
         let body = json!({"content": "Send the plan", "status": "pending", "dueAt": due});
         store.put_record("obligations", id, &body).unwrap();
     }
+    let care = json!({"label": "Water the ferns", "status": "active", "nextCheckAt": "2026-12-07"});
+    store.put_record("cares", "care-ferns", &care).unwrap();
     drop(store);
     let b = root.to_str().unwrap();
     let list = call(&["obligations", "--bundle", b]).stdout;
@@ -2220,6 +2223,8 @@ fn a_promise_is_due_on_the_owners_day() {
         2,
         "{list}"
     );
+    let found = call(&["memory", "search", "ferns", "--bundle", b]).stdout;
+    assert!(found.contains(", due 2026-12-07"), "{found}");
     for (id, line) in [
         ("obl-moment", "  Due: 2026-12-05 (2026-12-06T01:00:00Z)\n"),
         ("obl-day", "  Due: 2026-12-05\n"),
