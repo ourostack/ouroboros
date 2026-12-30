@@ -43,7 +43,7 @@ import { listSessionActivity, type SessionActivityRecord } from "../heart/sessio
 import { sendProactiveBlueBubblesMessageToSession } from "./bluebubbles"
 import { buildHabitTurnMessage, type PriorHabitSessionSummaryInfo } from "./habit-turn-message"
 import { buildAwaitTurnMessage } from "./await-turn-message"
-import { readAwaitDoneDefinition } from "../heart/awaiting/await-files"
+import { readAwaitDefinition, readAwaitDoneDefinition } from "../heart/awaiting/await-files"
 import { parseAwaitFile, type AwaitFile } from "../heart/awaiting/await-parser"
 import { applyAwaitRuntimeState, type AwaitRuntimeState } from "../heart/awaiting/await-runtime-state"
 import {
@@ -167,6 +167,26 @@ function exactFriendFileIsMissing(agentRoot: string, friendId: string): boolean 
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return true
     throw error
+  }
+}
+
+// The model may already be reading the old note when a peer corrects it. Use the turn's normal
+// follow-up path to show additions before dispatch, once, and only for this instance of the watch.
+function awaitCorrections(agentRoot: string, initial: AwaitFile) {
+  let seen = initial.body
+  const unread = () => {
+    const current = readAwaitDefinition(agentRoot, initial.name)
+    return current?.created_at === initial.created_at && current.filed_for_friend_id === SELF_FRIEND_ID
+      && current.body.startsWith(seen) ? current.body.slice(seen.length) : ""
+  }
+  return {
+    isFollowUpWaiting: () => Boolean(unread()),
+    drainSteeringFollowUps: () => {
+      const text = unread()
+      if (!text) return []
+      seen += text
+      return [{ text: text.trim() }]
+    },
   }
 }
 
@@ -1655,6 +1675,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
       traceId,
       toolChoiceRequired: true,
       mcpManager,
+      ...(parsedAwait?.filed_for_friend_id === SELF_FRIEND_ID ? awaitCorrections(mcpOwner.agentRoot, parsedAwait) : {}),
       ...(options?.externalEvent
         ? { tools: externalEventToolsResolved }
         : relationshipAwaitToolsResolved !== undefined ? { tools: relationshipAwaitToolsResolved, lateServersJoinTools: true }

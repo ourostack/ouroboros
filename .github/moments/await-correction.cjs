@@ -18,6 +18,7 @@ const agentRoot = from("heart/identity").getAgentRoot()
 const { execTool } = from("repertoire/tools")
 const { awaitingToolDefinitions } = from("repertoire/tools-awaiting")
 const { readAwaitDefinition } = from("heart/awaiting/await-files")
+const { recordExternalEvent, claimExternalEvent, commitExternalEventDisposition, readExternalEventRecord } = from("heart/external-events/router")
 const tools = awaitingToolDefinitions.map((entry) => entry.tool).filter((tool) => tool.function.name !== "await_condition")
 const peer = {
   agentName, agentRoot, currentSession: { friendId: "peer", channel: "a2a", key: "chat", sessionPath: "" },
@@ -31,12 +32,23 @@ const peer = {
 let sequence = 0
 async function play(self, model) {
   const name = `garden-${++sequence}`
+  const wakeAt = "2099-01-01T00:00:00.000Z"
+  const event = self && recordExternalEvent({ agent: agentName, source: "garden", eventId: name, eventType: "pump.stopped" })
+  const lease = event && claimExternalEvent(event.recordPath, { owner: "fixture", expectedGeneration: event.generation, expectedVersion: event.version })
   const origin = self
-    ? { context: { friend: { id: "self" } }, currentExternalEvent: { recordPath: path.join(agentRoot, "garden.json") } }
+    ? { context: { friend: { id: "self" } }, currentExternalEvent: lease }
     : { currentSession: { friendId: "sam", channel: "a2a", key: "other-chat" } }
   const body = "The owner was notified and needs to reset the pump."
-  const filed = await execTool("await_condition", { name, condition: "The pump is running", body, cadence: "15m", wake_at: "2099-01-01T00:00:00Z" }, origin)
+  const filed = await execTool("await_condition", { name, condition: "The pump is running", body, cadence: "15m", wake_at: wakeAt }, origin)
   assert.equal(JSON.parse(filed).filed, name)
+  const handled = lease && commitExternalEventDisposition(lease.recordPath, {
+    owner: "fixture", expectedGeneration: lease.generation, expectedVersion: lease.version,
+    disposition: {
+      classifiedRevision: lease.observationRevision, classification: "snoozed", stewardPolicy: { kind: "none" },
+      decision: "silent", reason: "Recheck the pump.", nextWake: { kind: "at", at: wakeAt },
+      careId: null, awaitId: name, actionRefs: [], verificationRefs: [],
+    },
+  })
   const refusal = await execTool("cancel_await", { name }, peer)
   assert.equal(JSON.parse(refusal).code, "not-yours")
   const messages = [
@@ -57,6 +69,7 @@ async function play(self, model) {
   }
   const watch = readAwaitDefinition(agentRoot, name)
   assert.equal(watch.status, "pending")
+  if (handled) assert.deepEqual(readExternalEventRecord(handled.recordPath), handled)
   const note = watch.body.slice(body.length).trim()
   if (!self || !model) assert.equal(Boolean(note), self && flags.label === "now")
   console.log(`| ${self ? "self, external event" : "another friend"} | ${model?.model ?? "stand-in"} | ${choices.join(", ") || "no call"} | ${note.replaceAll("|", "&#124;").replaceAll("\n", " ") || "none"} |`)
