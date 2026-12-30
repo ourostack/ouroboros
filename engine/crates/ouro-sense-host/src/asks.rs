@@ -283,7 +283,8 @@ impl Host {
             return Some(AskReading {
                 answers: None,
                 note: "[This approved and denied nothing: no request with that number is open \
-                       here. It was answered already, ran out of time, or its job was cancelled.]"
+                       here. It was answered already, ran out of time, its job was cancelled, or what \
+                       it was for was settled or put on hold elsewhere.]"
                     .into(),
             });
         }

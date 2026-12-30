@@ -2781,15 +2781,26 @@ fn a_family_review_nobody_answers_ends_and_says_so() {
 
 #[test]
 fn a_late_yes_does_nothing_once_another_session_settled_the_request() {
-    let (world, _, scheduler, id) = a_review_that_waits();
-    let done = json!({"id": id, "status": "done"});
-    world.family_request("cli", Trust::Family, done);
-    let session = ouro_arc::family_review_task(&id);
-    let before = world.job_said(&session);
-    world.ari_says("approve");
-    scheduler.tick();
-    assert_eq!(world.waiting(), 0);
-    assert_eq!(world.job_said(&session), before);
+    for mut end in [
+        json!({"status": "done"}),
+        json!({"status": "declined", "reason": "Not needed"}),
+        json!({"status": "waiting", "reason": "Robin has it"}),
+    ] {
+        let (world, _, scheduler, id) = a_review_that_waits();
+        end["id"] = json!(id);
+        world.family_request("cli", Trust::Family, end.clone());
+        let session = ouro_arc::family_review_task(&id);
+        let before = world.job_said(&session);
+        let shown = world.ari_says("approve 101");
+        assert!(
+            shown.contains("settled or put on hold elsewhere"),
+            "{shown}"
+        );
+        world.ari_says("approve");
+        scheduler.tick();
+        assert_eq!(world.waiting(), 0, "{end}");
+        assert_eq!(world.job_said(&session), before, "{end}");
+    }
 }
 
 #[test]
