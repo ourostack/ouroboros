@@ -198,7 +198,9 @@ fn cause(why: &ModelError) -> &'static str {
         ModelError::QuotaExhausted(_) => "no quota left",
         ModelError::RateLimited { .. } => "rate limited",
         ModelError::UnsupportedModel(_) => "not offered any more",
-        ModelError::Unavailable(_) | ModelError::Unreachable(_) => "not reachable",
+        // Also a rate limit on the sign-in's exchange, so it can't say which.
+        ModelError::Unavailable(_) => "not available right now",
+        ModelError::Unreachable(_) => "not reachable",
         _ => "it could not answer",
     }
 }
@@ -222,6 +224,19 @@ mod tests {
             reached.iter().for_each(|r| notice.answer_ended(*r));
         }
         notice.read().get("first/big").map(|t| t.over)
+    }
+
+    #[test]
+    fn a_model_that_answered_that_it_is_busy_is_not_called_unreachable() {
+        let limited = "Copilot token exchange failed: GitHub is limiting requests";
+        let busy = ModelError::Unavailable(limited.into());
+        assert_eq!(cause(&busy), "not available right now");
+        assert_eq!(cause(&ModelError::Unreachable("x".into())), "not reachable");
+        let retry_after_ms = None;
+        assert_eq!(
+            cause(&ModelError::RateLimited { retry_after_ms }),
+            "rate limited"
+        );
     }
 
     #[test]
