@@ -514,6 +514,32 @@ fn a_job_starts_from_the_plan_it_is_part_of() {
 }
 
 #[test]
+fn a_job_that_opens_with_its_step_is_seen_to_have_it() {
+    let w = world(model(|_, _| Ok(say("Never read."))));
+    let ask = json!({
+        "status": "asked", "words": "Which tram is cheaper?", "createdAt": "2026-12-27T16:00:00Z",
+        "origin": {"friendId": "nora", "channel": "teams", "key": "teams:conv-nora"},
+        "steps": [{"step": "compare the fares", "done": null}, {"step": "tell her", "done": null}],
+    });
+    w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
+    let mut job = comparison();
+    job["job"] = json!("Promise-Step: trams#1\nPromise-Step: trams#2\nCompare tram A and tram B.");
+    let id = w.hand_off(&job).remove(0);
+
+    let mut req = TurnRequest::new("cli:later", "Who has what?");
+    req.trust = Trust::Family;
+    let model = ScriptedModel::new(|_, _| Ok(say("The job.")));
+    w.daemon.run_turn_arc(&req, model.clone()).unwrap();
+    let read = newest_prompt(&model.requests()[0]);
+    let asked = read
+        .lines()
+        .find(|l| l.contains("Which tram is cheaper?"))
+        .unwrap();
+    let has = format!("job {id}: #1 compare the fares; #2 tell her");
+    assert!(asked.contains(&has), "{asked}");
+}
+
+#[test]
 fn a_strand_that_asks_wakes_it_too() {
     let w = world(model(|prompt, request| {
         Ok(if prompt.contains("word 1)\n2024, please") {

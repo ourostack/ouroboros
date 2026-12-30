@@ -40,7 +40,10 @@ pub const ASKED: &str = "asked";
 /// prose, and even the exact words of a step can all belong to several asks.
 pub(crate) fn step_refs(brief: &str) -> impl Iterator<Item = &str> {
     brief.lines().filter_map(|line| {
-        let key = line.trim().strip_prefix("Promise-Step: ")?;
+        let line = line.trim();
+        // `hand_off` puts this before the brief, on the same line as a step the brief opens with.
+        let line = line.strip_prefix("The job:").unwrap_or(line).trim_start();
+        let key = line.strip_prefix("Promise-Step: ")?;
         let (id, number) = key.rsplit_once('#')?;
         (!id.is_empty() && !id.contains(char::is_whitespace) && number.parse::<usize>().is_ok())
             .then_some(key)
