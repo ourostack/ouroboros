@@ -262,6 +262,15 @@ mod tests {
     #[test]
     fn cancellation_and_a_failed_sink_stop_the_helper() {
         use std::time::{Duration, Instant};
+        let out = capture(
+            &mut Command::new("/bin/cat"),
+            Some(zeroize::Zeroizing::new(b"input".to_vec())),
+            &|| false,
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"input");
+
         let until = Instant::now() + Duration::from_millis(50);
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "cat; sleep 60"]);

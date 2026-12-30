@@ -23,6 +23,10 @@ use zeroize::Zeroizing;
 #[path = "build_source.rs"]
 mod source;
 
+fn source_output(command: &mut Command) -> std::io::Result<std::process::Output> {
+    command.output_once_ended()
+}
+
 pub const DEFAULT_REPO: &str = "ourostack/ouroboros";
 pub(crate) const NOT_INSTALLED: &str = "not_installed";
 const MAX_API_BYTES: usize = 4 * 1024 * 1024;

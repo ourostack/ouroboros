@@ -188,7 +188,6 @@ fn runtime_adds_no_eof_dependent_helper_waits() {
             1,
         ),
         // Standalone build/terminal/benchmark readers, not helpers a turn waits for.
-        ("crates/ouro-cli/src/build_source.rs:git:output", 1),
         ("crates/ouro-cli/src/chat_render.rs:stty:output", 1),
         ("crates/ouro-cli/src/memory.rs:read:output", 1),
         ("crates/ouro-cli/src/serve_v1.rs:ancestors:output", 1),
