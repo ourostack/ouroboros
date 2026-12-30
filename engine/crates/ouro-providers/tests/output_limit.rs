@@ -346,6 +346,7 @@ fn a_listing_never_lowers_a_direct_routes_limit() {
         ("grok-listed-low", Some(30_000), 30_000),
         ("grok-listed-low", None, 32_768),
         ("grok-listed-high", None, 60_000),
+        ("grok-listed-high", Some(50_000), 32_768),
         ("homemade-1", Some(60_000), 60_000),
         ("homemade-1", None, 50_000),
     ] {

@@ -130,19 +130,17 @@ const BYTES_PER_TOKEN: usize = 3;
 /// write. With none set, it is all the model can write, as far as its context window has room beside
 /// the prompt, and never below [`DEFAULT_MAX_TOKENS`] for want of room.
 ///
-/// What it can write is what this route `discovered`, else the built-in table's figure or a
-/// listing's if that is more. A listing may be another provider's, so it never takes a figure
-/// below the table's, nor limits a lane whose model the table lacks. A model nobody knows gets the
-/// default.
+/// What it can write is what this route `discovered`, else the built-in table's figure. A listing
+/// may be another provider's, so it never changes a limit the lane set; without one, a listing's
+/// higher figure is tried, since a refusal of it is asked again (`wire::ask_with_room`). A model
+/// nobody knows gets the default, or the lane's own number.
 pub fn output_limit(req: &ModelRequest, discovered: Option<u32>) -> u32 {
     let entry = static_lookup(&req.model);
     let known = (!entry.prefix.is_empty()).then_some(entry.max_output_tokens);
     let most = discovered
-        .or_else(|| {
-            if known.is_none() && req.max_tokens.is_some() {
-                return None;
-            }
-            known.max(listed(&req.model).and_then(|d| d.max_output_tokens))
+        .or_else(|| match req.max_tokens {
+            Some(_) => known,
+            None => known.max(listed(&req.model).and_then(|d| d.max_output_tokens)),
         })
         .filter(|limit| *limit > 0);
     match (req.max_tokens, most) {
