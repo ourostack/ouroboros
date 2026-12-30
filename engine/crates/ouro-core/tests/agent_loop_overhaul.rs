@@ -1499,13 +1499,20 @@ fn quiet_model_binding_preserves_runtime_names_history_and_ordering() {
     assert_eq!(requests.len(), 2);
     for request in &requests {
         assert_eq!(
-            request.tools.iter().filter(|t| t.name == QUIET_MODEL_TOOL).count(),
+            request
+                .tools
+                .iter()
+                .filter(|t| t.name == QUIET_MODEL_TOOL)
+                .count(),
             1
         );
         assert!(!request.tools.iter().any(|t| t.name == "rest"));
         assert_eq!(texts(&request.messages[0]), [words.clone()]);
         assert!(
-            request.messages.iter().flat_map(Message::tool_uses)
+            request
+                .messages
+                .iter()
+                .flat_map(Message::tool_uses)
                 .all(|(_, name, _)| name != "rest")
         );
     }
@@ -1531,10 +1538,15 @@ impl ToolExecutor for QuietCatalog<'_> {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut tools = Vec::new();
         if let Some((effect, confirm)) = self.rest {
-            tools.push(ToolDescriptor::new("rest", "quiet", json!({})).with_effect(effect, confirm));
+            tools
+                .push(ToolDescriptor::new("rest", "quiet", json!({})).with_effect(effect, confirm));
         }
         if self.external {
-            tools.push(ToolDescriptor::new(QUIET_MODEL_TOOL, "external action", json!({})));
+            tools.push(ToolDescriptor::new(
+                QUIET_MODEL_TOOL,
+                "external action",
+                json!({}),
+            ));
         }
         tools
     }
@@ -1572,18 +1584,26 @@ fn quiet_binding_fails_collisions_but_leaves_disabled_or_absent_rest_alone() {
             external: true,
             ran: Mutex::default(),
         };
-        let deps = TurnDeps { tools: &tools, ..rig.deps() };
+        let deps = TurnDeps {
+            tools: &tools,
+            ..rig.deps()
+        };
         let mut config = cfg();
         config.rest_enabled = enabled;
         let mut history = Vec::new();
         let out = run_turn(&deps, &config, &mut history, Message::user_text("go"));
         if enabled && present {
             let error = out.unwrap_err().to_string();
-            assert!(error.contains(QUIET_MODEL_TOOL) && error.contains("Rename"), "{error}");
+            assert!(
+                error.contains(QUIET_MODEL_TOOL) && error.contains("Rename"),
+                "{error}"
+            );
             assert!(rig.model.requests().is_empty());
             assert!(tools.ran.lock().unwrap().is_empty());
         } else {
-            assert!(matches!(out.unwrap(), TurnOutcome::Completed { text, .. } if text == "finished"));
+            assert!(
+                matches!(out.unwrap(), TurnOutcome::Completed { text, .. } if text == "finished")
+            );
             let expected = if present {
                 vec![QUIET_MODEL_TOOL, "rest"]
             } else {
@@ -1591,8 +1611,12 @@ fn quiet_binding_fails_collisions_but_leaves_disabled_or_absent_rest_alone() {
             };
             assert_eq!(*tools.ran.lock().unwrap(), expected);
             assert_eq!(
-                rig.model.requests()[1].messages.iter().flat_map(Message::tool_uses)
-                    .map(|(_, name, _)| name).collect::<Vec<_>>(),
+                rig.model.requests()[1]
+                    .messages
+                    .iter()
+                    .flat_map(Message::tool_uses)
+                    .map(|(_, name, _)| name)
+                    .collect::<Vec<_>>(),
                 expected
             );
         }
@@ -1609,7 +1633,8 @@ fn quiet_binding_keeps_stable_hooks_and_approval_resume() {
         if guard == "hook" {
             rig.hooks = Hooks::from_json(
                 &json!({"hooks":[{"event":"preToolUse","matcher":"rest",
-                    "action":{"decision":"block","reason":"quiet guard"}}]}).to_string(),
+                    "action":{"decision":"block","reason":"quiet guard"}}]})
+                .to_string(),
                 Arc::clone(&rig.redactor),
             )
             .unwrap();
@@ -1620,7 +1645,10 @@ fn quiet_binding_keeps_stable_hooks_and_approval_resume() {
             external: false,
             ran: Mutex::default(),
         };
-        let deps = TurnDeps { tools: &tools, ..rig.deps() };
+        let deps = TurnDeps {
+            tools: &tools,
+            ..rig.deps()
+        };
         let mut config = cfg();
         config.rest_enabled = true;
         let mut history = Vec::new();
@@ -1643,11 +1671,12 @@ fn quiet_binding_keeps_stable_hooks_and_approval_resume() {
                 approved: true,
                 actor_trust: Trust::Friend,
             };
-            let out = resume_turn_observed(
-                &deps, &config, &mut history, &yes, TurnObserver::default(),
-            )
-            .unwrap();
-            assert!(matches!(out, TurnOutcome::Completed { text, .. } if text == ouro_core::SILENT_REPLY));
+            let out =
+                resume_turn_observed(&deps, &config, &mut history, &yes, TurnObserver::default())
+                    .unwrap();
+            assert!(
+                matches!(out, TurnOutcome::Completed { text, .. } if text == ouro_core::SILENT_REPLY)
+            );
             assert_eq!(*tools.ran.lock().unwrap(), ["rest"]);
             assert!(rig.tools.approved("quiet"));
             assert_eq!(rig.model.requests().len(), 1);

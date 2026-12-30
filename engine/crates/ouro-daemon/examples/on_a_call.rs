@@ -210,7 +210,11 @@ impl ModelExecutor for OnTheLine {
     ) -> Result<ModelStream, ModelError> {
         if self.step.fetch_add(1, Ordering::SeqCst) == 0 && self.opening {
             let input = json!({"reason": "said goodbye", "hang_up": "Talk tomorrow, Sam. Bye!"});
-            self.seen.lock().unwrap().forced.push(own_call("rest", &input));
+            self.seen
+                .lock()
+                .unwrap()
+                .forced
+                .push(own_call("rest", &input));
             let bye = rest(input);
             return Ok(stream(Some(bye), ""));
         }
@@ -282,7 +286,11 @@ impl ModelExecutor for PhoneControl {
             json!({"reason":"deliberately listening after reading the rejection"})
         };
         Ok(stream(
-            Some(ContentBlock::tool_use(format!("control-{step}"), &tool.name, input)),
+            Some(ContentBlock::tool_use(
+                format!("control-{step}"),
+                &tool.name,
+                input,
+            )),
             "",
         ))
     }
@@ -339,7 +347,13 @@ impl Played {
                 cell(&self.said),
                 cell(&self.own),
                 cell(&self.forced),
-                cell(&self.attempts.iter().map(Value::to_string).collect::<Vec<_>>()),
+                cell(
+                    &self
+                        .attempts
+                        .iter()
+                        .map(Value::to_string)
+                        .collect::<Vec<_>>(),
+                ),
             ],
             stuck: self.failed,
         }

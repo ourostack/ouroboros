@@ -5970,7 +5970,6 @@ fn drive(
             m.content.retain(|b| !b.is_thinking());
         }
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
-        sort_tool_descriptors(&mut tools);
         if cfg.rest_enabled
             && cfg
                 .waiting
@@ -5992,6 +5991,7 @@ fn drive(
                 }
             }
         }
+        sort_tool_descriptors(&mut tools);
 
         let mut system = cfg.system.clone();
         if let Some(bounds) = format_bound_orientation(cfg, breaker.steps(), usage, now_ms) {
