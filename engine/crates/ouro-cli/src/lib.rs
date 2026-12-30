@@ -32,6 +32,8 @@ mod launchd_check;
 mod mcp_cli;
 mod memory;
 mod memory_cli;
+#[cfg(unix)]
+mod messages_door;
 mod minder;
 mod models_cli;
 mod no_roster;
@@ -46,6 +48,8 @@ mod startup;
 mod sync;
 mod time_turns;
 pub mod updater;
+#[cfg(unix)]
+pub use messages_door::messages_door;
 
 use ax::{
     Audience, AxEffect, AxErrorShape, AxRef, NextStep, OutcomeBuilder, OutcomeHuman, OutcomeState,
@@ -405,9 +409,18 @@ const COMMANDS: &[Command] = &[
         read_only: false,
         protocol: false,
         args: &[],
-        flags: &[],
+        flags: &[
+            Flag::str_opt(
+                "for",
+                "The one other login on this Mac that may read them too, by its short name: the one your person's agent runs as. It can't send or delete. Without this, no other login can",
+            ),
+            Flag::str_opt(
+                "from",
+                "Run in the agent's login: the login on this Mac whose Messages `read_chat` reads too, your person's. That login lets you with `--for`. Changes nothing else",
+            ),
+        ],
         refusals: &["connect_messages_failed"],
-        example: "ouro-v2 connect-messages --json",
+        example: "ouro-v2 connect-messages --for agent --json",
     },
     Command {
         name: "cancel",
@@ -1881,18 +1894,27 @@ pub(crate) fn failure(action: &str, code: &str, problem: String, fix: String) ->
     )
 }
 
-fn connect_messages() -> ExecResult {
+fn connect_messages(named: Option<&str>, from: Option<&str>) -> ExecResult {
     let installed = user_home_dir()
         .filter(|_| cfg!(target_os = "macos"))
         .ok_or_else(|| "Messages chats can only be read on a Mac".to_string())
         .and_then(|home| {
             let run = &ouro_daemon::heart::launchd::system;
+            if let Some(from) = from {
+                if named.is_some() {
+                    return Err("`--for` is run in your person's login and `--from` in the agent's, so give one of them".into());
+                }
+                return ouro_daemon::hands::messages::read_from(run, &home, from);
+            }
             let now = ouro_core::Clock::now_ms(&ouro_core::SystemClock);
+            let program = std::env::current_exe().map_err(|e| e.to_string())?;
             ouro_daemon::hands::messages::install(
                 run,
                 &home,
                 ouro_daemon::senses::peers::this_kvm,
                 now,
+                named,
+                &program,
             )
         });
     let (out, text) = match installed {
@@ -1902,7 +1924,15 @@ fn connect_messages() -> ExecResult {
             let person = needs_person(&problem);
             let fix = match needs_access(&problem) {
                 true => "`imsg` is installed; give it the access as the problem says, and `read_chat` works from then on".into(),
-                false => format!("clear what it names, then run `{TOOL_NAME} connect-messages` again"),
+                false => {
+                    let which = match (named, from) {
+                        (Some(_), Some(_)) => " --for <login>".into(),
+                        (Some(login), None) => format!(" --for {login}"),
+                        (None, Some(login)) => format!(" --from {login}"),
+                        (None, None) => String::new(),
+                    };
+                    format!("clear what it names, then run `{TOOL_NAME} connect-messages{which}` again")
+                }
             };
             let mut out = failure("connect-messages", "connect_messages_failed", problem, fix);
             if let Some(error) = out.error.as_mut().filter(|_| person) {
@@ -5019,7 +5049,7 @@ fn execute(
 
     // The reader serves every agent on the Mac: no bundle needed.
     if p.command == "connect-messages" {
-        return Ok(connect_messages());
+        return Ok(connect_messages(flag(p, "for"), flag(p, "from")));
     }
 
     // The agent isn't there yet: the answers say which one to make.
