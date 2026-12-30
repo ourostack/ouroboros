@@ -57,8 +57,8 @@ use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
     ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt,
     FencedHistoryCommit, HabitInput, ImportReceipt, InboundEvent, KIND_HABITS, KIND_OBLIGATIONS,
-    KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
-    import_v1_arc, update_bundle_runtime_version,
+    KIND_OBLIGATIONS_INNER, SessionHistoryWriteError, TYPED_KINDS, TurnStart, bundle_db_path,
+    export_snapshots_with_options, import_v1_arc, update_bundle_runtime_version,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{PendingTrim, media_note};
@@ -314,6 +314,10 @@ pub enum DaemonError {
     TurnPanicked(String),
     #[error("session history at `{}` is unreadable: {detail}", path.display())]
     History { path: PathBuf, detail: String },
+    #[error("saving session history at `{}` found the store busy: {detail}", path.display())]
+    HistorySaveBusy { path: PathBuf, detail: String },
+    #[error("session history store at `{}` is busy: {detail}", path.display())]
+    HistoryBusy { path: PathBuf, detail: String },
     #[error("hooks.json is invalid: {0}")]
     Hooks(String),
     #[error("no stored history for session `{0}`, so there is nothing to approve")]
@@ -346,6 +350,8 @@ impl DaemonError {
             Self::InvalidCredential { .. } => "credential_error",
             Self::Turn(_) | Self::TurnPanicked(_) => "turn_failed",
             Self::History { .. } => "history_unreadable",
+            Self::HistorySaveBusy { .. } => "history_save_busy",
+            Self::HistoryBusy { .. } => "history_busy",
             Self::Hooks(_) => "hooks_invalid",
             Self::NoPendingApproval(_) => "approval_not_found",
             Self::ControlApi(_) | Self::ApprovalStillWaits | Self::Address(_) => {
@@ -1250,15 +1256,31 @@ fn unique_temp_path(path: &Path) -> PathBuf {
 type BeforeFencedCommitHook = Box<dyn FnMut(&str)>;
 
 #[cfg(test)]
+type BeforeTurnCompletionHook = Box<dyn FnOnce(&str)>;
+
+#[cfg(test)]
 type BeforeOrdinarySaveHook = Box<dyn FnMut(&str, u64) -> bool>;
+
+#[cfg(test)]
+type BeforeFinalSaveHook = Box<dyn FnOnce(&str)>;
+
+#[cfg(test)]
+type AfterHistoryCheckpointHook = Box<dyn FnOnce(&str)>;
 
 #[cfg(test)]
 std::thread_local! {
     static TEST_STOP_AFTER_REFUSAL_RETIRE: Cell<bool> = const { Cell::new(false) };
     static TEST_FAIL_NEXT_HISTORY_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_FAIL_NEXT_HISTORY_READ_BUSY: Cell<bool> = const { Cell::new(false) };
+    static TEST_BEFORE_TURN_COMPLETION: std::cell::RefCell<Option<BeforeTurnCompletionHook>> =
+        const { std::cell::RefCell::new(None) };
     static TEST_BEFORE_FENCED_HISTORY_COMMIT: std::cell::RefCell<Option<BeforeFencedCommitHook>> =
         const { std::cell::RefCell::new(None) };
     static TEST_BEFORE_ORDINARY_HISTORY_SAVE: std::cell::RefCell<Option<BeforeOrdinarySaveHook>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_BEFORE_FINAL_HISTORY_SAVE: std::cell::RefCell<Option<BeforeFinalSaveHook>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_AFTER_HISTORY_CHECKPOINT: std::cell::RefCell<Option<AfterHistoryCheckpointHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1276,6 +1298,14 @@ fn run_test_before_fenced_history_commit(session: &str) {
 }
 
 #[cfg(test)]
+fn run_test_before_turn_completion(key: &str) {
+    let hook = TEST_BEFORE_TURN_COMPLETION.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook(key);
+    }
+}
+
+#[cfg(test)]
 fn run_test_before_ordinary_history_save(session: &str, expected_generation: u64) {
     let hook = TEST_BEFORE_ORDINARY_HISTORY_SAVE.with(|cell| cell.borrow_mut().take());
     if let Some(mut cb) = hook {
@@ -1285,6 +1315,22 @@ fn run_test_before_ordinary_history_save(session: &str, expected_generation: u64
                 *cell.borrow_mut() = Some(cb);
             });
         }
+    }
+}
+
+#[cfg(test)]
+fn run_test_before_final_history_save(session: &str) {
+    let hook = TEST_BEFORE_FINAL_HISTORY_SAVE.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook(session);
+    }
+}
+
+#[cfg(test)]
+fn run_test_after_history_checkpoint(session: &str) {
+    let hook = TEST_AFTER_HISTORY_CHECKPOINT.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook(session);
     }
 }
 
@@ -1544,6 +1590,46 @@ pub(crate) struct LoadedHistory {
     pub(crate) generation: u64,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HistoryLoadError {
+    #[error("history store is busy: {0}")]
+    Busy(ArcError),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<ArcError> for HistoryLoadError {
+    fn from(error: ArcError) -> Self {
+        if error.is_busy() {
+            Self::Busy(error)
+        } else {
+            Self::Other(error.to_string())
+        }
+    }
+}
+
+impl From<String> for HistoryLoadError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<HistoryLoadError> for String {
+    fn from(error: HistoryLoadError) -> Self {
+        error.to_string()
+    }
+}
+
+fn history_load_error(path: PathBuf, error: HistoryLoadError) -> DaemonError {
+    match error {
+        HistoryLoadError::Busy(error) => DaemonError::HistoryBusy {
+            path,
+            detail: error.to_string(),
+        },
+        HistoryLoadError::Other(detail) => DaemonError::History { path, detail },
+    }
+}
+
 /// Loads authoritative session history from SQLite (`runtime_blobs`) FIRST, together with its
 /// monotonic SQLite generation (`0` when no SQLite row exists yet).
 ///
@@ -1559,7 +1645,7 @@ pub(crate) fn load_session_history_authoritative(
     arc: &ArcStore,
     session: &str,
     bundle_root: &Path,
-) -> std::result::Result<LoadedHistory, String> {
+) -> std::result::Result<LoadedHistory, HistoryLoadError> {
     session_history(arc, session, bundle_root, HistoryAccess::Reconcile)
 }
 
@@ -1574,7 +1660,7 @@ fn session_history(
     session: &str,
     bundle_root: &Path,
     access: HistoryAccess<'_>,
-) -> std::result::Result<LoadedHistory, String> {
+) -> std::result::Result<LoadedHistory, HistoryLoadError> {
     let load = |id: &str| match access {
         HistoryAccess::Inspect(path) if id == session => load_own_history(arc, id, path, access),
         _ => load_own_history(arc, id, &session_history_path(bundle_root, id), access),
@@ -1610,12 +1696,12 @@ fn load_own_history(
     session: &str,
     path: &Path,
     access: HistoryAccess<'_>,
-) -> std::result::Result<LoadedHistory, String> {
+) -> std::result::Result<LoadedHistory, HistoryLoadError> {
     const MAX_RECONCILE_ATTEMPTS: usize = 8;
     for _ in 0..MAX_RECONCILE_ATTEMPTS {
         let Some(stored) = arc
             .session_history_blob_with_generation(session)
-            .map_err(|e| e.to_string())?
+            .map_err(HistoryLoadError::from)?
         else {
             let messages = read_session_history(path)?;
             return Ok(LoadedHistory {
@@ -1657,7 +1743,8 @@ fn load_own_history(
                      session history for `{session}`; manual reconciliation required",
                     sqlite_msgs.len(),
                     disk_msgs.len()
-                ));
+                )
+                .into());
             }
         };
         if matches!(access, HistoryAccess::Inspect(_)) {
@@ -1680,7 +1767,8 @@ fn load_own_history(
     }
     Err(format!(
         "failed to reconcile legacy session history for `{session}` after concurrent updates"
-    ))
+    )
+    .into())
 }
 
 fn best_effort_write_session_history_mirror(
@@ -1721,16 +1809,20 @@ pub(crate) fn persist_session_history_cas(
     expected_generation: u64,
     sink: &dyn TelemetrySink,
     clock: &dyn Clock,
-) -> std::result::Result<u64, String> {
+) -> std::result::Result<u64, SessionHistoryWriteError> {
     let compacted = prepare_media_compacted_history(bundle_root, history, session, sink, clock);
-    let text = serde_json::to_string(compacted.as_ref()).map_err(|e| e.to_string())?;
+    let text = serde_json::to_string(compacted.as_ref())
+        .map_err(|e| SessionHistoryWriteError::Other(e.to_string()))?;
     #[cfg(test)]
     if take_test_fail_next_history_write() {
-        return Err("simulated session history write failure".to_string());
+        return Err(SessionHistoryWriteError::Other(
+            "simulated session history write failure".to_string(),
+        ));
     }
     #[cfg(test)]
     run_test_before_ordinary_history_save(session, expected_generation);
-    let Some(new_gen) = arc.put_session_history_blob_cas(session, &text, expected_generation)?
+    let Some(new_gen) =
+        arc.put_session_history_blob_cas_detailed(session, &text, expected_generation)?
     else {
         sink.emit(
             TelemetryEvent::new(
@@ -1742,10 +1834,10 @@ pub(crate) fn persist_session_history_cas(
             .attr("session_id", session)
             .attr("expected_generation", expected_generation),
         );
-        return Err(format!(
+        return Err(SessionHistoryWriteError::Other(format!(
             "stale session history generation {expected_generation} for `{session}`; \
              another writer advanced history concurrently"
-        ));
+        )));
     };
     best_effort_write_session_history_mirror(path, &text, session, sink, clock);
     record_session_id_logged(bundle_root, session, sink, clock);
@@ -5601,11 +5693,18 @@ impl Daemon {
 
     fn load_history_with_generation(&self, session: &str) -> Result<LoadedHistory> {
         let path = self.history_path(session);
+        #[cfg(test)]
+        if TEST_FAIL_NEXT_HISTORY_READ_BUSY.with(|cell| cell.replace(false)) {
+            return Err(DaemonError::HistoryBusy {
+                path,
+                detail: "database is locked".into(),
+            });
+        }
         if self.state.get().is_some() || ouro_arc::bundle_db_path(self.bundle().root()).exists() {
             let shared = self.ensure_state()?;
             let mut loaded =
                 load_session_history_authoritative(&shared.arc, session, self.bundle().root())
-                    .map_err(|detail| DaemonError::History { path, detail })?;
+                    .map_err(|error| history_load_error(path, error))?;
             resume::hide_refused(&shared.arc, &mut loaded.messages)?;
             return Ok(loaded);
         }
@@ -5639,7 +5738,13 @@ impl Daemon {
             self.sink.as_ref(),
             self.clock.as_ref(),
         )
-        .map_err(|detail| DaemonError::History { path, detail })
+        .map_err(|error| match error {
+            SessionHistoryWriteError::Busy(error) => DaemonError::HistorySaveBusy {
+                path,
+                detail: error.to_string(),
+            },
+            SessionHistoryWriteError::Other(detail) => DaemonError::History { path, detail },
+        })
     }
 
     fn save_history_fenced(
@@ -5745,6 +5850,19 @@ impl Daemon {
                 false
             }
         }
+    }
+
+    fn final_save_failed(&self, session: &str, error: &DaemonError) {
+        self.sink.emit(
+            TelemetryEvent::new(
+                "daemon",
+                "history_final_save_failed",
+                Level::Warn,
+                self.clock.now_ms(),
+            )
+            .attr("session_id", session)
+            .attr("error", error.to_string()),
+        );
     }
 
     /// What turn `key` on `session` delivered, read from the saved history.
@@ -6967,7 +7085,29 @@ impl Daemon {
             }
             Ok(r) if r.status == "refused" => Ok(r),
             Ok(r) => {
-                arc.complete_turn(&key)?;
+                #[cfg(test)]
+                run_test_before_turn_completion(&key);
+                match arc.complete_turn(&key) {
+                    Ok(()) => {}
+                    Err(error) if heart::scheduler::is_occurrence(&key) && error.is_busy() => {
+                        if let Err(retry) = arc.complete_turn(&key) {
+                            if !retry.is_busy() {
+                                return Err(retry.into());
+                            }
+                            self.sink.emit(
+                                TelemetryEvent::new(
+                                    "daemon",
+                                    "turn_completion_busy",
+                                    Level::Warn,
+                                    self.clock.now_ms(),
+                                )
+                                .attr("inbound_key", key.as_str())
+                                .attr("error", retry.to_string()),
+                            );
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
                 // The journal also closes cancelled and timed-out attempts. Only an
                 // actual answer (including rest) settles a fleet warning for other copies.
                 if req.session == "mcp:local:doctor"
@@ -6990,6 +7130,17 @@ impl Daemon {
                 Ok(r)
             }
             Err(e) => {
+                if matches!(&e, DaemonError::HistoryBusy { .. })
+                    && heart::scheduler::is_occurrence(&key)
+                {
+                    if let Err(busy) = arc.defer_waiting_turn(&key, attempt) {
+                        if !busy.is_busy() {
+                            return Err(busy.into());
+                        }
+                        arc.defer_waiting_turn(&key, attempt)?;
+                    }
+                    return Err(e);
+                }
                 // The scheduler tries again as another occurrence, never under this key.
                 let once = heart::scheduler::is_occurrence(&key);
                 let attempts = if once { 0 } else { MAX_TURN_ATTEMPTS };
@@ -7306,7 +7457,17 @@ impl Daemon {
                     let tools = receipts::ran(resume::own(&history, key));
                     self.steering.note_ran(&req.session, cancel, tools);
                 }
-                self.save_history_cas(&req.session, &history, loaded.generation)?;
+                // The answer is in the saved history already.
+                match self.save_history_cas(&req.session, &history, loaded.generation) {
+                    Err(error @ DaemonError::HistorySaveBusy { .. })
+                        if heart::scheduler::is_occurrence(key) =>
+                    {
+                        self.final_save_failed(&req.session, &error);
+                    }
+                    saved => {
+                        saved?;
+                    }
+                }
                 preparation.discard();
                 let mut done = report(key, "completed", &text);
                 done.delivered = resume::delivered(&history, key);
@@ -7667,6 +7828,7 @@ impl Daemon {
             self.steering.note_ran(&req.session, &cancel, tools);
         };
         note_ran(&history);
+        let checkpointed = RefCell::new(None);
         let before = kept.len() + trim.messages_dropped;
         let on_disk = Cell::new(chat_history::OnDisk {
             dropped: 0,
@@ -7679,6 +7841,7 @@ impl Daemon {
             let mut saved = stored(looped.saved(history), dropped);
             looped.keep_untold(history, &mut saved, key);
             if self.checkpoint_history(&req.session, &saved, &history_gen) {
+                *checkpointed.borrow_mut() = Some(saved);
                 on_disk.set(chat_history::OnDisk {
                     dropped,
                     end: before + history.len(),
@@ -7688,6 +7851,8 @@ impl Daemon {
                     // At each step, so a turn that dies leaves the latest measure.
                     self.save_measure(&req.session, looped.measure());
                 }
+                #[cfg(test)]
+                run_test_after_history_checkpoint(&req.session);
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
                 if since.iter().any(|m| m.role == Role::Assistant)
@@ -7783,13 +7948,28 @@ impl Daemon {
         let dropped = trim.messages_dropped + looped.dropped();
         let mut saved = stored(looped.saved(&history), dropped);
         looped.keep_untold(&history, &mut saved, key);
-        let new_gen = self
-            .save_history_cas(&req.session, &saved, history_gen.get())
-            .inspect_err(|_| {
+        #[cfg(test)]
+        run_test_before_final_history_save(&req.session);
+        match self.save_history_cas(&req.session, &saved, history_gen.get()) {
+            Ok(new_gen) => history_gen.set(new_gen),
+            Err(error)
+                if heart::scheduler::is_occurrence(key)
+                    && matches!(outcome, TurnOutcome::Completed { .. })
+                    && (rest.decision(&hooks).is_some()
+                        || checkpointed.borrow().as_ref() == Some(&saved)
+                            && !matches!(&error, DaemonError::History { detail, .. }
+                                if detail.starts_with("stale session history generation "))) =>
+            {
                 let turn = history.get(own - trim.messages_dropped..);
                 self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
-            })?;
-        history_gen.set(new_gen);
+                self.final_save_failed(&req.session, &error);
+            }
+            Err(error) => {
+                let turn = history.get(own - trim.messages_dropped..);
+                self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
+                return Err(error);
+            }
+        }
         self.view(req, &shared.arc, &req.session)
             .for_board(req)
             .saved(self.clock.now_ms());
