@@ -74,6 +74,18 @@ fn check_source(engine: &Path, head: &str) -> Result<(), String> {
 }
 
 fn tests() -> Result<(), String> {
+    println!("PROOF focused minder suite");
+    command(
+        "cargo",
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "ouro-cli",
+            "--lib",
+            "minder::tests",
+        ],
+    )?;
     for pass in 1..=3 {
         println!("PROOF full library pass {pass}/3");
         command(
