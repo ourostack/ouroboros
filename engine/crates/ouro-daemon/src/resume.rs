@@ -396,7 +396,11 @@ pub(crate) fn find(
                 }
             });
         }
-        history.insert(at + 1, Message::user(results));
+        let mut answer = Message::user(results);
+        // A trim may have left the call out since. Requests start after the last such message, so
+        // an unmarked answer would go out without its call.
+        answer.left_out = history[at].left_out;
+        history.insert(at + 1, answer);
         added = Some(at + 1);
         end += 1;
     }
@@ -505,6 +509,26 @@ mod tests {
         let texts: Vec<_> = history.iter().map(Message::text).collect();
         assert_eq!(texts, ["one", "two", "sent", "now"]);
         assert_eq!(left_out(&history), 2);
+    }
+
+    #[test]
+    fn an_answer_to_a_cut_off_call_stays_with_the_call_a_trim_left_out() {
+        let (_dir, store) = store();
+        for trimmed in [true, false] {
+            let mut history = vec![
+                opening("book it", "k"),
+                call("call_0", "bash", json!({"command": "book"})),
+                opening("anything new?", "later"),
+            ];
+            for message in &mut history[..2] {
+                message.left_out = trimmed;
+            }
+            let Found::Steps { added, .. } = found(&store, &mut history) else {
+                panic!("the turn goes on from its steps");
+            };
+            assert_eq!(added, Some(2));
+            assert_eq!(left_out(&history), if trimmed { 3 } else { 0 });
+        }
     }
 
     #[test]
