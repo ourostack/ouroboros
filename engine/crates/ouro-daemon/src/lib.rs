@@ -225,7 +225,8 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
         thread: to.in_reply_to.clone(),
-        streams: chat.is_some_and(|(_, streams, _)| *streams),
+        // The Copilot app shows text live too, though nobody is timed there.
+        streams: req.beside.is_none() && chat.map_or(to.sense == "ahp", |(_, streams, _)| *streams),
         wrote: false,
     })
 }
@@ -3430,6 +3431,10 @@ impl Daemon {
                 self.bundle().agent.name
             )
         };
+        let shared = providers::backups_on_the_same_sign_in(&self.bundle().agent);
+        let message = shared
+            .iter()
+            .fold(message, |m, s| format!("{m} {}.", s.says()));
         let mut status = json!({
             "status": status_label,
             "message": message,
@@ -3466,6 +3471,9 @@ impl Daemon {
                 &self.redactor,
             ),
         });
+        if !shared.is_empty() {
+            status["backups_share_sign_in"] = json!(shared);
+        }
         if let Some(copies) = self.copies() {
             status["waiting_for_home"] = json!(copies.waiting()?);
         }
@@ -6267,6 +6275,14 @@ impl Daemon {
             cfg.waiting = waiting(req, self.asked_at(req));
         }
         cfg.rest_enabled = true;
+        cfg.on_backup = Some(ouro_core::BackupTeller(Arc::new(
+            heart::backup_model::Notice::new(
+                self.bundle().root(),
+                req.trust == Trust::Family && req.friend_id.is_some() && req.group.is_none(),
+                self.clock.clone(),
+                self.sink.clone(),
+            ),
+        )));
         cfg.chat = req.reply_to.as_ref().map(|to| json!({
             "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
         })).or_else(|| {
@@ -9954,6 +9970,10 @@ mod waiting_tests {
         );
         assert!(w.streams);
         assert!(!waiting(&dm("imessage"), 0).unwrap().streams);
+        assert!(waiting(&dm("ahp"), 0).unwrap().streams);
+        let mut beside = dm("teams");
+        beside.beside = Some(true);
+        assert!(!waiting(&beside, 0).unwrap().streams);
         assert!(waiting(&dm("voice"), 0).is_some());
         assert_eq!(w.thread, None);
         let mut threaded = dm("imessage");
