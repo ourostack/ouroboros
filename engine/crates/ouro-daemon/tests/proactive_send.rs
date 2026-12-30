@@ -3382,6 +3382,21 @@ fn an_approved_call_runs_in_its_job_while_the_chat_answers() {
     assert!(!world.job_said("dinner").contains("denied"));
 }
 
+/// A job to book dinner, which a friend's ask `asked` passed on by the peer made in `session`.
+fn dinner_for(asked: &Option<AskedBy>, session: &str, due: u64) -> ouro_arc::ScheduledTask {
+    serde_json::from_value(json!({
+        "id": "dinner", "title": "Book dinner", "prompt": "Book the table.",
+        "schedule": ouro_arc::format_iso8601_utc(due), "next_run_ms": due,
+        "enabled": true, "one_shot": true, "status": "active", "trust": "friend",
+        "created_by_session": session, "created_at_ms": due,
+        "made_for": {
+            "asked": asked, "agent": PEER, "whose": json!(["friend", "b2"]).to_string(),
+            "chat": session, "reply": {"sense": "a2a", "conversation_id": PEER},
+        },
+    }))
+    .unwrap()
+}
+
 /// What went wrong: a job's question went to the agent that had asked for Kit as if it were for that
 /// agent itself, and Zoe's turn in the same chat was told of it.
 #[test]
@@ -3391,18 +3406,9 @@ fn a_jobs_question_is_for_whoever_the_job_is() {
     let session = format!("a2a:{PEER}");
     let store = a.world.daemon.arc_store().unwrap();
     let due = ouro_core::Clock::now_ms(&ouro_core::SystemClock) - 1_000;
-    let task: ouro_arc::ScheduledTask = serde_json::from_value(json!({
-        "id": "dinner", "title": "Book dinner", "prompt": "Book the table.",
-        "schedule": ouro_arc::format_iso8601_utc(due), "next_run_ms": due,
-        "enabled": true, "one_shot": true, "status": "active", "trust": "friend",
-        "created_by_session": session, "created_at_ms": due,
-        "made_for": {
-            "asked": kit, "agent": PEER, "whose": json!(["friend", "b2"]).to_string(),
-            "chat": session, "reply": {"sense": "a2a", "conversation_id": PEER},
-        },
-    }))
-    .unwrap();
-    store.create_scheduled_task(&task).unwrap();
+    store
+        .create_scheduled_task(&dinner_for(&kit, &session, due))
+        .unwrap();
     let scheduler = ouro_daemon::BackgroundScheduler::new(
         Arc::clone(&a.world.daemon),
         Arc::new(Booker(Arc::default())),
@@ -3419,15 +3425,90 @@ fn a_jobs_question_is_for_whoever_the_job_is() {
     for his in ["Book dinner", "Run `book`"] {
         assert!(!shown.contains(his), "{shown}");
     }
+    // Nor is one whose agent calls her family, when that agent is only a friend here.
+    let nora = Some(AskedBy {
+        name: Some("Nora".into()),
+        trust: Some("family".into()),
+        who: Some("d4".into()),
+        ..AskedBy::default()
+    });
+    let peer = a.world.root.join("friends/friend-biscuit.json");
+    let family = std::fs::read_to_string(&peer).unwrap();
+    let friend = family.replace("\"family\"", "\"friend\"");
+    assert_ne!(friend, family);
+    std::fs::write(&peer, friend).unwrap();
+    let shown = a.evidence("approve #101", PEER, &nora);
+    assert!(shown.contains("no request with that number"), "{shown}");
+    std::fs::write(&peer, family).unwrap();
     assert_eq!(a.world.waiting(), 1);
-    // He is told that it still waits, and the owner's yes counts.
-    let shown = a.evidence("approve #101", PEER, &kit);
-    assert!(shown.contains("which still waits"), "{shown}");
+    // The owner's sees it, and Kit's own answer counts.
+    let shown = a.evidence("approve 150", PEER, &ari);
+    assert!(shown.contains("101 (Run `book`)"), "{shown}");
     assert_eq!(a.world.waiting(), 1);
-    let shown = a.evidence("approve 101", PEER, &ari);
+    let shown = a.evidence("approve 101", PEER, &kit);
     assert!(shown.contains("[This approved request 101"), "{shown}");
     scheduler.tick();
     assert_eq!(a.world.waiting(), 0);
+}
+
+/// Looks something up, then books a table, and keeps the ids of the calls whose results it is
+/// shown once it hears that the call didn't run.
+#[derive(Default)]
+struct LooksFirst(Mutex<Vec<String>>);
+
+impl ModelExecutor for LooksFirst {
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
+        let blocks = request.messages.iter().flat_map(|m| &m.content);
+        let results: Vec<_> = blocks
+            .filter_map(|b| match b {
+                Block::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let last = request.messages.last().unwrap().text();
+        let next = if last.contains("didn't run") {
+            *self.0.lock().unwrap() = results;
+            Block::text("I found three places, and booked none.")
+        } else if results.is_empty() {
+            Block::tool_use("look-1", "list_scheduled_tasks", json!({}))
+        } else {
+            Block::tool_use("book-1", "book", json!({"for": "two"}))
+        };
+        let stop = match next {
+            Block::ToolUse { .. } => StopReason::ToolUse,
+            _ => StopReason::EndTurn,
+        };
+        let events = [ModelEvent::Block(next), ModelEvent::Stop(stop)];
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// What went wrong: the turn that went on without an answer didn't say whose job it was, so what
+/// the job had looked up was left out of it as somebody else's.
+#[test]
+fn a_job_for_somebody_goes_on_knowing_what_it_did() {
+    let (world, clock) = World::at_send_time();
+    let [_, kit, _] = upstream();
+    let session = format!("a2a:{PEER}");
+    let store = world.daemon.arc_store().unwrap();
+    let due = ouro_core::Clock::now_ms(clock.as_ref()) - 1_000;
+    store
+        .create_scheduled_task(&dinner_for(&kit, &session, due))
+        .unwrap();
+    let model = Arc::new(LooksFirst::default());
+    let scheduler = ouro_daemon::BackgroundScheduler::new(
+        Arc::clone(&world.daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        ouro_daemon::SchedulerConfig::default(),
+    );
+    scheduler.tick();
+    assert_eq!(world.waiting(), 1);
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    let kept = model.0.lock().unwrap();
+    assert!(kept.iter().any(|id| id == "look-1"), "{kept:?}");
 }
 
 #[test]

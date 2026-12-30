@@ -5445,6 +5445,14 @@ fn a_watch_whose_machine_is_gone_ends_at_its_expiry_and_can_be_cancelled() {
     }
     assert_eq!(listed(&copied, &short).2, json!(true));
 
+    // A guest's turn can't tell whose watch it is, and nor can this machine.
+    let by_a_guest =
+        told.copies
+            .cancel_unknown(&noted, "a2a:peer", Trust::Friend, &CancelToken::new());
+    let why = by_a_guest.unwrap_err();
+    assert!(why.contains("can't be reached now"), "{why}");
+    assert!(told.store.list("watch_cancels").unwrap().is_empty());
+
     for (by, id) in [(&copied, &long), (&told, &noted)] {
         let done = tool_on(by, "cancel_scheduled_task", json!({"id": id})).unwrap();
         assert_eq!(done["cancelled"], true);
