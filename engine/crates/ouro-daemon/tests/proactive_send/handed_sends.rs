@@ -519,12 +519,16 @@ fn a_note(daemon: &Arc<Daemon>) {
     assert_eq!(kept, SessionRecord::Recorded);
 }
 
+/// Output leaves before messages do. This call, without a path, answers with too little to leave,
+/// so a trim here has to cut messages.
+const LOOK: &str = "read_file";
+
 fn after_live_send(model: ScriptedModel) -> World {
     after_live_send_in(World::at_send_time().0, model)
 }
 
 fn after_live_send_in(world: World, model: ScriptedModel) -> World {
-    let ask = format!(r#"/tool sense_status {{"note":"{HOLD} PRIVATE"}}"#);
+    let ask = format!(r#"/tool {LOOK} {{"note":"{HOLD} PRIVATE"}}"#);
     assert!(world.deliver_from(FAMILY_PHONE, "bridge", &ask));
     world.model.wait_until_held();
     assert!(send(&world.daemon));
@@ -761,7 +765,7 @@ fn check_cut_turn(cut: usize, tokens: u64, overflow: bool) {
         ScriptedModel::new(Box::new(|_, step| match step {
             0 => Ok(vec![
                 ModelEvent::TextDelta("PRIVATE so far".into()),
-                ModelEvent::Block(ContentBlock::tool_use("look", "sense_status", json!({}))),
+                ModelEvent::Block(ContentBlock::tool_use("look", LOOK, json!({}))),
                 ModelEvent::Stop(StopReason::ToolUse),
             ]),
             _ => Err(ModelError::Unavailable("down".into())),
@@ -1206,7 +1210,7 @@ fn a_turn_an_approval_paused_goes_on_after_other_turns_trimmed_the_chat() {
 
 fn look_step(tokens: u64) -> Vec<ModelEvent> {
     vec![
-        ModelEvent::Block(ContentBlock::tool_use("look", "sense_status", json!({}))),
+        ModelEvent::Block(ContentBlock::tool_use("look", LOOK, json!({}))),
         ModelEvent::Usage(Usage {
             input_tokens: tokens,
             ..Usage::default()
@@ -1376,7 +1380,7 @@ fn check_trimmed_retry(phone: &str, cut: usize, tokens: u64, overflow: bool) {
             let to = json!({"sense": "imessage", "conversation_id": "harbour", "text": NEWS});
             ContentBlock::tool_use("tell", "send_message", to)
         } else {
-            ContentBlock::tool_use("tell", "sense_status", json!({}))
+            ContentBlock::tool_use("tell", LOOK, json!({}))
         }
     };
     let first = tell();
@@ -1389,7 +1393,7 @@ fn check_trimmed_retry(phone: &str, cut: usize, tokens: u64, overflow: bool) {
     *world.model.after_hold.lock().unwrap() =
         Some(ScriptedModel::new(Box::new(move |_, n| match n {
             0 => step(first.clone()),
-            1 => step(ContentBlock::tool_use("look", "sense_status", json!({}))),
+            1 => step(ContentBlock::tool_use("look", LOOK, json!({}))),
             _ => Err(ModelError::Unavailable("down".into())),
         })));
     let staging = world.dir.path().join("companion.ouro/state/senses/staging");
