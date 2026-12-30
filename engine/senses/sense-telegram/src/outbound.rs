@@ -788,6 +788,18 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_topic_never_posts_to_the_main_chat() {
+        let api = MockApi::start();
+        let (h, _) = handler(&api);
+        for topic in ["not-a-topic", "42 ", "0", "-1", "0042"] {
+            let mut message = params(OutboundKind::Message, topic, "", "For this topic only");
+            message.thread_id = Some(topic.into());
+            assert_eq!(h.outbound(message).unwrap_err().code, code::TERMINAL);
+        }
+        assert_eq!(api.count("sendMessage"), 0);
+    }
+
+    #[test]
     fn a_message_stays_in_its_topic_and_quotes_only_the_message_the_agent_names_once() {
         let api = MockApi::start();
         let (h, _) = handler(&api);

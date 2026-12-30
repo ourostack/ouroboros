@@ -211,6 +211,28 @@ fn a_finished_strand_wakes_the_chat_that_asked() {
 }
 
 #[test]
+fn a_finished_job_answers_its_thread_once_and_completes_the_wake() {
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    let mut input = comparison();
+    input["answer_to"] = ReplyTo {
+        sense: "teams".into(),
+        conversation_id: "conv-nora#fares".into(),
+        message_id: None,
+        in_reply_to: None,
+    }
+    .arguments();
+    let id = w.hand_off(&input).remove(0);
+    w.settle();
+    assert_eq!(w.status(&format!("wake-{id}-1")), "completed");
+    w.clock.advance(10 * MINUTE);
+    w.settle();
+    let sent = w.teams.as_ref().unwrap().sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].conversation_id, "conv-nora");
+    assert_eq!(sent[0].thread_id.as_deref(), Some("fares"));
+}
+
+#[test]
 fn a_less_trusted_turn_neither_reads_nor_cancels_the_wake() {
     let w = world(model(|_, _| Ok(say("Tram A."))));
     let id = w.hand_off(&comparison()).remove(0);
