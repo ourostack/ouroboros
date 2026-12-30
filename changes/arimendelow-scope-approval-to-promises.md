@@ -11,3 +11,5 @@ Open, sourced discussions now lead with answering the question rather than start
 Models see the quiet choice as `leave_without_reply`, not an ambiguous finish action. The existing `rest` action, policies, hooks, approval checkpoints and quiet behavior keep their names and semantics; a conflicting custom tool produces an explicit naming error instead of ambiguous dispatch. Saved-ask and synthetic phone evidence retain the actual offered name, requested calls and independently observed delivery or phone effects.
 
 The shared discussion card names its result positively: a reply answering the question or explaining the proposal, not execution without a go. It does not assert that another reply is owed on an already-answered discussion or reopen earlier work. Existing state, evidence privacy and approval boundaries are unchanged.
+
+Synthetic phone comparisons now preserve an interrupted attempt's observed calls and phone effects before propagating its error or retrying. Model, turn and record errors remain distinct, and a timed-out snapshot is explicitly unconfirmed rather than treated as a completed call. Phone behavior and retry rules are unchanged.
