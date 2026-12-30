@@ -338,13 +338,22 @@ impl JobManager {
     /// Kills the whole process tree and records `killed`; a finished job is left as it ended. A
     /// process that can't be looked at may be another by now, so it isn't touched.
     pub fn kill(&self, id: &str) -> Result<JobRecord, JobError> {
+        self.kill_if_running(id).map(|(job, _)| job)
+    }
+
+    /// The record and whether this caller changed a running job to killed.
+    pub fn kill_if_running(&self, id: &str) -> Result<(JobRecord, bool), JobError> {
         self.kill_with(id, inspect_process)
     }
 
-    fn kill_with(&self, id: &str, inspect: impl Fn(u32) -> Look) -> Result<JobRecord, JobError> {
+    fn kill_with(
+        &self,
+        id: &str,
+        inspect: impl Fn(u32) -> Look,
+    ) -> Result<(JobRecord, bool), JobError> {
         let job = self.recorded(id)?;
         if job.status != JobStatus::Running {
-            return Ok(job);
+            return Ok((job, false));
         }
         if let Some(machine) = job.machine_id.as_deref()
             && self.store.elsewhere()(Some(machine))
@@ -360,14 +369,19 @@ impl JobManager {
         }
         let job = self.status_with(id, |_| Ok(seen.clone()))?;
         if job.status != JobStatus::Running {
-            return Ok(job);
+            return Ok((job, false));
         }
         // Record first so the monitor thread cannot relabel the death as an ordinary exit.
-        let _ = self
+        match self
             .store
-            .set_job_status(id, job.generation, JobStatus::Killed, None);
+            .set_job_status(id, job.generation, JobStatus::Killed, None)
+        {
+            Ok(_) => {}
+            Err(ouro_arc::ArcError::Conflict { .. }) => return Ok((self.status(id)?, false)),
+            Err(error) => return Err(error.into()),
+        }
         kill_tree(job.pid, container_of(&job).as_ref());
-        self.status(id)
+        Ok((self.status(id)?, true))
     }
 
     /// The last `max_bytes` of the job's log without loading the full file into memory.
@@ -545,7 +559,7 @@ mod tests {
         // A kill that lands as the job ends leaves that thread the time to say how it ended.
         register("job-ending");
         waited().get_or_insert_default().insert("job-ending".into());
-        let ended = std::thread::scope(|threads| {
+        let (ended, killed) = std::thread::scope(|threads| {
             threads.spawn(|| {
                 std::thread::sleep(Duration::from_millis(50));
                 store
@@ -555,6 +569,7 @@ mod tests {
             });
             jobs.kill_with("job-ending", |_| Ok(None)).unwrap()
         });
+        assert!(!killed, "the command finished before it could be stopped");
         assert_eq!(
             (ended.status, ended.exit_code),
             (JobStatus::Exited, Some(3))
@@ -571,7 +586,9 @@ mod tests {
             // Its pid is nobody's now, or another's, so a kill touches nothing.
             let id = format!("{id}-kill");
             register(&id);
-            assert_eq!(jobs.kill_with(&id, look).unwrap().status, JobStatus::Dead);
+            let (job, killed) = jobs.kill_with(&id, look).unwrap();
+            assert_eq!(job.status, JobStatus::Dead);
+            assert!(!killed);
         }
     }
 }

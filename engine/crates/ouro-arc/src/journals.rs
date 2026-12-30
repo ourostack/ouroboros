@@ -12,7 +12,8 @@ use crate::error::{ArcError, Result};
 use crate::machine::remembered;
 use crate::owed::{joined_flag, waited_flag};
 use crate::store::{ArcStore, Tx};
-use crate::util::{day_from_ms, from_i64, to_i64};
+use crate::util::{day_from_ms, from_i64, sha256_hex, to_i64};
+use ouro_core::ModelCall;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -89,12 +90,15 @@ pub type ForwardedReminder = (String, String, Option<u64>);
 #[derive(Default)]
 pub struct ReminderHandoffs {
     pub outcome: Option<ReminderRelay>,
+    /// One confirmed send is an action even if a different line never arrived.
+    pub any_delivered: bool,
     pub forwarded: Vec<ForwardedReminder>,
 }
 
 impl ReminderHandoffs {
     fn include(&mut self, next: ReminderRelay) {
         use ReminderRelay::*;
+        self.any_delivered |= next == Delivered;
         self.outcome = Some(match (self.outcome, next) {
             (Some(Waiting), _) | (_, Waiting) => Waiting,
             (Some(Unconfirmed), _) | (_, Unconfirmed) => Unconfirmed,
@@ -497,7 +501,148 @@ fn not_allowed(key: &str, rec: &SideEffectRecord, wanted: &str) -> ArcError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelWake {
+    pub habit_id: String,
+    pub wake_number: u32,
+    pub wake_ms: u64,
+}
+
+impl Tx<'_> {
+    pub(crate) fn note_model_call_outcome(&self, turn_id: &str, acted: bool) -> Result<()> {
+        if acted {
+            self.conn().execute(
+                "INSERT OR IGNORE INTO model_turn_actions VALUES (?1)",
+                [turn_id],
+            )?;
+        }
+        self.conn().execute(
+            "UPDATE model_calls SET outcome = ?2 WHERE turn_id = ?1 AND outcome IS NOT 'acted'",
+            params![turn_id, if acted { "acted" } else { "rested" }],
+        )?;
+        Ok(())
+    }
+}
+
 impl ArcStore {
+    /// One provider attempt, saved before any tools or checkpoints can interrupt the turn.
+    /// A repeated provider response can fill in a partial reading, never add to its totals.
+    pub fn record_model_call(
+        &self,
+        turn_id: &str,
+        session: &str,
+        requested_model: &str,
+        call: &ModelCall,
+        ended_ms: Option<u64>,
+        wakes: &[ModelWake],
+    ) -> Result<()> {
+        let habit_id = session
+            .strip_prefix("scheduled:")
+            .or_else(|| session.strip_prefix("habit:"))
+            .map(|id| id.split_once("/sub-").map_or(id, |(parent, _)| parent));
+        let response_key = call
+            .response_id
+            .as_ref()
+            .map(|id| {
+                serde_json::to_vec(&(turn_id, &call.account, id)).map(|bytes| sha256_hex(&bytes))
+            })
+            .transpose()?;
+        self.transaction(|tx| {
+            let conn = tx.conn();
+            // The provider id arrives after dispatch. If this is a replay, merge the new
+            // provisional entry into the first call in the same transaction.
+            let prior: Option<String> = conn
+                .query_row(
+                    "SELECT call_id FROM model_calls WHERE response_key = ?1",
+                    [&response_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let call_id = prior.as_ref().unwrap_or(&call.id);
+            if call_id != &call.id {
+                conn.execute(
+                    "DELETE FROM model_calls WHERE call_id = ?1 AND response_key IS NULL",
+                    [&call.id],
+                )?;
+            }
+            // Keep a whole prompt breakdown. A later count can move tokens from uncached
+            // to cached without increasing the number of input tokens.
+            conn.execute(
+                "INSERT INTO model_calls (call_id, turn_id, session, habit_id, requested_model, model,
+                    actual_model, account, input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, started_ms, ended_ms, response_key, outcome)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,
+                    (SELECT 'acted' FROM model_turn_actions WHERE turn_id = ?2))
+                 ON CONFLICT(call_id) DO UPDATE SET
+                    response_key = coalesce(response_key, excluded.response_key),
+                    ended_ms = coalesce(ended_ms, excluded.ended_ms),
+                    actual_model = coalesce(excluded.actual_model, actual_model),
+                    (input_tokens, cached_input_tokens, cache_write_tokens) =
+                        (SELECT excluded.input_tokens, excluded.cached_input_tokens, excluded.cache_write_tokens
+                         WHERE input_tokens IS NULL OR
+                           (excluded.input_tokens + excluded.cached_input_tokens + excluded.cache_write_tokens,
+                            excluded.cached_input_tokens, excluded.cache_write_tokens) >=
+                           (input_tokens + cached_input_tokens + cache_write_tokens, cached_input_tokens, cache_write_tokens)
+                         UNION ALL SELECT input_tokens, cached_input_tokens, cache_write_tokens LIMIT 1),
+                    output_tokens = coalesce(max(output_tokens, excluded.output_tokens), output_tokens, excluded.output_tokens)",
+                params![
+                    call_id, turn_id, session, habit_id, requested_model, call.model, call.actual_model, call.account,
+                    call.usage.map(|u| u.input_tokens), call.usage.map(|u| u.cache_read_tokens),
+                    call.usage.map(|u| u.cache_write_tokens), call.usage.map(|u| u.output_tokens),
+                    call.started_ms, ended_ms, response_key,
+                ],
+            )?;
+            for wake in wakes {
+                conn.execute(
+                    "INSERT INTO model_call_wakes (call_id, habit_id, wake_number, wake_ms)
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+                    params![call_id, wake.habit_id, wake.wake_number, wake.wake_ms],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn turn_wakes(&self, turn_id: &str, session: &str) -> Result<Vec<ModelWake>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT w.habit_id, w.wake_number, w.wake_ms FROM model_call_wakes w \
+             JOIN model_calls c USING(call_id) WHERE c.turn_id = ?1 AND c.session = ?2",
+        )?;
+        let rows = stmt.query_map([turn_id, session], |r| {
+            Ok(ModelWake {
+                habit_id: r.get(0)?,
+                wake_number: r.get(1)?,
+                wake_ms: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// An executed write survives later silence, including after a restart or an approval.
+    pub fn note_model_call_outcome(&self, turn_id: &str, acted: bool) -> Result<()> {
+        self.transaction(|tx| tx.note_model_call_outcome(turn_id, acted))
+    }
+
+    /// A child may finish after its parent. Only settle inline wakes in this session, and
+    /// on recovery only the wake known to precede the recovered delivery.
+    pub fn note_inline_outcome(
+        &self,
+        turn_id: &str,
+        session: &str,
+        acted: bool,
+        wake: Option<&ModelWake>,
+    ) -> Result<()> {
+        self.lock_conn().execute(
+            "UPDATE model_call_wakes SET outcome = ?3
+             WHERE call_id IN (SELECT call_id FROM model_calls WHERE turn_id = ?1 AND session = ?2)
+             AND outcome IS NULL AND (?4 IS NULL OR (habit_id = ?4 AND wake_number = ?5 AND wake_ms = ?6))",
+            params![turn_id, session, if acted { "acted" } else { "rested" },
+                wake.map(|w| &w.habit_id), wake.map(|w| w.wake_number), wake.map(|w| w.wake_ms)],
+        )?;
+        Ok(())
+    }
+
     /// Durably journals an inbound event before acknowledgement. A repeated idempotency key
     /// is a `Duplicate` and must not run a second turn.
     pub fn record_inbound(&self, ev: &InboundEvent<'_>, now_ms: u64) -> Result<InboundOutcome> {

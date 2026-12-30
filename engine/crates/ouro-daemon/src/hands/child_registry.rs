@@ -347,25 +347,26 @@ impl ChildRegistry {
         stopped.collect()
     }
 
-    /// Cancels child `id` of `session` if it is still running here. True when the id names a
-    /// child of that conversation that has finished or that this process can stop.
-    pub(crate) fn cancel(&self, id: &str, session: &str) -> bool {
+    /// `None` for an unknown or unreachable child. Otherwise, whether this call stopped it.
+    pub(crate) fn cancel(&self, id: &str, session: &str) -> Option<bool> {
         {
             let children = self.lock();
             if let Some(child) = children.get(id) {
                 if child.session != session {
-                    return false;
+                    return None;
                 }
-                if child.result.is_none() {
+                let stopped = child.result.is_none() && !child.cancel.is_cancelled();
+                if stopped {
                     child.cancel.cancel();
                 }
-                return true;
+                return Some(stopped);
             }
         }
         matches!(
             self.saved_state(id, session, true),
             SubagentState::Finished(_)
         )
+        .then_some(false)
     }
 
     /// Marks `interrupted` every saved child still `running` whose process is gone: it stopped
@@ -583,7 +584,7 @@ mod tests {
             SubagentState::Running
         );
         assert!(started.elapsed() >= Duration::from_millis(30));
-        assert!(!registry.cancel("sub-elsewhere", "s"));
+        assert_eq!(registry.cancel("sub-elsewhere", "s"), None);
 
         let current = store
             .get_record(SUBAGENT_ARC_KIND, "sub-elsewhere")
@@ -606,7 +607,7 @@ mod tests {
             panic!("the saved result ends the wait");
         };
         assert_eq!(result.summary, "done elsewhere");
-        assert!(registry.cancel("sub-elsewhere", "s"));
+        assert_eq!(registry.cancel("sub-elsewhere", "s"), Some(false));
     }
 
     #[test]
