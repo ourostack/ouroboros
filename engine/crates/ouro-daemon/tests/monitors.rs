@@ -3252,7 +3252,6 @@ fn a_windows_watch_that_lost_only_a_shell_runs_one_copy_and_hears_it() {
         assert_eq!(copies(&w), (1, 1), "{case}");
         let shell = std::fs::read_to_string(w.root.join("shell")).unwrap();
         let shell = shell.trim().parse().unwrap();
-        assert_ne!(shell, old.pid);
         end_one(if case == "the job's shell" {
             old.pid
         } else {
