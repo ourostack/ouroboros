@@ -15,7 +15,8 @@ import { shellCommandLooksUp } from "../repertoire/guardrails";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
-import { createKeepInTouch, isHeldWork, offersMidTurnSpeech, type KeepInTouch } from "./keep-in-touch";
+import { heldCallsNotRun, heldCallsReminder, neverRan, NEVER_RAN_RESULT } from "./held-calls";
+import { createKeepInTouch, offersMidTurnSpeech, type KeepInTouch } from "./keep-in-touch";
 import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type ToolCallImages } from "./tool-images";
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
@@ -1121,16 +1122,6 @@ function answerSaysItFailed(toolName: string, result: string): boolean {
     return false
   }
 }
-
-const NEVER_RAN = "not run:"
-
-/** A held call's answer in history. Nothing was tried, so it neither settles an earlier failed change nor leaves a new one owed. */
-function neverRan(text: string): string {
-  return `${NEVER_RAN} ${text.replace(/^rejected: /, "")}`
-}
-
-/** Results the runtime writes when it stops a call before the tool runs. Saved history holds the unmarked forms too. */
-const NEVER_RAN_RESULT = /^(?:not run:|invalid tool arguments:|rejected: this tool was not advertised for this channel;|blocked: [\s\S]*\. No tool side effects from this assistant message were executed\.)/
 
 function requiredToolResultSucceeded(name: string, content: string, args: Record<string, string>, validate?: (name: string, result: string, args: Record<string, string>) => boolean): boolean {
   if (toolResultIndicatesFailure(content)) return false
@@ -2294,18 +2285,15 @@ async function runCountedTurn(
     if (searchLeftUnused) return FLOW_TOOL_REFUSALS.settleSearchedWithoutReport
     return reportNudge === "search" ? FLOW_TOOL_REFUSALS.answerSaysNoTool : FLOW_TOOL_REFUSALS.settleBlockedWithoutReport
   }
-  // Work held until the agent spoke and not made again since, by what it would do. An agent told "make these calls again" can take
-  // the held call for one that ran and answer "Reverted" with nothing changed (#5267, 2 of 33 tries with a small model).
-  const heldCalls = new Map<string, string>()
-  // A change is made again only with the same arguments: reading a setting isn't putting it back. A lookup may be reworded.
-  const heldCallKey = (call: ToolCallBoundaryCall): string => effectFingerprint(call.name, call.arguments, toolSelection) ?? call.name
-  /** Why an answer goes back while a held call was never made again, or null. Once for each hold: after that the agent has decided. */
-  const heldCallNudge = (): string | null => {
-    if (heldCalls.size === 0 || providerIterations >= stepBudget - 2) return null
-    const calls = [...heldCalls.values()].join("; ")
-    emitNervesEvent({ level: "warn", component: "engine", event: "engine.answer_skips_held_calls", message: "answer came with a held call never made again; sending it back", meta: { held: heldCalls.size } })
-    heldCalls.clear()
-    return FLOW_TOOL_REFUSALS.answerSkipsHeldCalls(calls)
+  // The holds the agent has already been told about. A turn resumed after an approval still holds what its first part left.
+  const heldCallsAsked = new WeakSet<object>()
+  const heldCallsFrom = Math.max(0, messages.findLastIndex((message) => message.role === "user"))
+  /** Why a turn about to end goes back while calls held in it never ran, or null. The last progress report can't go back. */
+  const heldCallNudge = (selection: ToolSelection): string | null => {
+    if (stepReportIteration !== null) return null
+    const owed = heldCallsNotRun(messages.slice(heldCallsFrom), (name, args) => independentRead(name, args, selection))
+    const calls = heldCallsReminder(owed, heldCallsAsked)
+    return calls ? FLOW_TOOL_REFUSALS.heldCallsNotRun(calls) : null
   }
   // The tools this step offered, so a whole-batch rejection can carry the step-budget note too.
   let budgetNoteToolNames: ReadonlySet<string> = new Set()
@@ -3055,7 +3043,7 @@ async function runCountedTurn(
         }
         // A plain-text reply reaches the person just as a settle answer does, so the answer gates hold it too.
         const textAnswer = isPrivateRuntimeChannel ? "" : stripThinkBlocksForViolationCheck(result.content).trim()
-        const textHeldNudge = textAnswer ? heldCallNudge() : null
+        const textHeldNudge = textAnswer ? heldCallNudge(toolSelection) : null
         if (textHeldNudge) {
           streamCallbackBuffer?.discard();
           callbacks.onClearText?.();
@@ -3164,8 +3152,6 @@ async function runCountedTurn(
           if (!refusal) return undefined
           const { name } = call
           const { reason, text } = refusal
-          // This refusal is newer than the hold, and says for itself that the call didn't run.
-          heldCalls.delete(heldCallKey(call))
           if (reason === "dependency_rejected" || reason === "inadmissible") {
             const args = validatedCallArguments.get(call)!
             callbacks.onToolStart(name, args)
@@ -3344,21 +3330,21 @@ async function runCountedTurn(
           // The provider finalizer has already established a top-level string
           // answer before ordinary settle handling reaches this point.
           const deliveredAnswer = answer as string
+          // Before the other gates: they keep the draft they turn down as one that may still go out, and this one may be untrue.
+          const skipsHeldCalls = heldCallNudge(toolSelection)
           // Never spend the last provider iteration on this optional retry: delivering the recap beats delivering nothing.
-          const contentMismatch = sawSettleContentMismatch || providerIterations >= stepBudget - 1 ? null : settleContentMismatchError(msg.content, deliveredAnswer)
+          const contentMismatch = skipsHeldCalls !== null || sawSettleContentMismatch || providerIterations >= stepBudget - 1 ? null : settleContentMismatchError(msg.content, deliveredAnswer)
           if (contentMismatch) {
             sawSettleContentMismatch = true
             emitNervesEvent({ level: "warn", component: "engine", event: "engine.settle_content_mismatch", message: "settle answer differs from the reply text written beside it; asking once for the reply as the answer", meta: { answerLength: deliveredAnswer.length, contentLength: (msg.content as string).length } })
           }
-          // Before the other gates: they keep the draft they turn down as one that may still go out, and this one isn't true.
-          const skipsHeldCalls = contentMismatch ? null : heldCallNudge()
-          const { error: answerGateError, replacement } = skipsHeldCalls ? { error: null, replacement: null } : answerGateVerdict(deliveredAnswer, intent)
+          const { error: answerGateError, replacement } = skipsHeldCalls === null ? answerGateVerdict(deliveredAnswer, intent) : { error: null, replacement: null }
           // A gap with no report ends at a polite no and fails the same way next time (#1660), so a blocked settle with
           // report_failure on offer and unused is asked once, and only while there are iterations left to file it: a reply beats none.
           // A settle straight after a tool search that led to nothing is the same gap, even when it calls the polite no complete.
           const blockedWithoutReport = contentMismatch || skipsHeldCalls ? null : unfiledReportNudge(deliveredAnswer, intent, scopedOrdinaryActiveTools)
-          const retryError = contentMismatch
-            ?? skipsHeldCalls
+          const retryError = skipsHeldCalls
+            ?? contentMismatch
             ?? blockedWithoutReport
             ?? answerGateError
             ?? privateReturnAckLeakError(deliveredAnswer, privateReturnHeldTokens)
@@ -3481,6 +3467,12 @@ async function runCountedTurn(
           let reason: string | undefined;
           if (typeof observeArgs?.reason === "string") reason = observeArgs.reason;
           callbacks.onToolStart("observe", observeArgs);
+          const observeHeldNudge = heldCallNudge(toolSelection)
+          if (observeHeldNudge) {
+            callbacks.onToolEnd("observe", summarizeArgs("observe", observeArgs, toolSelection), false);
+            rejectToolBatch(msg, [observeHeldNudge]);
+            continue;
+          }
           emitNervesEvent({
             component: "engine",
             event: "engine.observe",
@@ -3637,12 +3629,8 @@ async function runCountedTurn(
           const reason = keepInTouchHold.kind === "ack"
             ? FLOW_TOOL_REFUSALS.speakFirstAck(Math.round(keepInTouchHold.quietMs / 1000))
             : FLOW_TOOL_REFUSALS.speakFirstUpdate(Math.round(keepInTouchHold.quietMs / 60_000))
-          const texts = refusalTexts(refusals.size ? reason.replace("make these calls again", "resend only the calls that weren't refused") : neverRan(reason))
-          for (const call of result.toolCalls) {
-            if (!refusals.has(call) && isHeldWork(call.name)) heldCalls.set(heldCallKey(call), `${call.name}(${summarizeArgs(call.name, validatedCallArguments.get(call)!, toolSelection)})`)
-          }
-          // Kept, so the agent can still see after it speaks that this call was held and never ran.
-          keepRefusedToolBatch(msg, texts)
+          // Kept, so the agent can still see after it speaks that these calls were held and never ran.
+          keepRefusedToolBatch(msg, refusalTexts(refusals.size ? reason.replace("make these calls again", "resend only the calls that weren't refused") : neverRan(reason)))
           continue
         }
         const approvalCalls = await Promise.all(validCalls.map(async (entry) => {
@@ -3760,7 +3748,6 @@ async function runCountedTurn(
             continue
           }
           const args = validatedCallArguments.get(tc)!
-          heldCalls.delete(heldCallKey(tc))
           const currentEffectFingerprint = effectFingerprint(tc.name, tc.arguments, toolSelection)
           if (tc.name === "send_message" && args.friendId === "self") {
             sawSendMessageSelf = true;
