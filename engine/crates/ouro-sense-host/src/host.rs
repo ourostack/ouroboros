@@ -3582,7 +3582,7 @@ impl Host {
                     &started.shown,
                 );
             }
-            return true;
+            return self.leave_earlier_owed(&ctx.job.key);
         }
         // A tool error does not count as a successful reply. It must not make
         // the same turn's final text a second copy of an uncertain caption.

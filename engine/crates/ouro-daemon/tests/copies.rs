@@ -4695,6 +4695,46 @@ fn a_follow_up_the_other_machine_is_on_is_answered_once() {
 }
 
 #[test]
+fn an_answer_from_the_other_machine_leaves_an_earlier_question_only_this_one_had_owed() {
+    let w = World::new();
+    let first = w.start("mini");
+    let teams = w.live_teams_on(&first);
+    w.pass(MINUTE, &[&first]);
+    w.copy_database();
+    let earlier = also_in_teams(&w, "zero");
+    let event = ouro_arc::InboundEvent {
+        transport: "teams",
+        idempotency_key: &earlier.idempotency_key,
+        payload: &json!({"sense_id": "teams", "params": earlier}),
+    };
+    let store = &first.store;
+    store.record_inbound(&event, w.clock.now_ms()).unwrap();
+    store
+        .fail_turn(&earlier.idempotency_key, "down", 0)
+        .unwrap();
+    let hangs = w.hang_next_in_chat();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Its machine sleeps, and the other one gets the later question and answers it.
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    assert!(there.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    assert_eq!(sent_by(&there), 1);
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(sent_by(&teams), 0);
+    let owed = store.owed_inbound(0).unwrap();
+    let owed: Vec<_> = owed.iter().flat_map(|chat| &chat.messages).collect();
+    assert_eq!(owed.len(), 1);
+    assert_eq!(owed[0].inbound_key, earlier.idempotency_key);
+}
+
+#[test]
 fn a_follow_up_the_other_machine_never_had_is_answered_by_the_turn_that_read_it() {
     let (w, first, teams, hangs) = copied_with(World::live_teams_on);
     let two = also_in_teams(&w, "two");

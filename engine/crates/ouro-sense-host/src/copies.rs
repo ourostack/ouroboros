@@ -54,7 +54,8 @@ pub trait Copies: Send + Sync {
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
     /// Whether other copies have answered all the messages `keys`. Their notes are read first, for
     /// a few seconds at most, when this copy has been out of touch with them. They are too when
-    /// another copy may have one of the messages (it was `cut_off` here, or a note tells of it),
+    /// another copy may have one of the messages (it was `cut_off` here, a note tells of it, or a
+    /// copy fell silent within the hour and may have taken it in unsaid),
     /// unless this is only about showing `more` of a message the person can already see.
     fn answered(self: Arc<Self>, _keys: &[String], _cut_off: bool, _more: bool) -> bool {
         false
@@ -192,10 +193,17 @@ impl Host {
             && job.is_cut_off()
             && Arc::clone(copies).answered(std::slice::from_ref(&job.key), true, false);
         if answered {
+            self.leave_earlier_owed(&job.key);
             let _ = self.inner.store.complete_turn(&job.key);
             self.say_answered(&job.key);
         }
         answered
+    }
+
+    /// Records that the turn `key`, which another copy answered, says nothing of earlier messages
+    /// owed in its chat: only this copy may have those, so they stay owed. Whether it could.
+    pub(super) fn leave_earlier_owed(&self, key: &str) -> bool {
+        self.inner.store.mark_unanswered(key, self.now()).is_ok()
     }
 
     /// Whether another copy answered all that the turn of `job` answers, asked before each thing

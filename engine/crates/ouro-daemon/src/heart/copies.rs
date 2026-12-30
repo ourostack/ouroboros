@@ -430,6 +430,15 @@ impl State {
         turns.any(|t| (keys.iter()).any(|key| message_of(&t.key) == message_of(key)))
     }
 
+    /// Whether another copy missed its beats and is still company. Its machine may have gone to
+    /// sleep with a message its last note doesn't tell of, and be awake again.
+    fn any_fell_silent(&self, now: u64) -> bool {
+        self.peers.values().any(|p| {
+            let silent = now.saturating_sub(p.moved_ms);
+            !p.note.stopped && (FRESH_ABSENCE..GONE).contains(&silent)
+        })
+    }
+
     /// Why this copy may know less than the other machines' notes say.
     fn cant_tell(&self, now: u64) -> Option<&'static str> {
         if now.saturating_sub(self.read_ms) >= SILENT {
@@ -2158,8 +2167,10 @@ impl OtherCopies for Copies {
             if answered(&state) {
                 return true;
             }
-            let away = self.clock.now_ms().saturating_sub(state.read_ms) >= OUT_OF_TOUCH;
-            if !away && (more || !(cut_off || state.any_has(keys))) {
+            let now = self.clock.now_ms();
+            let away = now.saturating_sub(state.read_ms) >= OUT_OF_TOUCH;
+            let shared = cut_off || state.any_has(keys) || state.any_fell_silent(now);
+            if !away && (more || !shared) {
                 return false;
             }
         }
