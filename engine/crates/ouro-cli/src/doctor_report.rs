@@ -251,6 +251,19 @@ pub(super) fn report_with(
             data[tool.line.area.as_str()] = tool.line.to_json();
         }
     }
+    if cfg!(target_os = "linux") && real && agent_cfg.senses.values().any(|s| s.enabled) {
+        use ouro_daemon::sense_bridge::Ffmpeg;
+        let (tools, missing) = crate::doctor_tools::photo_report(
+            status.as_ref(),
+            Ffmpeg::missing_for_photos,
+            Ffmpeg::photo_download,
+        );
+        if !tools.ok {
+            data["ok"] = json!(false);
+        }
+        data["tools"] = tools.to_json();
+        data["tools"]["missing"] = missing;
+    }
     let waiting = status.as_ref().map(|s| s["waiting_for_home"].clone());
     if let Some(waiting) = waiting.filter(|w| waiting_line(w).is_some()) {
         data["ok"] = json!(false);

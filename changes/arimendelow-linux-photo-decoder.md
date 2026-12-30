@@ -1,0 +1,1 @@
+On Linux, `ouro-v2` now checks for the versions of ffmpeg and ffprobe needed for iPhone photos. On x86-64 and ARM64 with glibc, the daemon gets a checked copy if either program is missing or too old. `ouro-v2 doctor` reports a failed download and how to recover.

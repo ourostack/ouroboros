@@ -24,8 +24,9 @@ impl ouro_sense_host::transcribe::Transcriber for Ears {
 
 #[test]
 fn every_file_a_phone_sends_reaches_the_model() {
-    // Pictures of video and HEIC need ffmpeg; without it only "never refused" is checked.
-    let has_ffmpeg = ouro_sense_host::preview::Ffmpeg::discover().is_ok();
+    use ouro_sense_host::preview::Ffmpeg;
+    let photos = Ffmpeg::discover().is_ok();
+    let videos = photos || Ffmpeg::installed().is_ok();
     let seen = Arc::new(Mutex::new((String::new(), 0usize)));
     let s = seen.clone();
     let ears = Arc::new(Ears::default());
@@ -37,7 +38,8 @@ fn every_file_a_phone_sends_reaches_the_model() {
         }),
         |cfg| {
             cfg.media.transcriber = Some(e);
-            cfg.media.ffmpeg = ouro_sense_host::preview::Ffmpeg::discover;
+            cfg.media.ffmpeg = Ffmpeg::discover;
+            cfg.media.basic_ffmpeg = Some(Ffmpeg::installed);
         },
     );
     let (client, _rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
@@ -74,9 +76,14 @@ fn every_file_a_phone_sends_reaches_the_model() {
         if text.contains("could not be received") || text.contains("not allowed") {
             fail("refused".into());
         }
+        let can_show = match mime {
+            "image/heic" => photos || cfg!(target_os = "macos"),
+            _ if mime.starts_with("video/") => videos,
+            _ => true,
+        };
         for want in row["expect"].as_array().unwrap() {
             match want.as_str().unwrap() {
-                "picture" if has_ffmpeg && pictures == 0 => fail("no picture of it".into()),
+                "picture" if can_show && pictures == 0 => fail("no picture of it".into()),
                 "heard" if ears.0.lock().unwrap().is_empty() => fail("never heard".into()),
                 "heard" if !text.contains("see you at six") => fail("transcript missing".into()),
                 _ => {}
