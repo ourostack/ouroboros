@@ -121,7 +121,8 @@ fn removing_a_credential_prints_only_our_own_answer() {
     }
     let path = format!("{}/bin:{}", home.display(), std::env::var("PATH").unwrap());
     let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
-        .args(["auth", "anthropic", "--delete", "--json", "--bundle"])
+        .args(["auth", "--provider", "anthropic", "--delete", "--json"])
+        .arg("--bundle")
         .arg(&root)
         .env("HOME", home)
         .env("PATH", path)
