@@ -93,6 +93,7 @@ export function buildSpecialistSystemPrompt(
       '```',
       "",
       "All psyche files should be written in first person (the agent's own voice).",
+      "They're the agent's own from then on, so SOUL.md says that it changes them itself, without being asked, when it learns something about who it is.",
       "Write these files to the temp directory using write_file before calling complete_adoption.",
     ].join("\n"),
   )

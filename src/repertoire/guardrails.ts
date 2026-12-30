@@ -20,6 +20,8 @@ export interface GuardContext {
   channel?: string
   /** For first-class MCP tools: the server this tool belongs to. */
   mcpServerName?: string
+  /** The agent started this turn itself, such as a heartbeat: no person, peer or outside event did. */
+  ownTurn?: boolean
 }
 
 export type GuardResult = { allowed: true } | { allowed: false; reason: string }
@@ -123,10 +125,10 @@ export function insideAgentFolder(p: string, agentRoot: string, folder: "psyche"
 }
 
 // --- the psyche belongs to the agent ---
-// Every agent writes its own TACIT.md: what it learns about how its house works. The rest of its psyche (who it is) changes only
-// when a family human asks it directly, one to one, on a channel that proves who they are.
+// Every agent writes its own TACIT.md: what it learns about how its house works. The rest of its psyche (who it is) it changes
+// too, unprompted, in a turn it starts itself, or with a family human, one to one, on a channel that proves who they are.
 
-export const PSYCHE_REFUSAL = "that file is part of me; I change it when my owner asks me in our own chat."
+export const PSYCHE_REFUSAL = "that file is part of me and mine to change, but not in this turn: i change it in a turn of my own, such as my heartbeat, or in my owner's own chat with me."
 
 /** A friend's turn reads TACIT but cannot write it, so no friend steers the owner's turns through it. */
 export const TACIT_REFUSAL = "TACIT is written from my family's turns and my own; what I learn from this person goes in their friend record (save_friend_note)."
@@ -171,6 +173,7 @@ export function psycheWriteAllowed(fileClass: "tacit" | "identity", _filePath: s
   } catch {
     return false
   }
+  if (context.ownTurn) return true
   return context.friendKind === "human"
     && context.trustLevel === "family"
     && context.channel !== undefined && PSYCHE_IDENTITY_CHANNELS.has(context.channel)
