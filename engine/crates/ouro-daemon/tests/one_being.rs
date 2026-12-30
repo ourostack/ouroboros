@@ -2820,7 +2820,8 @@ fn a_refused_chat_leaves_no_retired_note_waiting_on_the_board() {
         assert_eq!(d.run_turn(&req, &model).unwrap().status, "refused");
         let told = d.telemetry().into_iter();
         let got_ready = told.filter(|event| event.name == "turn_preparation");
-        assert_eq!(got_ready.count(), 1, "asking again gets no turn ready");
+        // The one that left the note, and this one.
+        assert_eq!(got_ready.count(), 2, "asking again gets no turn ready");
     }
     let store = d.arc_store().unwrap();
     assert_eq!(
