@@ -2961,20 +2961,16 @@ impl Host {
         };
         // A message another of the agent's sessions left for this chat is the agent's own words.
         if sender.friend_trust == Trust::Stranger && !job.is_handed() {
-            // They may be a colleague, so a check that failed in passing is made again.
-            if let Some(why) = &unchecked
-                && why.code == code::RETRYABLE
-                && let Ok(Some(turn)) = self.inner.store.turn_attempt(&job.key)
-                && turn.fruitless < max
-            {
-                if self
-                    .inner
-                    .store
-                    .fail_turn(&job.key, &why.message, max)
-                    .is_ok()
-                {
-                    self.book_replay(job, attempt);
+            // An unanswered identity check is not a model attempt or a stranger.
+            if let Some(why) = &unchecked {
+                if let Err(e) = self.inner.store.defer_waiting_turn(&job.key, attempt) {
+                    self.alert(
+                        "turn_not_settled",
+                        &job.key,
+                        &format!("{}: {e}", why.message),
+                    );
                 }
+                self.book_replay(job, attempt);
                 return false;
             }
             return self.hold_stranger(job, ck, unchecked.map(|e| e.message));
@@ -3028,7 +3024,16 @@ impl Host {
     /// Asks a sense that can check its senders whether it knows this one. `Err` says why it
     /// couldn't tell.
     fn sense_vouches(&self, sense_id: &str, p: &InboundParams) -> Result<bool, RpcError> {
-        if !self.offers(sense_id, ActionName::PersonVouch) {
+        let link = lock(&self.inner.links).get(sense_id).cloned();
+        let Some(link) = link.filter(|link| link.is_open()) else {
+            return Err(RpcError::new(code::RETRYABLE, "the sense disconnected"));
+        };
+        if !link
+            .capabilities
+            .actions
+            .iter()
+            .any(|a| a == ActionName::PersonVouch.as_str())
+        {
             return Ok(false);
         }
         let args =
