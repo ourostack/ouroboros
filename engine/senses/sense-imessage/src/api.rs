@@ -241,7 +241,13 @@ impl BlueBubblesApi {
             .set("Content-Type", "application/json")
             .send_string(&payload);
         match to {
-            Some(to) => self.message_response(path, resp, to, body["tempGuid"].as_str()),
+            Some(to) => self.message_response(
+                path,
+                resp,
+                to,
+                body["tempGuid"].as_str(),
+                body["message"].as_str(),
+            ),
             None => handle_json_response(path, resp, &self.password),
         }
     }
@@ -258,8 +264,9 @@ impl BlueBubblesApi {
         resp: Result<ureq::Response, ureq::Error>,
         to: SendTo<'_>,
         temp: Option<&str>,
+        text: Option<&str>,
     ) -> Result<Value, RpcError> {
-        let send = temp.map(|temp| (to.chat, temp));
+        let send = temp.map(|temp| (to.chat, temp, text));
         let mut timed_out = false;
         json_response(path, resp, &self.password, send, || timed_out = true).map_err(|mut error| {
             let message_post = matches!(path, "api/v1/message/text" | "api/v1/message/attachment");
@@ -565,7 +572,7 @@ impl BlueBubblesApi {
                 &format!("multipart/form-data; boundary={boundary}"),
             )
             .send_bytes(&body);
-        let outcome = self.message_response(path, resp, to, Some(temp_guid));
+        let outcome = self.message_response(path, resp, to, Some(temp_guid), None);
         let now = now_ms();
         match outcome {
             Ok(parsed) => {
@@ -1106,7 +1113,7 @@ fn json_response(
     path: &str,
     resp: Result<ureq::Response, ureq::Error>,
     password: &str,
-    send: Option<(&str, &str)>,
+    send: Option<(&str, &str, Option<&str>)>,
     mut timeout: impl FnMut(),
 ) -> Result<Value, RpcError> {
     let (status, body) = match resp {
@@ -1162,22 +1169,36 @@ fn response_error(
     status: u16,
     body: &Value,
     password: &str,
-    send: Option<(&str, &str)>,
+    send: Option<(&str, &str, Option<&str>)>,
 ) -> RpcError {
     let detail = extract_json_error_detail(body, password);
     let mut error = classify_status(path, status, detail.as_deref());
     // A gateway or server error alone doesn't say whether Messages took the post.
     let data = &body["data"];
-    if let Some((chat, temp)) = send {
-        let ours = data["chatGuid"] == chat
-            && data["tempGuid"] == temp
+    if let Some((chat, temp, text)) = send
+        && path == "api/v1/message/text"
+        && body["status"] == status
+    {
+        // BlueBubbles puts `tempGuid` on the message this request sent. Without it the message may
+        // be an older one with the same words, whose failure says nothing about this one.
+        let ours = data["tempGuid"] == temp
+            && data["guid"].as_str().is_some_and(|s| !s.trim().is_empty())
             && data["isFromMe"] == true
-            && data["isSent"] == false;
-        let rejected = matches!(verdict_of(data), Some(Err(_)));
-        // BlueBubbles rejects unsupported text formatting before dispatch with a 400.
-        let invalid_format =
-            path == "api/v1/message/text" && status == 400 && no_delivery_evidence(data);
-        if body["status"] == status && ours && (rejected || invalid_format) {
+            && (data["chatGuid"].is_null() || data["chatGuid"] == chat)
+            && (data["chats"].is_null()
+                || data["chats"]
+                    .as_array()
+                    .is_some_and(|chats| chats.iter().all(|c| c["guid"] == chat)))
+            && text.is_some_and(|text| data["text"] == text);
+        let rejected = status == 500 && ours && matches!(verdict_of(data), Some(Err(_)));
+        // Checked before anything is sent. Other 400s stay uncertain: one says the same text is
+        // already on its way.
+        let formatting_refused = status == 400
+            && data.is_null()
+            && body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Text formatting is only supported on macOS"));
+        if rejected || formatting_refused {
             error.data = Some(json!({"not_sent": true}));
         }
     }
@@ -1343,6 +1364,97 @@ pub fn canonical_to_tapback(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_send_requires_our_message_without_delivery_evidence() {
+        let chat = "iMessage;-;example";
+        let temp = "ouro:key:0";
+        let message = json!({
+            "guid": "message-1", "text": "hello", "error": 22, "isFromMe": true,
+            "tempGuid": temp, "chats": [{"guid": chat}], "dateDelivered": null, "dateRead": null,
+            "isDelivered": false
+        });
+        let result = |data: Value| {
+            let body = json!({"status": 500, "message": "Message sent with an error. See attached message",
+                "error": {"type": "iMessage Error", "message": "Message failed to send!"},
+                "data": data});
+            response_error(
+                "api/v1/message/text",
+                500,
+                &body,
+                "",
+                Some((chat, temp, Some("hello"))),
+            )
+            .data
+        };
+        assert_eq!(result(message.clone()), Some(json!({"not_sent": true})));
+        let mut no_chats = message.clone();
+        no_chats["chats"] = json!([]);
+        assert_eq!(result(no_chats), Some(json!({"not_sent": true})));
+        for (field, value) in [
+            ("text", json!("another text")),
+            ("text", json!(null)),
+            ("guid", json!(null)),
+            ("isFromMe", json!(false)),
+            ("tempGuid", json!("another-send")),
+            // An older message with the same words, matched by its text.
+            ("tempGuid", json!(null)),
+            ("chatGuid", json!("another-chat")),
+            ("chats", json!([{"guid": "another-chat"}])),
+            ("chats", json!([{"guid": chat}, {"guid": "another-chat"}])),
+            ("chats", json!("invalid")),
+            ("dateDelivered", json!(1)),
+            ("dateRead", json!(1)),
+            ("isDelivered", json!(true)),
+            ("isSent", json!(true)),
+            ("isRead", json!(true)),
+            ("error", json!(0)),
+        ] {
+            let mut other = message.clone();
+            other[field] = value;
+            assert_eq!(result(other), None, "{field}");
+        }
+        assert_eq!(result(Value::Null), None);
+        assert_eq!(result(json!({})), None);
+        let body = json!({"status": 500, "data": message});
+        assert_eq!(
+            response_error(
+                "api/v1/message/text",
+                502,
+                &body,
+                "",
+                Some((chat, temp, Some("hello"))),
+            )
+            .data,
+            None
+        );
+        assert_eq!(
+            response_error(
+                "api/v1/message/attachment",
+                500,
+                &body,
+                "",
+                Some((chat, temp, None)),
+            )
+            .data,
+            None
+        );
+        let bad_request = |message: &str| {
+            let body = json!({"status": 400,
+                "message": "You've made a bad request! Please check your request params & body",
+                "error": {"type": "Validation Error", "message": message}});
+            let send = Some((chat, temp, Some("hello")));
+            response_error("api/v1/message/text", 400, &body, "", send).data
+        };
+        assert_eq!(
+            bad_request("Text formatting is only supported on macOS Sequoia (15) and newer"),
+            Some(json!({"not_sent": true}))
+        );
+        assert_eq!(
+            bad_request("Message is already queued to be sent! (Temp GUID: ouro:key:0)"),
+            None
+        );
+    }
 
     #[test]
     fn a_shorter_request_budget_also_stops_the_tcp_connect() {
