@@ -186,6 +186,9 @@ impl Part {
     }
 }
 
+/// The plan of a send whose target could not be looked up. A real one is a digest, never empty.
+const NOT_STARTED: &str = "";
+
 pub(super) struct Book {
     db: Connection,
     // The SDK serializes requests. A replacement process must not race its predecessor.
@@ -288,7 +291,12 @@ impl Book {
             )
             .optional()
             .map_err(storage)?;
+        let mut not_started = false;
         let (plan, receipt) = match saved {
+            Some((asked, plan, None)) if asked == request && plan == NOT_STARTED => {
+                not_started = true;
+                (None, None)
+            }
             Some((asked, plan, receipt)) if asked == request => (
                 Some(plan),
                 receipt
@@ -307,6 +315,7 @@ impl Book {
             key,
             request,
             plan,
+            not_started,
             reply_to: None,
             receipt: None,
             in_doubt: Cell::new(false),
@@ -328,6 +337,8 @@ pub(super) struct Delivery<'a> {
     key: String,
     request: String,
     plan: Option<String>,
+    /// Saved, but its target was never looked up, so no part was posted.
+    pub not_started: bool,
     pub reply_to: Option<ReplyTarget>,
     pub receipt: Option<DeliveryReceipt>,
     /// Accepted, but not known to have arrived.
@@ -395,16 +406,18 @@ impl Delivery<'_> {
         // including recovery after a restart, to the same full message ID.
         let asked = self.p.in_reply_to.as_deref();
         if self.reply_to.is_none() {
-            self.reply_to = self
-                .api
-                .reply_target(&self.p.conversation_id, asked)
-                .map_err(|e| {
-                    if self.plan.is_some() {
-                        uncertain("could not verify the original reply target")
-                    } else {
-                        e
+            self.reply_to = match self.api.reply_target(&self.p.conversation_id, asked) {
+                Ok(target) => target,
+                Err(_) if self.plan.is_some() => {
+                    return Err(uncertain("could not verify the original reply target"));
+                }
+                Err(e) => {
+                    if e.code == code::RETRYABLE {
+                        self.save_not_started()?;
                     }
-                })?;
+                    return Err(e);
+                }
+            };
         }
         let reply = self.reply_to.as_ref().map(ReplyTarget::guid);
         let plan = if reply == asked {
@@ -422,11 +435,17 @@ impl Delivery<'_> {
             };
         }
         let tx = self.db.unchecked_transaction().map_err(storage)?;
-        tx.execute(
-            "INSERT INTO sends(key,request,plan) VALUES(?1,?2,?3)",
-            params![self.key, self.request, plan],
-        )
-        .map_err(storage)?;
+        let saved = tx
+            .execute(
+                "INSERT INTO sends(key,request,plan) VALUES(?1,?2,?3)
+                 ON CONFLICT(key) DO UPDATE SET plan=excluded.plan
+                 WHERE plan=?4 AND request=excluded.request",
+                params![self.key, self.request, plan, NOT_STARTED],
+            )
+            .map_err(storage)?;
+        if saved != 1 {
+            return Err(uncertain("the send was already recorded"));
+        }
         for (slot, part) in parts.iter().enumerate() {
             // No key or slot here: two indistinguishable interrupted sends compete for one row.
             let content = match part {
@@ -441,6 +460,18 @@ impl Delivery<'_> {
             .map_err(storage)?;
         }
         tx.commit().map_err(storage)
+    }
+
+    /// The host asks again with a recovery request, which sends only what the book knows. A real
+    /// plan is saved before the first post, so this record proves there was none.
+    fn save_not_started(&self) -> Result<(), RpcError> {
+        self.db
+            .execute(
+                "INSERT INTO sends(key,request,plan) VALUES(?1,?2,?3) ON CONFLICT(key) DO NOTHING",
+                params![self.key, self.request, NOT_STARTED],
+            )
+            .map_err(storage)?;
+        Ok(())
     }
 
     pub fn deliver(

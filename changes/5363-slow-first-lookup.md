@@ -1,0 +1,1 @@
+A reply in an iMessage thread is no longer thrown away when BlueBubbles is slow to look up the message it answers. The sense asks a second time and waits longer. If that fails too, nothing has been sent, the error says so without blaming the message ID, and an answer is tried again until it goes out once, in its thread, or its retries run out.
