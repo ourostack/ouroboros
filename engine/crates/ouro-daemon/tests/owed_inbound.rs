@@ -191,6 +191,8 @@ fn start(root: &Path, build: &str, fixed: bool, now_ms: u64) -> Running {
     // As `build_sense_host` builds it, on the build named.
     let mut config = host_config_from_daemon(&daemon, vec![]);
     config.build = build.into();
+    // The clock jumps by hours here, so the host's own thread would try again whenever it ticked.
+    config.outage_replay.tick = None;
     let host = Host::new(HostParts {
         config,
         store: daemon.arc_store().unwrap(),
@@ -304,7 +306,9 @@ fn the_group_is_answered_once_the_fixed_build_starts_with_no_new_message() {
     // 16:00: Theo writes. Their turn is told the group still owes an answer.
     d.clock.advance(HOUR - 5 * 60 * 1000);
     d.writes(THEO_CHAT, THEO, "a2", "anything I should know?");
-    let theo_turn = d.requests().last().unwrap().clone();
+    let theo_turn = (d.requests().into_iter())
+        .find(|r| r.contains("anything I should know?"))
+        .unwrap();
     for part in [
         "owed answers",
         "\\\"Book club\\\" (imessage): 2 unanswered message(s), the oldest 60 min ago",
