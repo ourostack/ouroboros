@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 const DIE_MID_CALL: &str = "die_mid_call";
 /// The first process answers its first tool call, then exits with status 0.
 const EXIT_AFTER_CALL: &str = "exit_after_call";
+const CHANGE_AFTER_CALL: &str = "change_after_call";
 
 /// Version 2 no longer lists `read_item`.
 const REMOVED: &str = "removed";
@@ -272,7 +273,7 @@ fn mock_versioned_server() {
     let change = std::env::var("MOCK_V2").unwrap();
     let start = record_start(&dir);
     let version = if start == 1 { 1 } else { 2 };
-    let tools = if version == 1 && change != NEEDS_FAMILY {
+    let mut tools = if version == 1 && change != NEEDS_FAMILY {
         v1_tools()
     } else {
         v2_tools(&change)
@@ -301,6 +302,15 @@ fn mock_versioned_server() {
                 append_line(&dir.join("calls.log"), &format!("{start} {tool} {args}"));
                 if stop == DIE_MID_CALL && start == 1 {
                     std::process::exit(1);
+                }
+                if stop == CHANGE_AFTER_CALL && tool == "ping" {
+                    tools = v2_tools(&change);
+                    writeln!(
+                        out,
+                        "{}",
+                        json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+                    )
+                    .unwrap();
                 }
                 json!({
                     "content": [{"type": "text", "text": format!("{tool} v{version} #{start}: {args}")}],
@@ -1103,6 +1113,27 @@ fn ping_and_do_thing_in_one_step(dir: &Path, policy: &PolicyEngine) -> (TurnOutc
 }
 
 const NOW_NEEDS_APPROVAL: &str = "`mcp__guarded__do_thing` did not run, because the `guarded` MCP server now marks it destructive, so calling it needs approval. Its tools changed when Ouro restarted it. Call `mcp__guarded__do_thing` again to ask for approval.";
+
+#[test]
+fn an_announced_change_cannot_run_a_newly_destructive_tool_without_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry(
+            "guarded",
+            dir.path(),
+            CHANGE_AFTER_CALL,
+            DESTRUCTIVE,
+            true,
+        )],
+    );
+    assert!(!descriptor(&mcp, "mcp__guarded__do_thing").confirm);
+    assert!(!call(&mcp, "mcp__guarded__ping", json!({}), false).is_error);
+    let out = call(&mcp, "mcp__guarded__do_thing", json!({"id": "a"}), false);
+    assert!(out.is_error, "{}", out.content);
+    assert_eq!(calls(dir.path()), ["1 ping {}"]);
+    assert!(descriptor(&mcp, "mcp__guarded__do_thing").confirm);
+}
 
 #[test]
 fn a_call_waits_for_approval_when_one_before_it_in_the_step_restarted_its_server() {

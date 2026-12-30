@@ -2323,6 +2323,7 @@ mod machine_loss {
                 session_id: "desk".into(),
                 trust,
                 approved: true,
+                granted: false,
                 subagent_depth: 0,
                 action_key: None,
             },

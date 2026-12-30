@@ -2429,6 +2429,7 @@ fn a_cancelled_job_asks_nothing_more_and_never_goes_on() {
         session_id: "imessage:ari".into(),
         trust: Trust::Family,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     };
