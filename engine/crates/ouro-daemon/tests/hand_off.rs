@@ -664,9 +664,12 @@ fn text_from_nora(sense: &str, trust: Trust, text: &str) -> TurnRequest {
 fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
     let w = world(model(|_, _| Ok(say("Hi."))));
     let holds = |sense: &str, trust: Trust| {
+        // The journal keys a turn without an inbound ID by session and time.
+        w.clock.advance(1_000);
         let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
         let req = text_from_nora(sense, trust, "hello");
-        w.daemon.run_turn_arc(&req, model).unwrap();
+        let report = w.daemon.run_turn_arc(&req, model).unwrap();
+        assert_eq!(report.status, "completed", "{sense} {trust:?}: {report:?}");
         let request = w.model.requests().pop().unwrap();
         let told = newest_prompt(&request).contains("start it with hand_off");
         let tools: Vec<String> = request.tools.into_iter().map(|t| t.name).collect();
