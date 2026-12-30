@@ -292,9 +292,12 @@ describe("ouro up: UpProgress integration", () => {
     expect(mocks.upProgressCompletePhase).toHaveBeenCalledWith("update check", expect.stringContaining(expected))
   })
 
+  const legacyDenied = new Error("npm ERR! code EACCES\nnpm ERR! path /private/example\nnpm ERR! one\nnpm ERR! two\nnpm ERR! three\nnpm ERR! four")
   it.each([
     [new ReleaseTimeout("download deadline"), new Error("npm error code EACCES"), "npm-registry: npm error code EACCES"],
-    [new Error("EACCES"), new ReleaseTimeout("npm deadline"), "shared install: EACCES"],
+    [new Error("npm error code EACCES"), new ReleaseTimeout("npm deadline"), "shared install: npm error code EACCES"],
+    [new ReleaseTimeout("download deadline"), legacyDenied, "npm-registry: npm ERR! code EACCES"],
+    [legacyDenied, new ReleaseTimeout("npm deadline"), "shared install: npm ERR! code EACCES"],
     [new ReleaseTimeout("download deadline"), new ReleaseTimeout("npm deadline"), "shared install: download deadline"],
   ] as const)("shows the completed failure before timeouts at startup (%#)", async (shared, npm, expected) => {
     mocks.upProgressCompletePhase.mockClear()

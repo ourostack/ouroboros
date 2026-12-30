@@ -797,6 +797,8 @@ describe("runSelfUpdate", () => {
 
   it.each([
     ["1", "npm error code ETIMEDOUT\nnpm error path /private/path", ["self-update attempt failed: npm-registry: ETIMEDOUT\n"]],
+    ["1", "npm error code ETARGET", ["self-update attempt failed: npm-registry: ETARGET\n"]],
+    ["1", "npm ERR! code EACCES\nnpm ERR! path /private/path\nnpm ERR! one\nnpm ERR! two\nnpm ERR! three\nnpm ERR! four", ["self-update attempt failed: npm-registry: EACCES\n"]],
     ["1", "permission denied: /private/path", ["self-update attempt failed: npm-registry\n"]],
     [undefined, "npm error code ETIMEDOUT", []],
   ] as const)("reports a completed npm error to the watchdog before waiting on the next source (%#)", async (unattended, message, expected) => {
@@ -823,6 +825,19 @@ describe("runSelfUpdate", () => {
       vi.unstubAllEnvs()
       fs.rmSync(homeDir, { recursive: true, force: true })
     }
+  })
+
+  it("keeps a missing release followed by a timeout distinct from all sources missing it", async () => {
+    const m = machine()
+    const latest = "0.1.0-alpha.896"
+    m.deps.lookupLatest = async () => lookup(latest, { answers: [{ source: "npmjs", version: latest }] })
+    simulateInstalls(m.deps)
+    const missing = (_file: string, _args: string[], _options: { timeout: number }, done: CommandDone) =>
+      done(Object.assign(new Error("not served"), { code: 1 }), "", "npm error code ETARGET")
+    runCommand.mockImplementationOnce(missing)
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("install-failed")
+    runCommand.mockImplementation(missing)
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("deferred")
   })
 
   it.each([0, 1, 2])("keeps a completed error at source %i visible among install timeouts", async failed => {

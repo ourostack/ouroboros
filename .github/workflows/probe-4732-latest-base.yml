@@ -1,0 +1,20 @@
+name: Check ETARGET and legacy npm diagnostics for 4732
+on:
+  push:
+    branches: [probe/4732-latest-base]
+permissions:
+  contents: read
+jobs:
+  updater:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: bash scripts/ci-install.sh
+      - run: npm test -- --reporter=verbose src/__tests__/heart/versioning/self-update.test.ts src/__tests__/heart/daemon/daemon-cli-up-progress.test.ts -t 'before timeouts at startup|watchdog before|missing release followed'
