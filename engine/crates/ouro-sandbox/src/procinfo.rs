@@ -468,10 +468,54 @@ pub(crate) fn group_members(group: i32) -> Option<Vec<(u32, String)>> {
 /// Whether this `perl` is Ouro's own `timeout`, a name that says more to whoever started it.
 #[cfg(target_os = "macos")]
 pub(crate) fn runs_timeout(pid: u32) -> bool {
-    std::process::Command::new("/bin/ps")
-        .args(["-o", "args=", "-p", &pid.to_string()])
-        .output()
-        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("/timeout "))
+    arguments(pid).is_some_and(|args| args.iter().any(|arg| arg.ends_with("/timeout")))
+}
+
+/// What a process was started with, or `None` when the kernel won't say, such as for another
+/// user's process.
+#[cfg(target_os = "macos")]
+fn arguments(pid: u32) -> Option<Vec<String>> {
+    /// `ARG_MAX` (<sys/syslimits.h>): no process has more, and a smaller buffer gets only a part.
+    const MOST: usize = 1024 * 1024;
+    let mut query = [
+        libc::CTL_KERN,
+        libc::KERN_PROCARGS2,
+        libc::pid_t::try_from(pid).ok()?,
+    ];
+    let mut found = vec![0u8; MOST];
+    let mut len = found.len();
+    // SAFETY: the kernel reads the three live integers of `query` and writes at most `len` bytes
+    // of the live buffer `found`; nothing is set.
+    #[allow(unsafe_code)]
+    let asked = unsafe {
+        libc::sysctl(
+            query.as_mut_ptr(),
+            3,
+            found.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if asked != 0 {
+        return None;
+    }
+    parse_arguments(found.get(..len)?)
+}
+
+/// `KERN_PROCARGS2`: the number of arguments, the program's path, zeros, each argument ended by a
+/// zero, then the environment, which is left out.
+#[cfg(any(target_os = "macos", test))]
+fn parse_arguments(found: &[u8]) -> Option<Vec<String>> {
+    let (count, rest) = found.split_first_chunk()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let rest = &rest[rest.iter().position(|b| *b == 0)?..];
+    let rest = &rest[rest.iter().position(|b| *b != 0)?..];
+    let args = rest.split(|b| *b == 0).take(count);
+    Some(
+        args.map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -569,6 +613,8 @@ mod tests {
         );
         assert!(booted_at().is_some());
         assert!(inspect(std::process::id()).unwrap().is_some());
+        let own: Vec<String> = std::env::args().collect();
+        assert_eq!(arguments(std::process::id()), Some(own));
         std::process::exit(LOOKED);
     }
 
@@ -591,6 +637,18 @@ mod tests {
         }
         ended.wait().unwrap();
         assert_eq!(inspect(ended.id()).unwrap(), None);
+    }
+
+    #[test]
+    fn arguments_stop_before_the_environment() {
+        let mut found = 3i32.to_ne_bytes().to_vec();
+        found.extend(b"/usr/bin/perl\0\0\0perl\0/x/timeout\x005\0_=/y/timeout\0");
+        assert_eq!(
+            parse_arguments(&found).unwrap(),
+            ["perl", "/x/timeout", "5"]
+        );
+        assert_eq!(parse_arguments(&[]), None);
+        assert_eq!(parse_arguments(&1i32.to_ne_bytes()), None);
     }
 
     #[test]
