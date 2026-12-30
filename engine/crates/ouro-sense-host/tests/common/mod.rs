@@ -7,7 +7,7 @@ use ouro_sense_host::host::{Host, HostParts, Said};
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::runner::{
-    ApprovalDecision, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner,
+    ApprovalDecision, Beside, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner,
 };
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
@@ -343,6 +343,7 @@ pub fn inbound(transport: &str, conv: &str, sender: &str, key: &str, text: &str)
 }
 
 type RunFn = dyn Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync;
+type PrepareFn = dyn Fn(&TurnRequest) + Send + Sync;
 type ResumeFn = dyn Fn(&ApprovalDecision) -> TurnReply + Send + Sync;
 
 /// A handed message the agent was woken about, what the person got instead, and whether it may
@@ -361,6 +362,8 @@ pub struct FnRunner {
     pub arrived_read: Mutex<Vec<Option<Vec<String>>>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
+    /// What a side turn does before its first step.
+    pub prepare: std::sync::OnceLock<Box<PrepareFn>>,
 }
 
 impl FnRunner {
@@ -375,6 +378,7 @@ impl FnRunner {
             arrived: Mutex::default(),
             arrived_read: Mutex::default(),
             wrote: false.into(),
+            prepare: Default::default(),
         })
     }
 }
@@ -390,6 +394,12 @@ impl TurnRunner for FnRunner {
     }
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         (self.run)(req, on_delta)
+    }
+    fn run_beside(&self, req: &TurnRequest, _: &Beside) -> TurnReply {
+        if let Some(prepare) = self.prepare.get() {
+            prepare(req);
+        }
+        (self.run)(&req.with_guidance(), &mut |_| {})
     }
     fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
         (self.resume)(d)

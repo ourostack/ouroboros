@@ -1,0 +1,1 @@
+While a chat's turn is busy, a second turn answers the person beside it, and that second turn can take a while to get ready. What the person writes in the meantime now joins it, so they get one answer to all of it as soon as it is ready. Before, the newer message waited for that answer and then for another turn to get ready.

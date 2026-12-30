@@ -2597,20 +2597,38 @@ impl Host {
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
         let owed = (self.owes_a_word(&job, &ck)).then(|| (job.clone(), self.side_told(&job)));
+        let side = (owed.as_ref()).and_then(|(owed, _)| self.side_for(owed, &ck));
+        let mut door = side.as_ref().map(|(side, _)| lock(&side.door));
+        let mut beside = false;
         let (start, joined) = {
             let mut convs = lock(&self.inner.convs);
             let (conv, first) = match convs.entry(ck.clone()) {
                 Entry::Occupied(conv) => (conv.into_mut(), false),
                 Entry::Vacant(at) => (at.insert(Conv::new(&job, &ck, now)), true),
             };
-            if let Some((owed, told)) = owed {
-                conv.unheard.owe(owed, told, now);
-            }
-            match first {
+            let started = match first {
                 true => (Some(job), 0),
                 false => (None, conv.admit(job, &ck)),
+            };
+            if let Some((owed, told)) = owed {
+                if let (false, Some((side, words)), Some(Some(joining))) =
+                    (first, &side, door.as_deref_mut())
+                    && conv.join_beside(side, &owed, words.clone(), now)
+                {
+                    joining.push(owed);
+                    beside = true;
+                } else {
+                    conv.unheard.owe(owed, told, now);
+                }
             }
+            started
         };
+        if let (true, Some((side, _)), Some(Some(joining))) = (beside, &side, door.as_deref())
+            && let Some(job) = joining.last()
+        {
+            self.keep_joined(side, job);
+        }
+        drop(door);
         self.emit_steered(&transport, joined);
         let host = self.clone();
         let Some(job) = start else {

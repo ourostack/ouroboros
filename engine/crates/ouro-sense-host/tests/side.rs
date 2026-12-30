@@ -91,6 +91,15 @@ impl Chat {
         })
     }
 
+    /// Holds every side turn at the gate while it gets ready.
+    fn getting_ready(&self) -> Arc<Gate> {
+        let ready = Arc::new(Gate::default());
+        let wait = ready.clone();
+        let held = self.runner.prepare.set(Box::new(move |_| wait.pass()));
+        assert!(held.is_ok());
+        ready
+    }
+
     fn send(&self, from: &str, key: &str, text: &str, meta: Value) {
         let mut p: InboundParams = inbound("chat-dm", "c1", from, key, text);
         p.transport_meta = meta;
@@ -1397,6 +1406,151 @@ fn a_restart_does_not_hurry_the_follow_up() {
     client.shutdown();
     // The old daemon's thread ends with the test.
     gate.release();
+}
+
+/// She writes twice more while a side turn is still getting ready. One answer covers all three, in
+/// order, as soon as it is ready. Bob's isn't part of it.
+#[test]
+fn a_side_turn_getting_ready_takes_in_what_she_writes_meanwhile() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    let ready = chat.getting_ready();
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(30);
+    ready.wait_reached(1);
+    chat.nora("k2", "is it at the back gate?");
+    chat.send("bob-ext", "k3", "who's driving?", Value::Null);
+    chat.nora("k4", "and is there room for gran?");
+    assert!(chat.asked().is_empty());
+    ready.release();
+    let asked = chat.side(1);
+    let wrote = wrote(&asked);
+    let at = |what: &str| {
+        wrote
+            .find(what)
+            .unwrap_or_else(|| panic!("{what}: {asked}"))
+    };
+    assert!(at("the van?") < at("back gate?") && at("back gate?") < at("for gran?"));
+    assert!(!wrote.contains("driving"), "{asked}");
+    wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
+    // Bob still gets his own, and nothing of hers is answered twice.
+    (0..9).for_each(|_| ready.release());
+    chat.pass(31);
+    let asked = chat.side(2);
+    assert!(asked.contains("who's driving?"), "{asked}");
+    assert!(!asked.contains("for gran?"), "{asked}");
+    chat.end(&gate);
+}
+
+/// A chat whose side turn took "book a table for two" and is still getting ready when she adds "for
+/// eight o'clock". What its own turns were given is kept.
+fn adds_a_time(gate: &Arc<Gate>) -> (Chat, Arc<Gate>, Arc<Mutex<Vec<String>>>) {
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let (busy, gives) = (gate.clone(), given.clone());
+    let chat = Chat::new(typing(), false, move |req, _| {
+        gives.lock().unwrap().push(req.text.clone());
+        busy.pass();
+        gives.lock().unwrap().extend(req.cancel.take_steering());
+        TurnReply::Silent
+    });
+    let ready = chat.getting_ready();
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(1);
+    let host = &chat.rig.host;
+    host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+    chat.pass(1);
+    chat.nora("k2", "book a table for two");
+    chat.pass(30);
+    ready.wait_reached(1);
+    chat.nora("k3", "for eight o'clock");
+    assert!(chat.asked().is_empty());
+    (chat, ready, given)
+}
+
+/// Both messages are the side turn's to do, so the busy turn leaves both alone until it gets them
+/// back with what the side turn said.
+#[test]
+fn what_joins_a_side_turn_is_taken_and_comes_back_like_the_rest() {
+    let gate = Arc::new(Gate::default());
+    let (chat, ready, given) = adds_a_time(&gate);
+    ready.release();
+    let asked = chat.side(1);
+    assert!(asked.contains("do something small"), "{asked}");
+    assert!(!asked.contains("start nothing"), "{asked}");
+    let wrote = wrote(&asked);
+    assert!(wrote.contains("table for two") && wrote.contains("eight o'clock"));
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
+    (0..9).for_each(|_| gate.release());
+    assert!(chat.rig.host.wait_idle(T));
+    let given = given.lock().unwrap().join("\n");
+    let times = |what: &str| given.matches(what).count();
+    assert_eq!(times("[Your side turn is on this one"), 2, "{given}");
+    assert_eq!(times("[Your side turn took this one"), 2, "{given}");
+    assert_eq!(chat.rec.texts(), ["On it.", "side: 1"]);
+    chat.end(&gate);
+}
+
+/// The daemon stops before that side turn is ready. Neither message is lost, and neither is given
+/// to two turns.
+#[test]
+fn a_restart_brings_back_what_joined_a_side_turn() {
+    let gate = Arc::new(Gate::default());
+    let (chat, ready, _given) = adds_a_time(&gate);
+    chat.client.shutdown();
+    chat.rig.host.shutdown();
+
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let heard = asked.clone();
+    let runner = FnRunner::new(move |req, _| {
+        heard.lock().unwrap().push(req.text.clone());
+        TurnReply::Text("Booked.".into())
+    });
+    let Chat { rig, clock, .. } = chat;
+    let rig = reopen_on(clock, rig, runner);
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    wait_for("an answer", || !rec.texts().is_empty());
+    assert!(rig.host.wait_idle(T));
+    let asked = asked.lock().unwrap().join("\n");
+    for text in ["book a table for two", "for eight o'clock"] {
+        assert_eq!(asked.matches(text).count(), 1, "{asked}");
+    }
+    assert_eq!(asked.matches("What it did can't be known").count(), 2);
+    client.shutdown();
+    // The old daemon's threads end with the test.
+    (0..9).for_each(|_| ready.release());
+    (0..9).for_each(|_| gate.release());
+}
+
+/// A follow-up that is still getting ready answers what she writes too, instead of stopping and
+/// leaving her to wait for another to get ready.
+#[test]
+fn a_follow_up_getting_ready_takes_in_what_she_writes() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    let ready = chat.getting_ready();
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(30);
+    ready.release();
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
+    chat.pass(601);
+    ready.wait_reached(2);
+    chat.nora("k2", "what time's the van?");
+    assert_eq!(chat.asked().len(), 1);
+    ready.release();
+    let asked = chat.side(2);
+    assert!(wrote(&asked).contains("what time's the van?"), "{asked}");
+    wait_for("the side's words", || {
+        chat.rec.texts() == ["side: 1", "side: 2"]
+    });
+    wait_for("the side turn's end", || {
+        ended(&chat.rig) == ["said", "said"]
+    });
+    chat.end(&gate);
 }
 
 /// How each side turn that is over ended.

@@ -197,6 +197,9 @@ struct Guidance {
 struct Steering {
     queued: Vec<Guidance>,
     read: Vec<String>,
+    /// Whether the turn has begun its first step or is over, or whoever runs it has read its
+    /// guidance.
+    begun: bool,
 }
 
 impl Steering {
@@ -538,6 +541,31 @@ impl CancelToken {
         self.queue(text.into(), pictures, true, None, Some(sent_ms));
     }
 
+    /// Queues what `words` gives, sent at `sent_ms`, for the turn to read with its first step.
+    /// False when it has begun that step, is over, or `words` gives nothing. The turn can't begin while
+    /// `words` runs, and `words` isn't run once it has.
+    pub fn steer_before_first_step(
+        &self,
+        sent_ms: u64,
+        words: impl FnOnce() -> Option<String>,
+    ) -> bool {
+        let mut steering = self.steering();
+        if steering.begun {
+            return false;
+        }
+        let Some(text) = words() else {
+            return false;
+        };
+        steering.queued.push(Guidance {
+            text,
+            note_id: None,
+            pictures: Vec::new(),
+            sent_ms: Some(sent_ms),
+            urgent: true,
+        });
+        true
+    }
+
     /// Queues a note, which skips the calls that haven't started only when `urgent`. False when
     /// the pending-file reader or another push already took this ID.
     pub fn steer_note(&self, text: &str, id: Option<&str>, urgent: bool) -> bool {
@@ -668,7 +696,8 @@ impl CancelToken {
     /// The step must show live guidance to its news reader before it knows
     /// whether that read will succeed. Keep the original queue for recovery.
     pub(crate) fn preview_guidance(&self) -> (usize, usize, Vec<ContentBlock>) {
-        let steering = self.steering();
+        let mut steering = self.steering();
+        steering.begun = true;
         let mut blocks = Vec::new();
         for piece in &steering.queued {
             if piece
@@ -723,6 +752,7 @@ impl CancelToken {
     /// Drains queued guidance in arrival order for callers outside the turn loop.
     pub fn take_guidance(&self) -> Vec<(String, Vec<ContentBlock>)> {
         let mut steering = self.steering();
+        steering.begun = true;
         let count = steering.queued.len();
         steering.take(count).collect()
     }
@@ -735,7 +765,13 @@ impl CancelToken {
 
     /// Closes a mailbox without treating its remaining guidance as read.
     pub fn take_unread(&self) -> (usize, SteerNotes) {
-        let Steering { queued: left, read } = std::mem::take(&mut *self.steering());
+        let closed = Steering {
+            begun: true,
+            ..Steering::default()
+        };
+        let Steering {
+            queued: left, read, ..
+        } = std::mem::replace(&mut *self.steering(), closed);
         (
             left.len(),
             SteerNotes {

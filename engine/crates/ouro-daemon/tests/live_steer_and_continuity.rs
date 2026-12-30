@@ -1364,6 +1364,59 @@ fn quick_model() -> ScriptedModel {
     ScriptedModel::new(Box::new(|_, _| Ok(says("Hello."))))
 }
 
+/// Sam writes again while his side turn is held up getting ready. It answers both in one reply as
+/// soon as it can, and nothing is thrown away and started again.
+#[cfg(unix)]
+#[test]
+fn a_side_turn_held_up_getting_ready_answers_what_he_wrote_meanwhile() {
+    let clock = Arc::new(ManualClock::new(NOW));
+    let brief = |m: &Message| own_words(m).contains(ouro_sense_host::host::BRIEF);
+    let model = ScriptedModel::new(Box::new(move |req, call| {
+        Ok(match req.messages.iter().any(brief) {
+            true => says("At two, by the back gate."),
+            false if call == 0 => vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            false => says("NO_REPLY"),
+        })
+    }));
+    let w = SenseWorld::with(Arc::new(model), clock.clone());
+    let root = w.daemon.bundle().root().to_path_buf();
+    let (ready, release) = (root.join("ready"), root.join("release"));
+    let script = r#"touch "$1"; while [ ! -e "$2" ]; do sleep 0.02; done"#;
+    let args = json!(["-c", script, "sh", ready, release]);
+    let hook = json!({"event": "sessionStart", "matcher": format!("{SAM_SESSION}#side"),
+        "timeout_ms": 20_000, "action": {"command": "sh", "args": args}});
+    write(&root, "hooks.json", &json!({"hooks": [hook]}).to_string());
+    w.sam_writes("old", "what time's the van?");
+    w.gate.wait_reached(1);
+    clock.advance(46_000);
+    wait_for("the side turn's hook", || ready.is_file());
+    w.sam_writes("new", "and where from?");
+    wait_for("the new message", || {
+        !events(&w.daemon, "sense_host", "turn_steered").is_empty()
+    });
+    write(&root, "release", "");
+    wait_for("the side turn's end", || {
+        events(&w.daemon, "sense_host", "side_turn").len() == 1
+    });
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let requests = w.model.requests();
+    let sides: Vec<_> = requests
+        .iter()
+        .filter(|req| req.messages.iter().any(brief))
+        .collect();
+    assert_eq!(sides.len(), 1);
+    let read: Vec<String> = sides[0].messages.iter().map(own_words).collect();
+    let read = read.join("\n");
+    let at = |what: &str| read.find(what).unwrap_or_else(|| panic!("{what}: {read}"));
+    assert!(at("what time's the van?") < at("and where from?"));
+    let got: Vec<String> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
+    assert_eq!(got, ["At two, by the back gate."]);
+}
+
 const TRAIN: &str = "Your train is at 9, from platform 2.";
 
 /// The reminder hands its message to Sam's chat while the lookup is still running.
