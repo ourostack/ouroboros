@@ -357,10 +357,8 @@ struct ServerSlot {
     /// The last generation asked for on behalf of the model's tool list, so a server that can't
     /// answer holds up one step per change, not every step.
     tools_tried: u64,
-    /// How many reads of the connection's list calls have begun, and which of them `tools` is from:
-    /// an answer that comes late never replaces a newer one.
-    reads_begun: u64,
-    read_kept: u64,
+    /// How often `tools` was replaced: whoever reads the list meanwhile can't tell which is newer.
+    lists_kept: u64,
     /// Restarts since the daemon started, failed ones included.
     restarts: u32,
     /// When the restarts inside the policy window happened, oldest first.
@@ -391,8 +389,7 @@ impl ServerSlot {
             tools: Vec::new(),
             tools_generation: 0,
             tools_tried: 0,
-            reads_begun: 0,
-            read_kept: 0,
+            lists_kept: 0,
             restarts: 0,
             recent_restarts: VecDeque::new(),
             last_error: None,
@@ -470,6 +467,7 @@ impl ServerSlot {
         self.tools = tools;
         self.tools_generation = generation;
         self.tools_tried = generation;
+        self.lists_kept += 1;
     }
 
     /// Spends one restart.
@@ -3245,20 +3243,20 @@ impl McpClientTools {
         within: Within,
     ) -> Result<Option<ToolContract>, McpError> {
         let patience = Within::new(Some(within.left().unwrap_or(self.call_timeout)));
-        let mut deaf = client.deaf();
+        let deaf = client.deaf();
         let mut reads = 0;
         let mut last = None;
         loop {
             let generation = client.tools_generation();
-            let read = {
-                let mut inner = self.lock_inner();
-                let slot = inner.slots.get_mut(idx).filter(|slot| slot.is_on(client));
+            let lists_kept = {
+                let inner = self.lock_inner();
+                let slot = inner.slots.get(idx).filter(|slot| slot.is_on(client));
                 let slot = slot.ok_or(McpError::Closed)?;
-                if !deaf && slot.tools_generation >= generation {
+                // A call that has read the list itself goes by what it reads from then on.
+                if !deaf && reads == 0 && slot.tools_generation >= generation {
                     return Ok(slot.contract(tool));
                 }
-                slot.reads_begun += 1;
-                slot.reads_begun
+                slot.lists_kept
             };
             let left = patience.left().unwrap_or_default();
             let tools = match client.read_tools(cancel, left) {
@@ -3267,21 +3265,19 @@ impl McpClientTools {
                 Err(McpError::Timeout { .. }) if !patience.is_over() => continue,
                 Err(e) => return Err(e),
             };
-            deaf = false;
             reads += 1;
             let (contract, settled) = {
                 let mut inner = self.lock_inner();
                 let slot = inner.slots.get_mut(idx).filter(|slot| slot.is_on(client));
                 let slot = slot.ok_or(McpError::Closed)?;
                 let contract = slot.contract_in(&tools, tool);
-                if slot.tools_generation <= generation && slot.read_kept < read {
-                    slot.list(tools, generation);
-                    slot.read_kept = read;
+                if slot.lists_kept == lists_kept {
+                    slot.list(tools, generation.max(slot.tools_generation));
                     inner.rebuild_routes();
                     (contract, true)
                 } else {
-                    // Another call asked later and was answered sooner. Which list is the newer one
-                    // is unknown, so where they differ the server is asked again.
+                    // Another list was kept during this read. Which is the newer one is unknown, so
+                    // where they differ the server is asked again.
                     let settled = contract == slot.contract(tool);
                     (contract, settled)
                 }
