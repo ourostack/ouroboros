@@ -1011,7 +1011,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "recall_memory",
-                "Search what I remember: continuity records, diary, friend notes and friend profiles. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Hits come newest first, cited like `[obligation:<id> status=pending]`; one marked `newer_entry: <date>` may be out of date. If nothing has every word of `query`, close matches come most relevant first. Filter by `kinds`, `status`, `friend`, `since` and `until`. Read-only, redacts secrets, and needs Friend or Family trust.",
+                "Search what I remember: continuity records, diary, friend notes and friend profiles. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Hits come newest first, cited like `[obligation:<id> status=pending]`; one marked `newer_entry: <date>` may be out of date. If nothing has every word of `query`, close matches come most relevant first. Filter by `kinds`, `status`, `friend`, `since` and `until`. Read-only, redacts secrets, and needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {

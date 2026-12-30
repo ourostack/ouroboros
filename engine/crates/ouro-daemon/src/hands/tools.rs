@@ -2088,7 +2088,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "desk_search",
-                "Case-insensitive exact substring search across `desk/_record/diary/`, `desk/_record/notes/` and the typed records in `state/ouro.db`. Returns up to 50 redacted snippets, newest first, each with its `date` and where it came from. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history.",
+                "Case-insensitive exact substring search across `desk/_record/diary/`, `desk/_record/notes/` and the typed records in `state/ouro.db`. Returns up to 50 redacted snippets, newest first, each with its `date` and where it came from. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["query"],
@@ -2100,7 +2100,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "arc_query",
-                "Look something up in your own memory, `state/ouro.db`, read-only and with secrets redacted. Fields inside a row's JSON work as columns, and so do names like `ts`, `sense` and `session_id`: `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what people wrote to you). `read_as` says what each was read from. To search by words, use `recall_memory`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`.",
+                "Look something up in your own memory, `state/ouro.db`, read-only and with secrets redacted. Fields inside a row's JSON work as columns, and so do names like `ts`, `sense` and `session_id`: `SELECT received_at, sense, conversation_id, text FROM inbound_journal` (what people wrote to you). `read_as` says what each was read from. To search by words, use `recall_memory`. Before you say what state an app is in, look it up: its App Store state is in the newest `flight_events` rows whose `body` holds `appstore <app> appStoreVersion`, and its TestFlight builds in those holding `appstore <app> build`. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {

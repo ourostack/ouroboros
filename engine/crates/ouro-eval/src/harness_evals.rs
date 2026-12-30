@@ -1095,7 +1095,7 @@ pub fn eval_trust_tier_isolation_and_anti_spoofing_matrix() -> EvalCaseReport {
                 && arc_out.contains("[REDACTED:vault]")
         } else {
             arc_out.starts_with("tool_error=true|")
-                && arc_out.contains("can show other people's messages")
+                && arc_out.contains("needs Own or Family trust")
                 && !arc_out.contains("obl-secret-1")
                 && !arc_out.contains(vault_secret)
         };
