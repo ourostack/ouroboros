@@ -4916,7 +4916,7 @@ impl Daemon {
                         "target": {"kind": "job", "id": job_id},
                         "state": "done",
                         "summary": format!("Job {job_id} is {}.", job.status.as_str()),
-                        "postcondition": {"checked": true, "holds": job.status != ouro_arc::JobStatus::Running, "how": "process group terminated and status recorded in arc"},
+                        "postcondition": {"checked": true, "holds": job.status != ouro_arc::JobStatus::Running, "how": "everything the job started was looked for and ended, and its status recorded in arc"},
                         "receipt": null,
                         "next": [],
                     },

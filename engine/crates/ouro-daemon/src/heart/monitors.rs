@@ -267,8 +267,10 @@ fn step(
                         monitor.resume_job = false;
                         monitor.start_again = false;
                     }
-                    if wake.last {
-                        let _ = jobs.kill(&monitor.job_id);
+                    if wake.last
+                        && let Err(e @ JobError::LeftRunning(..)) = jobs.stop(&monitor.job_id)
+                    {
+                        wake.left_running = Some(e.to_string());
                     }
                     wake.tail = job.map_or_else(String::new, |j| {
                         daemon.redactor().redact(&jobs.log_tail(&j, TAIL_BYTES))
@@ -556,13 +558,7 @@ fn follow_job(
         Err(_) => return false,
     };
     // It can be cut off while the rest of it runs on, and then a second copy mustn't start.
-    let left = job.as_ref().map_or(Ok(false), |j| jobs.end_left_behind(j));
-    let job = match left {
-        Ok(false) => job,
-        // It had left something, so now it isn't recorded as exited.
-        _ => jobs.status(&monitor.job_id).ok(),
-    };
-    let beside = match left {
+    let beside = match job.as_ref().map_or(Ok(false), |j| jobs.end_left_behind(j)) {
         Ok(ended) => {
             if ended {
                 daemon.telemetry_sink().emit(
@@ -600,13 +596,16 @@ fn follow_job(
         })
     };
     let restarted = job.as_ref().is_some_and(|j| jobs.ended_by_restart(j));
-    // SIGKILL can take the command and leave the job's shell to write 137 down. A standing watch
-    // with wakes left hasn't finished then. For any other, the code is the answer, so it's told.
+    // SIGKILL can take the command and leave the job's shell to write 137 down, and any signal can
+    // take a shell and leave what it ran. A standing watch with wakes left hasn't finished then.
+    // For any other, the code is the answer, so it's told.
+    let code = job.as_ref().and_then(|j| j.exit_code);
     let killed = monitor.wake_on == WakeOn::Line
         && monitor.max_wakes > 1
         && monitor.wakes + u32::from(!monitor.matched.is_empty()) < monitor.max_wakes
         && now_ms < monitor.expires_at_ms
-        && job.as_ref().and_then(|j| j.exit_code) == Some(128 + 9);
+        && (code == Some(128 + 9)
+            || code.is_some() && job.as_ref().is_some_and(|j| jobs.was_cut_off(j)));
     if killed && !caught_up {
         return false; // the new job has a log of its own, so this one is read to its end first
     }
@@ -710,7 +709,7 @@ fn follow_job(
                 }
                 Err(NotStarted::Beside(_)) => monitor.ended = end("left_running", None),
                 Err(_) if resume => monitor.ended = end("resume_failed", None),
-                Err(_) if killed => monitor.ended = end("exited", Some(128 + 9)),
+                Err(_) if killed => monitor.ended = end("exited", code),
                 Err(_) => monitor.ended = end("crashed", None),
             }
         }
@@ -965,6 +964,7 @@ fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<MonitorWake> {
         exit_code: ended.as_ref().and_then(|e| e.exit_code),
         tail: String::new(),
         last: ended.is_some() || monitor.wakes >= monitor.max_wakes,
+        left_running: None,
         at_ms: now_ms,
         attempts: 0,
     })
@@ -1393,9 +1393,12 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
             let code = wake.exit_code.map(|c| format!(" with code {c}"));
             format!("it exited{}", code.unwrap_or_default())
         }
+        "expired" if wake.left_running.is_some() => {
+            "it expired before its condition held".to_string()
+        }
         "expired" => "it expired, so it was stopped before its condition held".to_string(),
         "resume_failed" => "its command couldn't be started again unattended; check the command and permissions before setting a new watch".into(),
-        "left_running" => "it was cut off from outside".into(),
+        "left_running" => "what its last run left couldn't be stopped, so no second copy was started".into(),
         // `crashed`: a job stopped by hand never wakes.
         _ if monitor.failed_starts > 0 => format!(
             "its process vanished, and starting it again failed {} times in a row, a minute apart; \
@@ -1446,20 +1449,19 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
     if !wake.tail.trim().is_empty() {
         text.push_str(&format!("End of its output:\n{}\n", wake.tail.trim_end()));
     }
-    let ended = monitor.ended.as_ref().map(|end| end.reason.as_str());
-    let left_running = ended == Some("left_running") || wake.reason == "left_running";
-    let finished = if left_running {
-        format!(
-            "The watch is finished, but something that may be its command still runs and couldn't \
-             be stopped, so no second copy was started. `job_kill` with job_id {} says which \
-             process that is; stop it before you start the command again.",
-            monitor.job_id
-        )
-    } else {
-        "The watch is finished and its job stopped.".into()
+    let finished = match &wake.left_running {
+        Some(left) => format!(
+            "The watch is finished, but {left}. Look at that process, and stop it with `job_kill` \
+             or by its id before you start the command again."
+        ),
+        None => "The watch is finished and its job stopped.".into(),
     };
     text.push_str(&still_watching(monitor, wake, task_id, &finished));
-    if wake.last && wake.reason != "expired" && !left_running && monitor.wakes < monitor.max_wakes {
+    if wake.last
+        && wake.reason != "expired"
+        && wake.left_running.is_none()
+        && monitor.wakes < monitor.max_wakes
+    {
         text.push_str(&format!(
             "That was with {} of {} wakes used. If you fix its script, call `tune_watch` with id \
              `{task_id}` and status `restart` in this turn and it watches on; don't set a new \

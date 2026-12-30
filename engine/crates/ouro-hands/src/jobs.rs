@@ -31,9 +31,7 @@ pub enum JobError {
     Io(String),
     #[error("job `{0}` wasn't stopped: its process couldn't be checked just now ({1}). Try again.")]
     Unchecked(String, std::io::Error),
-    #[error(
-        "job `{0}` lost its shell, and something it may have started still runs (process {1}): {2}"
-    )]
+    #[error("job `{0}` ended, but something it may have started still runs (process {1}): {2}")]
     LeftRunning(String, String, &'static str),
 }
 
@@ -75,10 +73,10 @@ const RECORD_WAIT: Duration = Duration::from_secs(1);
 // 1s: agent slugger-mini 2026-12-29, ouroboros#5188, a killed process ends in milliseconds; guess
 const END_WAIT: Duration = Duration::from_secs(1);
 
-/// Whether a shell noted that HUP, INT, KILL or TERM ended its command, which then can leave what
-/// it started just as the shell can.
-fn cut_off(noted: i32) -> bool {
-    matches!(noted - 128, 1 | 2 | 9 | 15)
+/// Whether an exit code is one a shell gives for a command that a signal ended, which then can leave
+/// what it started just as the shell can.
+fn signalled(code: i32) -> bool {
+    (129..=192).contains(&code)
 }
 
 /// Ends what still runs of the job process `first` started, and says whether anything did, or may
@@ -121,6 +119,12 @@ fn token(raw: u64) -> u64 {
 
 fn exit_file(dir: &Path, id: &str) -> PathBuf {
     dir.join(id).join("exit")
+}
+
+/// Notes that a job was cut off: its shell was lost, or what its command started was still there
+/// after a signal ended that. Its exit code alone can't say so.
+fn note_cut_off(dir: &Path, id: &str) {
+    let _ = std::fs::write(dir.join(id).join("cut-off"), "");
 }
 
 fn read_exit(dir: &Path, id: &str) -> Option<i32> {
@@ -353,32 +357,27 @@ impl JobManager {
                     return;
                 };
                 // A shell notes how its command ended, unless a signal ended the shell first. A watch
-                // starts its command again, so what is left of this copy is ended here, before the
-                // shell's id is free. Of any other job it runs on: nothing takes its place.
-                let by_signal = ended_by_signal(&detached.child);
-                let lost = match read_exit(&dir, &job_id) {
-                    Some(noted) => watched && cut_off(noted) && end_rest(detached.pid),
-                    None if by_signal && watched => {
+                // can start its command again, so what is left of this copy is ended here, before
+                // the shell's id is free. Of any other job it runs on: nothing takes its place.
+                if watched {
+                    let by_signal = ended_by_signal(&detached.child); // waits for the shell to end
+                    let noted = read_exit(&dir, &job_id);
+                    let lost = by_signal && noted.is_none();
+                    if lost {
                         kill_tree(detached.pid, detached.container.as_ref());
-                        end_rest(detached.pid);
-                        true
                     }
-                    None => {
-                        by_signal && members(detached.pid).map_or(true, |left| !left.is_empty())
+                    let left = (lost || noted.is_some_and(signalled)) && end_rest(detached.pid);
+                    if lost || left {
+                        note_cut_off(&dir, &job_id);
                     }
-                };
+                }
                 let status = detached.child.wait().ok();
                 let code =
                     read_exit(&dir, &job_id).or_else(|| status.and_then(ouro_sandbox::exit_code));
-                let (ended, code) = if lost {
-                    (JobStatus::Dead, None)
-                } else {
-                    (JobStatus::Exited, code)
-                };
                 if let Ok(Some(job)) = store.get_job(&job_id)
                     && job.status == JobStatus::Running
                 {
-                    let _ = store.set_job_status(&job_id, job.generation, ended, code);
+                    let _ = store.set_job_status(&job_id, job.generation, JobStatus::Exited, code);
                 }
                 no_longer_waits(&job_id);
             })
@@ -454,6 +453,12 @@ impl JobManager {
                 .is_ok_and(|ended| booted_at().is_some_and(|boot| ended < boot))
     }
 
+    /// Whether the job was cut off, by what [`note_cut_off`] noted, so its exit code is no end of
+    /// its command's own.
+    pub fn was_cut_off(&self, job: &JobRecord) -> bool {
+        self.dir.join(&job.job_id).join("cut-off").exists()
+    }
+
     pub fn list(&self) -> Result<Vec<JobRecord>, JobError> {
         Ok(self.store.list_jobs(None)?)
     }
@@ -521,8 +526,7 @@ impl JobManager {
     }
 
     /// Ends what still runs of a job that was killed or cut off, and says whether there was
-    /// anything; a job recorded as exited is then `dead`. An error means a copy of its command may
-    /// still run.
+    /// anything. An error means a copy of its command may still run.
     pub fn end_left_behind(&self, job: &JobRecord) -> Result<bool, JobError> {
         self.end_left_with(job, inspect_process)
     }
@@ -535,10 +539,11 @@ impl JobManager {
         job: &JobRecord,
         inspect: impl Fn(u32) -> Look,
     ) -> Result<bool, JobError> {
-        let ended_early = match (job.status, read_exit(&self.dir, &job.job_id)) {
-            (JobStatus::Running, _) => false,
-            (JobStatus::Killed, _) | (JobStatus::Dead, None) => true,
-            (_, noted) => noted.is_some_and(cut_off),
+        let ended_early = match job.status {
+            JobStatus::Running => false,
+            JobStatus::Killed => true,
+            JobStatus::Dead => read_exit(&self.dir, &job.job_id).is_none(),
+            JobStatus::Exited => job.exit_code.is_some_and(signalled),
         };
         if !ended_early || !self.this_boot(job) || self.store.elsewhere()(job.machine_id.as_deref())
         {
@@ -559,10 +564,7 @@ impl JobManager {
             if left.is_empty() {
                 return Ok(ended);
             }
-            if job.status == JobStatus::Exited {
-                let (id, dead) = (&job.job_id, JobStatus::Dead);
-                let _ = self.store.set_job_status(id, job.generation, dead, None);
-            }
+            note_cut_off(&self.dir, &job.job_id);
             known = known || left.iter().any(|p| holds_open(*p, job.log_path.as_ref()));
             let why = if !known {
                 "it can't be told from another program's, so it was left alone"
@@ -738,32 +740,35 @@ mod tests {
             soon(|| std::fs::remove_dir(dir.path().join("moved")).is_ok());
             job
         };
-        let ends_as = |job: &JobRecord, status| {
+        let exits = |job: &JobRecord, code| {
             soon(|| jobs.status(&job.job_id).unwrap().status != JobStatus::Running);
-            assert_eq!(jobs.status(&job.job_id).unwrap().status, status);
+            let job = jobs.status(&job.job_id).unwrap();
+            assert_eq!((job.status, job.exit_code), (JobStatus::Exited, Some(code)));
         };
         let gone = |job: &JobRecord| members(job.pid).unwrap().is_empty();
-        for name in ["-KILL", "-TERM", "-HUP"] {
+        for (name, code) in [("-KILL", 137), ("-TERM", 143), ("-HUP", 129)] {
             let job = started(true);
             signal(name, job.pid);
-            ends_as(&job, JobStatus::Dead);
+            exits(&job, code);
+            assert!(jobs.was_cut_off(&job));
             soon(|| gone(&job));
         }
 
         // Nothing starts any other job again, so its work goes on until it is stopped.
         let job = started(false);
         signal("-KILL", job.pid);
-        ends_as(&job, JobStatus::Dead);
+        exits(&job, 137);
         assert!(!gone(&job));
         jobs.stop(&job.job_id).unwrap();
         assert!(gone(&job));
         let helper = "sleep 60 & exit 137";
         let id = jobs.start(&spec, helper, dir.path(), "s").unwrap();
         let job = store.get_job(&id).unwrap().unwrap();
-        ends_as(&job, JobStatus::Exited);
+        exits(&job, 137);
         assert!(!gone(&job));
         jobs.stop(&id).unwrap();
         assert!(gone(&job));
+        exits(&job, 137);
 
         let job = started(false);
         assert_eq!(jobs.stop(&job.job_id).unwrap().status, JobStatus::Killed);
@@ -821,7 +826,8 @@ mod tests {
         assert!(jobs.end_left_behind(&exited).unwrap());
         assert_eq!(runs(ours.pid), 0);
         let gone = jobs.status("job-ours").unwrap();
-        assert_eq!(gone.status, JobStatus::Dead);
+        assert_eq!(gone.exit_code, Some(137));
+        assert!(jobs.was_cut_off(&gone));
         assert!(!jobs.end_left_behind(&gone).unwrap());
 
         // Another program has the job's id by now, and then only what that left does.

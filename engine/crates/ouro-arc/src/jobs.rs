@@ -412,7 +412,8 @@ pub struct JobMonitor {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MonitorEnd {
     /// `exited`, `expired` (stopped at its expiry), `crashed` (vanished and could not be started
-    /// again) or `stopped` (killed by the agent or a person).
+    /// again), `left_running` (the old copy couldn't be stopped, so no new one was started) or
+    /// `stopped` (killed by the agent or a person).
     pub reason: String,
     #[serde(default)]
     pub exit_code: Option<i32>,
@@ -434,6 +435,9 @@ pub struct MonitorWake {
     pub tail: String,
     /// True when the monitor stops after this wake.
     pub last: bool,
+    /// What of the job couldn't be stopped at the last wake, and which process that is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_running: Option<String>,
     pub at_ms: u64,
     /// Times this wake's turn has been run again after failing or being cut off.
     #[serde(default)]

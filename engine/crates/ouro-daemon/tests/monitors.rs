@@ -3150,7 +3150,8 @@ fn copies(w: &World) -> (usize, usize) {
 #[test]
 fn a_watch_that_lost_only_a_shell_runs_one_copy_and_hears_it() {
     // The shell around the command, or the one that runs it.
-    for (outer, signal) in [(true, "-9"), (true, "-15"), (false, "-9"), (false, "-15")] {
+    let inner = ["-KILL", "-TERM", "-HUP", "-QUIT", "-USR1"].map(|signal| (false, signal));
+    for (outer, signal) in [(true, "-KILL"), (true, "-TERM")].into_iter().chain(inner) {
         let case = format!("outer: {outer}, {signal}");
         let w = world();
         let id = w
@@ -3192,18 +3193,53 @@ fn a_watch_that_lost_only_a_shell_runs_one_copy_and_hears_it() {
     }
 }
 
+/// A command that ended by itself isn't run again for its code or a helper it left.
+#[cfg(unix)]
+#[test]
+fn a_watch_whose_command_finished_tells_its_code_and_runs_once() {
+    for code in [129, 137, 143] {
+        for when in [
+            json!({"wake_on": "exit"}),
+            json!({"wake_on": "line", "match": "^NEWS"}),
+        ] {
+            let w = world();
+            let command = format!("sleep 60 & echo $! >> pids; exit {code}");
+            let id = w.monitor(&command, when.clone()).unwrap();
+            assert!(wait_for(|| w.job(&id).status != JobStatus::Running));
+            assert_eq!(w.scheduler.tick().monitors_fired, [id.as_str()], "{when}");
+            let told = w.model.all().pop().unwrap();
+            assert!(
+                told.contains(&format!("it exited with code {code}")),
+                "{told}"
+            );
+            assert!(told.contains("its job stopped"), "{told}");
+            assert!(wait_for(|| copies(&w) == (1, 0)), "{code} {when}");
+        }
+    }
+}
+
 /// The shell went while no daemon ran. What it left is ended when it holds the job's log; else it
 /// may be another program's, so it isn't touched, and no second copy starts beside it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_shell_lost_while_no_daemon_ran_never_makes_two_copies() {
     use std::os::unix::process::CommandExt;
-    for case in ["known", "known, cancelled", "unknown", "unknown, expired"] {
+    for case in [
+        "known",
+        "known, cancelled",
+        "unknown",
+        "unknown, expired",
+        "unknown, matched",
+    ] {
         let w = world();
         let id = w
             .monitor(
                 "echo up >> starts; echo started; sleep 60",
-                json!({"wake_on": "exit", "expires_in_minutes": 60}),
+                if case == "unknown, matched" {
+                    json!({"wake_on": "line", "match": "^NEWS", "expires_in_minutes": 60})
+                } else {
+                    json!({"wake_on": "exit", "expires_in_minutes": 60})
+                },
             )
             .unwrap();
         w.wait_output(&id, "started");
@@ -3246,6 +3282,17 @@ fn a_shell_lost_while_no_daemon_ran_never_makes_two_copies() {
 
         if case == "known, cancelled" {
             w.call("cancel_scheduled_task", json!({"id": id}));
+        }
+        if case == "unknown, matched" {
+            std::fs::write(&log, "NEWS\n").unwrap();
+            assert_eq!(w.scheduler.tick().monitors_fired, [id.as_str()]);
+            let told = w.model.all().pop().unwrap();
+            assert!(told.contains("Matched lines:\nNEWS\n"), "{told}");
+            assert!(told.contains("still runs (process "), "{told}");
+            assert!(!told.contains("its job stopped"), "{told}");
+            assert_eq!(left(), 1);
+            ouro_sandbox::kill_group(group);
+            continue;
         }
         assert!(w.scheduler.tick().monitors_fired.is_empty(), "{case}");
         if case.starts_with("known") {
