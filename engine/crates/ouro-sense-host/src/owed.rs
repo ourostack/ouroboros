@@ -124,7 +124,8 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 impl Host {
-    /// The owed messages in `p`'s chat, other than `except` (the turn running now).
+    /// The owed messages in `p`'s chat, other than `except` (the turn running now) and those that
+    /// another copy of the agent has answered.
     pub(super) fn owed_here(&self, p: &InboundParams, except: &str) -> Vec<OwedMessage> {
         let since = self.now().saturating_sub(OWED_WINDOW_MS);
         match self
@@ -132,10 +133,11 @@ impl Host {
             .store
             .owed_in_chat(&p.transport, &p.conversation_id, since)
         {
-            Ok(owed) => owed
-                .into_iter()
-                .filter(|m| m.inbound_key != except)
-                .collect(),
+            Ok(mut owed) => {
+                owed.retain(|m| m.inbound_key != except);
+                self.drop_answered_elsewhere(&mut owed);
+                owed
+            }
             Err(e) => {
                 self.emit(
                     "owed_read_failed",
@@ -277,20 +279,20 @@ impl Host {
     }
 
     /// For a recovery turn: the message that failed and the chat's other owed messages. A
-    /// replay of owed messages has no message of its own, so its newest owed one stands in.
-    pub(super) fn recovery_owed(&self, ctx: &Ctx<'_>) -> (String, Vec<OwedMessage>, bool) {
+    /// replay of owed messages has no message of its own, so its newest owed one stands in; `None`
+    /// when nothing is owed any more.
+    pub(super) fn recovery_owed(&self, ctx: &Ctx<'_>) -> Option<(String, Vec<OwedMessage>, bool)> {
         let mut owed = self.owed_here(&ctx.job.params, &ctx.job.key);
         let check_first = ctx.check_imessage || owed.iter().any(uncertain_imessage);
         let p = &ctx.job.params;
-        if is_owed_replay(&ctx.job.key)
-            && let Some(newest) = owed.last()
-        {
+        if is_owed_replay(&ctx.job.key) {
+            let newest = owed.last()?;
             let notes = self.take_notes(ctx, &conv_key(&p.transport, &p.conversation_id), &owed);
             let asked = notes + &message_text(&newest.payload);
             owed.pop();
-            return (asked, owed, check_first);
+            return Some((asked, owed, check_first));
         }
-        (ctx.asked.clone(), owed, check_first)
+        Some((ctx.asked.clone(), owed, check_first))
     }
 
     /// The flag that says turn `inbound_key` failed on this build for a reason no retry fixes.

@@ -2651,7 +2651,9 @@ impl Host {
     /// One worker per conversation: FIFO, so a conversation never has two turns in flight.
     /// `first` is the job its turn record was opened with.
     fn drain(&self, ck: &str, first: Job) {
+        let sense = first.sense_id.clone();
         let mut next = Some(first);
+        let mut elsewhere = false;
         while let Some(mut job) = next {
             // Asked of each message by itself: the next one may not have been answered.
             let answered = self.answered_while_away(&job);
@@ -2687,7 +2689,12 @@ impl Host {
             if !job.is_handed() && following.as_ref().is_none_or(|job| job.key != key) {
                 self.release(&key);
             }
+            elsewhere = !owed::is_owed_replay(&key) && self.settled_elsewhere(&key);
             next = following;
+        }
+        // What the chat owed from before was left to that turn, and it answered nothing.
+        if elsewhere {
+            self.replay_owed(&sense);
         }
     }
 
@@ -3919,7 +3926,9 @@ impl Host {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
-        let (asked, earlier, check_first) = self.recovery_owed(ctx);
+        let Some((asked, earlier, check_first)) = self.recovery_owed(ctx) else {
+            return;
+        };
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         // The brief quotes only the first of the messages the turn took in, so side words about that
         // one say nothing of the rest.
@@ -3951,7 +3960,9 @@ impl Host {
         let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         let answered = !ctx.recovery_failed
             && ctx.sent > 0
-            && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent));
+            && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent))
+            // Another copy's answer says nothing of the earlier messages this turn was shown.
+            && !self.settled_elsewhere(&ctx.job.key);
         if finished && (ctx.wrote || answered) {
             self.settle_owed(&ctx.job.key);
         }

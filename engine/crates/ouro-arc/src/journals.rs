@@ -249,7 +249,8 @@ SELECT i.idempotency_key,
        END,
        coalesce((SELECT b.generation FROM runtime_blobs b WHERE b.key =
                  'session_history:' || json_extract(i.payload, '$.session')), 0),
-       CASE WHEN {later} THEN NULL
+       -- That its own answer stayed here says nothing of the later turn's.
+       CASE WHEN {later} THEN nullif({own}, 0)
             WHEN json_extract(i.payload, '$.params.transport_meta.relay') IS NULL
             THEN coalesce({own}, {waited}, {joined}) ELSE {own} END
 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
@@ -2615,6 +2616,49 @@ mod tests {
         assert_eq!((went_out("one"), went_out("two")), (Some(true), Some(true)));
         assert_eq!(went_out("three"), None);
         assert_eq!(went_out("handed"), None, "the answer may have left it out");
+    }
+
+    #[test]
+    fn other_copies_hear_that_a_later_turn_answered_a_message_that_had_failed() {
+        // Whether another machine gave the later answer, whether the failed one may have arrived,
+        // and what the other copies hear.
+        for (elsewhere, sent, state, went_out) in [
+            (false, false, "done", None),
+            (false, true, "done", Some(true)),
+            (true, false, "open", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ArcStore::open_bundle(dir.path()).unwrap();
+            for key in ["one", "two"] {
+                let text = json!([{"kind": "text", "text": "Hello"}]);
+                let event = InboundEvent {
+                    transport: "teams",
+                    idempotency_key: key,
+                    payload: &json!({"params": {"conversation_id": "a:chat", "content_blocks": text}}),
+                };
+                store.record_inbound(&event, 1).unwrap();
+            }
+            store.begin_turn("one", 1, 2).unwrap();
+            if sent {
+                let answer = SideEffectAttempt {
+                    idempotency_key: "out:one:1",
+                    action: "send_message",
+                    digest: "digest",
+                    supports_idempotency: false,
+                    can_reconcile: false,
+                };
+                store.begin_side_effect(&answer, 3).unwrap();
+            }
+            store.fail_turn("one", "the provider is down", 1).unwrap();
+            store.begin_turn("two", 1, 5).unwrap();
+            if elsewhere {
+                store.settle_elsewhere(&["two".into()], 6).unwrap();
+            }
+            store.complete_turn("two").unwrap();
+            let turns = store.recent_turns(0, 10).unwrap();
+            let one = turns.into_iter().find(|t| t.key == "one").unwrap();
+            assert_eq!((one.state.as_str(), one.went_out), (state, went_out));
+        }
     }
 
     #[test]

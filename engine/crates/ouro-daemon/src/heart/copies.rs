@@ -424,6 +424,15 @@ impl State {
         peers.any(|p| settled_in(&p.note.turns, key, &what))
     }
 
+    /// Whether another copy settled the message `key` of `sense`. Where only one copy hears a
+    /// message, an answer that never left that one is still to give.
+    fn any_answered(&self, key: &str, sense: &str) -> bool {
+        let every = HEARD_BY_EVERY_COPY.contains(&sense);
+        self.any_settled(key, sense, |t| {
+            t.state == "done" && (every || t.went_out != Some(false))
+        })
+    }
+
     /// Whether another copy has had any of the messages `keys`.
     fn any_has(&self, keys: &[String]) -> bool {
         let mut turns = self.peers.values().flat_map(|p| &p.note.turns);
@@ -2126,7 +2135,7 @@ impl OtherCopies for Copies {
     }
 
     fn done(&self, key: &str, sense: &str) -> bool {
-        lock(&self.state).any_settled(key, sense, |t| t.state == "done")
+        lock(&self.state).any_answered(key, sense)
     }
 
     fn given(&self, key: &str) -> Say {
@@ -2186,6 +2195,18 @@ impl OtherCopies for Copies {
         }
         self.look_now();
         answered(&lock(&self.state))
+    }
+
+    fn answered_of(self: Arc<Self>, keys: &[String], sense: &str) -> Vec<String> {
+        let answered = || -> Vec<String> {
+            let state = lock(&self.state);
+            let keys = keys.iter().filter(|key| state.any_answered(key, sense));
+            keys.cloned().collect()
+        };
+        if answered().len() < keys.len() {
+            self.look_now();
+        }
+        answered()
     }
 
     fn tell(self: Arc<Self>, keys: &[String], cut_off: bool) {

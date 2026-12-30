@@ -303,6 +303,30 @@ fn a_recovery_turn_that_answered_with_send_message_settles_the_chat() {
 }
 
 #[test]
+fn a_failed_turn_that_had_written_settles_the_earlier_messages_it_was_shown() {
+    let (runner, _) = model(|req| {
+        if req.clean_context && req.text.contains("The second") {
+            return TurnReply::Silent;
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start(None, "v1", runner.clone(), T15);
+    let (client, _) = connected(&d);
+    send(&d, &client, &in_group("w1", "juno-ext", "The first"));
+    assert_eq!(owed(&d), [(GROUP.to_string(), 1)]);
+    runner
+        .wrote
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    send(&d, &client, &in_group("w2", "juno-ext", "The second"));
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+#[test]
 fn a_recovery_turn_quotes_the_chats_other_owed_messages_and_answers_by_default() {
     // The recovery turn fails on the first message, then answers on the second.
     let recoveries = Arc::new(Mutex::new(0));

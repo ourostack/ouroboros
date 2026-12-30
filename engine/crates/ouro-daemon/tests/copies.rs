@@ -4727,11 +4727,76 @@ fn an_answer_from_the_other_machine_leaves_an_earlier_question_only_this_one_had
     assert_eq!(sent_by(&there), 1);
     hangs.store(false, SeqCst);
     assert!(first.host.wait_idle(Duration::from_secs(30)));
-    assert_eq!(sent_by(&teams), 0);
-    let owed = store.owed_inbound(0).unwrap();
-    let owed: Vec<_> = owed.iter().flat_map(|chat| &chat.messages).collect();
-    assert_eq!(owed.len(), 1);
-    assert_eq!(owed[0].inbound_key, earlier.idempotency_key);
+    // It drops its answer to that, and then answers the earlier one.
+    w.pass_for_chats(3 * MINUTE, &[&first, &second]);
+    assert!(store.owed_inbound(0).unwrap().is_empty());
+    assert_eq!(first.asked("question one"), 1);
+    assert!(first.asked("question zero") > 0);
+    assert!(sent_by(&teams) > 0);
+    assert_eq!(sent_by(&there), 1);
+}
+
+/// Records on `copy` that its turn on the Teams message `p` failed for good, and gives its key.
+fn gives_up_on(w: &World, copy: &Copy, p: &InboundParams) -> String {
+    let key = format!("teams:teams:{}", p.idempotency_key);
+    let event = ouro_arc::InboundEvent {
+        transport: "teams",
+        idempotency_key: &key,
+        payload: &json!({"sense_id": "teams", "params": p}),
+    };
+    copy.store.record_inbound(&event, w.clock.now_ms()).unwrap();
+    copy.store.fail_turn(&key, "down", 0).unwrap();
+    key
+}
+
+#[test]
+fn a_machine_that_only_slept_does_not_answer_what_it_gave_up_and_the_other_answered() {
+    let w = World::new();
+    let first = w.start("mini");
+    let teams = w.teams_on(&first);
+    w.pass(MINUTE, &[&first]);
+    w.copy_database();
+    gives_up_on(&w, &first, &w.in_teams());
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    assert!(there.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    w.pass_for_chats_while_busy(3 * MINUTE, &[&second]);
+    assert_eq!(sent_by(&there), 1);
+    // It hears the next question before its beat has read the other one's notes.
+    let two = also_in_teams(&w, "two");
+    assert!(teams.sense.send_inbound(&two).unwrap().accepted);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(sent_by(&teams), 1);
+    assert_eq!(first.asked("question two"), 1);
+    assert_eq!(first.asked("question one"), 0);
+    assert!(first.store.owed_inbound(0).unwrap().is_empty());
+}
+
+#[test]
+fn an_unconfirmed_answer_the_other_machine_gave_too_leaves_an_earlier_question_owed() {
+    let w = World::new();
+    let first = w.start("mini");
+    let teams = w.teams_that(&first, true);
+    w.pass(MINUTE, &[&first]);
+    w.copy_database();
+    gives_up_on(&w, &first, &also_in_teams(&w, "zero"));
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    drop(first);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    assert!(there.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    assert_eq!(sent_by(&there), 1);
+    let first = w.start("mini");
+    let back = w.teams_on(&first);
+    w.pass_for_chats(3 * MINUTE, &[&first, &second]);
+    assert_eq!(sent_by(&there), 1);
+    assert_eq!(sent_by(&back), 1, "only the earlier question is answered");
+    assert!(first.asked("question zero") > 0);
+    assert!(first.store.owed_inbound(0).unwrap().is_empty());
 }
 
 #[test]
@@ -4787,6 +4852,17 @@ fn an_answer_is_checked_again_when_the_first_look_failed() {
 
 #[test]
 fn a_question_that_failed_here_and_was_answered_there_is_not_answered_again_as_owed() {
+    failed_here_and_answered_there(5);
+}
+
+#[test]
+fn a_question_given_up_here_and_answered_there_is_not_answered_again_as_owed() {
+    failed_here_and_answered_there(0);
+}
+
+/// `mini` owes an earlier question that only it has. Its try at the next one fails, with `tries`
+/// allowed, and `studio` answers that one before `mini` starts again.
+fn failed_here_and_answered_there(tries: u32) {
     let w = World::new();
     let first = w.start("mini");
     let teams = w.teams_on(&first);
@@ -4814,7 +4890,7 @@ fn a_question_that_failed_here_and_was_answered_there_is_not_answered_again_as_o
     teams.sense.shutdown();
     until_teams_is_gone(&first);
     drop(first);
-    store.fail_turn(&key_of(&message), "down", 5).unwrap();
+    store.fail_turn(&key_of(&message), "down", tries).unwrap();
     drop(store);
     let second = w.start("studio");
     let there = w.teams_on(&second);
