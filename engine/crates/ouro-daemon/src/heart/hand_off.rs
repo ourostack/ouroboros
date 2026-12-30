@@ -304,6 +304,58 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input[key].as_str().filter(|s| !s.trim().is_empty())
 }
 
+/// A message id alone doesn't mean there is a thread. Keep an unknown address (the message
+/// may be on another machine), and a thread started since the request by either side.
+fn answer_to(store: &ArcStore, input: &Value) -> Result<Value, String> {
+    let to = crate::hands::tools::destination(input).map_err(|e| format!("`answer_to`: {e}"))?;
+    let Some(id) = to.in_reply_to else {
+        return Ok(input.clone());
+    };
+    // The sense host journals the message itself; a directly run turn journals its ReplyTo.
+    // A sent message's thread_id alone doesn't put it in a thread: only in_reply_to does.
+    let sql = "WITH request AS (
+        SELECT transport, coalesce(
+            nullif(trim(payload ->> '$.params.thread_id'), ''),
+            nullif(trim(payload ->> '$.params.transport_meta.reply_to.message_id'), ''),
+            nullif(trim(payload ->> '$.reply_to.in_reply_to'), '')
+        ) AS parent
+        FROM inbound_journal
+        WHERE coalesce(payload ->> '$.sense_id', payload ->> '$.reply_to.sense', transport) = ?1
+          AND coalesce(payload ->> '$.params.conversation_id', payload ->> '$.reply_to.conversation_id') = ?2
+          AND trim(coalesce(payload ->> '$.params.transport_meta.message_id',
+                            payload ->> '$.params.transport_meta.message_guid',
+                            payload ->> '$.reply_to.message_id')) = ?3
+          AND payload ->> '$.params.transport_meta.reaction' IS NULL
+          AND payload ->> '$.params.transport_meta.late_transcript' IS NULL
+        ORDER BY seq DESC LIMIT 1
+    )
+    SELECT 'true' FROM request r WHERE r.parent IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM inbound_journal
+        WHERE transport = r.transport AND json_extract(payload, '$.params.conversation_id') = ?2
+          AND coalesce(payload ->> '$.sense_id', transport) = ?1
+          AND payload ->> '$.params.transport_meta.reaction' IS NULL
+          AND (trim(payload ->> '$.params.thread_id') = ?3
+            OR trim(payload ->> '$.params.transport_meta.reply_to.message_id') = ?3)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM side_effect_journal j JOIN side_effect_payloads p USING (idempotency_key)
+        WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
+          AND p.payload ->> '$.transport' = r.transport
+          AND p.payload ->> '$.conversation_id' = ?2 AND p.payload ->> '$.in_reply_to' = ?3
+      )";
+    let main = store
+        .find_payload(sql, &[to.sense, to.conversation_id, id])
+        .map_err(|e| format!("could not check the thread for `answer_to`: {e}"))?;
+    let mut address = input.clone();
+    if main.is_some()
+        && let Some(fields) = address.as_object_mut()
+    {
+        fields.remove("in_reply_to");
+    }
+    Ok(address)
+}
+
 /// The `hand_off` tool: hands a job off, says something to one, or asks from inside one.
 pub(crate) fn call(
     store: &ArcStore,
@@ -339,7 +391,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
     let answer_to = match &input["answer_to"] {
         Value::Null => None,
         to if text(to, "sense").is_some() && text(to, "conversation_id").is_some() => {
-            Some(to.clone())
+            Some(answer_to(store, to)?)
         }
         _ => {
             return Err(
