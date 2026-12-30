@@ -3,6 +3,7 @@
 //! web, plugins, skills) are in `ouro-hands`.
 
 pub(crate) mod approved_call;
+pub(crate) mod carry_on;
 pub(crate) mod chat_history;
 pub mod desk;
 mod friction_issue;
