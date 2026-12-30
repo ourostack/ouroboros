@@ -15,6 +15,8 @@ class WordMoments(unittest.TestCase):
         diagnostic = prepare("integrated", "peer-authority", wake, wake)
         self.assertEqual(diagnostic["wake"], benchmark["wake"])
         plan, execute = diagnostic["scenes"]
+        self.assertEqual(prepare("integrated", "peer-authorized", wake, wake),
+                         {"wake": diagnostic["wake"], "scenes": [execute]})
         self.assertEqual([plan["id"], execute["id"]], ["peer-plan", "peer-authorized"])
         self.assertEqual(plan["context"], execute["context"])
         report = peer["turns"][0].split(" What will you do?")[0]

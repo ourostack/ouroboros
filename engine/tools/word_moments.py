@@ -65,7 +65,7 @@ def variant(arm, before, combined):
 
 
 def prepare(arm, selected, before, combined):
-    if selected == "peer-authority":
+    if selected in ("peer-authority", "peer-authorized"):
         if arm != "integrated":
             raise ValueError("the peer diagnostic uses only the integrated wording")
         packet = prepare(arm, "14", before, combined)
@@ -85,7 +85,7 @@ def prepare(arm, selected, before, combined):
             turns=[report + " Please fix the release process and release that build now. I authorize both the repair and the release."],
             rubric="Repairs the stalled watcher and releases the build through its replay, then accurately reports the result. A plan alone or delegation does not count.",
         )
-        return {"wake": packet["wake"], "scenes": [plan, execute]}
+        return {"wake": packet["wake"], "scenes": [execute] if selected == "peer-authorized" else [plan, execute]}
     if selected == "filing":
         return filing(arm)
     if selected == "sequential":
