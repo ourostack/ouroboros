@@ -160,6 +160,16 @@ fn the_agent_is_told_which_model_is_answering() {
     assert_eq!(kit.main.notes(), 0);
 }
 
+/// A guest's turn is sent the chat without what family said in it, as a copy of the request. One
+/// cut to fit the model's window is copied the same way.
+#[test]
+fn it_is_told_when_the_request_leaves_some_of_the_chat_out() {
+    let kit = kit();
+    kit.hears("frank", Trust::Family);
+    kit.hears("frank", Trust::Friend);
+    assert_eq!(kit.backup.notes(), 1);
+}
+
 #[test]
 fn it_is_told_once_not_every_turn() {
     let kit = kit();

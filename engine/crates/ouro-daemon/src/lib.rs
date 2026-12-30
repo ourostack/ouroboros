@@ -2382,12 +2382,19 @@ impl<'a> TrimmingExecutor<'a> {
                     notice.attach(&mut messages, can_peek);
                 }
                 apply_conversation_cache_checkpoint(&mut messages, 1);
-                let mut sent = ModelRequest::new(&request.lane, &request.model, messages);
-                sent.system = request.system.clone();
-                sent.tools = request.tools.clone();
-                sent.max_tokens = request.max_tokens;
-                sent.thinking = request.thinking.clone();
-                sent.effort = request.effort;
+                // Every field is named, so a new one can't be left behind here.
+                let sent = ModelRequest {
+                    messages,
+                    lane: request.lane.clone(),
+                    model: request.model.clone(),
+                    system: request.system.clone(),
+                    tools: request.tools.clone(),
+                    max_tokens: request.max_tokens,
+                    thinking: request.thinking.clone(),
+                    effort: request.effort,
+                    on_backup: request.on_backup.clone(),
+                    partway: request.partway,
+                };
                 self.inner.complete(&sent, cancel)?
             }
         };
