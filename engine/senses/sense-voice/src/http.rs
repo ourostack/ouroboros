@@ -83,11 +83,10 @@ impl HttpResponse {
 pub enum Incoming {
     /// A plain request; the listener writes the returned response and closes.
     Request(HttpRequest),
-    /// A websocket upgrade: the handler owns the socket from here on. `leftover` holds bytes
-    /// read past the request head.
+    /// A websocket upgrade: hand the original socket to the handler. `leftover` holds bytes
+    /// read past the request head; parsing never duplicates the socket's handle.
     Upgrade {
         request: HttpRequest,
-        stream: TcpStream,
         leftover: Vec<u8>,
     },
 }
@@ -155,11 +154,7 @@ fn serve_connection(mut stream: TcpStream, max_body: usize, service: &Arc<dyn Ht
             let resp = service.request(req);
             let _ = write_response(&mut stream, &resp);
         }
-        Ok(Incoming::Upgrade {
-            request,
-            stream,
-            leftover,
-        }) => service.upgrade(request, stream, leftover),
+        Ok(Incoming::Upgrade { request, leftover }) => service.upgrade(request, stream, leftover),
         Err(resp) => {
             let _ = write_response(&mut stream, &resp);
         }
@@ -206,14 +201,7 @@ pub fn read_request(stream: &mut TcpStream, max_body: usize) -> Result<Incoming,
     };
     let leftover = buf[head_end..].to_vec();
     if request.wants_websocket() {
-        let Ok(owned) = stream.try_clone() else {
-            return Err(HttpResponse::text(500, "socket unavailable"));
-        };
-        return Ok(Incoming::Upgrade {
-            request,
-            stream: owned,
-            leftover,
-        });
+        return Ok(Incoming::Upgrade { request, leftover });
     }
     let length = match request.header("Content-Length").map(str::trim) {
         None => 0,

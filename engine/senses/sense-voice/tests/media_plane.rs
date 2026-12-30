@@ -191,11 +191,7 @@ impl FakeCloud {
                     ),
                 );
             }
-            Ok(Incoming::Upgrade {
-                request,
-                mut stream,
-                leftover,
-            }) => {
+            Ok(Incoming::Upgrade { request, leftover }) => {
                 let model = request.query_param("model");
                 let bearer = request.header("Authorization");
                 let refusal = match (request.path(), request.header("api-key")) {
