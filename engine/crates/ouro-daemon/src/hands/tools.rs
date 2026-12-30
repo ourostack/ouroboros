@@ -2337,7 +2337,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`). An A2A `submission` is receiver acceptance or relay queueing, not completion. Keep `message_id` for `sent_message_status`.",
+                "Send a message through a sense on this machine or another of yours. A copy takes up to 4 minutes (7 with files); its receipt says `via`. `in_reply_to` answers in a thread. In the current chat this replaces final text. Repeats within 10 minutes are flagged; repeating the call sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. Text from another session to a busy chat may be `handed` to its turn. A2A `submission` means receiver acceptance or relay queueing, not completion. Keep `message_id` for `sent_message_status`.",
                 json!({
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
