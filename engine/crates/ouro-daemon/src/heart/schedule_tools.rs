@@ -1397,7 +1397,7 @@ impl ToolExecutor for ScheduleTools {
             .in_chat(),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause or resume it, permanently cancel it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. A status change also reaches every connected copy and names any copy that could not confirm it. A cancelled habit cannot be resumed; create a new habit to replace it. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), run it after people stop messaging you (`after_activity`), pause or resume it, permanently cancel it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. A status change also reaches every connected copy and names any copy that could not confirm it. A cancelled habit cannot be resumed; create a new habit to replace it. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
