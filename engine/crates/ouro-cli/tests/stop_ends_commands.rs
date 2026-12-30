@@ -528,6 +528,136 @@ fn a_daemon_told_to_stop_writes_its_last_changes_first() {
     assert!(grep.status.success(), "{reply}");
 }
 
+/// Starts a daemon that finds its commands on `path`.
+#[cfg(unix)]
+fn start_with(root: &Path, path: &str) -> (Daemon, ControlClient) {
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+    daemon
+        .args(["up", "--foreground", "--bundle"])
+        .arg(root)
+        .env("PATH", path)
+        .env("HOME", root)
+        .env_remove("OURO_AGENT_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let daemon = Daemon(daemon.spawn().unwrap());
+    let client = wait_for("the daemon answers", || {
+        let desc = read_descriptor(root).filter(|d| d.pid == daemon.0.id())?;
+        let client = ControlClient::from_descriptor(&desc);
+        client.health().is_ok().then_some(client)
+    });
+    (daemon, client)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_daemon_told_to_stop_ends_bundle_tidying_and_still_writes_its_last_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for stop in ["-TERM", "control", "-KILL"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let agent_path = root.join("agent.json");
+        let mut agent: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&agent_path).unwrap()).unwrap();
+        agent["sync"] = json!({"enabled": true});
+        std::fs::write(&agent_path, agent.to_string()).unwrap();
+        let sh = |script: &str| {
+            let out = Command::new("sh")
+                .args(["-ec", script])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        sh(
+            r#"export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
+export GIT_AUTHOR_NAME=s GIT_AUTHOR_EMAIL=s@example.invalid
+export GIT_COMMITTER_NAME=s GIT_COMMITTER_EMAIL=s@example.invalid
+git init -q --bare -b main remote.git
+cd companion.ouro
+git init -q -b main
+git remote add origin ../remote.git
+git add -A && git commit -qm first
+git push -q origin main
+echo local > local.md
+cd .. && git clone -q remote.git other && cd other
+echo remote > remote.md && git add -A && git commit -qm remote
+git push -q origin main"#,
+        );
+
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let git = bin.join("git");
+        // A repack that takes a minute, in a child of git's, as the real one is.
+        std::fs::write(
+            &git,
+            r#"#!/bin/sh
+case " $* " in
+  *" gc --auto "*)
+    sh -c 'trap "echo asked > \"$1/state/tidy-asked\"; exit 1" TERM
+      echo $$ > "$1/state/pid.tmp"; mv "$1/state/pid.tmp" "$1/state/tidy-child"
+      sleep 60 & wait; touch "$1/state/tidied"' sh "$2"
+    exit ;;
+esac
+export PATH="${PATH#*:}"
+exec git "$@"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let (mut daemon, client) = start_with(&root, &path);
+        let child = wait_for("tidying runs", || {
+            assert!(daemon.0.try_wait().unwrap().is_none());
+            std::fs::read_to_string(root.join("state/tidy-child")).ok()
+        });
+        let child = child.trim();
+        assert!(signal("-0", child));
+        let both =
+            sh("git -C remote.git show main:local.md; git -C remote.git show main:remote.md");
+        assert_eq!(both, "local\nremote\n", "saved before it tidies");
+
+        let task = json!({"title": "ferns", "prompt": "water the ferns", "run_at": "2099-01-01T09:00:00Z"});
+        let message = json!({"message": format!("/tool schedule_task {task}"), "inbound_key": "p", "trust": "family"});
+        let reply = client.post_message("desk", &message).unwrap();
+        let told = Instant::now();
+        if stop == "control" {
+            client.shutdown().unwrap();
+        } else {
+            assert!(signal(stop, &daemon.0.id().to_string()));
+        }
+        let ended = daemon.0.wait().unwrap();
+        // `restart` gives a daemon 20 s before it stops it harder.
+        assert!(told.elapsed() < Duration::from_secs(20), "{stop}");
+        let by = match stop {
+            "-TERM" => Some(15),
+            "-KILL" => Some(9),
+            _ => None,
+        };
+        assert_eq!(ended.signal(), by);
+        // Nothing runs in a killed daemon, so the next one ends what it left and saves the rest.
+        let _next = (stop == "-KILL").then(|| start(&root));
+        if stop != "-KILL" {
+            let saved = Command::new("grep")
+                .args(["-rl", "water the ferns"])
+                .arg(root.join("arc"))
+                .output()
+                .unwrap();
+            assert!(saved.status.success(), "{stop}: {reply}");
+        }
+        wait_for("tidying is gone", || (!signal("-0", child)).then_some(()));
+        assert!(!root.join("state/tidied").exists());
+        // Git takes its locks away when it is asked to end, not when it is killed.
+        if stop != "control" {
+            // That one asks too, but waits only 250 ms, which a busy machine can miss.
+            assert!(root.join("state/tidy-asked").exists(), "{stop}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn the_daemon_after_one_that_was_killed_ends_the_command_it_left() {
