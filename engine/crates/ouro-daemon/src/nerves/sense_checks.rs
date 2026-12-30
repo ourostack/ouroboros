@@ -1326,6 +1326,46 @@ mod tests {
         assert_eq!(read(), (true, true));
     }
 
+    /// 2026-12-30: a side turn's answer was delivered, then the chat's own turn was given up on,
+    /// and doctor still said that the message had no reply.
+    #[test]
+    fn a_message_a_side_turn_answered_is_no_fault_when_its_own_turn_is_given_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        let (chat, key) = ("any;-;jordan", "imessage:imessage:1");
+        let payload = json!({"sense_id": "imessage", "params": {"transport": "imessage",
+            "conversation_id": chat, "content_blocks": [{"kind": "text", "text": "hi"}]}});
+        let event = InboundEvent {
+            transport: "imessage",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        arc.record_inbound(&event, NOW - 40 * MIN).unwrap();
+        arc.begin_turn(key, 1, NOW - 40 * MIN).unwrap();
+        arc.fail_turn(key, "it stood still", 1).unwrap();
+        let l = live(json!([connected("imessage")]), false);
+        let look = || run(&b, &db, Some(&l)).remove(0);
+
+        // Written but never delivered, it answers nobody.
+        let side = format!("side:{key}");
+        arc.save_side_effect_payload(&side, &json!({"conversation_id": chat}))
+            .unwrap();
+        reply(&arc, &side, NOW - 35 * MIN, false);
+        let unanswered = look();
+        assert!(!unanswered.ok());
+        assert_eq!(
+            unanswered.activity.latest_turn.as_deref(),
+            Some("abandoned")
+        );
+
+        arc.record_receipt(&side, &json!({}), NOW - 35 * MIN)
+            .unwrap();
+        let answered = look();
+        assert!(answered.ok(), "{}", answered.says);
+        assert_eq!(answered.activity.latest_turn.as_deref(), Some("abandoned"));
+    }
+
     #[test]
     fn a_working_sense_adds_what_it_says_about_itself() {
         let dir = tempfile::tempdir().unwrap();
