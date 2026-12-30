@@ -9,77 +9,141 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use url::Url;
 
+/// The most GitHub lists at a time.
+const PAGE: u64 = 100;
+
 /// What reads `gh api <path>`: the program itself, or a test's stand-in.
 pub(crate) type Get = dyn Fn(&str, Duration) -> Result<String, String> + Send + Sync;
 
-/// The API path for the page `url` shows, and for what was written under it when `url` names the
-/// whole page and not one comment.
-pub(crate) fn asks(url: &Url) -> Option<(String, Option<String>)> {
+/// What to ask the API for.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Ask {
+    /// One comment or review, by its path.
+    One(String),
+    /// Everything written on an issue, or on a pull request, by repository and number.
+    Whole {
+        repo: String,
+        number: u64,
+        pull: bool,
+    },
+}
+
+/// What the page `url` shows, or `None` for one that `gh` can't stand in for, such as a pull
+/// request's changed files.
+pub(crate) fn asks(url: &Url) -> Option<Ask> {
     if url.scheme() != "https" || !matches!(url.host_str(), Some("github.com" | "www.github.com")) {
         return None;
     }
     let mut at = url.path_segments()?.filter(|part| !part.is_empty());
-    let (owner, repo, kind, number) = (at.next()?, at.next()?, at.next()?, at.next()?);
-    if !matches!(kind, "issues" | "pull") || number.parse::<u64>().is_err() {
-        return None;
-    }
-    let repo = format!("repos/{owner}/{repo}");
-    let id = |after: &str| {
-        let id = url.fragment()?.strip_prefix(after)?;
-        id.parse::<u64>().ok()
+    let (owner, repo, kind) = (at.next()?, at.next()?, at.next()?);
+    let number = at.next()?.parse::<u64>().ok()?;
+    let pull = match kind {
+        "issues" => false,
+        "pull" => true,
+        _ => return None,
     };
+    let repo = format!("repos/{owner}/{repo}");
+    let id = |after: &str| url.fragment()?.strip_prefix(after)?.parse::<u64>().ok();
     if let Some(id) = id("issuecomment-") {
-        return Some((format!("{repo}/issues/comments/{id}"), None));
+        return Some(Ask::One(format!("{repo}/issues/comments/{id}")));
     }
     if let Some(id) = id("discussion_r") {
-        return Some((format!("{repo}/pulls/comments/{id}"), None));
+        return Some(Ask::One(format!("{repo}/pulls/comments/{id}")));
     }
     if let Some(id) = id("pullrequestreview-") {
-        return Some((format!("{repo}/pulls/{number}/reviews/{id}"), None));
+        return Some(Ask::One(format!("{repo}/pulls/{number}/reviews/{id}")));
     }
-    let whole = format!("{repo}/issues/{number}");
-    let under = format!("{whole}/comments?per_page=100");
-    Some((whole, Some(under)))
+    at.next()
+        .is_none()
+        .then_some(Ask::Whole { repo, number, pull })
 }
 
 /// What the page says, and the address of each picture in it, in order.
-pub(crate) fn read(url: &Url, get: &Get, limit: Duration) -> Result<(String, Vec<String>), String> {
-    let (page, under) = asks(url).ok_or("not a GitHub issue or pull request")?;
-    let parse = |said: String| {
-        serde_json::from_str::<Value>(&said)
+pub(crate) fn read(ask: &Ask, get: &Get, limit: Duration) -> Result<(String, Vec<String>), String> {
+    let until = Instant::now() + limit;
+    let get = |path: &str| {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("GitHub took too long".to_string());
+        }
+        serde_json::from_str::<Value>(&get(path, left)?)
             .map_err(|e| format!("GitHub's answer can't be read: {e}"))
     };
-    let first = parse(get(&page, limit)?)?;
     let mut pictures = Vec::new();
-    let mut text = String::new();
-    if let Some(title) = first["title"].as_str() {
-        let state = first["state"].as_str().unwrap_or("state unknown");
-        text.push_str(&format!("{title} ({state})\n"));
+    let (repo, number, pull) = match ask {
+        Ask::One(path) => return Ok((entry(&get(path)?, &mut pictures), pictures)),
+        Ask::Whole { repo, number, pull } => (repo, number, *pull),
+    };
+    let first = get(&format!("{repo}/issues/{number}"))?;
+    let state = match first["state"].as_str() {
+        _ if first["pull_request"]["merged_at"].is_string() => "merged",
+        said => said.unwrap_or("state unknown"),
+    };
+    let title = first["title"].as_str().unwrap_or("(no title)");
+    let mut text = format!("{title} ({state})\n{}", entry(&first, &mut pictures));
+    // The oldest and the newest: what a very long talk says in between is counted, not read.
+    let all = first["comments"].as_u64().unwrap_or_default();
+    let mut lists = Vec::new();
+    if all > 0 {
+        lists.push(format!("{repo}/issues/{number}/comments?per_page={PAGE}"));
     }
-    text.push_str(&entry(&first, &mut pictures));
-    if let Some(under) = under.filter(|_| first["comments"] != 0) {
-        let said = parse(get(&under, limit)?)?;
-        let said = said.as_array().map_or(&[][..], Vec::as_slice);
-        for comment in said {
-            text.push_str("\n\n---\n");
-            text.push_str(&entry(comment, &mut pictures));
+    if all > PAGE {
+        let last = all.div_ceil(PAGE);
+        let newest = format!("{repo}/issues/{number}/comments?per_page={PAGE}&page={last}");
+        lists.push(newest);
+    }
+    if pull {
+        lists.push(format!("{repo}/pulls/{number}/reviews?per_page={PAGE}"));
+        lists.push(format!("{repo}/pulls/{number}/comments?per_page={PAGE}"));
+    }
+    let (mut under, mut missing) = (Vec::new(), Vec::new());
+    // Together: each takes `gh` a second or more, and a busy computer several.
+    let answers: Vec<_> = std::thread::scope(|scope| {
+        let asked: Vec<_> = lists.iter().map(|l| scope.spawn(|| get(l))).collect();
+        asked.into_iter().map(|a| a.join()).collect()
+    });
+    for answer in answers {
+        match answer {
+            Ok(Ok(Value::Array(said))) => under.extend(said),
+            Ok(Err(why)) => missing.push(why),
+            _ => missing.push("GitHub's answer can't be read".to_string()),
         }
-        let all = first["comments"].as_u64().unwrap_or_default();
-        if all > said.len() as u64 {
-            text.push_str(&format!("\n\n[the first {} of {all} comments]", said.len()));
-        }
+    }
+    // A review with no words of its own only holds the comments beside it.
+    under.retain(|one| {
+        one["body_html"]
+            .as_str()
+            .is_some_and(|b| !b.trim().is_empty())
+    });
+    under.sort_by_key(when);
+    for one in &under {
+        text.push_str("\n\n---\n");
+        text.push_str(&entry(one, &mut pictures));
+    }
+    if all > PAGE * 2 {
+        text.push_str(&format!(
+            "\n\n[{all} comments in all; only the oldest and the newest are here]"
+        ));
+    }
+    for why in missing {
+        text.push_str(&format!("\n\n[some comments couldn't be read: {why}]"));
     }
     Ok((text, pictures))
+}
+
+fn when(of: &Value) -> String {
+    let said = |key: &str| of[key].as_str().unwrap_or_default();
+    [said("created_at"), said("submitted_at")].concat()
 }
 
 /// Who wrote it, when and where, then what it says.
 fn entry(of: &Value, pictures: &mut Vec<String>) -> String {
     let said = |key: &str| of[key].as_str().unwrap_or_default();
-    let when = [said("created_at"), said("submitted_at")].concat();
     let who = of["user"]["login"].as_str().unwrap_or("someone");
     let body = mark_pictures(said("body_html"), pictures);
     format!(
-        "{who}, {when}, {}\n\n{}",
+        "{who}, {}, {}\n\n{}",
+        when(of),
         said("html_url"),
         html_to_text(&body)
     )
@@ -165,45 +229,85 @@ pub(crate) fn gh(path: &str, limit: Duration) -> Result<String, String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    fn path(url: &str) -> Option<(String, Option<String>)> {
-        asks(&Url::parse(url).unwrap())
-    }
+    use serde_json::json;
 
     #[test]
     fn a_link_names_a_page_or_one_comment() {
-        let one = |p: &str| Some((p.to_string(), None));
+        let ask = |link: &str| asks(&Url::parse(link).unwrap());
         let base = "https://github.com/acme/app";
-        assert_eq!(
-            path(&format!("{base}/issues/7#issuecomment-42")),
-            one("repos/acme/app/issues/comments/42")
-        );
-        assert_eq!(
-            path(&format!("{base}/pull/7/files#discussion_r43")),
-            one("repos/acme/app/pulls/comments/43")
-        );
-        assert_eq!(
-            path(&format!("{base}/pull/7#pullrequestreview-44")),
-            one("repos/acme/app/pulls/7/reviews/44")
-        );
-        for link in ["issues/7", "pull/7", "issues/7#top"] {
-            let (page, under) = path(&format!("{base}/{link}")).unwrap();
-            assert_eq!(page, "repos/acme/app/issues/7");
-            assert_eq!(
-                under.unwrap(),
-                "repos/acme/app/issues/7/comments?per_page=100"
-            );
+        for (link, path) in [
+            ("issues/7#issuecomment-42", "issues/comments/42"),
+            ("pull/7/files#discussion_r43", "pulls/comments/43"),
+            ("pull/7#pullrequestreview-44", "pulls/7/reviews/44"),
+        ] {
+            let path = format!("repos/acme/app/{path}");
+            assert_eq!(ask(&format!("{base}/{link}")), Some(Ask::One(path)));
+        }
+        for (link, pull) in [
+            ("issues/7", false),
+            ("pull/7/", true),
+            ("issues/7#top", false),
+        ] {
+            let whole = Ask::Whole {
+                repo: "repos/acme/app".into(),
+                number: 7,
+                pull,
+            };
+            assert_eq!(ask(&format!("{base}/{link}")), Some(whole));
         }
         for other in [
             "https://github.com/acme/app",
-            "https://github.com/acme/app/issues",
             "https://github.com/acme/app/issues/new",
+            "https://github.com/acme/app/pull/7/files",
             "https://github.com/acme/app/blob/main/README.md",
             "https://github.com.evil.example/acme/app/issues/7",
             "http://github.com/acme/app/issues/7",
         ] {
-            assert_eq!(path(other), None, "{other}");
+            assert_eq!(ask(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_merged_pull_request_has_its_reviews_and_what_failed_is_said() {
+        let said = |who: &str, at: &str, body: &str| json!({"user": {"login": who}, "created_at": at, "html_url": "u", "body_html": body});
+        let get = move |path: &str, _: Duration| {
+            let answer = match path {
+                "repos/acme/app/issues/7" => json!({
+                    "title": "Oil the door", "state": "closed", "comments": 230,
+                    "pull_request": {"merged_at": "2026-12-30T12:00:00Z"},
+                    "user": {"login": "sam"}, "created_at": "1", "html_url": "u",
+                    "body_html": "<p>First</p>",
+                }),
+                "repos/acme/app/issues/7/comments?per_page=100" => {
+                    json!([said("ana", "2", "<p>Oldest</p>")])
+                }
+                "repos/acme/app/issues/7/comments?per_page=100&page=3" => {
+                    json!([said("ana", "5", "<p>Newest</p>")])
+                }
+                "repos/acme/app/pulls/7/reviews?per_page=100" => {
+                    json!([said("bo", "3", ""), said("bo", "4", "<p>Looks right</p>")])
+                }
+                other => return Err(format!("no answer for {other}")),
+            };
+            Ok(answer.to_string())
+        };
+        let ask = Ask::Whole {
+            repo: "repos/acme/app".into(),
+            number: 7,
+            pull: true,
+        };
+        let (text, _) = read(&ask, &get, Duration::from_secs(9)).unwrap();
+        assert_eq!(
+            text,
+            "Oil the door (merged)\nsam, 1, u\n\nFirst\n\n---\nana, 2, u\n\nOldest\n\n---\n\
+             bo, 4, u\n\nLooks right\n\n---\nana, 5, u\n\nNewest\n\n[230 comments in all; only the \
+             oldest and the newest are here]\n\n[some comments couldn't be read: no answer for \
+             repos/acme/app/pulls/7/comments?per_page=100]"
+        );
+        assert_eq!(
+            read(&ask, &get, Duration::ZERO).unwrap_err(),
+            "GitHub took too long"
+        );
     }
 
     #[test]
