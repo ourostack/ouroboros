@@ -687,6 +687,26 @@ fn stale_news(kind: ouro_arc::MomentKind, old: bool, on_record: impl FnOnce() ->
     kind != ouro_arc::MomentKind::Unconfirmed && old && on_record()
 }
 
+/// What a turn is told of an iMessage nobody can say arrived.
+const UNCONFIRMED: &str = "delivery unconfirmed";
+
+/// Whether a turn in `history` was told of the iMessage tried `at`. Requests leave out what is
+/// before `out`, so a doubt told only there counts for a guest alone: for anyone else the verdict
+/// is still to be told.
+fn imessage_on_record(history: &[Message], out: usize, guest: bool, at: &str) -> bool {
+    let when = format!(" at {at}: ");
+    let doubt = format!("{when}{UNCONFIRMED}");
+    history.iter().enumerate().any(|(i, message)| {
+        turn_context_of(message).is_some_and(|text| {
+            text.lines().any(|line| {
+                line.starts_with("[Outgoing iMessage")
+                    && line.contains(&when)
+                    && (guest || i >= out || !line.contains(&doubt))
+            })
+        })
+    })
+}
+
 /// Which parts of a send arrived, from the `told` of an unconfirmed one: `Accepted: file 1.
 /// Unconfirmed: text 1.` What follows says why, and can name a file.
 fn parts_in(told: &str) -> Option<String> {
@@ -7289,6 +7309,17 @@ impl Daemon {
             .view(req, &shared.arc, &req.session)
             .for_board(req)
             .history_trust(req.trust);
+        // An approval's answer that is tried again goes on with the turn that asked for it.
+        let asked = shared.arc.answered_turn(key)?;
+        // Where the turn's own messages start (at its first step when it goes on from one), where
+        // those start with the turn it goes on with, and where what earlier trims left out ends.
+        let own_start = cut_off.as_ref().map(|(start, _)| *start);
+        let starts = |history: &[Message]| {
+            let own = own_start.unwrap_or(history.len());
+            let goes_on = asked.as_deref().and_then(|key| resume::span(history, key));
+            let keep = goes_on.map_or(own, |(start, _, _)| start.min(own));
+            (own, keep, resume::left_out(history))
+        };
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
         if req.session.starts_with("imessage:") {
@@ -7296,8 +7327,9 @@ impl Daemon {
                 Some(host) => host.check_imessage_sends(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
             };
-            let sent = &history[resume::left_out(&history)..];
-            let told = evidence_sent(req, history_trust, sent);
+            let (_, keep, marked) = starts(&history);
+            let out = marked.min(keep);
+            let told = evidence_sent(req, history_trust, &history[out..]);
             for send in sends.iter().rev() {
                 let at = format_utc_iso8601(send.at_ms);
                 let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
@@ -7307,10 +7339,7 @@ impl Daemon {
                         "not sent after all: it reached nobody".into()
                     }
                     Some(id) => format!("now confirmed (message {id})"),
-                    None => format!(
-                        "delivery unconfirmed. {}",
-                        ouro_sense_host::host::CHECK_IMESSAGE
-                    ),
+                    None => format!("{UNCONFIRMED}. {}", ouro_sense_host::host::CHECK_IMESSAGE),
                 };
                 let clean =
                     |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
@@ -7339,14 +7368,7 @@ impl Daemon {
                         push_line(&mut evidence, &header);
                     }
                 } else if !seen(&header) {
-                    let on_record = || {
-                        let when = format!(" at {at}: ");
-                        history.iter().filter_map(turn_context_of).any(|text| {
-                            text.lines().any(|line| {
-                                line.starts_with("[Outgoing iMessage") && line.contains(&when)
-                            })
-                        })
-                    };
+                    let on_record = || imessage_on_record(&history, out, req.trust.is_guest(), &at);
                     let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
                     if !stale_news(send.kind, old, on_record) {
                         push_line(&mut evidence, &format!("{header} {words}"));
@@ -7400,8 +7422,7 @@ impl Daemon {
         } else {
             Vec::new()
         };
-        // Where the turn's own messages start: at its first step when it goes on from one.
-        let own = cut_off.as_ref().map_or(history.len(), |(start, _)| *start);
+        let (own, keep, marked) = starts(&history);
         // `turn` no longer holds the first `dropped` stored items, and starts with `sends` it kept.
         let stored = |turn: Cow<'_, [Message]>, dropped: usize, sends: usize| -> Vec<Message> {
             let mut saved: Vec<Message> =
@@ -7525,12 +7546,7 @@ impl Daemon {
             attach_turn_context(&user_message, &evidence)
         };
         let budget = self.budget(&cfg.model);
-        // An approval's answer that is tried again goes on with the turn that asked for it.
-        let asked = shared.arc.answered_turn(key)?;
-        let goes_on = asked.and_then(|asked| resume::span(&history, &asked));
-        let keep = goes_on.map_or(own, |(start, _, _)| start.min(own));
         // What an earlier trim left out stays out, and the last measure doesn't count it.
-        let marked = resume::left_out(&history);
         let out = marked.min(keep);
         let back = estimate_shown(history[out..marked].iter().filter(|m| m.left_out));
         let mut opening_message = with_evidence(&history[out..]);
@@ -10468,6 +10484,32 @@ mod imessage_verdict_tests {
         ] {
             assert_eq!(stale_news(kind, old, || on_record), stale, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_doubt_requests_leave_out_does_not_keep_back_the_verdict() {
+        let at = "2026-12-27T10:00:00Z";
+        let told = |status: &str| {
+            let line = format!("[Outgoing iMessage from cli:trip at {at}: {status}] Hi");
+            attach_turn_context(&Message::user_text("Hello"), &line)
+        };
+        let doubt = [told(UNCONFIRMED), Message::user_text("Later")];
+        let verdict = [told("now confirmed (message 2)")];
+        for (history, out, guest, on_record) in [
+            (&doubt[..], 0, false, true),
+            (&doubt[..], 1, false, false),
+            (&doubt[..], 1, true, true),
+            (&verdict[..], 1, false, true),
+        ] {
+            let found = imessage_on_record(history, out, guest, at);
+            assert_eq!(found, on_record, "out {out}, guest {guest}");
+        }
+        assert!(!imessage_on_record(
+            &doubt,
+            0,
+            false,
+            "2026-12-27T11:00:00Z"
+        ));
     }
 
     #[test]
