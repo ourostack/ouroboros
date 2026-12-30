@@ -642,7 +642,7 @@ fn a_reminder_and_a_watch_set_in_a_chat_say_so_privately() {
 }
 
 #[test]
-fn another_machine_answers_a_peer_only_while_its_direct_observation_is_fresh() {
+fn a_peer_that_answers_another_machine_is_never_called_dark() {
     use ouro_daemon::senses::peers::{DARK_AFTER, Peer, check};
 
     let w = World::new();
@@ -671,46 +671,41 @@ fn another_machine_answers_a_peer_only_while_its_direct_observation_is_fresh() {
         )
         .unwrap()
     };
-    look(&b, &|_| Ok(json!({})));
-    w.clock.advance(1);
-    b.copies.beat();
-    a.copies.beat();
-    for _ in 0..DARK_AFTER {
-        assert!(look(&a, &|_| Err("connection timed out".into())).is_empty());
-    }
-    assert!(
-        a.store
-            .list_scheduled_tasks()
-            .unwrap()
+    let missed = || look(&a, &|_| Err("connection timed out".into()));
+    let answers_elsewhere = || {
+        w.clock.advance(1);
+        look(&b, &|_| Ok(json!({})));
+        w.clock.advance(1);
+        b.copies.beat();
+        a.copies.beat();
+    };
+    let wakes = || {
+        let tasks = a.store.list_scheduled_tasks().unwrap();
+        tasks
             .iter()
-            .all(|task| !task.title.contains("Fern"))
-    );
+            .filter(|task| task.title.contains("Fern") && task.status == "active")
+            .count()
+    };
+    // Only the way there from here is broken, which is told once however long it lasts.
+    let mut lines = missed();
+    for _ in 0..3 * DARK_AFTER {
+        answers_elsewhere();
+        lines.extend(missed());
+    }
+    assert_eq!(lines, ["a2a Fern link-broken fern"]);
+    assert_eq!(wakes(), 1);
+    // The other machine hasn't reached it for a while either.
     w.clock.advance(2 * MINUTE);
-    let mut lines = Vec::new();
-    for _ in 0..DARK_AFTER {
-        lines.extend(look(&a, &|_| Err("connection timed out".into())));
-    }
+    let lines: Vec<_> = (0..DARK_AFTER).flat_map(|_| missed()).collect();
     assert_eq!(lines, ["a2a Fern dark fern"]);
-    assert!(
-        a.store
-            .list_scheduled_tasks()
-            .unwrap()
-            .iter()
-            .any(|task| task.title.contains("Fern") && task.status == "active")
-    );
-    look(&b, &|_| Ok(json!({})));
-    w.clock.advance(1);
-    b.copies.beat();
-    a.copies.beat();
-    assert!(look(&a, &|_| Err("connection timed out".into())).is_empty());
-    assert!(
-        a.store
-            .list_scheduled_tasks()
-            .unwrap()
-            .iter()
-            .all(|task| !task.title.contains("Fern") || task.status != "active")
-    );
+    assert_eq!(wakes(), 1);
     assert_eq!(look(&a, &|_| Ok(json!({}))), ["a2a Fern back fern"]);
+    assert_eq!(wakes(), 0);
+    // An answer from before it went quiet here says nothing of the silence.
+    answers_elsewhere();
+    w.clock.advance(1);
+    let lines: Vec<_> = (0..DARK_AFTER).flat_map(|_| missed()).collect();
+    assert_eq!(lines, ["a2a Fern dark fern"]);
 }
 
 #[test]

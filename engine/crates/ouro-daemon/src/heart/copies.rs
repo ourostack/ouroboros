@@ -206,7 +206,6 @@ struct Note {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PeerAnswer {
     pub did: String,
-    pub url: String,
     pub at_ms: u64,
 }
 
@@ -1510,7 +1509,8 @@ impl Copies {
         lock(&self.state).peer_answers = answers;
     }
 
-    pub(crate) fn peer_answered_elsewhere(&self, did: &str, url: &str) -> bool {
+    /// Whether the peer `did` answered a copy on another machine lately, and after `since_ms`.
+    pub(crate) fn peer_answered_elsewhere(&self, did: &str, since_ms: u64) -> bool {
         let now = self.clock.now_ms();
         let state = lock(&self.state);
         state.peers.values().any(|peer| {
@@ -1520,7 +1520,7 @@ impl Copies {
                 && peer.note.host != self.place.host
                 && peer.note.peer_answers.iter().any(|answer| {
                     answer.did == did
-                        && answer.url == url
+                        && answer.at_ms > since_ms
                         && answer.at_ms <= now
                         && now - answer.at_ms < FRESH_PEER_ANSWER
                 })
@@ -2311,7 +2311,6 @@ fn peer_answers_require_a_fresh_direct_observation_from_another_host() {
     );
     let answer = PeerAnswer {
         did: "did:key:fern".into(),
-        url: "https://fern.example.invalid/card".into(),
         at_ms: now,
     };
     let mut note = Note {
@@ -2326,11 +2325,11 @@ fn peer_answers_require_a_fresh_direct_observation_from_another_host() {
             .peers
             .insert("there".into(), Peer::new(note, now, None));
     };
-    let answered = || copies.peer_answered_elsewhere(&answer.did, &answer.url);
+    let answered = || copies.peer_answered_elsewhere(&answer.did, now - 2 * FRESH_PEER_ANSWER);
     hear(note.clone());
     assert!(answered());
-    assert!(!copies.peer_answered_elsewhere("did:key:other", &answer.url));
-    assert!(!copies.peer_answered_elsewhere(&answer.did, "https://other.invalid/card"));
+    assert!(!copies.peer_answered_elsewhere("did:key:other", now - 1));
+    assert!(!copies.peer_answered_elsewhere(&answer.did, now));
     note.host = "host-here".into();
     hear(note.clone());
     assert!(!answered());

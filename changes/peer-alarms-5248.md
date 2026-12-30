@@ -1,1 +1,3 @@
-When a peer's agent card times out, Ouro now tries it once more with a 30-second limit before it wakes the agent, so a machine too busy to connect quickly raises fewer false alarms about healthy peers. If another machine running the same agent got an answer from that peer in the last two minutes, that counts as the peer being up. A peer that still doesn't answer is reported as before.
+- When a peer's agent card times out, Ouro tries it once more with a 30-second limit before it wakes the agent, so a machine too busy to connect quickly raises fewer false alarms about healthy peers.
+- While this machine can't reach its model provider either, Ouro wakes nobody about peers it can't connect to. A peer that is still silent once the machine is back online is reported then.
+- A peer that still answers another machine running the same agent is no longer reported as down. If the way to it from this machine stays broken, the agent hears that once.
