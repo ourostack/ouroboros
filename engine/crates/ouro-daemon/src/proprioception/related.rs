@@ -468,13 +468,20 @@ impl Page {
     }
 
     pub(super) fn parse(raw: &str) -> Option<Self> {
-        let (front, body) = raw
+        let rest = raw
             .strip_prefix("---\n")
-            .and_then(|rest| rest.split_once("\n---\n"))?;
-        Some(Self {
-            front: front.to_string(),
-            body: body.to_string(),
-        })
+            .or_else(|| raw.strip_prefix("---\r\n"))?;
+        let mut consumed = 0;
+        for line in rest.split_inclusive('\n') {
+            if matches!(line, "---\n" | "---\r\n") {
+                return Some(Self {
+                    front: rest[..consumed].to_string(),
+                    body: rest[consumed + line.len()..].to_string(),
+                });
+            }
+            consumed += line.len();
+        }
+        None
     }
 
     /// The field `name` as its author wrote it: YAML may fold it over indented lines and quote it.
@@ -1159,6 +1166,14 @@ mod tests {
             "---\nstatus: processing\n---not-a-delimiter\n",
         ] {
             assert!(Page::parse(malformed).is_none());
+        }
+        for opening in ["\n", "\r\n"] {
+            for closing in ["\n", "\r\n"] {
+                let raw = format!("---{opening}status: processing{opening}---{closing}body\r\n");
+                let page = Page::parse(&raw).unwrap();
+                assert_eq!(page.field("status").as_deref(), Some("processing"));
+                assert_eq!(page.body, "body\r\n");
+            }
         }
     }
 
