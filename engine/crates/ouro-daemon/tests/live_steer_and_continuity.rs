@@ -5,7 +5,7 @@
 //! promises and the relevant past episodes on its own user message while `system` stays
 //! byte-identical.
 
-use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ScheduledTask, lifecycle_open};
+use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, ReminderRelay, ScheduledTask, lifecycle_open};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
@@ -1477,6 +1477,15 @@ fn a_handed_reminder_outlives_the_daemon_before_its_send() {
     host.shutdown();
 }
 
+fn train_line() -> Handed<'static> {
+    Handed {
+        from: "cli",
+        text: TRAIN,
+        in_reply_to: None,
+        key: "train",
+    }
+}
+
 /// Sam's chat, busy with a lookup when another session gives it the train line to say. The turn
 /// reads the line, then takes `steps`. Returns what Sam got and what the agent is woken with.
 fn after_a_handed_train_line(steps: Vec<Vec<ModelEvent>>) -> (Vec<String>, Vec<ScheduledTask>) {
@@ -1492,12 +1501,7 @@ fn after_a_handed_train_line(steps: Vec<Vec<ModelEvent>>) -> (Vec<String>, Vec<S
     let w = SenseWorld::with(Arc::new(model), Arc::new(SystemClock));
     w.sam_writes("k1", "find a table for tonight");
     w.gate.wait_reached(1);
-    let handed = Handed {
-        from: "cli",
-        text: TRAIN,
-        in_reply_to: None,
-        key: "train",
-    };
+    let handed = train_line();
     let relayed = w.host.relay("imessage", SAM_CHAT, &handed, Trust::Family);
     assert_eq!(relayed, Ok(Relayed::Handed));
     w.gate.release();
@@ -1526,6 +1530,66 @@ fn a_handed_line_an_ordinary_reply_leaves_out_wakes_nobody() {
     let (got, woken) = after_a_handed_train_line(vec![says("There's a table at 8.")]);
     assert_eq!(got, ["There's a table at 8."]);
     assert!(woken.is_empty(), "{woken:?}");
+}
+
+/// The refusal may be over something else the turn had read, so the line isn't lost with it.
+#[test]
+fn a_handed_line_a_refused_turn_had_read_is_told_by_the_next() {
+    let model = ScriptedModel::new(Box::new(|request, call| match call {
+        0 => Ok(vec![
+            ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]),
+        1 => Err(ModelError::Refused("safety".into())),
+        _ if asked(request).contains(TRAIN) => Ok(says(TRAIN)),
+        _ => Ok(says("Nothing was handed over.")),
+    }));
+    let w = SenseWorld::with(Arc::new(model), Arc::new(SystemClock));
+    w.sam_writes("k1", "find a table for tonight");
+    w.gate.wait_reached(1);
+    let handed = train_line();
+    let relayed = w.host.relay("imessage", SAM_CHAT, &handed, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let got: Vec<_> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
+    assert_eq!(got, [ouro_sense_host::runner::REFUSAL_REPLY, TRAIN]);
+    let store = w.daemon.arc_store().unwrap();
+    let stands = store.handed_line("imessage:imessage:relay:train", "train");
+    assert_eq!(stands.unwrap(), (ReminderRelay::Delivered, None));
+}
+
+/// Two answers to one question: the chat is giving its own while another session's comes in. The
+/// next turn sees both and rests, so the person is told once.
+#[test]
+fn an_answer_handed_over_while_the_chat_gives_its_own_is_not_told_twice() {
+    const OWN: &str = "There's a table at 8.";
+    const OTHER: &str = "Luigi's has a table free at 8.";
+    let writing = Arc::new(Gate::default());
+    let held = writing.clone();
+    let model = ScriptedModel::new(Box::new(move |_, call| {
+        if call > 0 {
+            return Ok(says("NO_REPLY"));
+        }
+        held.pass();
+        Ok(says(OWN))
+    }));
+    let w = SenseWorld::with(Arc::new(model), Arc::new(SystemClock));
+    w.sam_writes("k1", "find a table for tonight");
+    writing.wait_reached(1);
+    let other = Handed {
+        text: OTHER,
+        ..train_line()
+    };
+    let relayed = w.host.relay("imessage", SAM_CHAT, &other, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    writing.release();
+    assert!(w.host.wait_idle(WAIT));
+    let requests = w.model.requests();
+    assert_eq!(requests.len(), 2);
+    let read = serde_json::to_string(&requests[1]).unwrap();
+    assert!(read.contains(OWN) && read.contains(OTHER), "{read}");
+    assert_eq!(w.outbox.sent(), [(SAM_CHAT.to_owned(), OWN.to_owned())]);
 }
 
 #[test]

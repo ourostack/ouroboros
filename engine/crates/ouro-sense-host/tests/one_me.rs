@@ -450,6 +450,74 @@ fn what_is_handed_over_mid_reply_is_read_before_the_next_step() {
     client.shutdown();
 }
 
+/// Words a turn wrote before a tool call may be all it says. They tell only what it had read by
+/// then, and only if they arrived.
+#[test]
+fn a_quiet_end_leaves_a_line_told_only_by_words_written_after_it() {
+    use ouro_arc::ReminderRelay::{Delivered, Unconfirmed};
+    use ouro_sense_sdk::{Capabilities, RpcError, code};
+    for (writes_after, lost, expected) in [
+        (true, false, Delivered),
+        (false, false, Unconfirmed),
+        (true, true, Unconfirmed),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let held = Arc::clone(&gate);
+        let runner = FnRunner::new(move |req, on_delta| {
+            if req.text != "When is the van?" {
+                return TurnReply::Silent;
+            }
+            if !writes_after {
+                on_delta("Checking the van.");
+                on_delta(ouro_core::turn::STEP_END);
+            }
+            held.pass();
+            assert_eq!(req.cancel.take_steering().len(), 1);
+            if writes_after {
+                on_delta("The van comes at nine.");
+                on_delta(ouro_core::turn::STEP_END);
+            }
+            TurnReply::Silent
+        });
+        let rig = rig_with(runner, |_| {});
+        let caps = Capabilities {
+            streaming_edits: true,
+            typing: true,
+            ..text_caps()
+        };
+        let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
+        assert!(client.wait_connected(T));
+        let person = inbound("chat-dm", "c1", "alice-ext", "ask", "When is the van?");
+        client.send_inbound(&person).unwrap();
+        gate.wait_reached(1);
+        let h = Handed {
+            from: "scheduled:van",
+            text: "Checked: nine.",
+            in_reply_to: None,
+            key: "van-result",
+        };
+        assert_eq!(
+            rig.host.relay("chat", "c1", &h, Trust::Family).unwrap(),
+            Relayed::Handed
+        );
+        if lost {
+            let dropped = RpcError::new(code::UNCONFIRMED, "the line dropped");
+            *rec.refusal.lock().unwrap() = Some(dropped);
+        }
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+        let stands = rig
+            .store
+            .handed_line("chat:chat-dm:relay:van-result", "van-result");
+        assert_eq!(
+            stands.unwrap(),
+            (expected, None),
+            "writes after it: {writes_after}, lost: {lost}"
+        );
+        client.shutdown();
+    }
+}
+
 #[test]
 fn different_trust_gets_a_turn_of_its_own() {
     let gate = Arc::new(Gate::default());
