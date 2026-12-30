@@ -38,7 +38,6 @@ ouro-daemon = { workspace = true, features = ["stand-in", "test-telemetry"] }
 ouro-sandbox.workspace = true
 ouro-vault = { workspace = true, features = ["stand-in"] }
 rusqlite.workspace = true
-socket2 = "0.6"
 tiny_http = "0.12"
 
 [target.'cfg(windows)'.dev-dependencies]
