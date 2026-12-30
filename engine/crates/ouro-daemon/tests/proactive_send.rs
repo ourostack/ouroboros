@@ -3445,7 +3445,7 @@ fn a_jobs_question_is_for_whoever_the_job_is() {
     let shown = a.evidence("approve 150", PEER, &ari);
     assert!(shown.contains("101 (Run `book`)"), "{shown}");
     assert_eq!(a.world.waiting(), 1);
-    let shown = a.evidence("approve 101", PEER, &kit);
+    let shown = a.evidence("Approve 101", PEER, &kit);
     assert!(shown.contains("[This approved request 101"), "{shown}");
     scheduler.tick();
     assert_eq!(a.world.waiting(), 0);
