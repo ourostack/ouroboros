@@ -2659,7 +2659,12 @@ describe("runAgent tool loop guard", () => {
       const execTool = vi.fn(async (name: string) => name === "shell" ? "ACT: lane-a is back -> tell Sam" : "sent")
       always((step) => step === 1 ? rawCall("shell", JSON.stringify({ command: "check-lanes" }))
         : step < MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : step === MAX_PROVIDER_ITERATIONS + 1 ? messageCall() : restCall("done"))
-      const result = await runWith("inner", { tools: [probeTool, shellTool, messageTool], execTool })
+      // A private turn has send_message only when it is a habit that may message people.
+      const habitSession = {
+        permissionEnvelope: { schemaVersion: 1, canMessageOutward: true, returnRoutes: [{ kind: "family", recipient: "family", status: "allowed" }], deniedTools: [], warnings: [] },
+        friendStore: { get: async () => ({ id: "sam", name: "Sam", trustLevel: "family" }) },
+      }
+      const result = await runWith("inner", { tools: [probeTool, shellTool, messageTool], execTool, toolContext: { signin: async () => undefined, habitSession } })
       expect(result.outcome).toBe("rested")
       expect(timesRun(execTool, "send_message")).toBe(1)
       expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 2)
