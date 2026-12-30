@@ -1650,7 +1650,7 @@ mod tests {
             .unwrap();
         let mut opening = Message::user_text("private").with_id("turn:refused");
         opening.read_notes.push(pending.history_id());
-        let mut history = vec![
+        let mut history = [
             opening,
             Message::user_text(pending.words()),
             Message::user_text("Anything new?").with_id("turn:next"),
