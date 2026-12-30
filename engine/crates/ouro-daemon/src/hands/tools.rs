@@ -181,9 +181,9 @@ const ALREADY_HANDED: &str = "already handed over by this same call; don't resen
 
 /// Refuses the send `key` when a warning came while the other copies were told of it, such as
 /// that the copy whose run this turn took over is back. The turn looks for one only before a
-/// call starts, and telling them can take as long as a fetch and a push. Unless they were told
-/// of it before (`again`), they then hear no more of it. As in the turn, an approved call isn't
-/// held.
+/// call starts, and telling them can take as long as a fetch and a push. Unless this call was
+/// made before (`again`), and may have gone out then, they hear no more of it. As in the turn,
+/// an approved call isn't held.
 fn still_stands(
     copies: &Copies,
     ctx: &ToolContext,
@@ -194,14 +194,16 @@ fn still_stands(
     if ctx.approved || !cancel.holds_changes() {
         return Ok(());
     }
-    if !again {
+    let what = if again {
+        "not tried again, and an earlier try may have gone out"
+    } else {
         copies.after_send(key, true);
-    }
-    Err(
-        "not sent: a warning came before this went out. Read it, and if this still stands, make \
-         the same call again."
-            .into(),
-    )
+        "not sent"
+    };
+    Err(format!(
+        "{what}: a warning came before this went out. Read it, and if this still stands, make the \
+         same call again."
+    ))
 }
 
 /// What `send_message` says of a message the turn running in that chat was given to say.
@@ -1480,7 +1482,7 @@ impl DaemonTools {
                 return Err(why);
             }
         }
-        let again = copies.is_some_and(|copies| copies.announced(&idempotency_key));
+        let again = tried || copies.is_some_and(|copies| copies.announced(&idempotency_key));
         let unannounced = copies.and_then(|copies| {
             let from = &ctx.session_id;
             (copies.before_send(&idempotency_key, sense, conversation_id, from, text, &said)).err()
