@@ -4475,6 +4475,157 @@ fn a_turn_knows_the_senders_local_time_and_when_they_last_wrote() {
     );
 }
 
+/// Each step takes this long, with an optional follow-up and/or a send from another chat.
+fn timed_turn<const N: usize>(steps: [(u64, bool, bool); N]) -> Vec<ModelRequest> {
+    use ouro_core::{ModelEvent::*, StopReason};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    write(
+        &root,
+        "friends/_rhythms/friend-sam.json",
+        r#"{"friendId":"friend-sam","timeZone":"Asia/Tokyo","timeZoneBasis":"stated"}"#,
+    );
+    let clock = Arc::new(ManualClock::new(T1430 + 499));
+    let d = Arc::new(
+        Daemon::open(&root)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_tools(Box::new(ouro_mind::testing::RecordingTools::new(&[
+                "train_time",
+            ]))),
+    );
+    let peer = d.clone();
+    let cancel = CancelToken::new();
+    let person = cancel.clone();
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+        let Some(&(elapsed, follow_up, news)) = steps.get(step) else {
+            return Ok(vec![TextDelta("OK".into()), Stop(StopReason::EndTurn)]);
+        };
+        clock.advance(elapsed);
+        if follow_up {
+            person.steer_said("Is it still today?", vec![], clock.now_ms());
+        }
+        if news {
+            inbound(&peer, "trip", OWNER_CHAT, OWNER, None, "Tickets?");
+            delivered(
+                &peer,
+                "out:imessage:imessage:bb:msg:trip:1",
+                OWNER_CHAT,
+                "Pat has the tickets",
+            );
+        }
+        Ok(vec![
+            Block(ContentBlock::tool_use(
+                format!("look-{step}"),
+                "train_time",
+                json!({"train": step}),
+            )),
+            Stop(StopReason::ToolUse),
+        ])
+    }));
+    let mut req = TurnRequest::new("cli:trip", "When is our train?");
+    req.friend_id = Some("friend-sam".into());
+    req.trust = Trust::Family;
+    let report = d.run_turn_unjournaled(&req, &model, cancel).unwrap();
+    assert_eq!(report.status, "completed");
+    assert!(
+        !d.read_conversation(&req.session)
+            .unwrap()
+            .to_string()
+            .contains("local_time:")
+    );
+    let seen = model.requests();
+    assert_eq!(seen.len(), N + 1);
+    assert!(
+        turn_context(&seen[0])
+            .contains("local_time: Sun 20 Dec 11:30pm, night (Asia/Tokyo, Sam's time)")
+    );
+    for request in &seen[1..] {
+        assert_eq!(turn_context(request), turn_context(&seen[0]));
+        assert_eq!(request.system, seen[0].system);
+        assert!(request.messages.iter().all(|m| m.turn_clock.is_none()));
+        assert!(matches!(
+            request.messages.last().unwrap().content.first(),
+            Some(ContentBlock::ToolResult {
+                is_error: false,
+                ..
+            })
+        ));
+    }
+    seen
+}
+
+#[test]
+fn mid_turn_clock_a_follow_up_after_midnight_has_the_new_day() {
+    let seen = timed_turn([
+        (31 * MIN, true, false),
+        (30 * MIN, false, false),
+        (5 * 60 * MIN, false, false),
+    ]);
+    let step = seen[1].messages.last().unwrap().text();
+    assert!(step.contains("Is it still today?"), "{step}");
+    assert!(step.contains("time_utc: 2026-12-20T15:01:00Z"), "{step}");
+    assert!(
+        step.contains("local_time: Mon 21 Dec 12:01am, night (Asia/Tokyo, Sam's time)"),
+        "{step}"
+    );
+    assert_eq!(seen[2].messages.last().unwrap().content.len(), 1);
+    let later = seen[3].messages.last().unwrap().text();
+    assert!(
+        later.contains("local_time: Mon 21 Dec 5:31am, morning (Asia/Tokyo, Sam's time)"),
+        "{later}"
+    );
+}
+
+#[test]
+fn mid_turn_clock_peer_news_and_coincident_events_get_one_reading() {
+    for (elapsed, person) in [(MIN, false), (60 * MIN + 1, true)] {
+        let seen = timed_turn([(elapsed, person, true), (MIN, false, false)]);
+        let step = seen[1].messages.last().unwrap().text();
+        assert!(
+            step.contains("Pat has the tickets") && step.contains("chat with Pat"),
+            "{step}"
+        );
+        assert_eq!(step.contains("Is it still today?"), person);
+        let when = if person {
+            "Mon 21 Dec 12:30am"
+        } else {
+            "Sun 20 Dec 11:31pm"
+        };
+        assert!(
+            step.contains(&format!(
+                "local_time: {when}, night (Asia/Tokyo, Sam's time)"
+            )),
+            "{step}"
+        );
+        assert_eq!(step.matches("local_time:").count(), 1, "{step}");
+        assert_eq!(step.matches("time_utc:").count(), 1, "{step}");
+        assert_eq!(seen[2].messages.last().unwrap().content.len(), 1);
+    }
+}
+
+#[test]
+fn mid_turn_clock_only_refreshes_with_the_first_result_past_an_hour() {
+    let short = timed_turn([(MIN, false, false)]);
+    assert_eq!(short[1].messages.last().unwrap().content.len(), 1);
+    let seen = timed_turn([
+        (60 * MIN, false, false),
+        (1, false, false),
+        (MIN, false, false),
+    ]);
+    for step in [1, 3] {
+        let tail = seen[step].messages.last().unwrap();
+        assert_eq!(tail.content.len(), 1, "step {step}: {tail:?}");
+    }
+    let step = seen[2].messages.last().unwrap().text();
+    assert!(
+        step.contains("local_time: Mon 21 Dec 12:30am, night (Asia/Tokyo, Sam's time)"),
+        "{step}"
+    );
+    let request = serde_json::to_string(&seen[3].sendable()).unwrap();
+    assert_eq!(request.matches("local_time:").count(), 2);
+}
+
 /// The result of the tool the last turn on `model` called.
 fn last_result(model: &Recording) -> String {
     let reqs = model.0.lock().unwrap();
@@ -4803,6 +4954,10 @@ fn a_running_turn_sees_the_card_its_own_draft_touches_before_its_next_step() {
     let news = seen[1].messages.last().unwrap().text();
     assert!(news.contains(ouro_mind::now::NEWS_PREFIX), "{news}");
     assert!(news.contains(RULING), "{news}");
+    assert!(
+        !news.contains("local_time:"),
+        "the turn's own desk, not a peer: {news}"
+    );
 }
 
 #[test]

@@ -1438,6 +1438,79 @@ fn check_unseen_cut(next: &str, trust: Trust, times: &str) {
 }
 
 #[test]
+fn a_cut_a_new_version_and_the_time_survive_one_guided_retry_and_are_each_told_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
+    let meta = json!({"runtimeVersion": "v2-alpha.9"});
+    write(&root, "bundle-meta.json", &meta.to_string());
+    let mut earlier = earlier_turns(200);
+    earlier[1] = Message::assistant_text("Progress. ".repeat(11_000));
+    seed_history(&root, "ledger", &earlier);
+    let clock = Arc::new(ManualClock::new(NEW_YEAR_MS));
+    let working = Arc::clone(&clock);
+    let model = Scripted::new(move |n, _| match n {
+        0 => Err(ModelError::Unavailable("synthetic outage".into())),
+        1 => {
+            working.advance(3_600_001);
+            tool_call("check", "fetch_report", Usage::default())
+        }
+        _ => reply("Checked.", usage(900, 12, 0, 0)),
+    });
+    let open = || {
+        Daemon::open(&root)
+            .unwrap()
+            .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+            .with_tools(Box::new(ReportTool { len: 200 }))
+    };
+    let told = |messages: &[Message], what: &str| unmarked(messages).matches(what).count();
+    const NEWS: &str = "Ouroboros changed from v2-alpha.9";
+
+    let req = turn("ledger", "Which store did we choose?", "k1");
+    let cancel = CancelToken::new();
+    cancel.steer("Check the decision first.");
+    assert!(
+        open()
+            .run_turn_unjournaled(&req, model.as_ref(), cancel)
+            .is_err()
+    );
+    // One saved message holds all three until a model answers.
+    let checkpoint = saved_history(&root, "ledger");
+    let opening = checkpoint.last().unwrap();
+    assert!(opening.text().contains("Check the decision first."));
+    assert!(opening.pending_trim.is_some());
+    assert_eq!(opening.turn_clock.as_ref().unwrap().shown_ms, NEW_YEAR_MS);
+    assert_eq!(told(&checkpoint, NEWS), 0);
+
+    clock.advance(2 * 3_600_000);
+    let d = open();
+    for req in [req, turn("ledger", "Next batch?", "k2")] {
+        let report = d
+            .run_turn_unjournaled(&req, model.as_ref(), CancelToken::new())
+            .unwrap();
+        assert_completed(&report);
+        assert_eq!(report.trimmed_messages, 0);
+    }
+    let calls = model.requests(Call::Loop);
+    // The failed request, its retry, the retry's step after a long tool, and the next turn.
+    assert_eq!(calls.len(), 4);
+    for (call, cuts) in calls.iter().zip([1, 1, 1, 0]) {
+        assert_eq!(told(&call.messages, CUT), cuts);
+        assert_eq!(told(&call.messages, NEWS), 1, "only the saved turn has it");
+        let wire = unmarked(&call.messages);
+        assert!(!wire.contains("pending_trim") && !wire.contains("turn_clock"));
+    }
+    assert_eq!(cut_notice(&calls[0]), cut_notice(&calls[1]));
+    let clocks = |call: &ModelRequest| told(&call.messages[call.messages.len() - 1..], "time_utc:");
+    assert_eq!(calls.iter().map(clocks).collect::<Vec<_>>(), [1; 4]);
+    let result = calls[2].messages.last().unwrap();
+    assert!(matches!(result.content[0], ContentBlock::ToolResult { .. }));
+    assert!(result.text().contains("time_utc: 2026-01-01T03:00:00Z"));
+    let saved = saved_history(&root, "ledger");
+    assert!(saved.iter().all(|m| m.pending_trim.is_none()));
+    assert_eq!((told(&saved, CUT), told(&saved, NEWS)), (0, 1));
+}
+
+#[test]
 fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
     let dir = tempfile::tempdir().unwrap();
     // At this margin the first cut leaves the message from 12:00 for the second to take.
@@ -2283,7 +2356,14 @@ fn a_follow_up_that_steers_a_running_turn_reaches_the_model_and_the_session_defu
                 "{session}"
             );
             assert!(
-                messages.iter().any(|m| spoken(m).ends_with(&defused)),
+                messages.iter().any(|m| {
+                    matches!(m.content.as_slice(), [
+                        ..,
+                        ContentBlock::Text { text, .. },
+                        ContentBlock::Text { text: clock, .. },
+                    ] if text == &defused && clock.starts_with(ouro_mind::now::NEWS_PREFIX)
+                        && clock.contains("\nlocal_time: "))
+                }),
                 "{session}: {messages:?}"
             );
         }

@@ -38,6 +38,7 @@ on:
       - "engine/tools/package-release.py"
       - "engine/tools/release_mac.py"
       - "engine/tools/Register-OuroStartup.ps1"
+      - "engine/tools/release_changes.py"
       - "engine/tools/lived-in/**"
       - ".github/workflows/rust-v2-release.yml"
   workflow_dispatch:
@@ -57,6 +58,7 @@ on:
       - "engine/tools/release_mac.py"
       - "engine/tools/test_release_mac.py"
       - "engine/tools/Register-OuroStartup.ps1"
+      - "engine/tools/release_changes.py"
       - "engine/tools/lived-in/**"
 
 permissions:
@@ -125,6 +127,8 @@ jobs:
         env:
           OURO_V2_VERSION: v2-dryrun
         run: |
+          export OURO_V2_CHANGES="$RUNNER_TEMP/changes.json"
+          python3 tools/release_changes.py "$OURO_V2_VERSION" "$OURO_V2_CHANGES"
           read -ra BINS < crates/ouro-core/release-binaries.txt
           BUILD_ARGS=()
           for b in "${BINS[@]}"; do
@@ -351,6 +355,9 @@ jobs:
         env:
           OURO_V2_VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
+          # What the agent hears after an update. A branch build has no history to read it from.
+          export OURO_V2_CHANGES="$RUNNER_TEMP/changes.json"
+          python tools/release_changes.py "$OURO_V2_VERSION" "$OURO_V2_CHANGES"
           read -ra BINS < crates/ouro-core/release-binaries.txt
           BUILD_ARGS=()
           for b in "${BINS[@]}"; do
@@ -371,6 +378,7 @@ jobs:
           read -ra BINS < crates/ouro-core/release-binaries.txt
           BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
           if [ "$PUBLISH" = true ]; then
+            grep -aqF "\"version\": \"$VERSION\"" "$BIN" || { echo "::error::$BIN carries no change notes"; exit 1; }
             "./$BIN" --version --json | jq -e \
               --arg tag "$VERSION" --arg commit "$(git rev-parse HEAD)" \
               --arg main "$(git rev-parse --verify refs/remotes/origin/main)" \
@@ -523,6 +531,8 @@ jobs:
         env:
           OURO_V2_VERSION: ${{ steps.take.outputs.version }}
         run: |
+          export OURO_V2_CHANGES="$RUNNER_TEMP/changes.json"
+          python tools/release_changes.py "$OURO_V2_VERSION" "$OURO_V2_CHANGES"
           read -ra BINS < crates/ouro-core/release-binaries.txt
           cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin "${BINS[@]/#/--bin=}"
           ls -lh "${BINS[@]/#/target/aarch64-apple-darwin/release/}" "${BINS[@]/#/target/x86_64-apple-darwin/release/}"
@@ -627,6 +637,9 @@ jobs:
           read -ra BINS < ../crates/ouro-core/release-binaries.txt
           BIN=aarch64-apple-darwin/release/ouro-v2
           if [ "$PUBLISH" = true ]; then
+            for b in {aarch64,x86_64}-apple-darwin/release/ouro-v2; do
+              grep -aqF "\"version\": \"$VERSION\"" "$b" || { echo "::error::$b carries no change notes"; exit 1; }
+            done
             "./$BIN" --version --json | jq -e \
               --arg tag "$VERSION" --arg commit "$(git rev-parse HEAD)" \
               --arg main "$(git rev-parse --verify refs/remotes/origin/main)" \

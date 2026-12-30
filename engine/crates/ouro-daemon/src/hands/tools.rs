@@ -3479,6 +3479,8 @@ pub struct DaemonSubagentRuntime {
     pub store: Arc<ArcStore>,
     pub bundle_root: PathBuf,
     pub base: TurnConfig,
+    /// When the evidence in `base` was read, and whose local time it gives.
+    pub turn_clock: ouro_core::TurnClock,
     pub max_depth: u32,
 }
 
@@ -3571,13 +3573,27 @@ fn run_child(
     };
     let mut history: Vec<Message> = spec.context_slice.clone();
     let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
+    let mut task = Message::user_text(spec.task.clone());
+    task.turn_clock = Some(rt.turn_clock.clone());
+    // One started late in a long turn has that turn's old time from its first request.
+    let mut first = true;
     let result = run_turn_observed(
         &deps,
         &cfg,
         &mut history,
-        Message::user_text(spec.task.clone()),
+        task,
         TurnObserver {
-            news: Some(&mut |history| Ok(own_jobs.news(history))),
+            news: Some(&mut |history, step| {
+                step.tool_result |= std::mem::take(&mut first);
+                let time = crate::local_time::news_clock(
+                    &rt.bundle_root,
+                    &rt.redactor,
+                    rt.clock.as_ref(),
+                    step,
+                    false,
+                );
+                Ok(time.into_iter().chain(own_jobs.news(history)).collect())
+            }),
             ..TurnObserver::default()
         },
     );

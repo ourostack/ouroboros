@@ -656,6 +656,118 @@ fn a_consequential_tool_waits_for_a_digest_bound_approval_then_resumes() {
     );
 }
 
+#[test]
+fn mid_turn_clock_counts_the_approval_pause_in_the_askers_time() {
+    check_approval_clock(false, false);
+}
+
+#[test]
+fn mid_turn_clock_survives_a_cut_off_reply_before_approval() {
+    check_approval_clock(true, false);
+}
+
+#[test]
+fn mid_turn_clock_survives_overflow_between_approvals() {
+    check_approval_clock(false, true);
+}
+
+fn check_approval_clock(cut_off: bool, overflow: bool) {
+    use ouro_mind::testing::ScriptedModel;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    write(
+        &root,
+        "friends/sam.json",
+        r#"{"id":"sam","name":"Sam","kind":"human","trustLevel":"friend","externalIds":[]}"#,
+    );
+    write(
+        &root,
+        "friends/_rhythms/sam.json",
+        r#"{"friendId":"sam","timeZone":"America/Los_Angeles","timeZoneBasis":"stated"}"#,
+    );
+    let clock = Arc::new(ManualClock::new(1_797_777_000_499));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let open = || {
+        Daemon::open(&root)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_tools(Box::new(Danger(ran.clone())))
+    };
+    let mut req = TurnRequest::new("s3", "Check the invoice");
+    req.friend_id = Some("sam".into());
+    if overflow {
+        // An overflow cuts only what came before the turn.
+        let mut earlier = req.clone();
+        earlier.message = "An older question".into();
+        earlier.inbound_key = Some("earlier".into());
+        open().run_turn(&earlier, &SyntheticModel).unwrap();
+    }
+    let propose = |id: &str| {
+        Ok(vec![
+            ModelEvent::Block(ContentBlock::tool_use(
+                id,
+                "wire_money",
+                json!({"amount":5}),
+            )),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    };
+    let elapsed = clock.clone();
+    let model = ScriptedModel::new(Box::new(move |_, n| {
+        if cut_off && n == 0 {
+            return Ok(vec![
+                ModelEvent::TextDelta("Checking the ".into()),
+                ModelEvent::Stop(StopReason::MaxTokens),
+            ]);
+        }
+        elapsed.advance(55 * 60_000);
+        propose("a")
+    }));
+    let approve = |card: Value| ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let mut answer = approve(open().run_turn(&req, &model).unwrap().approval.unwrap());
+    if overflow {
+        let retry = ScriptedModel::new(Box::new(move |_, n| {
+            if n == 0 {
+                return Err(ModelError::ContextOverflow("prompt is too long".into()));
+            }
+            propose("b")
+        }));
+        let report = open()
+            .decide_approval(&answer, None, LaneName::Outward, &retry)
+            .unwrap();
+        assert_eq!(report.overflow_retries, 1);
+        let requests = retry.requests();
+        assert_eq!(requests.len(), 2);
+        let openings = |n: usize| {
+            let messages = requests[n].messages.iter();
+            messages.filter(|m| turn_context_of(m).is_some()).count()
+        };
+        assert_eq!((openings(0), openings(1)), (2, 1));
+        answer = approve(report.approval.unwrap());
+    }
+    clock.advance(5 * 60_000 + 1);
+    let resumed = CapturingSynthetic::new();
+    open()
+        .decide_approval(&answer, None, LaneName::Outward, resumed.as_ref())
+        .unwrap();
+    let requests = resumed.seen.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(ran.load(Ordering::SeqCst), if overflow { 2 } else { 1 });
+    let step = requests[0].sendable().messages.last().unwrap().text();
+    assert!(step.contains("time_utc: 2026-12-20T15:30:00Z"), "{step}");
+    assert!(
+        step.contains("local_time: Sun 20 Dec 7:30am, morning (America/Los_Angeles, Sam's time)"),
+        "{step}"
+    );
+    assert_eq!(step.matches("local_time:").count(), 1);
+}
+
 /// The model of a turn stopped while it waited to start.
 struct Stopped;
 
@@ -882,6 +994,11 @@ fn check_approval_guidance(requester: Trust) {
     d.resume(&resumed, &answer, &model).unwrap();
     let heard = model.0.lock().unwrap().clone();
     assert!(heard.contains(&format!("trust: {requester:?}")), "{heard}");
+    assert_eq!(
+        heard.matches("local_time:").count(),
+        2,
+        "opening and one reading with the waiting news"
+    );
     if requester == Trust::Family {
         assert!(heard.contains(&text), "{heard}");
     } else {
