@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 0cba9310092fa5c7179ce4e3e00802f10a7b899f
+          ref: 058be4d475d880fd1c7e4bb7b96299fcdae57ced
           fetch-depth: 10
       - name: Record the tested source
         run: |
