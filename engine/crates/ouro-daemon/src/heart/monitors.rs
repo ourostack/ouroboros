@@ -268,9 +268,10 @@ fn step(
                         monitor.start_again = false;
                     }
                     if wake.last
-                        && let Err(e @ JobError::LeftRunning(..)) = jobs.stop(&monitor.job_id)
+                        && let Err(e @ (JobError::LeftRunning(..) | JobError::Unchecked(..))) =
+                            jobs.stop(&monitor.job_id)
                     {
-                        wake.left_running = Some(e.to_string());
+                        wake.left_running = Some(e.to_string().trim_end_matches('.').into());
                     }
                     wake.tail = job.map_or_else(String::new, |j| {
                         daemon.redactor().redact(&jobs.log_tail(&j, TAIL_BYTES))
@@ -386,18 +387,27 @@ pub(super) fn pause(
         && !watch.wake.as_ref().is_some_and(|w| w.last)
         && !watch.resume_job
     {
-        match jobs.status(&watch.job_id) {
+        let job = jobs.status(&watch.job_id);
+        // What a lost shell left is looked for now, as a scan would, so it isn't taken for finished.
+        if let Ok(job) = &job
+            && let Err(e) = jobs.end_left_behind(job)
+            && !matches!(e, JobError::LeftRunning(..))
+        {
+            return Err(e.to_string());
+        }
+        match job {
             Ok(job) if job.status == JobStatus::Killed => {
                 return Err(format!(
                     "Watch `{}` was stopped. Set a new watch instead.",
                     task.id
                 ));
             }
-            // One waiting to be started again hasn't finished: it still is after the pause.
+            // One to be started again hasn't finished: it still is after the pause.
             Ok(job)
                 if job.status == JobStatus::Exited
                     && watch.next_start_ms.is_none()
-                    && !jobs.ended_by_restart(&job) =>
+                    && !jobs.ended_by_restart(&job)
+                    && !unfinished(jobs, watch, &job) =>
             {
                 watch.ended = Some(MonitorEnd {
                     reason: "exited".into(),
@@ -510,6 +520,17 @@ pub(super) fn stop_paused_job(
     Ok(())
 }
 
+/// Whether a signal ended the job's command before its watch was finished. SIGKILL can take the
+/// command and leave the job's shell to write 137 down, and any signal can take a shell and leave
+/// what it ran. A standing watch with wakes left hasn't finished then. For any other, the code is
+/// the answer, so it's told.
+fn unfinished(jobs: &JobManager, monitor: &JobMonitor, job: &JobRecord) -> bool {
+    monitor.wake_on == WakeOn::Line
+        && monitor.max_wakes > 1
+        && monitor.wakes + u32::from(!monitor.matched.is_empty()) < monitor.max_wakes
+        && (job.exit_code == Some(128 + 9) || job.exit_code.is_some() && jobs.was_cut_off(job))
+}
+
 /// Reads the job's new output, and notes how it ended once it has: stopping it at its expiry,
 /// and starting it again when its process vanished or a restart of the machine ended it. Says whether its output has been read to
 /// the end. A job whose status can't be read now is read again next scan.
@@ -596,16 +617,9 @@ fn follow_job(
         })
     };
     let restarted = job.as_ref().is_some_and(|j| jobs.ended_by_restart(j));
-    // SIGKILL can take the command and leave the job's shell to write 137 down, and any signal can
-    // take a shell and leave what it ran. A standing watch with wakes left hasn't finished then.
-    // For any other, the code is the answer, so it's told.
     let code = job.as_ref().and_then(|j| j.exit_code);
-    let killed = monitor.wake_on == WakeOn::Line
-        && monitor.max_wakes > 1
-        && monitor.wakes + u32::from(!monitor.matched.is_empty()) < monitor.max_wakes
-        && now_ms < monitor.expires_at_ms
-        && (code == Some(128 + 9)
-            || code.is_some() && job.as_ref().is_some_and(|j| jobs.was_cut_off(j)));
+    let killed = now_ms < monitor.expires_at_ms
+        && job.as_ref().is_some_and(|j| unfinished(jobs, monitor, j));
     if killed && !caught_up {
         return false; // the new job has a log of its own, so this one is read to its end first
     }

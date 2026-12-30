@@ -3193,6 +3193,44 @@ fn a_watch_that_lost_only_a_shell_runs_one_copy_and_hears_it() {
     }
 }
 
+/// A pause can come before the scan that starts the command again.
+#[cfg(unix)]
+#[test]
+fn a_pause_right_after_a_watch_lost_its_shell_keeps_the_watch() {
+    let when = json!({"wake_on": "line", "match": "^NEWS", "max_wakes": 3});
+    for signal in ["-KILL", "-TERM"] {
+        let w = world();
+        let command = "/bin/sh -c 'echo $$ >> pids; echo started; sleep 60'; true";
+        let id = w.monitor(command, when.clone()).unwrap();
+        w.wait_output(&id, "started");
+        let old = w.job(&id);
+        let ended = std::process::Command::new("/bin/kill")
+            .args([signal, &old.pid.to_string()])
+            .status();
+        assert!(ended.unwrap().success());
+        assert!(wait_for(|| w.job(&id).status != JobStatus::Running));
+
+        w.tune(&id, "paused");
+        assert!(wait_for(|| copies(&w) == (1, 0)), "{signal}");
+        w.tune(&id, "watching");
+        assert!(w.scheduler.tick().monitors_fired.is_empty(), "{signal}");
+        assert_ne!(w.record(&id).job_id, old.job_id, "{signal}");
+        w.wait_output(&id, "started");
+        assert_eq!(copies(&w), (2, 1), "{signal}");
+        w.call("cancel_scheduled_task", json!({"id": id}));
+        w.scheduler.tick();
+    }
+
+    let w = world();
+    let id = w.monitor("exit 143", when).unwrap();
+    assert!(wait_for(|| w.job(&id).status != JobStatus::Running));
+    w.tune(&id, "paused");
+    w.tune(&id, "watching");
+    assert_eq!(w.scheduler.tick().monitors_fired, [id]);
+    let told = w.model.all().pop().unwrap();
+    assert!(told.contains("it exited with code 143"), "{told}");
+}
+
 /// A command that ended by itself isn't run again for its code or a helper it left.
 #[cfg(unix)]
 #[test]

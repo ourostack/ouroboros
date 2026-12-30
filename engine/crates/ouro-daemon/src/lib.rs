@@ -4904,6 +4904,11 @@ impl Daemon {
                 let job = jobs
                     .stop(job_id)
                     .map_err(|e| DaemonError::InvalidActionInput(e.to_string()))?;
+                let how = if job.status == ouro_arc::JobStatus::Killed {
+                    "the job was ended with its process tree, and its status recorded in arc"
+                } else {
+                    "the job had already ended, and its status is recorded in arc"
+                };
                 Ok(json!({
                     "ok": true,
                     "action": "job-kill",
@@ -4916,7 +4921,7 @@ impl Daemon {
                         "target": {"kind": "job", "id": job_id},
                         "state": "done",
                         "summary": format!("Job {job_id} is {}.", job.status.as_str()),
-                        "postcondition": {"checked": true, "holds": job.status != ouro_arc::JobStatus::Running, "how": "everything the job started was looked for and ended, and its status recorded in arc"},
+                        "postcondition": {"checked": true, "holds": job.status != ouro_arc::JobStatus::Running, "how": how},
                         "receipt": null,
                         "next": [],
                     },
