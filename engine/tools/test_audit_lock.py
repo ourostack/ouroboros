@@ -133,7 +133,7 @@ class AuditLock(unittest.TestCase):
         for refusal in ("gh: Not Found (HTTP 404)", "gh: Bad Gateway (HTTP 502)"):
             code, said = self.audit([HTTP], gh=refusal)
             self.assertEqual(code, 1)
-            self.assertNotIn("This change adds", said)
+            self.assertNotIn("Compared with", said)
 
     def test_a_clean_lockfile_passes_without_asking_for_the_base(self):
         self.assertEqual(self.audit([CLEAN])[0], 0)
@@ -185,7 +185,7 @@ class AuditLock(unittest.TestCase):
         code, said = self.audit([HTTP], base=[HTTP], base_audit=BAD_IGNORES)
         self.assertEqual(code, 1)
         self.assertIn("Couldn't audit the base", said)
-        self.assertNotIn("This change adds", said)
+        self.assertNotIn("Compared with", said)
 
 
 if __name__ == "__main__":
