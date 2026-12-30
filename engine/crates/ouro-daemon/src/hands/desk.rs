@@ -18,7 +18,7 @@ use crate::STATIC_INSTRUCTIONS;
 use crate::hands::mcp_client::{McpEntryTransport, McpServerEntry};
 use ouro_hands::plugins::{Plugin, fetch_pinned_git, git, is_kebab_name};
 use ouro_hands::skills::{Source, load_skills_dir};
-use ouro_mind::bundle::desk_roots;
+use ouro_mind::Bundle;
 use serde::Deserialize;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -323,9 +323,10 @@ pub fn load(home: &Path) -> Result<Plugin, String> {
 
 /// A server for the agent's own desk and one for each other desk that is on this machine, run from
 /// the Desk at `root`, which [`restore`] gets if it is gone when one starts.
-pub(crate) fn servers(root: &Path, bundle: &Path) -> Vec<McpServerEntry> {
+pub(crate) fn servers(root: &Path, bundle: &Bundle) -> Vec<McpServerEntry> {
     let boot = root.join("mcp/bootstrap.cjs");
-    desk_roots(bundle)
+    bundle
+        .desk_roots()
         .into_iter()
         .filter(|(_, folder)| folder.is_dir())
         .map(|(name, folder)| McpServerEntry {
@@ -395,7 +396,16 @@ mod tests {
             system.iter().any(|block| block.text.contains("mcp__desk"))
         };
         assert!(!told(ouro_core::Trust::Friend));
-        told(ouro_core::Trust::Family)
+        let told = told(ouro_core::Trust::Family);
+        assert_eq!(
+            told,
+            daemon
+                .versions
+                .latest()
+                .base_instructions
+                .contains("mcp__desk")
+        );
+        told
     }
 
     fn server_names(daemon: &Daemon) -> Vec<String> {
@@ -453,6 +463,20 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(matches!(&entries[0].transport,
             McpEntryTransport::Stdio { command, .. } if command == "my-desk"));
+
+        let path = bundle.path().join("agent.json");
+        fs::write(&path, r#"{"name":"a"}"#).unwrap();
+        daemon.refresh_bundle();
+        assert!(told_of_desk(&daemon));
+        assert_eq!(daemon.mcp_tools().configured_count(), 1);
+        fs::write(
+            path,
+            r#"{"name":"a","mcpServers":{"desk":{"command":"my-desk"}}}"#,
+        )
+        .unwrap();
+        daemon.refresh_bundle();
+        assert!(!told_of_desk(&daemon));
+        assert_eq!(daemon.mcp_tools().configured_count(), 1);
     }
 
     #[test]
@@ -519,7 +543,7 @@ mod tests {
         state.arc.set_machine("here").unwrap();
         daemon.steering.look(("cli:kit", true), &[], (0, 1), true);
         let call_tool = |name: &str, input| {
-            let out = state.base_tools.execute(
+            let out = (state.base_tools)().execute(
                 &ToolCall {
                     id: "test".into(),
                     name: name.into(),
