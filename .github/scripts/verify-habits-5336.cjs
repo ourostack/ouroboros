@@ -2,7 +2,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const net = require("node:net");
 const { spawn, execFileSync } = require("node:child_process");
-const [pkg, work] = process.argv.slice(2);
+const [pkg, work, benchPath] = process.argv.slice(2);
 const identity = require(path.join(pkg, "dist/heart/identity.js"));
 const providers = require(path.join(pkg, "dist/heart/provider-credentials.js"));
 const version = JSON.parse(fs.readFileSync(path.join(pkg, "package.json"), "utf8")).version;
@@ -11,7 +11,7 @@ const root = identity.getAgentRoot("pip");
 const habits = path.join(root, "habits");
 const socket = path.join(work, "habit.sock");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-let daemon, model;
+let daemon, model, vault;
 
 async function until(test, ms) {
   const end = Date.now() + ms;
@@ -57,14 +57,41 @@ function writeHabit(name, cadence, duration, created) {
 }
 
 async function main() {
+  if (benchPath) {
+    const bench = require(benchPath);
+    vault = await bench.startFakeVault("edgebench@ouro.bot", "Benchmark1!");
+    const { vaultState } = bench.seedAgent(process.env.HOME, "http://127.0.0.1:9099", vault.url);
+    const record = providers.createProviderCredentialRecord({
+      provider: "anthropic", credentials: { apiKey: "SYNTHETIC_ANTHROPIC_KEY" },
+      config: { baseUrl: "http://127.0.0.1:9099" }, provenance: { source: "manual" },
+    });
+    const item = vaultState.items[0];
+    vaultState.items = [{ ...item, id: "provider-anthropic", name: "providers/anthropic",
+      login: { username: "anthropic", password: JSON.stringify({ schemaVersion: 1, kind: "provider-credential", ...record }), uris: [] } }];
+    vault.setItems(vaultState.items);
+    const bin = path.join(work, "bin"), statePath = path.join(work, "vault.json"), unlockPath = path.join(work, "unlock.json");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(statePath, JSON.stringify(vaultState));
+    fs.writeFileSync(unlockPath, JSON.stringify({ [`ouro.vault:${vault.url}:edgebench@ouro.bot`]: "Benchmark1!" }));
+    bench.writeFakes(bin, statePath, unlockPath);
+    process.env.PATH = bin + path.delimiter + process.env.PATH;
+    process.env.OURO_BW_BINARY = path.join(bin, "bw");
+    const at = new Date().toISOString();
+    fs.writeFileSync(path.join(root, "friends", "00000000-0000-4000-8000-0000000000aa.json"), JSON.stringify({
+      id: "00000000-0000-4000-8000-0000000000aa", name: "Robin Example", role: "primary", trustLevel: "family",
+      connections: [], externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0,
+      createdAt: at, updatedAt: at, schemaVersion: 1,
+    }));
+  }
   fs.mkdirSync(habits, { recursive: true });
   fs.mkdirSync(path.join(root, "psyche"), { recursive: true });
   for (const name of ["SOUL", "IDENTITY", "LORE", "TACIT", "ASPIRATIONS"]) fs.writeFileSync(path.join(root, "psyche", name + ".md"), "A synthetic verification agent.\n");
   const file = path.join(root, "agent.json");
   const config = JSON.parse(fs.readFileSync(file, "utf8"));
   delete config.privateRuntime;
+  config.outward = config.inner = config.humanFacing = config.agentFacing = { provider: "anthropic", model: "claude-opus-4-6" };
   fs.writeFileSync(file, JSON.stringify(config));
-  await providers.upsertProviderCredential({
+  if (!benchPath) await providers.upsertProviderCredential({
     agentName: "pip", provider: "anthropic",
     credentials: { apiKey: "SYNTHETIC_ANTHROPIC_KEY" }, config: { baseUrl: "http://127.0.0.1:9099" }, provenance: { source: "manual" },
   });
@@ -113,4 +140,5 @@ main().catch((error) => {
   process.exitCode = 1;
 }).finally(() => {
   killOwnedTree(daemon); killOwnedTree(model);
+  if (vault) vault.server.close();
 });

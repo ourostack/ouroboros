@@ -19,8 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {suite: invalid, version: 0.1.0-alpha.3479}
-          - {suite: invalid, version: 0.1.0-alpha.3530}
+          - {suite: habits, version: 0.1.0-alpha.3486, runner: macos-latest}
+          - {suite: habits, version: 0.1.0-alpha.3530, runner: macos-latest}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6

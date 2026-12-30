@@ -282,14 +282,28 @@ docker rm -f vw >/dev/null
 }
 
 async function habits() {
+  const model = await fixture("8e40d1a14f7bce2a295285cd502eb32cfe0a12f9", "model.cjs");
+  fs.writeFileSync(model, fs.readFileSync(model, "utf8").replaceAll("/tmp/out", work));
+  if (process.platform === "darwin") {
+    const sha = "f18602cafd8c38bc503089f0d4d7e52e097a4fe6";
+    const bench = await fixture(sha, ".github/scripts/edge-benchmark.cjs");
+    await fixture(sha, "scripts/release-paths.cjs");
+    fs.writeFileSync(bench, fs.readFileSync(bench, "utf8")
+      .replace('require("../../scripts/release-paths.cjs")', 'require("./release-paths.cjs")')
+      .replace('const AGENT = "edgebench"', 'const AGENT = "pip"'));
+    fs.appendFileSync(bench, "\nObject.assign(module.exports, { writeFakes, startFakeVault, seedAgent });\n");
+    const result = await run(process.execPath, [path.join(__dirname, "verify-habits-5336.cjs"), pkg, work, bench], isolation());
+    console.log(scrub(result.stdout));
+    if (result.stderr) console.log(scrub(result.stderr));
+    if (result.code !== 0) process.exitCode = 1;
+    return;
+  }
   const sha = "ce9d89a4a091709fab918d4944bebec2ddbaacc0";
   const setup = await fixture(sha, "probe/setup.sh");
   let source = fs.readFileSync(setup, "utf8");
   source = source.replace('V=$(npm view @ouro.bot/cli@latest version)', `V=${version}`);
   source = source.replace('SPEC=@ouro.bot/cli@$V', `SPEC=${path.join(process.env.RUNNER_TEMP, "release", `ouro.bot-cli-${version}.tgz`)}`);
   fs.writeFileSync(setup, source);
-  const model = await fixture("8e40d1a14f7bce2a295285cd502eb32cfe0a12f9", "model.cjs");
-  fs.writeFileSync(model, fs.readFileSync(model, "utf8").replaceAll("/tmp/out", work));
   fs.writeFileSync(path.join(work, "habits.sh"), `
 set -e
 . ./setup.sh published
