@@ -1,0 +1,60 @@
+name: CRLF released Windows proof
+on:
+  push:
+    branches: [probe/crlf-5429-released]
+  workflow_dispatch:
+    inputs:
+      after:
+        description: Published v2 tag containing the fix
+        required: true
+permissions:
+  contents: read
+jobs:
+  proof:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Fetch and verify official archives
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AFTER_TAG: ${{ inputs.after || 'v2-2.0.58' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($tag in (@('v2-2.0.58', $env:AFTER_TAG) | Select-Object -Unique)) {
+            $dir = Join-Path $env:RUNNER_TEMP $tag
+            New-Item -ItemType Directory $dir | Out-Null
+            $name = "ouro-v2-$tag-x86_64-pc-windows-msvc.zip"
+            gh release download $tag --repo ourostack/ouroboros --pattern $name --pattern SHA256SUMS.txt --dir $dir
+            if ($LASTEXITCODE) { throw 'Official download failed' }
+            $line = Get-Content (Join-Path $dir SHA256SUMS.txt) | Where-Object { $_ -match [regex]::Escape($name) }
+            if (@($line).Count -ne 1) { throw 'Expected one checksum entry' }
+            $expected = ($line -split '\s+')[0]
+            $actual = (Get-FileHash (Join-Path $dir $name) -Algorithm SHA256).Hash
+            if ($actual -ne $expected) { throw 'Archive checksum mismatch' }
+            Expand-Archive (Join-Path $dir $name) (Join-Path $dir bin)
+            $exe = Get-ChildItem (Join-Path $dir bin) -Filter ouro-v2.exe -Recurse
+            if (@($exe).Count -ne 1) { throw 'Expected one released binary' }
+            if ($tag -eq 'v2-2.0.58') { "BEFORE_BIN=$($exe.FullName)" >> $env:GITHUB_ENV }
+            if ($tag -eq $env:AFTER_TAG) { "AFTER_BIN=$($exe.FullName)" >> $env:GITHUB_ENV }
+            "Verified official archive $tag SHA-256 $actual"
+          }
+      - name: Compare actual next-turn boards
+        shell: pwsh
+        env:
+          AFTER_TAG: ${{ inputs.after || 'v2-2.0.58' }}
+        run: |
+          $args = @('.github\scripts\probe-5429.py', '--before', $env:BEFORE_BIN, '--after', $env:AFTER_BIN, '--after-version', $env:AFTER_TAG)
+          if ($env:AFTER_TAG -eq 'v2-2.0.58') { $args += '--baseline-only' }
+          python @args 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\proof.txt"
+          $code = $LASTEXITCODE
+          Get-Content "$env:RUNNER_TEMP\proof.txt" >> $env:GITHUB_STEP_SUMMARY
+          exit $code
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: synthetic-released-crlf-proof
+          path: ${{ runner.temp }}\proof.txt
