@@ -1222,7 +1222,8 @@ fn check_stopped_then_still(deferred: bool) {
         },
     );
     let rig = rig_with(runner, |config| {
-        config.stall_ms = 200;
+        // Its runner asks no model, so to the host its turns are always getting ready.
+        config.ready_stall_ms = 200;
         config.max_turn_attempts = 1;
         config.outage_replay.backoff_ms = vec![0];
     });
