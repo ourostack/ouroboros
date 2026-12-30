@@ -1053,16 +1053,20 @@ fn a_habit_started_by_hand_whose_history_is_refused_tells_its_next_run() {
 #[test]
 fn a_habit_started_by_hand_keeps_as_much_of_a_refused_chat_as_its_size_allows() {
     let dir = tempfile::tempdir().unwrap();
-    let root = make_bundle(dir.path(), "long-habit-agent", json!({}));
+    let root = make_bundle(
+        dir.path(),
+        "long-habit-agent",
+        json!({"context": {"contextMargin": 20}}),
+    );
     write_pulse_habit(&root);
     let long = "I check the pulse and say what changed. ".repeat(7_500);
     write_file(&root, "psyche/SOUL.md", &long);
     let clock = Arc::new(ManualClock::new(ms("2026-12-10T08:15:00Z")));
     let daemon = Daemon::open(&root).unwrap().with_clock(clock);
     let note = "earlier pulse was fine ";
-    let earlier: Vec<Message> = (0..10)
+    let earlier: Vec<Message> = (0..20)
         .flat_map(|_| {
-            let text = note.repeat(9_000 / note.len());
+            let text = note.repeat(4_500 / note.len());
             [Message::user_text(&*text), Message::assistant_text(&*text)]
         })
         .collect();
@@ -1100,9 +1104,9 @@ fn a_habit_started_by_hand_keeps_as_much_of_a_refused_chat_as_its_size_allows() 
         })
         .collect();
     assert_eq!(kept.len(), 3, "one refused step, one retry");
-    assert_eq!(kept[..2], [20, 20]);
-    // The hard cut keeps about a quarter.
-    assert!((7..=12).contains(&kept[2]), "{kept:?}");
+    assert_eq!(kept[..2], [40, 40]);
+    // The hard cut keeps about 16, and this one about 26.
+    assert!((21..=32).contains(&kept[2]), "{kept:?}");
 }
 
 #[test]
