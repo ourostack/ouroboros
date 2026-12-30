@@ -42,9 +42,8 @@ impl AcceptLoop {
     ///
     /// Share a connection with `Arc::clone`, never `TcpStream::try_clone`: on Windows a program
     /// started meanwhile gets a copy of what `try_clone` makes, and its exit can reset the
-    /// connection, which throws away what the client hasn't read yet (#5105). A module that holds
-    /// a served connection denies `clippy::disallowed_methods`, which refuses `try_clone`; the
-    /// voice sense still makes one (#5374).
+    /// connection, which throws away what the client hasn't read yet (#5105). A module that uses
+    /// this loop denies `clippy::disallowed_methods`, so that clippy refuses `try_clone` there.
     pub fn start(
         listener: TcpListener,
         stop: Arc<AtomicBool>,
