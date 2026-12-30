@@ -488,8 +488,8 @@ impl Connect<'_> {
                 String::new()
             };
             let text = format!(
-                "it stays on {machine}, which has it now{heard}. To move it here, run {} there, then run `{again}` here.",
-                self.down()
+                "it stays on {machine}, which has it now{heard}. To move it here, {}. Then run `{again}` here.",
+                self.leave()
             );
             return Brought::new(channel, "elsewhere", text);
         }
@@ -541,9 +541,8 @@ impl Connect<'_> {
             Standing::Stopped | Standing::Lost => None,
             Standing::MayRun => Some(self.may_run(id, name)),
             Standing::NeverHeard => Some(format!(
-                "it stays on {name}, because `{agent}` never heard from that computer here, so nothing can say whether it still runs there, and both could answer the same person. If that computer still works, run {} there and paste this in Terminal there: `{}`. Then run `{by_hand}` here.",
-                self.down(),
-                self.unload()
+                "it stays on {name}, because `{agent}` never heard from that computer here, so nothing can say whether it still runs there, and both could answer the same person. If that computer still works, {}. Then run `{by_hand}` here.",
+                self.leave()
             )),
         }
     }
@@ -552,16 +551,20 @@ impl Connect<'_> {
     fn may_run(&self, id: &str, name: &str) -> String {
         let agent = self.agent;
         format!(
-            "it stays on {name}, because nothing here says that `{agent}` stopped there, and both could answer the same person. Run {} there; or, if that computer is gone for good, tell `{agent}` in a chat to declare the machine `{name}` lost (its id is `{id}`). Then run `{}` here.",
-            self.down(),
+            "it stays on {name}, because nothing here says that `{agent}` stopped there, and both could answer the same person. If that computer still works, {}. If it is gone for good, tell `{agent}` in a chat to declare the machine `{name}` lost (its id is `{id}`). Then run `{}` here.",
+            self.leave(),
             command(self.bundle)
         )
     }
 
-    /// What stops the agent on another computer and says so here. An older build may not say so.
-    fn down(&self) -> String {
-        let word = agent_word(self.bundle);
-        format!("`ouro update` and then `ouro-v2 down --agent {word}`")
+    /// What makes another computer let go of this channel: it stops the agent, which an older
+    /// build may not say here, and ends the channel's job. Later runs may not know to say so.
+    fn leave(&self) -> String {
+        format!(
+            "run `ouro update` and then `ouro-v2 down --agent {}` there, and paste this in Terminal there: `{}`",
+            agent_word(self.bundle),
+            self.unload()
+        )
     }
 
     /// What ends this channel's job on another computer for good. launchd keeps a loaded job

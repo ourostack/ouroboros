@@ -114,6 +114,7 @@ fn what_another_computer_has_or_nobody_saved_is_left_alone() {
     let (said, states) = new.bring(&[&TELEGRAM_BOT, &TEAMS], &kept);
     assert_eq!(states, ["telegram elsewhere", "teams elsewhere"], "{said}");
     assert!(said.contains("stays on Old Mac"), "{said}");
+    assert!(said.contains("launchctl bootout gui/$UID/"), "{said}");
     new.untouched();
 
     // It can't tell whether another machine has it.
@@ -156,7 +157,7 @@ fn a_clone_takes_a_channel_only_from_a_computer_that_said_it_stopped() {
     // Nobody can declare a computer lost that was never heard from, so a person vouches.
     let vouch = "Then run `ouro connect telegram --agent ada` here";
     for (record, stands, on, then) in [
-        (&kept, Standing::MayRun, "old Mac", vec![down, lost]),
+        (&kept, Standing::MayRun, "old Mac", vec![down, unload, lost]),
         (
             &kept,
             Standing::NeverHeard,
@@ -472,13 +473,18 @@ fn a_machine_gone_quiet_says_since_when_and_how_long_to_wait() {
         new.untouched();
     }
 
-    // One declared lost holds nothing back, even one that spoke minutes ago.
-    let mut new = Mac::new().alone();
-    new.old = Standing::Lost;
+    // One declared lost holds nothing back, however lately it spoke before.
+    let declared = |s: u64| {
+        let mut new = Mac::new().alone();
+        new.old = Standing::Lost;
+        let mut lost = quiet("old Mac", s);
+        lost["machine"] = json!("old");
+        new.copies = json!([lost, new.copies[0]]);
+        new
+    };
+    let new = declared(100);
     new.needs_a_restart(2);
-    let mut lost = quiet("old Mac", 390);
-    lost["machine"] = json!("old");
-    new.copies = json!([lost, new.copies[0]]);
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
     assert_eq!(states, ["telegram here"], "{said}");
+    assert_eq!(declared(390).connect(TOKEN).0, "done");
 }
