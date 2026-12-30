@@ -1,0 +1,84 @@
+name: voice pause isolated consumer
+on:
+  push:
+    branches: [probe/voice-pause-5441-consumer]
+permissions:
+  contents: read
+jobs:
+  consumer:
+    runs-on: ubuntu-latest
+    # Worker on #5441, 2026-12-30: cold focused build plus <1 min fictional binary proof.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+          shared-key: voice-pause
+      - name: Pinned fictional peers from the original report
+        run: |
+          curl --fail --location --silent --show-error \
+            https://raw.githubusercontent.com/ourostack/ouroboros/68db3180be18b3c5d4d019b33e6b57d91c1bd90e/see/voice3.py \
+            --output "$RUNNER_TEMP/original-voice3.py"
+          python3 -m py_compile proof/released-consumer.py "$RUNNER_TEMP/original-voice3.py"
+      - name: Original released binary must reproduce
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/old"
+          gh release download v2-2.0.57 --repo ourostack/ouroboros \
+            --pattern '*x86_64-unknown-linux-gnu.tar.gz' --dir "$RUNNER_TEMP/old"
+          tar -xzf "$RUNNER_TEMP/old/"*.tar.gz -C "$RUNNER_TEMP/old"
+          OLD="$(find "$RUNNER_TEMP/old" -type f -name sense-voice)"
+          test -n "$OLD"
+          if python3 -u proof/released-consumer.py "$OLD" "$RUNNER_TEMP/original-voice3.py" > "$RUNNER_TEMP/released-before.log" 2>&1; then
+            cat "$RUNNER_TEMP/released-before.log"
+            echo 'The released negative control did not reproduce'
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/released-before.log"
+          grep -Eq 'call dropped after pause|model closed after pause|model reconnected' "$RUNNER_TEMP/released-before.log"
+          grep -q '"owned_subject_reaped": true' "$RUNNER_TEMP/released-before.log"
+          echo 'v2-2.0.57 reproduced the paused-call failure with owned-process cleanup.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Prepare candidate without a shared install
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="$(cat proof/release-tag.txt)"
+          if [ "$TAG" = source ]; then
+            (cd engine && cargo build --locked -p sense-voice --bin sense-voice)
+            echo "SUBJECT=$GITHUB_WORKSPACE/engine/target/debug/sense-voice" >> "$GITHUB_ENV"
+            echo "Candidate: source engine tree $(git rev-parse HEAD:engine)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            mkdir -p "$RUNNER_TEMP/released"
+            gh release download "$TAG" --repo ourostack/ouroboros \
+              --pattern '*x86_64-unknown-linux-gnu.tar.gz' --pattern SHA256SUMS.txt --dir "$RUNNER_TEMP/released"
+            (cd "$RUNNER_TEMP/released" && grep 'x86_64-unknown-linux-gnu.tar.gz$' SHA256SUMS.txt | sha256sum --check)
+            tar -xzf "$RUNNER_TEMP/released/"*.tar.gz -C "$RUNNER_TEMP/released"
+            SUBJECT="$(find "$RUNNER_TEMP/released" -type f -name sense-voice)"
+            test -n "$SUBJECT"
+            echo "SUBJECT=$SUBJECT" >> "$GITHUB_ENV"
+            echo "Candidate: published release $TAG (archive checksum verified)" >> "$GITHUB_STEP_SUMMARY"
+            "$SUBJECT" --version | tee "$RUNNER_TEMP/released-version.log"
+          fi
+      - name: Call and original model survive; genuine close ends both
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u proof/released-consumer.py "$SUBJECT" "$RUNNER_TEMP/original-voice3.py" | tee "$RUNNER_TEMP/consumer-after.log"
+          grep -q '"result": "pass"' "$RUNNER_TEMP/consumer-after.log"
+          grep -q '"owned_subject_reaped": true' "$RUNNER_TEMP/consumer-after.log"
+          cat "$RUNNER_TEMP/consumer-after.log" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: isolated-consumer-results
+          path: |
+            ${{ runner.temp }}/released-before.log
+            ${{ runner.temp }}/consumer-after.log
+            ${{ runner.temp }}/released-version.log
