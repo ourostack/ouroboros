@@ -827,6 +827,8 @@ mod tests {
         dir: tempfile::TempDir,
         /// Taken when the daemon is killed.
         listener: RefCell<Option<std::net::TcpListener>>,
+        /// A bound, non-listening endpoint that other tests cannot take while this daemon is gone.
+        stopped: socket2::Socket,
         now: Cell<u64>,
         ran: RefCell<Vec<String>>,
         /// The daemon's command line, or none when its pid is another program's by now.
@@ -854,9 +856,20 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(dir.path().join("me.ouro/state")).unwrap();
             std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+            let stopped =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            stopped
+                .bind(
+                    &"127.0.0.1:0"
+                        .parse::<std::net::SocketAddr>()
+                        .unwrap()
+                        .into(),
+                )
+                .unwrap();
             let agent = Self {
                 dir,
                 listener: RefCell::default(),
+                stopped,
                 now: Cell::new(1_700_000_000_000),
                 ran: RefCell::default(),
                 command,
@@ -879,6 +892,20 @@ mod tests {
 
         fn bin(&self) -> PathBuf {
             self.dir.path().join("bin")
+        }
+
+        fn stop(&self) {
+            let mut desc = read_descriptor(&self.bundle()).unwrap();
+            // Publish the reserved dead endpoint before releasing the live one.
+            desc.addr = self
+                .stopped
+                .local_addr()
+                .unwrap()
+                .as_socket()
+                .unwrap()
+                .to_string();
+            ouro_daemon::write_descriptor(&self.bundle(), &desc).unwrap();
+            self.listener.borrow_mut().take();
         }
 
         /// Starts a daemon that listens and never answers.
@@ -952,7 +979,7 @@ mod tests {
                 }
                 ("kill", _) => {
                     if !self.lingers.get() {
-                        self.listener.borrow_mut().take();
+                        self.stop();
                     }
                     self.ran
                         .borrow_mut()
@@ -1173,6 +1200,18 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_fixture_refuses_connections_without_freeing_its_address() {
+        let agent = Agent::new(Some(PLAIN));
+        agent.run("kill", &[]).unwrap();
+        let desc = read_descriptor(&agent.bundle()).unwrap();
+        assert!(crate::nobody_listens(&desc.addr));
+        assert_eq!(
+            std::net::TcpListener::bind(&desc.addr).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+    }
+
+    #[test]
     fn a_service_reset_before_a_failed_start_is_tried_again() {
         let mut agent = Agent::new(Some(PLAIN));
         agent.unit = Some(("me.service", "always", true));
@@ -1288,7 +1327,7 @@ mod tests {
         // It holds its port for one more look, and then it is gone.
         let said = agent.look().unwrap().said;
         assert!(said.starts_with("frozen at look 1 of 3"), "{said}");
-        agent.listener.borrow_mut().take();
+        agent.stop();
         agent.up = Ok(());
         agent.revive.set(true);
         let said = agent.look().unwrap();
