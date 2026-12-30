@@ -1,0 +1,32 @@
+name: probe-5344
+on:
+  push:
+    branches: [probe/5344-private-names]
+jobs:
+  names:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults: { run: { working-directory: engine, shell: bash } }
+    steps:
+      - uses: actions/checkout@v6
+      - name: Both tests, twenty times
+        run: |
+          set -eo pipefail
+          for _ in $(seq 1 20); do cargo test -q -p ouro-daemon --test ouro-daemon -- a_name_shown_in_a_note a_note_on_the_remote_shows_no_chat 2>&1 | tee out.txt; grep -q '2 passed' out.txt; done
+      - name: A note left unsealed must be caught, and named without its text
+        run: |
+          python - <<'P'
+          p = "crates/ouro-daemon/src/heart/copies.rs"
+          s = open(p, encoding="utf-8").read()
+          old = 'let text = seal(&note, &key).ok_or("the note can\'t be encrypted")?;'
+          assert s.count(old) == 1
+          s = s.replace(old, old + '\n        let text = format!("{text}\\n\\n{}", self.place.machine);')
+          open(p, "w", encoding="utf-8").write(s)
+          P
+          if cargo test -q -p ouro-daemon --test ouro-daemon -- a_note_on_the_remote_shows_no_chat > out.txt 2>&1; then cat out.txt; exit 1; fi
+          cat out.txt
+          grep "mini in a commit's message" out.txt
