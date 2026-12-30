@@ -3543,12 +3543,17 @@ fn a_sense_without_threads_reports_the_main_chat_it_used() {
 
 #[test]
 fn a_thread_answer_that_falls_back_to_main_is_not_sent_twice() {
+    check_thread_fallback(false);
+    check_thread_fallback(true);
+}
+
+fn check_thread_fallback(streaming_edits: bool) {
     let w = World::new();
     let friend = json!({"id":"pat", "name":"Pat", "trustLevel":"friend",
         "externalIds":[{"provider":"aad","externalId":"aad-pat"}]});
     std::fs::write(w.root("mini").join("friends/pat.json"), friend.to_string()).unwrap();
     let a = w.start("mini");
-    let teams = w.teams_on(&a);
+    let teams = w.teams_with_streaming(&a, false, streaming_edits);
     let input = json!({"sense":"teams", "conversation_id":"teams:a:chat#topic", "text":"Ready."});
     *w.tool.lock().unwrap() = Some(("send_message", input));
     let mut question = w.in_teams();
@@ -3887,6 +3892,15 @@ impl World {
     }
 
     fn teams_that(&self, copy: &Copy, unconfirmed: bool) -> Chatting {
+        self.teams_with_streaming(copy, unconfirmed, false)
+    }
+
+    fn teams_with_streaming(
+        &self,
+        copy: &Copy,
+        unconfirmed: bool,
+        streaming_edits: bool,
+    ) -> Chatting {
         let sent = Arc::default();
         let phone = Phone {
             sent: Arc::clone(&sent),
@@ -3896,6 +3910,7 @@ impl World {
         };
         let capabilities = Capabilities {
             media_upload: true,
+            streaming_edits,
             ..Capabilities::default()
         };
         let sense = self.connect(copy, capabilities, Arc::new(phone));

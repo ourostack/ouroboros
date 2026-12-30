@@ -1586,8 +1586,18 @@ impl BackgroundScheduler {
             false
         };
         let verdict = target.as_ref().map(|(sense, conv)| {
+            // Only a qualified session names a thread. A native id can itself contain `#`.
+            let threaded = claimed
+                .task
+                .target_conversation_id
+                .as_deref()
+                .and_then(|id| session_chat(sense, id))
+                .is_some_and(|chat| ouro_arc::split_thread(sense, chat).1.is_some());
             // The turn may still name it by the DID its notes hold.
             let there = |d: &Delivered| {
+                if threaded != d.thread_session.is_some() {
+                    return false;
+                }
                 d.answers(sense, conv)
                     || address(&d.conversation_id)
                         .is_some_and(|now| d.sense == *sense && now == *conv)

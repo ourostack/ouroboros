@@ -539,8 +539,8 @@ impl TurnReport {
 pub struct Delivered {
     pub sense: String,
     pub conversation_id: String,
-    /// The thread session this send answered in the main chat, only on explicit fallback.
-    pub fallback_for: Option<String>,
+    /// The thread this answered, including when the receipt reports a main-chat fallback.
+    pub thread_session: Option<String>,
     pub message_id: Option<String>,
     /// The words that went, without its files.
     pub text: String,
@@ -577,7 +577,9 @@ impl Delivered {
                 receipt["thread_id"].as_str(),
             )
         };
-        let fallback_for = if receipt["thread_fallback"].is_string()
+        let thread_session = if receipt["thread_id"].is_string() {
+            receipt["session"].as_str().map(str::to_owned)
+        } else if receipt["thread_fallback"].is_string()
             && let Some(session) = receipt["session"].as_str()
             && let Ok(to) = hands::tools::destination(input)
             && let Some(thread) = to.thread_id
@@ -589,7 +591,7 @@ impl Delivered {
         Some(Self {
             sense,
             conversation_id,
-            fallback_for,
+            thread_session,
             message_id: (receipt["message_id"].as_str())
                 .filter(|id| !id.trim().is_empty())
                 .map(str::to_string),
@@ -628,7 +630,7 @@ impl Delivered {
         self.is_to(sense, conversation_id)
             || self.sense == sense
                 && self
-                    .fallback_for
+                    .thread_session
                     .as_deref()
                     .and_then(|session| session.split_once(':'))
                     .is_some_and(|(_, chat)| chat == conversation_id)
@@ -646,7 +648,7 @@ impl Delivered {
 /// Has a turn that goes on know it already wrote to the chat it answers, if `sent` says so.
 fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
     if let Some(w) = &mut cfg.waiting {
-        w.wrote = (sent.iter()).any(|d| d.is_to(&w.sense, &w.conversation_id));
+        w.wrote = (sent.iter()).any(|d| d.answers(&w.sense, &w.conversation_id));
     }
 }
 

@@ -131,6 +131,15 @@ struct ProbedRunner {
 }
 
 impl TurnRunner for ProbedRunner {
+    fn already_sent(
+        &self,
+        session: &str,
+        key: &str,
+        to: &ouro_sense_host::runner::ReplyTo,
+    ) -> Result<bool, String> {
+        self.inner.already_sent(session, key, to)
+    }
+
     #[cfg(windows)]
     fn wait_for_foreground(&self, session: &str) -> bool {
         self.inner.wait_for_foreground(session)
@@ -1434,6 +1443,7 @@ impl ModelExecutor for CrashableShipModel {
 struct DiskCoreRunner {
     store: ArcStore,
     sessions_dir: PathBuf,
+    answered: Option<(String, String)>,
     model: CrashableShipModel,
     tool: Arc<DeployTool>,
     clock: Arc<ManualClock>,
@@ -1454,6 +1464,7 @@ impl DiskCoreRunner {
         Arc::new(Self {
             store,
             sessions_dir,
+            answered: None,
             model: CrashableShipModel::new(crash == ResumeCrash::DuringPostToolModel),
             tool,
             clock,
@@ -1565,6 +1576,20 @@ impl DiskCoreRunner {
 }
 
 impl TurnRunner for DiskCoreRunner {
+    fn already_sent(
+        &self,
+        session: &str,
+        key: &str,
+        to: &ouro_sense_host::runner::ReplyTo,
+    ) -> Result<bool, String> {
+        Ok(self.answered.as_ref().is_some_and(|(room, turn)| {
+            session == room
+                && key == turn
+                && to.sense == "chat"
+                && session == format!("chat-dm:{}", to.conversation_id)
+        }))
+    }
+
     fn run(&self, req: &TurnRequest, _on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         if self.model.refuse_on_post_tool.load(Ordering::SeqCst) {
             req.cancel.read_note("note:helper:live");
@@ -1720,6 +1745,15 @@ fn crash_after_checkpoint_consumed(how: Approve) {
 
 #[test]
 fn a_refusal_survives_retirement_before_the_host_records_resume() {
+    check_retired_refusal(false);
+}
+
+#[test]
+fn a_retired_refusal_checks_the_original_thread_when_approved_from_main() {
+    check_retired_refusal(true);
+}
+
+fn check_retired_refusal(answered_thread: bool) {
     let dir = tempfile::tempdir().unwrap();
     let sessions = dir.path().join("sessions");
     let clock = Arc::new(ManualClock::new(START_MS));
@@ -1740,20 +1774,22 @@ fn a_refusal_survives_retirement_before_the_host_records_resume() {
         .store(true, Ordering::SeqCst);
     let first = host_on(dir.path(), &clock, before.clone());
     let (client, rec) = connected(&first);
+    let mut request = dm("m1", "ship v7");
+    let session = if answered_thread {
+        request.thread_id = Some("release".into());
+        "chat-dm:c1#release"
+    } else {
+        "chat-dm:c1"
+    };
     first
         .store
-        .record_steer(
-            "note:helper:live",
-            "chat-dm:c1",
-            "PRIVATE_LIVE_NOTE",
-            START_MS,
-        )
+        .record_steer("note:helper:live", session, "PRIVATE_LIVE_NOTE", START_MS)
         .unwrap();
     first
         .store
-        .record_steer("note:helper:other", "chat-dm:c1", "UNRELATED", START_MS)
+        .record_steer("note:helper:other", session, "UNRELATED", START_MS)
         .unwrap();
-    client.send_inbound(&dm("m1", "ship v7")).unwrap();
+    client.send_inbound(&request).unwrap();
     assert!(first.host.wait_idle(T));
     let id = first.store.list_approvals(None).unwrap()[0].id.clone();
     client.send_inbound(&dm("m2", "1")).unwrap();
@@ -1790,7 +1826,10 @@ fn a_refusal_survives_retirement_before_the_host_records_resume() {
     stop(first, client);
     drop(before);
 
-    let after = runner(ResumeCrash::None);
+    let mut after = runner(ResumeCrash::None);
+    if answered_thread {
+        Arc::get_mut(&mut after).unwrap().answered = Some((session.into(), turn_key("m1")));
+    }
     let second = host_on(dir.path(), &clock, after.clone());
     let (client, rec) = connected(&second);
     wait_for("the approval reply is settled", || {
@@ -1803,7 +1842,11 @@ fn a_refusal_survives_retirement_before_the_host_records_resume() {
         "retired refusal reached the model again"
     );
     assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
-    assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    if answered_thread {
+        assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+    } else {
+        assert_eq!(rec.texts(), [ouro_sense_host::runner::REFUSAL_REPLY]);
+    }
     assert_eq!(second.store.list_scheduled_tasks().unwrap().len(), 1);
     assert!(second.store.turn_refused(&turn_key("m1")).unwrap());
     assert!(second.store.turn_refused(&turn_key("m2")).unwrap());

@@ -204,11 +204,11 @@ impl Drop for AllSaid<'_> {
     }
 }
 
-/// A sense that can't address the thread offers no `reply_to`. A send explicitly falling
-/// back from this session still answers the turn; a plain send to the main chat doesn't.
+/// An approval can resume without `reply_to`. Count a fallback for its original thread,
+/// but not an unrelated send to the main chat.
 fn wrote_to(sent: &[crate::Delivered], req: &TurnRequest) -> bool {
     sent.iter().any(|d| {
-        d.fallback_for.as_deref() == Some(req.session.as_str())
+        d.thread_session.as_deref() == Some(req.session.as_str())
             || req
                 .reply_to
                 .as_ref()
@@ -1521,7 +1521,7 @@ mod observation_tests {
         report.delivered.push(crate::Delivered {
             sense: "imessage".into(),
             conversation_id: "club".into(),
-            fallback_for: None,
+            thread_session: None,
             message_id: Some("two".into()),
             text: "hello".into(),
             at_ms: None,

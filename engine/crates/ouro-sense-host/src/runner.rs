@@ -38,8 +38,8 @@ pub struct TurnRequest {
     pub media: Vec<StagedMedia>,
     /// Who else is in the conversation when the sense marked it a group.
     pub group: Option<GroupChat>,
-    /// The `send_message` arguments that reach this conversation mid-turn, set only when a send
-    /// there lands in this same session, including a separately addressed thread.
+    /// The `send_message` arguments for this session. A sense without threading
+    /// reports a main-chat fallback on its receipt.
     pub reply_to: Option<ReplyTo>,
     /// Run without the conversation's stored history, appending what the turn says to it: a
     /// recovery turn after a failure starts clean in case something stored caused it.

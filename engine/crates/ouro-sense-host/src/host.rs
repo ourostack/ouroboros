@@ -3416,7 +3416,7 @@ impl Host {
         })
     }
 
-    /// Where `send_message` reaches the session `job`'s turn runs in, if it does.
+    /// The requested address, including the thread even when delivery must fall back.
     fn reply_to(&self, job: &Job, session_id: &str) -> Option<ReplyTo> {
         self.address(&job.sense_id, &job.params, session_id)
     }
@@ -3424,11 +3424,13 @@ impl Host {
     /// The same for the message `p` that came in through `sense`.
     fn address(&self, sense: &str, p: &InboundParams, session_id: &str) -> Option<ReplyTo> {
         let transport = self.unprompted_transport(sense);
-        let thread = p
-            .thread_id
-            .as_deref()
-            .filter(|_| self.supports_threads(sense));
-        let conversation_id = ouro_arc::with_thread(&transport, p.conversation_id.clone(), thread);
+        // Match the turn before routing. Otherwise a fallback loses the waiting turn
+        // and its final words can stream out after the tool has already answered.
+        let conversation_id = ouro_arc::with_thread(
+            &transport,
+            p.conversation_id.clone(),
+            p.thread_id.as_deref(),
+        );
         let sent_to = conv_key(&transport, &conversation_id);
         let message_id = [NEWEST_META, "message_id"]
             .iter()
@@ -3865,20 +3867,30 @@ impl Host {
 
     /// Whether the turn wrote to the chat it answers, with `send_message`, before it failed.
     fn wrote_here(&self, ctx: &Ctx<'_>) -> bool {
-        // Recovery checks the exact session even if the sense has since disconnected.
+        self.already_sent_in(ctx, &ctx.session_id).unwrap_or(false)
+    }
+
+    /// An approval may arrive in the main chat for a turn that opened in a thread.
+    fn already_sent_in(&self, ctx: &Ctx<'_>, session: &str) -> Result<bool, String> {
+        let Some((transport, chat)) = session.split_once(':') else {
+            return Ok(false);
+        };
         let p = &ctx.job.params;
+        if transport != p.transport
+            || (chat != p.conversation_id
+                && ouro_arc::split_thread(transport, chat).0 != p.conversation_id)
+        {
+            return Ok(false);
+        }
         let to = ReplyTo {
             sense: ctx.job.sense_id.clone(),
-            conversation_id: ouro_arc::with_thread(
-                &p.transport,
-                p.conversation_id.clone(),
-                p.thread_id.as_deref(),
-            ),
+            conversation_id: chat.into(),
             message_id: None,
             in_reply_to: None,
         };
-        let runner = &self.inner.runner;
-        (runner.already_sent(&ctx.session_id, &ctx.origin.key, &to)).unwrap_or(false)
+        self.inner
+            .runner
+            .already_sent(session, &ctx.origin.key, &to)
     }
 
     /// Runs the recovery turn for a turn that failed without an answer. It runs in the same
@@ -4728,20 +4740,11 @@ impl Host {
                 return Some(false);
             }
         };
-        let already_sent = match self.reply_to(ctx.job, &approved.session_id) {
-            None => false,
-            Some(to) => {
-                match self
-                    .inner
-                    .runner
-                    .already_sent(&approved.session_id, &ctx.origin.key, &to)
-                {
-                    Ok(sent) => sent,
-                    Err(error) => {
-                        self.alert("refusal_delivery_unreadable", &ctx.job.key, &error);
-                        return Some(false);
-                    }
-                }
+        let already_sent = match self.already_sent_in(ctx, &approved.session_id) {
+            Ok(sent) => sent,
+            Err(error) => {
+                self.alert("refusal_delivery_unreadable", &ctx.job.key, &error);
+                return Some(false);
             }
         };
         Some(self.finish_reply(

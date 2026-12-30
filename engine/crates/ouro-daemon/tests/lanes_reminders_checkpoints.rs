@@ -785,6 +785,51 @@ fn a_handed_reminder_needs_each_line_and_retires_a_late_recovered_sender() {
 }
 
 #[test]
+fn a_fallback_does_not_settle_a_reminder_to_a_native_id_with_a_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "native-chat", json!({}));
+    let t0 = ms("2026-12-10T17:00:00Z");
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let sense = TeamsSense::connect(&daemon, &root);
+    let store = daemon.arc_store().unwrap();
+    let mut task = reminder("native", t0);
+    task.target_conversation_id = Some("club#fares".into());
+    store.create_scheduled_task(&task).unwrap();
+    let model = ScriptedModel::new(|step, _| {
+        let chat = match step {
+            0 => "teams:club#fares",
+            2 => "club#fares",
+            _ => return Ok(say("Sent.")),
+        };
+        Ok(call(
+            "send",
+            "send_message",
+            json!({
+                "sense":"teams", "conversation_id":chat, "text":"Ready."
+            }),
+        ))
+    });
+    let scheduler = BackgroundScheduler::new(daemon.clone(), model, SchedulerConfig::default());
+    let status = || {
+        store
+            .get_scheduled_task("native")
+            .unwrap()
+            .unwrap()
+            .body
+            .status
+    };
+    assert_eq!(scheduler.tick().tasks_ran, ["native"]);
+    assert_eq!(sense.sent()[0].conversation_id, "club");
+    assert_eq!(status(), "active");
+    clock.advance(60_000);
+    assert_eq!(scheduler.tick().tasks_ran, ["native"]);
+    assert_eq!(sense.sent()[1].conversation_id, "club#fares");
+    assert_eq!(status(), "completed");
+    sense.close(&daemon);
+}
+
+#[test]
 fn a_reminder_completes_once_its_send_message_receipt_is_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "receipt-agent", json!({}));
