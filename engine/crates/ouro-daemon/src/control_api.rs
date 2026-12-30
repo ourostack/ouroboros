@@ -2,6 +2,8 @@
 //! for `ouro-daemon`, serving Ouro Actions, Ouro Composed UI JSON trees (`structuredContent.ouro`),
 //! live `WS /v1/events`, and the typed [`ControlClient`] used by `ouro-cli` and companion apps.
 
+#![deny(clippy::disallowed_methods)]
+
 use crate::hands::outbound_record::SessionRecord;
 use crate::heart::launchd;
 use crate::heart::scheduler::{BackgroundScheduler, SchedulerConfig, SchedulerHandle};
@@ -3005,7 +3007,12 @@ impl Iterator for TurnEvents {
 mod turn_watchdog;
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::disallowed_methods
+)]
 mod tests {
     use super::turn_watchdog::step;
     use super::*;
@@ -3856,42 +3863,44 @@ mod tests {
         (model, clock, daemon, server, client)
     }
 
+    #[test]
+    fn a_message_reply_not_read_yet_outlives_a_program_started_during_the_turn() {
+        reply_outlives_a_program("conversations/desk/messages", "\r\n\r\n{");
+    }
+
+    #[test]
+    fn a_streamed_reply_not_read_yet_outlives_a_program_started_during_the_turn() {
+        reply_outlives_a_program("turns/stream", "event: done");
+    }
+
     /// On Windows the program used to get a copy of the connection, and its exit threw away the
     /// reply (#5105).
-    #[test]
-    fn a_reply_not_read_yet_outlives_a_program_started_during_the_turn() {
-        for path in ["conversations/desk/messages", "turns/stream"] {
-            let dir = tempfile::tempdir().unwrap();
-            let (model, _clock, _daemon, _server, mut client) = stalled_on(dir.path(), path);
-            let name = if cfg!(windows) { "sort" } else { "cat" };
-            let mut program = std::process::Command::new(name)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .unwrap();
-            model.go.store(true, Ordering::SeqCst);
-            let last = if path == "turns/stream" {
-                "event: done"
-            } else {
-                "\r\n\r\n{"
-            };
-            let mut waiting = vec![0; 64 * 1024];
-            client.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
-            until("the reply to arrive", || {
-                let n = client.peek(&mut waiting).unwrap();
-                String::from_utf8_lossy(&waiting[..n]).contains(last)
-            });
-            // Time for the daemon to close its own side, so that the program's copy is the last.
-            std::thread::sleep(Duration::from_millis(200));
-            program.kill().unwrap();
-            program.wait().unwrap();
-            let mut reply = String::new();
-            let read = client.read_to_string(&mut reply);
-            assert!(
-                read.is_ok() && reply.contains(last),
-                "{path}: {read:?} {reply}"
-            );
-        }
+    fn reply_outlives_a_program(path: &str, last: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, _clock, _daemon, _server, mut client) = stalled_on(dir.path(), path);
+        let name = if cfg!(windows) { "sort" } else { "cat" };
+        let mut program = std::process::Command::new(name)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        model.go.store(true, Ordering::SeqCst);
+        let mut waiting = vec![0; 64 * 1024];
+        client.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
+        until("the reply to arrive", || {
+            let n = client.peek(&mut waiting).unwrap();
+            String::from_utf8_lossy(&waiting[..n]).contains(last)
+        });
+        // Time for the daemon to close its own side, so that the program's copy is the last.
+        std::thread::sleep(Duration::from_millis(200));
+        program.kill().unwrap();
+        program.wait().unwrap();
+        let mut reply = String::new();
+        let read = client.read_to_string(&mut reply);
+        assert!(
+            read.is_ok() && reply.contains(last),
+            "{path}: {read:?} {reply}"
+        );
     }
 
     fn pass_minutes(clock: &ManualClock, server: &ControlServer, minutes: u64) {

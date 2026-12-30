@@ -9,6 +9,8 @@
 //! The listener binds loopback addresses only, and answers a caller on this machine only: a
 //! request through a proxy or from a web page gets `403`.
 
+#![deny(clippy::disallowed_methods)]
+
 use ouro_sense_sdk::{HealthPublisher, SenseClient};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};

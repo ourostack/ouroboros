@@ -5,6 +5,8 @@
 //! (i) Sub-agent budget pacing & loop-breaker resilience
 //! (j) Secret redaction under adversarial tool outputs (nested JSON + multi-line + hooks + tools)
 
+#![deny(clippy::disallowed_methods)]
+
 use crate::evals::EvalCaseReport;
 use crate::fixtures::{FixtureOptions, create_synthetic_bundle};
 use ouro_arc::{ArcStore, KIND_OBLIGATIONS};

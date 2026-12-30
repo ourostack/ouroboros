@@ -73,6 +73,7 @@ unsafe_code = "forbid"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+disallowed_methods = "allow"
 
 [profile.release]
 lto = "thin"

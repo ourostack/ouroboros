@@ -1,5 +1,7 @@
 //! Loopback-only Streamable HTTP server for [`McpServer`], hand-written on `std::net`.
 
+#![deny(clippy::disallowed_methods)]
+
 use super::{Connection, Delivery, McpServer};
 use crate::SUPPORTED_VERSIONS;
 use crate::error::{McpError, Result};

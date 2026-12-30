@@ -1,6 +1,8 @@
 //! The accept loop the loopback HTTP servers share: one thread per connection up to a limit, and
 //! a stop that always ends.
 
+#![deny(clippy::disallowed_methods)]
+
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -39,9 +41,9 @@ impl AcceptLoop {
     /// `max` are being served. Once `stop` is set no further connection is served.
     ///
     /// Share a connection with `Arc::clone`, never `TcpStream::try_clone`: on Windows a program
-    /// started meanwhile gets a copy of what `try_clone` makes. The client then waits for that
-    /// program to exit, and its exit resets the connection, which throws away what the client
-    /// hasn't read yet (#5105).
+    /// started meanwhile gets a copy of what `try_clone` makes, and its exit can reset the
+    /// connection, which throws away what the client hasn't read yet (#5105). A module that serves
+    /// connections denies `clippy::disallowed_methods`, which refuses `try_clone`.
     pub fn start(
         listener: TcpListener,
         stop: Arc<AtomicBool>,
@@ -186,16 +188,6 @@ mod tests {
         while &greeting(&mut connect()) == b"busy" {}
     }
 
-    /// A program that outlives the test's connections; it ends when its input closes.
-    fn program() -> std::process::Child {
-        let name = if cfg!(windows) { "sort" } else { "cat" };
-        std::process::Command::new(name)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap()
-    }
-
     fn whole_reply(accept: &AcceptLoop) -> io::Result<String> {
         let mut client = TcpStream::connect(accept.local_addr())?;
         client.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -203,32 +195,8 @@ mod tests {
         client.read_to_string(&mut said).map(|_| said)
     }
 
-    /// A failed handler skips the shutdown, so the client sees the end only once every copy of the
-    /// connection is closed.
     #[test]
-    fn a_program_started_while_a_connection_is_served_gets_no_copy_of_it() {
-        let running = Arc::new(Mutex::new(None));
-        let started = Arc::clone(&running);
-        let accept = AcceptLoop::start(
-            bind_loopback("127.0.0.1:0").unwrap(),
-            Arc::default(),
-            1,
-            drop,
-            move |stream| {
-                *started.lock().unwrap() = Some(program());
-                (&*stream).write_all(b"hello").unwrap();
-                panic!("a handler that fails, as this test needs");
-            },
-        )
-        .unwrap();
-        let reply = whole_reply(&accept);
-        let mut program = running.lock().unwrap().take().unwrap();
-        program.kill().unwrap();
-        program.wait().unwrap();
-        assert_eq!(reply.unwrap(), "hello");
-    }
-
-    #[test]
+    #[allow(clippy::disallowed_methods)]
     fn a_reply_ends_when_it_was_served_though_a_copy_of_the_connection_is_still_open() {
         for (max, expected) in [(1, "hello"), (0, "busy")] {
             let copies = Arc::new(Mutex::new(Vec::new()));
