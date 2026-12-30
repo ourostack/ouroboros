@@ -721,6 +721,8 @@ mod tests {
             "2026-06-09 5pm",
             "2026-06-09 17:00",
             "2026-06-09 by the end of the day",
+            "2026-06-09 dinner-🎉",
+            "2026-06-09 +1€",
         ] {
             let due = read(raw).unwrap();
             assert_eq!((due.day.as_str(), due.at_ms), ("2026-06-09", midnight));
