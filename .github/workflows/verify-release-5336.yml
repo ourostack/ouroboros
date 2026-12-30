@@ -19,8 +19,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {suite: invalid, version: 0.1.0-alpha.3479}
-          - {suite: invalid, version: 0.1.0-alpha.3530}
           - {suite: minimaxCutoff, version: 0.1.0-alpha.3466}
           - {suite: minimaxCutoff, version: 0.1.0-alpha.3530}
     steps:

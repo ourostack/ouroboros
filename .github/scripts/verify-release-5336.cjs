@@ -48,6 +48,7 @@ async function minimax(selected) {
   "ok-inline": { parts: ['An example is ' + String.fromCharCode(96) + '<invoke name="media_queue"></invoke>' + String.fromCharCode(96) + '.'] },
   "ok-fenced": { parts: [String.fromCharCode(96).repeat(3) + '\\n<invoke name="media_queue"></invoke>\\n' + String.fromCharCode(96).repeat(3)] },
   "bare-split": { parts: ['<inv', 'oke name="media_queue">', '</invoke>'], bad: true },`);
+  source = source.replace('  "cut-off": {', '  "bare-cutoff": { parts: [\'<invoke name="media_queue\'], bad: true },\n  "cut-off": {');
   fs.writeFileSync(file, source);
   const rows = [];
   for (const setup of ["telegram", "mcp", "telegram-fallback", "telegram-notools"]) {
@@ -323,5 +324,5 @@ docker rm -f vw >/dev/null
   if (result.code !== 0) process.exitCode = 1;
 }
 
-({ minimax, minimaxCutoff: () => minimax(["cut-off"]), daemon, mcp, vault, credentials, invalid, guide, habits }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
+({ minimax, minimaxCutoff: () => minimax(["cut-off", "bare-cutoff"]), daemon, mcp, vault, credentials, invalid, guide, habits }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
   .catch((error) => { console.error(scrub(String(error))); process.exitCode = 1; });
