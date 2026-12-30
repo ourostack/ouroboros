@@ -223,7 +223,7 @@ pub struct Here {
     /// Whether it can phone someone.
     pub phones: bool,
     /// The tools whose source it has: `whereabouts` its Find My, `read_chat` its person's Messages,
-    /// `list_scheduled_tasks` always its own tasks.
+    /// `contact_cards` its person's contacts, `list_scheduled_tasks` always its own tasks.
     pub answers: Vec<String>,
     /// The session of each chat turn under way and how far it is, by its key.
     pub sessions: HashMap<String, (String, Progress)>,
@@ -249,6 +249,7 @@ impl Here {
         let messages_home = messages_home.filter(|home| messages::is_set_up(home));
         if messages_home.is_some() {
             answers.push(For::ReadChat.tool().into());
+            answers.push(For::ContactCards.tool().into());
         }
         Self {
             senses: Vec::new(),
