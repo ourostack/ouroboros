@@ -102,8 +102,7 @@ fn an_idea_being_talked_through_says_so_to_the_next_strand() {
     let board = c.next_turn();
     assert!(
         board.contains("still talking: proposal only; no go to start work")
-            && board
-                .contains("Answer the question or talk it through; don't start the proposed work.")
+            && board.contains("Discussion result: a reply that answers the person's question")
             && board.contains("shorter queues"),
         "{board}"
     );
@@ -144,7 +143,7 @@ fn an_idea_being_talked_through_says_so_to_the_next_strand() {
 
 #[test]
 fn answering_a_discussion_is_not_permission_to_build_or_an_instruction_on_closed_history() {
-    let guidance = "Answer the question or talk it through; don't start the proposed work.";
+    let guidance = "Discussion result: a reply that answers the person's question";
     for (state, words, sourced) in [
         ("talking", IDEA, true),
         ("talking", "my inference about the shop", false),
@@ -183,12 +182,80 @@ fn answering_a_discussion_is_not_permission_to_build_or_an_instruction_on_closed
             expected,
             "{detail}"
         );
+        if expected {
+            assert!(
+                detail["decision"]
+                    .as_str()
+                    .unwrap()
+                    .contains("still talking: proposal only; no go to start work"),
+                "{detail}"
+            );
+        }
         c.track(json!({"action":"close","id":id,"outcome":"moot"}))
             .unwrap();
         let closed = c.track(json!({"action":"ask","id":id})).unwrap();
         assert_eq!(closed["state"], "closed");
         assert_eq!(closed["covers"], json!([]));
         assert!(!closed["decision"].as_str().unwrap().contains(guidance));
+    }
+}
+
+#[test]
+fn a_discussion_result_does_not_reopen_prior_work_or_assert_another_reply_is_owed() {
+    for history in ["prior-go", "partly-done", "already-answered"] {
+        let c = Chat::new();
+        let id = c.idea();
+        if history != "already-answered" {
+            c.nora("go", "Build the catalogue.");
+            c.track(json!({"action":"decide","id":id,"state":"go",
+                "words":"Build the catalogue.","covers":["catalogue"]}))
+                .unwrap();
+            if history == "partly-done" {
+                c.track(json!({"action":"step","id":id,"step":"catalogue","note":"built"}))
+                    .unwrap();
+            }
+        }
+        c.nora("talk", IDEA);
+        c.track(json!({"action":"decide","id":id,"state":"talking","words":IDEA}))
+            .unwrap();
+        if history == "already-answered" {
+            delivered(
+                &c.daemon,
+                "discussion-answer",
+                "shop",
+                "A catalogue, a basket, and collection at the shop. Nothing built.",
+            );
+        }
+        let detail = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
+        let lookup = c.track(json!({"action":"ask","id":id})).unwrap();
+        assert_eq!(detail["state"], "talking", "{history}: {detail}");
+        assert_eq!(detail["covers"], json!([]), "{history}: {detail}");
+        assert_eq!(lookup["decision"], detail["decision"]);
+        let line = detail["decision"].as_str().unwrap();
+        assert!(
+            line.starts_with("Discussion result: a reply that answers the person's question"),
+            "{history}: {line}"
+        );
+        assert!(
+            line.contains(if history == "already-answered" {
+                "still talking: proposal only; no go to start work"
+            } else {
+                "still talking: no current go for more work"
+            }),
+            "{history}: {line}"
+        );
+        assert!(
+            !line.contains("unanswered") && !line.contains("reply again"),
+            "{history}: {line}"
+        );
+        assert!(c.next_turn().contains(line), "{history}: {line}");
+        assert!(
+            c.track(json!({"action":"step","id":id,"step":"basket","note":"not agreed"}))
+                .is_err(),
+            "{history}"
+        );
+        let after = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
+        assert_eq!(after["record"], detail["record"], "{history}");
     }
 }
 
@@ -387,6 +454,32 @@ fn a_standing_yes_from_a_co_owner_keeps_its_own_source_and_the_original_return_c
         !private.contains("always edit") && !private.contains("imessage:sam"),
         "{private}"
     );
+    let words = "Let's discuss the private supplier price.";
+    inbound(&c.daemon, "private-talk", "sam", SAM, None, words);
+    c.track(json!({"action":"decide","id":id,"state":"talking","who":"Sam",
+        "words":words,"message":"imessage:imessage:bb:msg:private-talk",
+        "needs":[{"question":"Which private supplier?","of":"Sam","by":"Friday","if_no_answer":"wait"}]}))
+        .unwrap();
+    let family = c.next_turn();
+    let model = Recording(Mutex::new(Vec::new()));
+    c.daemon.run_turn(&req, &model).unwrap();
+    let limited = turn_context(&model.0.lock().unwrap()[0]);
+    for board in [&family, &limited] {
+        assert!(
+            board.contains("Discussion result: a reply that answers the person's question")
+                && board.contains("still talking: no current go for more work"),
+            "{board}"
+        );
+    }
+    for private in [
+        words,
+        "msg:private-talk",
+        "imessage:sam",
+        "Which private supplier?",
+    ] {
+        assert!(family.contains(private), "{family}");
+        assert!(!limited.contains(private), "{limited}");
+    }
 }
 
 #[test]
