@@ -2225,6 +2225,48 @@ pub fn end_left_to_another(
         .then_some(peers::HELD)
 }
 
+/// What is known of whether the agent still runs on another machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Its last word was that the agent stopped there, however long ago.
+    Stopped,
+    /// Its person declared it lost, and it has said nothing since.
+    Lost,
+    /// It never said that it stopped. One that sleeps is as silent as one that is gone.
+    MayRun,
+    /// No word from it is here, as when its copy keeps no notes, so none may ever come.
+    NeverHeard,
+}
+
+/// How `machine` stands, for something it has had since `since`.
+pub fn standing(daemon: &Daemon, machine: &str, since: u64) -> Standing {
+    let store = daemon.report_store().ok().flatten();
+    let losses = store.and_then(|store| store.machine_losses().ok());
+    let lost = losses.and_then(|all| all.get(machine).copied());
+    let place = Place::find(daemon.bundle().root()).ok();
+    let notes = place.as_ref().and_then(read_notes);
+    stands(notes.map(|(notes, _)| notes), lost, machine, since)
+}
+
+/// [`standing`] for a place given by hand, as [`report_at`]. `lost` is when it was declared so.
+pub fn standing_at(place: &Place, lost: Option<u64>, machine: &str, since: u64) -> Standing {
+    stands(read_notes(place).map(|(n, _)| n), lost, machine, since)
+}
+
+fn stands(notes: Option<Vec<Note>>, lost: Option<u64>, machine: &str, since: u64) -> Standing {
+    let mut notes = notes.into_iter().flatten();
+    let last = notes.find(|n| n.machine == machine);
+    let last = last.map(|n| (n.at_ms, n.stopped));
+    let lost = lost.filter(|at| *at >= since);
+    match last {
+        // One that spoke after it was declared lost came back.
+        _ if lost.is_some_and(|lost| last.is_none_or(|(at, _)| at <= lost)) => Standing::Lost,
+        Some((at, true)) if at >= since => Standing::Stopped,
+        Some(_) => Standing::MayRun,
+        None => Standing::NeverHeard,
+    }
+}
+
 /// The machines the agent in `bundle` is known to run on, by id and name, this one first.
 pub fn machines(bundle: &Path) -> Vec<(String, String)> {
     let Some(here) = ouro_core::turn::read_local_machine_id() else {

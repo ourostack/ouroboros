@@ -14,8 +14,8 @@ use ouro_core::{
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
-    report_at, say_stopped_from, turn_of,
+    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Standing, Turn, health,
+    report, report_at, say_stopped_from, standing, standing_at, turn_of,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -2051,6 +2051,24 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
         (&json!(true), &json!(false))
     );
     assert_eq!(studio["senses"], json!(["imessage"]));
+
+    // Weeks later the list leaves it out, and its last word still counts.
+    w.clock.advance(30 * 24 * 60 * MINUTE);
+    let place = w.place("mini", "mini", "host-mini");
+    let listed = report_at(&place, w.clock.now_ms());
+    assert!(!listed.to_string().contains("studio"), "{listed}");
+    let machine = studio["machine"].as_str().unwrap();
+    let place_says = |machine, lost, since| standing_at(&place, lost, machine, since);
+    let now = w.clock.now_ms();
+    assert_eq!(place_says(machine, None, T0), Standing::Stopped);
+    // A channel set up there after it stopped means that it ran again.
+    assert_eq!(place_says(machine, None, now), Standing::MayRun);
+    assert_eq!(place_says(machine, Some(now), now), Standing::Lost);
+    a.copies.beat();
+    assert_eq!(place_says("mini", None, T0), Standing::MayRun);
+    // One that never said anything can only be declared lost.
+    assert_eq!(place_says("nobody", None, T0), Standing::NeverHeard);
+    assert_eq!(place_says("nobody", Some(now), T0), Standing::Lost);
 }
 
 /// A daemon that a signal ended sent no last note, so `down` leaves it from what is on disk.
@@ -2536,8 +2554,12 @@ mod machine_loss {
                 .contains("waiting_for_machine")
         );
         let at = w.clock.now_ms();
+        let stands = |since| standing(&b.daemon, a.machine, since);
+        assert_eq!(stands(at), Standing::MayRun);
         let said = declare(&b, "mini", Trust::Family).unwrap();
         println!("{said}");
+        assert_eq!(stands(at), Standing::Lost);
+        assert_eq!(stands(at + 1), Standing::MayRun);
         assert_eq!(
             said["contact_and_warnings"][0],
             "mini was last heard 0 seconds ago."
@@ -2597,6 +2619,17 @@ mod machine_loss {
         a.copies.beat();
         assert_eq!(status(&a, "after"), "cancelled");
         assert_eq!(status(&b, "replacement"), "watching");
+
+        // It came back, so it isn't lost, and with no work of its own it can be lost again.
+        w.clock.advance(2 * MINUTE);
+        a.copies.beat();
+        b.copies.beat();
+        assert_eq!(stands(at), Standing::MayRun);
+        w.clock.advance(SECOND);
+        let third = declare(&b, "mini", Trust::Family).unwrap();
+        assert_eq!(third["work_before_ms"], w.clock.now_ms());
+        assert_eq!(third["ended_watches"], json!({}));
+        assert_eq!(stands(at), Standing::Lost);
     }
 
     #[test]

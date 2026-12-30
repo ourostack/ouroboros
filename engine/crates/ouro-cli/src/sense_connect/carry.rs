@@ -102,7 +102,8 @@ fn watch(daemon: &Weak<Daemon>) {
     }
 }
 
-/// Saves `record`, unless the vault has one another computer made later.
+/// Saves `record`, unless the vault has one another computer made later. One from before records
+/// said whose they are is replaced by the same one that does.
 pub(super) fn save(
     vault: &AgentVault,
     sense: &str,
@@ -111,17 +112,23 @@ pub(super) fn save(
     let at = |record: &Value| record["changed"].as_u64();
     let older = |kept: &str| {
         let kept = serde_json::from_str::<Value>(kept).ok();
-        kept.is_none_or(|kept| at(&kept) < at(record))
+        kept.is_none_or(|kept| {
+            let says_whose = kept["machine"].is_null() && !record["machine"].is_null();
+            at(&kept) < at(record) || (at(&kept) == at(record) && says_whose)
+        })
     };
     vault.save_channel(sense, &Zeroizing::new(record.to_string()), &older)
 }
 
 /// What became of one channel.
+#[derive(Clone)]
 pub(super) struct Brought {
     sense: &'static str,
     state: &'static str,
     text: String,
     fix: Option<String>,
+    /// What a person still has to do on the computer it came from.
+    warning: Option<String>,
 }
 
 impl Brought {
@@ -131,6 +138,7 @@ impl Brought {
             state,
             text,
             fix: None,
+            warning: None,
         }
     }
 
@@ -168,7 +176,8 @@ impl Brought {
     }
 }
 
-/// Sets up on this computer every channel the agent has on, from what its vault keeps.
+/// Sets up on this computer every channel the agent has on, from what its vault keeps. A channel's
+/// old computer has to have said that the agent stopped there, or a person that it is lost.
 pub(crate) fn bring(daemon: &Daemon) -> ExecResult {
     if !cfg!(target_os = "macos") {
         let problem = "this sets up launchd jobs, so it only works on a Mac";
@@ -233,11 +242,14 @@ pub(super) fn bring_to(
     records: &dyn Fn(Vec<&'static str>) -> Result<Records, Stop>,
 ) -> Result<Vec<Brought>, Stop> {
     let later = RefCell::new(None);
+    // The channels share one wait for the other machines' word.
+    let began = Cell::new(Instant::now());
     let with = |channel: &'static Channel, what: &mut dyn FnMut(&Connect)| {
         on(channel, &mut |here| {
             what(&Connect {
                 asked: String::new(),
                 bringing: Some(&later),
+                hears_limit: here.hears_limit.saturating_sub(began.get().elapsed()),
                 ..*here
             });
         });
@@ -271,14 +283,15 @@ pub(super) fn bring_to(
     };
     let mut restarted = Ok(true);
     with(first, &mut |here| restarted = here.restarted(&ready));
+    began.set(Instant::now());
     for (channel, waits) in set_up {
         with(channel, &mut |here| {
             all.push(match &restarted {
-                Ok(true) => Brought::new(channel, waits.state, waits.text.clone()),
+                Ok(true) => waits.clone(),
                 Ok(false) => match here.listens() {
                     Ok(()) => {
                         let record = records.get(channel.id).unwrap_or(&Value::Null);
-                        Brought::of(channel, here.from(record))
+                        here.brought(record)
                     }
                     Err(stop) => Brought::stopped(channel, stop),
                 },
@@ -297,14 +310,19 @@ pub(super) fn told(agent: &str, bundle: &Path, brought: Result<Vec<Brought>, Sto
             return reply(out, String::new());
         }
     };
+    let warning = |b: &Brought| {
+        let warning = b.warning.as_deref();
+        warning.map_or_else(String::new, |w| format!(" {w}"))
+    };
     let lines = brought.iter().map(|b| match &b.fix {
         Some(fix) => format!(
-            "{}: {}. To fix it: {}.",
+            "{}: {}. To fix it: {}.{}",
             b.sense,
             b.text,
-            fix.trim_end_matches('.')
+            fix.trim_end_matches('.'),
+            warning(b)
         ),
-        None => format!("{}: {}", b.sense, b.text),
+        None => format!("{}: {}{}", b.sense, b.text, warning(b)),
     });
     let mut text = lines.collect::<Vec<_>>().join("\n");
     if brought.is_empty() {
@@ -329,11 +347,18 @@ pub(super) fn told(agent: &str, bundle: &Path, brought: Result<Vec<Brought>, Sto
     if out.findings || is("restarting") || is("elsewhere") {
         out.next = vec![next_step(command(bundle), "bring what isn't here yet")];
     }
-    let channels = brought
-        .iter()
-        .map(|b| json!({"sense": b.sense, "state": b.state, "text": b.text, "fix": b.fix}));
+    let channels = brought.iter().map(|b| {
+        json!({"sense": b.sense, "state": b.state, "text": b.text, "fix": b.fix,
+            "warning": b.warning})
+    });
     out.data = Some(json!({"channels": channels.collect::<Vec<_>>()}));
     reply(out, text)
+}
+
+fn came_from(record: &Value) -> String {
+    let name = record["machine"]["name"].as_str();
+    let name = name.filter(|name| !name.is_empty());
+    name.unwrap_or("the computer it came from").into()
 }
 
 impl Connect<'_> {
@@ -398,6 +423,9 @@ impl Connect<'_> {
         }
         let mut record = json!({"version": 1, "sense": self.channel.id, "changed": changed,
             "options": job.get(COMMON..).unwrap_or_default(), "secrets": secrets});
+        if let Some((id, name)) = (self.machine)() {
+            record["machine"] = json!({"id": id, "name": name});
+        }
         if self.channel.id == "mail" {
             let policy = std::fs::read_to_string(self.policy_file());
             let policy = policy.map_err(|e| format!("can't read who it may write to: {e}"))?;
@@ -442,32 +470,34 @@ impl Connect<'_> {
     /// Sets this channel up from `record`, unless another computer has it.
     fn bring(&self, record: Option<&Value>) -> Brought {
         let channel = self.channel;
-        match self.elsewhere() {
+        // This can wait for the other machines' word, so nothing is judged before it.
+        let holder = match self.elsewhere() {
             Err(stop) => return Brought::stopped(channel, stop),
-            Ok(Some(holder)) => {
-                let silent = holder.silent();
-                let Holder { machine, seen_s } = holder;
-                let ago = minutes(seen_s);
-                let (agent, again) = (self.agent, command(self.bundle));
-                let text = if silent {
-                    format!(
-                        "{machine} had it and may still: it was last heard from {ago} ago and never said it stopped. If `{agent}` no longer runs there, run `{again}` again in {}.",
-                        minutes_left(seen_s)
-                    )
-                } else {
-                    // Within a minute is what a machine that runs always is.
-                    let heard = if seen_s > 60 {
-                        format!(" (last heard from {ago} ago)")
-                    } else {
-                        String::new()
-                    };
-                    format!(
-                        "it stays on {machine}, which has it now{heard}. Once `{agent}` no longer runs there, run `{again}` again."
-                    )
-                };
-                return Brought::new(channel, "elsewhere", text);
-            }
-            Ok(None) => {}
+            Ok(holder) => holder,
+        };
+        let (agent, again) = (self.agent, command(self.bundle));
+        if let Some(Holder { machine, seen_s }) = holder.as_ref().filter(|h| !h.silent()) {
+            // Within a minute is what a machine that runs always is.
+            let heard = if *seen_s > 60 {
+                format!(" (last heard from {} ago)", minutes(*seen_s))
+            } else {
+                String::new()
+            };
+            let text = format!(
+                "it stays on {machine}, which has it now{heard}. Once `{agent}` no longer runs there, run `{again}` again."
+            );
+            return Brought::new(channel, "elsewhere", text);
+        }
+        if let Some(stays) = record.and_then(|record| self.stays(record)) {
+            return Brought::new(channel, "elsewhere", stays);
+        }
+        if let Some(Holder { machine, seen_s }) = holder {
+            let text = format!(
+                "{machine} had it and may still: it was last heard from {} ago and never said it stopped. If `{agent}` no longer runs there, run `{again}` again in {}.",
+                minutes(seen_s),
+                minutes_left(seen_s)
+            );
+            return Brought::new(channel, "elsewhere", text);
         }
         let Some(record) = record else {
             return Brought::stopped(
@@ -475,14 +505,65 @@ impl Connect<'_> {
                 (
                     "the agent's vault doesn't have it yet".into(),
                     format!(
-                        "run `{}` here, or run `ouro update` on the computer that had it, wait two minutes, and run `{}` here again",
+                        "run `{}` here, or run `ouro update` on the computer that had it, wait two minutes, and run `{again}` here again",
                         self.command(),
-                        command(self.bundle)
                     ),
                 ),
             );
         };
-        Brought::of(channel, self.from(record))
+        self.brought(record)
+    }
+
+    /// Why the channel stays with the computer `record` came from, and what a person can do, when
+    /// nothing says that the agent stopped there.
+    fn stays(&self, record: &Value) -> Option<String> {
+        let (agent, again) = (self.agent, command(self.bundle));
+        let by_hand = self.command();
+        let machine = &record["machine"];
+        let told = |key: &str| machine[key].as_str().filter(|s| !s.is_empty());
+        let Some(id) = told("id") else {
+            return Some(format!(
+                "it stays on the computer it came from, because the vault doesn't say which one that is, and both could answer the same person. If `{agent}` still runs there, run `ouro update` there, wait two minutes and run `{again}` here. If it doesn't, run `{by_hand}`."
+            ));
+        };
+        let name = told("name").unwrap_or(id);
+        match self.stands(record)? {
+            Standing::Stopped | Standing::Lost => None,
+            Standing::MayRun => Some(format!(
+                "it stays on {name}, because nothing here says that `{agent}` stopped there, and both could answer the same person. Run `ouro update` and then `ouro-v2 down --agent {}` there; or, if that computer is gone for good, tell `{agent}` in a chat to declare the machine `{name}` lost. Then run `{again}` here.",
+                agent_word(self.bundle)
+            )),
+            Standing::NeverHeard => Some(format!(
+                "it stays on {name}, because `{agent}` never heard from that computer here, so nothing can say whether it still runs there, and both could answer the same person. Make sure that `{agent}` is stopped there, then run `{by_hand}`."
+            )),
+        }
+    }
+
+    /// Sets this channel up from `record`, and warns of the computer it came from: `down` there
+    /// lasts only until somebody logs in.
+    fn brought(&self, record: &Value) -> Brought {
+        let did = self.from(record);
+        // Teams counts as needing a person even when it is set up.
+        let set_up =
+            matches!(&did, Ok(ExecResult::Outcome { outcome, .. }) if outcome.error.is_none());
+        let mut brought = Brought::of(self.channel, did);
+        if set_up && self.stands(record).is_some_and(|s| s != Standing::Lost) {
+            brought.warning = Some(format!(
+                "On {}, delete the file ~/Library/LaunchAgents/{}.plist: `{}` starts again there at the next login, and with that file both could answer the same person.",
+                came_from(record),
+                self.label(),
+                self.agent
+            ));
+        }
+        brought
+    }
+
+    /// What is known of the computer `record` came from; `None` when that is this one.
+    fn stands(&self, record: &Value) -> Option<Standing> {
+        let since = record["changed"].as_u64().unwrap_or(u64::MAX);
+        let id = record["machine"]["id"].as_str().unwrap_or_default();
+        let here = (self.machine)().is_some_and(|(here, _)| here == id);
+        (!here).then(|| (self.standing)(id, since))
     }
 
     fn from(&self, record: &Value) -> Result<ExecResult, Stop> {

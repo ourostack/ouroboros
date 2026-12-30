@@ -50,6 +50,7 @@ impl Mac {
     fn alone(mut self) -> Self {
         self.copies = json!([{"name": "New Mac", "here": true, "senses": [], "seen_s_ago": 1,
             "alive": true}]);
+        self.id = "new";
         self
     }
 
@@ -137,6 +138,58 @@ fn what_another_computer_has_or_nobody_saved_is_left_alone() {
     here.untouched();
 }
 
+/// Its old computer may be asleep, or have its sync off, and then says nothing.
+#[test]
+fn a_clone_takes_a_channel_only_from_a_computer_that_said_it_stopped() {
+    let old = Mac::new();
+    old.connect(TOKEN);
+    let kept = old.record(&TELEGRAM_BOT);
+    assert_eq!(kept["machine"], json!({"id": "old", "name": "old Mac"}));
+    let mut before = kept.clone();
+    before.as_object_mut().unwrap().remove("machine");
+
+    let mut new = Mac::new().alone();
+    let down = "`ouro update` and then `ouro-v2 down --agent ada` there";
+    let lost = "declare the machine `old Mac` lost";
+    // Nobody can declare a computer lost that was never heard from, so a person vouches.
+    let vouch = "is stopped there, then run `ouro connect telegram --agent ada`";
+    for (record, stands, on, then) in [
+        (&kept, Standing::MayRun, "old Mac", vec![down, lost]),
+        (&kept, Standing::NeverHeard, "old Mac", vec![vouch]),
+        (
+            &before,
+            Standing::NeverHeard,
+            "the computer it came from",
+            vec!["run `ouro update` there"],
+        ),
+    ] {
+        new.old = stands;
+        new.says.replace(vec![json!({})]);
+        let (said, states) = new.bring(&[&TELEGRAM_BOT], std::slice::from_ref(record));
+        assert_eq!(states, ["telegram elsewhere"], "{said}");
+        let stays = format!("stays on {on}, because");
+        assert!(said.contains(&stays), "{said}");
+        assert!(then.iter().all(|then| said.contains(then)), "{said}");
+        new.untouched();
+    }
+
+    // Its own record needs nobody's word, and one declared lost has nothing left to delete.
+    let file = "On old Mac, delete the file ~/Library/LaunchAgents/bot.ouro.v2.ada.telegram.plist";
+    for (id, stands, warns) in [
+        ("new", Standing::Stopped, true),
+        ("new", Standing::Lost, false),
+        ("old", Standing::MayRun, false),
+    ] {
+        let mut mac = Mac::new().alone();
+        (mac.id, mac.old) = (id, stands);
+        mac.needs_a_restart(2);
+        let (said, states) = mac.bring(&[&TELEGRAM_BOT], std::slice::from_ref(&kept));
+        assert_eq!(states, ["telegram here"], "{said}");
+        assert_eq!(said.contains(file), warns, "{said}");
+        assert_eq!(said.contains("delete the file"), warns, "{said}");
+    }
+}
+
 #[test]
 fn a_busy_agent_is_restarted_once_and_says_so() {
     let old = Mac::new();
@@ -146,6 +199,7 @@ fn a_busy_agent_is_restarted_once_and_says_so() {
     new.turns.set(Some(1));
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &[old.record(&TELEGRAM_BOT)]);
     assert_eq!(states, ["telegram restarting"], "{said}");
+    assert!(said.contains("On old Mac, delete the file"), "{said}");
     assert_eq!(*new.restarts.borrow(), [(false, true)]);
 }
 
@@ -294,6 +348,12 @@ fn only_a_channel_that_works_is_kept_and_an_older_one_never_wins() {
     assert_eq!(kept(), made(5));
     save(&vault, "telegram", &made(6)).unwrap();
     assert_eq!(kept(), made(6));
+    // One kept before records said whose they are, as this same computer now says it.
+    let mut whose = made(6);
+    whose["machine"] = json!({"id": "old", "name": "old Mac"});
+    save(&vault, "telegram", &whose).unwrap();
+    save(&vault, "telegram", &made(6)).unwrap();
+    assert_eq!(kept(), whose);
 
     // A job somebody set up by hand stays theirs.
     let plist = std::fs::read_to_string(mac.plist()).unwrap();
@@ -320,6 +380,7 @@ fn teams_comes_with_its_organisations_and_says_what_azure_needs() {
     let (said, states) = new.bring(&[&TEAMS], &[kept]);
     assert_eq!(states, ["teams needs_you"], "{said}");
     assert!(said.contains("messaging endpoint"), "{said}");
+    assert!(said.contains("bot.ouro.v2.ada.teams.plist"), "{said}");
     assert!(!said.contains("right~one"), "{said}");
     assert_eq!(new.app_secret().as_deref(), Some("right~one"));
     let job = new.job_of("teams");

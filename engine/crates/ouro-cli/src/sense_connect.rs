@@ -15,7 +15,7 @@ use ouro_core::{OsRng, random_hex};
 use ouro_daemon::Daemon;
 use ouro_daemon::control_api::read_descriptor;
 use ouro_daemon::credentials::{KeychainBackend, OsKeychain};
-use ouro_daemon::heart::copies;
+use ouro_daemon::heart::copies::{self, Standing};
 use ouro_daemon::heart::launchd::{self, Runner, Service};
 use ouro_daemon::sense_bridge::ensure_sense_token;
 use ouro_daemon::senses::teams_endpoint::{self, Controller, Unready};
@@ -253,6 +253,12 @@ fn on_this<T>(
             false => restart_cli::start_again(bundle, ready.busy),
         },
         copies: &|| copies::report(bundle, daemon.clock().now_ms()),
+        machine: &|| {
+            let id = ouro_core::turn::local_machine_id().ok()?;
+            let name = ouro_core::turn::read_local_machine_name();
+            Some((id, name.unwrap_or_default()))
+        },
+        standing: &|machine, since| copies::standing(daemon, machine, since),
         senses: &|| {
             let (_, client) = live_client_for(bundle).ok_or("the daemon does not answer")?;
             client.senses()
@@ -295,6 +301,10 @@ struct Connect<'a> {
     restart: &'a dyn Fn(&Ready) -> Result<(), String>,
     /// What the agent's copies on other machines last said, as [`copies::report`] gives it.
     copies: &'a dyn Fn() -> Value,
+    /// This computer's id and name.
+    machine: &'a dyn Fn() -> Option<(String, String)>,
+    /// What [`copies::standing`] says of the machine with this id.
+    standing: &'a dyn Fn(&str, u64) -> Standing,
     senses: &'a dyn Fn() -> Result<Value, String>,
     pause: Duration,
     /// Whether the daemon has read lately what its copies on other machines are doing.
@@ -1685,6 +1695,9 @@ mod tests {
         comes_back: bool,
         /// What the agent's copies say, and whether the daemon hears them.
         copies: Value,
+        /// What is known of the machine that had the channel.
+        old: Standing,
+        id: &'static str,
         hears: bool,
         /// The daemon that runs is its LaunchAgent's.
         is_the_job: bool,
@@ -1759,6 +1772,8 @@ mod tests {
                 says: RefCell::new(vec![json!({"id": "telegram"}), working()]),
                 comes_back: true,
                 copies: json!({"off": "sync_off"}),
+                old: Standing::Stopped,
+                id: "old",
                 hears: true,
                 is_the_job: true,
                 fails: Cell::default(),
@@ -1915,6 +1930,12 @@ mod tests {
                 hears: &|| self.hears,
                 hears_limit: Duration::from_millis(5),
                 copies: &|| self.copies.clone(),
+                machine: &|| Some((self.id.into(), format!("{} Mac", self.id))),
+                standing: &|machine, since| {
+                    assert_eq!(machine, "old");
+                    assert!(since > 0 && since < u64::MAX);
+                    self.old
+                },
                 senses: &|| {
                     let mut says = self.says.borrow_mut();
                     let mut now = if says.len() > 1 {

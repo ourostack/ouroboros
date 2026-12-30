@@ -701,7 +701,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::bool_opt(
                 "bring",
-                "Set up here every channel the agent has on, with the secrets its last computer left in its vault; one that another computer still has stays there",
+                "Set up here every channel the agent has on, with the secrets its last computer left in its vault; one stays on its last computer until the agent stopped there or a person declared that machine lost",
             ),
             Flag::str_opt(
                 "listen",

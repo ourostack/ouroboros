@@ -21,6 +21,8 @@ fn label(id: &str) -> &str {
 struct Group {
     name: String,
     ago: Option<u64>,
+    /// When it wrote its last note.
+    told_ms: Option<u64>,
     heard: bool,
     watches: BTreeMap<String, Orphan>,
     turns: Vec<String>,
@@ -96,6 +98,7 @@ fn groups(
         }
         let group = groups.entry(note.machine.clone()).or_default();
         group.name.clone_from(&note.name);
+        group.told_ms = Some(note.at_ms);
         group.ago = Some(now.saturating_sub(moved));
         group.heard = !note.stopped && now.saturating_sub(moved) < SILENT;
         let Some(ids) = &note.watches else { return };
@@ -214,7 +217,8 @@ pub(crate) fn declare(
     let before = previous
         .get(&id)
         .copied()
-        .filter(|_| group.empty())
+        // One that said something since came back, and is lost anew.
+        .filter(|lost| group.empty() && group.told_ms.is_none_or(|told| told <= *lost))
         .unwrap_or(now);
     let ended = store
         .apply_machine_losses(BTreeMap::from([(id.clone(), before)]))
@@ -241,7 +245,7 @@ pub(crate) fn declare(
     }];
     warnings.push("If it is running but cut off, its old watches carry on until it reconnects, so one you restart can act twice.".into());
     if before != now {
-        warnings.push("It was already declared lost and has told of no new work since, so nothing changed. If it came back unheard, declare it again once doctor names its work.".into());
+        warnings.push("It was already declared lost and has said nothing since, so nothing changed. If it came back unheard, declare it again once doctor names its work.".into());
     }
     if id == UNKNOWN_MACHINE {
         warnings.push(
