@@ -1,0 +1,1 @@
+Doctor tells each missed-events gap once, including across restarts and the peer watch and fleet doctor. The gap stays visible for a day without six-hourly reminders; a new gap is told again. Reminders for unrelated faults and dated peer acknowledgments are unchanged.
