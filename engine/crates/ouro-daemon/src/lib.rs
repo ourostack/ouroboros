@@ -58,7 +58,7 @@ use ouro_arc::{
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{PendingTrim, media_note};
-use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
+use ouro_core::policy::{ApprovalAnswer, ApprovalError, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
@@ -2027,7 +2027,8 @@ struct TrimmingExecutor<'a> {
     guard: TurnGuard,
     /// Where the turn's own steps start. A turn that goes on after a restart or an approval has
     /// some from before `guard.start`: their output goes only when taking all that is older isn't
-    /// enough, and their messages never do.
+    /// enough, and their messages never do. Nor do those a job that waits for a yes still needs
+    /// ([`heart::asks::still_needed`]).
     keep_from: usize,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
@@ -6667,7 +6668,8 @@ impl Daemon {
                 task.prompt
                     .push_str(&format!(" Unread guidance: {missed}."));
             }
-            arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)?;
+            arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)
+                .map_err(|e| TurnError::RefusalRetirement(ApprovalError::Store(e.to_string())))?;
             self.mark_snapshots_dirty();
         }
         let mut result = report(key, "refused", REFUSAL_REPLY);
@@ -7198,7 +7200,10 @@ impl Daemon {
         };
         // Before the trim, which may drop the message that carries it.
         let unseen = TrimNotice::unseen(&mut history, history_trust);
-        let trim = trim_report(&history, &history, &budget, measured, own, own);
+        // Another run of a job that waits for a yes leaves it what it goes on from.
+        let needed = heart::asks::still_needed(self, &shared.arc, &req.session, &history)?;
+        let keep_from = needed.unwrap_or(own).min(own);
+        let trim = trim_report(&history, &history, &budget, measured, keep_from, own);
         if trim.trimmed() {
             drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
             history.drain(..trim.messages_dropped);
@@ -7244,7 +7249,8 @@ impl Daemon {
             ),
         );
         // A retry adds a new opening, and the steps of its earlier attempts are still its own.
-        looped.keep_from = mine;
+        // So is what a job that waits for a yes goes on from.
+        looped.keep_from = keep_from - trim.messages_dropped;
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -7871,6 +7877,11 @@ impl Daemon {
         );
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
+        let needed = heart::asks::still_needed(self, &shared.arc, &req.session, &history);
+        let needed = match needed {
+            Ok(needed) => needed,
+            Err(error) => return early_err(error),
+        };
         let answers = recent_exchange::room_of(req);
         let mut looped = TrimmingExecutor::new(
             &model,
@@ -7898,7 +7909,8 @@ impl Daemon {
         looped.keep_from = original_key
             .as_deref()
             .and_then(|key| resume::span(&history, key))
-            .map_or(opened, |(first, _, _)| first);
+            .map_or(opened, |(first, _, _)| first)
+            .min(needed.unwrap_or(usize::MAX));
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
