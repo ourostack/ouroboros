@@ -433,6 +433,275 @@ describe("edge-benchmark same-runner baseline", () => {
   })
 })
 
+describe("edge-benchmark timing confirmation", () => {
+  const fs = require("fs") as typeof import("fs")
+  const os = require("os") as typeof import("os")
+  const host = { platform: "linux", arch: "arm64" }
+  const reading = (wallMs: number, modules = 265) => ({ host, cli: { wallMs, wallMsRuns: [wallMs], modules }, errors: [] })
+
+  it("confirms a timing-only failure once and preserves both raw pairs", async () => {
+    const baseline = reading(120)
+    const current = reading(176)
+    const before = JSON.stringify([baseline, current])
+    const calls: string[][] = []
+    const confirmation = await bench.confirmTimings(current, baseline, async (scenarios: string[]) => {
+      calls.push(scenarios)
+      return [reading(189), reading(187)]
+    })
+    expect(calls).toEqual([["cli"]])
+    expect(confirmation).toMatchObject({ scenarios: ["cli"], baseline: reading(189), current: reading(187) })
+    expect(confirmation.initialBaseline).toEqual(baseline)
+    expect(JSON.stringify([baseline, current])).toBe(before)
+    const failed = await bench.confirmTimings(current, baseline, async () => { throw new Error("could not start confirmation") })
+    expect(failed.current.errors).toEqual(["timing confirmation: could not start confirmation"])
+  })
+
+  it("does not remeasure a pass, non-timing or mixed regression, or failed or incomplete pair", async () => {
+    for (const [current, baseline] of [
+      [reading(120), reading(120)],
+      [reading(120, 280), reading(120)],
+      [reading(176, 280), reading(120)],
+      [{ ...reading(176), errors: ["cli: failed"] }, reading(120)],
+      [reading(176), { ...reading(120), errors: ["cli: failed"] }],
+      [reading(176), { host, cli: { modules: 265 } }],
+      [reading(176), null],
+    ]) {
+      let called = false
+      expect(await bench.confirmTimings(current, baseline, async () => { called = true })).toBeNull()
+      expect(called).toBe(false)
+    }
+    const scenarios: string[][] = []
+    await bench.confirmTimings(
+      { ...reading(176), daemon: { readyMs: 200 }, stack: { upMs: 200 }, turn: { firstRequestMs: 200 } },
+      { ...reading(120), daemon: { readyMs: 100 }, stack: { upMs: 100 }, turn: { firstRequestMs: 100 } },
+      async (names: string[]) => { scenarios.push(names); return [reading(120), reading(120)] },
+    )
+    expect(scenarios).toEqual([["cli", "daemon", "stack"]])
+  })
+
+  it("reports both attempts and fails persistent, failed or incomplete confirmations", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-confirm-"))
+    const current = path.join(dir, "current.json")
+    const baseline = path.join(dir, "baseline.json")
+    const report = (initial: object, repeat?: object, repeatBaseline: object = reading(189)) => {
+      fs.writeFileSync(baseline, JSON.stringify(reading(120)))
+      fs.writeFileSync(current, JSON.stringify({ ...initial, ...(repeat ? {
+        timingConfirmation: { scenarios: ["cli"], initialBaseline: reading(120), current: repeat, baseline: repeatBaseline },
+      } : {}) }))
+      return spawnSync(process.execPath, [script, "report", "--current", current, "--baseline", baseline, "--gate", "on"], { encoding: "utf8" })
+    }
+    try {
+      const passed = report(reading(176), reading(187))
+      expect(passed.status).toBe(0)
+      expect(passed.stdout).toContain("Initial measurement")
+      expect(passed.stdout).toContain("176 ms")
+      expect(passed.stdout).toContain("120 ms")
+      expect(passed.stdout).toContain("Timing confirmation")
+      expect(passed.stdout).toContain("187 ms")
+      expect(passed.stdout).toContain("189 ms")
+      expect(passed.stdout).toContain("not repeated")
+      expect(passed.stdout).not.toContain("Nothing got worse")
+      for (const [initial, repeat, repeatBaseline] of [
+        [reading(176), undefined, undefined],
+        [reading(176), reading(300), undefined],
+        [reading(176), { ...reading(187), errors: ["cli: exited 1"] }, undefined],
+        [reading(176), reading(187), { ...reading(189), errors: ["cli: exited 1"] }],
+        [reading(176), { host, cli: { modules: 265 } }, undefined],
+        [reading(176), reading(187), { host, cli: { modules: 265 } }],
+        [reading(176, 280), reading(187), undefined],
+        [{ ...reading(176), errors: ["stack: failed"] }, reading(187), undefined],
+      ]) {
+        const failed = report(initial, repeat, repeatBaseline)
+        expect(failed.status, failed.stdout + failed.stderr).toBe(1)
+        expect(failed.stdout).not.toContain("Ratchet: holds")
+      }
+      expect(bench.medianBaseline([JSON.parse(fs.readFileSync(current, "utf8"))]).cli.wallMs).toBe(176)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  it("judges only the initially failing rows and identifies other repeat regressions", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-confirm-rows-"))
+    const initialBaseline = { ...reading(120), cli: { ...reading(120).cli, maxRssKb: 1000 }, daemon: { readyMs: 100 } }
+    const initial = { ...reading(176), cli: { ...reading(176).cli, maxRssKb: 1000 }, daemon: { readyMs: 100 } }
+    const baseline = path.join(dir, "baseline.json")
+    const current = path.join(dir, "current.json")
+    const repeatBaseline = { ...reading(120), cli: { ...reading(120).cli, maxRssKb: 1000 }, daemon: { readyMs: 100 } }
+    const repeat = { ...repeatBaseline, cli: { ...repeatBaseline.cli } }
+    fs.writeFileSync(baseline, JSON.stringify(initialBaseline))
+    const report = (again: object, base: object = repeatBaseline) => {
+      fs.writeFileSync(current, JSON.stringify({ ...initial, timingConfirmation: {
+        scenarios: ["cli"], initialBaseline, current: again, baseline: base,
+      } }))
+      return spawnSync(process.execPath, [script, "report", "--current", current, "--baseline", baseline, "--gate", "on"], { encoding: "utf8" })
+    }
+    try {
+      for (const [again, label] of [
+        [{ ...repeat, cli: { ...repeat.cli, modules: 280 } }, "`ouro --version` modules loaded"],
+        [{ ...repeat, cli: { ...repeat.cli, maxRssKb: 2000 } }, "`ouro --version` peak RSS"],
+      ] as const) {
+        const result = report(again)
+        expect(result.status, result.stdout + result.stderr).toBe(0)
+        expect(result.stdout.split("did not decide the result for these rows:")[1]).toContain(label)
+        expect(result.stdout).not.toContain("The confirmation is within the unchanged noise allowances")
+      }
+      const failed = report({ ...repeat, cli: { ...repeat.cli, wallMs: 200 } })
+      expect(failed.status).toBe(1)
+      expect(failed.stdout).toContain("Ratchet: 1 regression")
+      expect(failed.stdout).toContain("`ouro --version` wall time")
+
+      for (const [again, base] of [
+        [{ ...repeat, cli: { ...repeat.cli, wallMs: undefined } }, repeatBaseline],
+        [repeat, { ...repeatBaseline, cli: { ...repeatBaseline.cli, wallMs: undefined } }],
+      ]) {
+        const missing = report(again, base)
+        expect(missing.status).toBe(1)
+        expect(missing.stdout).toContain("Missing `ouro --version` wall time")
+      }
+      const otherMissing = report({ ...repeat, cli: { wallMs: 120 } })
+      expect(otherMissing.status).toBe(0)
+
+      const stackBase = { host, stack: { upMs: 100 }, turn: { firstRequestMs: 100 }, errors: [] }
+      const stackInitial = { ...stackBase, stack: { upMs: 200 } }
+      const stackRepeat = { ...stackBase, turn: { firstRequestMs: 200 } }
+      fs.writeFileSync(baseline, JSON.stringify(stackBase))
+      fs.writeFileSync(current, JSON.stringify({ ...stackInitial, timingConfirmation: {
+        scenarios: ["stack"], initialBaseline: stackBase, baseline: stackBase, current: stackRepeat,
+      } }))
+      const timing = spawnSync(process.execPath, [script, "report", "--current", current, "--baseline", baseline, "--gate", "on"], { encoding: "utf8" })
+      expect(timing.status, timing.stdout + timing.stderr).toBe(0)
+      expect(timing.stdout.split("did not decide the result for these rows:")[1]).toContain("turn: message to first model request")
+      expect(timing.stdout).not.toContain("The confirmation is within the unchanged noise allowances")
+
+      const bothInitial = { ...stackInitial, turn: { firstRequestMs: 200 } }
+      fs.writeFileSync(current, JSON.stringify({ ...bothInitial, timingConfirmation: {
+        scenarios: ["stack"], initialBaseline: stackBase, baseline: stackBase, current: stackRepeat,
+      } }))
+      const oneStillFails = spawnSync(process.execPath, [script, "report", "--current", current, "--baseline", baseline, "--gate", "on"], { encoding: "utf8" })
+      expect(oneStillFails.status).toBe(1)
+      expect(oneStillFails.stdout).toContain("Ratchet: 1 regression")
+      expect(oneStillFails.stdout).toContain("- turn: message to first model request:")
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  it("keeps failed or incomplete confirmations visible standalone and in file or directory baselines", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-confirm-errors-"))
+    const file = path.join(dir, "run.json")
+    const good = path.join(dir, "good.json")
+    fs.writeFileSync(good, JSON.stringify(reading(120)))
+    try {
+      for (const repeat of [{ ...reading(187), errors: ["cli: exited 1"] }, { host, cli: { modules: 265 } }]) {
+        const failed = { ...reading(176), timingConfirmation: {
+          scenarios: ["cli"], initialBaseline: reading(120), current: repeat, baseline: reading(189),
+        } }
+        fs.writeFileSync(file, JSON.stringify(failed))
+        const standalone = spawnSync(process.execPath, [script, "report", "--current", file], { encoding: "utf8" })
+        expect(standalone.status).toBe(1)
+        expect(standalone.stdout).toContain("timing confirmation")
+        for (const baseline of [file, dir]) {
+          const result = spawnSync(process.execPath, [script, "report", "--current", good, "--baseline", baseline, "--gate", "on"], { encoding: "utf8" })
+          expect(result.status).toBe(1)
+          expect(result.stdout).toContain("timing confirmation")
+          expect(result.stdout).not.toContain("Ratchet: holds")
+        }
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  it("does not apply a saved CLI confirmation to an unmeasured regression against another baseline", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-confirm-baseline-"))
+    const initialBaseline = { ...reading(120), daemon: { readyMs: 200 } }
+    const current = { ...reading(176), daemon: { readyMs: 200 }, timingConfirmation: {
+      scenarios: ["cli"], initialBaseline,
+      current: { ...reading(187), daemon: { readyMs: 200 } },
+      baseline: { ...reading(189), daemon: { readyMs: 200 } },
+    } }
+    const currentFile = path.join(dir, "current.json")
+    const baseDir = path.join(dir, "base")
+    fs.mkdirSync(baseDir)
+    const baselineFile = path.join(baseDir, "run.json")
+    fs.writeFileSync(currentFile, JSON.stringify(current))
+    try {
+      for (const baseline of [initialBaseline, { ...reading(200), daemon: { readyMs: 100 } }]) {
+        fs.writeFileSync(baselineFile, JSON.stringify(baseline))
+        for (const location of [baselineFile, baseDir]) {
+          const result = spawnSync(process.execPath, [script, "report", "--current", currentFile, "--baseline", location, "--gate", "on"], { encoding: "utf8" })
+          expect(result.status, result.stdout).toBe(baseline === initialBaseline ? 0 : 1)
+          expect(result.stdout).toContain("Remeasured cli once")
+          expect(result.stdout).not.toContain("Remeasured daemon")
+        }
+      }
+      current.timingConfirmation.scenarios = ["daemon"]
+      fs.writeFileSync(currentFile, JSON.stringify(current))
+      const invalid = spawnSync(process.execPath, [script, "report", "--current", currentFile], { encoding: "utf8" })
+      expect(invalid.status).toBe(1)
+      expect(invalid.stdout).toContain("scenarios do not match")
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 20_000)
+
+  it("remeasures a transient slow version command, but still fails a sustained slowdown", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "edge-timing-cli-"))
+    try {
+      for (const sustained of [false, true]) {
+        const caseDir = path.join(dir, String(sustained))
+        const roots = ["base", "head"].map((name) => {
+          const root = path.join(caseDir, name)
+          const entry = path.join(root, "dist", "heart", "daemon")
+          fs.mkdirSync(entry, { recursive: true })
+          fs.writeFileSync(path.join(entry, "ouro-entry.js"), `
+const fs = require("fs")
+const counter = ${JSON.stringify(path.join(root, "calls"))}
+const call = fs.existsSync(counter) ? Number(fs.readFileSync(counter, "utf8")) : 0
+fs.writeFileSync(counter, String(call + 1))
+const delay = ${name === "head" ? (sustained ? "500" : "call < 3 ? 500 : 100") : "100"}
+const end = Date.now() + delay
+while (Date.now() < end) {}
+process.stdout.write("0.0.0\\n")
+`)
+          return root
+        })
+        let attempts = 0
+        const take = async () => {
+          const work = roots.map((root) => {
+            const workDir = path.join(root, `take-${attempts}`)
+            fs.mkdirSync(workDir)
+            return workDir
+          })
+          attempts += 1
+          const readings = await bench.measureCli(roots, work, 3)
+          // Exercise the timing gate with real wall times; memory has its own independent regression controls.
+          return readings.map((cli: { wallMs: number, wallMsRuns: number[] }) => ({
+            host, cli: { wallMs: cli.wallMs, wallMsRuns: cli.wallMsRuns }, errors: [],
+          }))
+        }
+        const [baseline, initial] = await take()
+        expect(bench.ratchetViolations(initial, baseline).map(({ key }: { key: string }) => key)).toEqual(["cli.wallMs"])
+        const timingConfirmation = await bench.confirmTimings(initial, baseline, take)
+        expect(attempts).toBe(2)
+        expect(timingConfirmation.current.cli.wallMsRuns).toHaveLength(3)
+        const currentFile = path.join(caseDir, "current.json")
+        const baselineFile = path.join(caseDir, "baseline.json")
+        fs.writeFileSync(currentFile, JSON.stringify({ ...initial, timingConfirmation }))
+        fs.writeFileSync(baselineFile, JSON.stringify(baseline))
+        const result = spawnSync(process.execPath, [script, "report", "--current", currentFile, "--baseline", baselineFile, "--gate", "on"], { encoding: "utf8" })
+        expect(result.status, result.stdout + result.stderr).toBe(sustained ? 1 : 0)
+        expect(result.stdout).toContain("Initial measurement")
+        expect(result.stdout).toContain("Timing confirmation")
+        expect(result.stdout.includes("not repeated")).toBe(!sustained)
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 30_000)
+})
+
 describe("time-to-socket resolution", () => {
   it("looks for the socket often enough that one look is well inside the 25% ratchet on a ~150 ms start", () => {
     const limit = bench.ratchetLimit("daemon.readyMs", { platform: "linux", arch: "arm64" })
