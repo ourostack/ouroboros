@@ -338,6 +338,7 @@ describe("nobody is left on read (keep in touch)", () => {
   describe("an answer after a held call that was never made again", () => {
     const CHANGE = { path: "/tmp/priority.txt", content: "-100" }
     const FALSE_DONE = "Reverted, the priority is back to what it was."
+    const PUT = "curl -s -X PUT http://app.example.invalid/servers/1 -d connections=1"
     const TRUE_DONE = "It's back to -100 now."
 
     /** Plays the given steps in order, each after `ms`. A string is a plain-text reply. */
@@ -358,12 +359,13 @@ describe("nobody is left on read (keep in touch)", () => {
       return text
     }
     const lastSent = (step: number) => JSON.stringify(mockCreate.mock.calls[step]![0].messages.at(-1))
-    const nudges = () => mockEmitNervesEvent.mock.calls.filter(([event]: any[]) => event.event === "engine.answer_skips_held_calls").length
+    const nudges = () => mockEmitNervesEvent.mock.calls.filter(([event]: any[]) => event.event === "engine.turn_end_skips_held_calls").length
+    const holds = () => mockEmitNervesEvent.mock.calls.filter(([event]: any[]) => event.event === "engine.keep_in_touch_held").length
 
     it.each([
       ["a settle", settle("settle_2", FALSE_DONE)],
       ["plain text", FALSE_DONE],
-    ])("goes back once as %s, naming the call, and the change is then made", async (_how, falseDone) => {
+    ])("goes back once as %s, naming the call, and doing as it says makes the change on the next step", async (_how, falseDone) => {
       script(
         [20_000, [call("write_1", "write_file", CHANGE)]],
         [2_000, falseDone],
@@ -374,10 +376,11 @@ describe("nobody is left on read (keep in touch)", () => {
 
       expect((await run()).outcome).toBe("settled")
 
-      expect(lastSent(2)).toContain("held-call-not-made")
-      expect(lastSent(2)).toContain("write_file(")
+      expect(lastSent(2)).toContain("held-call-not-run")
       expect(lastSent(2)).toContain("/tmp/priority.txt")
+      expect(lastSent(2)).toContain("speak first: in the same batch")
       expect(work.map(({ name }) => name)).toEqual(["write_file"])
+      expect(holds()).toBe(1)
       expect(answered(callbacks)).not.toContain(FALSE_DONE)
       expect(answered(callbacks)).toContain(TRUE_DONE)
     })
@@ -395,7 +398,7 @@ describe("nobody is left on read (keep in touch)", () => {
 
       const beforeTheAnswer = mockCreate.mock.calls[2]![0].messages
       expect(JSON.stringify(beforeTheAnswer)).toContain("not run: held:")
-      expect(lastSent(3)).toContain("held-call-not-made")
+      expect(lastSent(3)).toContain("held-call-not-run")
       expect(answered(callbacks)).not.toContain(FALSE_DONE)
     })
 
@@ -435,6 +438,7 @@ describe("nobody is left on read (keep in touch)", () => {
     it.each([
       ["the same change", call("write_1", "write_file", CHANGE), call("write_2", "write_file", { content: "-100", path: "/tmp/priority.txt" })],
       ["a reworded lookup", call("search_1", "web_search", { query: "soup" }), call("search_2", "web_search", { query: "soup recipes" })],
+      ["the same command", call("shell_1", "shell", { command: PUT }), call("shell_2", "shell", { command: PUT })],
     ])("goes out as before when the agent makes %s", async (_what, held, again) => {
       script(
         [20_000, [held]],
@@ -450,10 +454,13 @@ describe("nobody is left on read (keep in touch)", () => {
       expect(nudges()).toBe(0)
     })
 
-    it("still asks when the agent only read the setting it meant to change", async () => {
+    it.each([
+      ["read the file it meant to change", call("write_1", "write_file", CHANGE), call("read_2", "read_file", { path: "/tmp/priority.txt" })],
+      ["read the setting with the same tool", call("shell_1", "shell", { command: PUT }), call("shell_2", "shell", { command: "curl -s http://app.example.invalid/servers/1" })],
+    ])("goes back when the agent only %s", async (_what, held, look) => {
       script(
-        [20_000, [call("write_1", "write_file", CHANGE)]],
-        [2_000, [call("speak_2", "speak", { message: ACK }), call("read_2", "read_file", { path: "/tmp/priority.txt" })]],
+        [20_000, [held]],
+        [2_000, [call("speak_2", "speak", { message: ACK }), look]],
         [2_000, settle("settle_3", FALSE_DONE)],
         [2_000, settle("settle_4", "It isn't changed yet.")],
       )
@@ -461,21 +468,122 @@ describe("nobody is left on read (keep in touch)", () => {
 
       await run()
 
-      expect(lastSent(3)).toContain("held-call-not-made")
+      expect(lastSent(3)).toContain("held-call-not-run")
+      expect(answered(callbacks)).toContain("It isn't changed yet.")
       expect(answered(callbacks)).not.toContain(FALSE_DONE)
     })
 
-    it("leaves it to the newer refusal when the call is made again and refused", async () => {
+    it("shows what ran since, so a change made in other words isn't made twice", async () => {
       script(
-        [20_000, [call("read_1", "read_file", { path: "/tmp/a" })]],
-        [2_000, [call("speak_2", "speak", { message: ACK }), call("read_2", "read_file", {})]],
-        [2_000, settle("settle_3", "I couldn't read it.")],
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, [call("speak_2", "speak", { message: ACK }), call("write_2", "write_file", { path: "/tmp/priority.txt", content: "-100\n" })]],
+        [2_000, settle("settle_3", TRUE_DONE)],
+        [2_000, settle("settle_4", TRUE_DONE)],
+      )
+      const { work, callbacks, run } = harness({ toolMs: 1_000 })
+
+      await run()
+
+      expect(lastSent(3)).toContain("since then you ran: write_file")
+      expect(work).toHaveLength(1)
+      expect(answered(callbacks)).toContain(TRUE_DONE)
+    })
+
+    it("names each held call that never ran, and only those", async () => {
+      script(
+        [20_000, [call("read_1", "read_file", { path: "/tmp/a" }), call("read_2", "read_file", { path: "/tmp/b" })]],
+        [2_000, [call("speak_2", "speak", { message: ACK }), call("read_3", "read_file", { path: "/tmp/a" })]],
+        [2_000, settle("settle_3", "I checked both, and neither mentions it.")],
+        [2_000, settle("settle_4", "I've only checked the first.")],
       )
       const { run } = harness({ toolMs: 1_000 })
 
+      await run()
+
+      expect(lastSent(3)).toContain("/tmp/b")
+      expect(lastSent(3)).not.toContain("/tmp/a")
+    })
+
+    it("goes back when the call was tried again and turned away with its neighbour", async () => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, [call("speak_2", "speak", { message: ACK })]],
+        [2_000, [call("refused", "not_a_tool", {}), call("write_3", "write_file", CHANGE)]],
+        [2_000, settle("settle_4", FALSE_DONE)],
+        [2_000, settle("settle_5", "It isn't changed yet.")],
+      )
+      const { work, callbacks, run } = harness({ toolMs: 1_000 })
+
+      await run()
+
+      expect(work).toEqual([])
+      expect(lastSent(4)).toContain("still haven't run")
+      expect(answered(callbacks)).toContain("It isn't changed yet.")
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
+    })
+
+    it.each([4, 5, 6, 7, 9])("still goes back late in a long turn, with %i quick steps before the hold", async (steps) => {
+      const quick = Array.from({ length: steps }, (_value, index): [number, any[]] => [500, [call(`read_${index}`, "read_file", { path: `/tmp/${index}` })]])
+      script(
+        ...quick,
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_1", FALSE_DONE)],
+        [2_000, settle("settle_2", "It isn't changed yet.")],
+      )
+      const { callbacks, run } = harness({ toolMs: 100 })
+
       expect((await run()).outcome).toBe("settled")
 
-      expect(nudges()).toBe(0)
+      expect(holds()).toBe(1)
+      expect(nudges()).toBe(1)
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
+      expect(answered(callbacks)).toContain("It isn't changed yet.")
+    })
+
+    it("asks once before a silent end too, then lets the turn end", async () => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, [call("speak_2", "speak", { message: FALSE_DONE })]],
+        [2_000, [call("observe_3", "observe", { reason: "nothing to add" })]],
+        [2_000, [call("observe_4", "observe", { reason: "nothing to add" })]],
+      )
+      const { run } = harness()
+
+      expect((await run()).outcome).toBe("observed")
+
+      expect(lastSent(3)).toContain("held-call-not-run")
+      expect(nudges()).toBe(1)
+    })
+
+    it("remembers a hold from before the turn paused for an approval", async () => {
+      script([2_000, settle("settle_1", FALSE_DONE)], [2_000, settle("settle_2", "Only the second one is done.")])
+      const callbacks = makeCallbacks()
+
+      await runAgent([
+        { role: "user", content: ASK },
+        { role: "assistant", content: null, tool_calls: [{ id: "a", type: "function", function: { name: "write_file", arguments: JSON.stringify(CHANGE) } }] },
+        { role: "tool", tool_call_id: "a", content: "not run: held: they've had nothing from you for 20s (code: speak-first)" },
+        { role: "assistant", content: null, tool_calls: [{ id: "b", type: "function", function: { name: "shell", arguments: JSON.stringify({ command: PUT }) } }] },
+        { role: "tool", tool_call_id: "b", content: "ok" },
+      ], callbacks, "bluebubbles", undefined, { execTool: vi.fn(), toolContext: { signin: async () => undefined } })
+
+      expect(lastSent(1)).toContain("/tmp/priority.txt")
+      expect(answered(callbacks)).toContain("Only the second one is done.")
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
+    })
+
+    it("never sends the untrue draft in place of a later answer", async () => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_2", FALSE_DONE)],
+        [2_000, settle("settle_3", "It isn't changed yet. The notes are in markdown if you want them.")],
+      )
+      const { callbacks, run } = harness({ context: {} })
+
+      await run()
+
+      expect(answered(callbacks)).toContain("It isn't changed yet.")
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
     })
   })
 })
