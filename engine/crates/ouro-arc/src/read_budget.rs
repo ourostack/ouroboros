@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 /// guess, synthetic cancellation verified.
 pub const STATUS_READ_LIMIT: Duration = Duration::from_secs(5);
 
-/// 1 s: Copilot 2026-12-30, a guess. `ouro-v2 status` waits 2 s for the daemon, so a daemon that
-/// reads for longer is taken for a silent one and its partial answer is lost.
+/// 1 s: Copilot 2026-12-30, below the 2 s `ouro-v2 status` waits for the daemon, or its partial answer
+/// is lost and it is taken for a silent one; guess, not measured.
 pub const DAEMON_STATUS_READ_LIMIT: Duration = Duration::from_secs(1);
 
 struct Budget {
