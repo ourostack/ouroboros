@@ -1,0 +1,47 @@
+name: see 3819 tests
+on:
+  push:
+    branches: [probe/see-3819-tests]
+permissions:
+  contents: read
+jobs:
+  ports:
+    name: ${{ matrix.what }}, ${{ matrix.set.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        set:
+          - {name: narrow, range: "40000 40600", runs: 60, once: 1}
+          - {name: wide, range: "40000 43999", runs: 150, once: 5}
+        what: [connect before, connect partly fixed, connect fixed, voice before, voice fixed]
+        include:
+          - {what: connect before, ref: 6b629625fd06ad818164591e546b07607cbad095, dir: crates/ouro-cli, args: "-p ouro-cli --lib", only: "sense_connect"}
+          - {what: connect partly fixed, ref: v2-2.0.47, dir: crates/ouro-cli, args: "-p ouro-cli --lib", only: "sense_connect"}
+          - {what: connect fixed, ref: v2-2.0.57, dir: crates/ouro-cli, args: "-p ouro-cli --lib", only: "sense_connect"}
+          - {what: voice before, ref: 007a69d4600e3f07cbce9d9dea7e62d763930b32, dir: senses/sense-voice, args: "-p sense-voice --test sense-voice", only: "media_actuator,media_plane"}
+          - {what: voice fixed, ref: v2-2.0.57, dir: senses/sense-voice, args: "-p sense-voice --test sense-voice", only: "media_actuator,media_plane"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: kit}
+      - uses: actions/checkout@v4
+        with: {ref: "${{ matrix.ref }}", path: repo}
+      - run: sudo sysctl -w net.ipv4.ip_local_port_range="${{ matrix.set.range }}" net.ipv4.tcp_max_tw_buckets=0
+      - run: python3 kit/see/stress.py ${{ matrix.dir }} ${{ matrix.set.runs }} ${{ matrix.set.once }} 0 ${{ matrix.only }} ${{ matrix.args }}
+  waits:
+    name: ${{ matrix.what }}
+    runs-on: windows-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {what: waits before, ref: 528547a0bec9457d04a08081d27727173a891007, dir: crates/ouro-daemon, args: "-p ouro-daemon --test ouro-daemon", only: "child_registry::"}
+          - {what: waits fixed, ref: v2-2.0.57, dir: crates/ouro-daemon, args: "-p ouro-daemon --test ouro-daemon", only: "child_registry::"}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: kit}
+      - uses: actions/checkout@v4
+        with: {ref: "${{ matrix.ref }}", path: repo}
+      - run: python3 kit/see/stress.py ${{ matrix.dir }} 100 4 12 ${{ matrix.only }} ${{ matrix.args }}
