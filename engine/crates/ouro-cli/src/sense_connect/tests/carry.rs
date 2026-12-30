@@ -167,6 +167,7 @@ fn loses(new: &mut Mac, channel: &'static Channel, kept: &[Value]) {
     assert!(matches!(theirs, Claim::Ours(_)), "{theirs:?}");
     new.place = Some(place("New"));
     new.says.replace(vec![json!({})]);
+    new.restarts.borrow_mut().clear();
     let (said, states) = new.bring(&[channel], kept);
     assert_eq!(states, [format!("{} elsewhere", channel.id)], "{said}");
     assert!(said.contains("stays on Other Mac"), "{said}");

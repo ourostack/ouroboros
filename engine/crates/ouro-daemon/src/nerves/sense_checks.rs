@@ -224,20 +224,21 @@ pub fn check(
                 let entry = live_entry(live, id).unwrap_or(&Value::Null);
                 live["paused"] != true && entry["connected"] != true
             });
+            // Several machines may run these, and their address picks one.
+            let one_address = live.is_some() && ["teams", "voice"].contains(&id.as_str());
+            let brought = one_address.then(|| owner_of(&copies, id)).flatten();
+            let found = match brought.and_then(|c| c["name"].as_str()) {
+                None => found,
+                Some(machine) => SenseVerdict {
+                    says: format!(
+                        "{}; it was last brought to {machine}, and only the machine its address leads to gets what people send",
+                        found.says
+                    ),
+                    ..found
+                },
+            };
             if !off_here {
-                // Several machines may run these, and their address picks one.
-                let one_address = live.is_some() && ["teams", "voice"].contains(&id.as_str());
-                let brought = one_address.then(|| owner_of(&copies, id)).flatten();
-                return match brought.and_then(|c| c["name"].as_str()) {
-                    None => found,
-                    Some(machine) => SenseVerdict {
-                        says: format!(
-                            "{}; it was last brought to {machine}, and only the machine its address leads to gets what people send",
-                            found.says
-                        ),
-                        ..found
-                    },
-                };
+                return found;
             }
             let entry = live.and_then(|live| live_entry(live, id));
             let entry = entry.unwrap_or(&Value::Null);
@@ -1439,17 +1440,20 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_line_that_was_brought_elsewhere_works_here_and_says_so() {
+    fn a_phone_line_that_was_brought_elsewhere_says_so_on_or_off() {
         let dir = tempfile::tempdir().unwrap();
         let b = bundle(dir.path(), json!({"voice": {"enabled": true}}));
         let on = live(json!([connected("voice")]), false);
+        let off = live(json!([{"id": "voice", "connected": false}]), false);
         let copies = json!([{"name": "new-mac", "here": false, "channels": ["voice"]}]);
         let db = bundle_db_path(b.root());
-        let found = check(&b, Some(&on), &db, NOW, &SecretRedactor::new(), &|| {
-            copies.clone()
-        });
-        assert!(found[0].ok());
-        assert!(found[0].says.contains("last brought to new-mac"));
+        for (live, ok) in [(&on, true), (&off, false)] {
+            let found = check(&b, Some(live), &db, NOW, &SecretRedactor::new(), &|| {
+                copies.clone()
+            });
+            assert_eq!(found[0].ok(), ok);
+            assert!(found[0].says.contains("last brought to new-mac"));
+        }
     }
 
     #[test]
