@@ -317,6 +317,8 @@ On pull requests, the same result file includes the base build's readings in `da
 
 `report --gate on` requires a baseline and comparable measurements. The acceptance label covers measured regressions only. A missing baseline, an unmatched gated metric or a failed scenario leaves the comparison incomplete and fails the job.
 
+When a complete paired measurement fails only on timing, `run` confirms those scenarios once, measuring both builds again in the same job. Only timing rows that failed initially are judged again; all other rows keep their initial verdicts. The summary shows both attempts and identifies any other rows that exceed their allowances on confirmation without deciding the result. The current result keeps `timingConfirmation` with the initial baseline and both confirmation results. A timing row that fails both times, an initial non-timing regression, a failed confirmation scenario or a missing confirmation reading for an initially failing row still fails; there is no confirmation for a passing, mixed, failed or incomplete initial comparison. The memory aggregation and all noise allowances are unchanged. A timing regression close to its allowance can still pass if its confirmation falls below the allowance.
+
 `main` also keeps:
 
 - the published-package smoke after `npm publish`
