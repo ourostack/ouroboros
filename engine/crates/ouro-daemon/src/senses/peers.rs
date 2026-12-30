@@ -53,6 +53,9 @@ pub const DARK_AFTER: u32 = 3;
 /// What this watch remembers, beside the tailnet watch's.
 const A2A: &str = "a2a-peers";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Chosen for #5248 on 2026-12-30 as a tentative bound above a normal probe, only before an
+/// unconfirmed dark verdict. It reduces transient false alarms without delaying every check.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often each peer's doctor is read. Slugger and Ouroboros chose 30 minutes for the scripts
 /// this replaces (2026-12-22): soon enough to help, rare enough not to load the peer.
 pub const READ_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -870,6 +873,20 @@ pub fn check(
     doctor: ReadDoctor<'_>,
     local: LocalTailscale<'_>,
 ) -> std::io::Result<Vec<String>> {
+    check_confirming(daemon, probe, probe, runs, commands, kvm, doctor, local)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_confirming(
+    daemon: &Daemon,
+    probe: &dyn Fn(&Peer) -> Result<Value, String>,
+    confirm: &dyn Fn(&Peer) -> Result<Value, String>,
+    runs: &dyn Fn(&str, &str) -> Option<bool>,
+    commands: &dyn Fn(&str) -> Option<String>,
+    kvm: &dyn Fn(&str) -> bool,
+    doctor: ReadDoctor<'_>,
+    local: LocalTailscale<'_>,
+) -> std::io::Result<Vec<String>> {
     let lock = daemon.session_lock("sense:a2a-peer-watch");
     let _guard = lock
         .lock()
@@ -952,7 +969,7 @@ pub fn check(
     {
         local_outage(daemon, &mut outage, state, &affected, &watched)?;
     }
-    for (peer, result) in watched.into_iter().zip(results) {
+    for (peer, mut result) in watched.into_iter().zip(results) {
         let seen = known.entry(peer.name.clone()).or_default();
         if local_state.as_deref().is_some_and(|s| s != "Running")
             && tailnet_card(&peer)
@@ -970,6 +987,16 @@ pub fn check(
                 ..Seen::default()
             };
             continue;
+        }
+        if !seen.dark
+            && seen.misses.saturating_add(1) >= DARK_AFTER
+            && result.as_ref().is_err_and(|why| {
+                let why = why.to_ascii_lowercase();
+                why.contains("timeout") || why.contains("timed out")
+            })
+            && let Ok(card) = confirm(&peer)
+        {
+            result = Ok(card);
         }
         if let Ok(card) = &result {
             let machine = card["metadata"]["ouro"]["machine"].as_str();
@@ -1182,7 +1209,11 @@ fn wake(
 /// Fetches a peer's agent card. A card that names another agent's DID is not this peer's answer,
 /// and neither is one whose sense says its daemon is gone.
 pub fn probe_card(peer: &Peer) -> Result<Value, String> {
-    let answer = ureq::get(&peer.card_url).timeout(PROBE_TIMEOUT).call();
+    probe_card_with_timeout(peer, PROBE_TIMEOUT)
+}
+
+fn probe_card_with_timeout(peer: &Peer, timeout: Duration) -> Result<Value, String> {
+    let answer = ureq::get(&peer.card_url).timeout(timeout).call();
     let text = answer.map_err(|e| e.to_string())?.into_string();
     let card: Value = serde_json::from_str(&text.map_err(|e| e.to_string())?)
         .map_err(|e| format!("its agent card is not JSON: {e}"))?;
@@ -1215,9 +1246,10 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
         .name("ouro-peer-watch".into())
         .spawn(move || {
             while !crate::senses::events::wait_stopped(&stop, CHECK_EVERY) {
-                if let Err(error) = check(
+                if let Err(error) = check_confirming(
                     &daemon,
                     &probe_card,
+                    &|peer| probe_card_with_timeout(peer, CONFIRM_TIMEOUT),
                     &daemon_there,
                     &commands_on,
                     &kvm_here,

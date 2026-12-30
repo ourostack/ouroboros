@@ -79,6 +79,26 @@ fn slow_observer_does_not_wake_for_peers_that_answer_a_confirmation() {
 }
 
 #[test]
+fn a_peer_still_dark_after_confirmation_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(
+        dir.path(),
+        json!([{"name":"Fern", "did":"did:key:synthetic-fern", "url":"http://fern.example.invalid:9"}]),
+    );
+    let calls = Cell::new(0);
+    let probe = |_: &Peer| {
+        calls.set(calls.get() + 1);
+        Err("connection timed out".into())
+    };
+    let lines: Vec<_> = (0..DARK_AFTER)
+        .flat_map(|_| check(&daemon, &probe, &unasked, &idle, &no_kvm, &no_doctor).unwrap())
+        .collect();
+    assert_eq!(calls.get(), DARK_AFTER + 1);
+    assert_eq!(recorded_notices(&daemon).len(), 1);
+    assert_eq!(lines, ["a2a Fern dark fern"]);
+}
+
+#[test]
 fn one_local_tailscale_fault_wakes_once_without_blame_and_rearms_after_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(1_000_000));
