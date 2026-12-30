@@ -8144,18 +8144,7 @@ impl Daemon {
         );
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
-        // An earlier attempt can have copied the call to after a turn that ran while it waited, so
-        // the first message with its id shows who asked.
-        let call = checkpoint
-            .as_ref()
-            .and_then(|cp| cp.assistant_message_id.as_deref());
-        let first = history
-            .iter()
-            .position(|m| call.is_some() && m.id.as_deref() == call);
-        let asked = first
-            .and_then(|at| history[..=at].iter().rev().find_map(resume::turn_key))
-            .or(original_key.as_deref());
-        if let Some(asked) = asked {
+        if let Some(asked) = original_key.as_deref() {
             cfg.goes_on = self.goes_on(&history, asked, Some(asked), turn_start);
         }
         let answers = recent_exchange::room_of(req);

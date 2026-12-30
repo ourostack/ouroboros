@@ -104,6 +104,11 @@ pub fn chosen_effort(
                 let id = format!("{TURN_MARK}{key}");
                 (history.iter()).rposition(|m| m.id.as_ref() == Some(&id) && !picks_up(m))
             })
+            // Its opening can have been trimmed away, with what it did since still there.
+            .or_else(|| {
+                let own = |m: &Message| opened(m).is_some_and(|id| this.contains(&id));
+                history.iter().position(own)
+            })
             .unwrap_or(*from);
     } else if !this.is_empty() {
         // A pickup opens with a harness prompt; what it picks up opened with a message.
@@ -325,6 +330,12 @@ mod tests {
         let end = moved.len();
         let goes_on_there = from(&["nora"], end - 1);
         assert_eq!(chosen_effort(&moved, at, goes_on_there.as_ref()), medium);
+
+        // Its opening is trimmed, but what it chose behind the note still holds.
+        let mut moved = moved[asked.len()..].to_vec();
+        moved.extend(set("d", Effort::Low, true));
+        let retried = from(&["nora"], moved.len());
+        assert_eq!(chosen_effort(&moved, 0, retried.as_ref()), low);
 
         // The model failed after the call, so the answer opens a turn that carries on.
         let at = resumed.len();
