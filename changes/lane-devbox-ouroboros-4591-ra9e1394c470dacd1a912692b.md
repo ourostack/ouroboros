@@ -1,0 +1,1 @@
+The engine README now describes the permissions that `write_file`, `append_file` and `apply_patch` give new files and folders, including private agent files, checkout exceptions and moved files. It no longer says job logs and exit files keep their old defaults.
