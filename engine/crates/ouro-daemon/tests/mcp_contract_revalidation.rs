@@ -1014,6 +1014,32 @@ fn a_call_planned_before_a_restart_waits_for_approval_the_restarted_server_now_n
     assert_eq!(calls(dir.path()), ["1 ping {}", r#"2 do_thing {"id":"a"}"#]);
 }
 
+#[test]
+fn a_call_of_ouros_own_is_not_sent_once_a_restart_makes_its_tool_need_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = mcp_tools(
+        dir.path(),
+        vec![mock_entry(
+            "guarded",
+            dir.path(),
+            EXIT_AFTER_CALL,
+            DESTRUCTIVE,
+            true,
+        )],
+    );
+    call(&mcp, "mcp__guarded__ping", json!({}), false);
+    wait_until_exited(&mcp, "guarded");
+
+    let own = || mcp.call("guarded", "do_thing", json!({"id": "a"})).unwrap();
+    let why = own().unwrap_err();
+    assert!(why.contains("now marks it destructive"), "{why}");
+    assert_eq!(calls(dir.path()), ["1 ping {}"]);
+
+    // Listed that way, it is what Ouro's code chose to call, and there is nobody to ask.
+    assert_eq!(own(), Ok(json!(r#"do_thing v2 #2: {"id":"a"}"#)));
+    assert_eq!(calls(dir.path()), ["1 ping {}", r#"2 do_thing {"id":"a"}"#]);
+}
+
 /// Answers each request with the next of its scripted steps.
 struct Script(Mutex<VecDeque<Vec<ModelEvent>>>);
 
