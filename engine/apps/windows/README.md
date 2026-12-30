@@ -2,7 +2,7 @@
 
 The WinUI 3 companion shows the Ouro running on this PC and lets you talk to it, approve what it asks to do, and see how its senses are doing. It talks only to Ouro's local Control API (`ouro-daemon`, started with `ouro-v2 up`). It reads two files in the agent's bundle and nothing else there: `state\daemon.json` and `agent.json`. It never reads Ouro's database.
 
-It comes in two parts. `OuroCompanion.Core` is the client, view model and wording, in portable .NET 8, with xUnit tests that run on Ubuntu and Windows. `OuroCompanion.WinUI` is an unpackaged Windows 11 app built with `Ouro.UI.Windows` 0.12.1, which targets .NET 10, so the app does too.
+It comes in two parts. `OuroCompanion.Core` is the client, view model and wording, in portable .NET 8, with xUnit tests that run on Ubuntu and Windows. `OuroCompanion.WinUI` is an unpackaged Windows 11 app built with `Ouro.UI.Windows`, which targets .NET 10, so the app does too.
 
 ## Connecting
 
