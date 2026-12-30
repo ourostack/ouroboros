@@ -2030,6 +2030,20 @@ struct Lost<'a> {
     reason: String,
 }
 
+struct ExpiredCall<'a> {
+    idx: usize,
+    client: &'a Arc<Client>,
+    call: &'a str,
+    tool: &'a str,
+    server: &'a str,
+    revival: Revival,
+    args: &'a Value,
+    cleared: bool,
+    ctx: &'a ToolContext,
+    cancel: &'a CancelToken,
+    limit: Option<Duration>,
+}
+
 /// A connection to call on. `restarted_because` is set when getting it took a restart, and
 /// says why the server had been down. `contract` is what the connection's tool list says
 /// about the tool being called, read with the connection, or `None` when the list leaves the
@@ -3263,19 +3277,19 @@ impl McpClientTools {
                 return self.outcome(&result, note);
             }
             Err(McpError::SessionExpired) => {
-                return self.retry_expired_call(
-                    route.server_idx,
-                    &first.client,
-                    &call.name,
-                    &contract.name,
-                    &server,
+                return self.retry_expired_call(ExpiredCall {
+                    idx: route.server_idx,
+                    client: &first.client,
+                    call: &call.name,
+                    tool: &contract.name,
+                    server: &server,
                     revival,
-                    &args,
+                    args: &args,
                     cleared,
                     ctx,
                     cancel,
                     limit,
-                );
+                });
             }
             Err(e) => match lost_connection(&first.client, &e) {
                 Some(reason) => reason,
@@ -3364,20 +3378,20 @@ impl McpClientTools {
         }
     }
 
-    fn retry_expired_call(
-        &self,
-        idx: usize,
-        client: &Arc<Client>,
-        call: &str,
-        tool: &str,
-        server: &str,
-        revival: Revival,
-        args: &Value,
-        cleared: bool,
-        ctx: &ToolContext,
-        cancel: &CancelToken,
-        limit: Option<Duration>,
-    ) -> ToolOutcome {
+    fn retry_expired_call(&self, expired: ExpiredCall<'_>) -> ToolOutcome {
+        let ExpiredCall {
+            idx,
+            client,
+            call,
+            tool,
+            server,
+            revival,
+            args,
+            cleared,
+            ctx,
+            cancel,
+            limit,
+        } = expired;
         if let Err(error) = self.refresh_tool_list(idx) {
             return self.failure(&format!(
                 "`{call}` did not run after its MCP session expired, because Ouro could not confirm its current approval requirements: {error}. Check that the MCP server is available, then retry; Ouro will refresh its tool list before dispatching."
