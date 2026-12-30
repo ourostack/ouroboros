@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: 3aca188c301c7acde58b86de26127fd4f3c7de3e
+          ref: 7c1f00bd304b990c1447a2fd86d26dc823bcc22f
           fetch-depth: 10
       - name: Record the tested source
         run: |
@@ -79,9 +79,9 @@ jobs:
           cargo clippy --locked -p ouro-daemon -p ouro-arc -p ouro-cli --all-targets -- -D warnings
       - name: Test the actual daemon and history store
         run: cargo test --locked -p ouro-daemon -p ouro-arc
-      - name: Test the first-backup guard
-        run: cargo test --locked -p ouro-cli --lib first_backup
+      - name: Test the CLI guards and existing behavior
+        run: cargo test --locked -p ouro-cli --lib
       - name: Verify the tested tree was restored
         run: |
           test -z "$(git status --porcelain)"
-          echo "The original close-only lock failed the retained-file regression; the corrected daemon, history and first-backup tests passed on hosted macOS using disposable synthetic fixtures." >> "$GITHUB_STEP_SUMMARY"
+          echo "The original close-only lock failed the retained-file regression; the corrected daemon, history and CLI tests passed on hosted macOS using disposable synthetic fixtures." >> "$GITHUB_STEP_SUMMARY"
