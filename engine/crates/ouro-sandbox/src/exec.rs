@@ -544,7 +544,15 @@ mod tests {
             max_output_chars: 400_000,
             ..Limits::default()
         };
-        let out = run(launch, false, &limits, &CancelToken::new(), None).unwrap();
+        let out = run(
+            launch,
+            false,
+            &limits,
+            &CancelToken::new(),
+            None,
+            &|_, _| {},
+        )
+        .unwrap();
         let took = start.elapsed();
         let left = out.stderr.parse().unwrap();
         assert!(crate::is_alive(left), "nothing held the output open");
