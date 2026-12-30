@@ -195,8 +195,9 @@ struct ToldChat {
     at_ms: u64,
 }
 
-/// How long a call that its chat was told of is kept for work that read the chat before that, as a
-/// job that waits for an approval or is told to go on much later. The agent that wrote this chose a
+/// How long an answered call is kept after its chat was told of it, for work that read the chat
+/// before that, as a job that waits for an approval or is told to go on much later. One the chat
+/// wasn't told of is kept as long after it was last sent. The agent that wrote this chose a
 /// month on 2026-12-29, as a guess at the longest such wait: nobody has measured it. Longer costs a
 /// small file for each order.
 const KEPT_FOR_OLD_WORK_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
@@ -227,6 +228,9 @@ pub(super) struct Unanswered {
     /// The key sent in `_meta`.
     pub key: String,
     pub first_sent_ms: u64,
+    /// When it was sent again, if it was.
+    #[serde(default)]
+    sent_again_ms: u64,
     /// The conversation it was placed for.
     #[serde(default)]
     placed: String,
@@ -814,8 +818,10 @@ impl Book {
             }
             let mut call = call.clone();
             let told_ms = call.told.iter().find(|t| t.chat == chat).map(|t| t.at_ms);
-            // One nobody could be told of is dropped then too, or they would pile up.
-            let untold_ms = (!call.learned.is_empty()).then_some(call.first_sent_ms);
+            // One the chat still isn't told of, as nobody may ever do that, is dropped too, or they
+            // would pile up. Jobs shown it meanwhile don't keep it, and sending it again does.
+            let sent_ms = call.first_sent_ms.max(call.sent_again_ms);
+            let untold_ms = (!call.learned.is_empty()).then_some(sent_ms);
             if let Some(at_ms) = told_ms.or(untold_ms) {
                 let ago = SystemClock.now_ms().saturating_sub(at_ms);
                 if ago > KEPT_FOR_OLD_WORK_MS {
@@ -1070,6 +1076,7 @@ impl Book {
             ..call.clone()
         });
         now.open += 1;
+        now.sent_again_ms = SystemClock.now_ms();
         now.unhear();
         self.heard().retain(|h| h.path != call.path);
         let had = Had {
@@ -1115,6 +1122,7 @@ impl Book {
             number: new.number.into(),
             key: new.key.into(),
             first_sent_ms: new.now_ms,
+            sent_again_ms: 0,
             placed: home(new.session, new.message.map(Arc::as_ref)).into(),
             asker: new.message.and_then(|m| m.asked_by()).map(Into::into),
             asked_in: (new.message.iter())
@@ -1566,6 +1574,46 @@ mod tests {
         }
         let mut files = std::fs::read_dir(&book.dir).unwrap().flatten();
         assert!(!files.any(|f| f.path().extension().is_some_and(|e| e == "json")));
+    }
+
+    #[test]
+    fn an_answered_call_is_kept_a_month_from_its_last_try_or_from_when_the_chat_was_told() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        // First tried long ago, and never answered.
+        book.leave_open(&shop(&book, "k").unwrap());
+        let open = left(&book).remove(0);
+        book.show(&open, to("chat", None));
+        // A job sends it again today, and it is answered.
+        book.settle(&book.again(&open, "a").unwrap(), None);
+        let mut call = read(&open.path).unwrap();
+        call.learned_by("job", "a");
+        write(&call).unwrap();
+        let kept = || {
+            book.chat_has_heard("chat", |_, _| None);
+            read(&open.path).is_some()
+        };
+        assert!(kept());
+
+        let ago = |days: u64| SystemClock.now_ms() - days * 24 * 60 * 60 * 1_000;
+        call.sent_again_ms = ago(29);
+        write(&call).unwrap();
+        assert!(kept());
+        // The chat was told long after that.
+        call.sent_again_ms = ago(60);
+        for (days, stays) in [(29, true), (31, false)] {
+            call.told = vec![ToldChat {
+                chat: "chat".into(),
+                at_ms: ago(days),
+            }];
+            write(&call).unwrap();
+            assert_eq!(kept(), stays, "told {days} days ago");
+        }
+        // Nobody could tell the chat, though a job learned of it today.
+        call.told.clear();
+        call.sent_again_ms = ago(31);
+        write(&call).unwrap();
+        assert!(!kept());
     }
 
     #[test]
