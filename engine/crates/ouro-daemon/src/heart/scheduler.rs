@@ -1204,7 +1204,18 @@ impl BackgroundScheduler {
             let mut skipped_task_ids = seen_task_ids.clone();
             let left = copies.map_or(Ok(Vec::new()), |c| {
                 c.take_in_tasks()?;
-                c.tasks_to_leave()
+                c.tasks_to_leave_if(|task| {
+                    if seen_task_ids.contains(&task.id) {
+                        return false;
+                    }
+                    match super::obligations::carry::ready(&self.daemon, task, now_ms) {
+                        Ok(ready) => ready,
+                        Err(e) => {
+                            report.errors.push(e.to_string());
+                            false
+                        }
+                    }
+                })
             });
             match left {
                 Ok(ids) => skipped_task_ids.extend(ids),
@@ -1510,6 +1521,11 @@ impl BackgroundScheduler {
             &monitor,
         );
         let mut req = TurnRequest::new(&run_session, &prompt);
+        req.scheduled_steps = Some(
+            crate::heart::monitors::assigned_steps(&claimed.task)
+                .map(str::to_owned)
+                .collect(),
+        );
         req.lane = scheduler_lane(&self.daemon);
         req.trust = resolve_task_trust(&claimed.task);
         req.transport = Some("scheduler".into());

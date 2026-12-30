@@ -403,6 +403,9 @@ impl TrustSource {
 pub struct TurnRequest {
     pub session: String,
     pub message: String,
+    /// Step lines from the task itself, before adding watch output and chat history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheduled_steps: Option<Vec<String>>,
     pub lane: LaneName,
     pub trust: Trust,
     /// Older journal entries carry only the resulting level, not how it was chosen.
@@ -453,6 +456,7 @@ impl TurnRequest {
         Self {
             session: session.into(),
             message: message.into(),
+            scheduled_steps: None,
             lane: LaneName::Outward,
             trust: Trust::Friend,
             trust_source: None,
@@ -3186,6 +3190,7 @@ impl Daemon {
     /// ([`Self::flush_snapshots_if_due`]). In the daemon a turn leaves that: the export reads
     /// every record, and the turn's session would wait for it.
     fn after_turn(&self) {
+        self.carry_promises();
         self.refresh_bundle();
         if !self.serves.load(Ordering::SeqCst) {
             let _ = self.flush_snapshots_if_due();
@@ -6630,7 +6635,6 @@ impl Daemon {
             Ok(r) if r.status == "refused" => Ok(r),
             Ok(r) => {
                 arc.complete_turn(&key)?;
-                self.carry_promises();
                 self.after_turn();
                 Ok(r)
             }

@@ -774,6 +774,105 @@ fn two_copies_start_one_follow_up() {
 }
 
 #[test]
+fn two_copies_start_one_follow_up_only_after_the_chat_finishes() {
+    let w = World::new();
+    let a = w.start("mini");
+    w.pass(3 * MINUTE, &[&a]);
+    let hangs = w.hang_next();
+    a.hear(w.message("proof"));
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while a.asked("question proof") == 0 {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let session = a.host.active_turns_snapshot()[0].session_id.clone();
+    for id in ["owed", "reported"] {
+        a.store
+            .put_record(
+                ouro_arc::KIND_OBLIGATIONS,
+                id,
+                &json!({
+                    "status":"kept","told":false,"words":"Check the proofs.",
+                    "origin":{"key":session}, "steps":[{"step":"proof","done":"checked"}]
+                }),
+            )
+            .unwrap();
+    }
+    let tick = a.scheduler.tick();
+    let queued = a.store.list_scheduled_tasks().unwrap();
+    let record = a
+        .store
+        .get_record(ouro_arc::KIND_OBLIGATIONS, "reported")
+        .unwrap()
+        .unwrap();
+    let mut body = record.body;
+    body["told"] = json!("synthetic-receipt");
+    a.store
+        .cas_update(
+            ouro_arc::KIND_OBLIGATIONS,
+            "reported",
+            record.generation,
+            &body,
+        )
+        .unwrap();
+    hangs.store(false, SeqCst);
+    assert!(tick.tasks_ran.is_empty());
+    assert!(queued.iter().all(|t| !t.id.starts_with("promise-carry-")));
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let tasks = a.store.list_scheduled_tasks().unwrap();
+        let reports: Vec<_> = tasks
+            .iter()
+            .filter(|t| t.id.starts_with("promise-carry-"))
+            .collect();
+        if !reports.is_empty() {
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].prompt.contains("Ask: \"owed\""));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "chat ended with no follow-up"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn two_copies_start_one_follow_up_without_starving_its_resolver_or_other_work() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    for copy in [&a, &b] {
+        copy.store.put_record(ouro_arc::KIND_OBLIGATIONS, "proof", &json!({
+            "status":"asked","words":"Bring the proofs.","steps":[{"step":"bring","done":null}]
+        })).unwrap();
+        let mut turn = TurnRequest::new("proof-helper", "Promise-Step: proof#1");
+        turn.trust = Trust::Own;
+        copy.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        let watch = copy.store.wake_task(
+            "review-proof".into(),
+            "Review".into(),
+            "Review the proofs.\nPromise-Step: proof#1".into(),
+            "own",
+            w.clock.now_ms(),
+        );
+        copy.store.create_scheduled_task(&watch).unwrap();
+    }
+    a.remind("other-work", w.clock.now_ms() + 2 * MINUTE);
+    *w.tool.lock().unwrap() = Some((
+        "track_promise",
+        json!({
+            "action":"step","id":"proof","step_number":1,"note":"Delivered.","told":"not needed"
+        }),
+    ));
+    w.pass(4 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "Review the proofs."), 1);
+    assert_eq!(total(&[&a, &b], "remember other-work"), 1);
+}
+
+#[test]
 fn two_copies_start_one_follow_up_only_after_a_remote_expiry_resolver_is_lost() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));

@@ -1035,14 +1035,14 @@ pub(crate) fn live_on_board(
     m.ended.is_none() && m.wakes < m.max_wakes
 }
 
-pub(crate) fn resolving_expiry(task: &ScheduledTask, monitor: &JobMonitor) -> bool {
-    task.enabled
-        && matches!(task.status.as_str(), "active" | "running")
-        && !monitor.done
-        && monitor
-            .wake
-            .as_ref()
-            .is_some_and(|wake| wake.reason == "expired")
+/// A fired wake belongs to its resolver, including the interval before the next scan
+/// restores a standing watch after a nonfinal wake.
+pub(crate) fn resolving(task: &ScheduledTask, monitor: &JobMonitor) -> bool {
+    !monitor.done
+        && monitor.wake.as_ref().is_some_and(|wake| {
+            (task.enabled && matches!(task.status.as_str(), "active" | "running"))
+                || (!wake.last && task.status != "cancelled" && monitor.wakes < monitor.max_wakes)
+        })
 }
 
 /// Only the prompt of a task that can still do the work can speak for a step.
@@ -1066,7 +1066,7 @@ pub(crate) struct Watched {
     /// Older copies report card activity only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<String>,
-    /// The wait ended, but its original resolver is still queued or running.
+    /// A deliberate pause, a running turn or a wake still owned by its resolver.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolving_steps: Vec<String>,
     /// It can wake more than once.
@@ -1155,7 +1155,12 @@ pub(crate) fn watched(
                 .map(str::to_owned)
                 .collect(),
             resolving_steps: assigned_steps(t)
-                .filter(|_| resolving_expiry(t, &monitor))
+                .filter(|_| {
+                    paused
+                        || t.status == TASK_PAUSED
+                        || t.status == "running"
+                        || resolving(t, &monitor)
+                })
                 .map(str::to_owned)
                 .collect(),
             held: !live,

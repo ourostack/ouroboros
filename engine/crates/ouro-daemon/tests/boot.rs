@@ -578,8 +578,21 @@ fn a_consequential_tool_waits_for_a_digest_bound_approval_then_resumes() {
     assert!(d.resume(&req, &right, &Stopped).is_err());
     assert_eq!(ran.load(Ordering::SeqCst), 0, "a stopped turn runs nothing");
 
+    let arc = d.arc_store().unwrap();
+    arc.put_record(
+        ouro_arc::KIND_OBLIGATIONS,
+        "approval-report",
+        &json!({
+            "status":"kept", "told":false, "origin":{"key":"s3"},
+            "words":"Check the result.", "latestNote":"The synthetic result is ready."
+        }),
+    )
+    .unwrap();
     let done = d.resume(&req, &right, &SyntheticModel).unwrap();
     assert_eq!(done.status, "completed", "and its approval is still open");
+    let reports = arc.list_scheduled_tasks().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].prompt.contains("The synthetic result is ready."));
     assert_eq!(ran.load(Ordering::SeqCst), 1);
     assert!(
         d.resume(&req, &right, &SyntheticModel).is_err(),

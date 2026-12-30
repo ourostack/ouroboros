@@ -1791,6 +1791,13 @@ impl Copies {
     /// The due tasks to leave for now, asked before each run: all but the first that is this
     /// copy's to run.
     pub fn tasks_to_leave(&self) -> ouro_arc::Result<Vec<String>> {
+        self.tasks_to_leave_if(|_| true)
+    }
+
+    pub(crate) fn tasks_to_leave_if(
+        &self,
+        mut eligible: impl FnMut(&ScheduledTask) -> bool,
+    ) -> ouro_arc::Result<Vec<String>> {
         let mut leave = Vec::new();
         let holding = self.store.held_reminders()?;
         if holding.is_empty() && self.alone() && {
@@ -1823,6 +1830,7 @@ impl Copies {
             let home = task.machine_id.as_deref();
             if holding.contains_key(&key)
                 || on.is_some()
+                || !eligible(&task)
                 || self.turn_of(&key, &chat, None, home) == Say::Wait
             {
                 leave.push(task.id);
@@ -2586,6 +2594,7 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
         .unwrap();
     let note = peer.note(now, false).unwrap();
     assert!(note.watching.iter().all(|w| w.held && w.id == "print"));
+    assert_eq!(note.watching[0].resolving_steps, ["proof#2"]);
     hear(serde_json::to_value(note).unwrap());
     assert!(board(now).contains("nobody linked: #1 front; #2 back"));
 }
