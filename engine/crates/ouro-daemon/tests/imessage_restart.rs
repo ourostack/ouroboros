@@ -4,8 +4,9 @@
 use ouro_arc::{ArcStore, SideEffectAttempt, SideEffectRecord, SideEffectStatus};
 use ouro_core::exec::{CancelToken, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
-use ouro_core::{ContentBlock as Block, Message, ModelEvent, StopReason};
+use ouro_core::{ContentBlock as Block, Message, ModelError, ModelEvent, StopReason};
 use ouro_daemon::{ControlConfig, ControlServer, Daemon, TurnRequest as RequestTurn};
+use ouro_mind::prompt::turn_context_of;
 use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::{ExternalId, FriendRecord, StaticFriends};
@@ -912,14 +913,63 @@ fn next_turn_as(daemon: &Daemon, id: &str, trust: Trust) -> Vec<Message> {
     model.requests()[0].messages.clone()
 }
 
+fn refused_turn(daemon: &Daemon, id: &str) -> Vec<Message> {
+    let model = ScriptedModel::new(Box::new(|_, step| {
+        if step == 0 {
+            Ok(vec![
+                ModelEvent::Block(Block::tool_use(
+                    "peek",
+                    "peek_session",
+                    json!({"session": format!("imessage:{CHAT}")}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        } else {
+            Err(ModelError::Refused("withheld refused reply".into()))
+        }
+    }));
+    let mut turn = RequestTurn::new(&format!("imessage:{CHAT}"), "Check the update.");
+    turn.trust = Trust::Family;
+    turn.transport = Some("imessage".into());
+    turn.inbound_key = Some(id.into());
+    assert_eq!(daemon.run_turn(&turn, &model).unwrap().status, "refused");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|b| matches!(b, Block::ToolResult { tool_use_id, .. } if tool_use_id == "peek")),
+        "the refused turn must have called a tool"
+    );
+    requests[0].messages.clone()
+}
+
 fn live_send(
     view: Option<History>,
     stop_at: usize,
     check: impl FnOnce(&Daemon, &Mutex<History>, bool, &str, Value),
 ) {
+    live_send_with_context(view, stop_at, None, check);
+}
+
+fn live_send_with_context(
+    view: Option<History>,
+    stop_at: usize,
+    max_tokens: Option<usize>,
+    check: impl FnOnce(&Daemon, &Mutex<History>, bool, &str, Value),
+) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("testagent.ouro");
     setup(&root);
+    if let Some(max_tokens) = max_tokens {
+        let path = root.join("agent.json");
+        let mut agent: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        agent["context"]["maxTokens"] = json!(max_tokens);
+        std::fs::write(path, agent.to_string()).unwrap();
+    }
     let file = root.join("map.txt");
     let bytes = "x".repeat(148 * 1024);
     std::fs::write(&file, &bytes).unwrap();
@@ -1080,6 +1130,123 @@ fn each_trust_is_told_once_what_became_of_an_unconfirmed_imessage() {
                 assert!(told.contains("now confirmed (message message-2)"), "{told}");
                 assert!(!told.contains("Map attached."), "{told}");
             }
+        },
+    );
+}
+
+#[test]
+fn an_unconfirmed_imessage_is_told_again_after_a_tool_turn_is_refused() {
+    live_send(
+        Some(History::MissingLast),
+        2,
+        |daemon, _, error, _, _| {
+            assert!(error);
+            let refused = refused_turn(daemon, "refused-unconfirmed");
+            let original = turn_context_of(refused.last().unwrap()).unwrap();
+            assert!(original.contains("Map attached.") && original.contains("delivery unconfirmed"));
+
+            let next = next_turn_as(daemon, "after-refusal", Trust::Family);
+            let evidence = turn_context_of(next.last().unwrap()).unwrap();
+            assert_eq!(evidence.matches("Map attached.").count(), 1, "{evidence}");
+            assert_eq!(
+                evidence.matches("delivery unconfirmed").count(),
+                1,
+                "{evidence}"
+            );
+            assert!(!evidence.contains("withheld refused reply"), "{evidence}");
+        },
+    );
+}
+
+#[test]
+fn a_confirmation_after_refusal_keeps_the_words_with_the_latest_verdict() {
+    live_send(
+        Some(History::MissingLast),
+        2,
+        |daemon, view, error, _, _| {
+            assert!(error);
+            refused_turn(daemon, "refused-before-confirmation");
+            *view.lock().unwrap() = History::Actual;
+
+            let next = next_turn_as(daemon, "confirmed-after-refusal", Trust::Family);
+            let evidence = turn_context_of(next.last().unwrap()).unwrap();
+            assert_eq!(evidence.matches("Map attached.").count(), 1, "{evidence}");
+            assert_eq!(
+                evidence
+                    .matches("now confirmed (message message-2)")
+                    .count(),
+                1,
+                "{evidence}"
+            );
+            assert!(!evidence.contains("delivery unconfirmed"), "{evidence}");
+            assert!(!evidence.contains("withheld refused reply"), "{evidence}");
+        },
+    );
+}
+
+#[test]
+fn a_trimmed_opening_does_not_count_as_the_next_turn_hearing_the_imessage() {
+    live_send_with_context(
+        Some(History::MissingLast),
+        2,
+        Some(12_000),
+        |daemon, _, error, _, _| {
+            assert!(error);
+            let first = next_turn_as(daemon, "before-trim", Trust::Family);
+            assert!(
+                turn_context_of(first.last().unwrap())
+                    .unwrap()
+                    .contains("Map attached.")
+            );
+
+            let session = format!("imessage:{CHAT}");
+            let arc = daemon.arc_store().unwrap();
+            let stored = arc
+                .session_history_blob_with_generation(&session)
+                .unwrap()
+                .unwrap();
+            let mut history: Vec<Message> = serde_json::from_str(&stored.body).unwrap();
+            for index in 0..8 {
+                history.push(Message::user_text(format!("Routine update {index}.")));
+                history.push(Message::assistant_text("Routine progress. ".repeat(900)));
+            }
+            let history = serde_json::to_string(&history).unwrap();
+            assert!(
+                arc.put_session_history_blob_cas(&session, &history, stored.generation)
+                    .unwrap()
+                    .is_some()
+            );
+
+            let model = ScriptedModel::new(Box::new(|_, _| {
+                Ok(vec![
+                    ModelEvent::TextDelta("Noted.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }));
+            let mut turn = RequestTurn::new(&session, "And what about the map?");
+            turn.trust = Trust::Family;
+            turn.transport = Some("imessage".into());
+            turn.inbound_key = Some("after-trim".into());
+            let report = daemon.run_turn(&turn, &model).unwrap();
+            assert!(report.trimmed_messages > 0, "{report:?}");
+            let request = &model.requests()[0];
+            let contexts: Vec<_> = request
+                .messages
+                .iter()
+                .filter_map(turn_context_of)
+                .collect();
+            assert!(
+                contexts.iter().any(|context| context.contains("Map attached.")),
+                "{contexts:?}"
+            );
+            assert_eq!(
+                contexts
+                    .iter()
+                    .flat_map(|context| context.matches("Map attached."))
+                    .count(),
+                1,
+                "{contexts:?}"
+            );
         },
     );
 }
