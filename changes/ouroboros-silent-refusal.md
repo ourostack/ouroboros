@@ -1,0 +1,1 @@
+When a handed-off job ends or asks something and the turn that should report it is refused by the model or keeps failing, the chat that asked is now told in one short fixed line, and the job stays on the now board until somebody deals with it. Before, nobody was told. When a model refused the job itself, the turn that reports it no longer gets the job's brief again.
