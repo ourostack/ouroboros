@@ -306,14 +306,49 @@ fn latest_with_lock(root: &Path, lock: File) -> io::Result<Option<Interruption>>
 /// install panic hooks, take the run lock or deliver notices.
 pub(crate) struct Foreground {
     root: PathBuf,
-    lock: File,
+    lock: ForegroundLock,
     run: Run,
     serving: OnceLock<Record>,
     seen_at_ms: AtomicU64,
     finished: OnceLock<()>,
 }
 
+struct ForegroundLock(File);
+
+impl Drop for ForegroundLock {
+    fn drop(&mut self) {
+        // A fork can retain a copy during setup or beyond the foreground's lifetime.
+        let _ = self.0.unlock();
+    }
+}
+
 impl Foreground {
+    fn prepare(
+        root: &Path,
+        lock: ForegroundLock,
+        run: impl FnOnce() -> io::Result<Run>,
+    ) -> io::Result<Arc<Self>> {
+        // This start may panic too, and there is one panic file. Keep what it says of a run that
+        // served.
+        if let Ok(record) = Record::read(root)
+            && record.panicked.is_none()
+            && record
+                .active
+                .as_ref()
+                .is_some_and(|run| run.panic_at_ms.is_some())
+        {
+            save(root, RECORD, &record)?;
+        }
+        Ok(Arc::new(Self {
+            root: root.to_owned(),
+            lock,
+            run: run()?,
+            serving: OnceLock::new(),
+            seen_at_ms: AtomicU64::new(0),
+            finished: OnceLock::new(),
+        }))
+    }
+
     fn watch(self: &Arc<Self>) {
         let active = Arc::downgrade(self);
         let previous = std::panic::take_hook();
@@ -355,7 +390,6 @@ impl Daemon {
                 foreground.watch();
                 self.foreground = Some(foreground);
             }
-
             Err(e) => {
                 let _ = writeln!(
                     io::stderr(),
@@ -383,32 +417,17 @@ impl Daemon {
                 e => return Err(e.into()),
             }
         }
-        // This start may panic too, and there is one panic file. Keep what it says of a run that
-        // served.
-        if let Ok(record) = Record::read(root)
-            && record.panicked.is_none()
-            && record
-                .active
-                .as_ref()
-                .is_some_and(|run| run.panic_at_ms.is_some())
-        {
-            save(root, RECORD, &record)?;
-        }
-        Ok(Arc::new(Foreground {
-            root: root.to_owned(),
-            lock,
-            run: Run {
+        let lock = ForegroundLock(lock);
+        Foreground::prepare(root, lock, || {
+            Ok(Run {
                 id: getrandom::u64().map_err(|e| io::Error::other(e.to_string()))?,
                 pid: std::process::id(),
                 started_at_ms: self.clock().now_ms(),
                 panic_at_ms: None,
                 panic_at: None,
                 frozen: None,
-            },
-            serving: OnceLock::new(),
-            seen_at_ms: AtomicU64::new(0),
-            finished: OnceLock::new(),
-        }))
+            })
+        })
     }
 
     /// Tells the agent of an interruption, then records this run in its place.
@@ -463,7 +482,7 @@ impl Daemon {
             // Either way round, since a clock can be set back.
             if active.seen_at_ms.load(Ordering::Relaxed).abs_diff(now) >= SEEN_EVERY_MS {
                 active.seen_at_ms.store(now, Ordering::Relaxed);
-                let _ = (active.lock).set_modified(UNIX_EPOCH + Duration::from_millis(now));
+                let _ = (active.lock.0).set_modified(UNIX_EPOCH + Duration::from_millis(now));
             }
         }
     }
@@ -487,7 +506,7 @@ impl Daemon {
                         "Could not record the daemon exit in {RECORD}: {e}"
                     );
                 }
-                if let Err(e) = active.lock.unlock() {
+                if let Err(e) = active.lock.0.unlock() {
                     let _ = writeln!(io::stderr(), "Could not release {LOCK}: {e}");
                 }
             });
@@ -543,6 +562,40 @@ mod tests {
                 frozen: None,
             }),
             ..Record::default()
+        }
+    }
+
+    #[test]
+    fn foreground_setup_and_drop_release_with_copied_files_retained() {
+        for failure in [false, true] {
+            let root = fixture();
+            let file = open(root.path());
+            file.try_lock().unwrap();
+            let copy = file.try_clone().unwrap();
+            let lock = ForegroundLock(file);
+            let observer = open(root.path());
+            assert_excluded(&observer);
+            let foreground = Foreground::prepare(root.path(), lock, || {
+                assert_excluded(&observer);
+                if failure {
+                    return Err(io::Error::other("synthetic run identity failure"));
+                }
+                Ok(active_record().active.unwrap())
+            });
+            if failure {
+                assert!(foreground.is_err());
+            } else {
+                let foreground = foreground.unwrap();
+                assert_excluded(&observer);
+                drop(foreground);
+            }
+            observer.try_lock().unwrap();
+            drop(copy);
+            let contender = open(root.path());
+            assert_excluded(&contender);
+            observer.unlock().unwrap();
+            contender.try_lock().unwrap();
+            contender.unlock().unwrap();
         }
     }
 
