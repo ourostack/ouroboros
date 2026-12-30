@@ -505,6 +505,8 @@ fn update(host: &dyn Host) -> Done {
             // And a permission or an app these two need.
             before.remove("whereabouts");
             before.remove("read_chat");
+            // And BlueBubbles, which updates itself.
+            before.remove(crate::doctor_bluebubbles::AREA);
             // And a turn the restart cuts off for good.
             if cut {
                 before.remove("work");
@@ -1353,8 +1355,14 @@ mod tests {
             if let Some(hold) = self.hold_during_checks.take() {
                 *self.hold.borrow_mut() = Some(hold);
             }
-            let bad = *self.installed.borrow() != OLD && !self.good;
-            Some(vec![("lanes".into(), !bad), ("copies".into(), false)])
+            let new = *self.installed.borrow() != OLD;
+            // BlueBubbles updated itself at the same moment, which is no fault of the build.
+            let fixes = crate::doctor_bluebubbles::AREA.to_string();
+            Some(vec![
+                ("lanes".into(), !new || self.good),
+                ("copies".into(), false),
+                (fixes, !new),
+            ])
         }
         fn state(&self) -> State {
             self.state.borrow().clone()

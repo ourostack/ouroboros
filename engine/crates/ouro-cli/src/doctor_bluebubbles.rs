@@ -12,6 +12,8 @@ pub(crate) const APP: &str = "/Applications/BlueBubbles.app";
 /// What our build writes into the helper, and BlueBubbles' own doesn't have.
 const OURS: &[u8] = b"ouro-helper:";
 
+const README: &str = "https://github.com/ourostack/bluebubbles-helper/tree/ouro/ouro#readme";
+
 /// Whether the agent that `report` is about texts through this Mac.
 pub(crate) fn texts_here(report: &Value) -> bool {
     let senses = report["senses"].as_array();
@@ -34,7 +36,7 @@ pub(crate) fn line(home: &Path, app: &Path, redact: impl Fn(&str) -> String) -> 
         Ok(bytes) if bytes.windows(OURS.len()).any(|w| w == OURS) => {
             return Some(Line::green(AREA, "our helper is in BlueBubbles"));
         }
-        Ok(_) => "BlueBubbles' helper isn't ours, so replies can get lost behind typing dots and bold and italic don't work".to_string(),
+        Ok(_) => "BlueBubbles' helper isn't ours, so replies may get lost behind typing dots and arrive without bold or italic".to_string(),
         Err(why) if why.kind() == ErrorKind::NotFound => {
             format!("there is no helper at {}", helper.display())
         }
@@ -57,7 +59,7 @@ pub(crate) fn line(home: &Path, app: &Path, redact: impl Fn(&str) -> String) -> 
     Some(Line {
         ok: false,
         fix: Some(format!(
-            "after an update the `bot.ouro.bluebubbles-fixes` job puts our helper back, which took 8 minutes on a busy Mac. If it hasn't, read `{folder}/install.log`, then run `\"{folder}/install.sh\"`, which restarts Messages and can restart BlueBubbles. If this Mac should run BlueBubbles as it comes, delete that folder"
+            "on the Mac this line is about: after an update the `bot.ouro.bluebubbles-fixes` job puts our helper back, which took 8 minutes on a busy Mac. If it hasn't, read `{folder}/install.log`. If that says it doesn't know BlueBubbles' new helper, check whether a release now has both fixes. Otherwise install our latest release as {README} says, which restarts Messages and can restart BlueBubbles. If this Mac should run BlueBubbles as it comes, run `\"{folder}/install.sh\" --undo`, do what it says if it kept nothing for this version, and only then delete that folder"
         )),
         actor: Some("agent-runnable".into()),
         // The log moves on while the problem stays the same.
@@ -136,7 +138,7 @@ mod tests {
             red.says
         );
         assert!(!red.says.contains("10:00:00"), "{}", red.says);
-        assert!(red.fix.as_ref().unwrap().contains("install.sh"));
+        assert!(red.fix.as_ref().unwrap().contains("--undo"));
 
         // Put back, it is fine again.
         mac.helper(OUR_BUILD);
