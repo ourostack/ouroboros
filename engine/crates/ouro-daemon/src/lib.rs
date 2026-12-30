@@ -1157,6 +1157,8 @@ pub struct Daemon {
     handed_lanes: std::sync::OnceLock<Vec<LaneName>>,
     /// Shared runner slot populated once `SharedState` initializes (uses `Weak` to avoid cycles).
     habit_runner_slot: HabitRunnerSlot,
+    /// What a minder outside goes by when this daemon is slow to answer.
+    progress: heart::progress::Progress,
     /// Whether this process is the agent's daemon. A command that runs one turn itself isn't.
     serves: AtomicBool,
     foreground: Option<Arc<interruptions::Foreground>>,
@@ -2645,6 +2647,7 @@ impl Daemon {
             lane_lookup: Mutex::new(None),
             handed_lanes: std::sync::OnceLock::new(),
             habit_runner_slot: HabitRunnerSlot::new(),
+            progress: heart::progress::Progress::default(),
             serves: AtomicBool::new(false),
             foreground: None,
             stopping: CancelToken::new(),
