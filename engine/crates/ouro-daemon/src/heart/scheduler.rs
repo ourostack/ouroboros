@@ -1887,7 +1887,7 @@ impl BackgroundScheduler {
                     report.errors.push(e);
                 }
                 if outcome_str == "refused"
-                    && let Err(e) = super::obligations::carry::refused(arc, id)
+                    && let Err(e) = super::obligations::carry::refused(arc, id, finished_ms)
                 {
                     report.errors.push(e.to_string());
                 }

@@ -29,10 +29,6 @@ const TRIES: u64 = 9;
 /// guess (2026-12-29): a night with the Mac off, but nothing left from before jobs could ask.
 const STILL_WANTED_MS: u64 = 24 * 3_600_000;
 
-/// How long the chat of a job that stopped isn't told, while another session may take its work up:
-/// then there is nothing to tell. A guess (2026-12-30): that is looked for as each turn ends.
-const TAKEN_UP_WITHIN_MS: u64 = 60_000;
-
 const JOB: &str = "scheduled:";
 
 /// Counts the tries at going on with a job whose approval is decided, by checkpoint id. It is
@@ -52,8 +48,6 @@ pub(super) enum Due {
     Owed(String),
     /// A handed-off job whose reminder reached nobody, so its chat is told without a model.
     Unheard(String),
-    /// A part of a promise nobody carries on any more, so the chat that asked is told.
-    Stopped(super::obligations::carry::Stopped),
 }
 
 impl Due {
@@ -61,7 +55,6 @@ impl Due {
         match self {
             Due::Waiting(cp) => &cp.id,
             Due::Owed(id) | Due::Unheard(id) => id,
-            Due::Stopped(part) => &part.id,
         }
     }
 }
@@ -109,13 +102,8 @@ pub(super) fn chat_of(arc: &ArcStore, task: &ScheduledTask) -> Option<(String, S
         }
         made_by = arc.get_scheduled_task(id).ok()??.body.created_by_session?;
     }
-    chat_in(&made_by)
-}
-
-/// The sense and chat of session `made_by`, where the harness can write by itself.
-fn chat_in(made_by: &str) -> Option<(String, String)> {
     // A side turn speaks in the chat it runs beside.
-    let made_by = (made_by.strip_suffix(ouro_core::waiting::BESIDE)).unwrap_or(made_by);
+    let made_by = (made_by.strip_suffix(ouro_core::waiting::BESIDE)).unwrap_or(&made_by);
     let (sense, chat) = made_by.split_once(':')?;
     let thread = chat.contains('#') && !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&sense);
     (!matches!(sense, "cli" | "mcp" | "habit") && !chat.is_empty() && !thread)
@@ -153,26 +141,13 @@ impl Asks {
                 return Vec::new();
             }
         };
-        let unheard: Vec<String> = super::hand_off::unheard(arc)
+        let unheard: Vec<String> = super::hand_off::unheard(arc, now)
             .into_iter()
             .filter(|job| job.plain == super::hand_off::Plain::Owed)
-            .filter(|job| {
-                !job.may_be_taken_up || now.saturating_sub(job.since_ms) >= TAKEN_UP_WITHIN_MS
-            })
             .map(|job| job.id)
             .collect();
-        let stopped = match super::obligations::carry::stopped(arc) {
-            Ok(stopped) => stopped,
-            Err(e) => {
-                emit(daemon, "asks_unread", "", &e.to_string());
-                return Vec::new();
-            }
-        };
         lock(&self.later).retain(|id, _| {
-            owed.contains(id)
-                || unheard.contains(id)
-                || stopped.iter().any(|part| part.id == *id)
-                || waiting.iter().any(|c| c.id == *id)
+            owed.contains(id) || unheard.contains(id) || waiting.iter().any(|c| c.id == *id)
         });
         let used_up = (owed.iter())
             .filter(|id| !waiting.iter().any(|cp| cp.id == **id))
@@ -205,7 +180,6 @@ impl Asks {
             .map(|cp| Due::Waiting(Box::new(cp)));
         (waiting.chain(used_up))
             .chain(unheard.into_iter().map(Due::Unheard))
-            .chain(stopped.into_iter().map(Due::Stopped))
             .filter(|due| {
                 lock(&self.later)
                     .get(due.id())
@@ -313,22 +287,7 @@ fn step(
     let cp = match due {
         Due::Waiting(cp) => cp,
         Due::Owed(id) => return go_on(daemon, arc, lanes, &host, id),
-        Due::Unheard(id) => {
-            let how = match super::hand_off::plain_word(arc, &daemon.redactor(), id) {
-                Some(word) => tell_plainly(daemon, arc, &host, &word)?,
-                None => super::hand_off::Plain::Unsure,
-            };
-            return Ok(super::hand_off::told_plainly(arc, id, how)?);
-        }
-        Due::Stopped(part) => {
-            if let Some((sense, chat)) = chat_in(&part.session) {
-                let words = daemon.redactor().redact(&part.words);
-                let word = super::hand_off::stopped_word(&part.id, sense, chat, &words);
-                tell_plainly(daemon, arc, &host, &word)?;
-            }
-            let told = super::obligations::carry::told_stopped(arc, &part.id);
-            return Ok(told.map_err(|e| e.to_string())?);
-        }
+        Due::Unheard(id) => return tell_plainly(daemon, arc, &host, id),
     };
     let answer = host.ask_answer(&cp.id)?;
     let pending = cp.stage.is_pending();
@@ -480,47 +439,45 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
     settled(arc, checkpoint_id)
 }
 
-/// Sends `word` to its chat with no model turn: the turn that would have told it was refused or
-/// kept failing. Fails while it can be tried again.
-fn tell_plainly(
-    daemon: &Daemon,
-    arc: &ArcStore,
-    host: &Host,
-    word: &super::hand_off::PlainWord,
-) -> Result<super::hand_off::Plain, Again> {
+/// Tells the chat of handed-off job `id` how it stands, in fixed words: the reminder that would
+/// have done it was refused or kept failing.
+fn tell_plainly(daemon: &Daemon, arc: &ArcStore, host: &Host, id: &str) -> Result<(), Again> {
     use super::hand_off::Plain;
     use crate::hands::outbound_record::{Sent, sent_text};
-    let said = daemon.redactor().redact(&word.text);
-    let sent = daemon
-        .outbound_recorder("a job of yours nobody had heard from")
-        .send_through(host, &word.key, None, |host| {
-            let (message_id, replayed) = host.send_proactive_with_receipt(
-                &word.sense,
-                &word.chat,
-                word.in_reply_to.as_deref(),
-                &said,
-                &[],
-                &word.key,
-            )?;
-            Ok(Sent {
-                message_id,
-                replayed,
-                said: sent_text(&said, &[]),
-            })
-        });
-    // One that was attempted is never sent again, so waiting for it would never end.
-    match sent {
-        Ok(sent) if sent.confirmed => Ok(Plain::Sent),
-        Ok(_) => Ok(Plain::Unsure),
-        Err(_)
-            if arc
-                .get_side_effect(&word.key)
-                .is_ok_and(|sent| sent.is_some()) =>
-        {
-            Ok(Plain::Unsure)
+    let mut how = Plain::Unsure;
+    if let Some(word) =
+        super::hand_off::plain_word(arc, &daemon.redactor(), id, daemon.clock().now_ms())
+    {
+        let said = daemon.redactor().redact(&word.text);
+        let sent = daemon
+            .outbound_recorder("a job of yours nobody had heard from")
+            .send_through(host, &word.key, None, |host| {
+                let (message_id, replayed) = host.send_proactive_with_receipt(
+                    &word.sense,
+                    &word.chat,
+                    word.in_reply_to.as_deref(),
+                    &said,
+                    &[],
+                    &word.key,
+                )?;
+                Ok(Sent {
+                    message_id,
+                    replayed,
+                    said: sent_text(&said, &[]),
+                })
+            });
+        // One that was attempted is never sent again, so waiting for it would never end.
+        match sent {
+            Ok(sent) if sent.confirmed => how = Plain::Sent,
+            Ok(_) => {}
+            Err(_)
+                if arc
+                    .get_side_effect(&word.key)
+                    .is_ok_and(|sent| sent.is_some()) => {}
+            Err(why) => return Err(Again::Slower(why)),
         }
-        Err(why) => Err(Again::Slower(why)),
     }
+    Ok(super::hand_off::told_plainly(arc, id, how)?)
 }
 
 /// The job behind `checkpoint_id` is owed nothing more.

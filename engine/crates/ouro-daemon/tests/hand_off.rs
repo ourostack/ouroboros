@@ -1237,6 +1237,13 @@ fn finishes(request: &ModelRequest) -> Reply {
     })
 }
 
+/// The comparison as a job that names `steps`.
+fn noras_job(steps: &str) -> Value {
+    let mut job = comparison();
+    job["job"] = json!(format!("{steps}Compare tram A and tram B."));
+    job
+}
+
 fn a_step_then(end: ModelError) -> impl Fn(&ModelRequest) -> Reply + Send + Sync {
     move |request| match has_result(request) {
         true => Err(end.clone()),
@@ -1245,20 +1252,25 @@ fn a_step_then(end: ModelError) -> impl Fn(&ModelRequest) -> Reply + Send + Sync
 }
 
 impl World {
-    /// Hands off the one step of what Nora asked.
-    fn hand_off_noras_step(&self) -> String {
+    /// Keeps what Nora asked, with `steps` still to do.
+    fn asks(&self, steps: &[&str]) {
+        let steps = steps.iter().map(|s| json!({"step": s, "done": null}));
         let ask = json!({
             "status": "asked", "words": "Which tram is cheaper?",
             "createdAt": "2026-12-27T16:00:00Z",
             "origin": {"friendId": "nora", "channel": "teams", "key": "teams:conv-nora"},
-            "steps": [{"step": "compare the fares", "done": null}],
+            "steps": steps.collect::<Vec<_>>(),
         });
         self.arc()
             .put_record(KIND_OBLIGATIONS, "trams", &ask)
             .unwrap();
-        let mut job = comparison();
-        job["job"] = json!("Promise-Step: trams#1\nCompare tram A and tram B.");
-        self.hand_off(&job).remove(0)
+    }
+
+    /// Hands off the one step of what Nora asked.
+    fn hand_off_noras_step(&self) -> String {
+        self.asks(&["compare the fares"]);
+        self.hand_off(&noras_job("Promise-Step: trams#1\n"))
+            .remove(0)
     }
 
     fn step_is_done(&self) -> bool {
@@ -1307,27 +1319,81 @@ fn the_work_of_a_job_that_died_is_finished_by_another_session() {
     }
 }
 
+const STOPPED: &str =
+    "Something you asked me for stopped before it was done, and it isn't running now.";
+
+fn refuses() -> Reply {
+    Err(ModelError::Refused("safety".into()))
+}
+
 #[test]
 fn work_that_is_refused_again_stops_and_its_chat_is_told_once() {
-    let refused = || ModelError::Refused("safety".into());
-    let w = world(carried_on(a_step_then(refused()), move |_| Err(refused())));
-    w.hand_off_noras_step();
+    let w = world(carried_on(|_| refuses(), |_| refuses()));
+    let id = w.hand_off_noras_step();
     for _ in 0..12 {
         w.run_on();
     }
     assert!(!w.step_is_done());
     assert_eq!(w.carried_on().len(), 1, "a refusal isn't tried again");
-    assert_eq!(
-        w.teams
-            .as_ref()
-            .unwrap()
-            .sent()
-            .iter()
-            .map(|p| p.text.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "Something you asked me for stopped before it was done, and it isn't running now. You \
-             asked: \"Which tram is cheaper?\""
-        ]
+    assert_eq!(w.sent(), [STOPPED]);
+    assert!(w.board().contains(&format!("- job {id} from ")));
+
+    // Handed off again by hand, it dies again: nobody carries on, so that is told too.
+    w.hand_off(&noras_job("Promise-Step: trams#1\n"));
+    for _ in 0..4 {
+        w.run_on();
+    }
+    assert_eq!(w.sent(), [STOPPED, STOPPED]);
+}
+
+#[test]
+fn a_chat_that_was_told_it_goes_on_hears_when_it_does_not() {
+    let w = world(model(|_, _| refuses()));
+    w.hand_off_noras_step();
+    for _ in 0..4 {
+        w.run_on();
+    }
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(
+        sent[0].contains("another session of yours takes up what is left"),
+        "{}",
+        sent[0]
     );
+    assert_eq!(sent[1], STOPPED);
+}
+
+#[test]
+fn a_step_somebody_finished_hides_no_other_that_nobody_has() {
+    let w = world(carried_on(|_| refuses(), finishes));
+    w.asks(&["compare the fares", "tell her"]);
+    let mut ask = w
+        .arc()
+        .get_record(KIND_OBLIGATIONS, "trams")
+        .unwrap()
+        .unwrap();
+    ask.body["steps"][0]["done"] = json!("The fares are in.");
+    w.arc()
+        .cas_update(KIND_OBLIGATIONS, "trams", ask.generation, &ask.body)
+        .unwrap();
+    // Nobody carries on by itself what was handed off below the agent's own trust.
+    let job = noras_job("Promise-Step: trams#1\nPromise-Step: trams#2\n");
+    w.hand_off_from_noras_chat(Trust::Friend, &job);
+    for _ in 0..4 {
+        w.run_on();
+    }
+    assert_eq!(w.carried_on(), Vec::<String>::new());
+    assert_eq!(w.sent().len(), 1, "{:#?}", w.sent());
+}
+
+#[test]
+fn several_steps_given_up_on_are_told_in_one_line() {
+    let w = world(carried_on(|_| refuses(), |_| refuses()));
+    w.asks(&["compare the fares", "tell her"]);
+    w.hand_off(&noras_job("Promise-Step: trams#1\nPromise-Step: trams#2\n"));
+    for _ in 0..6 {
+        w.run_on();
+    }
+    assert_eq!(w.carried_on().len(), 2);
+    assert_eq!(w.sent(), [STOPPED]);
 }

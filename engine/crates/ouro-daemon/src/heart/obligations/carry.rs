@@ -56,9 +56,13 @@ struct Carry {
     report_version: u64,
     /// No issue or live wait is confirmed. This is a failure, never a successful escalation.
     stop_reason: Option<String>,
-    /// The chat that asked was told of the stop, in fixed words.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    stop_told: bool,
+    /// When it last stopped with a [`Self::stop_reason`]; 0 when an older build did it.
+    #[serde(skip_serializing_if = "is_zero")]
+    stop_ms: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +114,7 @@ impl Carry {
             self.task.clone_from(&other.task);
         }
         self.stop_reason = self.stop_reason.clone().max(other.stop_reason.clone());
-        self.stop_told |= other.stop_told;
+        self.stop_ms = self.stop_ms.max(other.stop_ms);
         if self.stop_reason.is_some() {
             self.task = None;
         }
@@ -1063,11 +1067,11 @@ fn stop_detail(ask: &str) -> String {
 
 /// The model refused continuation `task_id`. A further round would put the same request to it, so
 /// there is none. Kept before the task is settled, so no copy sees it over without this.
-pub(crate) fn refused(arc: &ArcStore, task_id: &str) -> ouro_arc::Result<()> {
-    let _publication = publication_lock()?;
+pub(crate) fn refused(arc: &ArcStore, task_id: &str, now: u64) -> ouro_arc::Result<()> {
     let Some((id, _)) = task_id.rsplit_once('-').filter(|_| is_carry(task_id)) else {
         return Ok(());
     };
+    let _publication = publication_lock()?;
     arc.transaction(|tx| {
         let Some(record) = tx.get_record(KIND, id)? else {
             return Ok(());
@@ -1082,64 +1086,56 @@ pub(crate) fn refused(arc: &ArcStore, task_id: &str) -> ouro_arc::Result<()> {
              what was refused.",
             state.ask
         ));
+        state.stop_ms = now;
         state.ended.insert(state.round);
         state.task = None;
         save(tx, id, Some(record.generation), &state)
     })
 }
 
-/// Whether any step `task` names has been taken up here since, or is over: then its own end is
-/// not news. What becomes of the work is told by whoever has it, or by [`stopped`].
-pub(crate) fn has_taken_up(arc: &ArcStore, task: &ScheduledTask) -> bool {
-    step_refs(&task.prompt)
-        .filter_map(|key| {
-            let (ask, step) = key.rsplit_once('#')?;
-            Some(stem(ask, step.parse().ok()?))
-        })
-        .any(|id| arc.get_record(KIND, &id).is_ok_and(|r| r.is_some()))
+/// How a step of an ask stands, for whoever last had it and stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stands {
+    /// Done, or nobody waits for it any more.
+    Over,
+    /// Somebody has it, or its next follow-up is being made.
+    InHand,
+    /// Nobody has it. When its follow-ups were given up on, if they were.
+    Left(Option<u64>),
 }
 
-/// A part whose continuations stopped, with nobody told yet: its id, the session that asked, and
-/// what was asked there.
-pub(crate) struct Stopped {
-    pub id: String,
-    pub session: String,
-    pub words: String,
-}
-
-pub(crate) fn stopped(arc: &ArcStore) -> ouro_arc::Result<Vec<Stopped>> {
-    let mut stopped = Vec::new();
-    for record in arc.list(KIND)? {
-        let state: Carry = serde_json::from_value(record.body)?;
-        if state.closed || state.stop_told || state.stop_reason.is_none() {
-            continue;
-        }
-        let Some(ask) = arc.get_record(KIND_OBLIGATIONS, &state.ask)? else {
-            continue;
-        };
-        let body = &ask.body;
-        if let Some(session) = body["origin"]["key"].as_str() {
-            stopped.push(Stopped {
-                id: record.id,
-                session: session.into(),
-                words: body["words"].as_str().unwrap_or_default().into(),
-            });
-        }
+/// How the step `key` (`id#n`) stands. `tasks` are all the agent's scheduled tasks.
+pub(crate) fn stands(arc: &ArcStore, tasks: &[ScheduledTask], key: &str) -> Stands {
+    let step = key
+        .rsplit_once('#')
+        .and_then(|(ask, n)| Some((ask, n.parse::<usize>().ok()?)));
+    let Some((ask, n)) = step else {
+        return Stands::Left(None);
+    };
+    let body = match arc.get_record(KIND_OBLIGATIONS, ask) {
+        Ok(Some(ask)) => ask.body,
+        _ => return Stands::Left(None),
+    };
+    let row = n.checked_sub(1).map(|i| &body["steps"][i]);
+    if body["status"] != ASKED || row.is_some_and(|row| !row["done"].is_null()) {
+        return Stands::Over;
     }
-    Ok(stopped)
-}
-
-/// The chat that asked was told that part `id` stopped, or there is none to tell.
-pub(crate) fn told_stopped(arc: &ArcStore, id: &str) -> ouro_arc::Result<()> {
-    let _publication = publication_lock()?;
-    arc.transaction(|tx| {
-        let Some(record) = tx.get_record(KIND, id)? else {
-            return Ok(());
-        };
-        let mut state: Carry = serde_json::from_value(record.body)?;
-        state.stop_told = true;
-        save(tx, id, Some(record.generation), &state)
-    })
+    let live = |task: &ScheduledTask| {
+        monitors::assigned_steps(task).any(|named| named == key)
+            && task.status != ouro_arc::TASK_PAUSED
+            && monitors::live_on_board(task, monitors::of(arc, &task.id).as_ref(), false)
+    };
+    if tasks.iter().any(live) {
+        return Stands::InHand;
+    }
+    let carry = arc.get_record(KIND, &stem(ask, n)).ok().flatten();
+    let carry = carry.and_then(|r| serde_json::from_value::<Carry>(r.body).ok());
+    match carry {
+        Some(carry) if carry.stop_reason.is_some() => Stands::Left(Some(carry.stop_ms)),
+        // Between two rounds: a scan makes the next one, or gives up, in one write.
+        Some(carry) if carry.task.is_some() => Stands::InHand,
+        _ => Stands::Left(None),
+    }
 }
 
 /// Keep only the delivery identity and its assignment. A failed bookkeeping write
@@ -1280,6 +1276,7 @@ fn carry(
         }
         if state.unchanged >= STOP_AFTER {
             state.stop_reason = Some(stop_detail(&ask.id));
+            state.stop_ms = now;
             save(tx, &stem, generation, &state)?;
             return Ok(1);
         }
@@ -1620,6 +1617,9 @@ pub(crate) fn ready(daemon: &Daemon, task: &ScheduledTask, now: u64) -> crate::R
             .stop_reason
             .clone()
             .unwrap_or_else(|| stop_detail(&state.ask));
+        if state.stop_reason.is_none() {
+            state.stop_ms = now;
+        }
         state.stop_reason = Some(detail.clone());
         state.task = None;
         arc.transaction(|tx| save(tx, id, Some(record.generation), &state))?;
