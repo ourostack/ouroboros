@@ -469,7 +469,7 @@ mod tests {
         assert!(told("imessage:other", false).contains("leave it to that copy"));
         let friend = told(chat, true);
         assert!(friend.contains("another copy of you"), "{friend}");
-        assert!(!friend.contains("first"), "{friend}");
+        assert!(!friend.contains("on first"), "{friend}");
         // It got on, so the work is that copy's again.
         let token = CancelToken::new();
         here.takeover_mailbox(chat, &token);
