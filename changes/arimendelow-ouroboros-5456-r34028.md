@@ -1,0 +1,3 @@
+- A step your agent leaves for one of its fully trusted turns now gets a turn of its own within a minute or so, once. That turn checks it and does it, declines it or hands it on. Before, every session saw the request and none had to take it, so it could wait for days.
+- A request left while the engine was off, or by an earlier version, gets its turn when the engine is back.
+- If that turn ends without settling the request, the agent's board says so and how long it has waited. A request that has to wait for someone or something now carries the reason, with `family_request`'s new `waiting` status.

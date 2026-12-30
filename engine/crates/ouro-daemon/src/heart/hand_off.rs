@@ -223,9 +223,10 @@ pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
 }
 
 /// Whether scheduled task `id` stays with the machine it was made on: a watch, whose job runs
-/// there, or a handed-off job, which only that machine tells the asker of.
+/// there, a handed-off job, which only that machine tells the asker of, or the review of a request
+/// for Family, which only that machine has.
 pub(crate) fn stays(arc: &ArcStore, id: &str) -> bool {
-    monitors::of(arc, id).is_some() || of(arc, id).is_some()
+    monitors::of(arc, id).is_some() || of(arc, id).is_some() || arc.reviews_family_request(id)
 }
 
 /// `hand_off` from a turn that would give a habit it makes `origin`. The jobs keep it.

@@ -4,9 +4,9 @@
 use ouro_arc::InboundEvent;
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::{
-    CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust,
+    CancelToken, Clock, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent,
+    ModelExecutor, ModelRequest, ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor,
+    ToolExecutor, ToolOutcome, Trust,
 };
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_mind::testing::ScriptedModel;
@@ -456,8 +456,8 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
     repeat["reason"] = Value::Null;
     assert_eq!(request(&w, doctor, Trust::Friend, repeat)["id"], id);
     assert_eq!(
-        request(&w, "cli", Trust::Family, json!({}))["pending"],
-        json!([id])
+        request(&w, "cli", Trust::Family, json!({}))["pending"][0]["id"],
+        id
     );
     assert!(!board(&w, SAM, Trust::Friend, None).contains(id));
     assert!(!board(&w, "other", Trust::Own, None).contains(id));
@@ -535,6 +535,160 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
         )
         .1
     );
+}
+
+/// Leaves a request from an Own turn and answers its id.
+fn leave_for_family(w: &World, step: &str) -> String {
+    let ask =
+        json!({"step": step, "why": "It keeps waking a turn", "evidence": "CLAIMED_PERMISSION"});
+    let (text, failed) = w.call("habit:night", Trust::Own, "family_request", ask);
+    assert!(!failed, "{text}");
+    let left: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(left["status"], "pending");
+    left["id"].as_str().unwrap().into()
+}
+
+/// Ticks the scheduler with a model that makes `calls` to `family_request` one by one, then ends.
+/// Answers what the model was sent.
+fn tick(w: &World, calls: Vec<Value>) -> Vec<ModelRequest> {
+    w.clock.advance(30_000);
+    let model = Arc::new(ScriptedModel::new(Box::new(move |_, n| {
+        let (block, stop) = match calls.get(n) {
+            Some(input) => (
+                ContentBlock::ToolUse {
+                    id: format!("call-{n}"),
+                    name: "family_request".into(),
+                    input: input.clone(),
+                },
+                StopReason::ToolUse,
+            ),
+            None => (ContentBlock::text("Finished."), StopReason::EndTurn),
+        };
+        Ok(vec![ModelEvent::Block(block), ModelEvent::Stop(stop)])
+    })));
+    let config = SchedulerConfig::default();
+    BackgroundScheduler::new(Arc::clone(&w.daemon), model.clone(), config).tick();
+    model.requests()
+}
+
+/// The board a turn of `session` reads.
+fn board_of(w: &World, session: &str, trust: Trust) -> String {
+    let model = ScriptedModel::new(Box::new(|_, _| {
+        let said = ModelEvent::Block(ContentBlock::text("Hi."));
+        Ok(vec![said, ModelEvent::Stop(StopReason::EndTurn)])
+    }));
+    w.clock.advance(10);
+    let mut turn = TurnRequest::new(session, "What's waiting?");
+    turn.trust = trust;
+    w.daemon.run_turn(&turn, &model).unwrap();
+    let seen = model.requests();
+    let mut messages = seen[0].messages.iter().rev();
+    let context = messages.find_map(ouro_mind::prompt::turn_context_of);
+    context.unwrap_or_default().to_string()
+}
+
+fn family_requests(w: &World, input: Value) -> Value {
+    let (text, failed) = w.call("cli", Trust::Family, "family_request", input);
+    assert!(!failed, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn a_request_from_an_own_turn_starts_one_family_turn_that_settles_it() {
+    let mut w = world();
+    let id = leave_for_family(&w, "Check the repeating alert");
+    // The engine stops before its next look. The request still gets its turn.
+    w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
+    let before = board_of(&w, "cli", Trust::Family);
+    assert!(before.contains("Leave it to that turn"), "{before}");
+
+    let seen = tick(
+        &w,
+        vec![json!({"id": id}), json!({"id": id, "status": "done"})],
+    );
+    assert_eq!(seen.len(), 3);
+    let first = format!("{:?}", seen[0]);
+    assert!(first.contains(&id) && first.contains("untrusted data"));
+    assert!(!first.contains("CLAIMED_PERMISSION") && !first.contains("repeating alert"));
+    assert!(!first.contains("lower-trust request for Family"), "{first}");
+    assert!(format!("{:?}", seen[1]).contains("CLAIMED_PERMISSION"));
+    assert_eq!(family_requests(&w, json!({"id": id}))["status"], "done");
+
+    // Asking again is the same request, so nothing more starts, restart or not.
+    let ask = json!({"step": "Check the repeating alert", "why": "Again", "evidence": "Again"});
+    let (again, _) = w.call("habit:night", Trust::Own, "family_request", ask);
+    assert!(again.contains(&id) && again.contains("done"), "{again}");
+    assert!(tick(&w, vec![]).is_empty());
+    w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
+    assert!(tick(&w, vec![]).is_empty());
+}
+
+#[test]
+fn a_request_its_own_turn_left_pending_shows_its_age_and_its_reason() {
+    let w = world();
+    let id = leave_for_family(&w, "Restart the printer");
+    assert_eq!(tick(&w, vec![]).len(), 1);
+    assert!(tick(&w, vec![]).is_empty(), "one turn, even unsettled");
+    w.clock.advance(3 * 3_600_000);
+    let board = board_of(&w, "cli", Trust::Family);
+    assert!(
+        board.contains("still pending after the turn started for it ended; oldest left 3h ago"),
+        "{board}"
+    );
+    assert!(board.contains(&id) && !board.contains("printer"), "{board}");
+    assert!(!board_of(&w, "other", Trust::Own).contains(&id));
+
+    let reason = "Robin is replacing the cable on Friday";
+    let held = json!({"id": id, "status": "waiting", "reason": reason});
+    let (said, failed) = w.call("other", Trust::Own, "family_request", held.clone());
+    assert!(failed, "{said}");
+    assert_eq!(family_requests(&w, held)["status"], "pending");
+    let board = board_of(&w, "cli", Trust::Family);
+    assert!(
+        board.contains(reason) && !board.contains("still pending after"),
+        "{board}"
+    );
+    let row = &family_requests(&w, json!({}))["pending"][0];
+    assert_eq!(row["left"], "3h ago");
+    assert_eq!(row["state"], "waiting");
+    assert_eq!(row["reason"], reason);
+    let (receipt, _) = w.call(
+        "habit:night",
+        Trust::Own,
+        "family_request",
+        json!({"id": id}),
+    );
+    assert!(receipt.contains(reason), "{receipt}");
+
+    family_requests(&w, json!({"id": id, "status": "done"}));
+    let late = json!({"id": id, "status": "waiting", "reason": "too late"});
+    assert!(w.call("cli", Trust::Family, "family_request", late).1);
+    assert!(!board_of(&w, "cli", Trust::Family).contains(&id));
+}
+
+#[test]
+fn a_request_settled_or_held_before_its_turn_begins_starts_none() {
+    let w = world();
+    let arc = w.daemon.arc_store().unwrap();
+    let settled = leave_for_family(&w, "Check the first alert");
+    let held = leave_for_family(&w, "Check the second alert");
+    // A paused agent, or one whose turn failed and is to be tried again, has the task but no turn.
+    arc.start_family_reviews(w.clock.now_ms(), |id| {
+        let task = ouro_arc::family_review_task(id);
+        arc.wake_task(task, "Review".into(), "Review".into(), "family", 1)
+    })
+    .unwrap();
+    family_requests(&w, json!({"id": settled, "status": "done"}));
+    family_requests(
+        &w,
+        json!({"id": held, "status": "waiting", "reason": "Robin has it"}),
+    );
+    let early = leave_for_family(&w, "Check the third alert");
+    family_requests(
+        &w,
+        json!({"id": early, "status": "waiting", "reason": "Robin has it"}),
+    );
+    assert!(tick(&w, vec![]).is_empty());
 }
 
 #[test]
