@@ -441,10 +441,12 @@ pub(crate) fn reach(
 
 /// `tool`, which changes files, saying which files need more trust than the rest.
 pub(crate) fn changes_files(tool: ToolDescriptor) -> ToolDescriptor {
-    tool.needing_for("a private file", Trust::Own).needing_for(
-        "a file outside the workspace or one that instructs you",
+    let owners = OWNERS.map(|name| format!("`{name}`")).join(", ");
+    tool.needing_for(
+        format!("a file outside the workspace or in your bundle's {owners}"),
         Trust::Family,
     )
+    .needing_for("any other private file", Trust::Own)
 }
 
 fn is_sent_here(place: &Place, ctx: &ToolContext, path: &Path) -> bool {

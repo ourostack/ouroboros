@@ -798,7 +798,37 @@ fn a_refusal_names_the_trust_that_would_let_the_call_through() {
         (
             "write_file",
             json!({"path": "arc/notes.md", "content": "x"}),
-            "`write_file` needs Friend trust or higher, and Own or Family trust for a private file, and Family trust for a file outside the workspace",
+            "`write_file` needs Friend trust or higher, and Family trust for a file outside the workspace or in your bundle's `.git`, `a2a`, `agent.json`, `arc`,",
+        ),
+        (
+            "append_file",
+            json!({"path": "desk/a.md", "content": "x"}),
+            "`vault`, and Own or Family trust for any other private file",
+        ),
+        (
+            "edit_file",
+            json!({"path": "desk/a.md", "old": "x", "new": "y"}),
+            "and Own or Family trust for any other private file",
+        ),
+        (
+            "apply_patch",
+            json!({"patch": "*** Begin Patch"}),
+            "and Own or Family trust for any other private file",
+        ),
+        (
+            "shell",
+            json!({"command": "ls", "cwd": "desk"}),
+            "and Family trust for reading a vault item or a `cwd` outside the workspace, and Own or Family trust for a private `cwd`",
+        ),
+        (
+            "fetch_url",
+            json!({"url": "http://10.0.0.1/"}),
+            "and Family trust for a private address",
+        ),
+        (
+            "run_habit_now",
+            json!({"id": "tidy"}),
+            "and Family trust for a habit that sets no lower `trust`, and Own or Family trust for one with `trust: friend`",
         ),
         (
             "set_time_zone",

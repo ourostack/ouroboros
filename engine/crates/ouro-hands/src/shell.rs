@@ -428,7 +428,11 @@ impl ToolExecutor for ShellTools {
                 }),
             )
             .with_effect(Effect::Consequential, false)
-            .needing_for("reading a vault item", Trust::Family)
+            .needing_for(
+                "reading a vault item or a `cwd` outside the workspace",
+                Trust::Family,
+            )
+            .needing_for("a private `cwd`", Trust::Own)
             .with_repeatable(),
             ToolDescriptor::new(
                 "job_status",

@@ -1373,7 +1373,8 @@ impl ToolExecutor for ScheduleTools {
                 }),
             )
             .with_effect(Effect::Write, false)
-            .needing_for("a habit that runs with it, as most do", Trust::Family),
+            .needing_for("a habit that sets no lower `trust`", Trust::Family)
+            .needing_for("one with `trust: friend`", Trust::Own),
         ]
     }
 
