@@ -115,7 +115,7 @@ When a peer passes on somebody's request, its message says whose it is. The enve
 
 The turn then runs at that trust when it is lower than the peer's own, and never higher. When that trust is below Family, the turn sees nothing the peer passed on for anyone else. The peer's own turns do see it, since the peer said it, but never where the person asked.
 
-A reminder, a handed-off job, a sub-agent, or a background command and the watch on it that such a turn makes belongs to that person too. It runs at that trust, what it sends the peer carries the same `askedBy`, and its news goes only to them. Below Family, only turns for the same person list, read, change or cancel it, and each person's commands have a temporary folder of their own. A command or watch saved before the agent kept whose it was still belongs to the whole chat.
+A reminder, a handed-off job, a sub-agent, or a background command and the watch on it that such a turn makes belongs to that person too. It runs at that trust, what it sends the peer carries the same `askedBy`, and its news goes only to them. Below Family, only turns for the same person list, read, change or cancel it, and each person's commands have a temporary folder of their own. When such a job waits for a yes, its question carries that `askedBy` too, and a turn for anyone else below Family is told that no such request is open. A command or watch saved before the agent kept whose it was still belongs to the whole chat.
 
 A file the peer sends on with somebody's request opens, below Family, only in turns for that person and in the peer's own, for commands and file tools alike. It stays theirs when the peer comes to trust them more or less. A file that came without `askedBy` stays open to everyone in that chat.
 

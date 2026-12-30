@@ -7,7 +7,8 @@ use ouro_arc::{ArcStore, ScheduledTask, SideEffectStatus};
 use ouro_core::policy::{ApprovalAnswer, ApprovalCheckpoint, ApprovalDisposition, ApprovalError};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::{TurnError, is_execution_owner_live_default};
-use ouro_sense_host::host::{Host, ask_send_key};
+use ouro_sense_host::host::{Address, Ask, Host, ask_send_key};
+use ouro_sense_sdk::AskedBy;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
@@ -107,12 +108,25 @@ pub(super) fn chat_of(arc: &ArcStore, task: &ScheduledTask) -> Option<(String, S
         .then(|| (sense.to_string(), chat.to_string()))
 }
 
-/// The title of the job `cp` belongs to, and the chat its question goes to.
-fn question_chat(arc: &ArcStore, cp: &ApprovalCheckpoint) -> Option<(String, String, String)> {
+/// The job `cp` belongs to, and the sense and chat its question goes to.
+fn question_chat(
+    arc: &ArcStore,
+    cp: &ApprovalCheckpoint,
+) -> Option<(ScheduledTask, String, String)> {
     let id = cp.session_id.strip_prefix(JOB)?;
     let task = arc.get_scheduled_task(id).ok()??.body;
     let (sense, chat) = chat_of(arc, &task)?;
-    Some((task.title, sense, chat))
+    Some((task, sense, chat))
+}
+
+/// Where a message about `ask` goes: its chat, for whomever its job is.
+fn address_of(ask: &Ask) -> Address<'_> {
+    Address {
+        sense_id: &ask.sense,
+        conversation_id: &ask.conversation,
+        in_reply_to: None,
+        asked_by: ask.asked_by.as_ref(),
+    }
 }
 
 impl Asks {
@@ -295,12 +309,20 @@ fn step(
         return settled(arc, &cp.id);
     }
     if pending && answer.is_none() {
-        let (title, sense, chat) = question_chat(arc, cp).ok_or("its job is gone")?;
-        let ask = host.put_question(cp, &title, &sense, &chat)?;
+        let (job, sense, chat) = question_chat(arc, cp).ok_or("its job is gone")?;
+        let passed_on = job.made_for.as_ref().filter(|by| by.agent.is_some());
+        let asked_by = passed_on.and_then(|by| AskedBy::read(&by.asked));
+        let ask = host.put_question(cp, &job.title, &sense, &chat, asked_by)?;
         if cp.expires_at_ms > daemon.clock().now_ms() {
             daemon
                 .outbound_recorder("a job of yours that waits for a yes")
-                .send(&host, &sense, &chat, &ask.text, &ask_send_key(&cp.id), None)?;
+                .send_to(
+                    &host,
+                    &address_of(&ask),
+                    &ask.text,
+                    &ask_send_key(&cp.id),
+                    None,
+                )?;
             return Ok(());
         }
     }
@@ -416,7 +438,7 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
         let key = format!("ask_stopped:{checkpoint_id}");
         let told = daemon
             .outbound_recorder("a job of yours that stopped")
-            .send(host, &ask.sense, &ask.conversation, &text, &key, None);
+            .send_to(host, &address_of(&ask), &text, &key, None);
         // One that was attempted is never sent again, so waiting for it would never end.
         if let Err(why) = told
             && !arc.get_side_effect(&key).is_ok_and(|sent| sent.is_some())

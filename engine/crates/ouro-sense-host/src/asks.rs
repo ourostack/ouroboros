@@ -10,7 +10,7 @@ use crate::runner::ApprovalPrompt;
 use ouro_arc::SideEffectStatus;
 use ouro_core::exec::Trust;
 use ouro_core::policy::ApprovalCheckpoint;
-use ouro_sense_sdk::{ContentBlock, InboundParams};
+use ouro_sense_sdk::{AskedBy, ContentBlock, InboundParams};
 use serde::{Deserialize, Serialize};
 
 /// Questions are numbered from 101, so `1` and `2` stay a chat card's own Approve and Deny.
@@ -45,6 +45,9 @@ pub struct Ask {
     pub summary: String,
     /// The whole message, kept so that a retry sends the same words.
     pub text: String,
+    /// Whom the job is for, when another agent passed on their ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<AskedBy>,
 }
 
 /// What a person answered.
@@ -112,14 +115,15 @@ fn words_of(text: &str) -> Option<Words> {
 }
 
 impl Host {
-    /// The question `checkpoint` puts to `conversation`: `title` names the job. Asking again
-    /// gives the same one.
+    /// The question `checkpoint` puts to `conversation`: `title` names the job, and `asked_by`
+    /// whom another agent asked for it for. Asking again gives the same one.
     pub fn put_question(
         &self,
         checkpoint: &ApprovalCheckpoint,
         title: &str,
         sense: &str,
         conversation: &str,
+        asked_by: Option<AskedBy>,
     ) -> Result<Ask, String> {
         if let Some(ask) = self.asked(&checkpoint.id)? {
             return Ok(ask);
@@ -155,6 +159,7 @@ impl Host {
             asker_trust: checkpoint.asker_trust,
             summary: prompt.summary,
             text,
+            asked_by,
         };
         let body = serde_json::to_value(&ask).map_err(|e| e.to_string())?;
         store
@@ -182,14 +187,18 @@ impl Host {
             .transpose()
     }
 
-    /// The questions open in `p`'s chat, each with the id of the message that asked it, or `None`
-    /// when nothing confirmed that message.
+    /// The questions open in `p`'s chat for whoever sent `p`, each with the id of the message that
+    /// asked it, or `None` when nothing confirmed that message.
     fn open_asks(
         &self,
         sense: &str,
         p: &InboundParams,
     ) -> Result<Vec<(Ask, Option<String>)>, String> {
         let store = &self.inner.store;
+        // Someone another agent asks for sees the questions of their own jobs, and Family all.
+        let only = identity::asked_by(p)
+            .filter(|asked| identity::trust_of(asked) < Trust::Family)
+            .map(|asked| identity::asker_key(&asked));
         let waiting = store.list_approvals(Some(self.now()));
         let mut open = Vec::new();
         for cp in waiting.map_err(|e| e.to_string())? {
@@ -198,7 +207,8 @@ impl Host {
             };
             let here = ask.conversation == p.conversation_id
                 && (ask.sense == sense || ask.sense == p.transport);
-            if !here || !cp.stage.is_pending() || self.ask_answer(&cp.id)?.is_some() {
+            let theirs = only.is_none() || ask.asked_by.as_ref().map(identity::asker_key) == only;
+            if !here || !theirs || !cp.stage.is_pending() || self.ask_answer(&cp.id)?.is_some() {
                 continue;
             }
             let sent = store.get_side_effect_and_payload(&ask_send_key(&cp.id));

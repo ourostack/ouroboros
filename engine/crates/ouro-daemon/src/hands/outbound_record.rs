@@ -38,7 +38,7 @@ use crate::{
 use ouro_arc::{ArcStore, Moment, OutboundHistoryCommit};
 use ouro_core::{CancelToken, Clock, ContentBlock, Message, OsRng, Role, Trust, deed, random_hex};
 use ouro_mind::prompt::neutralize_turn_context_tags;
-use ouro_sense_host::host::{Host, RAN_MARK};
+use ouro_sense_host::host::{Address, Host, RAN_MARK};
 use ouro_sense_host::identity::asker_key;
 use ouro_sense_host::media::OutboundMedia;
 use ouro_sense_host::relay;
@@ -299,15 +299,26 @@ impl OutboundRecorder {
         idempotency_key: &str,
         current_session: Option<&str>,
     ) -> Result<ProactiveSend, String> {
+        let to = Address {
+            sense_id: sense,
+            conversation_id,
+            in_reply_to: None,
+            asked_by: None,
+        };
+        self.send_to(host, &to, text, idempotency_key, current_session)
+    }
+
+    /// [`Self::send`] to `to`, saying whose ask it is about.
+    pub fn send_to(
+        &self,
+        host: &Host,
+        to: &Address<'_>,
+        text: &str,
+        idempotency_key: &str,
+        current_session: Option<&str>,
+    ) -> Result<ProactiveSend, String> {
         self.send_through(host, idempotency_key, current_session, |host| {
-            let (message_id, replayed) = host.send_proactive_with_receipt(
-                sense,
-                conversation_id,
-                None,
-                text,
-                &[],
-                idempotency_key,
-            )?;
+            let (message_id, replayed) = host.send_proactive_to(to, text, &[], idempotency_key)?;
             Ok(Sent {
                 message_id,
                 replayed,
