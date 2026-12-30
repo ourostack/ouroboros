@@ -1,0 +1,1 @@
+An approval that nobody can take further is now closed: one that expired without an answer, and one whose answer kept failing until the agent gave up. Before, it stayed open for good, and the agent forgot every later message sent into that chat from somewhere else. The approved step never runs twice.

@@ -72,6 +72,8 @@ pub struct SessionHistoryTail {
     pub count: usize,
     pub last: Option<ouro_core::Message>,
     pub ids: Vec<String>,
+    /// The turn a trim cut into, whose steps the history starts with, sends aside.
+    pub cut_from: Option<String>,
 }
 
 /// Outcome of an ownership-fenced, expected-generation CAS session history commit.
@@ -747,7 +749,8 @@ impl ArcStore {
                 "SELECT json_type(body), json_array_length(body), body -> '$[#-1]',
                         (SELECT json_group_array(m.value ->> '$.id')
                                 FILTER (WHERE m.value ->> '$.id' IS NOT NULL)
-                         FROM json_each(body) m HAVING count(m.value ->> '$.removed') = 0)
+                         FROM json_each(body) m HAVING count(m.value ->> '$.removed') = 0),
+                        (SELECT max(m.value ->> '$.cut_from') FROM json_each(body) m)
                  FROM runtime_blobs WHERE key = ?1 AND authoritative = 1 AND generation > 0",
             )?;
             let mut rows = stmt.query([&key])?;
@@ -775,6 +778,7 @@ impl ArcStore {
                 count: row.get(1)?,
                 last: message,
                 ids: serde_json::from_str(&ids).map_err(|e| corrupt(e.to_string()))?,
+                cut_from: row.get(4)?,
             }))
         })
     }
@@ -1137,6 +1141,7 @@ impl ArcStore {
                         // A restarted sense host has a new mailbox. Keep just the IDs
                         // and their disposition here, before its recovery can run.
                         Self::record_refused_notes(tx, notes, now)?;
+                        crate::journals::hide_refused_approval(tx, id, code, to_i64(now, "now_ms")?)?;
                     }
                     tx.conn().execute(
                         "INSERT INTO side_effect_payloads (idempotency_key, payload) VALUES (?1, ?2)",
