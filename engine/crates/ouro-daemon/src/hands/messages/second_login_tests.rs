@@ -340,9 +340,42 @@ fn a_door_only_counts_when_its_own_login_made_it() {
     assert_eq!(found(), 1);
     let as_other = door.with_file_name(format!("ouro-messages-{}-for-{}", homes.me + 1, homes.me));
     std::fs::rename(&door, &as_other).unwrap();
-    assert_eq!(found(), 0, "it says it is another login's");
+    // The agent said yes to that other login too, which has a name.
+    let kept = std::fs::read_to_string(&reads).unwrap();
+    std::fs::write(&reads, format!("{kept}{} pat\n", homes.me + 1)).unwrap();
+    let (yes, others) = door::sorted(&agent, |_| Some("pat".into()));
+    assert!(
+        yes.is_empty() && others.is_empty(),
+        "it says it is another login's"
+    );
     std::os::unix::fs::symlink(&as_other, &door).unwrap();
     assert_eq!(found(), 0, "it only points at a folder");
+}
+
+#[test]
+fn a_door_taken_over_while_another_place_was_asked_is_not_read() {
+    let homes = Homes::new();
+    let asked = homes.imsg("pat", chats("Ski trip"));
+    homes.open_door(homes.me);
+    let tools = homes.tools();
+    let readers = tools.readers();
+    std::fs::set_permissions(homes.door(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let (call, ctx) = asking(json!({"chat": "ski trip"}));
+    let why = tools.read_places(readers, &call, &ctx, &CancelToken::new());
+    assert!(why.unwrap_err().contains("no longer lets this one read"));
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_agents_own_messages_say_where_another_logins_are() {
+    let homes = Homes::new();
+    homes.imsg("agent", chats("Ski trip"));
+    let said = homes.read(json!({"chat": "ski trip"})).unwrap();
+    assert!(said.contains("Nothing older on this Mac."), "{said}");
+    homes.open_door(homes.me);
+    let said = homes.read(json!({"chat": "ski trip"})).unwrap();
+    assert!(!said.contains("Nothing older on this Mac."), "{said}");
+    assert!(said.contains(" on this Mac\"."), "{said}");
 }
 
 #[test]
@@ -434,6 +467,12 @@ fn letting_a_login_in_adds_a_door_beside_the_private_socket_and_leaving_it_out_r
     assert!(said.contains("no longer can"), "{said}");
     assert!(!made.exists());
     assert_eq!(*loaded.lock().unwrap(), [LABEL]);
+
+    // A name that is no login's changes nothing, and says who can still read.
+    let_in(&run, &pat, Some(&login), &program).unwrap();
+    let why = install(&run, &pat, || None, 0, Some("a gent"), &program).unwrap_err();
+    assert!(why.contains("may still read"), "{why}");
+    assert!(made.exists());
 
     // When launchd holds on to it, the way in is gone all the same, and it says it isn't over.
     let_in(&run, &pat, Some(&login), &program).unwrap();

@@ -204,6 +204,13 @@ pub(super) struct Door {
     pub(super) socket: PathBuf,
 }
 
+/// Whether the login `uid` made `folder` and nobody else can write in it.
+pub(super) fn is_theirs(folder: &Path, uid: u32) -> bool {
+    folder
+        .symlink_metadata()
+        .is_ok_and(|is| is.is_dir() && is.uid() == uid && is.mode() & 0o022 == 0)
+}
+
 /// The doors other logins on this Mac made for the login whose home folder is `home`. Nothing in
 /// them is opened. A folder counts only when the login in its name owns it and nobody else can
 /// write in it, so nobody passes for someone else.
@@ -219,12 +226,11 @@ fn doors(home: &Path) -> Vec<Door> {
         .filter_map(|entry| {
             let (uid, made_for) = whose(entry.file_name().to_str()?)?;
             let folder = entry.path();
-            let is = folder.symlink_metadata().ok()?;
-            let theirs = is.is_dir() && is.uid() == uid && is.mode() & 0o022 == 0;
             let socket = folder.join(SOCKET);
             let leads_away =
                 (socket.symlink_metadata()).is_ok_and(|socket| !socket.file_type().is_socket());
-            (theirs && made_for == me.uid() && !leads_away).then_some(Door { uid, socket })
+            (is_theirs(&folder, uid) && made_for == me.uid() && !leads_away)
+                .then_some(Door { uid, socket })
         })
         .collect();
     found.sort_by_key(|door| door.uid);

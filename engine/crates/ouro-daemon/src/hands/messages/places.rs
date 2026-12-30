@@ -20,6 +20,8 @@ pub(super) struct Reader {
     pub(super) socket: PathBuf,
     /// Whose Messages they are, when they are another login's.
     pub(super) login: Option<String>,
+    /// That login's number, which has to own the folder its socket is in.
+    pub(super) uid: Option<u32>,
     /// The login this agent runs as, which the other one has to name.
     me: String,
     /// How long one answer may take.
@@ -32,6 +34,7 @@ impl Reader {
         Self {
             socket: socket(home),
             login: None,
+            uid: None,
             me: String::new(),
             wait: READ_TIMEOUT,
         }
@@ -104,6 +107,7 @@ fn let_in_by(home: &Path) -> Vec<Reader> {
         .map(|(login, door)| Reader {
             socket: door.socket,
             login: Some(login),
+            uid: Some(door.uid),
             me: me.clone(),
             wait: READ_TIMEOUT,
         })
@@ -218,6 +222,8 @@ pub(super) struct Page {
 
 /// What another login's copy ran out before giving, which another place may have.
 pub(super) struct Short {
+    /// What the chat is called, if anything.
+    pub(super) title: Option<String>,
     /// Who is in the chat; `None` for a list of chats.
     pub(super) people: Option<Vec<String>>,
     pub(super) before: Option<String>,
@@ -244,6 +250,22 @@ impl MessagesTools {
         match &reader.login {
             Some(login) => format!("{login} on {}", self.mac()),
             None => self.mac(),
+        }
+    }
+
+    /// Said when this login's own reader has given a chat from its start. Another login's chat with
+    /// the same people is a different one, so it is only named.
+    pub(super) fn nothing_older(&self) -> String {
+        let others = let_in_by(&self.home);
+        let others: Vec<_> = (others.iter())
+            .map(|reader| format!("\"{}\"", self.place(reader)))
+            .collect();
+        match others.is_empty() {
+            true => "Nothing older on this Mac.".into(),
+            false => format!(
+                "Nothing older in this login's Messages. To read another login's here, `from` can be {}.",
+                others.join(" or ")
+            ),
         }
     }
 
@@ -389,15 +411,15 @@ impl MessagesTools {
     ) -> String {
         let mut input = json!({"limit": short.left});
         if let Some(people) = &short.people {
-            input["chat"] = json!(people.join(", "));
+            input["chat"] = json!(short.title.clone().unwrap_or_else(|| people.join(", ")));
         }
         if let Some(before) = &short.before {
             input["before"] = json!(before);
         }
         let mut why = rest.why;
         let usable = |said: &str| match &short.people {
-            Some(people) if !is_with(said, people) => {
-                Err("it isn't sure its chat has the same people")
+            Some(people) if !is_chat(said, short.title.as_deref(), people) => {
+                Err("it isn't sure its chat is the same one")
             }
             Some(_) if said.contains("\nNo messages here.") => Err("it has no older ones"),
             _ => Ok(()),
@@ -465,20 +487,22 @@ fn is_number(chat: &Value) -> bool {
     written.parse::<u64>().is_ok() && phone(&written).is_none()
 }
 
-/// Whether the chat `said` tells of has exactly `people`, by their numbers and emails. Anything it
-/// can't make out is a no.
-fn is_with(said: &str, people: &[String]) -> bool {
+/// Whether the chat `said` tells of is called `title` and has exactly `people`, by their numbers and
+/// emails. Anything it can't make out is a no.
+fn is_chat(said: &str, title: Option<&str>, people: &[String]) -> bool {
     let chat = said.lines().find_map(|line| {
         let (number, chat) = line.strip_prefix("chat ")?.split_once(": ")?;
         number.parse::<u64>().ok()?;
         Some(chat.rsplit_once(", last message ")?.0)
     });
-    let Some(mut chat) = chat else { return false };
-    if chat.starts_with('"') {
-        let Some((_, after)) = chat.rsplit_once("\" with ") else {
-            return false;
-        };
-        chat = after;
+    let Some(chat) = chat else { return false };
+    let (called, chat) = match chat.strip_prefix('"').map(|c| c.rsplit_once("\" with ")) {
+        None => (None, chat),
+        Some(Some((called, chat))) => (Some(called), chat),
+        Some(None) => return false,
+    };
+    if called != title {
+        return false;
     }
     let mut left: Vec<&String> = people.iter().collect();
     // A name can have a comma of its own, as in `Rivera, Pat (+15550142)`.

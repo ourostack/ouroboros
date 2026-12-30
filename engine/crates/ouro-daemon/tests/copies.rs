@@ -237,7 +237,8 @@ impl World {
 
     /// The home folder of the person whose Messages `machine` may have.
     fn home(&self, machine: &str) -> PathBuf {
-        self.dir.path().join(format!("{machine}-h/agent"))
+        // Short, as macOS takes a socket's path only up to 103 bytes.
+        self.dir.path().join(&machine[..1]).join("agent")
     }
 
     fn bundle(&self, machine: &str) {
@@ -6287,6 +6288,12 @@ mod only_one_has {
             one.starts_with("This may not be all") && one.contains("mini: it isn't sure"),
             "{one}"
         );
+        assert!(!one.contains("older words"), "{one}");
+
+        // Nor is one with the same people that is called something else.
+        far.lock().unwrap()["chats"] = json!([chat(7, "Ski trip 2019", "2026-12-20T09:00:00Z")]);
+        let one = read(json!({"chat": "ski trip"})).unwrap();
+        assert!(one.contains("mini: it isn't sure"), "{one}");
         assert!(!one.contains("older words"), "{one}");
 
         // The near one doesn't have the chat, so the other Mac is read. Its numbers need its name.

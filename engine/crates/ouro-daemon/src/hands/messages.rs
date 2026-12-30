@@ -159,6 +159,14 @@ fn read_answer(
 #[cfg(unix)]
 fn ask(reader: &Reader, kvm: Kvm, method: &str, params: Value) -> Result<Value, String> {
     use std::io::{ErrorKind, Write};
+    // A place before this one can take minutes, in which another login could put its own here.
+    if let (Some(login), Some(uid)) = (&reader.login, reader.uid)
+        && !(reader.socket.parent()).is_some_and(|folder| door::is_theirs(folder, uid))
+    {
+        return Err(format!(
+            "`{login}`'s login no longer lets this one read its Messages"
+        ));
+    }
     let mut stream =
         std::os::unix::net::UnixStream::connect(&reader.socket).map_err(|e| reader.closed(&e))?;
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
@@ -688,6 +696,7 @@ impl MessagesTools {
                     shown.join("\n")
                 ),
                 short: (reader.login.is_some() && left > 0).then_some(Short {
+                    title: None,
                     people: None,
                     before: None,
                     left,
@@ -751,7 +760,7 @@ impl MessagesTools {
             Some(oldest) if reader.login.is_some() => {
                 format!("This copy goes back only to {oldest}. {SINCE_SIGN_IN}")
             }
-            Some(_) => "Nothing older on this Mac.".into(),
+            Some(_) => self.nothing_older(),
             None if reader.login.is_some() => format!("No messages here. {SINCE_SIGN_IN}"),
             None if wants.is_some() => "No such files here.".into(),
             None => "No messages here.".into(),
@@ -797,6 +806,7 @@ impl MessagesTools {
         Ok(Page {
             said: format!("{head}\n{lines}"),
             short: short.then(|| Short {
+                title: text(chat, "display_name").map(|title| lines_joined(title, " ")),
                 people: Some(handles(chat)),
                 before: oldest.or(text(input, "before")).map(String::from),
                 left,
@@ -940,7 +950,14 @@ pub fn install(
     program: &Path,
 ) -> Result<String, String> {
     let named = named.map(|login| door::Named::find(run, home, login));
-    let named = named.transpose()?;
+    let named = named
+        .transpose()
+        .map_err(|why| match door::is_open_to_another(home, None) {
+            Ok(false) => why,
+            _ => format!(
+                "{why}. Nothing changed: the login that was let in before may still read these Messages. `ouro-v2 connect-messages` alone ends that."
+            ),
+        })?;
     let shut = shut_out(run, home, named.as_ref())?;
     let rest = || -> Result<_, String> {
         fetch(run, &folder(home), RELEASE_SHA256)?;
