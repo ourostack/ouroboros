@@ -137,6 +137,51 @@ fn what_another_computer_has_or_nobody_saved_is_left_alone() {
     here.untouched();
 }
 
+/// Both looked, neither had it, and the other was first to say so.
+#[test]
+fn a_channel_another_computer_takes_at_the_same_moment_stays_there() {
+    let old = Mac::new();
+    old.connect(TOKEN);
+    let kept = [old.record(&TELEGRAM_BOT)];
+    let mut new = Mac::new().alone();
+    let bundle = new.bundle();
+    let remote = bundle.with_extension("remote");
+    let git = |args: &[&str]| {
+        let done = std::process::Command::new("git").args(args).status();
+        assert!(done.unwrap().success(), "{args:?}");
+    };
+    let (at, to) = (bundle.to_str().unwrap(), remote.to_str().unwrap());
+    git(&["init", "-q", "--bare", to]);
+    git(&["init", "-q", at]);
+    git(&["-C", at, "remote", "add", "origin", to]);
+    std::fs::write(bundle.join(".gitignore"), "state/\n").unwrap();
+    let place = |machine: &str| Place {
+        bundle: bundle.clone(),
+        remote: "origin".into(),
+        machine: machine.into(),
+        name: machine.into(),
+        host: machine.into(),
+        vault: None,
+    };
+    let theirs = copies::claim(&place("other"), "telegram", 1_800_000_000_000).unwrap();
+    let Claim::Ours(theirs) = theirs else {
+        panic!("{theirs:?}")
+    };
+    new.place = Some(place("new"));
+    new.says.replace(vec![json!({})]);
+    let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
+    assert_eq!(states, ["telegram elsewhere"], "{said}");
+    assert!(said.contains("stays on another computer"), "{said}");
+    assert!(new.restarts.borrow().is_empty());
+
+    copies::give_back(&place("other"), &theirs).unwrap();
+    new.needs_a_restart(2);
+    let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
+    assert_eq!(states, ["telegram here"], "{said}");
+    let again = copies::claim(&place("other"), "telegram", 1_800_000_000_000).unwrap();
+    assert!(matches!(again, Claim::Theirs(_)), "{again:?}");
+}
+
 #[test]
 fn a_busy_agent_is_restarted_once_and_says_so() {
     let old = Mac::new();

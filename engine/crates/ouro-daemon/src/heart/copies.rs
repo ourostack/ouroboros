@@ -40,7 +40,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_host::host::{Copies as OtherCopies, Host, Say};
+use ouro_sense_host::host::{Copies as OtherCopies, Host, Refusal, Say};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -55,6 +55,8 @@ mod calls;
 pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) mod cancels;
+mod channels;
+pub use channels::{Claim, Claimed, claim, give_back};
 pub(crate) mod loss;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
@@ -515,6 +517,7 @@ struct State {
     asked: HashMap<String, (u64, u64, u64)>,
     /// The texts timed here lately.
     shown: Vec<texts::ShownText>,
+    channels: channels::Channels,
 }
 
 /// Where the notes go.
@@ -586,6 +589,49 @@ impl Place {
     /// The notes' own repository: the bundle's would fill with old notes.
     fn repo(&self) -> PathBuf {
         self.bundle.join("state/copies.git")
+    }
+
+    fn git(
+        &self,
+        limit: Duration,
+        repo: &Path,
+        args: &[&str],
+        stdin: Option<&str>,
+        stop: &AtomicBool,
+    ) -> Result<String, String> {
+        let mut c = git_in(repo);
+        // The bundle's own settings say how to reach and sign in to its remote.
+        let config = self.bundle.join(".git/config");
+        c.arg("-c")
+            .arg(format!("include.path={}", config.display()));
+        if args.contains(&"commit-tree") {
+            let bundle = &self.bundle;
+            let in_bundle = |args: &[&str]| {
+                let mut c = git_in(bundle);
+                c.args(args);
+                run_until(c, None, GIT_LIMIT, stop)
+            };
+            let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
+            let taken = format!("--remotes={}", self.remote);
+            let email = address(in_bundle, &agent, &taken);
+            c.args(["-c", "user.name=ouro", "-c", &format!("user.email={email}")]);
+        }
+        c.args(["-c", "core.bare=true", "--git-dir=."]);
+        c.args(args);
+        run_until(c, stdin, limit, stop).map(|s| s.trim().to_string())
+    }
+
+    /// Makes the notes' repository.
+    fn open(&self) -> Result<(), String> {
+        // The key must never reach git.
+        ouro_arc::assert_state_ignored(&self.bundle).map_err(|e| e.to_string())?;
+        let repo = self.repo();
+        if !repo.join("HEAD").exists() {
+            std::fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
+            let never = AtomicBool::new(false);
+            self.git(GIT_LIMIT, &repo, &["init", "-q", "--bare"], None, &never)?;
+        }
+        Ok(())
     }
 }
 
@@ -807,8 +853,10 @@ impl Copies {
         here: Box<dyn Fn() -> Here + Send + Sync>,
         log: Arc<dyn TelemetrySink>,
     ) -> Self {
+        let now = clock.now_ms();
         let state = State {
-            settle_until: clock.now_ms() + SETTLE,
+            settle_until: now + SETTLE,
+            channels: channels::Channels::at_start(&place, now),
             ..State::default()
         };
         Self {
@@ -847,39 +895,13 @@ impl Copies {
         stdin: Option<&str>,
         stop: &AtomicBool,
     ) -> Result<String, String> {
-        let mut c = git_in(repo);
-        // The bundle's own settings say how to reach and sign in to its remote.
-        let config = self.place.bundle.join(".git/config");
-        c.arg("-c")
-            .arg(format!("include.path={}", config.display()));
-        if args.contains(&"commit-tree") {
-            let bundle = &self.place.bundle;
-            let in_bundle = |args: &[&str]| {
-                let mut c = git_in(bundle);
-                c.args(args);
-                run_until(c, None, GIT_LIMIT, stop)
-            };
-            let agent = bundle.file_stem().unwrap_or_default().to_string_lossy();
-            let taken = format!("--remotes={}", self.place.remote);
-            let email = address(in_bundle, &agent, &taken);
-            c.args(["-c", "user.name=ouro", "-c", &format!("user.email={email}")]);
-        }
-        c.args(["-c", "core.bare=true", "--git-dir=."]);
-        c.args(args);
-        run_until(c, stdin, limit, stop).map(|s| s.trim().to_string())
+        self.place.git(limit, repo, args, stdin, stop)
     }
 
     /// Makes the notes' repository.
     fn open(&self) -> Result<(), String> {
-        // The key must never reach git.
-        ouro_arc::assert_state_ignored(&self.place.bundle).map_err(|e| e.to_string())?;
         let _git = lock(&self.git);
-        let repo = self.place.repo();
-        if !repo.join("HEAD").exists() {
-            std::fs::create_dir_all(&repo).map_err(|e| e.to_string())?;
-            self.git(&["init", "-q", "--bare"], None)?;
-        }
-        Ok(())
+        self.place.open()
     }
 
     /// Has the key the copies share in place: the vault's, or one made here for an agent without
@@ -1197,6 +1219,7 @@ impl Copies {
         let _git = lock(&self.git);
         let from = self.clock.now_ms();
         let refs = format!("+{REFS}*:{REFS}*");
+        let channels = format!("+{0}*:{0}*", channels::CHANNELS);
         let fetched = self.git(
             &[
                 "fetch",
@@ -1207,9 +1230,13 @@ impl Copies {
                 "--no-filter",
                 &self.place.remote,
                 &refs,
+                &channels,
             ],
             None,
         );
+        if fetched.is_ok() {
+            self.learn_owners(from);
+        }
         // Offline, what was last read still says who is around.
         let read = read_notes(&self.place);
         let fetched = fetched.and_then(|_| match read {
@@ -1859,11 +1886,13 @@ impl Copies {
             self.stop.store(false, Ordering::SeqCst);
             let _ = self.publish(true);
         }
+        self.up(reached);
     }
 
     /// One round. This copy speaks before it listens, so of two copies that start together at
     /// least one hears the other.
     pub fn beat(&self) {
+        self.up(false);
         let first = lock(&self.state).noted_ms == 0;
         if first {
             if !self.first_read() {
@@ -1872,6 +1901,8 @@ impl Copies {
         } else {
             let _ = self.have_key();
         }
+        // The vault can take most of what counts as being away.
+        self.up(false);
         let here = (self.here)();
         let connected = here.senses;
         let (noted, news) = {
@@ -1895,6 +1926,7 @@ impl Copies {
             // Company, new or back: it must hear what happened before it starts to act.
             let _ = self.publish(false);
         }
+        self.up(false);
     }
 
     /// Whether this machine was here before shows only until its first note.
@@ -2024,6 +2056,10 @@ impl Drop for Beating {
 }
 
 impl OtherCopies for Copies {
+    fn refuses(&self, sense: &str) -> Option<Refusal> {
+        self.refusal(sense)
+    }
+
     fn alone(&self) -> bool {
         lock(&self.state).alone(self.clock.now_ms())
     }

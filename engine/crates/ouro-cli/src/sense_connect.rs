@@ -15,7 +15,7 @@ use ouro_core::{OsRng, random_hex};
 use ouro_daemon::Daemon;
 use ouro_daemon::control_api::read_descriptor;
 use ouro_daemon::credentials::{KeychainBackend, OsKeychain};
-use ouro_daemon::heart::copies;
+use ouro_daemon::heart::copies::{self, Claim, Claimed, Place};
 use ouro_daemon::heart::launchd::{self, Runner, Service};
 use ouro_daemon::nerves::sense_checks::copy_with;
 use ouro_daemon::sense_bridge::ensure_sense_token;
@@ -254,6 +254,15 @@ fn on_this<T>(
             false => restart_cli::start_again(bundle, ready.busy),
         },
         copies: &|| copies::report(bundle, daemon.clock().now_ms()),
+        claim: &|sense| {
+            let place = Place::of(bundle);
+            let claim = |place| copies::claim(&place, sense, daemon.clock().now_ms());
+            place.map(claim).transpose()
+        },
+        give_back: &|claimed| {
+            Place::of(bundle).map_or(Ok(()), |place| copies::give_back(&place, claimed))
+        },
+        theirs: RefCell::default(),
         senses: &|| {
             let (_, client) = live_client_for(bundle).ok_or("the daemon does not answer")?;
             client.senses()
@@ -296,6 +305,12 @@ struct Connect<'a> {
     restart: &'a dyn Fn(&Ready) -> Result<(), String>,
     /// What the agent's copies on other machines last said, as [`copies::report`] gives it.
     copies: &'a dyn Fn() -> Value,
+    /// Makes this computer the one that has a sense's channel ([`copies::claim`]); `None` without
+    /// other computers to ask.
+    claim: &'a dyn Fn(&str) -> Result<Option<Claim>, String>,
+    give_back: &'a dyn Fn(&Claimed) -> Result<(), String>,
+    /// The computer that took the channel just before this one tried to.
+    theirs: RefCell<Option<String>>,
     senses: &'a dyn Fn() -> Result<Value, String>,
     pause: Duration,
     /// Whether the daemon has read lately what its copies on other machines are doing.
@@ -338,8 +353,8 @@ impl Connect<'_> {
         let id = token.split(':').next().unwrap_or_default();
         let offset = self.own().join(format!("offset-{id}"));
         let offset = offset.to_string_lossy();
-        self.start_job(&["--bot-token-keychain", &service, "--offset-file", &offset])
-            .map_err(half)?;
+        let options = ["--bot-token-keychain", &service, "--offset-file", &offset];
+        self.start_job(&ready, &options).map_err(half)?;
         let data = json!({
             "sense": "telegram",
             "bot": format!("@{bot}"),
@@ -448,7 +463,7 @@ impl Connect<'_> {
         let staging = staging.to_string_lossy();
         let mut options = vec!["--listen", listen, "--server-url", server];
         options.extend(["--staging-dir", &staging, "--keychain", &service]);
-        self.start_job(&options).map_err(half)?;
+        self.start_job(&ready, &options).map_err(half)?;
 
         let hook = format!("http://{at}/webhook?secret={secret}");
         let not_posted =
@@ -580,7 +595,7 @@ impl Connect<'_> {
         if let Some(url) = &token_url {
             options.extend(["--token-url", url]);
         }
-        self.start_job(&options).map_err(half)?;
+        self.start_job(&ready, &options).map_err(half)?;
 
         let left = self.left_in_azure(&app, at.port(), endpoint.as_deref());
         let data = json!({"sense": "teams", "app_id": app, "tenants": tenants, "listen": listen,
@@ -811,7 +826,7 @@ impl Connect<'_> {
         if let Some(url) = &url {
             options.extend(["--public-url", url]);
         }
-        self.start_job(&options).map_err(half)?;
+        self.start_job(&ready, &options).map_err(half)?;
         let mut data = json!({
             "sense": "a2a",
             "url": url,
@@ -1247,9 +1262,46 @@ impl Connect<'_> {
         Ok(bot)
     }
 
+    /// Runs the sense with `options` here, once this computer has its channel.
+    fn start_job(&self, ready: &Ready, options: &[&str]) -> Result<(), String> {
+        let claimed = self.claimed(ready)?;
+        let ran = self.run_job(options);
+        if let (Err(problem), Some(claimed)) = (&ran, &claimed)
+            && let Err(e) = (self.give_back)(claimed)
+        {
+            return Err(format!(
+                "{problem}; and the agent's other computers still see {} as set up here: {e}",
+                self.channel.name
+            ));
+        }
+        ran
+    }
+
+    /// Makes this computer the one that has the channel. One it has already stays as it is, and
+    /// so does one whose address picks the computer, unless two may be bringing it at once.
+    fn claimed(&self, ready: &Ready) -> Result<Option<Claimed>, String> {
+        let one_address = self.channel.one_address && self.bringing.is_none();
+        if ready.bound || self.channel.id == AGENTS.id || one_address {
+            return Ok(None);
+        }
+        let name = self.channel.name;
+        match (self.claim)(self.channel.id) {
+            Ok(None) => Ok(None),
+            Ok(Some(Claim::Ours(claimed))) => Ok(Some(claimed)),
+            Ok(Some(Claim::Theirs(machine))) => {
+                let problem = format!("{machine} has just taken {name}, so it stays there");
+                self.theirs.replace(Some(machine));
+                Err(problem)
+            }
+            Err(e) => Err(format!(
+                "the agent's other computers can't be told that {name} is here now: {e}"
+            )),
+        }
+    }
+
     /// Writes the job that runs the sense with `options` and has launchd run it, in place of an
     /// earlier one.
-    fn start_job(&self, options: &[&str]) -> Result<(), String> {
+    fn run_job(&self, options: &[&str]) -> Result<(), String> {
         let (token, _) =
             ensure_sense_token(self.bundle, self.channel.id).map_err(|e| e.to_string())?;
         let own = self.own();
@@ -1627,6 +1679,8 @@ mod tests {
         /// What the agent's copies say, and whether the daemon hears them.
         copies: Value,
         hears: bool,
+        /// Where its copies' records are, when it has any.
+        place: Option<Place>,
         /// The daemon that runs is its LaunchAgent's.
         is_the_job: bool,
         /// What a call that has this in it fails with.
@@ -1701,6 +1755,7 @@ mod tests {
                 comes_back: true,
                 copies: json!({"off": "sync_off"}),
                 hears: true,
+                place: None,
                 is_the_job: true,
                 fails: Cell::default(),
                 daemon: Cell::new(" --lane outward"),
@@ -1856,6 +1911,12 @@ mod tests {
                 hears: &|| self.hears,
                 hears_limit: Duration::from_millis(5),
                 copies: &|| self.copies.clone(),
+                claim: &|sense| match &self.place {
+                    Some(place) => copies::claim(place, sense, 1_800_000_000_000).map(Some),
+                    None => Ok(None),
+                },
+                give_back: &|claimed| copies::give_back(self.place.as_ref().unwrap(), claimed),
+                theirs: RefCell::default(),
                 senses: &|| {
                     let mut says = self.says.borrow_mut();
                     let mut now = if says.len() > 1 {

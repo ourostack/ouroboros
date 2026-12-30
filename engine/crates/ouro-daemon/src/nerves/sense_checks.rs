@@ -15,6 +15,7 @@
 //!
 //! A sense that isn't connected here but is on another live copy of the agent runs there, and is
 //! green: `agent.json` is the same on every machine, so it can't say which one has the sense.
+//! The daemon says when it turns a sense away because its channel moved, or may have.
 //!
 //! A sense is red when the daemon isn't running or is paused, when the sense isn't connected,
 //! when it reports `error` or `needs_config`, when its replies went out with no receipt (on Voice,
@@ -23,6 +24,7 @@
 
 use crate::Daemon;
 use ouro_arc::{QueryOptions, bundle_db_path, query_readonly_sql};
+use ouro_core::ouro_cli::agent_word;
 use ouro_core::redact::SecretRedactor;
 use ouro_mind::{Bundle, Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
@@ -213,7 +215,41 @@ pub fn check(
                 let entry = live_entry(live, id).unwrap_or(&Value::Null);
                 live["paused"] != true && entry["connected"] != true
             });
-            match off_here.then(|| copy_with(&copies, id)).flatten() {
+            if !off_here {
+                return found;
+            }
+            let entry = live.and_then(|live| live_entry(live, id));
+            let entry = entry.unwrap_or(&Value::Null);
+            let running = copy_with(&copies, id);
+            if let Some(machine) = entry["moved_to"].as_str()
+                && !running.as_ref().is_some_and(|(_, alive)| *alive)
+            {
+                let word = agent_word(bundle.root());
+                return SenseVerdict {
+                    says: format!("moved to {machine}, where it isn't connected now"),
+                    problem: Some(Problem {
+                        code: codes::SENSE_DISCONNECTED,
+                        fix: format!(
+                            "start the agent on {machine} and run `ouro-v2 doctor` there; to have the channel here instead, run `ouro-v2 senses --bring --agent {word}` here once the agent no longer runs there"
+                        ),
+                        actor: RepairActor::AgentRunnable,
+                    }),
+                    runs_on: Some(machine.into()),
+                    ..found
+                };
+            }
+            if entry["may_have_moved"] == true {
+                return SenseVerdict {
+                    says: "off here until this computer, which was away, has read whether another took the channel".into(),
+                    problem: Some(Problem {
+                        code: codes::SENSE_DISCONNECTED,
+                        fix: "it comes back by itself within a minute or two of reading the bundle's git remote; if it doesn't, check that this computer is online and can fetch from that remote".into(),
+                        actor: RepairActor::AgentRunnable,
+                    }),
+                    ..found
+                };
+            }
+            match running {
                 None => found,
                 Some((machine, true)) => SenseVerdict {
                     says: format!("runs on {machine}, not here"),
@@ -1285,6 +1321,25 @@ mod tests {
             assert!(problem.fix.contains("two copies could answer"));
             assert_eq!(nobody.runs_on, None);
         }
+        // The daemon turned it away: its record says where it went, even while nobody has it.
+        let refused = |why: &str, says: Value, alive: bool, senses: Value| {
+            let mut sense = json!({"id": "imessage", "connected": false});
+            sense[why] = says;
+            run(Some(&live(json!([sense]), false)), false, alive, senses)
+        };
+        let to = |alive, senses| refused("moved_to", json!("new-mac"), alive, senses);
+        assert_eq!(
+            to(true, json!(["imessage"])).says,
+            "runs on new-mac, not here"
+        );
+        for moved in [to(false, json!(["imessage"])), to(true, json!([]))] {
+            assert_eq!(moved.says, "moved to new-mac, where it isn't connected now");
+            assert_eq!(moved.runs_on.as_deref(), Some("new-mac"));
+            assert!(moved.problem.unwrap().fix.contains("senses --bring"));
+        }
+        let unsure = refused("may_have_moved", json!(true), false, json!([]));
+        assert!(unsure.says.contains("has read whether another"));
+        assert!(!unsure.ok());
         // Paused, it is off here too, unless it is still connected: messages may come only here.
         let held = |connected: bool, all: bool| {
             let sense = json!([{"id": "imessage", "connected": connected, "paused": true}]);
