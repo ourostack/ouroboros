@@ -29,10 +29,9 @@ import { advanceExternalEventFromAwait, externalEventAwaitRecordPath, getExterna
 import { advanceObligation, createObligation, fulfillObligation, readVerifiedObligations, readVerifiedPendingObligations } from "../arc/obligations"
 import { parseCadenceToMs } from "../heart/daemon/cadence"
 import { hasRelationshipRole } from "../heart/product/active"
-import { awaitDoneFilePath, awaitFilePath, readAwaitDefinition, readAwaitDoneDefinition, tickedReplayFriend } from "../heart/awaiting/await-files"
+import { awaitDoneFilePath, awaitFilePath, isLiveAwaitPeer, readAwaitDefinition, readAwaitDoneDefinition, tickedReplayFriend } from "../heart/awaiting/await-files"
 import { awaitGuest, guestById } from "./guest-tools"
 import { SELF_FRIEND_ID } from "./relationship-authorization"
-import { isReplayIdentity } from "../a2a/replay-harness"
 
 /**
  * Bundle-root-relative locations.
@@ -523,8 +522,7 @@ function correctionPeer(ctx: ToolContext | undefined, agentRoot: string): string
   const auth = ctx?.relationshipAuthorization
   if (ctx?.currentSession?.channel !== "a2a" || ctx.awaitTick || ctx.turnOrigin === "socket" || ctx.delegatedCommand
     || auth?.relayed || (auth && !auth.advertisedToolNames.includes("resolve_await"))
-    || friend?.kind !== "agent" || friend.trustLevel !== "family" || friend.admissionState !== "active"
-    || friend.id !== ctx.currentSession.friendId || friend.id === SELF_FRIEND_ID || isReplayIdentity(agentRoot, friend.id)) return null
+    || !friend || friend.id !== ctx.currentSession.friendId || friend.id === SELF_FRIEND_ID || !isLiveAwaitPeer(agentRoot, friend)) return null
   return friend.id
 }
 
