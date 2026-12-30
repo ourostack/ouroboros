@@ -1797,7 +1797,7 @@ fn a_no_reply_answer_is_silence_the_agent_was_told_about() {
     let [(id, name, args)] = next[1].tool_uses()[..] else {
         panic!("{next:?}")
     };
-    assert_eq!(name, "rest");
+    assert_eq!(name, ouro_core::turn::QUIET_MODEL_TOOL);
     assert!(
         args["reason"]
             .as_str()

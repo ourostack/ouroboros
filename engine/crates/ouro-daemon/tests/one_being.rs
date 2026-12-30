@@ -2661,7 +2661,9 @@ fn refusal_notices_keep_the_senders_trust_and_never_take_their_words() {
         let seen = notice.0.lock().unwrap();
         let context = turn_context(&seen[0]);
         assert!(context.contains(&format!("trust: {trust:?}")), "{context}");
-        assert!(seen[0].tools.iter().all(|tool| tool.name == "rest"));
+        assert!(
+            seen[0].tools.iter().all(|tool| tool.name == ouro_core::turn::QUIET_MODEL_TOOL)
+        );
         let sent = serde_json::to_string(&seen[0]).unwrap();
         for private in ["PRIVATE_BODY", "PRIVATE_KEY", "UNBOUND_NAME"] {
             assert!(!sent.contains(private));
@@ -3620,7 +3622,7 @@ fn the_heartbeat_feels_its_body_and_counts_what_it_caught() {
         "{same}"
     );
     assert!(
-        same.contains("promise p-soon") && !same.contains("call rest"),
+        same.contains("promise p-soon") && !same.contains("choose no reply"),
         "{same}"
     );
     assert_eq!(arc.counter("inner.noticed.friction").unwrap(), 1);
@@ -3662,7 +3664,7 @@ fn unanswered_chats_stay_actionable_until_settled_without_echoing_failure_text()
             "{body}"
         );
         assert!(
-            !body.contains("untrusted error") && !body.contains("call rest"),
+            !body.contains("untrusted error") && !body.contains("choose no reply"),
             "{body}"
         );
         clock.advance(MIN);
