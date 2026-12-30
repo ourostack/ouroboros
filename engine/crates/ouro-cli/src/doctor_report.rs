@@ -109,6 +109,7 @@ pub(super) fn report_with(
     }
     imessage_health::extend_doctor(daemon, status.as_ref(), &mut data);
     crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
+    crate::push_line_check::extend_doctor(&mut data);
     if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
         if failed.severity == ouro_mind::Severity::Error {
             data["ok"] = json!(false);
