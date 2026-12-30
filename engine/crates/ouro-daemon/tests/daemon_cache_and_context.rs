@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod discovery;
+
 /// 2026-01-01T00:00:00Z.
 const NEW_YEAR_MS: u64 = 1_767_225_600_000;
 
