@@ -288,12 +288,17 @@ fn a_limit_the_lane_set_or_a_refusal_over_something_else_is_not_asked_again() {
             fail(&*r.provider, &req(r.model)),
             ModelError::InvalidRequest(_)
         ));
-        r.refuses(429, "slow down");
-        assert!(matches!(
-            fail(&*r.provider, &req(r.model)),
-            ModelError::RateLimited { .. }
-        ));
-        assert_eq!(r.asked(), [20_000, r.most, r.most], "{}", r.name);
+        for busy in [
+            "Rate limit reached for o3 on tokens per min (TPM): Limit 200000, Used 190000, Requested 20000. Please try again in 3s.",
+            "This request would exceed your organization's rate limit of 30,000 input tokens per minute",
+        ] {
+            r.refuses(429, busy);
+            assert!(matches!(
+                fail(&*r.provider, &req(r.model)),
+                ModelError::RateLimited { .. }
+            ));
+        }
+        assert_eq!(r.asked(), [20_000, r.most, r.most, r.most], "{}", r.name);
         // Refused at the default limit as well: the conversation itself is what has to shrink.
         r.refuses(400, OVER);
         r.refuses(400, "prompt is too long: 210000 tokens > 200000 maximum");
@@ -305,12 +310,12 @@ fn a_limit_the_lane_set_or_a_refusal_over_something_else_is_not_asked_again() {
             "{}",
             r.name
         );
-        assert_eq!(r.asked()[3..], [r.most, 16_384], "{}", r.name);
+        assert_eq!(r.asked()[4..], [r.most, 16_384], "{}", r.name);
     }
 }
 
 #[test]
-fn another_providers_listing_only_helps_a_model_the_table_lacks() {
+fn a_listing_never_lowers_a_direct_routes_limit() {
     let t = Arc::new(FakeTransport::new());
     t.route(
         "/models",
@@ -318,6 +323,7 @@ fn another_providers_listing_only_helps_a_model_the_table_lacks() {
             200,
             &json!({"data": [
                 {"id": "grok-listed-low", "capabilities": {"limits": {"max_output_tokens": 2_000}}, "supported_endpoints": ["/chat/completions"]},
+                {"id": "grok-listed-high", "capabilities": {"limits": {"max_output_tokens": 60_000}}, "supported_endpoints": ["/chat/completions"]},
                 {"id": "homemade-1", "capabilities": {"limits": {"max_output_tokens": 50_000}}, "supported_endpoints": ["/chat/completions"]}
             ]}),
         ),
@@ -339,6 +345,7 @@ fn another_providers_listing_only_helps_a_model_the_table_lacks() {
     for (model, set, sent) in [
         ("grok-listed-low", Some(30_000), 30_000),
         ("grok-listed-low", None, 32_768),
+        ("grok-listed-high", None, 60_000),
         ("homemade-1", Some(60_000), 60_000),
         ("homemade-1", None, 50_000),
     ] {

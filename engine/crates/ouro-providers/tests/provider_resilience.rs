@@ -643,10 +643,14 @@ fn retrying_executor_never_spends_a_retry_on_auth_overflow_or_quota() {
         if status != 403 {
             response = response.with_header("retry-after", "1");
         }
-        x.transport.push(response);
+        // An overflow is asked about once more, with less room to write.
+        let asked = if status == 400 { 2 } else { 1 };
+        for _ in 0..asked {
+            x.transport.push(response.clone());
+        }
         let e = fail(&x.exec, &req("claude-opus-4-7"));
         assert!(check(&e), "{status}: {e:?}");
-        assert_eq!(x.transport.request_count(), 1, "{status}");
+        assert_eq!(x.transport.request_count(), asked, "{status}");
         assert!(x.sleeper.waits().is_empty(), "{status}");
         assert!(x.sink.events().is_empty(), "{status}");
     }

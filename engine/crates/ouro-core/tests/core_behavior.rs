@@ -12397,6 +12397,7 @@ fn a_cut_call_says_how_much_arrived_only_when_that_is_how_much_was_written() {
         ("{\"path\": \"a.md\",", "a.md\",`"),
         ("{\"path\": \"a.md\", \"content\":", "\"content\":`"),
         ("{\"path\": \"a.md\"}", "a.md\"}`"),
+        ("{\"edits\": [{\"path\": \"a.md\", \"new\":", "\"new\":`"),
     ] {
         let why = told(got);
         assert!(why.contains(end) && why.contains("isn't known"), "{why}");

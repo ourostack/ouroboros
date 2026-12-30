@@ -457,12 +457,11 @@ pub fn map_transport_error(e: TransportError) -> ModelError {
 /// How providers name the output limit when they refuse a request over it: more than the model can
 /// write, or more than the account's credit (OpenRouter) or allowance a minute (OpenAI, Azure)
 /// covers. A sum too big for the window needs none of these: it is a context overflow.
-const OUTPUT_LIMIT_HINTS: [&str; 6] = [
+const OUTPUT_LIMIT_HINTS: [&str; 5] = [
     "max_tokens",
     "max_completion_tokens",
     "max_output_tokens",
     "output tokens must be reduced",
-    "tokens per min",
     "token rate limit",
 ];
 

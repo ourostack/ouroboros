@@ -297,7 +297,7 @@ fn responses_counts_cached_tokens_when_a_gateway_relays_the_chat_names() {
 
 #[test]
 fn responses_overflow_is_classified_over_http_and_in_the_stream() {
-    let p = responses_provider(FakeResponse::json(
+    let over_http = FakeResponse::json(
         400,
         &json!({"error": {
             "message": "Your input exceeds the context window of this model. Please adjust your input and try again.",
@@ -305,14 +305,19 @@ fn responses_overflow_is_classified_over_http_and_in_the_stream() {
             "param": "input",
             "code": "context_length_exceeded"
         }}),
-    ));
-    assert_overflow(&fail(&p, &req("gpt-5")));
-
-    let p = responses_provider(FakeResponse::sse(&sse(&[json!({
+    );
+    let in_stream = FakeResponse::sse(&sse(&[json!({
         "type": "response.failed",
         "response": {"error": {"code": "context_length_exceeded", "message": ""}}
-    })])));
-    assert_overflow(&fail(&p, &req("gpt-5")));
+    })]));
+    for too_long in [over_http, in_stream] {
+        // Refused with all the output the model can write, then at the default limit too.
+        let t = Arc::new(FakeTransport::new());
+        t.push(too_long.clone()).push(too_long);
+        let p = OpenAiResponsesProvider::new(ResponsesConfig::openai("test-key"), t.clone());
+        assert_overflow(&fail(&p, &req("gpt-5")));
+        assert_eq!(t.request_count(), 2);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
