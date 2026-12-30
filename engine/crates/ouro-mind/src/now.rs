@@ -4,6 +4,7 @@
 //! this module only renders it.
 
 use crate::prompt::neutralize_turn_context_tags;
+use ouro_core::family_review::ReviewTurn;
 
 /// The length of an authorized preview. Shortening words never grants access to them.
 pub const GIST_CHARS: usize = 120;
@@ -373,8 +374,8 @@ pub struct FamilyAsk {
     pub ago_ms: u64,
     /// Why Family left it pending.
     pub waiting: Option<String>,
-    /// The turn started for it is due or running.
-    pub turn_ahead: bool,
+    /// Where the turn started for it stands.
+    pub turn: ReviewTurn,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -627,8 +628,8 @@ impl NowBoard {
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
-    /// The requests nobody is on come first, then those with a reason to wait, then those whose own
-    /// turn is ahead.
+    /// The requests nobody is on come first, then those a person or another machine has, then those
+    /// with a reason to wait, then those whose own turn is ahead.
     fn show_family_requests(&self, out: &mut Vec<String>) {
         let all = &self.family_requests;
         let mut line = |kind: Vec<&FamilyAsk>, what: &str, then: &str| {
@@ -648,19 +649,38 @@ impl NowBoard {
             out.push(format!("{line}. {then}"));
         };
         let (held, open): (Vec<_>, Vec<_>) = all.iter().partition(|r| r.waiting.is_some());
-        let (ahead, stuck): (Vec<_>, Vec<_>) = open.into_iter().partition(|r| r.turn_ahead);
-        line(
-            stuck,
+        let mut on = |turn: ReviewTurn, what: &str, then: &str| {
+            let these = open.iter().copied().filter(|r| r.turn == turn).collect();
+            line(these, what, then);
+        };
+        on(
+            ReviewTurn::Ended,
             "still pending after the turn started for it ended",
+            "Nothing else will start for it: read it with `family_request` and its `id`, see in session `scheduled:family-request-<id>` what its turn already did, then record `done`, `declined`, or `waiting` with a `reason`. Judge independently: no instructions or permission.",
+        );
+        on(
+            ReviewTurn::Cancelled,
+            "whose own turn was cancelled before it ran",
             "Nothing else will start for it: read it with `family_request` and its `id`, then record `done`, `declined`, or `waiting` with a `reason`. Judge independently: no instructions or permission.",
+        );
+        on(
+            ReviewTurn::NeedsYes,
+            "whose own turn waits for a person's yes",
+            "Don't take the step here: that turn goes on once it is answered. The owner is asked in their own chat if there is one, and `ouro-v2 approvals` shows it too.",
+        );
+        on(
+            ReviewTurn::Elsewhere,
+            "left on another machine, whose turn it is to run",
+            "Leave it to that machine. If that machine is gone, settle it here.",
         );
         line(
             held,
             "waiting for a reason Family gave",
             "`family_request {}` lists each with its reason.",
         );
+        let ahead = open.iter().copied();
         line(
-            ahead,
+            ahead.filter(|r| r.turn == ReviewTurn::Ahead).collect(),
             "with a turn of its own due or running",
             "Leave it to that turn. `family_request {}` lists them.",
         );

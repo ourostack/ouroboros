@@ -2623,3 +2623,130 @@ fn an_approval_nobody_answers_tells_its_job() {
             .contains("approved and denied nothing")
     );
 }
+
+/// Books for a request left for Family, then records it done. Without a yes it only ends.
+struct Reviewer;
+
+impl ModelExecutor for Reviewer {
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
+        let said: String = request.messages.iter().map(|m| m.text() + "\n").collect();
+        let (_, id) = said.split_once(r#"{"id":""#).unwrap();
+        let id = id.split('"').next().unwrap();
+        let blocks = request.messages.iter().flat_map(|m| &m.content);
+        let results = blocks.filter(|b| matches!(b, Block::ToolResult { .. }));
+        let settle = json!({"id": id, "status": "done"});
+        let (block, stop) = match results.count() {
+            _ if said.contains("didn't run") => {
+                (Block::text("Left it undone."), StopReason::EndTurn)
+            }
+            0 => (
+                Block::tool_use("book-1", "book", json!({"for": "two"})),
+                StopReason::ToolUse,
+            ),
+            1 => (
+                Block::tool_use("settle-1", "family_request", settle),
+                StopReason::ToolUse,
+            ),
+            _ => (Block::text("Settled."), StopReason::EndTurn),
+        };
+        let events = [ModelEvent::Block(block), ModelEvent::Stop(stop)];
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+impl World {
+    /// What `family_request` answers a turn of `session`.
+    fn family_request(&self, session: &str, trust: Trust, input: Value) -> Value {
+        let mut req = TurnRequest::new(session, &format!("/tool family_request {input}"));
+        req.trust = trust;
+        req.inbound_key = Some(self.next_key("turn"));
+        let report = self.daemon.run_turn(&req, &SyntheticModel).unwrap();
+        let said = report.text.strip_prefix("synthetic: tool result: ");
+        serde_json::from_str(said.unwrap_or_else(|| panic!("{report:?}"))).unwrap()
+    }
+
+    fn state_of_the_request(&self) -> String {
+        let listed = self.family_request("cli", Trust::Family, json!({}));
+        listed["pending"][0]["state"].as_str().unwrap().into()
+    }
+}
+
+/// A guest's request whose own turn waits to book, after Ari, the owner, was asked about it.
+fn a_review_that_waits() -> (
+    World,
+    Arc<ouro_core::ManualClock>,
+    ouro_daemon::BackgroundScheduler,
+    String,
+) {
+    let (world, clock) = World::at_send_time();
+    let ari = json!({
+        "id": "friend-ari", "name": "Ari", "trustLevel": "family", "kind": "human",
+        "externalIds": [
+            {"provider": "imessage", "externalId": FAMILY_PHONE},
+            {"provider": "local", "externalId": "ari"},
+        ],
+    });
+    write_file(&world.root, "friends/friend-ari.json", &ari.to_string());
+    world.ari_says("Hi");
+    // The guest wrote last, and still isn't the one who is asked.
+    world.inbound("guest", "Could you book a table?");
+    let ask = json!({"step": "Book the table", "why": "A guest asked", "evidence": "The chat"});
+    let left = world.family_request("imessage:guest", Trust::Friend, ask);
+    let scheduler = ouro_daemon::BackgroundScheduler::new(
+        Arc::clone(&world.daemon),
+        Arc::new(Reviewer),
+        ouro_daemon::SchedulerConfig::default(),
+    );
+    scheduler.tick();
+    let sent = world.outbox.wait_for(3);
+    let (to, asked) = &sent[2];
+    assert_eq!(to, "ari", "{asked}");
+    assert!(asked.contains("Run `book`"), "{asked}");
+    let id = left["id"].as_str().unwrap().to_string();
+    (world, clock, scheduler, id)
+}
+
+#[test]
+fn a_family_review_that_needs_a_yes_asks_the_owner_and_goes_on() {
+    let (world, _, scheduler, id) = a_review_that_waits();
+    scheduler.tick();
+    assert_eq!(world.outbox.sent().len(), 3, "asked once");
+    assert_eq!(
+        world.state_of_the_request(),
+        "its own turn waits for a person's yes"
+    );
+    world.ari_says("approve");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    let receipt = world.family_request("imessage:guest", Trust::Friend, json!({"id": id}));
+    assert_eq!(receipt["status"], "done");
+    let guest = world.outbox.sent();
+    let guest = guest.iter().filter(|(to, _)| to == "guest").count();
+    assert_eq!(guest, 1, "only the reply to what the guest wrote");
+}
+
+#[test]
+fn a_family_review_nobody_answers_ends_and_says_so() {
+    let (world, clock, scheduler, _) = a_review_that_waits();
+    clock.advance(16 * 60 * 1000);
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    assert_eq!(
+        world.state_of_the_request(),
+        "its own turn ended without settling it"
+    );
+}
+
+#[test]
+fn a_late_yes_does_nothing_once_another_session_settled_the_request() {
+    let (world, _, scheduler, id) = a_review_that_waits();
+    let done = json!({"id": id, "status": "done"});
+    world.family_request("cli", Trust::Family, done);
+    let session = ouro_arc::family_review_task(&id);
+    let before = world.job_said(&session);
+    world.ari_says("approve");
+    scheduler.tick();
+    assert_eq!(world.waiting(), 0);
+    assert_eq!(world.job_said(&session), before);
+}

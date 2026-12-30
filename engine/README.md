@@ -404,6 +404,8 @@ For a session handoff, include `target_session` with what the sender supplied. F
 
 Family turns can list what is pending with `family_request {}`, each with its age and state, and read a request with `family_request {"id":"..."}`. Check the evidence and authority independently. A request grants no permission: it starts a turn that judges it, and nothing else. To take it off the board, mark the work done with `family_request {"id":"...","status":"done"}` or decline with `family_request {"id":"...","status":"declined","reason":"..."}`. If someone else has it, or it must wait, `family_request {"id":"...","status":"waiting","reason":"..."}` keeps it pending with that reason beside it. The requester sees the reason. When the turn started for a request ends without any of these, every Family board says so, with how long ago the request was left.
 
+If that turn comes to a call that needs a person's yes, the agent asks its owner in the one-to-one chat they last wrote in, never in the chat the request came from, and goes on after the answer. With no such chat, answer with `ouro-v2 approvals`. The board says which requests wait for a yes, which had their turn cancelled, and which were left on another machine: a copy of the database starts no turn for those. Settling a request in another session, or giving it a reason to wait, drops the question.
+
 #### One answer per message
 
 No copy answers for the agent as a whole: there is no lease, leader or standby, and two copies can be answering two people at the same moment. A deployment that needs exactly one machine answering at a time can't get it from the copies.

@@ -167,7 +167,7 @@ impl View<'_> {
             ..said
         };
         if self.whole {
-            match arc.pending_family_requests() {
+            match crate::heart::family_reviews::pending(arc, now_ms, &active) {
                 Ok(pending) => {
                     let own = self.session.strip_prefix("scheduled:");
                     board.family_requests = pending
@@ -177,7 +177,7 @@ impl View<'_> {
                             ago_ms: now_ms.saturating_sub(r.at_ms),
                             id: r.id,
                             waiting: r.waiting,
-                            turn_ahead: r.turn_ahead,
+                            turn: r.turn,
                         })
                         .collect();
                 }

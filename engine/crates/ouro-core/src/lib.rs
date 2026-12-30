@@ -8,6 +8,7 @@ pub mod accept;
 pub mod breaker;
 pub mod build;
 pub mod exec;
+pub mod family_review;
 pub mod friend_files;
 pub mod hooks;
 pub mod macos_keychain;

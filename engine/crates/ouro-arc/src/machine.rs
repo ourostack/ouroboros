@@ -69,6 +69,12 @@ impl ArcStore {
                      generation = generation + 1 WHERE json_extract(body, '$.machine_id') IS NULL",
                     params![made_by],
                 )?;
+                tx.conn().execute(
+                    "UPDATE runtime_blobs SET body = json_set(body, '$.machine', ?1), \
+                     generation = generation + 1 WHERE key GLOB 'family_request:*' \
+                     AND json_extract(body, '$.machine') IS NULL",
+                    params![made_by],
+                )?;
             }
             tx.conn().execute(
                 "INSERT INTO runtime_blobs (key, body) VALUES (?1, json_quote(?2)) \

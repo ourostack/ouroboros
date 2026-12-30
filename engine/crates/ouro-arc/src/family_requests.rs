@@ -6,6 +6,7 @@ use crate::store::Tx;
 use crate::util::sha256_hex;
 use crate::{ArcStore, KIND_SCHEDULED_TASKS, Result, ScheduledTask};
 use ouro_core::Trust;
+use ouro_core::family_review::ReviewTurn;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -51,8 +52,8 @@ pub struct PendingFamilyRequest {
     pub id: String,
     pub at_ms: u64,
     pub waiting: Option<String>,
-    /// Whether the turn started for it is still to come or still going.
-    pub turn_ahead: bool,
+    /// Where the turn started for it stands, as far as its task shows.
+    pub turn: ReviewTurn,
 }
 
 const TASK_PREFIX: &str = "family-request-";
@@ -104,7 +105,8 @@ impl ArcStore {
         ))?);
         self.lock_conn().execute(
             "INSERT INTO runtime_blobs (key, body)
-             VALUES ('family_request:' || ?1, json_object('request', json(?2)))
+             VALUES ('family_request:' || ?1, json_object('request', json(?2), 'machine',
+                 (SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = 'machine')))
              ON CONFLICT(key) DO NOTHING",
             params![id, serde_json::to_string(request)?],
         )?;
@@ -119,7 +121,8 @@ impl ArcStore {
                 "SELECT substr(b.key, length('family_request:') + 1),
                      json_extract(b.body, '$.request.at_ms'), json_extract(b.body, '$.waiting'),
                      json_extract(b.body, '$.review_started_at_ms'),
-                     json_extract(t.body, '$.status'), json_extract(t.body, '$.machine_id')
+                     json_extract(t.body, '$.status'), json_extract(t.body, '$.machine_id'),
+                     json_extract(b.body, '$.machine'), json_extract(t.body, '$.last_run_ms')
                  FROM runtime_blobs b LEFT JOIN scheduled_tasks t
                      ON t.id = ?1 || substr(b.key, length('family_request:') + 1)
                  WHERE b.key GLOB 'family_request:*' AND json_type(b.body, '$.decision') IS NULL
@@ -129,12 +132,25 @@ impl ArcStore {
                 let started: Option<u64> = r.get(3)?;
                 let status: Option<String> = r.get(4)?;
                 let machine: Option<String> = r.get(5)?;
-                let live = matches!(status.as_deref(), Some("active" | "running"));
+                let left_on: Option<String> = r.get(6)?;
+                let last_run: Option<u64> = r.get(7)?;
+                let turn = match status.as_deref() {
+                    _ if started.is_none() && elsewhere(left_on.as_deref()) => {
+                        ReviewTurn::Elsewhere
+                    }
+                    _ if started.is_none() => ReviewTurn::Ahead,
+                    Some("active" | "running") if elsewhere(machine.as_deref()) => {
+                        ReviewTurn::Elsewhere
+                    }
+                    Some("active" | "running") => ReviewTurn::Ahead,
+                    Some("cancelled") if last_run.is_none() => ReviewTurn::Cancelled,
+                    _ => ReviewTurn::Ended,
+                };
                 Ok(PendingFamilyRequest {
                     id: r.get(0)?,
                     at_ms: r.get(1)?,
                     waiting: r.get(2)?,
-                    turn_ahead: started.is_none() || (live && !elsewhere(machine.as_deref())),
+                    turn,
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -142,21 +158,41 @@ impl ArcStore {
     }
 
     /// Saves the task `make` builds for each request that never had one, with the mark that it has,
-    /// so a crash or a retry can't give a request a second turn. Answers how many it saved.
+    /// so a crash or a retry can't give a request a second turn. A copy of this database on another
+    /// machine starts none for what was left here. A turn that failed after its request was settled
+    /// or given a reason to wait isn't tried again. Answers how many it saved.
     pub fn start_family_reviews(
         &self,
         now_ms: u64,
         make: impl Fn(&str) -> ScheduledTask,
     ) -> Result<usize> {
-        const UNSTARTED: &str = "SELECT substr(key, length('family_request:') + 1)
+        const UNSTARTED: &str = "SELECT substr(key, length('family_request:') + 1),
+                 json_extract(body, '$.machine')
              FROM runtime_blobs WHERE key GLOB 'family_request:*'
                  AND json_type(body, '$.decision') IS NULL AND json_type(body, '$.waiting') IS NULL
                  AND json_type(body, '$.review_started_at_ms') IS NULL
              ORDER BY json_extract(body, '$.request.at_ms'), key";
+        const OVER: &str = "SELECT substr(b.key, length('family_request:') + 1)
+             FROM scheduled_tasks t JOIN runtime_blobs b
+                 ON b.key = 'family_request:' || substr(t.id, length(?1) + 1)
+             WHERE t.id GLOB ?1 || '*' AND json_extract(t.body, '$.status') = 'active'
+                 AND (json_type(b.body, '$.decision') IS NOT NULL
+                     OR json_type(b.body, '$.waiting') IS NOT NULL)";
+        let over = self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(OVER)?;
+            let ids = stmt.query_map([TASK_PREFIX], |r| r.get::<_, String>(0))?;
+            Ok(ids.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for id in over {
+            self.transaction(|tx| cancel_unstarted_review(tx, &id))?;
+        }
+        let elsewhere = self.elsewhere();
         let unstarted = |tx: &Tx<'_>| -> Result<Vec<String>> {
             let mut stmt = tx.conn().prepare(UNSTARTED)?;
-            let ids = stmt.query_map([], |r| r.get(0))?;
-            Ok(ids.collect::<rusqlite::Result<_>>()?)
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let rows = rows.collect::<rusqlite::Result<Vec<(String, Option<String>)>>>()?;
+            let here = rows.into_iter().filter(|(_, m)| !elsewhere(m.as_deref()));
+            Ok(here.map(|(id, _)| id).collect())
         };
         let mut started = 0;
         for id in self.read_transaction(unstarted)? {
@@ -236,35 +272,80 @@ impl ArcStore {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_database_copied_to_another_machine_leaves_the_review_to_the_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let arc = ArcStore::open(&dir.path().join("arc.db")).unwrap();
-        arc.set_machine("first").unwrap();
-        let request = FamilyRequest {
+    fn leave(arc: &ArcStore, step: &str) -> String {
+        arc.leave_family_request(&FamilyRequest {
             session: "cli".into(),
             trust: Trust::Own,
-            step: "Check the alert".into(),
+            step: step.into(),
             why: "It repeats".into(),
             evidence: "The log".into(),
             target_session: None,
             at_ms: 1,
-        };
-        let id = arc.leave_family_request(&request).unwrap();
-        let start = || {
-            arc.start_family_reviews(2, |id| {
-                let task = family_review_task(id);
-                arc.wake_task(task, "Review".into(), "Review".into(), "family", 2)
-            })
-            .unwrap()
-        };
-        assert_eq!((start(), start()), (1, 0));
-        assert!(arc.pending_family_requests().unwrap()[0].turn_ahead);
+        })
+        .unwrap()
+    }
+
+    fn start(arc: &ArcStore) -> usize {
+        arc.start_family_reviews(2, |id| {
+            let task = family_review_task(id);
+            arc.wake_task(task, "Review".into(), "Review".into(), "family", 2)
+        })
+        .unwrap()
+    }
+
+    fn turn(arc: &ArcStore) -> ReviewTurn {
+        arc.pending_family_requests().unwrap()[0].turn
+    }
+
+    #[test]
+    fn a_started_review_stays_with_the_machine_that_started_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open(&dir.path().join("arc.db")).unwrap();
+        arc.set_machine("first").unwrap();
+        let id = leave(&arc, "Check the alert");
+        assert_eq!((start(&arc), start(&arc)), (1, 0));
+        assert_eq!(turn(&arc), ReviewTurn::Ahead);
         arc.set_machine("second").unwrap();
         let claim = || arc.claim_due_scheduled_task(3, "tick", false, &[]).unwrap();
         assert!(claim().is_none());
-        assert!(!arc.pending_family_requests().unwrap()[0].turn_ahead);
+        assert_eq!(turn(&arc), ReviewTurn::Elsewhere);
         arc.set_machine("first").unwrap();
         assert_eq!(claim().unwrap().task.id, family_review_task(&id));
+    }
+
+    #[test]
+    fn a_copied_request_starts_its_review_only_where_it_was_left() {
+        for left_by_an_old_build in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let first = ArcStore::open(&dir.path().join("first.db")).unwrap();
+            first.set_machine("first").unwrap();
+            leave(&first, "Check the alert");
+            if left_by_an_old_build {
+                let forget = "UPDATE runtime_blobs SET body = json_remove(body, '$.machine')
+                     WHERE key GLOB 'family_request:*'";
+                first.lock_conn().execute(forget, []).unwrap();
+            }
+            let copy = dir.path().join("second.db");
+            let into = copy.to_str().unwrap();
+            first.lock_conn().execute("VACUUM INTO ?1", [into]).unwrap();
+            let second = ArcStore::open(&copy).unwrap();
+            second.set_machine("second").unwrap();
+            assert_eq!(start(&second), 0);
+            assert_eq!(turn(&second), ReviewTurn::Elsewhere);
+            assert_eq!((start(&first), start(&first)), (1, 0));
+            leave(&second, "Check the printer");
+            assert_eq!((start(&second), start(&second)), (1, 0));
+        }
+    }
+
+    #[test]
+    fn a_review_cancelled_before_it_ran_is_not_one_that_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open(&dir.path().join("arc.db")).unwrap();
+        let id = leave(&arc, "Check the alert");
+        start(&arc);
+        arc.cancel_scheduled_task(&family_review_task(&id)).unwrap();
+        assert_eq!(turn(&arc), ReviewTurn::Cancelled);
+        assert_eq!(start(&arc), 0);
     }
 }

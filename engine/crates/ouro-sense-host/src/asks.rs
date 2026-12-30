@@ -30,6 +30,15 @@ pub fn ask_send_key(checkpoint_id: &str) -> String {
     format!("ask:{checkpoint_id}")
 }
 
+/// The session whose turn stopped at `checkpoint_id`, once its question has been made.
+pub fn asked_by(
+    store: &ouro_arc::ArcStore,
+    checkpoint_id: &str,
+) -> ouro_arc::Result<Option<String>> {
+    let ask = store.side_effect_payload(&ask_key(checkpoint_id))?;
+    Ok(ask.and_then(|a| Some(a["session"].as_str()?.to_string())))
+}
+
 /// A job's question, as its chat was asked it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ask {

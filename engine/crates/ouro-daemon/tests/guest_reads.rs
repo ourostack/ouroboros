@@ -551,6 +551,11 @@ fn leave_for_family(w: &World, step: &str) -> String {
 /// Ticks the scheduler with a model that makes `calls` to `family_request` one by one, then ends.
 /// Answers what the model was sent.
 fn tick(w: &World, calls: Vec<Value>) -> Vec<ModelRequest> {
+    tick_until(w, calls, false)
+}
+
+/// [`tick`], whose model breaks after its `calls` instead when `breaks`.
+fn tick_until(w: &World, calls: Vec<Value>, breaks: bool) -> Vec<ModelRequest> {
     w.clock.advance(30_000);
     let model = Arc::new(ScriptedModel::new(Box::new(move |_, n| {
         let (block, stop) = match calls.get(n) {
@@ -562,6 +567,7 @@ fn tick(w: &World, calls: Vec<Value>) -> Vec<ModelRequest> {
                 },
                 StopReason::ToolUse,
             ),
+            None if breaks => return Err(ModelError::Invalid("no answer today".into())),
             None => (ContentBlock::text("Finished."), StopReason::EndTurn),
         };
         Ok(vec![ModelEvent::Block(block), ModelEvent::Stop(stop)])
@@ -689,6 +695,73 @@ fn a_request_settled_or_held_before_its_turn_begins_starts_none() {
         json!({"id": early, "status": "waiting", "reason": "Robin has it"}),
     );
     assert!(tick(&w, vec![]).is_empty());
+}
+
+#[test]
+fn a_turn_that_breaks_after_it_settled_its_request_is_not_tried_again() {
+    for end in [
+        json!({"status": "done"}),
+        json!({"status": "declined", "reason": "Not needed"}),
+        json!({"status": "waiting", "reason": "Robin has it"}),
+    ] {
+        let w = world();
+        let mut settle = end.clone();
+        settle["id"] = json!(leave_for_family(&w, "Check the repeating alert"));
+        assert!(tick_until(&w, vec![settle], true).len() >= 2, "{end}");
+        for _ in 0..4 {
+            w.clock.advance(3_600_000);
+            assert!(tick(&w, vec![]).is_empty(), "{end}");
+        }
+    }
+
+    let w = world();
+    let id = leave_for_family(&w, "Check the repeating alert");
+    assert!(!tick_until(&w, vec![], true).is_empty());
+    w.clock.advance(3_600_000);
+    assert!(!tick(&w, vec![json!({"id": id, "status": "done"})]).is_empty());
+    assert_eq!(family_requests(&w, json!({"id": id}))["status"], "done");
+}
+
+#[test]
+fn a_request_whose_turn_never_ran_here_says_why() {
+    let states = |w: &World, id: &str| {
+        let list = family_requests(w, json!({}));
+        let ask = json!({"id": id});
+        let (receipt, _) = w.call("habit:night", Trust::Own, "family_request", ask);
+        let state = list["pending"][0]["state"].as_str().unwrap().to_string();
+        (board_of(w, "cli", Trust::Family), state, receipt)
+    };
+
+    let w = world();
+    let arc = w.daemon.arc_store().unwrap();
+    let id = leave_for_family(&w, "Check the repeating alert");
+    arc.start_family_reviews(w.clock.now_ms(), |id| {
+        let task = ouro_arc::family_review_task(id);
+        arc.wake_task(task, "Review".into(), "Review".into(), "family", 1)
+    })
+    .unwrap();
+    arc.cancel_scheduled_task(&ouro_arc::family_review_task(&id))
+        .unwrap();
+    assert!(tick(&w, vec![]).is_empty());
+    let (board, state, receipt) = states(&w, &id);
+    assert!(board.contains("cancelled before it ran"), "{board}");
+    assert!(!board.contains("still pending after"), "{board}");
+    assert!(state.contains("cancelled before it ran"), "{state}");
+    assert!(receipt.contains("cancelled before it ran"), "{receipt}");
+
+    let w = world();
+    let arc = w.daemon.arc_store().unwrap();
+    arc.set_machine("studio").unwrap();
+    let id = leave_for_family(&w, "Check the repeating alert");
+    arc.set_machine("laptop").unwrap();
+    assert!(tick(&w, vec![]).is_empty());
+    let (board, state, receipt) = states(&w, &id);
+    assert!(board.contains("left on another machine"), "{board}");
+    assert!(state.contains("left on another machine"), "{state}");
+    assert!(receipt.contains("left on another machine"), "{receipt}");
+    // Family can still settle it here when that machine is gone.
+    family_requests(&w, json!({"id": id, "status": "done"}));
+    assert!(!board_of(&w, "cli", Trust::Family).contains(&id));
 }
 
 #[test]
