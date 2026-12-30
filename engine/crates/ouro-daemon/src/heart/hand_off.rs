@@ -316,14 +316,17 @@ fn answer_to(store: &ArcStore, host: Option<&Host>, input: &Value) -> Result<Val
         || (to.sense.into(), to.conversation_id.into()),
         |h| h.goes_to(to.sense, to.conversation_id),
     );
-    let main = store
-        .find_payload(MAIN_CHAT, &[&transport, &chat, id, to.sense])
+    let reply = store
+        .find_payload(REPLY_DESTINATION, &[&transport, &chat, id, to.sense])
         .map_err(|e| format!("could not check the thread for `answer_to`: {e}"))?;
     let mut address = input.clone();
-    if main.is_some()
-        && let Some(fields) = address.as_object_mut()
-    {
-        fields.remove("in_reply_to");
+    if let (Some(reply), Some(fields)) = (reply, address.as_object_mut()) {
+        if reply.is_null() {
+            fields.remove("in_reply_to");
+        } else {
+            // A short id that is unique now may be ambiguous by the time the job ends.
+            fields.insert("in_reply_to".into(), reply);
+        }
     }
     Ok(address)
 }
@@ -331,12 +334,17 @@ fn answer_to(store: &ArcStore, host: Option<&Host>, input: &Value) -> Result<Val
 // The host journals each message; a directly run turn journals its ReplyTo. Reactions can
 // reuse the original id. A send's thread_id alone doesn't put it in a thread, only in_reply_to.
 // iMessage accepts an exact id first, then a unique case-insensitive prefix in that chat.
-const MAIN_CHAT: &str = "
+// A message brought by another machine isn't in this one's Messages. Judge a shortened
+// acknowledgement against the ids known when it was sent, not ones that arrived later.
+// No row means unknown; JSON null means the main chat; a string names an existing thread.
+const REPLY_DESTINATION: &str = "
 WITH received AS NOT MATERIALIZED (
-    SELECT trim(coalesce(payload ->> '$.params.transport_meta.message_id',
-                         payload ->> '$.params.transport_meta.message_guid')) AS id,
+    SELECT CASE WHEN payload ->> '$.params.transport_meta.brought_by' IS NULL
+                THEN trim(coalesce(payload ->> '$.params.transport_meta.message_id',
+                                   payload ->> '$.params.transport_meta.message_guid')) END AS id,
            coalesce(nullif(trim(payload ->> '$.params.transport_meta.reply_to.message_id'), ''),
-                    nullif(trim(payload ->> '$.params.thread_id'), '')) AS parent
+                    nullif(trim(payload ->> '$.params.thread_id'), '')) AS parent,
+           received_at_ms AS at
     FROM inbound_journal
     WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
       AND coalesce(payload ->> '$.sense_id', transport) = ?4
@@ -344,36 +352,39 @@ WITH received AS NOT MATERIALIZED (
       AND payload ->> '$.params.content_blocks[0].kind' IS NOT 'reaction'
       AND payload ->> '$.params.transport_meta.late_transcript' IS NULL
     UNION ALL
-    SELECT trim(payload ->> '$.reply_to.message_id'), nullif(trim(payload ->> '$.reply_to.in_reply_to'), '')
+    SELECT trim(payload ->> '$.reply_to.message_id'), nullif(trim(payload ->> '$.reply_to.in_reply_to'), ''),
+           received_at_ms
     FROM inbound_journal
     WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') IS NULL
       AND payload ->> '$.reply_to.conversation_id' = ?2 AND payload ->> '$.reply_to.sense' = ?4
 ), sent AS NOT MATERIALIZED (
-    SELECT j.receipt, p.payload ->> '$.in_reply_to' AS parent
+    SELECT j.receipt, p.payload ->> '$.in_reply_to' AS parent, j.attempted_at_ms AS at
     FROM side_effect_journal j JOIN side_effect_payloads p USING (idempotency_key)
     WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
       AND p.payload ->> '$.transport' = ?1 AND p.payload ->> '$.conversation_id' = ?2
-), ids AS (
-    SELECT id FROM received UNION SELECT parent FROM received
-    UNION SELECT receipt ->> '$.external_message_id' FROM sent
-    UNION SELECT part.value FROM sent, json_each(receipt, '$.other_message_ids') part
+), ids(id, at) AS (
+    SELECT id, at FROM received UNION ALL SELECT parent, at FROM received
+    UNION ALL SELECT receipt ->> '$.external_message_id', at FROM sent
+    UNION ALL SELECT part.value, at FROM sent, json_each(receipt, '$.other_message_ids') part
 ), target AS (
     SELECT CASE WHEN ?1 != 'imessage' OR EXISTS (SELECT 1 FROM received WHERE id = ?3)
         THEN ?3 ELSE (SELECT min(id) FROM ids
-            WHERE substr(id, 1, length(?3)) = ?3 COLLATE NOCASE HAVING count(*) = 1)
+            WHERE substr(id, 1, length(?3)) = ?3 COLLATE NOCASE HAVING count(DISTINCT id) = 1)
         END AS id
+), request AS (
+    SELECT id, min(at) AS at, max(parent IS NOT NULL) AS threaded
+    FROM received WHERE id = (SELECT id FROM target) GROUP BY id
 )
-SELECT 'true' FROM target t
-WHERE EXISTS (SELECT 1 FROM received WHERE id = t.id)
-  AND NOT EXISTS (SELECT 1 FROM received WHERE parent = t.id OR (id = t.id AND parent IS NOT NULL))
-  AND NOT EXISTS (
-    SELECT 1 FROM sent s WHERE s.parent = t.id OR (
-        ?1 = 'imessage' AND length(s.parent) > 0
-        AND substr(t.id, 1, length(s.parent)) = s.parent COLLATE NOCASE
-        AND NOT EXISTS (SELECT 1 FROM ids WHERE id != t.id
+SELECT json_quote(CASE WHEN r.threaded
+  OR EXISTS (SELECT 1 FROM received WHERE parent = r.id)
+  OR EXISTS (
+    SELECT 1 FROM sent s WHERE s.parent = r.id OR (
+        ?1 = 'imessage' AND s.at >= r.at AND length(s.parent) > 0
+        AND substr(r.id, 1, length(s.parent)) = s.parent COLLATE NOCASE
+        AND NOT EXISTS (SELECT 1 FROM ids WHERE id != r.id AND at <= s.at
             AND substr(id, 1, length(s.parent)) = s.parent COLLATE NOCASE)
     )
-  )";
+  ) THEN r.id END) FROM request r";
 
 /// The `hand_off` tool: hands a job off, says something to one, or asks from inside one.
 pub(crate) fn call(
