@@ -2,6 +2,7 @@
 //! daemon, each connected sense), and under `--probe` whether that is on main. Lanes install
 //! their own builds over each other; this line says what a machine actually runs.
 
+use ouro_core::process::OutputOnceEnded;
 use serde_json::{Value, json};
 use std::process::Command;
 
@@ -58,7 +59,7 @@ pub(crate) fn gh_api(path: &str, jq: &str) -> Result<String, NoAnswer> {
         .args(["api", path, "--jq", jq]);
     ouro_core::exec::find_program(&mut gh);
     let out = gh
-        .output()
+        .output_once_ended()
         .map_err(|e| NoAnswer::NoAccess(format!("couldn't run `gh`: {e}")))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())

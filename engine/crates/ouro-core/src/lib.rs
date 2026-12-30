@@ -16,6 +16,7 @@ pub mod ouro_cli;
 pub mod panics;
 pub mod policy;
 pub mod private_files;
+pub mod process;
 pub mod redact;
 pub mod subagent;
 pub mod telemetry;
