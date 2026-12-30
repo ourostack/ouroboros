@@ -425,7 +425,7 @@ fn when_and_who(block: &str) -> Option<String> {
 }
 
 /// The trust in a turn's opening evidence.
-fn trust_of(block: &str) -> Option<Trust> {
+pub(crate) fn trust_of(block: &str) -> Option<Trust> {
     let line = block.lines().find_map(|l| l.strip_prefix("trust: "))?;
     Trust::ALL
         .into_iter()

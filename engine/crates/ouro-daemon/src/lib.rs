@@ -726,13 +726,24 @@ struct BundleVersion {
     extensions: Arc<BundleExtensions>,
     /// `list_skills` and `load_skill` over `extensions`, built when a turn first needs them.
     skill_tools: OnceLock<Arc<SkillTools>>,
-    /// The agent's instructions, then its skills. The same on every turn until a skill changes,
-    /// so it stays in the cached prefix.
+    prompt: Arc<SkillsPrompt>,
+    next: OnceLock<Box<BundleVersion>>,
+}
+
+/// The skills an agent's instructions list, and those instructions with the list once a turn has
+/// used them. Bundle versions share it until a skill is edited or goes, so it stays in the cached
+/// prefix. Skills that join later, as Desk's do when its download outlasts the start, don't change
+/// it: each conversation is told of those once ([`BundleVersion::late_skills`]).
+struct SkillsPrompt {
+    extensions: Arc<BundleExtensions>,
     instructions: OnceLock<String>,
     /// The same for a guest's turn, which isn't told of Desk.
     guest_instructions: OnceLock<String>,
-    next: OnceLock<Box<BundleVersion>>,
 }
+
+/// Says that skills came after a conversation's instructions were written. The turn-context
+/// contract has a later block replace this one, so it says that these stay.
+const LATE_SKILLS: &str = "These skills joined after your instructions were written. You have them on later turns too; load one with load_skill, like those your instructions list:";
 
 /// The agent's own `instructions` say how to use Desk, whose tools a guest's turn doesn't have.
 fn instructions_for(instructions: &str, trust: Trust) -> &str {
@@ -747,12 +758,50 @@ impl BundleVersion {
     fn new(bundle: Bundle, extensions: Arc<BundleExtensions>) -> Self {
         Self {
             bundle,
+            prompt: Arc::new(SkillsPrompt {
+                extensions: Arc::clone(&extensions),
+                instructions: OnceLock::new(),
+                guest_instructions: OnceLock::new(),
+            }),
             extensions,
             skill_tools: OnceLock::new(),
-            instructions: OnceLock::new(),
-            guest_instructions: OnceLock::new(),
             next: OnceLock::new(),
         }
+    }
+
+    /// Keeps the skills list of `before` in the instructions if a turn was already sent it and
+    /// each skill `before` had is still here with the same description.
+    fn keeping_prompt_of(mut self, before: &BundleVersion) -> Self {
+        let now = &self.extensions.skills;
+        let same = |had: &ouro_hands::skills::Skill| {
+            now.get(&had.name)
+                .is_some_and(|skill| skill.prompt_line() == had.prompt_line())
+        };
+        let kept = &before.prompt;
+        let sent = kept.instructions.get().or(kept.guest_instructions.get());
+        if sent.is_some() && before.extensions.skills.list().all(same) {
+            self.prompt = Arc::clone(kept);
+        }
+        self
+    }
+
+    /// The lines for skills the instructions don't list and no block of `told` names, under
+    /// [`LATE_SKILLS`]. Empty when there are none.
+    fn late_skills(&self, told: &[&str]) -> String {
+        let listed = &self.prompt.extensions.skills;
+        let late = self.extensions.skills.list();
+        let late = late.filter(|skill| listed.get(&skill.name).is_none());
+        let late: Vec<String> = late
+            .map(|skill| neutralize_turn_context_tags(&skill.prompt_line()).into_owned())
+            .filter(|line| {
+                let whole = format!("\n{line}\n");
+                !told.iter().any(|block| block.contains(&whole))
+            })
+            .collect();
+        if late.is_empty() {
+            return String::new();
+        }
+        format!("{LATE_SKILLS}\n{}", late.join("\n"))
     }
 
     fn latest(&self) -> &BundleVersion {
@@ -772,18 +821,14 @@ impl BundleVersion {
 
     /// [`instructions_for`] a turn at `trust`, then what the agent's skills are and when each is for.
     fn instructions(&self, instructions: &str, trust: Trust) -> &str {
+        let prompt = &self.prompt;
         let kept = if trust.is_guest() {
-            &self.guest_instructions
+            &prompt.guest_instructions
         } else {
-            &self.instructions
+            &prompt.instructions
         };
         let instructions = instructions_for(instructions, trust);
-        kept.get_or_init(|| {
-            [instructions, &self.extensions.skills.for_prompt()]
-                .join("\n\n")
-                .trim_end()
-                .into()
-        })
+        kept.get_or_init(|| with_skills(instructions, &prompt.extensions.skills))
     }
 
     /// `tools`, telling of the newest version's skills and plugins.
@@ -802,6 +847,25 @@ impl BundleVersion {
             clock: Arc::clone(clock),
         })
     }
+}
+
+/// The evidence of earlier turns that this turn's model will be sent, reading `history` at
+/// `viewer`'s trust. A guest gets no higher trust's, a clean turn gets no history and nobody gets a
+/// removed message, so what only those said has to be said again.
+fn evidence_sent<'h>(req: &TurnRequest, viewer: Trust, history: &'h [Message]) -> Vec<&'h str> {
+    let sent = |block: &str| recent_exchange::trust_of(block).is_some_and(|trust| trust <= viewer);
+    history
+        .iter()
+        .filter(|m| !req.clean_context && m.removed.is_none())
+        .filter_map(turn_context_of)
+        .filter(|block| !viewer.is_guest() || sent(block))
+        .collect()
+}
+
+/// `instructions`, then what each of `skills` is and when it is for.
+fn with_skills(instructions: &str, skills: &ouro_hands::skills::SkillRegistry) -> String {
+    let told = [instructions, &skills.for_prompt()].join("\n\n");
+    told.trim_end().into()
 }
 
 /// The daemon's tools, with `list_skills`, `load_skill` and the plugins in `sense_status` answered
@@ -5605,7 +5669,8 @@ impl Daemon {
                 Arc::clone(&latest.extensions)
             }
         };
-        let version = BundleVersion::new(watcher.bundle().clone(), extensions);
+        let version =
+            BundleVersion::new(watcher.bundle().clone(), extensions).keeping_prompt_of(latest);
         let configured = version.bundle.agent.clone();
         // Only this method appends, under the watcher's lock, so `latest` has no successor yet.
         let _ = latest.next.set(Box::new(version));
@@ -6357,7 +6422,8 @@ impl Daemon {
             "instructions".into(),
             instructions_for(&self.instructions, trust).len(),
         ));
-        sections.push(("skills".into(), self.extensions().skills.for_prompt().len()));
+        let listed = &self.versions.latest().prompt.extensions.skills;
+        sections.push(("skills".into(), listed.for_prompt().len()));
         sections.push((
             "turn-context".into(),
             ouro_mind::prompt::TURN_CONTEXT_CONTRACT.len(),
@@ -6366,10 +6432,14 @@ impl Daemon {
     }
 
     /// The config sub-agents start from. A sub-agent's first message is its task, with no
-    /// evidence on it, so the turn's `evidence` goes in an uncached second system block.
+    /// evidence on it, so the turn's `evidence` goes in an uncached second system block. Its
+    /// conversation is new, so its instructions list every skill there is now.
     fn subagent_turn_config(&self, req: &TurnRequest, model: &str, evidence: &str) -> TurnConfig {
         let mut cfg = self.lane_turn_config(req, model);
+        let instructions = instructions_for(&self.instructions, cfg.trust);
+        let now = with_skills(instructions, &self.extensions().skills);
         let mut input = self.prompt_input(&cfg);
+        input.static_instructions = &now;
         input.volatile_context = Some(evidence);
         cfg.system = ouro_mind::assemble(&input).system;
         cfg
@@ -6991,6 +7061,11 @@ impl Daemon {
             self.turn_evidence(req)
         };
         mailbox.beat();
+        // The trust the stored history is read at, for what the model is sent and what it was told.
+        let history_trust = self
+            .view(req, &shared.arc, &req.session)
+            .for_board(req)
+            .history_trust(req.trust);
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
         if req.session.starts_with("imessage:") {
@@ -6998,17 +7073,7 @@ impl Daemon {
                 Some(host) => host.check_imessage_sends(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
             };
-            // What this turn's model will be sent. A guest's turn gets no other trust's evidence, and
-            // a clean one gets no history, so what only they left out has to be said again.
-            let mine = format!("trust: {} (", format_trust(req.trust));
-            let told: Vec<&str> = history
-                .iter()
-                .filter(|_| !req.clean_context)
-                .filter_map(turn_context_of)
-                .filter(|block| {
-                    !req.trust.is_guest() || block.lines().any(|line| line.starts_with(&mine))
-                })
-                .collect();
+            let told = evidence_sent(req, history_trust, &history);
             for send in sends.iter().rev() {
                 let at = format_utc_iso8601(send.at_ms);
                 let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
@@ -7099,7 +7164,6 @@ impl Daemon {
             cut_off.as_ref().map(|(start, _)| *start),
             &mut evidence,
         ));
-        let history_trust = view.history_trust(req.trust);
         let chat_history = Arc::new(chat_history::ChatHistory::new(
             history.clone(),
             Arc::clone(&self.redactor),
@@ -7228,11 +7292,19 @@ impl Daemon {
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         self.append_caller_claims(req, &mut evidence);
-        let user_message = attach_turn_context(&user_message, &evidence);
+        let with_evidence = |history: &[Message]| {
+            let mut evidence = evidence.clone();
+            if !private_notice {
+                let told = evidence_sent(req, history_trust, history);
+                push_line(&mut evidence, &self.versions.latest().late_skills(&told));
+            }
+            attach_turn_context(&user_message, &evidence)
+        };
+        let mut opening_message = with_evidence(&history);
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
         // the estimate only when the session has no measure yet.
-        let new_message = estimate_tokens(std::slice::from_ref(&user_message));
+        let new_message = estimate_tokens(std::slice::from_ref(&opening_message));
         let (measured, measured_by) = match self.measured_prompt_tokens(&req.session) {
             Some(prompt) => (
                 usize::try_from(prompt)
@@ -7256,6 +7328,8 @@ impl Daemon {
         if trim.trimmed() {
             drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
             history.drain(..trim.messages_dropped);
+            // The trim may have dropped the message that told of the late skills.
+            opening_message = with_evidence(&history);
             log.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -7396,7 +7470,7 @@ impl Daemon {
         };
         account_idle_notes(&cancel, &history[..mine]);
         resume::restore_read_notes(&history[mine..], key, &cancel);
-        let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
+        let outcome = run_turn_observed(&deps, &cfg, &mut history, opening_message, observer);
         // Another attempt has this turn now, and settles whatever is left of it.
         if cancel.is_abandoned() {
             return Ok(report(key, "cancelled", ""));
@@ -8389,6 +8463,27 @@ mod approval_durability_tests {
         let (parsed, prompt) = ask("three");
         assert_eq!(parsed, 3);
         assert!(prompt.contains("leaves from the south quay"), "{prompt}");
+    }
+
+    #[test]
+    fn evidence_only_a_removed_message_or_a_higher_trust_said_was_not_sent() {
+        let said = |trust: Trust| {
+            let who = format_trust(trust);
+            let block = format!("sense: cli\ntrust: {who} (from the sender)");
+            attach_turn_context(&Message::user_text("hi"), &block)
+        };
+        let mut removed = said(Trust::Acquaintance);
+        removed.removed = Some("the agent took it out".into());
+        let history = [said(Trust::Family), said(Trust::Acquaintance), removed];
+        let mut req = TurnRequest::new("s", "hi");
+        req.trust = Trust::Family;
+        let sent = |req: &TurnRequest, viewer| evidence_sent(req, viewer, &history).len();
+        assert_eq!(sent(&req, Trust::Family), 2);
+        assert_eq!(sent(&req, Trust::Acquaintance), 1);
+        // A Family sender in a group with someone unknown in it reads the history as a friend.
+        assert_eq!(sent(&req, Trust::Friend), 1);
+        req.clean_context = true;
+        assert_eq!(sent(&req, Trust::Family), 0);
     }
 
     #[test]

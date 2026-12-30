@@ -119,29 +119,84 @@ fn every_turn_is_told_its_skills_and_when_each_is_for() {
     };
     let skill = "---\nname: expenses\ndescription: Use when someone paid for something, or asks what they spent. Not for budgets.\n---\nAttach every receipt.\n";
     let line = "\n- expenses: Use when someone paid for something, or asks what they spent. Not for budgets.";
-    assert!(!told("hello").contains("expenses"));
+    let first = told("hello");
+    assert!(!first.contains("expenses"));
 
+    // One that joins leaves the cached prefix as it was, and the conversation is told of it once.
     write(&root, "skills/expenses/SKILL.md", skill);
-    let with = told("hello");
-    assert!(with.contains(line), "{with}");
-    assert!(!with.contains("Attach every receipt."), "{with}");
-    assert_eq!(told("again"), with, "the cached prefix stays the same");
+    for text in ["hello", "again"] {
+        assert_eq!(told(text), first);
+        let sent = model.seen.lock().unwrap().last().unwrap().clone();
+        let sent: Vec<&str> = sent.messages.iter().filter_map(turn_context_of).collect();
+        assert_eq!(sent.concat().matches(line).count(), 1, "{sent:?}");
+        assert!(!sent.concat().contains("Attach every receipt."), "{sent:?}");
+    }
+    let other = TurnRequest::new("other", "hello");
+    d.run_turn(&other, &model).unwrap();
+    let sent = model.seen.lock().unwrap().last().unwrap().clone();
+    let block = sent.messages.last().and_then(turn_context_of).unwrap();
+    assert!(block.contains(line), "{block}");
 
     write(
         &root,
         "skills/expenses/SKILL.md",
         &skill.replace("paid for", "bought"),
     );
-    assert!(told("hello").contains("Use when someone bought something"));
+    let edited = told("hello");
+    assert!(edited.contains("Use when someone bought something"));
+    // A new start lists it with the rest, and says nothing more.
+    let d = Daemon::open(&root).unwrap();
+    d.run_turn(&TurnRequest::new("new", "hello"), &model)
+        .unwrap();
+    assert_eq!(model.system(), edited);
+    let sent = model.seen.lock().unwrap().last().unwrap().clone();
+    let block = sent.messages.last().and_then(turn_context_of).unwrap();
+    assert!(!block.contains("expenses"), "{block}");
+
+    std::fs::remove_file(root.join("skills/expenses/SKILL.md")).unwrap();
+    d.run_turn(&TurnRequest::new("new", "hello"), &model)
+        .unwrap();
+    assert!(!model.system().contains("expenses"));
 }
 
-/// Loads the skill `expenses` when a habit's prompt asks it to, and keeps what it was sent.
+/// A Family sender's turn in a group with someone unknown in it is sent its earlier Family turns
+/// without their context, so what only those said has to be said again.
+#[test]
+fn a_family_turn_in_a_group_with_an_unknown_member_is_told_again_of_a_late_skill() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let model = Capturing::default();
+    let told = |trust: Trust, text: &str| {
+        let mut req = TurnRequest::new("chat:orchard-group", text);
+        req.trust = trust;
+        req.group = Some(Default::default());
+        d.run_turn(&req, &model).unwrap();
+        let sent = model.seen.lock().unwrap().last().unwrap().clone();
+        let sent: Vec<&str> = sent.messages.iter().filter_map(turn_context_of).collect();
+        sent.concat()
+            .matches("\n- expenses: Files receipts.")
+            .count()
+    };
+    assert_eq!(told(Trust::Family, "hello"), 0);
+    let skill = "---\nname: expenses\ndescription: Files receipts.\n---\nAttach each one.\n";
+    write(&root, "skills/expenses/SKILL.md", skill);
+    for text in ["hello again", "and again"] {
+        assert_eq!(told(Trust::Family, text), 1);
+    }
+    // It is sent the whole of a turn of lower trust, so what that one said isn't said again.
+    assert_eq!(told(Trust::Acquaintance, "hi all"), 1);
+    assert_eq!(told(Trust::Family, "hello, you"), 1);
+}
+
+/// Loads the skill `expenses` when a habit's prompt asks it to, and keeps what the habit was sent.
 #[derive(Default)]
 struct LoadsExpenses(Mutex<String>);
 
 impl ModelExecutor for LoadsExpenses {
     fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
         let mut r = r.clone();
+        let habit = (r.messages.iter()).any(|m| m.text().contains("File expenses."));
         let asked = r
             .messages
             .last()
@@ -151,10 +206,10 @@ impl ModelExecutor for LoadsExpenses {
                 r#"/tool load_skill {"name":"expenses"}"#,
             )];
         }
-        self.0
-            .lock()
-            .unwrap()
-            .push_str(&format!("{:?}{:?}", r.system, r.messages));
+        if habit {
+            let sent = format!("{:?}{:?}", r.system, r.messages);
+            self.0.lock().unwrap().push_str(&sent);
+        }
         SyntheticModel.complete(&r, c)
     }
 }
