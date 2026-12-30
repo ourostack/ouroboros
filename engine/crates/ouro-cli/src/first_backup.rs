@@ -247,6 +247,29 @@ fn io(e: std::io::Error) -> String {
     format!("couldn't read or save the first backup: {e}")
 }
 
+struct BackupLock(fs::File);
+
+impl BackupLock {
+    fn acquire(root: &Path) -> Result<Self, String> {
+        let file = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("state/first-backup.lock"))
+            .map_err(io)?;
+        file.try_lock()
+            .map_err(|_| "another up is checking the backup")?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for BackupLock {
+    fn drop(&mut self) {
+        // A fork can retain a copy of the description after this scope ends.
+        let _ = self.0.unlock();
+    }
+}
+
 pub(crate) fn for_up(root: &Path) -> Option<Report> {
     let record = root.join("state/first-backup.json");
     if matches!(record.try_exists(), Ok(false)) {
@@ -260,14 +283,7 @@ pub(crate) fn for_up(root: &Path) -> Option<Report> {
         until: Instant::now() + Duration::from_secs(60),
     };
     let back_up = || -> Result<Report, String> {
-        let lock = fs::File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join("state/first-backup.lock"))
-            .map_err(io)?;
-        lock.try_lock()
-            .map_err(|_| "another up is checking the backup")?;
+        let _lock = BackupLock::acquire(root)?;
         let mut copy: Copy = serde_json::from_slice(&fs::read(&attempt.record).map_err(io)?)
             .map_err(|_| "can't read state/first-backup.json")?;
         let previous = copy.confirmed;
@@ -297,4 +313,44 @@ pub(crate) fn for_up(root: &Path) -> Option<Report> {
         repository: None,
         revision: None,
     }))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_lock_releases_with_a_copied_file_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("state")).unwrap();
+        let owner = BackupLock::acquire(dir.path()).unwrap();
+        let copy = owner.0.try_clone().unwrap();
+        assert!(BackupLock::acquire(dir.path()).is_err());
+        let observer = fs::File::options()
+            .write(true)
+            .open(dir.path().join("state/first-backup.lock"))
+            .unwrap();
+        assert!(matches!(
+            observer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let independent = tempfile::tempdir().unwrap();
+        fs::create_dir(independent.path().join("state")).unwrap();
+        let other = BackupLock::acquire(independent.path()).unwrap();
+        drop(other);
+        drop(owner);
+        observer.try_lock().unwrap();
+        drop(copy);
+        assert!(BackupLock::acquire(dir.path()).is_err());
+        observer.unlock().unwrap();
+        let successor = BackupLock::acquire(dir.path()).unwrap();
+        assert!(matches!(
+            observer.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(successor);
+        observer.try_lock().unwrap();
+        observer.unlock().unwrap();
+    }
 }
