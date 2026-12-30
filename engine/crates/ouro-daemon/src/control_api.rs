@@ -679,13 +679,14 @@ fn show_progress(shown: &Weak<ServerState>) {
         if state.stop.load(Ordering::SeqCst) {
             return;
         }
-        let (daemon, now) = (&state.daemon, state.daemon.clock().now_ms());
-        let bundle = daemon.bundle();
+        let daemon = &state.daemon;
+        let (bundle, clock) = (daemon.bundle(), daemon.clock());
         let wrote = daemon
             .progress
-            .write(bundle.root(), state.started_at_ms, now);
+            .write(bundle.root(), state.started_at_ms, || clock.now_ms());
         // Told once, not at every try. A minder sees by the record's age that it is behind.
         if let (Err(error), false) = (&wrote, failed) {
+            let now = clock.now_ms();
             daemon.telemetry_sink().emit(
                 TelemetryEvent::new("control_api", "progress_not_written", Level::Warn, now)
                     .attr("error", error.to_string()),
@@ -3393,7 +3394,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (root, clock, daemon, server) = serve(dir.path());
         let shown = || {
-            daemon.progress.write(&root, T0, T0).unwrap();
+            daemon.progress.write(&root, T0, || T0).unwrap();
             crate::heart::progress::read(&root, T0).unwrap()
         };
         assert_eq!(shown().answered_ms, T0, "it has kept nobody waiting yet");
