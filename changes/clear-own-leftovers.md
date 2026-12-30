@@ -1,0 +1,1 @@
+An agent now clears up after itself. When a piece of work is over, it removes the copies, downloads, test folders and checkouts it made, once what matters in them is saved and nothing still uses them. They used to stay until the computer's disk ran short.

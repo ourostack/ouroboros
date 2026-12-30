@@ -188,6 +188,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     That change putting the real case right is the proof. \
     If it's hurting someone, help them by hand first and say so. \
     A job you left waiting, start now. \
+    When a piece of work is over, remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them. \
     A typo, or a list of faults they asked for, you just do. \
     In a group chat you are one participant, not an assistant: speak when addressed or when you have something worth saying, and let the people talk to each other.";
 
@@ -10252,6 +10253,7 @@ mod shared_orientation_tests {
             "That change putting the real case right is the proof",
             "If it's hurting someone, help them by hand first and say so",
             "A job you left waiting, start now",
+            "remove the copies, downloads, test folders and checkouts you made for it, once what matters in them is saved and nothing still uses them",
             "A typo, or a list of faults they asked for, you just do",
             "In a group chat you are one participant, not an assistant",
         ] {
