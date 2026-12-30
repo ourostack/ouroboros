@@ -6,6 +6,23 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+/// The longest row id Desk takes (`ID_LIMIT` in its `steps.js`, read on 2026-12-30 and sure).
+const ID_LIMIT: usize = 40;
+
+fn finished(state: &str) -> bool {
+    matches!(state, "delivered" | "dropped")
+}
+
+/// What [`Cards::name_parts`] did.
+#[derive(Debug, Default)]
+pub(crate) struct Named {
+    /// The parts that got a row, by number.
+    pub rows: Vec<(usize, String)>,
+    /// While a part's row still has to be added: the card's rows that no open ask has, with their
+    /// states. One of them may already be that part.
+    pub others: Vec<(String, String)>,
+}
+
 pub(crate) fn row_id(id: &str) -> bool {
     id.split('-').all(|word| {
         !word.is_empty()
@@ -132,21 +149,36 @@ fn table(card: &str) -> Option<Table> {
     Some(rows)
 }
 
-/// A row name made from a part's words, for a row that doesn't exist yet.
+/// The longest name a new row starts from. Desk's own limit is 40 (`ID_LIMIT` in its `steps.js`, read
+/// on 2026-12-30 and sure); the other 4 leave room for `-999`.
+const LONGEST: usize = 36;
+
+fn cut(name: &str) -> &str {
+    let end = name.len().min(LONGEST);
+    name.get(..end).unwrap_or(name).trim_end_matches('-')
+}
+
+/// A name for a new row, made from a part's words. A word that isn't plain ASCII is left out whole,
+/// since half of one can't be read.
 fn name_from(words: &str, number: usize) -> String {
-    const WORDS: usize = 6;
-    let plain = words.to_ascii_lowercase().replace(['\'', '’'], "");
-    let name = plain
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .take(WORDS)
-        .collect::<Vec<_>>()
-        .join("-");
-    if name.is_empty() {
-        format!("part-{number}")
-    } else {
-        name
+    let plain = words.to_lowercase().replace(['\'', '’'], "");
+    let mut name = String::new();
+    for word in plain.split(|c: char| !c.is_alphanumeric()) {
+        if word.is_empty() || !word.is_ascii() {
+            continue;
+        }
+        if name.is_empty() {
+            name = cut(word).to_string();
+        } else if name.len() + 1 + word.len() <= LONGEST {
+            name = format!("{name}-{word}");
+        } else {
+            break;
+        }
     }
+    if name.is_empty() {
+        name = format!("part-{number}");
+    }
+    name
 }
 
 fn notice(row: &str) -> String {
@@ -247,90 +279,120 @@ impl Cards {
             .collect()
     }
 
-    /// Drops the links to rows that were never added to the ask's card, before it moves to another.
-    pub(crate) fn leave(&mut self, root: &Path, body: &mut Value) {
-        let Some(card) = body["keptBy"].as_str().map(|by| format!("{by}#")) else {
-            return;
-        };
-        for step in self.steps(root, body) {
-            let missing =
-                |row: &CardRow| row.state == RowState::Missing && row.id.starts_with(&card);
-            if step.row.as_ref().is_some_and(missing) {
-                body["steps"][step.number - 1]["keptBy"] = Value::Null;
-            }
-        }
-    }
-
-    /// Gives each unfinished part of `body` that is only in words a row of its own on the ask's card,
-    /// and returns the card's other unfinished rows when it named any, in case one of them already is
-    /// that part. `taken` are the rows other asks have. A new name never matches a row that exists: a
-    /// card often has a `tell-sam` from an ask that is over.
+    /// Gives each unfinished part of `body` that is only in words a row of its own on the ask's card.
+    /// `taken` are the rows other open asks have. When the ask has just moved here from the card
+    /// `from`, the parts whose rows were never added there come along; any other link stays.
+    ///
+    /// A new name is never one that is on the card, whatever its state: a card often has a delivered
+    /// `tell-sam` from an ask that is over. The agent is shown those rows instead, to link one if it
+    /// is the part.
     pub(crate) fn name_parts(
         &mut self,
         root: &Path,
         body: &mut Value,
         taken: &HashSet<String>,
-    ) -> Vec<String> {
+        from: Option<&str>,
+    ) -> Named {
+        let mut found = Named::default();
         let Some(card) = body["keptBy"].as_str().filter(|by| by.contains('/')) else {
-            return Vec::new();
+            return found;
         };
         let card = card.to_string();
-        let words: Vec<_> = self
-            .steps(root, body)
-            .into_iter()
-            .filter(|step| step.row.is_none())
-            .map(|step| (step.number, step.text))
-            .collect();
+        let moved = from
+            .filter(|from| *from != card)
+            .filter(|from| {
+                let page = self.page(root, from);
+                page.is_some_and(|page| page.status != "cancelled" && page.rows.is_some())
+            })
+            .map(|from| format!("{from}#"));
+        let left = self.steps(root, body);
         let Some(page) = self.page(root, &card).filter(|page| page.open()) else {
-            return Vec::new();
+            return found;
         };
-        let Some(table) = page.rows.as_ref().filter(|_| !words.is_empty()) else {
-            return Vec::new();
+        let Some(table) = &page.rows else {
+            return found;
         };
         let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
-        let own: HashSet<String> = steps
-            .iter()
-            .flat_map(|s| [s["keptBy"].as_str(), s["step"].as_str()])
-            .flatten()
-            .map(|by| by.rsplit('#').next().unwrap_or(by).to_string())
-            .collect();
-        let mut named = false;
-        let mut used = own.clone();
-        for (number, text) in words {
-            let step = &mut steps[number - 1];
-            // It is linked already, to something that isn't a row.
-            if !step["keptBy"].is_null() {
-                continue;
+        let mut own = HashSet::new();
+        let mut unnamed = Vec::new();
+        for step in left {
+            let linked = !steps[step.number - 1]["keptBy"].is_null();
+            let name = match &step.row {
+                Some(row) if linked => moved
+                    .as_ref()
+                    .filter(|_| row.state == RowState::Missing)
+                    .and_then(|from| row.id.strip_prefix(from.as_str()))
+                    .map(str::to_string),
+                None if linked => None,
+                // Its words are a row's id. One short word may only look like one, so it needs a row
+                // here that is unfinished and nobody else's.
+                Some(row) => {
+                    let theirs = taken.contains(&row.id);
+                    let live = matches!(&row.state, RowState::Recorded(state) if !finished(state));
+                    let meant = step.text.contains('-') || (live && !theirs);
+                    (!meant || step.text.len() > ID_LIMIT)
+                        .then(|| name_from(&step.text, step.number))
+                }
+                None => Some(name_from(&step.text, step.number)),
+            };
+            match (name, step.row) {
+                (Some(name), _) => unnamed.push((step.number, name)),
+                (None, Some(row)) => {
+                    own.insert(row.id);
+                }
+                (None, None) => {}
             }
-            let name = name_from(&text, number);
+        }
+        for (number, name) in unnamed {
+            let free = |row: &str| {
+                let id = format!("{card}#{row}");
+                !table.contains_key(row) && !taken.contains(&id) && !own.contains(&id)
+            };
             let mut row = name.clone();
             let mut n = 1;
-            while used.contains(&row)
-                || table.contains_key(&row)
-                || taken.contains(&format!("{card}#{row}"))
-            {
+            while !free(&row) {
                 n += 1;
-                row = format!("{name}-{n}");
+                row = format!("{}-{n}", cut(&name));
             }
-            step["keptBy"] = json!(format!("{card}#{row}"));
-            used.insert(row);
-            named = true;
+            let id = format!("{card}#{row}");
+            steps[number - 1]["keptBy"] = json!(id);
+            own.insert(id.clone());
+            found.rows.push((number, id));
         }
-        let mut others: Vec<_> = table
-            .iter()
-            .filter(|(id, (state, _))| {
-                named
-                    && !own.contains(*id)
-                    && !taken.contains(&format!("{card}#{id}"))
-                    && !matches!(state.as_str(), "delivered" | "dropped")
-            })
-            .map(|(id, _)| format!("{card}#{id}"))
-            .collect();
-        others.sort();
-        others
+        let adding = own.iter().any(|id| {
+            let row = id.strip_prefix(&card).and_then(|id| id.strip_prefix('#'));
+            row.is_some_and(|row| !table.contains_key(row))
+        });
+        if adding {
+            found.others = table
+                .iter()
+                .map(|(row, (state, _))| (format!("{card}#{row}"), state.clone()))
+                .filter(|(id, _)| !own.contains(id) && !taken.contains(id))
+                .collect();
+            found.others.sort();
+        }
+        found
     }
 
-    /// Suggest only the missing parts. Never overwrite a row's evidence or copy private words.
+    /// The row of the part `number` and its state, if the card still shows that part as unfinished.
+    pub(crate) fn unfinished(
+        &mut self,
+        root: &Path,
+        body: &Value,
+        number: usize,
+    ) -> Option<(String, String)> {
+        let mut steps = self.steps(root, body).into_iter();
+        let row = steps.find(|step| step.number == number)?.row?;
+        let (card, _) = row.id.split_once('#')?;
+        let open = self.page(root, card)?.open();
+        match row.state {
+            RowState::Recorded(state) if open && !finished(&state) => Some((row.id, state)),
+            _ => None,
+        }
+    }
+
+    /// Suggest only the missing parts. Never overwrite a row's evidence, or copy what the person
+    /// said: a new row's name comes from the agent's own words for that part.
     pub(crate) fn updates(&mut self, root: &Path, body: &Value) -> Vec<Value> {
         self.steps(root, body)
             .into_iter()

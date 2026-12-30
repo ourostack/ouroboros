@@ -1909,7 +1909,7 @@ fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
     assert_eq!(tick["step_number"], 2);
     assert_eq!(tick["left"], 1);
     assert!(
-        after.contains("1 done, nobody linked: #1 check proof; on show/open-day [prints]"),
+        after.contains("1 done, nobody linked: #1 check proof (no row show/open-day#check-proof); on show/open-day [prints]"),
         "{after}"
     );
     assert!(finish(json!({"step_number":2})).is_string());
