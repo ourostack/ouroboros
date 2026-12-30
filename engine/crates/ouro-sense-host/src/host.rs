@@ -354,6 +354,42 @@ struct Conv {
     left_out: Vec<LeftOut>,
 }
 
+#[derive(Clone)]
+struct DirectAnswer {
+    chat: String,
+    turn: String,
+    finished: bool,
+    direct: bool,
+    key: String,
+    question: String,
+    message_id: String,
+    text: String,
+    in_reply_to: Option<String>,
+    thread_id: Option<String>,
+}
+
+impl DirectAnswer {
+    fn new(chat: &str, turn: &str, job: &Job, handed: &Handed<'_>, direct: bool) -> Self {
+        Self {
+            chat: chat.to_string(),
+            turn: turn.to_string(),
+            finished: false,
+            direct,
+            key: handed.key.to_string(),
+            question: side::question(&job.key).to_string(),
+            message_id: job
+                .params
+                .transport_meta
+                .get("message_id")
+                .and_then(id_text)
+                .unwrap_or_else(|| job.params.idempotency_key.clone()),
+            text: handed.text.to_string(),
+            in_reply_to: handed.in_reply_to.map(str::to_string),
+            thread_id: job.params.thread_id.clone(),
+        }
+    }
+}
+
 /// Hand-offs judged separately, still running until their shared wake has been recorded.
 struct LeftOut {
     sense: String,
@@ -756,6 +792,7 @@ struct Inner {
     silent: Mutex<HashMap<String, Sender<()>>>,
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<HashMap<String, Conv>>,
+    direct_answers: Mutex<Vec<DirectAnswer>>,
     active_keys: Mutex<HashSet<String>>,
     queued: AtomicUsize,
     /// The agent's other copies, when it may have any.
@@ -1038,6 +1075,7 @@ impl Host {
                 silent: Mutex::new(HashMap::new()),
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::new(HashMap::new()),
+                direct_answers: Mutex::new(Vec::new()),
                 active_keys: Mutex::new(HashSet::new()),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
@@ -1396,7 +1434,9 @@ impl Host {
     /// Hands a message to the turn running in a chat instead of sending it past that turn (see
     /// [`relay`]). The session it comes from is trusted at `trust`. With no turn there, or from
     /// the chat's own session or its side turn, answers [`Relayed::NoRunningTurn`] having
-    /// journaled nothing, and the caller sends it. Refused while outbound messaging is paused.
+    /// journaled nothing, and the caller sends it. An authorized session also sends directly
+    /// when the turn is already still or the person has waited for a word. Refused while
+    /// outbound messaging is paused.
     pub fn relay(
         &self,
         sense_id: &str,
@@ -1518,6 +1558,112 @@ impl Host {
         else {
             return Ok(Relayed::NoRunningTurn);
         };
+        if trust >= bound.effective {
+            let pending = conv
+                .unheard
+                .message(handed.in_reply_to.unwrap_or_default())
+                .or_else(|| conv.unheard.latest_message())
+                .into_iter()
+                .chain(conv.queue.iter().rev())
+                .chain(conv.turn.absorbed.iter().rev())
+                .chain(std::iter::once(&conv.turn.opening))
+                .find(|candidate| {
+                    !candidate.is_handed()
+                        && candidate.params.sender_external_id == job.params.sender_external_id
+                        && handed.in_reply_to.is_none_or(|id| {
+                            candidate.params.idempotency_key == id
+                                || candidate
+                                    .params
+                                    .transport_meta
+                                    .get("message_id")
+                                    .and_then(id_text)
+                                    .as_deref()
+                                    == Some(id)
+                        })
+                })
+                .cloned();
+            let opening = conv.turn.opening.clone();
+            let mut candidates = vec![opening.clone()];
+            candidates.extend(
+                conv.turn
+                    .read()
+                    .filter(|job| !job.is_handed())
+                    .map(|job| job.clone()),
+            );
+            candidates.extend(
+                conv.turn
+                    .mailbox
+                    .iter()
+                    .flat_map(|mailbox| mailbox.steers.iter().flatten())
+                    .filter(|job| !job.is_handed())
+                    .cloned(),
+            );
+            candidates.extend(conv.queue.iter().filter(|job| !job.is_handed()).cloned());
+            if let Some(pending) = pending {
+                candidates.push(pending);
+            }
+            candidates.retain(|candidate| {
+                candidate.params.sender_external_id == job.params.sender_external_id
+            });
+            let question = if let Some(id) = handed.in_reply_to {
+                candidates
+                    .iter()
+                    .rev()
+                    .find(|job| {
+                        job.params.idempotency_key == id
+                            || job
+                                .params
+                                .transport_meta
+                                .get("message_id")
+                                .and_then(id_text)
+                                .as_deref()
+                                == Some(id)
+                    })
+                    .cloned()
+                    .unwrap_or(opening)
+            } else if candidates.len() == 1 {
+                opening
+            } else {
+                let keys = candidates
+                    .iter()
+                    .map(|job| job.key.clone())
+                    .collect::<Vec<_>>();
+                let latest = self.newest_question(&keys)?.0;
+                candidates
+                    .iter()
+                    .rev()
+                    .find(|job| side::question(ouro_arc::answers(&job.key)) == latest)
+                    .cloned()
+                    .ok_or("the selected relay question is missing")?
+            };
+            let still = conv
+                .turn
+                .mailbox
+                .as_ref()
+                .is_some_and(|mailbox| side::Unheard::stood_still(mailbox.token.still()));
+            let waiting = conv.unheard.waiting_since(&question.key, self.now());
+            let unanswered = match waiting {
+                Some(came) => self
+                    .reached_chat(
+                        &transport,
+                        conversation_id,
+                        question.params.thread_id.as_deref(),
+                        came,
+                    )?
+                    .is_none(),
+                None => false,
+            };
+            if still || unanswered {
+                lock(&self.inner.direct_answers).push(DirectAnswer::new(
+                    &ck,
+                    &conv.turn.key,
+                    &question,
+                    handed,
+                    true,
+                ));
+                return Ok(Relayed::NoRunningTurn);
+            }
+        }
         if !lock(&self.inner.active_keys).insert(key.clone()) {
             return Ok(Relayed::AlreadyHanded);
         }
@@ -2845,6 +2991,7 @@ impl Host {
     fn release(&self, key: &str) {
         lock(&self.inner.active_keys).remove(key);
         self.inner.queued.fetch_sub(1, Ordering::SeqCst);
+        self.forget_finished_direct_answers();
         let (m, cv) = &self.inner.idle;
         let _g = lock(m);
         cv.notify_all();
@@ -3432,6 +3579,24 @@ impl Host {
         if starts {
             self.note_writing(ctx.job, true, false);
         }
+        if let Some(answer) = self.stream_answer(ctx.job, None, false)
+            && stream.direct_answer.as_ref() != Some(&answer)
+        {
+            stream.direct_answer = Some(answer);
+            if self
+                .stream_answer(ctx.job, Some(&stream.buffer), true)
+                .is_some()
+                && let Some(id) = stream.id.take()
+            {
+                self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
+            }
+        }
+        if self
+            .stream_answer(ctx.job, Some(&stream.buffer), true)
+            .is_some()
+        {
+            return;
+        }
         // A sense that only sends the final answer can never show pre-tool words. They
         // might be followed by rest, so they must not start typing in a group either.
         if !ctx.link.capabilities.streaming_edits
@@ -3467,7 +3632,26 @@ impl Host {
     ) {
         self.note_writing(ctx.job, false, false);
         let shows = &ctx.link.capabilities;
-        if !shows.typing || !shows.streaming_edits {
+        let competing = self
+            .stream_answer(ctx.job, Some(&stream.buffer), false)
+            .is_some();
+        if competing {
+            match self.wait_stream_answer(ctx.job, &stream.buffer) {
+                Ok(Some(_)) => {
+                    let said = std::mem::take(stream);
+                    if let Some(id) = said.id {
+                        self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
+                    }
+                    return;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.alert("outbound_repeat_check_failed", &ctx.job.key, &error);
+                    return;
+                }
+            }
+        }
+        if !competing && (!shows.typing || !shows.streaming_edits) {
             return;
         }
         let said = std::mem::take(stream);
@@ -3482,9 +3666,16 @@ impl Host {
                 self.typing(ctx.link, p, TypingState::Stop);
                 *active = false;
             }
-            let id = said.id.unwrap_or_else(|| stream_id(ctx));
+            let id = shows
+                .streaming_edits
+                .then(|| said.id.unwrap_or_else(|| stream_id(ctx)));
+            let kind = if shows.streaming_edits {
+                OutboundKind::StreamFinal
+            } else {
+                OutboundKind::Message
+            };
             // Not the turn's answer, so not one of the keys that say it was answered.
-            self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), &said.buffer);
+            self.deliver_notice(ctx, kind, id, &said.buffer);
             if buffered_group {
                 self.typing(ctx.link, p, TypingState::Stop);
             }
@@ -5426,11 +5617,74 @@ impl Host {
         let digest = digest_of(&payload);
         let supports = self.idempotent(link);
         let store = &self.inner.store;
+        let mut booking = lock(&self.inner.idle.0);
+        if approval.is_none() && params.composed_ui.is_none() && params.attachments.is_empty() {
+            let began = Instant::now();
+            loop {
+                match self.answer_from_another_session(params) {
+                    Ok(Some((sent, status))) if status == "reserved" || status == "attempted" => {
+                        self.emit(
+                            "answer_waiting_beside",
+                            Level::Info,
+                            &[("key", json!(key)), ("send", json!(sent))],
+                        );
+                        let Some(left) = SEND_TIMEOUT.checked_sub(began.elapsed()) else {
+                            self.alert(
+                                "outbound_repeat_check_failed",
+                                key,
+                                "another session's answer has not settled",
+                            );
+                            return false;
+                        };
+                        booking = self
+                            .inner
+                            .idle
+                            .1
+                            .wait_timeout(booking, left)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .0;
+                    }
+                    Ok(Some((sent, status))) => {
+                        self.emit(
+                            "answer_seen_to_beside",
+                            Level::Info,
+                            &[
+                                ("key", json!(key)),
+                                ("send", json!(sent)),
+                                ("status", json!(status)),
+                            ],
+                        );
+                        if params.stream_id.is_some() {
+                            let mut closing = params.clone();
+                            closing.text.clear();
+                            closing.idempotency_key = format!("stream-close:{key}");
+                            closing.kind = OutboundKind::StreamFinal;
+                            if let Err(error) =
+                                link.request(method::OUTBOUND, &closing, SEND_TIMEOUT)
+                            {
+                                self.alert(
+                                    "outbound_repeat_check_failed",
+                                    key,
+                                    &format!("could not close the original stream: {error}"),
+                                );
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        self.alert("outbound_repeat_check_failed", key, &error);
+                        return false;
+                    }
+                }
+            }
+        }
         // Atomically persist the write-once `side_effect_payloads` row AND begin its initial
         // `side_effect_journal` row in ONE SQLite `IMMEDIATE` transaction. Any payload
         // kind/identity conflict against a pre-existing write-once row (whether incoming is
         // `Approval` OR `NonApproval`) fails closed without modifying the journal or sending.
-        match store.begin_side_effect_with_payload(
+        let outcome = store.begin_side_effect_with_payload(
             &SideEffectAttempt {
                 idempotency_key: key,
                 action: method::OUTBOUND,
@@ -5443,7 +5697,9 @@ impl Host {
                 .as_ref()
                 .map(|ident| (ident.checkpoint_id.as_str(), ident.digest.as_str())),
             self.now(),
-        ) {
+        );
+        drop(booking);
+        match outcome {
             Ok(SideEffectWithPayloadOutcome::Started { stored, .. }) => {
                 let compatible = match approval.as_ref() {
                     Some(ident) => stored_payload_matches_approval(
@@ -6103,12 +6359,22 @@ impl Host {
             media::check_staged(&self.inner.config.media, m)
                 .map_err(|e| format!("attachment `{}` is not ready to send: {e}", m.name))?;
         }
+        let ck = conv_key(&transport, &conversation_id);
+        let thread_id = attachments
+            .is_empty()
+            .then(|| {
+                lock(&self.inner.direct_answers)
+                    .iter()
+                    .find(|send| send.chat == ck && send.key == idempotency_key)
+                    .and_then(|send| send.thread_id.clone())
+            })
+            .flatten();
         let params = OutboundParams {
             meta: SenseLink::blank_meta(),
             idempotency_key: idempotency_key.into(),
             transport,
             conversation_id,
-            thread_id: None,
+            thread_id,
             in_reply_to: in_reply_to.map(str::to_string),
             kind: OutboundKind::Message,
             stream_id: None,
@@ -6367,7 +6633,51 @@ impl Host {
         };
         // Two fresh call IDs can race. Keep the check and journal entry together, never
         // the wait for a receipt: the other caller must see the in-flight attempt.
-        let booking = imessage.then(|| lock(&self.inner.idle.0));
+        let mut booking = lock(&self.inner.idle.0);
+        if params.composed_ui.is_none() && params.attachments.is_empty() {
+            let began = Instant::now();
+            loop {
+                let competing = match self.direct_answer_racing_completion(params)? {
+                    Some(key) => Some((
+                        key.clone(),
+                        self.answer_status(&key)?.unwrap_or("reserved").to_string(),
+                    )),
+                    None => self.answer_from_another_session(params)?,
+                };
+                match competing {
+                    Some((sent, status)) if status == "reserved" || status == "attempted" => {
+                        self.emit(
+                            "answer_waiting_beside",
+                            Level::Info,
+                            &[("key", json!(idempotency_key)), ("send", json!(sent))],
+                        );
+                        let left = SEND_TIMEOUT.checked_sub(began.elapsed()).ok_or_else(|| {
+                            format!(
+                                "Identical reply `{sent}` is still unconfirmed; not sent again."
+                            )
+                        })?;
+                        let (next, waited) = self
+                            .inner
+                            .idle
+                            .1
+                            .wait_timeout(booking, left)
+                            .unwrap_or_else(|e| e.into_inner());
+                        booking = next;
+                        if waited.timed_out() {
+                            return Err(format!(
+                                "Identical reply `{sent}` is still unconfirmed; not sent again."
+                            ));
+                        }
+                    }
+                    Some((sent, status)) => {
+                        return Err(format!(
+                            "An identical reply is already being sent under `{sent}` ({status}); not sent again."
+                        ));
+                    }
+                    None => break,
+                }
+            }
+        }
         if imessage
             && idempotency_key.starts_with("tool:send_message:")
             && let Some(why) = self.imessage_repeat(
@@ -6488,6 +6798,27 @@ impl Host {
                 if self.settle_ended_call(link, idempotency_key, None, &e, false) {
                     return Err(format!("sense `{sense_id}` failed to deliver: {e}"));
                 }
+                let priority = lock(&self.inner.direct_answers).iter().any(|send| {
+                    send.direct && send.chat == conv_key(&params.transport, conversation_id)
+                });
+                if !imessage && priority && e.imessage_refused() {
+                    store.record_refusal(idempotency_key, None, self.now()).map_err(|error| {
+                        self.alert("outbound_refusal_not_saved", idempotency_key, &error.to_string());
+                        format!("sense `{sense_id}` refused the send, but its outcome could not be saved: {error}")
+                    })?;
+                    self.emit(
+                        "outbound_refused",
+                        Level::Warn,
+                        &[
+                            ("key", json!(idempotency_key)),
+                            ("sense_id", json!(sense_id)),
+                            ("error", json!(e.to_string())),
+                        ],
+                    );
+                    return Err(format!(
+                        "sense `{sense_id}` refused this send; nothing was sent: {e}"
+                    ));
+                }
                 // The agent hears of the failure and decides what to do next, so recovery must
                 // never send this later on its own. It may have partly gone out: unknown.
                 if imessage {
@@ -6584,6 +6915,522 @@ impl Host {
                 format!("An identical iMessage is still unconfirmed. {CHECK_IMESSAGE}")
             }
         }))
+    }
+
+    /// Completes the pre-journal reservation, also when delivery failed before journaling.
+    pub fn reserve_turn_answer(
+        &self,
+        sense: &str,
+        conversation_id: &str,
+        handed: &Handed<'_>,
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        let Some(turn) = self.mailbox_turn(cancel) else {
+            return Ok(());
+        };
+        let transport = self.unprompted_transport(sense);
+        let ck = conv_key(&transport, &self.address_now(&transport, conversation_id));
+        let jobs = self
+            .on_conv(&ck, |conv| {
+                if conv.turn.key != turn {
+                    return None;
+                }
+                let opening = conv.turn.opening.clone();
+                Some(
+                    std::iter::once(opening)
+                        .chain(
+                            conv.turn
+                                .read()
+                                .filter(|job| !job.is_handed())
+                                .map(|job| job.clone()),
+                        )
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .flatten();
+        let Some(jobs) = jobs else {
+            return Ok(());
+        };
+        let keys = jobs.iter().map(|job| job.key.clone()).collect::<Vec<_>>();
+        let latest = self.newest_question(&keys)?.0;
+        let question = jobs.iter().rev().find(|job| match handed.in_reply_to {
+            Some(id) => {
+                job.params.idempotency_key == id
+                    || job
+                        .params
+                        .transport_meta
+                        .get("message_id")
+                        .and_then(id_text)
+                        .as_deref()
+                        == Some(id)
+            }
+            None => side::question(ouro_arc::answers(&job.key)) == latest,
+        });
+        if let Some(question) = question {
+            let mut answers = lock(&self.inner.direct_answers);
+            if !answers
+                .iter()
+                .any(|send| send.chat == ck && send.key == handed.key)
+            {
+                answers.push(DirectAnswer::new(&ck, &turn, question, handed, false));
+            }
+        }
+        Ok(())
+    }
+
+    fn reserve_side_answer(&self, ck: &str, job: &Job, _text: &str, handed: &Handed<'_>) {
+        let turn = self
+            .on_conv(ck, |conv| conv.turn.key.clone())
+            .unwrap_or_else(|| handed.key.to_string());
+        lock(&self.inner.direct_answers).push(DirectAnswer::new(ck, &turn, job, handed, false));
+    }
+
+    pub fn finish_direct_answer(&self, sense: &str, conversation_id: &str, key: &str) {
+        let transport = self.unprompted_transport(sense);
+        let ck = conv_key(&transport, &self.address_now(&transport, conversation_id));
+        if !lock(&self.inner.direct_answers)
+            .iter()
+            .any(|send| send.chat == ck && send.key == key)
+        {
+            return;
+        }
+        match self.inner.store.get_side_effect(key) {
+            Ok(None) => {
+                lock(&self.inner.direct_answers).retain(|send| send.chat != ck || send.key != key);
+            }
+            Ok(Some(_)) => {
+                for send in lock(&self.inner.direct_answers)
+                    .iter_mut()
+                    .filter(|send| send.chat == ck && send.key == key)
+                {
+                    send.finished = true;
+                }
+            }
+            Err(error) => self.alert("outbound_repeat_check_failed", key, &error.to_string()),
+        }
+        self.forget_finished_direct_answers();
+        let _booking = lock(&self.inner.idle.0);
+        self.inner.idle.1.notify_all();
+    }
+
+    fn forget_finished_direct_answers(&self) {
+        let convs = lock(&self.inner.convs);
+        let active = lock(&self.inner.active_keys);
+        let mut answers = lock(&self.inner.direct_answers);
+        let pending: HashSet<_> = answers
+            .iter()
+            .filter(|send| send.direct && !send.finished)
+            .map(|send| send.chat.clone())
+            .collect();
+        answers.retain(|send| {
+            !send.finished
+                || pending.contains(&send.chat)
+                || convs.contains_key(&send.chat)
+                || active.contains(&side::session(&send.chat))
+        });
+    }
+
+    fn reached_chat(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        thread_id: Option<&str>,
+        since: u64,
+    ) -> Result<Option<u64>, String> {
+        let sql = format!(
+            "SELECT max(j.resolved_at_ms) AS heard FROM side_effect_journal j \
+             JOIN side_effect_payloads p USING (idempotency_key) \
+             WHERE j.receipt IS NOT NULL AND j.resolved_at_ms >= {since} \
+             AND json_extract(p.payload, '$.transport') = {transport} \
+             AND json_extract(p.payload, '$.conversation_id') = {chat} \
+             AND json_extract(p.payload, '$.thread_id') IS {thread}",
+            transport = sql_text(transport),
+            chat = sql_text(conversation_id),
+            thread = thread_id.map(sql_text).unwrap_or_else(|| "NULL".into()),
+        );
+        let read = self
+            .inner
+            .store
+            .query_readonly(
+                &sql,
+                QueryOptions {
+                    max_rows: 1,
+                    max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                },
+            )
+            .map_err(|e| format!("could not read the chat's delivery journal: {e}"))?;
+        let heard = read
+            .rows
+            .first()
+            .and_then(|row| row.get("heard"))
+            .ok_or_else(|| "could not read the chat's delivery result".to_string())?;
+        if heard.is_null() {
+            Ok(None)
+        } else {
+            heard
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| "could not read the chat's delivery timestamp".to_string())
+        }
+    }
+
+    fn direct_answer_racing_completion(
+        &self,
+        params: &OutboundParams,
+    ) -> Result<Option<String>, String> {
+        let ck = conv_key(&params.transport, &params.conversation_id);
+        let target = lock(&self.inner.direct_answers)
+            .iter()
+            .find(|send| send.chat == ck && send.key == params.idempotency_key)
+            .cloned();
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        if !target.direct {
+            return Ok(None);
+        }
+        let answers = lock(&self.inner.direct_answers);
+        let place = answers
+            .iter()
+            .position(|send| send.chat == ck && send.key == params.idempotency_key);
+        let others = answers
+            .iter()
+            .enumerate()
+            .filter(|(at, send)| {
+                place.is_some_and(|place| *at < place)
+                    && send.chat == target.chat
+                    && (send.question == target.question
+                        || side::answered_beside(&send.key).is_some())
+                    && send.thread_id == target.thread_id
+                    && send.text.trim() == target.text.trim()
+                    && (side::answered_beside(&send.key).is_some()
+                        || send.in_reply_to == target.in_reply_to
+                        || (send.in_reply_to.is_none()
+                            && target.in_reply_to.as_deref() == Some(&target.message_id))
+                        || (target.in_reply_to.is_none()
+                            && send.in_reply_to.as_deref() == Some(&target.message_id)))
+            })
+            .map(|(_, send)| send.key.clone())
+            .collect::<Vec<_>>();
+        drop(answers);
+        for key in others {
+            if self.completion_answers(&target, &key)? && self.answer_status(&key)?.is_some() {
+                return Ok(Some(key));
+            }
+        }
+        let sql = format!(
+            "SELECT j.idempotency_key AS key, json_extract(p.payload, '$.text') AS text FROM side_effect_journal j \
+             JOIN side_effect_payloads p USING (idempotency_key) \
+             WHERE (instr(j.idempotency_key, {prefix}) = 1 OR instr(j.idempotency_key, 'side:') = 1) \
+             AND p.payload_kind = 'non_approval' \
+             AND j.status IN ('attempted', 'unknown', 'receipt') \
+             AND json_extract(p.payload, '$.transport') = {transport} \
+             AND json_extract(p.payload, '$.conversation_id') = {chat} \
+             AND json_extract(p.payload, '$.thread_id') IS {thread} \
+             AND (json_extract(p.payload, '$.in_reply_to') IS {reply} \
+                  OR (json_extract(p.payload, '$.in_reply_to') IS NULL AND {reply} = {message}) \
+                  OR ({reply} IS NULL AND json_extract(p.payload, '$.in_reply_to') = {message}) \
+                  OR instr(j.idempotency_key, 'side:') = 1) \
+             AND json_extract(p.payload, '$.composed_ui') IS NULL \
+             AND coalesce(json_extract(p.payload, '$.attachments'), '[]') = '[]' \
+             ORDER BY j.attempted_at_ms DESC",
+            prefix = sql_text(&format!("out:{}:", target.turn)),
+            transport = sql_text(&params.transport),
+            chat = sql_text(&params.conversation_id),
+            thread = params
+                .thread_id
+                .as_deref()
+                .map(sql_text)
+                .unwrap_or_else(|| "NULL".into()),
+            reply = params
+                .in_reply_to
+                .as_deref()
+                .map(sql_text)
+                .unwrap_or_else(|| "NULL".into()),
+            message = sql_text(&target.message_id),
+        );
+        let read = self
+            .inner
+            .store
+            .query_readonly(
+                &sql,
+                QueryOptions {
+                    max_rows: DEFAULT_QUERY_MAX_ROWS,
+                    max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                },
+            )
+            .map_err(|e| format!("could not check the chat's completing answer: {e}"))?;
+        if read.truncated {
+            return Err("the completing answer check was truncated; not sent again".to_string());
+        }
+        for row in read.rows {
+            if row["text"].as_str().map(str::trim) != Some(params.text.trim()) {
+                continue;
+            }
+            let key = row["key"]
+                .as_str()
+                .ok_or("the completing answer has no key")?;
+            if self.completion_answers(&target, key)? {
+                return Ok(Some(key.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn answer_status(&self, key: &str) -> Result<Option<&'static str>, String> {
+        let record = self
+            .inner
+            .store
+            .get_side_effect(key)
+            .map_err(|e| format!("could not check another session's answer: {e}"))?;
+        Ok(match record.map(|record| record.status) {
+            None => Some("reserved"),
+            Some(SideEffectStatus::Attempted) => Some("attempted"),
+            Some(SideEffectStatus::Unknown) => Some("unknown"),
+            Some(SideEffectStatus::Receipt) => Some("receipt"),
+            _ => None,
+        })
+    }
+
+    fn completion_answers(&self, send: &DirectAnswer, key: &str) -> Result<bool, String> {
+        if let Some(answered) = side::answered_beside(key) {
+            if side::question(answered) == send.question {
+                return Ok(true);
+            }
+            let suffix = format!("\n{key}");
+            let sql = format!(
+                "SELECT name FROM control_flags WHERE value = 1 AND substr(name, 1, 7) = 'beside:' \
+                AND substr(name, -length({suffix})) = {suffix}",
+                suffix = sql_text(&suffix)
+            );
+            let read = self
+                .inner
+                .store
+                .query_readonly(
+                    &sql,
+                    QueryOptions {
+                        max_rows: DEFAULT_QUERY_MAX_ROWS,
+                        max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                    },
+                )
+                .map_err(|e| format!("could not check the side turn's questions: {e}"))?;
+            if read.truncated {
+                return Err("the side question check was truncated".into());
+            }
+            for row in read.rows {
+                let name = row["name"]
+                    .as_str()
+                    .ok_or("the side question has no name")?;
+                let given = name
+                    .strip_prefix("beside:")
+                    .and_then(|name| name.strip_suffix(&suffix))
+                    .ok_or("the side question binding is invalid")?;
+                if side::question(given) == send.question {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if let Some(other) = lock(&self.inner.direct_answers)
+            .iter()
+            .find(|other| other.chat == send.chat && other.key == key)
+            .cloned()
+        {
+            return Ok(send.question == other.question);
+        }
+        let Some((turn, answered)) = answered_by(key) else {
+            return Ok(false);
+        };
+        if turn != send.turn && side::question(turn) == turn {
+            return Ok(false);
+        }
+        let mut questions = self
+            .on_conv(&send.chat, |conv| {
+                (conv.turn.key == turn).then(|| {
+                    let mut keys = vec![conv.turn.opening.key.clone()];
+                    keys.extend(
+                        conv.turn
+                            .read()
+                            .filter(|job| !job.is_handed())
+                            .map(|job| job.key.clone()),
+                    );
+                    keys
+                })
+            })
+            .flatten()
+            .unwrap_or_default();
+        if questions.is_empty() {
+            questions = self
+                .inner
+                .store
+                .joined_to(turn)
+                .map_err(|e| format!("could not check the original turn's questions: {e}"))?;
+            questions.push(answered.to_string());
+        }
+        let (question, side) = self.newest_question(&questions)?;
+        let returned = questions
+            .iter()
+            .any(|key| side::question(key) == question && side::question(key) != key);
+        if returned && let Some(side) = side {
+            return self.completion_answers(send, &side);
+        }
+        Ok(question == send.question)
+    }
+
+    fn newest_question(&self, questions: &[String]) -> Result<(String, Option<String>), String> {
+        let keys = questions
+            .iter()
+            .map(|key| sql_text(side::question(ouro_arc::answers(key))))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT i.idempotency_key AS key, json_extract(b.payload, '$.side_turn') AS side \
+            FROM inbound_journal i LEFT JOIN inbound_journal b ON b.idempotency_key = 'back:' || i.idempotency_key \
+            WHERE i.idempotency_key IN ({keys}) ORDER BY i.seq DESC LIMIT 1"
+        );
+        let read = self
+            .inner
+            .store
+            .query_readonly(
+                &sql,
+                QueryOptions {
+                    max_rows: 1,
+                    max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                },
+            )
+            .map_err(|e| format!("could not check actual question order: {e}"))?;
+        let row = read
+            .rows
+            .first()
+            .ok_or("the completing turn's question is missing")?;
+        let question = row["key"]
+            .as_str()
+            .ok_or("the completing question has no key")?;
+        Ok((
+            question.to_string(),
+            row["side"].as_str().map(str::to_string),
+        ))
+    }
+
+    fn stream_answer(&self, job: &Job, text: Option<&str>, prefix: bool) -> Option<String> {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let answers = lock(&self.inner.direct_answers)
+            .iter()
+            .filter(|send| send.direct && send.chat == ck)
+            .cloned()
+            .collect::<Vec<_>>();
+        let key = answer_key(&job.key, 1);
+        for send in answers {
+            if text.is_some_and(|text| {
+                if prefix {
+                    !send.text.trim().starts_with(text.trim())
+                } else {
+                    text.trim() != send.text.trim()
+                }
+            }) {
+                continue;
+            }
+            let holds = self.completion_answers(&send, &key).and_then(|matches| {
+                if matches {
+                    self.answer_status(&send.key).map(|status| status.is_some())
+                } else {
+                    Ok(false)
+                }
+            });
+            match holds {
+                Ok(true) => return Some(send.key),
+                Ok(false) => {}
+                Err(error) => {
+                    self.alert("outbound_repeat_check_failed", &job.key, &error);
+                    return Some(send.key);
+                }
+            }
+        }
+        None
+    }
+
+    fn wait_stream_answer(&self, job: &Job, text: &str) -> Result<Option<String>, String> {
+        let began = Instant::now();
+        let mut booking = lock(&self.inner.idle.0);
+        loop {
+            let Some(key) = self.stream_answer(job, Some(text), false) else {
+                return Ok(None);
+            };
+            match self.answer_status(&key)? {
+                Some("reserved" | "attempted") => {
+                    self.emit(
+                        "answer_waiting_beside",
+                        Level::Info,
+                        &[("key", json!(job.key)), ("send", json!(key))],
+                    );
+                    let left = SEND_TIMEOUT
+                        .checked_sub(began.elapsed())
+                        .ok_or("the streamed answer is still unconfirmed")?;
+                    let (next, waited) = self
+                        .inner
+                        .idle
+                        .1
+                        .wait_timeout(booking, left)
+                        .unwrap_or_else(|e| e.into_inner());
+                    booking = next;
+                    if waited.timed_out() {
+                        return Err("the streamed answer is still unconfirmed".into());
+                    }
+                }
+                Some(_) => return Ok(Some(key)),
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Only sends reserved by this running chat can settle its current answer.
+    fn answer_from_another_session(
+        &self,
+        params: &OutboundParams,
+    ) -> Result<Option<(String, String)>, String> {
+        if answered_by(&params.idempotency_key).is_none()
+            && !lock(&self.inner.direct_answers)
+                .iter()
+                .any(|send| !send.direct && send.key == params.idempotency_key)
+        {
+            return Ok(None);
+        }
+        let ck = conv_key(&params.transport, &params.conversation_id);
+        let answers = lock(&self.inner.direct_answers);
+        let place = answers
+            .iter()
+            .position(|send| send.chat == ck && send.key == params.idempotency_key);
+        let sends = answers
+            .iter()
+            .enumerate()
+            .filter(|(at, send)| {
+                place.is_none_or(|place| *at < place)
+                    && send.direct
+                    && send.chat == ck
+                    && send.key != params.idempotency_key
+                    && send.thread_id == params.thread_id
+                    && send.text.trim() == params.text.trim()
+                    && (side::answered_beside(&params.idempotency_key).is_some()
+                        || send.in_reply_to == params.in_reply_to
+                        || (params.in_reply_to.is_none()
+                            && send.in_reply_to.as_deref() == Some(&send.message_id))
+                        || (send.in_reply_to.is_none()
+                            && params.in_reply_to.as_deref() == Some(&send.message_id)))
+            })
+            .map(|(_, send)| send.clone())
+            .collect::<Vec<_>>();
+        drop(answers);
+        for send in sends {
+            if !self.completion_answers(&send, &params.idempotency_key)? {
+                continue;
+            }
+            let key = send.key;
+            let Some(status) = self.answer_status(&key)? else {
+                continue;
+            };
+            return Ok(Some((key, status.to_string())));
+        }
+        Ok(None)
     }
 
     /// Why `text` may not be handed to the turn running in this iMessage chat: the same words,
@@ -7772,6 +8619,7 @@ struct Ctx<'a> {
 struct StreamState {
     id: Option<String>,
     buffer: String,
+    direct_answer: Option<String>,
 }
 
 /// The stream a turn's next message is written in. Each one closed before the turn's last took a

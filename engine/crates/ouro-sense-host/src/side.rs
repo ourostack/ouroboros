@@ -71,6 +71,10 @@ pub(super) fn back_key(key: &str) -> String {
     format!("{BACK}{key}")
 }
 
+pub(super) fn question(key: &str) -> &str {
+    key.trim_start_matches(BACK)
+}
+
 /// The key a side turn that starts from message `key` sends under. One that follows up, `again_at`
 /// a time, sends a message of its own.
 fn side_key(key: &str, again_at: Option<u64>) -> String {
@@ -130,6 +134,8 @@ impl Followed {
 /// What a chat's turn owes a word.
 #[derive(Default)]
 pub(super) struct Unheard {
+    /// Actual arrivals stay independent of clocks a side turn advances while retrying.
+    messages: Vec<(u64, Job)>,
     /// The messages nothing has reached the chat since, with when each came, oldest first.
     waiting: Vec<(u64, Job)>,
     /// The messages a side turn was on.
@@ -149,6 +155,7 @@ impl Unheard {
             self.follow(job, if told { NEWS_AFTER_MS } else { ANSWER_AFTER_MS }, now);
             return;
         }
+        self.messages.push((now, job.clone()));
         self.waiting.push((now, job));
         if let Some((_, stop)) = &self.following {
             stop.cancel();
@@ -166,6 +173,7 @@ impl Unheard {
 
     /// Keeps the messages that are `still` waiting for a turn.
     pub(super) fn retain(&mut self, still: impl Fn(&Job) -> bool) {
+        self.messages.retain(|(_, job)| still(job));
         self.waiting.retain(|(_, job)| still(job));
         self.followed.retain(|followed| still(&followed.job));
         let over = |key: &str| !self.followed.iter().any(|f| f.job.key == key);
@@ -175,12 +183,49 @@ impl Unheard {
     }
 
     /// Something reached the chat at `at`.
-    fn heard(&mut self, at: u64) {
-        self.waiting.retain(|(came, _)| *came > at);
+    fn heard(&mut self, at: u64, thread: Option<&str>) {
+        let remains =
+            |came: &u64, job: &Job| *came > at || job.params.thread_id.as_deref() != thread;
+        self.messages.retain(|(came, job)| remains(came, job));
+        self.waiting.retain(|(came, job)| remains(came, job));
         // What they heard may not have been about it, so its sender still hears how it stands.
         for followed in &mut self.followed {
             followed.since_ms = followed.since_ms.max(at + 1);
         }
+    }
+
+    /// A person has waited long enough that another session's answer should go straight out.
+    pub(super) fn waiting_since(&self, key: &str, now: u64) -> Option<u64> {
+        self.messages
+            .iter()
+            .find(|(_, job)| job.key == key)
+            .map(|(came, _)| *came)
+            .filter(|came| now.saturating_sub(*came) >= ANSWER_AFTER_MS)
+    }
+
+    pub(super) fn latest_message(&self) -> Option<&Job> {
+        self.messages.last().map(|(_, job)| job)
+    }
+
+    pub(super) fn message(&self, id: &str) -> Option<&Job> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|(_, job)| {
+                job.params.idempotency_key == id
+                    || job
+                        .params
+                        .transport_meta
+                        .get("message_id")
+                        .and_then(id_text)
+                        .as_deref()
+                        == Some(id)
+            })
+            .map(|(_, job)| job)
+    }
+
+    pub(super) fn stood_still(still: Duration) -> bool {
+        still >= Duration::from_millis(ANSWER_AFTER_MS)
     }
 
     fn due(&self) -> Option<u64> {
@@ -413,7 +458,7 @@ impl Host {
         self.on_conv(&ck, |conv| {
             conv.unheard.writing = writing;
             if shows {
-                conv.unheard.heard(now);
+                conv.unheard.heard(now, job.params.thread_id.as_deref());
             }
         });
     }
@@ -441,8 +486,18 @@ impl Host {
 
     /// Whether anything reached the chat of `p` since `since_ms`, and when it last did.
     fn reached(&self, p: &InboundParams, since_ms: u64) -> Option<u64> {
-        let sent = self.inner.store.last_sent(&p.conversation_id, since_ms);
-        sent.ok().flatten()
+        match self.reached_chat(
+            &p.transport,
+            &p.conversation_id,
+            p.thread_id.as_deref(),
+            since_ms,
+        ) {
+            Ok(at) => at,
+            Err(error) => {
+                self.alert("outbound_repeat_check_failed", &p.idempotency_key, &error);
+                None
+            }
+        }
     }
 
     fn look_beside(&self, ck: &str) {
@@ -464,7 +519,9 @@ impl Host {
             return;
         };
         if let Some(at) = self.reached(&params, came) {
-            self.on_conv(ck, |conv| conv.unheard.heard(at));
+            self.on_conv(ck, |conv| {
+                conv.unheard.heard(at, params.thread_id.as_deref())
+            });
             return;
         }
         if !lock(&self.inner.active_keys).insert(key.clone()) {
@@ -535,7 +592,9 @@ impl Host {
             key: &errand.key,
         };
         let runner = &self.inner.runner;
+        self.reserve_side_answer(&ck, last, &text, &handed);
         let sent = runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed);
+        self.finish_direct_answer(&first.sense_id, &p.conversation_id, &errand.key);
         let kept = self.inner.store.get_side_effect(&errand.key);
         let receipt = kept.ok().flatten().and_then(|kept| kept.receipt);
         // With a receipt it arrived, and only its record failed.

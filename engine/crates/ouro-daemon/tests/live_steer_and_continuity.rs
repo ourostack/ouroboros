@@ -235,6 +235,9 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
 #[derive(Default)]
 struct Outbox {
     sent: Mutex<Vec<(String, String)>>,
+    params: Mutex<Vec<OutboundParams>>,
+    refusal: Mutex<Option<RpcError>>,
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     arrived: Condvar,
 }
 
@@ -259,6 +262,14 @@ impl Outbox {
 
 impl SenseHandler for Outbox {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.params.lock().unwrap().push(params.clone());
+        let during = self.during.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
+        if let Some(error) = self.refusal.lock().unwrap().take() {
+            return Err(error);
+        }
         let mut sent = self.sent.lock().unwrap();
         sent.push((params.conversation_id, params.text));
         let external_message_id = format!("imsg-{}", sent.len());
@@ -360,13 +371,24 @@ impl SenseWorld {
     }
 
     fn send_to(&self, chat: &str, key: &str, text: &str, attachments: Vec<AttachmentRef>) {
+        self.send_to_in_thread(chat, key, text, attachments, None);
+    }
+
+    fn send_to_in_thread(
+        &self,
+        chat: &str,
+        key: &str,
+        text: &str,
+        attachments: Vec<AttachmentRef>,
+        thread: Option<&str>,
+    ) {
         let ack = self
             .plugin()
             .send_inbound(&InboundParams {
                 idempotency_key: key.into(),
                 transport: "imessage".into(),
                 conversation_id: chat.into(),
-                thread_id: None,
+                thread_id: thread.map(str::to_string),
                 sender_external_id: SAM_PHONE.into(),
                 sent_at: 0,
                 content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: text.into() }],
@@ -1517,6 +1539,781 @@ fn says(text: &str) -> Vec<ModelEvent> {
         ModelEvent::TextDelta(text.into()),
         ModelEvent::Stop(StopReason::EndTurn),
     ]
+}
+
+fn dispatch_model(call: Value) -> Arc<ScriptedModel> {
+    Arc::new(ScriptedModel::new(Box::new(move |req, step| {
+        if step == 0 {
+            return Ok(vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                    "send-1",
+                    "send_message",
+                    call.clone(),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]);
+        }
+        let result = req
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .iter()
+            .find_map(|b| match b {
+                ouro_core::ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .expect("the send returned a tool result");
+        Ok(says(result))
+    })))
+}
+
+fn other_session_sends(w: &SenseWorld, reply: Option<&str>, key: &str) -> Value {
+    let call = json!({
+        "sense": "imessage", "conversation_id": SAM_CHAT,
+        "text": TRAIN, "in_reply_to": reply,
+    });
+    let mut req = TurnRequest::new("cli:dispatch", &format!("/tool send_message {call}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some(key.into());
+    let report = w.daemon.run_turn_arc(&req, dispatch_model(call)).unwrap();
+    assert_eq!(report.status, "completed", "{}", report.text);
+    let receipt = &report.text;
+    serde_json::from_str(receipt).unwrap_or_else(|e| panic!("{receipt}: {e}"))
+}
+
+#[test]
+fn an_answer_reaches_an_already_stuck_chat_without_waiting_for_either_turn() {
+    for stuck_model in [false, true] {
+        for held_side in [false, true] {
+            for reply in [None, Some("question-1")] {
+                let model_gate = Arc::new(Gate::default());
+                let side_gate = Arc::new(Gate::default());
+                let (busy, side) = (model_gate.clone(), side_gate.clone());
+                let model = ScriptedModel::new(Box::new(move |req, call| {
+                    let shown = serde_json::to_string(&req.messages).unwrap();
+                    if shown.contains("You are answering beside yourself") {
+                        if held_side {
+                            side.pass();
+                        }
+                        return Ok(says("NO_REPLY"));
+                    }
+                    if call == 0 {
+                        if stuck_model {
+                            busy.pass();
+                        }
+                        return Ok(vec![
+                            ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                                "lookup-1",
+                                "lookup",
+                                json!({}),
+                            )),
+                            ModelEvent::Stop(StopReason::ToolUse),
+                        ]);
+                    }
+                    Ok(says("NO_REPLY"))
+                }));
+                let clock = Arc::new(ManualClock::new(NOW));
+                let w = SenseWorld::with(Arc::new(model), clock.clone());
+                w.sam_writes("question-1", "find a table");
+                if stuck_model {
+                    model_gate.wait_reached(1);
+                } else {
+                    w.gate.wait_reached(1);
+                }
+                clock.advance(31_000);
+                if held_side {
+                    side_gate.wait_reached(1);
+                } else {
+                    wait_for("the silent side turn's end", || {
+                        !events(&w.daemon, "sense_host", "side_turn").is_empty()
+                    });
+                }
+                let began = Instant::now();
+                let receipt = other_session_sends(&w, reply, "answer-1");
+                assert_eq!(receipt["delivered"], true, "{receipt}");
+                assert!(receipt.get("handed").is_none(), "{receipt}");
+                assert!(began.elapsed() < WAIT, "the answer waited on the busy turn");
+                assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);
+                let sent = w.outbox.params.lock().unwrap();
+                assert_eq!(sent[0].in_reply_to.as_deref(), reply);
+                let send_key = sent[0].idempotency_key.clone();
+                drop(sent);
+                assert!(
+                    w.host
+                        .store()
+                        .turn_attempt(&format!("imessage:imessage:relay:{send_key}"))
+                        .unwrap()
+                        .is_none()
+                );
+                let replay = w
+                    .host
+                    .send_proactive_with_receipt("imessage", SAM_CHAT, reply, TRAIN, &[], &send_key)
+                    .unwrap();
+                assert!(replay.1, "a retry didn't return the original receipt");
+                assert_eq!(w.outbox.sent().len(), 1);
+                if held_side {
+                    side_gate.release();
+                }
+                if stuck_model {
+                    model_gate.release();
+                    w.gate.wait_reached(1);
+                }
+                w.gate.release();
+                assert!(w.host.wait_idle(WAIT));
+                assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);
+                let requests = w.model.requests();
+                let resumed = serde_json::to_string(requests.last().unwrap()).unwrap();
+                assert!(
+                    resumed.contains(TRAIN),
+                    "the original turn didn't learn the send: {resumed}"
+                );
+                assert!(resumed.contains("you sent this"), "{resumed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_failed_answer_to_an_already_stuck_chat_never_claims_delivery() {
+    let side_gate = Arc::new(Gate::default());
+    let side = side_gate.clone();
+    let model = ScriptedModel::new(Box::new(move |req, call| {
+        if serde_json::to_string(&req.messages)
+            .unwrap()
+            .contains("You are answering beside yourself")
+        {
+            side.pass();
+            return Ok(says("NO_REPLY"));
+        }
+        Ok(if call == 0 {
+            vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                    "lookup-1",
+                    "lookup",
+                    json!({}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            says("NO_REPLY")
+        })
+    }));
+    let clock = Arc::new(ManualClock::new(NOW));
+    let w = SenseWorld::with(Arc::new(model), clock.clone());
+    w.sam_writes("question-1", "find a table");
+    w.gate.wait_reached(1);
+    clock.advance(31_000);
+    side_gate.wait_reached(1);
+    *w.outbox.refusal.lock().unwrap() = Some(RpcError::new(
+        ouro_sense_sdk::code::TERMINAL,
+        "synthetic refusal",
+    ));
+    let call = json!({"sense":"imessage","conversation_id":SAM_CHAT,"text":TRAIN,"in_reply_to":"question-1"});
+    let mut req = TurnRequest::new("cli:dispatch", &format!("/tool send_message {call}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("failed-answer".into());
+    let report = w.daemon.run_turn_arc(&req, dispatch_model(call)).unwrap();
+    assert!(report.text.contains("synthetic refusal"), "{}", report.text);
+    assert!(
+        !report.text.contains("\"delivered\":true"),
+        "{}",
+        report.text
+    );
+    assert!(w.outbox.sent().is_empty());
+    side_gate.release();
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let resumed = serde_json::to_string(w.model.requests().last().unwrap()).unwrap();
+    assert!(
+        !resumed.contains(TRAIN),
+        "a failed send taught success: {resumed}"
+    );
+}
+
+#[test]
+fn completion_racing_an_answer_receipt_does_not_send_the_same_text_twice() {
+    let model = ScriptedModel::new(Box::new(move |req, call| {
+        if serde_json::to_string(&req.messages)
+            .unwrap()
+            .contains("You are answering beside yourself")
+        {
+            return Ok(says("NO_REPLY"));
+        }
+        Ok(if call == 0 {
+            vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                    "lookup-1",
+                    "lookup",
+                    json!({}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            says(TRAIN)
+        })
+    }));
+    let clock = Arc::new(ManualClock::new(NOW));
+    let w = SenseWorld::with(Arc::new(model), clock.clone());
+    w.sam_writes("question-1", "find a table");
+    w.gate.wait_reached(1);
+    clock.advance(31_000);
+    wait_for("the silent side turn's end", || {
+        !events(&w.daemon, "sense_host", "side_turn").is_empty()
+    });
+    let sending = Arc::new(Gate::default());
+    let held = sending.clone();
+    *w.outbox.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(|| other_session_sends(&w, Some("question-1"), "racing-answer"));
+        sending.wait_reached(1);
+        w.gate.release();
+        wait_for("the original answer's duplicate check", || {
+            !events(&w.daemon, "sense_host", "answer_waiting_beside").is_empty()
+        });
+        sending.release();
+        assert_eq!(sender.join().unwrap()["delivered"], true);
+    });
+    assert!(w.host.wait_idle(WAIT));
+    assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);
+    clock.advance(1);
+    w.sam_writes("later", "anything else?");
+    assert!(w.host.wait_idle(WAIT));
+    let resumed = serde_json::to_string(w.model.requests().last().unwrap()).unwrap();
+    assert!(
+        resumed.contains(TRAIN) && resumed.contains("you sent this"),
+        "{resumed}"
+    );
+    assert_eq!(
+        w.outbox.sent().len(),
+        2,
+        "only the new question gets another answer"
+    );
+}
+
+#[test]
+fn a_side_turn_that_took_a_question_does_not_repeat_its_delivered_answer() {
+    for batch in [false, true] {
+        for reply_to in [None, Some("question-2")] {
+            for scenario in ["ordinary", "newer", "retired", "followup"] {
+                let side_gate = Arc::new(Gate::default());
+                let held = side_gate.clone();
+                let answers = Arc::new(Mutex::new(scenario != "retired"));
+                let answering = answers.clone();
+                let sides = Arc::new(Mutex::new(0));
+                let model = ScriptedModel::new(Box::new(move |req, call| {
+                    if serde_json::to_string(&req.messages)
+                        .unwrap()
+                        .contains("You are answering beside yourself")
+                    {
+                        let mut count = sides.lock().unwrap();
+                        *count += 1;
+                        let first = *count == 1;
+                        drop(count);
+                        held.pass();
+                        if scenario == "followup" && first {
+                            return Ok(says("NO_REPLY"));
+                        }
+                        return Ok(says(&format!("{TRAIN}\n")));
+                    }
+                    Ok(if call == 0 {
+                        vec![
+                            ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                                "lookup-1",
+                                "lookup",
+                                json!({}),
+                            )),
+                            ModelEvent::Stop(StopReason::ToolUse),
+                        ]
+                    } else {
+                        says(if *answering.lock().unwrap() {
+                            TRAIN
+                        } else {
+                            "NO_REPLY"
+                        })
+                    })
+                }));
+                let clock = Arc::new(ManualClock::new(NOW));
+                let w = SenseWorld::with(Arc::new(model), clock.clone());
+                w.sam_writes("question-1", "find a table");
+                w.gate.wait_reached(1);
+                w.host
+                    .send_proactive("imessage", SAM_CHAT, "On it.", "update")
+                    .unwrap();
+                clock.advance(1);
+                w.sam_writes("question-2", "what time is the train?");
+                if batch {
+                    w.sam_writes("question-3", "and which platform?");
+                }
+                clock.advance(31_000);
+                side_gate.wait_reached(1);
+                let side_request = w.model.requests().last().unwrap().clone();
+                assert!(
+                    serde_json::to_string(&side_request)
+                        .unwrap()
+                        .contains("do something small"),
+                    "the side turn didn't take the unread question"
+                );
+                if scenario == "followup" {
+                    side_gate.release();
+                    wait_for("the silent side's handback", || {
+                        !events(&w.daemon, "sense_host", "side_turn").is_empty()
+                    });
+                    clock.advance(601_000);
+                    side_gate.wait_reached(2);
+                }
+                assert_eq!(
+                    other_session_sends(&w, reply_to, "side-racing-answer")["delivered"],
+                    true
+                );
+                if scenario == "newer" {
+                    clock.advance(1);
+                    w.sam_writes("question-4", "say that again");
+                }
+                if scenario == "retired" {
+                    w.gate.release();
+                    wait_for("the original's silent retirement", || {
+                        w.host.active_turns_snapshot().is_empty()
+                    });
+                    *answers.lock().unwrap() = true;
+                }
+                side_gate.release();
+                wait_for("the side turn's end", || {
+                    events(&w.daemon, "sense_host", "side_turn").len()
+                        >= if scenario == "followup" { 2 } else { 1 }
+                });
+                if scenario != "retired" {
+                    w.gate.release();
+                }
+                assert!(w.host.wait_idle(WAIT));
+                let mut expected = vec![
+                    (SAM_CHAT.into(), "On it.".into()),
+                    (SAM_CHAT.into(), TRAIN.into()),
+                ];
+                if scenario == "newer" {
+                    expected.push((SAM_CHAT.into(), TRAIN.into()));
+                }
+                assert_eq!(
+                    w.outbox.sent(),
+                    expected,
+                    "batch={batch}, reply={reply_to:?}, scenario={scenario}"
+                );
+            }
+        }
+    }
+}
+
+fn train_completion_model() -> Arc<ScriptedModel> {
+    Arc::new(ScriptedModel::new(Box::new(move |req, call| {
+        if serde_json::to_string(&req.messages)
+            .unwrap()
+            .contains("You are answering beside yourself")
+        {
+            return Ok(says("NO_REPLY"));
+        }
+        Ok(if call == 0 {
+            vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                    "lookup-1",
+                    "lookup",
+                    json!({}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            says(TRAIN)
+        })
+    })))
+}
+
+#[test]
+fn a_thread_answer_survives_a_new_question_and_silent_original_completion() {
+    for newer in [false, true] {
+        for retired in [false, true] {
+            let side = Arc::new(Gate::default());
+            let held = side.clone();
+            let model = Arc::new(ScriptedModel::new(Box::new(move |req, call| {
+                if serde_json::to_string(&req.messages)
+                    .unwrap()
+                    .contains("You are answering beside yourself")
+                {
+                    held.pass();
+                    return Ok(says("NO_REPLY"));
+                }
+                Ok(if call == 0 {
+                    vec![
+                        ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                            "lookup-1",
+                            "lookup",
+                            json!({}),
+                        )),
+                        ModelEvent::Stop(StopReason::ToolUse),
+                    ]
+                } else {
+                    says("NO_REPLY")
+                })
+            })));
+            let clock = Arc::new(ManualClock::new(NOW));
+            let w = SenseWorld::with(model, clock.clone());
+            w.send_to_in_thread(
+                SAM_CHAT,
+                "question-1",
+                "find a table",
+                vec![],
+                Some(if newer { "A" } else { "B" }),
+            );
+            w.gate.wait_reached(1);
+            clock.advance(31_000);
+            side.wait_reached(1);
+            let answer_to = if newer {
+                let update = Handed {
+                    from: "cli:dispatch",
+                    text: "Still on the table.",
+                    in_reply_to: Some("question-1"),
+                    key: "A-update",
+                };
+                assert_eq!(
+                    w.host.relay("imessage", SAM_CHAT, &update, Trust::Family),
+                    Ok(Relayed::NoRunningTurn)
+                );
+                clock.advance(1);
+                w.send_to_in_thread(
+                    SAM_CHAT,
+                    "question-2",
+                    "what time is the train?",
+                    vec![],
+                    Some("B"),
+                );
+                clock.advance(29_000);
+                w.host
+                    .send_proactive_with_receipt(
+                        "imessage",
+                        SAM_CHAT,
+                        update.in_reply_to,
+                        update.text,
+                        &[],
+                        update.key,
+                    )
+                    .unwrap();
+                w.host
+                    .finish_direct_answer("imessage", SAM_CHAT, update.key);
+                assert_eq!(
+                    w.outbox
+                        .params
+                        .lock()
+                        .unwrap()
+                        .last()
+                        .unwrap()
+                        .thread_id
+                        .as_deref(),
+                    Some("A")
+                );
+                clock.advance(2_000);
+                "question-2"
+            } else {
+                "question-1"
+            };
+            let answer = Handed {
+                from: "cli:dispatch",
+                text: TRAIN,
+                in_reply_to: Some(answer_to),
+                key: "B-answer",
+            };
+            assert_eq!(
+                w.host.relay("imessage", SAM_CHAT, &answer, Trust::Family),
+                Ok(Relayed::NoRunningTurn)
+            );
+            if retired {
+                w.gate.release();
+                wait_for("the original's silent completion", || {
+                    w.host.active_turns_snapshot().is_empty()
+                });
+            }
+            let (receipt, replayed) = w
+                .host
+                .send_proactive_with_receipt(
+                    "imessage",
+                    SAM_CHAT,
+                    answer.in_reply_to,
+                    answer.text,
+                    &[],
+                    answer.key,
+                )
+                .unwrap();
+            assert!(!receipt.is_empty() && !replayed);
+            w.host
+                .finish_direct_answer("imessage", SAM_CHAT, answer.key);
+            let params = w.outbox.params.lock().unwrap().last().unwrap().clone();
+            assert_eq!(params.thread_id.as_deref(), Some("B"));
+            assert_eq!(params.in_reply_to.as_deref(), Some(answer_to));
+            if !retired {
+                w.gate.release();
+            }
+            side.release();
+            assert!(w.host.wait_idle(WAIT));
+            assert_eq!(
+                w.outbox
+                    .sent()
+                    .iter()
+                    .filter(|(_, text)| text == TRAIN)
+                    .count(),
+                1
+            );
+        }
+    }
+}
+
+#[test]
+fn a_new_question_joining_the_turn_can_receive_the_same_answer() {
+    let clock = Arc::new(ManualClock::new(NOW));
+    let w = SenseWorld::with(train_completion_model(), clock.clone());
+    w.sam_writes("question-1", "find a table");
+    w.gate.wait_reached(1);
+    clock.advance(31_000);
+    wait_for("the silent side turn's end", || {
+        !events(&w.daemon, "sense_host", "side_turn").is_empty()
+    });
+    assert_eq!(
+        other_session_sends(&w, None, "first-answer")["delivered"],
+        true
+    );
+    clock.advance(1);
+    w.sam_writes("question-2", "say that again?");
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let resumed = serde_json::to_string(w.model.requests().last().unwrap()).unwrap();
+    assert!(resumed.contains("say that again?"), "{resumed}");
+    assert_eq!(
+        w.outbox.sent(),
+        [
+            (SAM_CHAT.into(), TRAIN.into()),
+            (SAM_CHAT.into(), TRAIN.into())
+        ]
+    );
+}
+
+#[test]
+fn a_fresh_question_in_another_thread_does_not_postpone_an_older_answer() {
+    let side = Arc::new(Gate::default());
+    let held = side.clone();
+    let model = Arc::new(ScriptedModel::new(Box::new(move |req, call| {
+        if serde_json::to_string(&req.messages)
+            .unwrap()
+            .contains("You are answering beside yourself")
+        {
+            held.pass();
+            return Ok(says("NO_REPLY"));
+        }
+        Ok(if call == 0 {
+            vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                    "lookup-1",
+                    "lookup",
+                    json!({}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            says("NO_REPLY")
+        })
+    })));
+    let clock = Arc::new(ManualClock::new(NOW));
+    let w = SenseWorld::with(model, clock.clone());
+    w.send_to_in_thread(SAM_CHAT, "question-1", "find a table", vec![], Some("A"));
+    w.gate.wait_reached(1);
+    clock.advance(31_000);
+    side.wait_reached(1);
+    clock.advance(1);
+    w.send_to_in_thread(SAM_CHAT, "question-2", "and tomorrow?", vec![], Some("B"));
+    assert_eq!(
+        other_session_sends(&w, Some("question-1"), "older-answer")["delivered"],
+        true
+    );
+    let params = w.outbox.params.lock().unwrap().last().unwrap().clone();
+    assert_eq!(params.thread_id.as_deref(), Some("A"));
+    assert_eq!(params.in_reply_to.as_deref(), Some("question-1"));
+    let fresh = Handed {
+        from: "cli:dispatch",
+        text: "Tomorrow too.",
+        in_reply_to: Some("question-2"),
+        key: "fresh-answer",
+    };
+    assert_eq!(
+        w.host.relay("imessage", SAM_CHAT, &fresh, Trust::Family),
+        Ok(Relayed::Handed)
+    );
+    w.gate.release();
+    side.release();
+    assert!(w.host.wait_idle(WAIT));
+    assert_eq!(
+        w.outbox
+            .sent()
+            .iter()
+            .filter(|(_, text)| text == TRAIN)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_completed_side_answer_waits_for_the_direct_sends_actual_outcome() {
+    for outcome in ["receipt", "refused", "unknown"] {
+        let side = Arc::new(Gate::default());
+        let held = side.clone();
+        let model = Arc::new(ScriptedModel::new(Box::new(move |req, call| {
+            if serde_json::to_string(&req.messages)
+                .unwrap()
+                .contains("You are answering beside yourself")
+            {
+                held.pass();
+                return Ok(says(TRAIN));
+            }
+            Ok(if call == 0 {
+                vec![
+                    ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                        "lookup-1",
+                        "lookup",
+                        json!({}),
+                    )),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+            } else {
+                says("NO_REPLY")
+            })
+        })));
+        let clock = Arc::new(ManualClock::new(NOW));
+        let w = SenseWorld::with(model, clock.clone());
+        w.sam_writes("question-1", "find a table");
+        w.gate.wait_reached(1);
+        clock.advance(31_000);
+        side.wait_reached(1);
+        let sending = Arc::new(Gate::default());
+        let held = sending.clone();
+        *w.outbox.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+        if outcome != "receipt" {
+            let mut failure = RpcError::new(
+                ouro_sense_sdk::code::RETRYABLE,
+                format!("synthetic {outcome}"),
+            );
+            if outcome == "refused" {
+                failure.data = Some(json!({"nothing_sent":true}));
+            }
+            *w.outbox.refusal.lock().unwrap() = Some(failure);
+        }
+        std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                let call = json!({"sense":"imessage","conversation_id":SAM_CHAT,"text":TRAIN,"in_reply_to":"question-1"});
+                let mut req = TurnRequest::new("cli:dispatch", "answer the question");
+                req.trust = Trust::Family;
+                req.inbound_key = Some("settling-answer".into());
+                w.daemon.run_turn_arc(&req, dispatch_model(call)).unwrap().text
+            });
+            sending.wait_reached(1);
+            side.release();
+            wait_for("the side answer waiting on delivery", || {
+                !events(&w.daemon, "sense_host", "answer_waiting_beside").is_empty()
+            });
+            sending.release();
+            let report = sender.join().unwrap();
+            assert_eq!(
+                report.contains("\"delivered\":true"),
+                outcome == "receipt",
+                "{report}"
+            );
+        });
+        wait_for("the side turn's end", || {
+            !events(&w.daemon, "sense_host", "side_turn").is_empty()
+        });
+        w.gate.release();
+        assert!(w.host.wait_idle(WAIT));
+        assert_eq!(
+            w.outbox
+                .sent()
+                .iter()
+                .filter(|(_, text)| text == TRAIN)
+                .count(),
+            usize::from(outcome != "unknown")
+        );
+    }
+}
+
+#[test]
+fn completion_after_a_definitive_direct_refusal_keeps_its_answer() {
+    let clock = Arc::new(ManualClock::new(NOW));
+    let w = SenseWorld::with(train_completion_model(), clock.clone());
+    w.sam_writes("question-1", "find a table");
+    w.gate.wait_reached(1);
+    clock.advance(31_000);
+    wait_for("the silent side turn's end", || {
+        !events(&w.daemon, "sense_host", "side_turn").is_empty()
+    });
+    let sending = Arc::new(Gate::default());
+    let held = sending.clone();
+    *w.outbox.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+    let mut refusal = RpcError::new(
+        ouro_sense_sdk::code::RETRYABLE,
+        "synthetic definitive refusal",
+    );
+    refusal.data = Some(json!({"nothing_sent": true}));
+    *w.outbox.refusal.lock().unwrap() = Some(refusal);
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            let call = json!({"sense":"imessage","conversation_id":SAM_CHAT,"text":TRAIN,"in_reply_to":"question-1"});
+            let mut req = TurnRequest::new("cli:dispatch", "answer the question");
+            req.trust = Trust::Family;
+            req.inbound_key = Some("refused-answer".into());
+            w.daemon.run_turn_arc(&req, dispatch_model(call)).unwrap().text
+        });
+        sending.wait_reached(1);
+        w.gate.release();
+        wait_for("the original answer waiting on delivery", || {
+            !events(&w.daemon, "sense_host", "answer_waiting_beside").is_empty()
+        });
+        sending.release();
+        let report = sender.join().unwrap();
+        assert!(report.contains("synthetic definitive refusal"), "{report}");
+        assert!(!report.contains("\"delivered\":true"), "{report}");
+    });
+    assert!(w.host.wait_idle(WAIT));
+    assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);
+}
+
+#[test]
+fn an_answer_already_on_the_wire_is_not_sent_again_by_dispatch() {
+    let clock = Arc::new(ManualClock::new(NOW));
+    let w = SenseWorld::with(train_completion_model(), clock.clone());
+    w.sam_writes("question-1", "find a table");
+    w.gate.wait_reached(1);
+    clock.advance(31_000);
+    wait_for("the silent side turn's end", || {
+        !events(&w.daemon, "sense_host", "side_turn").is_empty()
+    });
+    let sending = Arc::new(Gate::default());
+    let held = sending.clone();
+    *w.outbox.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+    w.gate.release();
+    sending.wait_reached(1);
+    let call = json!({"sense":"imessage","conversation_id":SAM_CHAT,"text":TRAIN,"in_reply_to":"question-1"});
+    let mut req = TurnRequest::new("cli:dispatch", "answer the question");
+    req.trust = Trust::Family;
+    req.inbound_key = Some("racing-answer".into());
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            w.daemon
+                .run_turn_arc(&req, dispatch_model(call))
+                .unwrap()
+                .text
+        });
+        wait_for("dispatch waiting on the original's receipt", || {
+            !events(&w.daemon, "sense_host", "answer_waiting_beside").is_empty()
+        });
+        sending.release();
+        let report = sender.join().unwrap();
+        assert!(report.contains("already being sent"), "{report}");
+        assert!(!report.contains("\"delivered\":true"), "{report}");
+    });
+    assert!(w.host.wait_idle(WAIT));
+    assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);
 }
 
 /// The turn that read another session's words answers without them: nobody would know.

@@ -6,12 +6,12 @@
 use crate::common::*;
 use ouro_arc::InboundEvent;
 use ouro_core::exec::{ManualClock, Trust};
-use ouro_sense_host::host::Said;
+use ouro_sense_host::host::{Host, Said};
 use ouro_sense_host::relay::{Handed, Relayed};
-use ouro_sense_host::runner::{REFUSAL_REPLY, TurnReply, TurnRequest};
+use ouro_sense_host::runner::{REFUSAL_REPLY, TurnReply, TurnRequest, TurnRunner};
 use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const SEC: u64 = 1_000;
@@ -48,7 +48,7 @@ impl Chat {
         let (side, beside) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Gate::default()));
         let (asked, wait) = (side.clone(), beside.clone());
         let runner = FnRunner::new(move |req, on_delta| {
-            if req.session_id != SIDE {
+            if !req.session_id.ends_with("#side") {
                 return busy(req, on_delta);
             }
             let nth = {
@@ -149,6 +149,864 @@ fn a_side_strand_answers_after_30_seconds_of_silence() {
     let told = chat.runner.arrived.lock().unwrap().clone();
     assert_eq!(told, [("c1".to_string(), said)]);
     chat.end(&gate);
+}
+
+#[test]
+fn a_less_trusted_session_cannot_bypass_a_waiting_persons_turn() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |req, _| {
+        busy.pass();
+        assert!(req.cancel.take_steering().is_empty());
+        TurnReply::Silent
+    });
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(31);
+    chat.beside.wait_reached(1);
+    let handed = Handed {
+        from: "cli:dispatch",
+        text: "The van comes at noon.",
+        in_reply_to: Some("k1"),
+        key: "answer",
+    };
+    assert_eq!(
+        chat.rig.host.relay("chat", "c1", &handed, Trust::Friend),
+        Ok(Relayed::Handed)
+    );
+    assert!(chat.rec.texts().is_empty());
+    chat.beside.release();
+    chat.end(&gate);
+}
+
+#[test]
+fn an_explicit_numeric_platform_id_selects_the_waiting_question() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k0", "find a table");
+    gate.wait_reached(1);
+    chat.rig
+        .host
+        .send_proactive("chat", "c1", "On it.", "update")
+        .unwrap();
+    chat.pass(1);
+    chat.send(
+        "alice-ext",
+        "k1",
+        "what time's the van?",
+        json!({"message_id":41}),
+    );
+    chat.pass(31);
+    chat.beside.wait_reached(1);
+    let answer = Handed {
+        from: "cli:dispatch",
+        text: "The van comes at noon.",
+        in_reply_to: Some("41"),
+        key: "numeric-answer",
+    };
+    assert_eq!(
+        chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
+        Ok(Relayed::NoRunningTurn)
+    );
+    chat.runner
+        .send_handed(&chat.rig.host, "chat", "c1", &answer)
+        .unwrap();
+    chat.rig.host.finish_direct_answer("chat", "c1", answer.key);
+    let sent = chat.rec.outbound.lock().unwrap().last().unwrap().clone();
+    assert_eq!(sent.in_reply_to.as_deref(), Some("41"));
+    chat.pass(1);
+    chat.send("alice-ext", "k2", "and tomorrow?", json!({"message_id":42}));
+    let fresh = Handed {
+        key: "fresh-numeric",
+        in_reply_to: Some("42"),
+        ..answer
+    };
+    assert_eq!(
+        chat.rig.host.relay("chat", "c1", &fresh, Trust::Family),
+        Ok(Relayed::Handed)
+    );
+    chat.beside.release();
+    chat.end(&gate);
+}
+
+#[test]
+fn idless_questions_keep_distinct_side_answer_ownership() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(31);
+    chat.beside.wait_reached(1);
+    let answer = Handed {
+        from: "cli:dispatch",
+        text: "side: 2",
+        in_reply_to: None,
+        key: "first-answer",
+    };
+    assert_eq!(
+        chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
+        Ok(Relayed::NoRunningTurn)
+    );
+    chat.runner
+        .send_handed(&chat.rig.host, "chat", "c1", &answer)
+        .unwrap();
+    chat.rig.host.finish_direct_answer("chat", "c1", answer.key);
+    chat.beside.release();
+    wait_for("the first side's end", || ended(&chat.rig).len() == 1);
+    chat.pass(1);
+    chat.nora("k2", "say that again");
+    chat.pass(31);
+    chat.beside.wait_reached(2);
+    chat.beside.release();
+    wait_for("the second side's end", || ended(&chat.rig).len() == 2);
+    assert_eq!(
+        chat.rec
+            .texts()
+            .iter()
+            .filter(|text| *text == answer.text)
+            .count(),
+        2
+    );
+    chat.end(&gate);
+}
+
+#[test]
+fn a_receipt_after_a_new_question_preserves_healthy_handoff() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.nora("k1", "find a table");
+    gate.wait_reached(1);
+    chat.pass(29);
+    let sending = Arc::new(Gate::default());
+    let held = sending.clone();
+    *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+    std::thread::scope(|scope| {
+        let sender = scope.spawn(|| {
+            chat.rig
+                .host
+                .send_proactive("chat", "c1", "I'm checking.", "update")
+                .unwrap()
+        });
+        sending.wait_reached(1);
+        chat.pass(1);
+        chat.nora("k2", "what time's the van?");
+        chat.pass(1);
+        sending.release();
+        sender.join().unwrap();
+    });
+    chat.pass(29);
+    let answer = Handed {
+        from: "cli:dispatch",
+        text: "The van comes at noon.",
+        in_reply_to: Some("k2"),
+        key: "answer",
+    };
+    assert_eq!(
+        chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
+        Ok(Relayed::Handed)
+    );
+    chat.end(&gate);
+}
+
+#[test]
+fn two_priority_senders_do_not_deliver_the_same_answer_twice() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(31);
+    chat.beside.wait_reached(1);
+    let first = Handed {
+        from: "cli:dispatch",
+        text: "The van comes at noon.",
+        in_reply_to: Some("k1"),
+        key: "first",
+    };
+    let second = Handed {
+        key: "second",
+        ..first
+    };
+    assert_eq!(
+        chat.rig.host.relay("chat", "c1", &first, Trust::Family),
+        Ok(Relayed::NoRunningTurn)
+    );
+    assert_eq!(
+        chat.rig.host.relay("chat", "c1", &second, Trust::Family),
+        Ok(Relayed::NoRunningTurn)
+    );
+    let sending = Arc::new(Gate::default());
+    let held = sending.clone();
+    *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+    std::thread::scope(|scope| {
+        let send = |answer: &Handed<'_>| {
+            let result = chat.rig.host.send_proactive_with_receipt(
+                "chat",
+                "c1",
+                answer.in_reply_to,
+                answer.text,
+                &[],
+                answer.key,
+            );
+            chat.rig.host.finish_direct_answer("chat", "c1", answer.key);
+            result
+        };
+        let first = &first;
+        let second = &second;
+        let original = scope.spawn(move || send(first));
+        sending.wait_reached(1);
+        let racing = scope.spawn(move || send(second));
+        wait_for("the second sender waiting on delivery", || {
+            chat.rig
+                .sink
+                .events()
+                .iter()
+                .any(|event| event.name == "answer_waiting_beside")
+        });
+        sending.release();
+        assert!(original.join().unwrap().is_ok());
+        let error = racing.join().unwrap().unwrap_err();
+        assert!(error.contains("already being sent"), "{error}");
+    });
+    assert_eq!(chat.rec.texts(), [first.text]);
+    chat.beside.release();
+    chat.end(&gate);
+}
+
+#[test]
+fn a_recent_delivery_keeps_a_moving_chat_on_its_handoff_path() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(29);
+    chat.rig
+        .host
+        .send_proactive("chat", "c1", "I'm checking.", "update")
+        .unwrap();
+    chat.pass(2);
+    let handed = Handed {
+        from: "cli:dispatch",
+        text: "The van comes at noon.",
+        in_reply_to: Some("k1"),
+        key: "answer",
+    };
+    assert_eq!(
+        chat.rig.host.relay("chat", "c1", &handed, Trust::Family),
+        Ok(Relayed::Handed)
+    );
+    chat.end(&gate);
+}
+
+#[test]
+fn another_transport_does_not_answer_the_waiting_person() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    let question = inbound("chat-dm", "c1", "alice-ext", "k1", "what time's the van?");
+    chat.client.send_inbound(&question).unwrap();
+    gate.wait_reached(1);
+    let (voice, _) = connect(&chat.rig.host, "voice", "tok-voice", text_caps());
+    assert!(voice.wait_connected(T));
+    chat.pass(29);
+    chat.rig
+        .host
+        .send_proactive("voice", "c1", "An unrelated update.", "elsewhere")
+        .unwrap();
+    chat.pass(2);
+    chat.beside.wait_reached(1);
+    let handed = Handed {
+        from: "cli:dispatch",
+        text: "The van comes at noon.",
+        in_reply_to: Some("k1"),
+        key: "answer",
+    };
+    assert_eq!(
+        chat.rig.host.relay("chat", "c1", &handed, Trust::Family),
+        Ok(Relayed::NoRunningTurn)
+    );
+    chat.runner
+        .send_handed(&chat.rig.host, "chat", "c1", &handed)
+        .unwrap();
+    let sends = chat.rec.outbound.lock().unwrap().clone();
+    let answer = sends.iter().find(|send| send.text == handed.text).unwrap();
+    assert_eq!(answer.transport, "chat-dm");
+    assert_eq!(answer.thread_id, question.thread_id);
+    assert_eq!(answer.in_reply_to.as_deref(), Some("k1"));
+    voice.shutdown();
+    chat.beside.release();
+    chat.end(&gate);
+}
+
+#[test]
+fn a_side_answer_already_on_the_wire_is_not_sent_again() {
+    for in_reply_to in [None, Some("k1")] {
+        let gate = Arc::new(Gate::default());
+        let busy = gate.clone();
+        let chat = Chat::new(typing(), true, move |_, _| {
+            busy.pass();
+            TurnReply::Silent
+        });
+        chat.nora("k1", "what time's the van?");
+        gate.wait_reached(1);
+        chat.pass(31);
+        chat.beside.wait_reached(1);
+        let sending = Arc::new(Gate::default());
+        let held = sending.clone();
+        *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+        chat.beside.release();
+        sending.wait_reached(1);
+        let handed = Handed {
+            from: "cli:dispatch",
+            text: "side: 1\t\n",
+            in_reply_to,
+            key: "answer",
+        };
+        assert_eq!(
+            chat.rig.host.relay("chat", "c1", &handed, Trust::Family),
+            Ok(Relayed::NoRunningTurn)
+        );
+        std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                chat.runner
+                    .send_handed(&chat.rig.host, "chat", "c1", &handed)
+            });
+            wait_for("dispatch waiting on the side's receipt", || {
+                chat.rig
+                    .sink
+                    .events()
+                    .iter()
+                    .any(|event| event.name == "answer_waiting_beside")
+            });
+            sending.release();
+            let report = sender.join().unwrap().unwrap_err();
+            assert!(report.contains("already being sent"), "{report}");
+            chat.rig.host.finish_direct_answer("chat", "c1", "answer");
+        });
+        wait_for("the side's receipt", || chat.rec.texts() == ["side: 1"]);
+        chat.end(&gate);
+    }
+}
+
+#[test]
+fn an_original_tool_and_dispatch_share_one_answer_owner() {
+    for (original_first, retired, newer) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let busy = gate.clone();
+        let host = Arc::new(OnceLock::<std::sync::Weak<Host>>::new());
+        let tools = host.clone();
+        let outcome = Arc::new(Mutex::new(None));
+        let result = outcome.clone();
+        let chat = Chat::new(typing(), true, move |req, _| {
+            busy.pass();
+            let host = tools.get().unwrap().upgrade().unwrap();
+            let _read = req.cancel.take_steering();
+            let answer = Handed {
+                from: &req.session_id,
+                text: "The van comes at noon.\n",
+                in_reply_to: None,
+                key: "original-tool",
+            };
+            host.reserve_turn_answer("chat", "c1", &answer, &req.cancel)
+                .unwrap();
+            *result.lock().unwrap() = Some(host.send_proactive_with_receipt(
+                "chat",
+                "c1",
+                answer.in_reply_to,
+                answer.text,
+                &[],
+                answer.key,
+            ));
+            host.finish_direct_answer("chat", "c1", answer.key);
+            TurnReply::Silent
+        });
+        let live_host = Arc::new(chat.rig.host.clone());
+        assert!(host.set(Arc::downgrade(&live_host)).is_ok());
+        chat.nora("k1", "what time's the van?");
+        gate.wait_reached(1);
+        chat.pass(31);
+        chat.beside.wait_reached(1);
+        let sending = Arc::new(Gate::default());
+        let held = sending.clone();
+        *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+        if original_first {
+            gate.release();
+            sending.wait_reached(1);
+        }
+        let answer = Handed {
+            from: "cli:dispatch",
+            text: "The van comes at noon.",
+            in_reply_to: Some("k1"),
+            key: "dispatch",
+        };
+        assert_eq!(
+            chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
+            Ok(Relayed::NoRunningTurn)
+        );
+        if retired {
+            chat.beside.release();
+            sending.release();
+            wait_for("the side's end", || ended(&chat.rig).len() == 1);
+            wait_for("the original's silent retirement", || {
+                chat.rig.host.active_turns_snapshot().is_empty()
+            });
+        }
+        std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                let result = chat.rig.host.send_proactive_with_receipt(
+                    "chat",
+                    "c1",
+                    answer.in_reply_to,
+                    answer.text,
+                    &[],
+                    answer.key,
+                );
+                chat.rig.host.finish_direct_answer("chat", "c1", answer.key);
+                result
+            });
+            if !original_first {
+                sending.wait_reached(1);
+                if newer {
+                    chat.pass(1);
+                    chat.nora("k2", "say that again");
+                }
+                gate.release();
+            }
+            if !retired {
+                if newer {
+                    wait_for("the new question's tool send", || {
+                        chat.rig
+                            .store
+                            .get_side_effect("original-tool")
+                            .unwrap()
+                            .is_some()
+                    });
+                } else {
+                    wait_for("the other answer waiting on its owner", || {
+                        chat.rig
+                            .sink
+                            .events()
+                            .iter()
+                            .any(|event| event.name == "answer_waiting_beside")
+                    });
+                }
+                sending.release();
+            }
+            assert_eq!(sender.join().unwrap().is_err(), original_first);
+        });
+        wait_for("the original tool's result", || {
+            outcome.lock().unwrap().is_some()
+        });
+        assert_eq!(
+            outcome.lock().unwrap().as_ref().unwrap().is_ok(),
+            original_first || newer
+        );
+        chat.beside.release();
+        wait_for("the original's end", || {
+            chat.rig.host.active_turns_snapshot().is_empty()
+        });
+        assert_eq!(
+            chat.rec
+                .texts()
+                .iter()
+                .filter(|text| text.trim() == answer.text)
+                .count(),
+            if newer { 2 } else { 1 }
+        );
+        chat.end(&gate);
+    }
+}
+
+#[test]
+fn a_non_imessage_direct_refusal_leaves_the_original_answer_available() {
+    for outcome in ["receipt", "refused", "unknown"] {
+        let gate = Arc::new(Gate::default());
+        let busy = gate.clone();
+        let chat = Chat::new(typing(), true, move |_, _| {
+            busy.pass();
+            TurnReply::Text("The van comes at noon.".into())
+        });
+        chat.nora("k1", "what time's the van?");
+        gate.wait_reached(1);
+        chat.pass(31);
+        chat.beside.wait_reached(1);
+        let answer = Handed {
+            from: "cli:dispatch",
+            text: "The van comes at noon.",
+            in_reply_to: None,
+            key: "dispatch",
+        };
+        assert_eq!(
+            chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
+            Ok(Relayed::NoRunningTurn)
+        );
+        let sending = Arc::new(Gate::default());
+        let held = sending.clone();
+        *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+        if outcome != "receipt" {
+            let mut error = RpcError::new(code::RETRYABLE, format!("synthetic {outcome}"));
+            if outcome == "refused" {
+                error.data = Some(json!({"nothing_sent":true}));
+            }
+            *chat.rec.refusal.lock().unwrap() = Some(error);
+        }
+        std::thread::scope(|scope| {
+            let sender = scope.spawn(|| {
+                let result = chat.rig.host.send_proactive_with_receipt(
+                    "chat",
+                    "c1",
+                    None,
+                    answer.text,
+                    &[],
+                    answer.key,
+                );
+                *chat.rec.refusal.lock().unwrap() = None;
+                chat.rig.host.finish_direct_answer("chat", "c1", answer.key);
+                result
+            });
+            sending.wait_reached(1);
+            gate.release();
+            wait_for("the original waiting on delivery", || {
+                chat.rig
+                    .sink
+                    .events()
+                    .iter()
+                    .any(|event| event.name == "answer_waiting_beside")
+            });
+            sending.release();
+            assert_eq!(sender.join().unwrap().is_ok(), outcome == "receipt");
+        });
+        wait_for("the original's end", || {
+            chat.rig.host.active_turns_snapshot().is_empty()
+        });
+        let original = chat
+            .rig
+            .store
+            .get_side_effect("out:chat:chat-dm:k1:1")
+            .unwrap();
+        assert_eq!(
+            original.is_some_and(|record| record.receipt.is_some()),
+            outcome == "refused"
+        );
+        let direct = chat.rig.store.get_side_effect(answer.key).unwrap().unwrap();
+        assert_eq!(direct.receipt.is_some(), outcome == "receipt");
+        chat.beside.release();
+        chat.end(&gate);
+    }
+}
+
+#[test]
+fn a_resumed_stream_does_not_draw_an_answer_already_delivered() {
+    for correction in [false, true] {
+        let gate = Arc::new(Gate::default());
+        let busy = gate.clone();
+        let chat = Chat::new(
+            Capabilities {
+                streaming_edits: true,
+                ..typing()
+            },
+            true,
+            move |_, on_delta| {
+                busy.pass();
+                if correction {
+                    on_delta("The van comes at noon.");
+                    on_delta(ouro_core::turn::STEP_END);
+                    on_delta("Correction: ");
+                    on_delta("the van ");
+                    on_delta("has been canceled.");
+                    on_delta(ouro_core::turn::STEP_END);
+                    TurnReply::Silent
+                } else {
+                    on_delta("The van comes at noon.");
+                    TurnReply::Text("The van comes at noon.".into())
+                }
+            },
+        );
+        chat.nora("k1", "what time's the van?");
+        gate.wait_reached(1);
+        chat.pass(31);
+        chat.beside.wait_reached(1);
+        let answer = Handed {
+            from: "cli:dispatch",
+            text: "The van comes at noon.",
+            in_reply_to: None,
+            key: "dispatch",
+        };
+        assert_eq!(
+            chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
+            Ok(Relayed::NoRunningTurn)
+        );
+        chat.runner
+            .send_handed(&chat.rig.host, "chat", "c1", &answer)
+            .unwrap();
+        chat.rig.host.finish_direct_answer("chat", "c1", answer.key);
+        gate.release();
+        wait_for("the original's end", || {
+            chat.rig.host.active_turns_snapshot().is_empty()
+        });
+        let sends = chat.rec.outbound.lock().unwrap().clone();
+        assert_eq!(
+            sends.iter().filter(|send| send.text == answer.text).count(),
+            1
+        );
+        assert!(
+            correction
+                || sends.iter().all(|send| !matches!(
+                    send.kind,
+                    ouro_sense_sdk::OutboundKind::StreamStart
+                        | ouro_sense_sdk::OutboundKind::StreamUpdate
+                ))
+        );
+        assert_eq!(
+            sends
+                .iter()
+                .filter(|send| send.text == "Correction: the van has been canceled."
+                    && matches!(
+                        send.kind,
+                        ouro_sense_sdk::OutboundKind::StreamFinal
+                            | ouro_sense_sdk::OutboundKind::Message
+                    ))
+                .count(),
+            usize::from(correction)
+        );
+        chat.beside.release();
+        chat.end(&gate);
+    }
+}
+
+#[test]
+fn an_existing_stream_closes_when_an_already_still_turn_is_answered() {
+    std::thread::scope(|scope| {
+        for mode in [
+            "final",
+            "correction",
+            "tool",
+            "prefixed",
+            "unread",
+            "unread-idless",
+            "refused-step",
+            "refused-step-typing",
+        ] {
+            scope.spawn(move || {
+                let correction = mode == "correction" || mode == "prefixed";
+                let tool = mode == "tool";
+                let refused = mode.starts_with("refused-step");
+                let host = Arc::new(OnceLock::<std::sync::Weak<Host>>::new());
+                let tools = host.clone();
+                let (arrived, running) = std::sync::mpsc::channel();
+                let (release, released) = std::sync::mpsc::channel();
+                let released = Mutex::new(released);
+                let chat = Chat::new(
+                    Capabilities {
+                        streaming_edits: true,
+                        typing: mode == "refused-step-typing",
+                        ..typing()
+                    },
+                    false,
+                    move |req, on_delta| {
+                        if mode == "prefixed" {
+                            on_delta("Correction: the van ");
+                        } else if !correction && !refused {
+                            on_delta("Checking.");
+                        }
+                        arrived.send(req.cancel.clone()).unwrap();
+                        released.lock().unwrap().recv_timeout(T + T).unwrap();
+                        if mode.starts_with("unread") {
+                            assert!(
+                                req.cancel
+                                    .take_steering()
+                                    .join("\n")
+                                    .contains("say that again")
+                            );
+                        }
+                        if tool {
+                            let host = tools.get().unwrap().upgrade().unwrap();
+                            let own = Handed {
+                                from: &req.session_id,
+                                text: "The van comes at noon.",
+                                in_reply_to: None,
+                                key: "original-tool",
+                            };
+                            host.reserve_turn_answer("chat", "c1", &own, &req.cancel)
+                                .unwrap();
+                            let error = host
+                                .send_proactive_with_receipt(
+                                    "chat",
+                                    "c1",
+                                    None,
+                                    own.text,
+                                    &[],
+                                    own.key,
+                                )
+                                .unwrap_err();
+                            assert!(error.contains("already being sent"), "{error}");
+                            host.finish_direct_answer("chat", "c1", own.key);
+                            TurnReply::Silent
+                        } else if refused {
+                            on_delta("The van comes at noon.");
+                            on_delta(ouro_core::turn::STEP_END);
+                            TurnReply::Silent
+                        } else if correction {
+                            if mode != "prefixed" {
+                                on_delta("The van comes at noon.");
+                                on_delta(ouro_core::turn::STEP_END);
+                                on_delta("Correction: ");
+                                on_delta("the van ");
+                            }
+                            on_delta("has been canceled.");
+                            on_delta(ouro_core::turn::STEP_END);
+                            TurnReply::Silent
+                        } else {
+                            on_delta("The van comes at noon.");
+                            TurnReply::Text("The van comes at noon.".into())
+                        }
+                    },
+                );
+                let live_host = Arc::new(chat.rig.host.clone());
+                assert!(host.set(Arc::downgrade(&live_host)).is_ok());
+                chat.nora("k1", "what time's the van?");
+                let token = running.recv_timeout(T).unwrap();
+                chat.send(
+                    "alice-ext",
+                    "k2",
+                    "say that again",
+                    if mode == "unread-idless" {
+                        Value::Null
+                    } else {
+                        json!({"message_id":41})
+                    },
+                );
+                if !mode.starts_with("unread") {
+                    assert!(token.take_steering().join("\n").contains("say that again"));
+                }
+                std::thread::sleep(Duration::from_secs(31));
+                assert!(token.still() >= Duration::from_secs(30));
+                let answer = Handed {
+                    from: "cli:dispatch",
+                    text: "The van comes at noon.",
+                    in_reply_to: if tool || mode == "unread-idless" {
+                        None
+                    } else {
+                        Some("41")
+                    },
+                    key: "dispatch",
+                };
+                assert_eq!(
+                    chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
+                    Ok(Relayed::NoRunningTurn)
+                );
+                if tool || refused {
+                    let sending = Arc::new(Gate::default());
+                    let held = sending.clone();
+                    *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+                    if refused {
+                        let mut error =
+                            RpcError::new(code::RETRYABLE, "synthetic definitive refusal");
+                        error.data = Some(json!({"nothing_sent":true}));
+                        *chat.rec.refusal.lock().unwrap() = Some(error);
+                    }
+                    std::thread::scope(|scope| {
+                        let sender = scope.spawn(|| {
+                            let sent =
+                                chat.runner
+                                    .send_handed(&chat.rig.host, "chat", "c1", &answer);
+                            if refused {
+                                assert!(sent.unwrap_err().contains("refused"));
+                                *chat.rec.refusal.lock().unwrap() = None;
+                            } else {
+                                sent.unwrap();
+                            }
+                            chat.rig.host.finish_direct_answer("chat", "c1", answer.key);
+                        });
+                        sending.wait_reached(1);
+                        release.send(()).unwrap();
+                        wait_for("the mailbox tool answer waiting on its owner", || {
+                            chat.rig
+                                .sink
+                                .events()
+                                .iter()
+                                .any(|event| event.name == "answer_waiting_beside")
+                        });
+                        sending.release();
+                        sender.join().unwrap();
+                    });
+                } else {
+                    chat.runner
+                        .send_handed(&chat.rig.host, "chat", "c1", &answer)
+                        .unwrap();
+                    chat.rig.host.finish_direct_answer("chat", "c1", answer.key);
+                    release.send(()).unwrap();
+                }
+                assert!(chat.rig.host.wait_idle(T));
+                let sends = chat.rec.outbound.lock().unwrap().clone();
+                if refused {
+                    assert!(
+                        chat.rig
+                            .store
+                            .get_side_effect("dispatch")
+                            .unwrap()
+                            .unwrap()
+                            .receipt
+                            .is_none()
+                    );
+                    assert!(
+                        chat.rig
+                            .store
+                            .get_side_effect("notice:chat:chat-dm:k1:1:1")
+                            .unwrap()
+                            .unwrap()
+                            .receipt
+                            .is_some()
+                    );
+                } else {
+                    assert_eq!(
+                        sends.iter().filter(|send| send.text == answer.text).count(),
+                        1
+                    );
+                }
+                assert_eq!(
+                    sends
+                        .iter()
+                        .filter(|send| send.text == "Correction: the van has been canceled."
+                            && matches!(send.kind, ouro_sense_sdk::OutboundKind::StreamFinal))
+                        .count(),
+                    usize::from(correction)
+                );
+                for start in sends
+                    .iter()
+                    .filter(|send| matches!(send.kind, ouro_sense_sdk::OutboundKind::StreamStart))
+                {
+                    assert!(
+                        sends.iter().any(|send| matches!(
+                            send.kind,
+                            ouro_sense_sdk::OutboundKind::StreamFinal
+                        ) && send.stream_id == start.stream_id),
+                        "{sends:?}"
+                    );
+                }
+                chat.end(&Gate::default());
+            });
+        }
+    });
 }
 
 /// The host's own words answer nothing the agent was asked.
