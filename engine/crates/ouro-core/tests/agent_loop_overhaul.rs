@@ -671,6 +671,21 @@ fn steering_is_shared_by_clones_and_drained_in_order() {
 }
 
 #[test]
+fn a_turn_that_has_begun_its_first_step_takes_nothing_more_to_open_with() {
+    let rig = Rig::new(Scripted::new(vec![say("ok")]));
+    let turn = &rig.cancel;
+    assert!(!turn.steer_before_first_step(1, || None));
+    assert!(turn.steer_before_first_step(1, || Some("and from where?".into())));
+    let mut history = Vec::new();
+    rig.run(&cfg(), &mut history);
+    let first = &rig.model.requests()[0];
+    let opening = first.messages.last().unwrap();
+    assert!(format!("{opening:?}").contains("and from where?"));
+    assert!(!turn.steer_before_first_step(2, || panic!("nobody would read it")));
+    assert_eq!(turn.steering_len(), 0);
+}
+
+#[test]
 fn guidance_queued_before_the_turn_reaches_the_first_request() {
     let rig = Rig::new(Scripted::new(vec![say("ok")]));
     rig.cancel.steer("use metric units");

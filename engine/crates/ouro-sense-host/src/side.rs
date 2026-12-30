@@ -12,6 +12,9 @@
 //! What it hasn't read is marked as taken before the side turn starts, and the side turn may do
 //! something small.
 //!
+//! A side turn can take a while to get ready. What its person writes before its first step joins
+//! it ([`Side`]), so one answer covers all of it and nobody waits for a second one to get ready.
+//!
 //! What a side turn took comes in again once it ends, as a message of its own ([`BACK`]), with what
 //! that turn wrote and did: it may have failed, or only promised. The running turn reads it, or it
 //! starts one, and that turn does what is left. It is journaled before the side turn starts, so a
@@ -20,8 +23,8 @@
 //! The busy turn may stay stuck, so whoever a side turn answered hears how it stands again until
 //! that turn is over ([`Followed`]), first after [`NEWS_AFTER_MS`], then after twice as long each
 //! time. One that failed with nothing sent is tried again after [`ANSWER_AFTER_MS`], and that
-//! doubles too. A side turn that only follows up stops when someone writes, who comes first, and
-//! when the busy turn is over.
+//! doubles too. A side turn that only follows up stops when someone writes what can't join it,
+//! who comes first, and when the busy turn is over.
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
@@ -62,6 +65,15 @@ pub const HANDED_BACK: [&str; 2] = [
 
 /// How what a side turn is asked starts.
 pub const BRIEF: &str = "[You are answering beside yourself.";
+
+/// Said to a side turn over a message that joined it while it got ready.
+const JOINED_BESIDE: &str =
+    "[They wrote this while you were getting ready. Answer it in the same message.]";
+
+/// The same, when that turn only says how things stand.
+const JOINED_BESIDE_ONLY: &str = "[They wrote this while you were getting ready. Answer it in the \
+     same message, from what you know or can look up, and start nothing: your turn in this chat \
+     has it too.]";
 
 /// Starts the journal key of a message a side turn took, followed by the message's own.
 const BACK: &str = "back:";
@@ -127,6 +139,24 @@ impl Followed {
     }
 }
 
+/// The messages that joined a side turn while it got ready. `None` once it is over.
+///
+/// It is locked before the host's conversations, never after, and held until what joined is
+/// journaled, so the end of the side turn finds all of it.
+type Door = Arc<Mutex<Option<Vec<Job>>>>;
+
+/// A running side turn, for a message that may still join it.
+#[derive(Clone)]
+pub(super) struct Side {
+    key: String,
+    /// The first message it answers.
+    first: Job,
+    /// Whether what it answers is its own to do.
+    takes: bool,
+    stop: CancelToken,
+    pub(super) door: Door,
+}
+
 /// What a chat's turn owes a word.
 #[derive(Default)]
 pub(super) struct Unheard {
@@ -136,6 +166,8 @@ pub(super) struct Unheard {
     followed: Vec<Followed>,
     /// The first message of the side turn that is following up now, and what stops it.
     following: Option<(String, CancelToken)>,
+    /// The side turn that is running now.
+    side: Option<Side>,
     /// Whether the turn is writing something nobody sees yet.
     writing: bool,
     /// When the turn last started, or last waited for a model that is out.
@@ -215,6 +247,8 @@ struct Errand {
     sides: Vec<String>,
     /// What stops it.
     stop: CancelToken,
+    /// What joins it.
+    door: Door,
     /// When the first came.
     since_ms: u64,
     /// How many of them, from the first, the busy turn hadn't read, so they are marked as taken.
@@ -242,6 +276,17 @@ impl Errand {
 }
 
 impl Job {
+    /// Whether `other` is from the same person, in the same chat and session.
+    fn same_sender(&self, other: &Job) -> bool {
+        let (p, q) = (&self.params, &other.params);
+        let ck = conv_key(&p.transport, &p.conversation_id);
+        self.sense_id == other.sense_id
+            && p.transport == q.transport
+            && p.conversation_id == q.conversation_id
+            && p.sender_external_id == q.sender_external_id
+            && session_of(&ck, p) == session_of(&ck, q)
+    }
+
     /// Marks it as taken by a side turn, for whichever turn reads it. Returns the words it steered
     /// with, and those it does now.
     fn take(&mut self) -> Option<(String, String)> {
@@ -263,6 +308,28 @@ impl Mailbox {
 }
 
 impl Conv {
+    /// Gives `job`, which this conversation has just admitted, to `side` with `words`, unless that
+    /// turn has begun its first step. Then only that turn does what it asks, when it `takes`.
+    pub(super) fn join_beside(&mut self, side: &Side, job: &Job, words: String, now: u64) -> bool {
+        let running = self
+            .unheard
+            .side
+            .as_ref()
+            .is_some_and(|s| s.key == side.key);
+        // An earlier one of theirs that couldn't join comes first.
+        let behind = self.unheard.waiting.iter().any(|(_, w)| w.same_sender(job));
+        if !running || behind {
+            return false;
+        }
+        let joined = (side.stop).steer_before_first_step(job.params.sent_at, || {
+            (!side.takes || self.take(&job.key)).then_some(words)
+        });
+        if joined && !side.takes {
+            self.unheard.follow(job.clone(), ANSWER_AFTER_MS, now);
+        }
+        joined
+    }
+
     /// Takes the message `key` for a side turn, unless the busy turn has read it.
     fn take(&mut self, key: &str) -> bool {
         if let Some(job) = self.queue.iter_mut().find(|job| job.key == key) {
@@ -281,15 +348,10 @@ impl Conv {
     }
 
     /// The errand the oldest unanswered message starts, with every other its sender left.
-    fn errand(&mut self, ck: &str, now_ms: u64) -> Option<Errand> {
+    fn errand(&mut self, now_ms: u64) -> Option<Errand> {
         let (since_ms, first) = self.unheard.first()?;
         let (first, again) = (first.clone(), self.unheard.waiting.is_empty());
-        let theirs = session_of(ck, &first.params);
-        let same = |job: &Job| {
-            job.sense_id == first.sense_id
-                && job.params.sender_external_id == first.params.sender_external_id
-                && session_of(ck, &job.params) == theirs
-        };
+        let same = |job: &Job| first.same_sender(job);
         let (jobs, others) = std::mem::take(&mut self.unheard.waiting)
             .into_iter()
             .partition::<Vec<_>, _>(|(_, job)| same(job));
@@ -323,12 +385,21 @@ impl Conv {
         let asked = (jobs.iter().all(|job| job.key != opening.key))
             .then(|| opening.said())
             .flatten();
+        let door = Door::new(Mutex::new(Some(Vec::new())));
+        self.unheard.side = Some(Side {
+            key: key.clone(),
+            takes: taken == jobs.len(),
+            first,
+            stop: stop.clone(),
+            door: door.clone(),
+        });
         Some(Errand {
             key,
             again,
             jobs,
             sides,
             stop,
+            door,
             since_ms,
             taken,
             chat: busy.session_id,
@@ -382,6 +453,34 @@ impl Host {
             && !(job.is_late_file() || job.is_control() || job.is_bare_reaction())
             && self.reply_to(job, &session_of(ck, p)).is_some()
             && (!identity::is_group(&p.transport, &p.transport_meta) || self.is_for_me(p))
+    }
+
+    /// The side turn that `job` may join, and the words it would join with. One with files doesn't:
+    /// they aren't read yet.
+    pub(super) fn side_for(&self, job: &Job, ck: &str) -> Option<(Side, String)> {
+        if job.key.starts_with(BACK) || job.steer.is_none() || !job.files.is_empty() {
+            return None;
+        }
+        let side = self.on_conv(ck, |conv| conv.unheard.side.clone()).flatten();
+        let side = side.filter(|side| side.first.same_sender(job))?;
+        let note = if side.takes {
+            JOINED_BESIDE
+        } else {
+            JOINED_BESIDE_ONLY
+        };
+        let mut words = vec![note.to_string()];
+        words.extend(self.heading(&job.params, true));
+        words.push(job.said()?.text);
+        Some((side, words.join("\n")))
+    }
+
+    /// Journals `job`, which joined `side`. The side turn's door is locked meanwhile.
+    pub(super) fn keep_joined(&self, side: &Side, job: &Job) {
+        self.keep_back(
+            &side.key,
+            std::slice::from_ref(job),
+            usize::from(side.takes),
+        );
     }
 
     /// Whether a group message is meant for the agent: it mentions it, names it or answers it.
@@ -472,13 +571,15 @@ impl Host {
             return;
         }
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
-        let errand = self.on_conv(ck, |conv| conv.errand(ck, now)).flatten();
-        errand.iter().for_each(|errand| self.keep_back(errand));
+        let errand = self.on_conv(ck, |conv| conv.errand(now)).flatten();
+        if let Some(errand) = &errand {
+            self.keep_back(&errand.key, &errand.jobs, errand.taken);
+        }
         let (host, ck) = (self.clone(), ck.to_string());
         std::thread::spawn(move || {
             if let Some(errand) = errand {
                 let ended = ouro_core::panics::catch(|| host.run_beside(&key, &errand));
-                host.end_beside(&ck, &errand, ended.unwrap_or("panicked"));
+                host.end_beside(&ck, errand, ended.unwrap_or("panicked"));
             }
             host.release(&key);
         });
@@ -551,16 +652,17 @@ impl Host {
         "said"
     }
 
-    /// Journals what `errand` answers, and what it took to come in again once its side turn ends.
-    /// The latter is active until then, so a sense that reconnects leaves it alone.
-    fn keep_back(&self, errand: &Errand) {
-        for job in &errand.jobs {
-            let kept = (self.inner.store).answer_beside(&errand.key, &job.key, self.now());
+    /// Journals that the side turn `side` answers `jobs`, and the first `taken` of them to come in
+    /// again once it ends. The latter are active until then, so a sense that reconnects leaves
+    /// them alone.
+    fn keep_back(&self, side: &str, jobs: &[Job], taken: usize) {
+        for job in jobs {
+            let kept = (self.inner.store).answer_beside(side, &job.key, self.now());
             if let Err(e) = kept {
                 self.alert("side_turn_unrecorded", &job.key, &e.to_string());
             }
         }
-        for job in &errand.jobs[..errand.taken] {
+        for job in &jobs[..taken] {
             let key = back_key(&job.key);
             let payload = json!({
                 "sense_id": job.sense_id,
@@ -568,7 +670,7 @@ impl Host {
                 "params": job.params,
                 "bound_approval": Option::<InboundApprovalBinding>::None,
                 "ask": job.ask,
-                "side_turn": errand.key,
+                "side_turn": side,
             });
             let event = InboundEvent {
                 transport: &job.params.transport,
@@ -656,7 +758,12 @@ impl Host {
 
     /// Counts the side turn, gives back what it took, and starts the clock again for what came
     /// while it ran: its words answered none of that.
-    fn end_beside(&self, ck: &str, errand: &Errand, ended: &str) {
+    fn end_beside(&self, ck: &str, mut errand: Errand, ended: &str) {
+        let joined = lock(&errand.door).take().unwrap_or_default();
+        if errand.takes() {
+            errand.taken += joined.len();
+        }
+        errand.jobs.extend(joined);
         let (now, p) = (self.now(), &errand.jobs[0].params);
         let side = &errand.key;
         for job in &errand.jobs[..errand.taken] {
@@ -675,6 +782,7 @@ impl Host {
             .collect();
         self.on_conv(ck, |conv| {
             conv.unheard.following = None;
+            conv.unheard.side = None;
             // One that gave way said nothing since they wrote, so they don't wait any longer.
             for (came, _) in conv.unheard.waiting.iter_mut().filter(|_| !gave_way) {
                 *came = (*came).max(now + 1);

@@ -49,6 +49,18 @@ pub struct TurnRequest {
     pub inbound_key: Option<String>,
 }
 
+impl TurnRequest {
+    /// This with the guidance queued on it so far read into its words, for a runner that doesn't
+    /// read guidance as it goes.
+    pub fn with_guidance(&self) -> Self {
+        let mut req = self.clone();
+        for words in self.cancel.take_steering() {
+            req.text = format!("{}\n{words}", req.text);
+        }
+        req
+    }
+}
+
 /// Where `send_message` reaches a turn's own conversation.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReplyTo {
@@ -323,9 +335,10 @@ pub trait TurnRunner: Send + Sync {
         self.run(req, on_delta)
     }
     /// Answers a person whose chat's own turn is busy or stuck, beside that turn. Only its reply
-    /// goes out: it shows nothing while it runs, and can't ask for an approval.
+    /// goes out: it shows nothing while it runs, and can't ask for an approval. What the person
+    /// writes before its first step is guidance on `req.cancel`.
     fn run_beside(&self, req: &TurnRequest, _beside: &Beside) -> TurnReply {
-        self.run(req, &mut |_| {})
+        self.run(&req.with_guidance(), &mut |_| {})
     }
     /// The tool calls the side turn `key` made in `session`, for whoever takes over what it left.
     /// `None` when that can't be known.
