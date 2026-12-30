@@ -44,19 +44,19 @@ def run(binary, original):
     server = ns["ThreadingHTTPServer"](("127.0.0.1", 0), ns["Twilio"])
     server.daemon_threads = True
     server_thread = threading.Thread(target=server.serve_forever)
-    server_thread.start()
-    data = Path(binary).read_bytes()
-    endpoint = b"https://api.twilio.com"
-    local = f"http://127.0.0.1:{server.server_port}".encode()
-    assert len(endpoint) == len(local), "fixture needs a five-digit ephemeral port"
-    assert data.count(endpoint) > 0, "the release's Twilio endpoint was not found"
-    print(json.dumps({"binary": Path(binary).name,
-                      "original_sha256": hashlib.sha256(data).hexdigest(),
-                      "substitution": "only Twilio's built-in address to loopback"}), flush=True)
     sense = None
     owned_pid = None
     completed = 0
     try:
+        data = Path(binary).read_bytes()
+        endpoint = b"https://api.twilio.com"
+        local = f"http://127.0.0.1:{server.server_port}".encode()
+        assert len(endpoint) == len(local), "fixture needs a five-digit ephemeral port"
+        assert data.count(endpoint) > 0, "the release's Twilio endpoint was not found"
+        print(json.dumps({"binary": Path(binary).name,
+                          "original_sha256": hashlib.sha256(data).hexdigest(),
+                          "substitution": "only Twilio's built-in address to loopback"}), flush=True)
+        server_thread.start()
         with tempfile.TemporaryDirectory(prefix="voice-5441-consumer-") as directory:
             subject = Path(directory) / "sense-voice"
             subject.write_bytes(data.replace(endpoint, local))
@@ -108,26 +108,30 @@ def run(binary, original):
                               "post_pause_audio": "both directions on the original connection",
                               "true_closures": completed}), flush=True)
     finally:
-        if sense is not None:
-            if sense.p.poll() is None:
-                # This handle came from Sense's Popen in this invocation, never a PID lookup.
-                os.kill(owned_pid, signal.SIGCONT)
-                sense.p.terminate()
-                try:
-                    sense.p.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    sense.p.kill()
-                    sense.p.wait(timeout=5)
-            assert sense.p.poll() is not None
-            sense.p.stdin.close()
-            sense.p.stdout.close()
-            sense.err.close()
-            sense.m.s.close()
-            print(json.dumps({"owned_subject_reaped": True}), flush=True)
-        server.shutdown()
-        server.server_close()
-        server_thread.join(timeout=5)
-        assert not server_thread.is_alive()
+        try:
+            if sense is not None:
+                if sense.p.poll() is None:
+                    # This handle came from Sense's Popen in this invocation, never a PID lookup.
+                    os.kill(owned_pid, signal.SIGCONT)
+                    sense.p.terminate()
+                    try:
+                        sense.p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        sense.p.kill()
+                        sense.p.wait(timeout=5)
+                assert sense.p.poll() is not None
+                sense.p.stdin.close()
+                sense.p.stdout.close()
+                sense.err.close()
+                sense.m.s.close()
+                print(json.dumps({"owned_subject_reaped": True}), flush=True)
+        finally:
+            if server_thread.is_alive():
+                server.shutdown()
+            server.server_close()
+            if server_thread.ident is not None:
+                server_thread.join(timeout=5)
+                assert not server_thread.is_alive()
 
 
 if __name__ == "__main__":
