@@ -3243,10 +3243,11 @@ impl McpClientTools {
         within: Within,
     ) -> Result<Option<ToolContract>, McpError> {
         let patience = Within::new(Some(within.left().unwrap_or(self.call_timeout)));
-        let deaf = client.deaf();
         let mut reads = 0;
         let mut last = None;
         loop {
+            // Asked before the generation: a stream that opens counts there first.
+            let deaf = client.deaf();
             let generation = client.tools_generation();
             let lists_kept = {
                 let inner = self.lock_inner();
