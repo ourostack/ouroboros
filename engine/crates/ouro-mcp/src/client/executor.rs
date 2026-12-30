@@ -108,10 +108,13 @@ impl ToolExecutor for McpToolExecutor {
                     (Some(t), true) => t.clone(),
                     (None, true) => format!("MCP tool `{}` from `{}`", tool.name, server.name),
                 };
-                out.push(
-                    ToolDescriptor::new(&name, description, tool.input_schema.clone())
-                        .with_effect(effect, confirm),
-                );
+                let desc = ToolDescriptor::new(&name, description, tool.input_schema.clone())
+                    .with_effect(effect, confirm);
+                // Its server doesn't say whether what it changes can be changed back.
+                out.push(match effect {
+                    Effect::Read => desc,
+                    _ => desc.lasting(),
+                });
                 routes.insert(name, (idx, tool.name, tool.input_schema));
             }
         }

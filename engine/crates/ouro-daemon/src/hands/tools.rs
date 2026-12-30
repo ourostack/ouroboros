@@ -2252,6 +2252,7 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .lasting()
             .in_chat(),
             ToolDescriptor::new(
                 "resolve_friction",
@@ -2297,7 +2298,8 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false)
-            .in_chat(),
+            .in_chat()
+            .lasting(),
             ToolDescriptor::new(
                 "voice_call",
                 "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
@@ -2310,7 +2312,8 @@ impl ToolExecutor for DaemonTools {
                     }
                 }),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .lasting(),
             family_request::descriptor(),
             ToolDescriptor::new(
                 "steer_session",
@@ -3500,6 +3503,10 @@ impl SubagentSpawner for DaemonSubagentSpawner {
 
     fn cancel(&self, handle: &SubagentHandle) -> bool {
         self.children.cancel(&handle.id, self.conversation())
+    }
+
+    fn hold(&self, handle: &SubagentHandle, held: bool) {
+        self.children.hold(&handle.id, self.conversation(), held);
     }
 
     fn beats(&self, handle: &SubagentHandle) -> u64 {
