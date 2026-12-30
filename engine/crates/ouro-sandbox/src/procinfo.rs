@@ -182,6 +182,28 @@ pub fn booted_at() -> Option<std::time::SystemTime> {
     boot_second().map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
 }
 
+/// The macOS boot session remains the same when the wall clock changes.
+#[cfg(target_os = "macos")]
+pub fn boot_session_id() -> Option<String> {
+    let mut bytes = [0u8; 37];
+    let mut len = bytes.len();
+    // SAFETY: the name is NUL-terminated and the kernel writes at most `len` live bytes.
+    #[allow(unsafe_code)]
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 || len != bytes.len() || bytes[36] != 0 {
+        return None;
+    }
+    String::from_utf8(bytes[..36].to_vec()).ok()
+}
+
 #[cfg(target_os = "linux")]
 fn boot_second() -> Option<u64> {
     parse_boot(&std::fs::read_to_string("/proc/stat").ok()?)

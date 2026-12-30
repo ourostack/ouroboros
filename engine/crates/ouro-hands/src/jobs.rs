@@ -5,9 +5,11 @@
 
 use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
 use ouro_core::{Clock, OsRng, SystemClock, ToolContext, Trust, random_hex};
+#[cfg(not(target_os = "macos"))]
+use ouro_sandbox::booted_at;
 use ouro_sandbox::{
     CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox, SandboxError,
-    SandboxSpec, booted_at, inspect_process, kill_tree, open_plain,
+    SandboxSpec, inspect_process, kill_tree, open_plain,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -92,6 +94,45 @@ fn read_exit(dir: &Path, id: &str) -> Option<i32> {
     let file = open_plain(&exit_file(dir, id)).ok()?;
     let code = std::io::read_to_string(file.take(16)).ok()?;
     code.trim().parse().ok()
+}
+
+fn ended_before_boot(
+    ended: Option<std::time::SystemTime>,
+    boot: Option<std::time::SystemTime>,
+    sessions: Option<(Option<&str>, Option<&str>)>,
+) -> bool {
+    if let Some((saved, current)) = sessions {
+        return saved
+            .filter(|id| valid_boot_id(id))
+            .zip(current.filter(|id| valid_boot_id(id)))
+            .is_some_and(|(saved, current)| !saved.eq_ignore_ascii_case(current));
+    }
+    ended.zip(boot).is_some_and(|(ended, boot)| ended < boot)
+}
+
+fn valid_boot_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn write_boot_id(dir: &Path, id: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    ouro_core::private_files::options()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("boot"))?
+        .write_all(id.as_bytes())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn read_boot_id(dir: &Path) -> Option<String> {
+    // A UUID has 36 ASCII characters; one extra byte detects trailing data.
+    let file = open_plain(&dir.join("boot")).ok()?;
+    std::io::read_to_string(file.take(37)).ok()
 }
 
 /// The container a job runs in, recovered from its recorded backend, so a restarted daemon can
@@ -247,6 +288,13 @@ impl JobManager {
                 spec = spec.writes(file);
             }
         }
+        #[cfg(target_os = "macos")]
+        if let Some(boot) = ouro_sandbox::boot_session_id().filter(|id| valid_boot_id(id)) {
+            write_boot_id(&job_dir, &boot).map_err(|e| {
+                undo();
+                JobError::Io(e.to_string())
+            })?;
+        }
         cmd.container_name = Some(format!("ouro-{id}"));
         // Its thread is made first: a job nobody could wait on is never started.
         let (started, starts) = mpsc::channel::<Detached>();
@@ -324,16 +372,29 @@ impl JobManager {
         Ok(job)
     }
 
-    /// Whether the machine's restart ended the job: a signal did, before the machine last started.
+    /// Whether the machine's restart ended the job.
     /// A shutdown signals every process, and a job's shell can note its command's end before it
     /// is stopped itself, which reads like an end of the command's own.
     pub fn ended_by_restart(&self, job: &JobRecord) -> bool {
-        job.status == JobStatus::Exited
-            && job.exit_code.is_some_and(|code| code > 128)
-            && read_exit(&self.dir, &job.job_id).is_some()
-            && std::fs::metadata(exit_file(&self.dir, &job.job_id))
+        if job.status != JobStatus::Exited
+            || !job.exit_code.is_some_and(|code| code > 128)
+            || read_exit(&self.dir, &job.job_id).is_none()
+        {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let saved = read_boot_id(&self.dir.join(&job.job_id));
+            let current = ouro_sandbox::boot_session_id();
+            ended_before_boot(None, None, Some((saved.as_deref(), current.as_deref())))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let ended = std::fs::metadata(exit_file(&self.dir, &job.job_id))
                 .and_then(|file| file.modified())
-                .is_ok_and(|ended| booted_at().is_some_and(|boot| ended < boot))
+                .ok();
+            ended_before_boot(ended, booted_at(), None)
+        }
     }
 
     pub fn list(&self) -> Result<Vec<JobRecord>, JobError> {
@@ -412,6 +473,79 @@ impl JobManager {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn mac_restart_evidence_survives_clock_steps_and_old_records() {
+        let time = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+        let current = "12345678-1234-1234-1234-123456789abc";
+        let previous = "abcdefab-1234-1234-1234-123456789abc";
+        for (ended, boot) in [(100, 200), (300, 200)] {
+            assert!(!ended_before_boot(
+                Some(time(ended)),
+                Some(time(boot)),
+                Some((Some(current), Some(current)))
+            ));
+            assert!(ended_before_boot(
+                Some(time(ended)),
+                Some(time(boot)),
+                Some((Some(previous), Some(current)))
+            ));
+            assert!(!ended_before_boot(
+                Some(time(ended)),
+                Some(time(boot)),
+                Some((None, Some(current)))
+            ));
+            assert!(!ended_before_boot(
+                Some(time(ended)),
+                Some(time(boot)),
+                Some((Some(previous), None))
+            ));
+            assert!(!ended_before_boot(
+                None,
+                None,
+                Some((Some("bad"), Some(current)))
+            ));
+            assert!(!ended_before_boot(
+                None,
+                None,
+                Some((Some(current), Some("bad")))
+            ));
+            assert!(!ended_before_boot(
+                None,
+                None,
+                Some((Some(current), Some(&current.to_uppercase())))
+            ));
+        }
+        assert!(ended_before_boot(Some(time(100)), Some(time(200)), None));
+        assert!(!ended_before_boot(Some(time(300)), Some(time(200)), None));
+        assert!(!ended_before_boot(None, Some(time(200)), None));
+        assert!(!ended_before_boot(Some(time(100)), None, None));
+    }
+
+    #[test]
+    fn mac_boot_evidence_is_private_and_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        assert!(read_boot_id(dir.path()).is_none());
+        write_boot_id(dir.path(), boot).unwrap();
+        assert_eq!(read_boot_id(dir.path()).as_deref(), Some(boot));
+        assert!(write_boot_id(dir.path(), "other").is_err());
+        assert_eq!(read_boot_id(dir.path()).as_deref(), Some(boot));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir.path().join("boot"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o077,
+                0
+            );
+        }
+        std::fs::write(dir.path().join("boot"), format!("{boot}extra")).unwrap();
+        assert!(!valid_boot_id(&read_boot_id(dir.path()).unwrap()));
+    }
 
     #[test]
     fn restart_checks_each_local_job_once_and_keeps_concurrent_exits() {
