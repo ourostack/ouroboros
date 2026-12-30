@@ -1086,6 +1086,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
         ("GET", ["v1", "status"]) => match state.daemon.status_with_host(state.sense_host.as_ref())
         {
             Ok(mut data) => {
+                if let Some(files) = crate::process_files::snapshot() {
+                    data["process_files"] = files;
+                }
                 if let Some(installation) = &state.installation {
                     installation.add_status(&mut data);
                 }
