@@ -2074,6 +2074,8 @@ fn a_cut_off_turn_answers_with_what_it_saved() {
     wait_for_approval(&store, "asks");
     assert_eq!(run("asks", false).status, "awaiting_approval");
     assert!(model.1.lock().unwrap().is_empty(), "the model isn't asked");
+    let told = daemon.telemetry();
+    assert!(told.iter().all(|event| event.name != "turn_preparation"));
 
     // The turn that answers for one that failed starts from its own message.
     save(&store, "failed", &[asked("k"), call("note", json!({}))]);
@@ -2301,6 +2303,40 @@ fn a_task_is_settled_by_what_its_turn_did_before_the_restart() {
     assert_eq!(status("sent"), "completed", "{ticked:?}");
     assert_ne!(status("asks"), "active", "it isn't run again: {ticked:?}");
     assert!(model.1.lock().unwrap().is_empty(), "no turn runs again");
+}
+
+#[test]
+fn scheduled_looks_at_an_in_doubt_session_do_not_record_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, model, store) = quiet(&root);
+    let old = lives_until_told_to_end();
+    cut_off_in(old.id(), &store, "scheduled:rem-1", REMINDER, 1, false);
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    let count = || {
+        store
+            .query_readonly(
+                "SELECT count(*) AS n FROM daemon_events WHERE kind = 'turn_preparation'",
+                ouro_arc::QueryOptions::default(),
+            )
+            .unwrap()
+            .rows[0]["n"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = count();
+    let request = TurnRequest::new("scheduled:rem-1", "note it");
+    for _ in 0..4 {
+        assert!(
+            daemon
+                .try_run_scheduled_turn_arc(&request, model.clone())
+                .unwrap()
+                .is_none()
+        );
+    }
+    let after = count();
+    end(old);
+    assert_eq!(after, before);
 }
 
 #[test]

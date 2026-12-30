@@ -3046,7 +3046,13 @@ fn a_refused_chat_leaves_no_retired_note_waiting_on_the_board() {
     let mut req = TurnRequest::new(&chat, "read");
     req.inbound_key = Some("refused-chat".into());
     let model = ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
-    assert_eq!(d.run_turn(&req, &model).unwrap().status, "refused");
+    for _ in 0..2 {
+        assert_eq!(d.run_turn(&req, &model).unwrap().status, "refused");
+        let told = d.telemetry().into_iter();
+        let got_ready = told.filter(|event| event.name == "turn_preparation");
+        // The one that left the note, and this one.
+        assert_eq!(got_ready.count(), 2, "asking again gets no turn ready");
+    }
     let store = d.arc_store().unwrap();
     assert_eq!(
         store
