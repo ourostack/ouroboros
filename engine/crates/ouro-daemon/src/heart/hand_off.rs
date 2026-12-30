@@ -9,6 +9,7 @@
 //! is done once it reached the person. While a turn of the asking chat runs, that turn is told
 //! instead ([`InTurn`]) and no other starts.
 
+use crate::heart::looks;
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
@@ -1032,7 +1033,7 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
 
 /// Whether the model has answered since `history` showed the text beginning with `head`; `None`
 /// when it doesn't show it.
-fn answered(history: &[Message], head: &str) -> Option<bool> {
+pub(super) fn answered(history: &[Message], head: &str) -> Option<bool> {
     answered_since(history, |text| text.starts_with(head))
 }
 
@@ -1066,13 +1067,13 @@ fn running_turns() -> MutexGuard<'static, Running> {
 }
 
 /// Whether a turn runs in `session` that may hear what a job with `trust` says.
-fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
+pub(super) fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
     let turn = running_turns().get(&turn_key(arc, session)).copied();
     turn.is_some_and(|turn| turn >= trust)
 }
 
-/// A running turn's hold on the news of the jobs its chat handed off, and on what its own job is
-/// told, until it is dropped.
+/// A running turn's hold on the news of the jobs its chat handed off, on what its slow looks
+/// found ([`looks`]), and on what its own job is told, until it is dropped.
 pub(crate) struct InTurn<'a> {
     arc: &'a ArcStore,
     redactor: &'a SecretRedactor,
@@ -1099,7 +1100,8 @@ impl<'a> InTurn<'a> {
 
     /// The news held for this turn that `history` doesn't show yet, to call at each step.
     pub(crate) fn news(&self, history: &[Message]) -> Vec<String> {
-        let news = news(self.arc, &self.key.1, self.trust, history);
+        let mut news = news(self.arc, &self.key.1, self.trust, history);
+        news.extend(looks::news(self.arc, &self.key.1, self.trust, history));
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
@@ -1108,6 +1110,7 @@ impl<'a> InTurn<'a> {
     pub(crate) fn end(self, history: &[Message], finished: bool) {
         if finished {
             settle(self.arc, &self.key.1, self.trust, history);
+            looks::settle(self.arc, &self.key.1, self.trust, history);
         }
     }
 }

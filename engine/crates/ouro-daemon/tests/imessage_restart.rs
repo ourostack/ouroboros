@@ -941,9 +941,15 @@ fn live_send(
             stopped.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         ) {
-            if let Some(req) = server.recv_timeout(POLL).unwrap()
-                && let Some(held) = chat.answer(req, Send::File, &replies.lock().unwrap(), stop_at)
-            {
+            let Some(req) = server.recv_timeout(POLL).unwrap() else {
+                continue;
+            };
+            let (held, hangs) = {
+                let view = replies.lock().unwrap();
+                let held = chat.answer(req, Send::File, &view, stop_at);
+                (held, matches!(*view, History::Stalled))
+            };
+            if let Some(held) = held {
                 if late {
                     // Both posts are already in the chat. Hold the answer past the sense's 10 s wait,
                     // so the host has to find them there.
@@ -953,6 +959,10 @@ fn live_send(
                     ))
                     .unwrap();
                 } else {
+                    if hangs {
+                        // Past the 5 s a look at the chat may take, and inside the sense's own wait.
+                        std::thread::sleep(Duration::from_secs(8));
+                    }
                     held.respond(Response::empty(503)).unwrap();
                 }
             }
@@ -1025,6 +1035,21 @@ fn a_late_imessage_receipt_is_not_a_failed_send() {
         );
         eprintln!("caller: {result}; next turn: {words}");
     });
+}
+
+#[test]
+fn a_look_at_an_imessage_chat_answers_while_bluebubbles_hangs() {
+    live_send(
+        Some(History::MissingLast),
+        1,
+        |daemon, view, error, result, _| {
+            assert!(error && result.contains("unconfirmed"), "{result}");
+            *view.lock().unwrap() = History::Stalled;
+            let began = Instant::now();
+            assert_eq!(peek(daemon, "hung")["kind"], "unconfirmed");
+            assert!(began.elapsed() < Duration::from_secs(5));
+        },
+    );
 }
 
 #[test]

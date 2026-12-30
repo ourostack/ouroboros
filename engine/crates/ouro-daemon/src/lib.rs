@@ -263,7 +263,7 @@ fn hands_off(req: &TurnRequest) -> bool {
 
 /// The `tools` a turn for `req` holds. One in a chat has those that read and those marked for it.
 fn chat_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
-    if !hands_off(req) {
+    if !hands_off(req) && !heart::looks::is_reminder(&req.session) {
         return tools;
     }
     held_in_chat(tools, None)
@@ -7297,7 +7297,7 @@ impl Daemon {
         // one journal entry here, including a receipt found after that call ended.
         if req.session.starts_with("imessage:") {
             let sends = match self.sense_host() {
-                Some(host) => host.check_imessage_sends(&req.session)?,
+                Some(host) => host.check_imessage_sends_soon(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
             };
             let told = evidence_sent(req, history_trust, &history);
@@ -7419,17 +7419,24 @@ impl Daemon {
                 &req.session,
                 Arc::new(CompositeTools::new(vec![
                     rest.clone(),
-                    rest.watch(chat_tools(
+                    rest.watch(self.letting_slow_looks_go(
                         req,
-                        self.tools_with_subagents(
-                            self.new_habit_origin(
-                                req,
-                                cfg.waiting.as_ref().map(|w| w.wait.since_ms),
+                        &cfg,
+                        shared,
+                        &hooks,
+                        (req.reply_to.as_ref(), &req.message),
+                        chat_tools(
+                            req,
+                            self.tools_with_subagents(
+                                self.new_habit_origin(
+                                    req,
+                                    cfg.waiting.as_ref().map(|w| w.wait.since_ms),
+                                ),
+                                shared,
+                                &hooks,
+                                self.subagent_turn_config(req, model_name, &evidence),
+                                child_model,
                             ),
-                            shared,
-                            &hooks,
-                            self.subagent_turn_config(req, model_name, &evidence),
-                            child_model,
                         ),
                     )),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
@@ -7817,6 +7824,36 @@ impl Daemon {
             }
         };
         self.run_turn_journaled_inner(req, m_ref.as_ref(), Some(model), Some(&mut text_only))
+    }
+
+    /// `tools`, of which a chat's turn lets slow reads go while whoever wrote has had no word.
+    fn letting_slow_looks_go(
+        &self,
+        req: &TurnRequest,
+        cfg: &TurnConfig,
+        shared: &SharedState,
+        hooks: &Arc<Hooks>,
+        (to, asked): (Option<&ReplyTo>, &str),
+        tools: Arc<dyn ToolExecutor>,
+    ) -> Arc<dyn ToolExecutor> {
+        let Some(to) = to.filter(|_| hands_off(req)) else {
+            return tools;
+        };
+        let chat = heart::looks::Chat {
+            session: req.session.clone(),
+            trust: req.trust,
+            to: to.arguments(),
+            asked: asked.into(),
+            place: cfg.chat.clone(),
+        };
+        Arc::new(heart::looks::Looks::new(
+            tools,
+            chat,
+            Arc::clone(&shared.arc),
+            Arc::clone(&self.redactor),
+            Arc::clone(hooks),
+            Arc::clone(&self.clock),
+        ))
     }
 
     fn deps<'a>(
@@ -8212,11 +8249,6 @@ impl Daemon {
             let approved = checkpoint.as_ref().map(|cp| cp.tool_call.name.as_str());
             tools = held_in_chat(tools, approved);
         }
-        let active_tools = self.with_experiments(
-            shared,
-            &req.session,
-            Arc::new(CompositeTools::new(vec![rest.clone(), rest.watch(tools)])),
-        );
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
         // `req` is the approval's own message, which may be in another place than the question.
@@ -8224,6 +8256,18 @@ impl Daemon {
             w.thread = None;
         }
         cfg.hedge_silent_model |= ASKED_TWICE_IN.contains(&sense);
+        let to = req.reply_to.clone().map(|to| ReplyTo {
+            in_reply_to: None,
+            ..to
+        });
+        let brief = history.get(opened).map(spoken_text).unwrap_or_default();
+        let tools =
+            self.letting_slow_looks_go(req, &cfg, shared, &hooks, (to.as_ref(), &brief), tools);
+        let active_tools = self.with_experiments(
+            shared,
+            &req.session,
+            Arc::new(CompositeTools::new(vec![rest.clone(), rest.watch(tools)])),
+        );
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
@@ -8272,7 +8316,6 @@ impl Daemon {
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
         let rng = OsRng;
-        let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
         let approvals = if listing.is_some()
             && let Some(key) = original_key.as_deref()

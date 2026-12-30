@@ -44,6 +44,7 @@ mod send_message_attachments;
 mod set_effort;
 #[cfg(target_os = "macos")]
 mod sign_ins;
+mod slow_looks;
 mod state_upkeep;
 mod surface_usage;
 mod tasks_run_on_time;

@@ -331,6 +331,8 @@ struct TurnSignals {
     steering: Mutex<Steering>,
     /// Whether what its next model request needs has been gathered.
     ready: AtomicBool,
+    /// Whether somebody waits on the turn and it hasn't written to them yet.
+    unheard: AtomicBool,
     beats: AtomicU64,
     /// How many times something came back from a model's provider.
     heard: AtomicU64,
@@ -589,6 +591,16 @@ impl CancelToken {
     /// Whether the turn is getting ready, step by step, to ask its model.
     pub fn getting_ready(&self) -> bool {
         !self.0.root().ready.load(Ordering::SeqCst)
+    }
+
+    /// Says whether somebody waits on the turn and has had no word since they wrote.
+    pub(crate) fn set_unheard(&self, unheard: bool) {
+        self.0.root().unheard.store(unheard, Ordering::SeqCst);
+    }
+
+    /// Whether somebody waits on the turn and has had no word since they wrote.
+    pub fn is_unheard(&self) -> bool {
+        self.0.root().unheard.load(Ordering::SeqCst)
     }
 
     /// Marks progress: the turn beats as each step of getting ready ends, the turn loop as each

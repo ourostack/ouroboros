@@ -1093,7 +1093,7 @@ impl DaemonTools {
         if let Some(session) = session.as_deref().filter(|s| s.starts_with("imessage:"))
             && let Some(host) = self.host()
         {
-            host.check_imessage_sends(session)
+            host.check_imessage_sends_soon(session)
                 .map_err(|e| e.to_string())?;
         }
         let mut moments = store
