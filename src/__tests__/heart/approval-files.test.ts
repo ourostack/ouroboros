@@ -15,12 +15,13 @@ describe("durable approval files", () => {
       schemaDigest: "c".repeat(64), toolDigest: "d".repeat(64), policyDigest: "e".repeat(64),
       preCallDigest: "f".repeat(64), preCallMessages: [{ role: "user" as const, content: "restart it" }],
       frozenAssistantMessage: { role: "assistant", content: null },
+      heldCalls: { messages: 1, answerOwed: true },
     }
     const attestation = checkpoints.write(draft)
     tokens.put("approval-1", "decision-secret")
 
     expect(attestation.suspendedSessionRevision).toBe(draft.baseSessionRevision)
-    expect(checkpoints.read("approval-1")).toEqual(expect.objectContaining({ approvalId: "approval-1", checkpointDigest: attestation.checkpointDigest }))
+    expect(checkpoints.read("approval-1")).toEqual(expect.objectContaining({ approvalId: "approval-1", checkpointDigest: attestation.checkpointDigest, heldCalls: draft.heldCalls }))
     expect(tokens.get("approval-1")).toBe("decision-secret")
     expect(fs.readFileSync(path.join(root, "checkpoints.json"), "utf8")).not.toContain("decision-secret")
     expect(fs.statSync(path.join(root, "tokens.json")).mode & 0o777).toBe(0o600)

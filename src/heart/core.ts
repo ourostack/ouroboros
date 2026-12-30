@@ -613,8 +613,8 @@ export const STEP_BUDGET_EXTENSION = 4
 const DELIVERY_TOOLS = new Set(["report_failure", "speak", "surface", "send_message", "send_file", "mail_send", "teams_send_message"])
 /** 3: the butler-sanctuary lane, 2026-12-27, room for a mixed step and a badly filled-in try before the good one; guess, not measured. */
 const WRAP_UP_REPORT_TRIES = 3
-/** 2: this repo's #5267 lane, 2026-12-30, one step to make a held call and one to answer; reasoned, not measured. */
-const HELD_CALL_STEPS = 2
+/** 3: this repo's #5267 lane, 2026-12-30, one step each to speak, to make a held call and to answer; reasoned, not measured. */
+const HELD_CALL_STEPS = 3
 /** 2: the same lane and day, copied from NO_TOOL_CALL_MAX_RETRIES, which bounds the same kind of empty reply; guess, not measured. */
 const HELD_ANSWER_MAX_RETRIES = 2
 const DELIVERIES_ONLY = "not executed: the step budget for this turn is used up, so only a report or a message still goes through. send that alone, without other calls beside it, or finish the turn."
@@ -2304,6 +2304,18 @@ async function runCountedTurn(
   let heldAnswerWentBack = options?.pausedHeldCalls?.answerOwed ?? false
   let spokeAfterWork = false
   let heldAnswerRetries = 0
+  // A draft from before a held call was dealt with may be untrue by the time another answer comes, so it never replaces one.
+  let callsWereHeld = false
+  let noteEchoAsked = false
+  const dropDraftFromBeforeHold = (): void => { if (callsWereHeld) lastRealDraft = null }
+  /** With no draft left to send instead, a reply that talks about the runtime's note goes back once. An honest one can be sent again. */
+  const noteEchoNudge = (answer: string): string | null => {
+    if (!heldAnswerWentBack || noteEchoAsked || lastRealDraft !== null || stepReportIteration !== null || !GATE_NOTE_ECHO.test(answer)) return null
+    noteEchoAsked = true
+    spokeAfterWork = false
+    leaveRoomToAnswer()
+    return FLOW_TOOL_REFUSALS.answerEchoesNote
+  }
   const heldAnswerOwed = (): boolean => heldAnswerWentBack && !spokeAfterWork
   // Asking mustn't cost the turn its answer: it leaves room to make the call and to answer, however late the turn is.
   const leaveRoomToAnswer = (): void => { stepBudget = Math.max(stepBudget, providerIterations + HELD_CALL_STEPS) }
@@ -2314,8 +2326,6 @@ async function runCountedTurn(
     if (ending === "answer") {
       heldAnswerWentBack = true
       spokeAfterWork = false
-      // Nor may a draft the answer gates kept from before go out in its place.
-      lastRealDraft = null
     }
     leaveRoomToAnswer()
     return FLOW_TOOL_REFUSALS.heldCallsNotRun(calls, ending)
@@ -2329,7 +2339,7 @@ async function runCountedTurn(
     emitNervesEvent({ level: "warn", component: "engine", event: "engine.held_answer_still_owed", message: "turn about to end in silence after its answer went back; asking for one", meta: { attempt: heldAnswerRetries, cap: HELD_ANSWER_MAX_RETRIES } })
     return FLOW_TOOL_REFUSALS.heldAnswerStillOwed
   }
-  /** Ends a turn that stayed silent after its answer went back. The draft may be untrue, so it never goes out in place of one. */
+  /** Ends a turn that gave no answer it could send after its first went back. The draft may be untrue, so it never goes out in place of one. */
   const endWithoutHeldAnswer = (): void => {
     const blockedAnswer = "I stopped before I'd finished, so what you asked for may not be done."
     emitNervesEvent({ level: "error", component: "engine", event: "engine.held_answer_never_came", message: "the agent gave no answer after its first went back; telling the person the work may not be done", meta: { attempts: heldAnswerRetries } })
@@ -2372,7 +2382,11 @@ async function runCountedTurn(
       : null;
   };
   const queueRequiredCorrection = (assistant: OpenAI.ChatCompletionAssistantMessageParam, message: string, limitContext: string): void => {
-    if (budgetExhausted()) throw new Error(`provider iteration limit exhausted at response ${stepBudget} ${limitContext}`)
+    if (budgetExhausted()) {
+      // The answer that went back could have gone out, so asking about it never ends the turn in an error.
+      if (heldAnswerWentBack) return endWithoutHeldAnswer()
+      throw new Error(`provider iteration limit exhausted at response ${stepBudget} ${limitContext}`)
+    }
     // A rejected tool call (settle, a terminal tool) is answered by its own tool result, so the agent reads why and corrects course.
     if (assistant.tool_calls?.length) rejectToolBatch(assistant, assistant.tool_calls.map(() => message))
     else rejectAttempt(assistant, [{ role: "user", content: message }])
@@ -2810,6 +2824,11 @@ async function runCountedTurn(
         }
         const settledReport = reports || (result.toolCalls.length === 1 && result.toolCalls[0].name === stepReportTool)
         if (providerIterations > stepReportIteration || (result.toolCalls.length > 0 && !settledReport)) {
+          if (heldAnswerWentBack) {
+            turnCallbackBufferRef.current?.discard()
+            endWithoutHeldAnswer()
+            continue
+          }
           throw new Error(`provider iteration limit exhausted at response ${providerIterations} before the progress report settled`)
         }
       }
@@ -3093,7 +3112,7 @@ async function runCountedTurn(
         // A plain-text reply reaches the person just as a settle answer does, so the answer gates hold it too.
         const textAnswer = isPrivateRuntimeChannel ? "" : stripThinkBlocksForViolationCheck(result.content).trim()
         // An empty reply ends the turn too, and what the agent said before it stands.
-        const textHeldNudge = isPrivateRuntimeChannel ? null : textAnswer ? heldCallNudge("answer") : silentEndNudge()
+        const textHeldNudge = isPrivateRuntimeChannel ? null : textAnswer ? heldCallNudge("answer") ?? noteEchoNudge(textAnswer) : silentEndNudge()
         if (textHeldNudge) {
           // A provider refuses an assistant message with nothing in it.
           if (!msg.content) msg.content = "(nothing was sent)"
@@ -3388,7 +3407,7 @@ async function runCountedTurn(
           // answer before ordinary settle handling reaches this point.
           const deliveredAnswer = answer as string
           // Before the other gates: they keep the draft they turn down as one that may still go out, and this one may be untrue.
-          const skipsHeldCalls = heldCallNudge("answer")
+          const skipsHeldCalls = heldCallNudge("answer") ?? noteEchoNudge(deliveredAnswer)
           // Never spend the last provider iteration on this optional retry: delivering the recap beats delivering nothing.
           const contentMismatch = skipsHeldCalls !== null || sawSettleContentMismatch || providerIterations >= stepBudget - 1 ? null : settleContentMismatchError(msg.content, deliveredAnswer)
           if (contentMismatch) {
@@ -3692,6 +3711,8 @@ async function runCountedTurn(
           const reason = keepInTouchHold.kind === "ack"
             ? FLOW_TOOL_REFUSALS.speakFirstAck(Math.round(keepInTouchHold.quietMs / 1000))
             : FLOW_TOOL_REFUSALS.speakFirstUpdate(Math.round(keepInTouchHold.quietMs / 60_000))
+          callsWereHeld = true
+          dropDraftFromBeforeHold()
           // Kept, so the agent can still see after it speaks that these calls were held and never ran.
           keepRefusedToolBatch(msg, refusalTexts(refusals.size ? reason.replace("make these calls again", "resend only the calls that weren't refused") : neverRan(reason)))
           continue
@@ -3757,8 +3778,9 @@ async function runCountedTurn(
             actionClass: protectedCall.policy.actionClass,
             liveToolContext: augmentedToolContext,
             // Counted as preCallMessages is, without the system prompt.
-            ...(heldAnswerOwed() || heldCallsOwed().length > 0
-              ? { heldCalls: { messages: messages.slice(heldCallsFrom).filter((message) => message.role !== "system").length, answerOwed: heldAnswerOwed() } }
+            // The approved call runs after anything the agent has said, so an answer that went back is owed again.
+            ...(heldAnswerWentBack || heldCallsOwed().length > 0
+              ? { heldCalls: { messages: messages.slice(heldCallsFrom).filter((message) => message.role !== "system").length, answerOwed: heldAnswerWentBack } }
               : {}),
           })
           pushGenerated(msg)
@@ -4118,7 +4140,10 @@ async function runCountedTurn(
           }
           if (invoked && requiredToolCallNames.includes(tc.name) && !options?.requiredToolCalls?.requireSuccessfulResults) dispatchedRequiredToolCalls.add(tc.name);
           turnToolRecords.push({ name: tc.name, args, result: toolResult });
-          if (isHeldWork(tc.name)) spokeAfterWork = false
+          if (isHeldWork(tc.name)) {
+            spokeAfterWork = false
+            dropDraftFromBeforeHold()
+          }
           searchLeftUnused = false;
           for (const saved of surfacesReachedLater(turnToolRecords)) {
             try { withdrawDeferredReturn(getAgentName(), saved.friendId, saved.content) } catch { /* a stale saved copy only repeats the news */ }

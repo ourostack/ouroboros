@@ -597,11 +597,14 @@ describe("nobody is left on read (keep in touch)", () => {
       expect(answered(callbacks)).not.toContain(FALSE_DONE)
     })
 
-    it("still owes an answer after the approval when one went back before it", async () => {
+    it.each([
+      ["", [call("speak_3", "speak", { message: ACK }), call("write_3", "write_file", CHANGE)]],
+      [", though the agent's last words came just before it", [call("speak_3", "speak", { message: ACK })]],
+    ])("still owes an answer after the approval when one went back before it%s", async (_what, before) => {
       script(
         [20_000, [call("write_1", "write_file", CHANGE)]],
         [2_000, settle("settle_2", FALSE_DONE)],
-        [2_000, [call("speak_3", "speak", { message: ACK }), call("write_3", "write_file", CHANGE)]],
+        [2_000, before],
         [2_000, RESTART],
         [2_000, [call("observe_5", "observe", {})]],
         [2_000, settle("settle_6", TRUE_DONE)],
@@ -615,12 +618,13 @@ describe("nobody is left on read (keep in touch)", () => {
       expect(answered(callbacks)).toContain(TRUE_DONE)
     })
 
-    const quietEnds: Array<[string, string | any[]]> = [
-      ["observe", [call("observe_9", "observe", {})]],
-      ["an empty reply", ""],
-      ["only thinking", "<think>I've told them.</think>"],
+    // Only thinking has two older questions of its own to get through first.
+    const quietEnds: Array<[string, string | any[], number]> = [
+      ["observe", [call("observe_9", "observe", {})], 5],
+      ["an empty reply", "", 5],
+      ["only thinking", "<think>I've told them.</think>", 7],
     ]
-    it.each(quietEnds)("won't end with %s once an answer went back, and sends the one that follows", async (_what, quiet) => {
+    it.each(quietEnds.slice(0, 2))("won't end with %s once an answer went back, and sends the one that follows", async (_what, quiet) => {
       script(
         [20_000, [call("write_1", "write_file", CHANGE)]],
         [2_000, settle("settle_2", FALSE_DONE)],
@@ -636,7 +640,7 @@ describe("nobody is left on read (keep in touch)", () => {
       expect(answered(callbacks)).not.toContain(FALSE_DONE)
     })
 
-    it.each(quietEnds)("tells the person the work may not be done when the agent only ever ends with %s after that", async (_what, quiet) => {
+    it.each(quietEnds)("tells the person the work may not be done when the agent only ever ends with %s after that", async (_what, quiet, requests) => {
       let step = 0
       mockCreate.mockImplementation(() => {
         advance(step === 0 ? 20_000 : 2_000)
@@ -649,7 +653,7 @@ describe("nobody is left on read (keep in touch)", () => {
 
       expect((await run()).outcome).toBe("blocked")
 
-      expect(mockCreate).toHaveBeenCalledTimes(5)
+      expect(mockCreate).toHaveBeenCalledTimes(requests)
       expect(answered(callbacks)).toContain("may not be done")
       expect(answered(callbacks)).not.toContain(FALSE_DONE)
     })
@@ -679,6 +683,7 @@ describe("nobody is left on read (keep in touch)", () => {
       expect((await run()).outcome).toBe("settled")
 
       expect(lastSent(4)).toContain("answer-still-owed")
+      expect(lastSent(4)).not.toContain("told them nothing")
       expect(answered(callbacks)).toContain(TRUE_DONE)
     })
 
@@ -706,13 +711,63 @@ describe("nobody is left on read (keep in touch)", () => {
         [20_000, [call("write_2", "write_file", CHANGE)]],
         [2_000, settle("settle_3", FALSE_DONE)],
         [2_000, settle("settle_4", "Got it, no markdown, settle again.")],
+        [2_000, settle("settle_5", "It isn't changed yet.")],
       )
       const { callbacks, run } = harness({ context: { friend: { toolPreferences: { communication: "keep it brief" } } }, answerGates: { brevity: true } })
 
       await run()
 
+      expect(answered(callbacks)).toBe("It isn't changed yet.")
+    })
+
+    it("sends an honest answer, not a draft from before the hold, when the agent was asked over a silent end", async () => {
+      const HONEST = "I couldn't change the markdown file."
+      script(
+        [2_000, settle("settle_1", `**Status:** ${"The priority is changed and saved. ".repeat(30)}`)],
+        [20_000, [call("write_2", "write_file", CHANGE)]],
+        [2_000, [call("speak_3", "speak", { message: ACK })]],
+        [2_000, ""],
+        [2_000, settle("settle_5", HONEST)],
+      )
+      const { callbacks, run } = harness({ context: { friend: { toolPreferences: { communication: "keep it brief" } } }, answerGates: { brevity: true } })
+
+      await run()
+
+      expect(answered(callbacks)).toContain(HONEST)
       expect(answered(callbacks)).not.toContain("The priority is changed and saved.")
+    })
+
+    it.each([1, 9])("asking never ends the turn in an error, however late, with a speak and %i badly written answers after it", async (bad) => {
+      script(
+        ...Array.from({ length: 6 }, (_value, index): [number, any[]] => [500, [call(`bad_${index}`, "not_a_tool", {})]]),
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_1", FALSE_DONE)],
+        [2_000, [call("speak_2", "speak", { message: ACK })]],
+        ...Array.from({ length: bad }, (_value, index): [number, any[]] => [500, [{ index: 0, id: `torn_${index}`, function: { name: "settle", arguments: '{"answer":' } }]]),
+        [2_000, settle("settle_3", "It isn't changed yet.")],
+      )
+      const { callbacks, run } = harness({ toolMs: 100 })
+
+      expect((await run()).outcome).toBe(bad === 1 ? "settled" : "blocked")
+
+      expect(answered(callbacks)).toContain(bad === 1 ? "It isn't changed yet." : "may not be done")
       expect(answered(callbacks)).not.toContain(FALSE_DONE)
+    })
+
+    it("tells the person the work may not be done when the last report never comes after an answer went back", async () => {
+      let step = 0
+      mockCreate.mockImplementation(() => {
+        advance(step === 0 ? 20_000 : 500)
+        step += 1
+        if (step === 1) return batch(call("write_1", "write_file", CHANGE))
+        if (step === 2) return batch(...settle("settle_2", FALSE_DONE))
+        return batch(call(`bad_${step}`, "not_a_tool", {}))
+      })
+      const { callbacks, run } = harness({ toolMs: 100 })
+
+      expect((await run()).outcome).toBe("blocked")
+
+      expect(answered(callbacks)).toContain("may not be done")
     })
 
     it.each(["teams", "telegram"])("goes back on %s after the five-minute hold too", async (channel) => {
@@ -777,7 +832,7 @@ describe("nobody is left on read (keep in touch)", () => {
           atReport.push(last)
           if (how.reportFirst && !reported) {
             reported = true
-            return batch(call("report_9", "report_failure", { what: "the change won't go through", tried: "write_file" }))
+            return batch(call("report_9", "report_failure", { owner_words: ASK, tried: "write_file", error: "the change won't go through" }))
           }
           return batch(...settle("settle_9", "It isn't changed yet."))
         }
