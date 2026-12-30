@@ -19,6 +19,8 @@
 
 use crate::ax::{AxRef, OutcomeBuilder, Postcondition};
 use crate::doctor_report::{self, Line};
+use ouro_daemon::nerves::sense_checks::codes;
+use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -233,7 +235,11 @@ pub(crate) fn mark_owners(lines: &mut [Line], entries: &Value, now: u64) {
                 !l.ok
                     && l.area == area
                     && match &l.problem {
-                        Some(id) => !id.trim().is_empty() && id == problem,
+                        Some(id) => {
+                            (!id.trim().is_empty() && id == problem)
+                                || (id == codes::SENSE_MESSAGE_UNANSWERED
+                                    && peers::unanswered(problem))
+                        }
                         None => {
                             words.iter().any(|word| !word.is_empty())
                                 && words == owner_words(&l.says)
@@ -908,6 +914,29 @@ mod tests {
         }
         owned.as_object_mut().unwrap().remove("until");
         assert!(!check(&mut [mail], json!([owned])));
+    }
+
+    #[test]
+    fn whoever_owns_an_unanswered_message_keeps_it_as_its_turn_gets_on() {
+        let entry = |problem: &str| {
+            json!([{"area": "teams", "problem": problem, "ref": "ops/teams", "status": "open",
+                "until": "2099-01-01T00:00:00Z"}])
+        };
+        let owned = |problem: &str| {
+            let says =
+                "the latest message came in 2 h ago and has no reply; no turn started for it";
+            let mut line = red("teams", says.into(), "answer".into());
+            line.problem = Some(codes::SENSE_MESSAGE_UNANSWERED.into());
+            let mut lines = [line];
+            mark_owners(&mut lines, &entry(problem), 1);
+            lines[0].owner.as_ref().is_some_and(Owner::open)
+        };
+        // The words an earlier version printed, then the code.
+        assert!(owned(
+            "the latest message came in 12 min ago and has no reply; its turn is still running"
+        ));
+        assert!(owned("sense_message_unanswered"));
+        assert!(!owned("replies went out with no receipt"));
     }
 
     #[test]
