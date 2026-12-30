@@ -18,6 +18,7 @@ pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;
 pub mod nerves;
+mod paused_work;
 pub mod proprioception;
 pub mod providers;
 pub mod recent_exchange;
@@ -28,6 +29,7 @@ pub mod sense_bridge;
 pub mod senses;
 mod signed_in;
 pub mod synthetic;
+pub mod wait_check;
 mod waiting;
 
 use hands::{chat_history, outbound_record};
@@ -445,6 +447,10 @@ pub struct TurnRequest {
     /// read, and never one that needs an approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<bool>,
+    /// For such a turn, when they told the busy one to wait: that one's session and its control
+    /// handle.
+    #[serde(skip)]
+    pub paused: Option<(String, CancelToken)>,
 }
 
 impl TurnRequest {
@@ -472,6 +478,7 @@ impl TurnRequest {
             habit_origin: None,
             clean_context: false,
             beside: None,
+            paused: None,
         }
     }
 }
@@ -5753,6 +5760,17 @@ impl Daemon {
         )
     }
 
+    /// The inner lane's model and what runs it, for a quick question outside any turn: the outward
+    /// lane's when `agent.json` names no inner one. `None` before a model is attached.
+    pub(crate) fn inner_model(&self) -> Option<(String, Arc<dyn ModelExecutor>)> {
+        let lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        let handed = lanes.as_ref()?.executor(LaneName::Inner);
+        drop(lanes);
+        let lanes = [LaneName::Inner, LaneName::Outward].into_iter();
+        let (model, replaced) = lanes.filter_map(|lane| self.pin_lane(lane).ok()).next()?;
+        Some((model, replaced.unwrap_or(handed)))
+    }
+
     /// The model a turn on `lane` runs and, when a lane edit replaced the lane's provider since
     /// the daemon started, the executor it runs on instead of the one its caller handed it. Both
     /// come from one reading, and the turn keeps them until it ends.
@@ -7137,6 +7155,7 @@ impl Daemon {
                         ),
                     )),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
+                    Arc::new(paused_work::PausedWork::new(req, &shared.arc)),
                 ])),
             )
         };
