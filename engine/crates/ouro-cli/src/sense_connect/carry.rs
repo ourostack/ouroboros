@@ -4,6 +4,7 @@
 use super::*;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_vault::AgentVault;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use zeroize::Zeroizing;
