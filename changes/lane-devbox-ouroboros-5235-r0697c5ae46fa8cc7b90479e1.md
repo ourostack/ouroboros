@@ -1,0 +1,1 @@
+Bundle sync no longer turns doctor red after one transient failed attempt: it reports the failure, the last successful push and the pending retry. Two consecutive failures, a retry that stops arriving, or a problem needing intervention remain red. Files that disappear while Git stages them are staged again in the same attempt.
