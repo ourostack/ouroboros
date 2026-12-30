@@ -536,8 +536,6 @@ impl ArcStore {
     }
 }
 
-/// `peer` marks a sender in the agent's own peers file. With `max`, SQLite takes the other columns
-/// from the same row.
 /// A board an A2A peer sent with a message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeerBoard {
@@ -549,21 +547,27 @@ pub struct PeerBoard {
     pub board: Value,
 }
 
-const PEER_BOARDS_SQL: &str = "SELECT json_extract(payload, '$.params.sender_external_id') AS peer,
-        received_at_ms, json_extract(payload, '$.params.transport_meta.board'), max(seq),
-        (SELECT max(heard.received_at_ms) FROM inbound_journal heard
-         WHERE heard.transport = 'a2a'
-           AND json_extract(heard.payload, '$.params.sender_external_id')
-             = json_extract(inbound_journal.payload, '$.params.sender_external_id')
-           AND json_extract(heard.payload, '$.params.transport_meta.peer') = 1
-           AND json_type(heard.payload, '$.params.transport_meta.relay') IS NULL)
-    FROM inbound_journal
-    WHERE transport = 'a2a'
-      AND json_type(payload, '$.params.transport_meta.board') = 'object'
-      AND json_extract(payload, '$.params.transport_meta.peer') = 1
-      AND json_type(payload, '$.params.transport_meta.relay') IS NULL
-      AND peer IS NOT NULL
-    GROUP BY peer";
+/// Goes through the index `inbound_peer_board` and opens one message a peer: a board is tens of
+/// kilobytes, a peer sends one with nearly every message, and every turn reads this as it starts.
+/// The `+` keeps SQLite off `inbound_chat`, which would open them all.
+/// `peer` is a `max` though it's the same in the whole group: as a bare column, SQLite reads it from
+/// the message again each time another `max` rises, which is nearly every time.
+///
+/// `peer` marks a sender in the agent's own peers file.
+/// `relay` marks a line somebody else handed to the peer's chat, so it isn't the peer's own.
+const PEER_BOARDS_SQL: &str = "WITH heard AS (
+        SELECT max(json_extract(payload, '$.params.sender_external_id')) AS peer,
+               max(received_at_ms) AS heard_ms,
+               max(CASE WHEN json_type(payload, '$.params.transport_meta.board') = 'object'
+                        THEN seq END) AS newest
+        FROM inbound_journal
+        WHERE +transport = 'a2a' AND json_extract(payload, '$.params.transport_meta.peer') = 1
+           AND json_type(payload, '$.params.transport_meta.relay') IS NULL
+          AND json_extract(payload, '$.params.sender_external_id') IS NOT NULL
+        GROUP BY json_extract(payload, '$.params.sender_external_id'))
+    SELECT h.peer, i.received_at_ms, json_extract(i.payload, '$.params.transport_meta.board'),
+           h.newest, h.heard_ms
+    FROM heard h JOIN inbound_journal i ON i.seq = h.newest";
 const PREVIOUS_MESSAGE_SQL: &str = "SELECT received_at_ms, transport,
         json_extract(payload, '$.friend_id'), json_extract(payload, '$.params.sender_external_id'),
         coalesce(json_extract(payload, '$.params.transport_meta.tenant_id'),
@@ -635,5 +639,90 @@ mod tests {
         let boards = store.peer_boards().unwrap();
         assert_eq!(boards.len(), 1);
         assert_eq!((boards[0].at_ms, boards[0].heard_ms), (1_000, 1_000));
+    }
+
+    /// Two peers, one that sends its board as often as an agent does, a stranger, and rows with
+    /// no board, or one that isn't an object.
+    #[test]
+    fn each_peers_newest_board_is_read_from_an_index_that_an_older_database_gets_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let hear = |n: u64, transport: &str, from: &str, meta: Value| {
+            let payload = serde_json::json!({"params": {
+                "sender_external_id": from, "conversation_id": from, "transport_meta": meta,
+            }});
+            let event = crate::InboundEvent {
+                transport,
+                idempotency_key: &format!("k{n}"),
+                payload: &payload,
+            };
+            store.record_inbound(&event, n).unwrap();
+        };
+        let board = |n: u64| serde_json::json!({"peer": true, "board": {"cards": [n]}});
+        for n in 1..=40 {
+            hear(n, "a2a", "did:often", board(n));
+        }
+        hear(41, "a2a", "did:often", serde_json::json!({"peer": true}));
+        hear(
+            42,
+            "a2a",
+            "did:often",
+            serde_json::json!({"peer": true, "board": "none"}),
+        );
+        hear(43, "a2a", "did:once", board(43));
+        hear(
+            44,
+            "a2a",
+            "did:stranger",
+            serde_json::json!({"board": {"cards": []}}),
+        );
+        hear(45, "a2a", "did:quiet", serde_json::json!({"peer": true}));
+        hear(46, "chat", "did:often", board(46));
+        let read = |store: &ArcStore| {
+            let boards = store.peer_boards().unwrap().into_iter();
+            boards
+                .map(|b| (b.peer, b.at_ms, b.heard_ms, b.board["cards"][0].as_u64()))
+                .collect::<Vec<_>>()
+        };
+        let expected = [
+            ("did:often".to_string(), 40, 42, Some(40)),
+            ("did:once".to_string(), 43, 43, Some(43)),
+        ];
+        let sorted = |mut boards: Vec<_>| {
+            boards.sort();
+            boards
+        };
+        assert_eq!(sorted(read(&store)), sorted(expected.to_vec()));
+
+        let drop_index = |tx: &crate::store::Tx<'_>| {
+            tx.conn().execute_batch("DROP INDEX inbound_peer_board")?;
+            Ok(())
+        };
+        store.transaction(drop_index).unwrap();
+        assert_eq!(
+            sorted(read(&store)),
+            sorted(expected.to_vec()),
+            "without the index"
+        );
+        drop(store);
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let plan: Vec<String> = store
+            .read_transaction(|tx| {
+                let mut stmt = tx
+                    .conn()
+                    .prepare(&format!("EXPLAIN QUERY PLAN {PEER_BOARDS_SQL}"))?;
+                let steps = stmt.query_map([], |r| r.get(3))?;
+                Ok(steps.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING COVERING INDEX inbound_peer_board")),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:#?}"
+        );
     }
 }

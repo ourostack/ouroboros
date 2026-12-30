@@ -512,6 +512,7 @@ pub(crate) enum OpenPhase {
     InboundChatIndex,
     InboundActivityIndex,
     InboundReceivedIndex,
+    InboundPeerBoardIndex,
     DaemonEvents,
     Commit(u32),
 }
@@ -1339,6 +1340,7 @@ mod tests {
         assert!(writer.contains("InboundChatIndex="), "{writer}");
         assert!(writer.contains("InboundActivityIndex="), "{writer}");
         assert!(writer.contains("InboundReceivedIndex="), "{writer}");
+        assert!(writer.contains("InboundPeerBoardIndex="), "{writer}");
         assert!(writer.contains("DaemonEvents="), "{writer}");
         assert!(
             writer.contains(&format!("Commit({})=", schema::SCHEMA_VERSION)),
