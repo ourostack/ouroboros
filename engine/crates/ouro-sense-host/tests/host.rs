@@ -2128,7 +2128,7 @@ fn ffmpeg_is_looked_for_when_a_file_comes_not_only_at_the_start() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn linux_photos_wait_for_the_decoder_but_an_ordinary_picture_does_not() {
+fn linux_photos_follow_each_peer_message_once_and_ordinary_pictures_do_not_wait() {
     use ouro_sense_host::preview::Ffmpeg;
     static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static PROGRAM: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -2140,6 +2140,15 @@ fn linux_photos_wait_for_the_decoder_but_an_ordinary_picture_does_not() {
         TurnReply::Text("ok".into())
     });
     let rig = rig_with(runner, |cfg| {
+        cfg.senses.push(SenseBinding::new(
+            "a2a",
+            "tok-a2a",
+            vec![TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Family,
+            }],
+            true,
+        ));
         cfg.media.set_up_retry = Duration::from_millis(20);
         cfg.media.get_ffmpeg = Some(|| Err("no network".into()));
         cfg.media.basic_ffmpeg = Some(|| {
@@ -2167,8 +2176,11 @@ fn linux_photos_wait_for_the_decoder_but_an_ordinary_picture_does_not() {
             .photo_setup()
             .is_some_and(|state| state.failure.as_deref() == Some("no network"))
     });
-    let (client, _rec) = connected(&rig, text_caps());
-    let mut p = dm("pictures", "look");
+    let (client, _rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    let peer = "did:key:butler";
+    let mut p = inbound("a2a", peer, peer, "a2a:first", "look");
+    p.transport_meta = json!({"peer": true});
     for (name, mime, bytes) in [
         ("phone", "image/heic", &b"\0\0\0\x18ftypheic\0\0\0\0"[..]),
         ("small", "image/png", &b"\x89PNG\r\n\x1a\n"[..]),
@@ -2181,7 +2193,7 @@ fn linux_photos_wait_for_the_decoder_but_an_ordinary_picture_does_not() {
         let path = rig.dir.path().join("staging").join(name);
         std::fs::write(&path, bytes).unwrap();
         p.attachments.push(AttachmentRef {
-            handle: format!("attachment:chat-dm:{name}"),
+            handle: format!("attachment:a2a:{name}"),
             mime: mime.into(),
             bytes: bytes.len() as u64,
             name: None,
@@ -2198,6 +2210,13 @@ fn linux_photos_wait_for_the_decoder_but_an_ordinary_picture_does_not() {
     assert_eq!(first.1, ["image/png"]);
     // The older pair was used right away for the video. This stand-in can't run.
     assert!(first.0.contains("ffprobe could not start"), "{first:?}");
+    // A2A uses the same handle when a different message carries identical bytes.
+    p.attachments.truncate(1);
+    p.idempotency_key = "a2a:second".into();
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(client.send_inbound(&p).unwrap().duplicate);
+    assert_eq!(seen.lock().unwrap().len(), 2);
     let stand_in = crate::transcribe::script(
         rig.dir.path(),
         "ffmpeg",
@@ -2205,11 +2224,18 @@ fn linux_photos_wait_for_the_decoder_but_an_ordinary_picture_does_not() {
     );
     PROGRAM.set(stand_in).unwrap();
     READY.store(true, Ordering::SeqCst);
-    wait_for("the photo", || seen.lock().unwrap().len() == 2);
+    wait_for("both delayed photos", || seen.lock().unwrap().len() == 4);
     assert!(rig.host.wait_idle(T));
-    let late = seen.lock().unwrap()[1].clone();
-    assert!(late.0.contains("image they sent earlier"), "{late:?}");
-    assert_eq!(late.1, ["image/jpeg"]);
+    for late in &seen.lock().unwrap()[2..] {
+        assert!(late.0.contains("image they sent earlier"), "{late:?}");
+        assert_eq!(late.1, ["image/jpeg"]);
+    }
+    p.idempotency_key = "a2a:ready".into();
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let ready = seen.lock().unwrap()[4].clone();
+    assert!(!ready.0.contains("will follow"), "{ready:?}");
+    assert_eq!(ready.1, ["image/jpeg"]);
     assert!(rig.host.photo_setup().unwrap().missing.is_none());
     client.shutdown();
 }

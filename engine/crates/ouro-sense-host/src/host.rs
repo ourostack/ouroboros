@@ -2068,12 +2068,12 @@ impl Host {
             Some(("image", _)) => "image",
             _ => "voice note",
         };
-        let mut key = format!("heard:{}", att.handle);
-        if job.params.transport == "ahp" && (spoken(&m.mime).is_some() || needs_ffmpeg(m)) {
-            // AHP reuses the same handle for identical bytes in different messages.
+        // AHP and A2A reuse handles for identical bytes. Only sound has legacy
+        // follow-ups from before photos could wait for the decoder.
+        let mut per_message = m.mime.starts_with("image/");
+        if job.params.transport == "ahp" && spoken(&m.mime).is_some() {
             match self.legacy_ahp_follow_up(job, att) {
-                Ok(true) => {}
-                Ok(false) => key = format!("heard:{}:{}", job.params.idempotency_key, att.handle),
+                Ok(legacy) => per_message = !legacy,
                 Err(e) => {
                     self.emit(
                         "media_follow_up_failed",
@@ -2086,6 +2086,11 @@ impl Host {
                 }
             }
         }
+        let key = if per_message {
+            format!("heard:{}:{}", job.params.idempotency_key, att.handle)
+        } else {
+            format!("heard:{}", att.handle)
+        };
         let follows = || {
             let row = format!("{}:{}:{key}", job.sense_id, job.params.transport);
             let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";

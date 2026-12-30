@@ -54,7 +54,7 @@ fn linux_photos(missing: Option<(String, Option<Waiting>)>) -> (Line, Value) {
     } else {
         Some("put both programs together on the daemon's PATH")
     };
-    let items = json!([{"name": "ffmpeg", "problem": says, "fix": fix}]);
+    let items = json!([{"name": "ffmpeg and ffprobe", "problem": says, "fix": fix}]);
     (tools_line(says, fix.map(String::from)), items)
 }
 
@@ -398,6 +398,7 @@ mod tests {
         assert!(!report.says.contains("Mac"));
         assert!(report.fix.unwrap().contains("every minute"));
         assert_eq!(json.as_array().unwrap().len(), 1);
+        assert_eq!(json[0]["name"], "ffmpeg and ffprobe");
         let (none, _) = linux_photos(Some(("ffmpeg is missing".into(), None)));
         assert!(none.fix.unwrap().contains("PATH"));
         let (coming, _) = linux_photos(Some((
