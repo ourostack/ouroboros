@@ -11,10 +11,10 @@ use ouro_sandbox::inspect_job_process as inspect_process;
 use ouro_sandbox::inspect_process;
 use ouro_sandbox::{
     CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox, SandboxError,
-    SandboxSpec, booted_at, kill_tree, open_plain,
+    SandboxSpec, booted_at, kill_tree, open_plain, try_kill_tree,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -38,6 +38,8 @@ pub enum JobError {
         "job `{0}` wasn't stopped: the process ID alone cannot identify the original job. Check its output with `job_status`."
     )]
     Unidentified(String),
+    #[error("could not confirm stopping job `{0}`: {1}. Check `job_status` before trying again.")]
+    StopFailed(String, std::io::Error),
 }
 
 impl From<ArcError> for JobError {
@@ -60,14 +62,23 @@ type Look = std::io::Result<Option<ProcInfo>>;
 
 /// The jobs a thread of this process waits on. That thread records how each ends, so a look that
 /// comes just after the end must not call it dead first (Windows keeps no exit file to go by).
-static WAITED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+type Waiters = HashMap<String, Arc<Mutex<()>>>;
+static WAITED: Mutex<Option<Waiters>> = Mutex::new(None);
 
-fn waited() -> MutexGuard<'static, Option<HashSet<String>>> {
+fn waited() -> MutexGuard<'static, Option<Waiters>> {
     WAITED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn wait_here(id: &str) -> Arc<Mutex<()>> {
+    let finish = Arc::new(Mutex::new(()));
+    waited()
+        .get_or_insert_default()
+        .insert(id.to_owned(), finish.clone());
+    finish
+}
+
 fn waits_here(id: &str) -> bool {
-    waited().as_ref().is_some_and(|ids| ids.contains(id))
+    waited().as_ref().is_some_and(|ids| ids.contains_key(id))
 }
 
 /// How long a kill gives the thread that waits on a job to record that it had just ended.
@@ -260,18 +271,19 @@ impl JobManager {
         }
         cmd.container_name = Some(format!("ouro-{id}"));
         // Its thread is made first: a job nobody could wait on is never started.
-        let (started, starts) = mpsc::channel::<Detached>();
+        let (started, starts) = mpsc::channel::<(Detached, Arc<Mutex<()>>)>();
         let store = Arc::clone(&self.store);
         let dir = self.dir.clone();
         let job_id = id.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                let Ok(mut detached) = starts.recv() else {
+                let Ok((mut detached, finish)) = starts.recv() else {
                     return;
                 };
                 let status = detached.child.wait().ok();
                 let code =
                     read_exit(&dir, &job_id).or_else(|| status.and_then(ouro_sandbox::exit_code));
+                let _finishing = finish.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Ok(Some(job)) = store.get_job(&job_id)
                     && job.status == JobStatus::Running
                 {
@@ -289,7 +301,7 @@ impl JobManager {
             .inspect_err(|_| undo())?;
         let found = inspect_process(detached.pid).ok().flatten();
         let token = found.map_or(0, |i| token(i.start_token));
-        waited().get_or_insert_default().insert(id.clone());
+        let finish = wait_here(&id);
         let registered = self.store.register_job(&NewJob {
             job_id: id.clone(),
             pid: detached.pid,
@@ -306,7 +318,7 @@ impl JobManager {
             undo();
             return Err(e.into());
         }
-        let _ = started.send(detached);
+        let _ = started.send((detached, finish));
         Ok(id)
     }
 
@@ -359,13 +371,14 @@ impl JobManager {
 
     /// The record and whether this caller changed a running job to killed.
     pub fn kill_if_running(&self, id: &str) -> Result<(JobRecord, bool), JobError> {
-        self.kill_with(id, inspect_process)
+        self.kill_with(id, inspect_process, try_kill_tree)
     }
 
     fn kill_with(
         &self,
         id: &str,
         inspect: impl Fn(u32) -> Look,
+        stop: impl FnOnce(u32, Option<&ContainerHandle>) -> std::io::Result<bool>,
     ) -> Result<(JobRecord, bool), JobError> {
         let job = self.recorded(id)?;
         if job.status != JobStatus::Running {
@@ -390,11 +403,21 @@ impl JobManager {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        // Let a natural exit win, but don't let the waiter label the result of our stop
+        // as an ordinary exit. No database or global lock is held while signalling.
+        let finish = waited().as_ref().and_then(|jobs| jobs.get(id).cloned());
+        let _finishing = finish
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(PoisonError::into_inner));
         let job = self.status_with(id, |_| Ok(seen.clone()))?;
         if job.status != JobStatus::Running {
             return Ok((job, false));
         }
-        // Record first so the monitor thread cannot relabel the death as an ordinary exit.
+        if !stop(job.pid, container_of(&job).as_ref())
+            .map_err(|error| JobError::StopFailed(id.into(), error))?
+        {
+            return Ok((self.status(id)?, false));
+        }
         match self
             .store
             .set_job_status(id, job.generation, JobStatus::Killed, None)
@@ -403,7 +426,6 @@ impl JobManager {
             Err(ouro_arc::ArcError::Conflict { .. }) => return Ok((self.status(id)?, false)),
             Err(error) => return Err(error.into()),
         }
-        kill_tree(job.pid, container_of(&job).as_ref());
         Ok((self.status(id)?, true))
     }
 
@@ -536,10 +558,35 @@ mod tests {
             jobs.status_with("job-kept", failed).unwrap().status,
             JobStatus::Running
         );
-        let stopped = jobs.kill_with("job-kept", failed);
+        let no_signal = |_: u32, _: Option<&ContainerHandle>| -> std::io::Result<bool> {
+            panic!("an unverified or finished job must never be signalled")
+        };
+        let stopped = jobs.kill_with("job-kept", failed, no_signal);
         assert!(matches!(stopped, Err(JobError::Unchecked(..))));
         let seen = jobs.status_with("job-kept", |_| process(42, false));
         assert_eq!(seen.unwrap().status, JobStatus::Running);
+        let refused = jobs.kill_with(
+            "job-kept",
+            |_| process(42, false),
+            |_, _| Err(std::io::ErrorKind::PermissionDenied.into()),
+        );
+        assert!(matches!(refused, Err(JobError::StopFailed(..))));
+        let kept = jobs.recorded("job-kept").unwrap();
+        assert_eq!((kept.status, kept.generation), (JobStatus::Running, 1));
+        register("job-raced", 42);
+        let (ended, killed) = jobs
+            .kill_with(
+                "job-raced",
+                |_| process(42, false),
+                |_, _| {
+                    store
+                        .set_job_status("job-raced", 1, JobStatus::Exited, Some(0))
+                        .unwrap();
+                    Ok(false)
+                },
+            )
+            .unwrap();
+        assert_eq!((ended.status, killed), (JobStatus::Exited, false));
 
         // A new process knows a job it didn't start by its pid and its start time.
         let own = std::process::id();
@@ -567,7 +614,7 @@ mod tests {
 
         // Its end is recorded by the thread that waits on it, not by a look that came first.
         register("job-waited", 42);
-        waited().get_or_insert_default().insert("job-waited".into());
+        wait_here("job-waited");
         assert!(jobs.reconcile_with(|_| Ok(None)).unwrap() == ["job-kept"]);
         assert_eq!(
             jobs.status("job-waited").unwrap().status,
@@ -578,7 +625,7 @@ mod tests {
 
         // A kill that lands as the job ends leaves that thread the time to say how it ended.
         register("job-ending", 42);
-        waited().get_or_insert_default().insert("job-ending".into());
+        wait_here("job-ending");
         let (ended, killed) = std::thread::scope(|threads| {
             threads.spawn(|| {
                 std::thread::sleep(Duration::from_millis(50));
@@ -587,7 +634,8 @@ mod tests {
                     .unwrap();
                 no_longer_waits("job-ending");
             });
-            jobs.kill_with("job-ending", |_| Ok(None)).unwrap()
+            jobs.kill_with("job-ending", |_| Ok(None), no_signal)
+                .unwrap()
         });
         assert!(!killed, "the command finished before it could be stopped");
         assert_eq!(
@@ -606,7 +654,7 @@ mod tests {
             // Its pid is nobody's now, or another's, so a kill touches nothing.
             let id = format!("{id}-kill");
             register(&id, 42);
-            let (job, killed) = jobs.kill_with(&id, look).unwrap();
+            let (job, killed) = jobs.kill_with(&id, look, no_signal).unwrap();
             assert_eq!(job.status, JobStatus::Dead);
             assert!(!killed);
         }
@@ -617,8 +665,11 @@ mod tests {
             ("no-look", 42, 0),
         ] {
             register(id, saved);
-            let stopped = jobs.kill_with(id, |_| process(current, false));
+            let stopped = jobs.kill_with(id, |_| process(current, false), no_signal);
             assert!(matches!(stopped, Err(JobError::Unidentified(_))));
+            let warning = crate::shell::watch_failure(id, "registration failed", stopped);
+            assert!(warning.contains(id) && warning.contains("may still be running"));
+            assert!(warning.contains("registration failed") && warning.contains("job_status"));
             assert_eq!(jobs.recorded(id).unwrap().status, JobStatus::Running);
         }
     }

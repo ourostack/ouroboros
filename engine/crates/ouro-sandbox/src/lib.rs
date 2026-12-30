@@ -42,7 +42,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 pub use container::{RealContainerProbe, args as container_args, container_path};
-pub use exec::{ContainerHandle, Detached, Launch, RunOutput, exit_code, kill_tree};
+pub use exec::{ContainerHandle, Detached, Launch, RunOutput, exit_code, kill_tree, try_kill_tree};
 pub use landlock::{
     MAX_KNOWN_ABI, RulesetPlan, file_only, handled_fs, plan as landlock_plan, read_rights,
     write_rights,
