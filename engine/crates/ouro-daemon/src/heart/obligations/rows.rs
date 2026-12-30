@@ -21,8 +21,6 @@ pub(crate) struct Named {
     /// While a part's row still has to be added: the card's rows that no open ask has, with their
     /// states. One of them may already be that part.
     pub others: Vec<(String, String)>,
-    /// A row still to be added is named after the words of its part.
-    pub says_words: bool,
     /// Rows whose state may not be about this ask's part, and links that stayed on another card.
     pub notes: Vec<String>,
 }
@@ -191,19 +189,12 @@ fn named_after(id: &str, name: &str, number: usize) -> bool {
     name != format!("part-{number}") && (id == name || again)
 }
 
-/// Each unfinished step's row on `card`, by its id there, with the step's number and words.
-fn own_rows<'a>(card: &str, steps: &'a [Value]) -> Vec<(&'a str, (usize, &'a str))> {
-    let left = steps
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s["done"].is_null());
-    left.filter_map(|(i, step)| {
-        let text = step["step"].as_str()?;
-        let id = match step["keptBy"].as_str() {
-            Some(by) => by.strip_prefix(card)?.strip_prefix('#')?,
-            None => text,
-        };
-        Some((id, (i + 1, text)))
+/// Each unfinished step's row on `card`, by its id there.
+fn own_rows<'a>(card: &str, steps: &'a [Value]) -> Vec<&'a str> {
+    let left = steps.iter().filter(|s| s["done"].is_null());
+    left.filter_map(|step| match step["keptBy"].as_str() {
+        Some(by) => by.strip_prefix(card)?.strip_prefix('#'),
+        None => step["step"].as_str(),
     })
     .collect()
 }
@@ -307,14 +298,14 @@ impl Cards {
     }
 
     /// Gives each unfinished part of `body` that is only in words a row of its own on the ask's card.
-    /// `taken` are the rows other open asks have, and `new` says the ask had no card until now.
+    /// `taken` are the rows other open asks have, and `new` says the ask has never had a card.
     ///
     /// A new name is never one that is on the card, whatever its state: a card often has a delivered
     /// `tell-sam` from an ask that is over. The agent is shown those rows instead, to link one if it
     /// is the part. A part that has a row on this card already keeps it, whatever happens to the row.
     ///
     /// The cards the ask has left are in its `movedFrom`. On the first card after them that can hold
-    /// rows, the parts whose rows can't be read there get one here.
+    /// rows, the parts whose rows are gone from there get one here.
     pub(crate) fn name_parts(
         &mut self,
         root: &Path,
@@ -360,7 +351,10 @@ impl Cards {
                 let (on, name) = row.id.split_once('#').unwrap_or_default();
                 if on != card && was_on.contains(&on) {
                     if missing {
-                        unnamed.push((number, name.to_string()));
+                        // From the words again, so it doesn't end up as `tell-sam-2-2`.
+                        let base = name_from(&step.text, number);
+                        let again = named_after(name, &base, number);
+                        unnamed.push((number, if again { base } else { name.to_string() }));
                         continue;
                     }
                     found.notes.push(format!(
@@ -413,16 +407,8 @@ impl Cards {
             own.insert(id.clone());
             found.rows.push((number, id));
         }
-        let mut adding = false;
-        for (id, step) in own_rows(&card, steps) {
-            if table.contains_key(id) {
-                continue;
-            }
-            adding = true;
-            let (number, text) = step;
-            found.says_words |= text != id && named_after(id, &name_from(text, number), number);
-        }
-        if adding {
+        let mut rows = own_rows(&card, steps).into_iter();
+        if rows.any(|id| !table.contains_key(id)) {
             found.others = table
                 .iter()
                 .map(|(row, (state, _))| (format!("{card}#{row}"), state.clone()))
@@ -431,6 +417,36 @@ impl Cards {
             found.others.sort();
         }
         found
+    }
+
+    /// Stores the rows that parts of `body` have by their text alone. Without this they would be lost
+    /// when the ask leaves its card, since the same text then means a row on the next one.
+    pub(crate) fn keep_links(&mut self, root: &Path, body: &mut Value) {
+        for step in self.steps(root, body) {
+            let part = &mut body["steps"][step.number - 1];
+            if let Some(row) = step.row.filter(|row| row.state != RowState::Missing)
+                && part["keptBy"].is_null()
+            {
+                part["keptBy"] = json!(row.id);
+            }
+        }
+    }
+
+    /// Whether [`Cards::updates`] would add a row, to any card, named after the words of its part.
+    /// A part written with a hyphen is a row's id already, not words.
+    pub(crate) fn says_words(&mut self, root: &Path, body: &Value) -> bool {
+        self.steps(root, body).into_iter().any(|step| {
+            let Some(row) = step.row.filter(|row| row.state == RowState::Missing) else {
+                return false;
+            };
+            let (card, id) = row.id.split_once('#').unwrap_or_default();
+            let words = if step.text == id {
+                !id.contains('-')
+            } else {
+                named_after(id, &name_from(&step.text, step.number), step.number)
+            };
+            words && self.page(root, card).is_some_and(Card::open)
+        })
     }
 
     /// Whether Desk would refuse to add the row `id`, which isn't on `card` yet.

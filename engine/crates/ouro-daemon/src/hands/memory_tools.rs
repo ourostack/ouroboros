@@ -499,7 +499,7 @@ impl MemoryTools {
     }
 
     /// Gives the parts of the ask `id` that are only in words rows of their own on its card. `new`
-    /// says it had no card until now.
+    /// says it has never had a card.
     fn name_parts(&self, id: &str, body: &mut Value, new: bool) -> Result<rows::Named, String> {
         if !unfinished_ask(body) {
             return Ok(rows::Named::default());
@@ -512,7 +512,8 @@ impl MemoryTools {
         if !unfinished_ask(body) {
             return;
         }
-        let updates = rows::Cards::default().updates(&self.bundle_root, body);
+        let mut cards = rows::Cards::default();
+        let updates = cards.updates(&self.bundle_root, body);
         let mut next: Vec<String> = reply["next"]
             .as_str()
             .map(str::to_string)
@@ -530,7 +531,7 @@ impl MemoryTools {
             reply["other_rows"] = others.collect();
         }
         next.extend(named.notes.iter().cloned());
-        if named.says_words {
+        if cards.says_words(&self.bundle_root, body) {
             next.push(
                 "Rows these card_updates add are named after your words for the steps. If the card's \
                  readers shouldn't see those, first `link` the step to a name of your own"
@@ -716,7 +717,8 @@ impl MemoryTools {
             ));
         }
         let mut body = record.body;
-        let new = body["keptBy"].is_null();
+        let on_a_card = body["keptBy"].as_str().is_some_and(|by| by.contains('/'));
+        let new = !on_a_card && body["movedFrom"].is_null();
         let mut reply = json!({"linked": id, "kept_by": kept_by});
         if !input["step_number"].is_null()
             || optional_str(input, "step")?.is_some()
@@ -764,6 +766,7 @@ impl MemoryTools {
                 .as_str()
                 .filter(|by| by.contains('/') && *by != kept_by);
             if let Some(was_on) = was_on.map(|by| json!(by)) {
+                rows::Cards::default().keep_links(&self.bundle_root, &mut body);
                 match body["movedFrom"].as_array_mut() {
                     Some(cards) if cards.contains(&was_on) => {}
                     Some(cards) => cards.push(was_on),

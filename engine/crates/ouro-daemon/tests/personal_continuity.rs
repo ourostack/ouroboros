@@ -316,6 +316,14 @@ impl Asks<'_> {
         self.0.store.put_record(KIND_OBLIGATIONS, id, &ask).unwrap();
     }
 
+    /// A task that only wakes the agent, so it can't hold rows.
+    fn task(&self) {
+        let task = json!({"id":"later", "title":"Later", "prompt":"Look", "schedule":"once",
+            "status":"active", "enabled":true, "one_shot":true, "next_run_ms": NOW + 60_000});
+        let kind = ouro_arc::KIND_SCHEDULED_TASKS;
+        self.0.store.put_record(kind, "later", &task).unwrap();
+    }
+
     fn tick(&self, id: &str, n: u64) -> Value {
         let input = json!({"action":"step", "id":id, "step_number":n, "note":"looked"});
         self.0.ok("track_promise", input)
@@ -528,11 +536,7 @@ fn a_parts_link_changes_only_when_its_ask_moves_to_a_card_that_can_hold_it() {
     assert!(!next.contains("site/far"), "{next}");
 
     // By way of a finished card and a task, neither of which can hold rows.
-    let task = json!({"id":"later", "title":"Later", "prompt":"Look", "schedule":"once",
-        "status":"active", "enabled":true, "one_shot":true, "next_run_ms": NOW + 60_000});
-    h.store
-        .put_record(ouro_arc::KIND_SCHEDULED_TASKS, "later", &task)
-        .unwrap();
+    asks.task();
     asks.put(
         "round",
         json!([{"step":"send a note", "keptBy":"site/launch#notify"}]),
@@ -558,10 +562,10 @@ fn a_parts_link_changes_only_when_its_ask_moves_to_a_card_that_can_hold_it() {
         asks.card(&format!("desk/{next}/task.md"), "processing", &[]);
         let moved = asks.link(id, &next);
         assert_eq!(
-            asks.rows(id)[1..],
-            [format!("{next}#done-row"), format!("{next}#notify")]
+            asks.rows(id),
+            ["look-around", "done-row", "notify"].map(|row| format!("{next}#{row}"))
         );
-        assert_eq!(added(&moved), ["done-row", "notify"]);
+        assert_eq!(added(&moved), ["look-around", "done-row", "notify"]);
     }
 
     // A table that can't be read, or a finished card, gets no names.
@@ -663,8 +667,139 @@ fn a_reply_that_would_put_an_asks_words_on_a_card_says_so_every_time() {
     let name = |n| format!("site/launch#{}", "x".repeat(n));
     assert_eq!(added(&asks.link_step("page", 3, &name(40))).len(), 1);
     let input = json!({"action":"link", "id":"page", "step_number":3, "kept_by":name(41)});
-    assert!(h.call("track_promise", input).unwrap_err().contains("at most 40"));
+    let refused = h.call("track_promise", input).unwrap_err();
+    assert!(refused.contains("at most 40"), "{refused}");
     assert_eq!(asks.rows("page")[2], name(40));
+
+    // The card still gets the row after its ask has moved to a task.
+    asks.task();
+    asks.put(
+        "away",
+        json!([{"step":"look around"}, {"step":"Tell Kim her result"}]),
+    );
+    asks.tick("away", 1);
+    let away = asks.link("away", "later");
+    assert_eq!(added(&away), ["tell-kim-her-result"]);
+    assert!(warns(&away), "{away}");
+
+    // One word is words too, and so is a name that had to be numbered again on another card.
+    asks.put("word", json!([{"step":"chemotherapy"}]));
+    let word = asks.link("word", "site/launch");
+    assert_eq!(added(&word), ["chemotherapy"]);
+    assert!(warns(&word), "{word}");
+    let there = [("notify-sam", "delivered"), ("notify-sam-2", "delivered")];
+    asks.card("desk/site/next/task.md", "processing", &there);
+    asks.put(
+        "again",
+        json!([{"step":"Notify Sam", "keptBy":"site/launch#notify-sam-2"}]),
+    );
+    let again = asks.link("again", "site/next");
+    assert_eq!(added(&again), ["notify-sam-3"]);
+    assert!(warns(&again), "{again}");
+
+    // A name without the words in it, an id the agent wrote, and a row that is there need no warning.
+    asks.card(Asks::CARD, "processing", &[("tell-lee", "pending")]);
+    asks.put(
+        "plain",
+        json!([{"step":"写"}, {"step":"book-boat"}, {"step":"Tell Lee", "keptBy":"site/launch#tell-lee"}]),
+    );
+    let plain = asks.link("plain", "site/launch");
+    assert_eq!(added(&plain), ["part-1", "book-boat"]);
+    assert!(!warns(&plain), "{plain}");
+}
+
+/// The step's text alone says which row it has, so the ask's next card would change its meaning.
+#[test]
+fn a_part_that_has_a_row_by_its_text_keeps_it_when_its_ask_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let asks = Asks(&h);
+    asks.task();
+    let steps = json!([{"step":"publish"}, {"step":"book-boat"}, {"step":"later-row"}]);
+    let cases = [
+        ("going", "in progress", "processing", false),
+        ("finished", "delivered", "processing", false),
+        ("by-task", "delivered", "processing", true),
+        ("cancelled", "in progress", "cancelled", false),
+    ];
+    for (id, state, status, by_task) in cases {
+        let rows = [("publish", state), ("book-boat", state)];
+        asks.card(Asks::CARD, status, &rows);
+        let next = format!("site/{id}");
+        asks.card(&format!("desk/{next}/task.md"), "processing", &[]);
+        asks.put(id, steps.clone());
+        if by_task {
+            asks.link(id, "later");
+        }
+        let moved = asks.link(id, &next);
+        let says = moved["next"].as_str().unwrap();
+        if status == "cancelled" {
+            assert_eq!(
+                asks.rows(id),
+                [format!("{next}#publish").as_str(), "-", "-"]
+            );
+            assert_eq!(added(&moved), ["publish", "book-boat", "later-row"]);
+            assert!(!says.contains("stays on"), "{says}");
+            continue;
+        }
+        let kept = ["site/launch#publish", "site/launch#book-boat", "-"];
+        assert_eq!(asks.rows(id), kept, "{id}");
+        assert_eq!(added(&moved), ["later-row"], "{id}");
+        for stays in [
+            "Step 1 stays on site/launch#publish",
+            "Step 2 stays on site/launch#book-boat",
+        ] {
+            assert!(says.contains(stays), "{id}: {says}");
+        }
+        let ticked = asks.tick(id, 2);
+        let says = ticked["next"].as_str().unwrap_or_default();
+        let open = says.contains("site/launch#book-boat still says `in progress`");
+        assert_eq!(open, state == "in progress", "{id}: {says}");
+    }
+}
+
+#[test]
+fn an_ask_that_comes_from_a_task_is_as_new_to_its_first_card_as_any_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let asks = Asks(&h);
+    asks.task();
+    let rows = [("publish", "delivered"), ("tell-sam", "delivered")];
+    asks.card(Asks::CARD, "processing", &rows);
+    let ask = json!({"status":"asked", "origin":{"friendId":"friend-jordan"}, "words":"private request",
+        "keptBy":"later", "steps":[{"step":"publish"}, {"step":"tell-sam"}]});
+    h.store.put_record(KIND_OBLIGATIONS, "page", &ask).unwrap();
+    let linked = asks.link("page", "site/launch");
+    assert_eq!(asks.rows("page"), ["site/launch#publish-2", "-"]);
+    let next = linked["next"].as_str().unwrap();
+    assert!(
+        next.contains("site/launch#tell-sam is finished already"),
+        "{next}"
+    );
+
+    // Away and back again, it has the same rows.
+    asks.link("page", "later");
+    let back = asks.link("page", "site/launch");
+    let same = ["site/launch#publish-2", "site/launch#tell-sam"];
+    assert_eq!(asks.rows("page"), same);
+    assert!(back["new_rows"].is_null(), "{back}");
+    assert_eq!(added(&back), ["publish-2"]);
+}
+
+/// The same row name on another card is another row.
+#[test]
+fn a_row_on_another_card_does_not_hide_one_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let asks = Asks(&h);
+    asks.card(Asks::CARD, "processing", &[("tell-sam", "pending")]);
+    asks.put(
+        "page",
+        json!([{"step":"Tell Sam", "keptBy":"site/far#tell-sam"}, {"step":"look around"}]),
+    );
+    let linked = asks.link("page", "site/launch");
+    let there = json!([{"row":"site/launch#tell-sam", "state":"pending"}]);
+    assert_eq!(linked["other_rows"], there);
 }
 
 #[test]
