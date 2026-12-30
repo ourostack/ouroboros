@@ -17,6 +17,7 @@ use ouro_daemon::heart::copies::{
     AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
     report_at, turn_of,
 };
+use ouro_daemon::senses::doctor_owners::{Red, fleet_path, take};
 use ouro_daemon::senses::peers;
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -576,6 +577,10 @@ fn total(copies: &[&Copy], what: &str) -> usize {
 }
 
 fn check_peer(copy: &Copy, areas: &[&str]) {
+    check_peer_in(copy, areas, Path::new("no-fleet-here.json"));
+}
+
+fn check_peer_in(copy: &Copy, areas: &[&str], fleet: &Path) {
     let dir = copy.daemon.bundle().root().join("state/senses/a2a");
     std::fs::create_dir_all(&dir).unwrap();
     let peer = json!({"name":"A Friendly Alias", "did":"did:example:other", "url":"http://box"});
@@ -591,6 +596,7 @@ fn check_peer(copy: &Copy, areas: &[&str]) {
         &|_| Some(String::new()),
         &|_| false,
         &|_, _| Ok(lines.clone().collect()),
+        fleet,
     )
     .unwrap();
 }
@@ -830,6 +836,7 @@ fn peer_warning_can_be_skipped_before_the_watch_finishes_reading_all_peers() {
                 "area":"mail", "ok":false, "says":"down for 3 h", "problem":"offline"
             })])
         },
+        Path::new("no-fleet-here.json"),
     )
     .unwrap();
     assert_eq!(a.asked("mail: down for 3 h"), 0);
@@ -881,6 +888,31 @@ fn peer_warnings_share_one_reminder_per_line_and_a_green_read_ends_the_streak() 
     check_peer(&a, &["mail"]);
     w.pass(3 * MINUTE, &[&a, &b]);
     assert_eq!(total(&[&a, &b], "mail: down"), 2);
+}
+
+/// The turn that says so isn't dropped for what the agent heard before the line was in hand.
+#[test]
+fn a_peers_line_in_hand_for_an_hour_reaches_the_agent_again_when_the_hour_is_over() {
+    let w = World::new();
+    let a = w.start("mini");
+    let dir = tempfile::tempdir().unwrap();
+    let fleet = fleet_path(dir.path());
+    let read = || {
+        check_peer_in(&a, &["mail"], &fleet);
+        w.pass(3 * MINUTE, &[&a]);
+        w.clock.advance(30 * MINUTE);
+        a.asked("mail: still red")
+    };
+    assert_eq!(read(), 0);
+    assert_eq!(a.asked("mail: down"), 1);
+    let line = Red {
+        area: "mail",
+        problem: Some("offline"),
+        says: "",
+    };
+    let until = w.clock.now_ms() + 60 * MINUTE;
+    take(&fleet, "other", Some("box"), line, "ops/mail", until).unwrap();
+    assert_eq!([read(), read(), read(), read()], [0, 0, 1, 1]);
 }
 
 #[test]

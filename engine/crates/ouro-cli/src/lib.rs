@@ -579,6 +579,13 @@ const COMMANDS: &[Command] = &[
                 "tell",
                 "Tell this local v2 agent when its own lines turn red or clear, or the fleet's with --all. Reminders after 6 hours skip fixes that need a person or have an open owner in fleet.json. Its bundle keeps state/doctor-said.json",
             ),
+            Flag::str_opt(
+                "in-hand",
+                "With --agent, --owner and --until: say that this red line of that agent, named by its area, is in hand, so nobody is reminded of it before then. It stays red, and another problem is still told. Kept in this machine's fleet.json",
+            ),
+            Flag::str_opt("owner", "With --in-hand: the task or issue that has it, as track/task or org/repo#123"),
+            Flag::str_opt("until", "With --in-hand: when to look again, like 2099-01-31T18:00Z. If the line is still red then, reminders start again"),
+            Flag::str_opt("on", "With --in-hand: the machine that agent is on, for one fleet.json doesn't list yet"),
             Flag::bool_opt(
                 "fix",
                 "Make the safe bundle-hygiene repairs: create state/media and state/senses, make them and the sense tokens private (Unix), and add paused frontmatter to habit files that have none; data.fix lists each repair and every finding left",
@@ -2263,6 +2270,45 @@ fn live_status(client: &ControlClient) -> Result<Value, String> {
     Ok(status)
 }
 
+/// `doctor --agent <name> --in-hand <area> --owner <ref> --until <time>`. `asked` is one of those
+/// flags that was given.
+fn doctor_in_hand(p: &Parsed, asked: &str) -> std::result::Result<ExecResult, Usage> {
+    let shape = "doctor --agent <name> [--on <machine>, if it runs elsewhere] --in-hand <area> --owner <track/task> --until <time>";
+    let refuse = |thing: String, problem: String| Usage {
+        thing,
+        problem,
+        fix: format!("run `{TOOL_NAME} {shape}`"),
+        valid: vec![shape.into()],
+    };
+    if let Some(other) = ["all", "tell", "fix", "dry-run", "probe", "sense", "bundle"]
+        .into_iter()
+        .find(|o| has(p, o) || flag(p, o).is_some())
+    {
+        return Err(refuse(
+            format!("--{asked}"),
+            format!("`--{asked}` can't be combined with `--{other}`"),
+        ));
+    }
+    let need = |name: &str| {
+        flag(p, name)
+            .ok_or_else(|| refuse(format!("--{name}"), format!("`--{asked}` needs `--{name}`")))
+    };
+    let ask = doctor_fleet::InHand {
+        agent: need("agent")?,
+        on: flag(p, "on"),
+        what: need("in-hand")?,
+        owner: need("owner")?,
+        until: need("until")?,
+    };
+    let home = user_home_dir();
+    let path = doctor_fleet::fleet_path(home.as_deref().unwrap_or(Path::new("~")));
+    let (outcome, text) = doctor_fleet::in_hand(&path, home.as_deref(), &ask)?;
+    Ok(ExecResult::Outcome {
+        outcome: Box::new(outcome),
+        text,
+    })
+}
+
 /// `doctor --all`, `doctor --tell <agent>`, or `doctor --agent <name>` for an agent `fleet.json`
 /// says lives elsewhere (or on v1). `None` hands the command back to the ordinary one-bundle doctor.
 fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>> {
@@ -2294,10 +2340,7 @@ fn doctor_for_fleet(p: &Parsed) -> Option<std::result::Result<ExecResult, Usage>
         )]
     } else {
         let name = flag(p, "agent")?;
-        let member = fleet
-            .ok()?
-            .into_iter()
-            .find(|m| m.agent == name && (m.ssh.is_some() || m.v1))?;
+        let member = doctor_fleet::elsewhere(&fleet.ok()?, name)?.clone();
         if flag(p, "sense").is_some() {
             return Some(Err(Usage {
                 thing: "--sense".into(),
@@ -5096,6 +5139,14 @@ fn execute(
             ),
             valid: vec!["--fix".into(), "--fix --dry-run".into()],
         });
+    }
+
+    if p.command == "doctor"
+        && let Some(asked) = ["in-hand", "owner", "until", "on"]
+            .into_iter()
+            .find(|f| flag(p, f).is_some())
+    {
+        return doctor_in_hand(p, asked);
     }
 
     if p.command == "doctor"
