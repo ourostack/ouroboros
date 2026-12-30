@@ -6487,15 +6487,25 @@ impl Daemon {
         .for_trust(cfg.trust)
     }
 
-    /// The work a turn goes on with when it answers an approval: the turn `key` answers for, and
-    /// `key` itself when that `asked` for the approval.
-    fn goes_on(&self, key: &str, asked: bool, from: usize) -> Option<ouro_core::effort::GoesOn> {
+    /// The work a turn goes on with when it answers an approval: the turn that `asked`, or else the
+    /// one `key` answers for, with every other turn that answered for it.
+    fn goes_on(
+        &self,
+        history: &[Message],
+        key: &str,
+        asked: Option<&str>,
+        from: usize,
+    ) -> Option<ouro_core::effort::GoesOn> {
         let host = self.sense_host();
-        let before = host.and_then(|host| host.answered_for(key));
-        let keys: Vec<String> = (before.into_iter())
-            .chain(asked.then(|| key.into()))
-            .collect();
-        (!keys.is_empty()).then_some(ouro_core::effort::GoesOn { keys, from })
+        let answered = |key: &str| host.as_ref().and_then(|host| host.answered_for(key));
+        let first = answered(asked.unwrap_or(key)).or_else(|| asked.map(str::to_owned))?;
+        let mut keys = vec![first];
+        for key in history.iter().filter_map(resume::turn_key) {
+            if !keys.iter().any(|known| known == key) && answered(key).as_ref() == keys.first() {
+                keys.push(key.into());
+            }
+        }
+        Some(ouro_core::effort::GoesOn { keys, from })
     }
 
     /// The config a conversation turn runs with. Its one system block is cached and the same on
@@ -7459,7 +7469,7 @@ impl Daemon {
         // Trimming only drops messages from before the turn's own.
         let mine = own - trim.messages_dropped;
         if !req.clean_context {
-            cfg.goes_on = self.goes_on(key, false, mine);
+            cfg.goes_on = self.goes_on(&history, key, None, mine);
         }
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
@@ -8125,8 +8135,19 @@ impl Daemon {
             w.thread = None;
         }
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
-        if let Some(key) = original_key.as_deref() {
-            cfg.goes_on = self.goes_on(key, true, history.len());
+        // An earlier attempt can have copied the call to after a turn that ran while it waited, so
+        // the first message with its id shows who asked.
+        let call = checkpoint
+            .as_ref()
+            .and_then(|cp| cp.assistant_message_id.as_deref());
+        let first = history
+            .iter()
+            .position(|m| call.is_some() && m.id.as_deref() == call);
+        let asked = first
+            .and_then(|at| history[..=at].iter().rev().find_map(resume::turn_key))
+            .or(original_key.as_deref());
+        if let Some(asked) = asked {
+            cfg.goes_on = self.goes_on(&history, asked, Some(asked), history.len());
         }
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(

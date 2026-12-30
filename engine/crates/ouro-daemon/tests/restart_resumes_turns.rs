@@ -3271,6 +3271,89 @@ fn an_approved_turn_that_dies_keeps_the_effort_it_chose() {
     host.shutdown();
 }
 
+/// Lets time pass until an outage's replay is `done`.
+fn replay(host: &Host, clock: &ManualClock, root: &Path, done: impl Fn() -> bool) {
+    until("the replay", root, || {
+        clock.advance(MIN);
+        host.poll_outage_replays();
+        assert!(host.wait_idle(PATIENCE));
+        done()
+    });
+}
+
+#[test]
+fn the_last_effort_chosen_holds_through_two_approvals_and_two_outages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
+        Act::Call("set_effort", json!({"effort": "high", "for": "turn"})),
+        Act::Call("sign", json!({})),
+        Act::Down,
+        Act::Call("set_effort", json!({"effort": "low", "for": "turn"})),
+        Act::Call("sign", json!({"again": true})),
+        Act::Down,
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, _outbox, clock) = connected_with(&root, hands, brain, NOON, None);
+    let asked = |n: usize| {
+        until("a request", &root, || model.efforts().len() >= n);
+        assert!(host.wait_idle(PATIENCE));
+    };
+    say(&sense, "m1", "note it", NOON);
+    asked(2);
+    say(&sense, "m2", "approve", clock.now_ms());
+    asked(3);
+    replay(&host, &clock, &root, || model.efforts().len() >= 5);
+    say(&sense, "m3", "approve", clock.now_ms());
+    asked(6);
+    replay(&host, &clock, &root, || model.efforts().len() >= 7);
+    say(&sense, "m4", "thanks", clock.now_ms());
+    asked(8);
+    let (low, high) = (Some(Effort::Low), Some(Effort::High));
+    assert_eq!(
+        model.efforts(),
+        [None, high, high, high, low, low, low, None]
+    );
+    sense.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn a_turn_that_ran_while_an_approval_waited_keeps_its_effort_to_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
+        Act::Call("set_effort", json!({"effort": "medium", "for": "turn"})),
+        Act::Call("sign", json!({})),
+        Act::Call("set_effort", json!({"effort": "low", "for": "turn"})),
+        Act::Call("rest", json!({"reason": "nothing to add"})),
+        Act::Halfway("It is"),
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    let asked = |n: usize| {
+        until("a request", &root, || model.efforts().len() >= n);
+        assert!(host.wait_idle(PATIENCE));
+    };
+    say(&sense, "m1", "note it", NOON);
+    asked(2);
+    say(&sense, "m2", "it's sunny here", NOON);
+    asked(4);
+    say(&sense, "m3", "approve", NOON);
+    until("a reply", &root, || {
+        outbox.0.lock().unwrap().iter().any(|text| text == REPLY)
+    });
+    assert!(host.wait_idle(PATIENCE));
+    let (low, medium) = (Some(Effort::Low), Some(Effort::Medium));
+    assert_eq!(model.efforts(), [None, medium, None, low, medium, medium]);
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// The approved call ran and its approval is spent, so a turn of its own carries on.
 #[test]
 fn an_approved_turn_whose_model_fails_keeps_the_effort_it_chose() {
@@ -3293,12 +3376,7 @@ fn an_approved_turn_whose_model_fails_keeps_the_effort_it_chose() {
     until("the outage", &root, || model.efforts().len() >= 3);
     assert!(host.wait_idle(PATIENCE));
     assert!(!replied());
-    until("a reply", &root, || {
-        clock.advance(15_000);
-        host.poll_outage_replays();
-        replied()
-    });
-    assert!(host.wait_idle(PATIENCE));
+    replay(&host, &clock, &root, replied);
     say(&sense, "m3", "thanks", clock.now_ms());
     until("the next turn", &root, || model.efforts().len() == 5);
     assert!(host.wait_idle(PATIENCE));
