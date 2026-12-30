@@ -248,6 +248,7 @@ fn recall(daemon: &Daemon, agent: &str, store: ArcStore, input: Value) -> Result
         session_id: CLI_SESSION.into(),
         trust: Trust::Family,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     };
@@ -1282,6 +1283,7 @@ pub(crate) fn friction_add(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResu
         session_id: CLI_SESSION.into(),
         trust: Trust::Family,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     };

@@ -56,6 +56,7 @@ mod tests {
                 session_id: "cli".into(),
                 trust,
                 approved: false,
+                granted: false,
                 subagent_depth: 0,
                 action_key: None,
             };

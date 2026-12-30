@@ -1252,6 +1252,7 @@ fn screenshots_that_outgrow_a_request_leave_it_oldest_first_and_can_be_seen_agai
         session_id: "screens".into(),
         trust: Trust::Family,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     };

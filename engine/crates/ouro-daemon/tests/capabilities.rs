@@ -152,6 +152,7 @@ fn tool_ctx(trust: Trust) -> ToolContext {
         session_id: "teams:conv-42".into(),
         trust,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     }

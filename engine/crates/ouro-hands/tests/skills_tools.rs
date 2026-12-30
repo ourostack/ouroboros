@@ -19,6 +19,7 @@ fn ctx(trust: Trust) -> ToolContext {
         session_id: "s".into(),
         trust,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     }

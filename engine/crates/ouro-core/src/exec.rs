@@ -1404,6 +1404,11 @@ pub struct ToolContext {
     pub trust: Trust,
     /// True only when the turn loop verified a digest-bound approval for exactly this call.
     pub approved: bool,
+    /// True when a standing grant let the policy run a call whose tool asks for approval. With
+    /// this and `approved` both false, the policy saw a tool that needs no approval, so an
+    /// executor whose tool needs it by now must not run the call.
+    #[serde(default)]
+    pub granted: bool,
     pub subagent_depth: u32,
     /// The same for the same call whenever the same message or occurrence is worked on again, on
     /// this machine or another: whoever carries the call out can tell a repeat by it. `None` when

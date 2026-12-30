@@ -1723,6 +1723,7 @@ fn parent() -> ToolContext {
         session_id: "session-1".into(),
         trust: Trust::Friend,
         approved: false,
+        granted: false,
         subagent_depth: 0,
         action_key: None,
     }
