@@ -1142,7 +1142,11 @@ fn an_unconfirmed_imessage_is_told_again_after_a_tool_turn_is_refused() {
         let original = turn_context_of(refused.last().unwrap()).unwrap();
         assert!(original.contains("Map attached.") && original.contains("delivery unconfirmed"));
 
-        let next = next_turn_as(daemon, "after-refusal", Trust::Family);
+        let next = ouro_core::message::sendable_messages(&next_turn_as(
+            daemon,
+            "after-refusal",
+            Trust::Family,
+        ));
         let evidence = turn_context_of(next.last().unwrap()).unwrap();
         assert_eq!(evidence.matches("Map attached.").count(), 1, "{evidence}");
         assert_eq!(
@@ -1152,8 +1156,19 @@ fn an_unconfirmed_imessage_is_told_again_after_a_tool_turn_is_refused() {
         );
         assert!(
             next.iter()
-                .all(|message| !message.text().contains("withheld refused reply")),
+                .all(|message| !message.text().contains("Check the update.")
+                    && message.tool_uses().iter().all(|(id, _, _)| *id != "peek")
+                    && message.content.iter().all(|block| !matches!(
+                        block, Block::ToolResult { tool_use_id, .. } if tool_use_id == "peek"
+                    ))),
             "{next:?}"
+        );
+        assert_eq!(
+            next.iter()
+                .filter_map(turn_context_of)
+                .map(|context| context.matches("Map attached.").count())
+                .sum::<usize>(),
+            1
         );
     });
 }
@@ -1168,7 +1183,11 @@ fn a_confirmation_after_refusal_keeps_the_words_with_the_latest_verdict() {
             refused_turn(daemon, "refused-before-confirmation");
             *view.lock().unwrap() = History::Actual;
 
-            let next = next_turn_as(daemon, "confirmed-after-refusal", Trust::Family);
+            let next = ouro_core::message::sendable_messages(&next_turn_as(
+                daemon,
+                "confirmed-after-refusal",
+                Trust::Family,
+            ));
             let evidence = turn_context_of(next.last().unwrap()).unwrap();
             assert_eq!(evidence.matches("Map attached.").count(), 1, "{evidence}");
             assert_eq!(
@@ -1179,7 +1198,22 @@ fn a_confirmation_after_refusal_keeps_the_words_with_the_latest_verdict() {
                 "{evidence}"
             );
             assert!(!evidence.contains("delivery unconfirmed"), "{evidence}");
-            assert!(!evidence.contains("withheld refused reply"), "{evidence}");
+            assert!(
+                next.iter()
+                    .all(|message| !message.text().contains("Check the update.")
+                        && message.tool_uses().iter().all(|(id, _, _)| *id != "peek")
+                        && message.content.iter().all(|block| !matches!(
+                            block, Block::ToolResult { tool_use_id, .. } if tool_use_id == "peek"
+                        ))),
+                "{next:?}"
+            );
+            assert_eq!(
+                next.iter()
+                    .filter_map(turn_context_of)
+                    .map(|context| context.matches("Map attached.").count())
+                    .sum::<usize>(),
+                1
+            );
         },
     );
 }
@@ -1248,6 +1282,68 @@ fn a_trimmed_opening_does_not_count_as_the_next_turn_hearing_the_imessage() {
                 "current turn context: {current}"
             );
             assert_eq!(current.matches("Map attached.").count(), 1, "{current}");
+        },
+    );
+}
+
+#[test]
+fn an_overflow_retry_keeps_the_imessage_whose_opening_it_trims() {
+    live_send(
+        Some(History::MissingLast),
+        2,
+        |daemon, view, error, _, _| {
+            assert!(error);
+            next_turn_as(daemon, "before-overflow", Trust::Family);
+            *view.lock().unwrap() = History::Actual;
+            let model = ScriptedModel::new(Box::new(|_, step| {
+                if step == 0 {
+                    return Err(ModelError::ContextOverflow("too long".into()));
+                }
+                Ok(vec![
+                    ModelEvent::TextDelta("Noted.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }));
+            let mut turn = RequestTurn::new(&format!("imessage:{CHAT}"), "And the map?");
+            turn.trust = Trust::Family;
+            turn.transport = Some("imessage".into());
+            turn.inbound_key = Some("overflow".into());
+            let report = daemon.run_turn(&turn, &model).unwrap();
+            assert_eq!(report.overflow_retries, 1, "{report:?}");
+            let requests = model.requests();
+            assert_eq!(requests.len(), 2);
+            let first = turn_context_of(requests[0].messages.last().unwrap()).unwrap();
+            assert!(!first.contains("Map attached."), "{first}");
+            assert!(
+                requests[0].messages[..requests[0].messages.len() - 1]
+                    .iter()
+                    .filter_map(turn_context_of)
+                    .any(|context| context.contains("Map attached."))
+            );
+            let retry = &requests[1].messages;
+            assert!(
+                retry[..retry.len() - 1]
+                    .iter()
+                    .filter_map(turn_context_of)
+                    .all(|context| !context.contains("Map attached.")),
+                "{retry:?}"
+            );
+            let current = turn_context_of(retry.last().unwrap()).unwrap();
+            assert_eq!(current.matches("Map attached.").count(), 1, "{current}");
+            assert_eq!(
+                current.matches("now confirmed (message message-2)").count(),
+                1,
+                "{current}"
+            );
+            assert!(!current.contains("delivery unconfirmed"), "{current}");
+            let next = next_turn_as(daemon, "after-overflow", Trust::Family);
+            assert!(
+                next.iter()
+                    .filter_map(turn_context_of)
+                    .any(|context| context.contains("Map attached.")
+                        && context.contains("now confirmed (message message-2)")),
+                "{next:?}"
+            );
         },
     );
 }

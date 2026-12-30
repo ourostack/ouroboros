@@ -2035,7 +2035,44 @@ struct TrimmingExecutor<'a> {
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
     viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
+    imessage: Option<ImessageEvidence<'a>>,
     state: Mutex<TrimState>,
+}
+
+struct ImessageEvidence<'a> {
+    daemon: &'a Daemon,
+    req: &'a TurnRequest,
+    shared: &'a SharedState,
+    sends: &'a [ouro_arc::Moment],
+    base: &'a str,
+}
+
+impl ImessageEvidence<'_> {
+    fn refresh(
+        &self,
+        messages: &mut [Message],
+        opening: usize,
+    ) -> std::result::Result<(), ModelError> {
+        let invalid = || {
+            ModelError::Invalid(
+                "the iMessage turn lost its opening evidence during trimming".into(),
+            )
+        };
+        let past = messages.get(..opening).ok_or_else(invalid)?;
+        let news = self
+            .daemon
+            .imessage_news(self.req, self.shared, self.sends, past)
+            .map_err(|error| ModelError::Invalid(error.to_string()))?;
+        let mut evidence = self.base.to_owned();
+        push_line(&mut evidence, &news);
+        let context = render_turn_context(&evidence).ok_or_else(invalid)?;
+        let message = messages.get_mut(opening).ok_or_else(invalid)?;
+        if turn_context_of(message).is_none() {
+            return Err(invalid());
+        }
+        message.content[0] = ContentBlock::text(context);
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -2158,6 +2195,7 @@ impl<'a> TrimmingExecutor<'a> {
             keep_from: guard.start,
             guard,
             viewer,
+            imessage: None,
             state: Mutex::new(TrimState::default()),
         }
     }
@@ -2257,10 +2295,16 @@ impl<'a> TrimmingExecutor<'a> {
         cancel: &CancelToken,
         state: &mut TrimState,
     ) -> std::result::Result<ModelStream, ModelError> {
-        let stream = match (messages, &mut state.notice) {
-            (None, None) => self.inner.complete(request, cancel)?,
-            (messages, notice) => {
+        let stream = match (messages, &mut state.notice, &self.imessage) {
+            (None, None, None) => self.inner.complete(request, cancel)?,
+            (messages, notice, imessage) => {
                 let mut messages = messages.unwrap_or(&request.messages).to_vec();
+                if let Some(imessage) = imessage {
+                    // Overflow retries can cut the opening that made a verdict-only update
+                    // sufficient. Rebuild this turn's notice from the journal snapshot and
+                    // the history this request actually keeps, not the pre-overflow history.
+                    imessage.refresh(&mut messages, self.guard.start - state.dropped)?;
+                }
                 if let Some(notice) = notice {
                     let last = state.dropped + messages.len().saturating_sub(1);
                     notice.told_at.get_or_insert(last);
@@ -7363,6 +7407,13 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
+        looped.imessage = imessage_sends.as_deref().map(|sends| ImessageEvidence {
+            daemon: self,
+            req,
+            shared,
+            sends,
+            base: &base_evidence,
+        });
         // A retry adds a new opening, and the steps of its earlier attempts are still its own.
         looped.keep_from = mine;
         let deps = self.deps(
