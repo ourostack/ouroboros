@@ -76,6 +76,8 @@ async function minimax() {
 async function daemon() {
   const sha = "f18602cafd8c38bc503089f0d4d7e52e097a4fe6";
   const bench = await fixture(sha, ".github/scripts/edge-benchmark.cjs");
+  await fixture(sha, "scripts/release-paths.cjs");
+  fs.writeFileSync(bench, fs.readFileSync(bench, "utf8").replace('require("../../scripts/release-paths.cjs")', 'require("./release-paths.cjs")'));
   fs.appendFileSync(bench, "\nObject.assign(module.exports, { writeFakes, startFakeVault, seedAgent });\n");
   await fixture(sha, ".github/scripts/edge-benchmark-cli.cjs");
   const file = await fixture(sha, ".github/scripts/see-3898.cjs");
@@ -127,6 +129,16 @@ async function vault() {
   source = fs.readFileSync(file, "utf8");
   source = source.replace('sudo ss -ltnp "sport = :443"; sudo fuser -k 443/tcp 2>/dev/null; sleep 1; rm -f logs/standin.log', 'sleep 1');
   source += `
+echo "== a leading-dash item"
+secret 4368 > s
+ouro vault item set --agent pip --item=-harbour --secret-field password --secret-stdin < s 2>&1
+echo "leading-dash-store exit $?"
+ouro vault share --agent pip --item=-harbour --why "Robin Example asked for this shared copy" </dev/null > dash.txt 2>&1
+cat dash.txt
+echo "== a sign-in without a website"
+printf 'SYNTHETIC_SHORT_PASSWORD' > s
+node put.cjs "$P" lighthouse/no-website user@example.test s
+ouro vault share --agent pip --item lighthouse/no-website --why "Robin Example asked for this shared copy" </dev/null 2>&1
 echo "== required reason stays required"
 ouro vault share --agent pip --item lighthouse/short </dev/null 2>&1
 echo "missing-reason exit $?"
@@ -145,5 +157,65 @@ node -p "require('$P/package.json').version"
   if (result.code !== 0 || !result.stdout.includes("parts joined again:")) process.exitCode = 1;
 }
 
-({ minimax, daemon, mcp, vault }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
+async function credentials() {
+  const sha = "ce9d89a4a091709fab918d4944bebec2ddbaacc0";
+  const setup = await fixture(sha, "probe/setup.sh");
+  let source = fs.readFileSync(setup, "utf8");
+  source = source.replace('V=$(npm view @ouro.bot/cli@latest version)', `V=${version}`);
+  source = source.replace('SPEC=@ouro.bot/cli@$V', `SPEC=${path.join(process.env.RUNNER_TEMP, "release", `ouro.bot-cli-${version}.tgz`)}`);
+  fs.writeFileSync(setup, source);
+  const tool = path.join(__dirname, "verify-credentials-5336.cjs");
+  const script = `
+set -e
+. ./setup.sh published
+echo "== refresh"
+node "${tool}" "$P" seed
+node "${tool}" "$P" refresh
+node "${tool}" "$P" inspect
+echo "== new sign-in"
+node "${tool}" "$P" seed
+node "${tool}" "$P" sign-in
+node "${tool}" "$P" inspect
+echo "== API key write"
+node "${tool}" "$P" seed
+node "${tool}" "$P" api-key
+node "${tool}" "$P" inspect
+docker rm -f vw >/dev/null
+`;
+  fs.writeFileSync(path.join(work, "credentials.sh"), script);
+  const result = await run("bash", ["credentials.sh"], isolation());
+  console.log(scrub(result.stdout));
+  if (result.stderr) console.log(scrub(result.stderr));
+  if (result.code !== 0) process.exitCode = 1;
+}
+
+async function invalid() {
+  const sha = "4584714a5be7b7aa9b22f73d0d23b4bee9790402";
+  const setup = await fixture(sha, "setup.sh");
+  await fixture(sha, "put.cjs");
+  fs.writeFileSync(setup, fs.readFileSync(setup, "utf8").replace("@ouro.bot/cli@$V", path.join(process.env.RUNNER_TEMP, "release", `ouro.bot-cli-${version}.tgz`)));
+  const script = `
+set -e
+. ./setup.sh ${version}
+for value in SYNTHETIC-NOT-JSON-4704 '!'; do
+  printf '%s' "$value" > invalid-record
+  node put.cjs "$P" providers/anthropic anthropic invalid-record
+  set +e
+  ouro check --agent pip --lane outward </dev/null > answer.txt 2>&1
+  code=$?
+  set -e
+  cat answer.txt
+  if grep -Fq "$value" answer.txt; then echo "RECORD_TEXT_LEAKED=true"; else echo "RECORD_TEXT_LEAKED=false"; fi
+  echo "invalid-provider exit $code"
+done
+docker rm -f vw >/dev/null
+`;
+  fs.writeFileSync(path.join(work, "invalid.sh"), script);
+  const result = await run("bash", ["invalid.sh"], isolation());
+  console.log(scrub(result.stdout));
+  if (result.stderr) console.log(scrub(result.stderr));
+  if (result.code !== 0) process.exitCode = 1;
+}
+
+({ minimax, daemon, mcp, vault, credentials, invalid }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
   .catch((error) => { console.error(scrub(String(error))); process.exitCode = 1; });

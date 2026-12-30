@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/verify-release-5336.yml
       - .github/scripts/verify-release-5336.cjs
+      - .github/scripts/verify-credentials-5336.cjs
 permissions:
   contents: read
 jobs:
@@ -14,14 +15,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {suite: minimax, version: 0.1.0-alpha.3466, runner: macos-latest}
-          - {suite: minimax, version: 0.1.0-alpha.3530, runner: macos-latest}
           - {suite: daemon, version: 0.1.0-alpha.3501}
           - {suite: daemon, version: 0.1.0-alpha.3530}
-          - {suite: mcp, version: 0.1.0-alpha.3462}
-          - {suite: mcp, version: 0.1.0-alpha.3530}
           - {suite: vault, version: 0.1.0-alpha.3495}
           - {suite: vault, version: 0.1.0-alpha.3530}
+          - {suite: credentials, version: 0.1.0-alpha.3466}
+          - {suite: credentials, version: 0.1.0-alpha.3530}
+          - {suite: invalid, version: 0.1.0-alpha.3479}
+          - {suite: invalid, version: 0.1.0-alpha.3530}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
