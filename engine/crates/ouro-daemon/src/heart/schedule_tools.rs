@@ -6,7 +6,7 @@
 
 use super::hand_off;
 use crate::hands::tools::{CopiesSlot, others};
-use crate::heart::copies::{For, Place, Watch, home_name, machines};
+use crate::heart::copies::{For, Place, Watch, abroad, home_name, machines};
 use crate::heart::obligations::is_card;
 use crate::heart::scheduler::{
     habit_cancelled, manual_habit_trust, resolve_task_trust, will_run_as_guest,
@@ -38,6 +38,11 @@ const UNSENT_REPEATS: &str = "unsent_repeats";
 /// How the agent gets a link that another session put in a task.
 const WHOLE_TASK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
     list_scheduled_tasks with the task's `id` shows it whole. Copy a prompt from there.";
+
+/// The same for a cancelled watch's lines, when this machine's record of it may lack them.
+const WHOLE_LINES: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
+    cancelling this again from the chat in `created_by_session` shows it whole, and so does \
+    list_scheduled_tasks with the watch's `id` on the machine that ran it.";
 
 const WHOLE_HABIT: &str = "Where a link reads [REDACTED:link-key], its key lets anyone in; \
     list_scheduled_tasks with the habit's `id` shows it whole in `last_receipt`.";
@@ -1048,7 +1053,10 @@ impl ScheduleTools {
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
-        if !alarms::made_here(&self.store, &task, ctx) {
+        let from_there = |by: &String| made_for_another && abroad(by) == ctx.session_id;
+        let own = alarms::made_here(&self.store, &task, ctx)
+            || task.created_by_session.as_ref().is_some_and(from_there);
+        if !own {
             task.title = ouro_core::redact::hide_link_keys(&task.title);
             task.prompt = ouro_core::redact::hide_link_keys(&task.prompt);
             // A watch's holds its pattern.
@@ -1076,7 +1084,10 @@ impl ScheduleTools {
             }
         }
         let hidden = |shown: &Value| shown.to_string().contains(ouro_core::redact::LINK_KEY);
-        if hidden(&payload["task"]) || unsent.values().any(hidden) {
+        let line_hidden = unsent.values().any(hidden);
+        if line_hidden && !runs_here {
+            payload["hidden"] = json!(WHOLE_LINES);
+        } else if line_hidden || hidden(&payload["task"]) {
             payload["hidden"] = json!(WHOLE_TASK);
         }
         for (key, lines) in unsent {
