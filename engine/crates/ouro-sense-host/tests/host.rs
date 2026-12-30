@@ -152,6 +152,7 @@ fn an_unchecked_sender_is_checked_again_without_a_new_message_or_reconnect() {
     assert_eq!(rec.executed.lock().unwrap().len(), 5);
     assert_eq!(turn_status(&rig, key), Some(TurnStatus::Completed));
     assert_eq!(rec.texts().len(), 1);
+    assert!(rec.texts()[0].contains("hello"));
 
     client
         .send_inbound(&inbound("chat-dm", "c10", "stranger", "stranger", "hello"))
@@ -170,6 +171,8 @@ fn an_unchecked_sender_is_checked_again_without_a_new_message_or_reconnect() {
     assert_eq!(rec.executed.lock().unwrap().len(), 7);
     assert_eq!(rec.texts().len(), 1);
     assert!(held(&rig, "chat:chat-dm:stranger").is_some());
+    clock.advance(1_000);
+    assert_eq!(rig.host.poll_outage_replays(), 0);
     client.shutdown();
 }
 
