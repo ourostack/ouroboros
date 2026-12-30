@@ -32,8 +32,8 @@ class AuditLock(unittest.TestCase):
     A line of a lockfile here is an advisory, the crate it is in and its version.
     """
 
-    def audit(self, head, base=None, ignored=(), base_ignored=(), commit="abc", warnings=None, **fails):
-        """The exit code and the output.
+    def audit(self, head, base=None, ignored=(), base_ignored=(), commit="abc", warnings=None, main=None, **fails):
+        """The exit code and the output. With `main`, that is a second base, as in the merge queue.
 
         `fails` holds what goes wrong: `tries`, what each audit says instead of reporting; `base_audit`, the same for
         the base's; `yanked`, what the check for yanked crates says; and `gh`, what gh says. SLOW runs out of time.
@@ -82,13 +82,15 @@ class AuditLock(unittest.TestCase):
                     return report(command, cwd) if "--json" in command else plain_text(command)
                 if "gh" in fails:
                     return stops(command, fails["gh"])
-                lines = base if "Cargo.lock" in command[2] else base_ignored
+                lock = main if command[2].endswith("?ref=refs/heads/main") else base
+                lines = lock if "Cargo.lock" in command[2] else base_ignored
                 return subprocess.CompletedProcess(command, 0, "\n".join(lines), "")
 
             out = io.StringIO()
             with mock.patch.object(audit_lock, "ENGINE", engine), mock.patch.object(audit_lock.subprocess, "run", run):
                 with contextlib.redirect_stdout(out):
-                    return audit_lock.main(["--base", commit]), out.getvalue()
+                    second = "" if main is None else "refs/heads/main"
+                    return audit_lock.main(["--base", commit, "--base", second]), out.getvalue()
 
     def test_an_advisory_the_base_has_passes_and_is_named(self):
         code, said = self.audit([HTTP], base=[HTTP])
@@ -127,6 +129,20 @@ class AuditLock(unittest.TestCase):
         code, said = self.audit([HTTP, ZIP], base=[HTTP, ZIP], ignored=["RUSTSEC-2"], base_ignored=["RUSTSEC-2"])
         self.assertEqual(code, 0)
         self.assertNotIn("zip", said)
+
+    def test_in_the_queue_an_advisory_new_to_main_or_to_the_entry_ahead_fails(self):
+        for main, ahead, build, code in (
+            ([CLEAN], [HTTP], [HTTP], 1),
+            ([HTTP], [CLEAN], [HTTP], 1),
+            ([HTTP], [CLEAN], [OLDER_HTTP], 1),
+            ([HTTP], [CLEAN], [CLEAN], 0),
+            ([HTTP], [HTTP], [HTTP], 0),
+            ([HTTP], [HTTP], [OLDER_HTTP], 0),
+        ):
+            with self.subTest(main=main, ahead=ahead, build=build):
+                found, said = self.audit(build, base=ahead, main=main)
+                self.assertEqual(found, code)
+                self.assertEqual("Already on the base" in said, build == [HTTP] and not code)
 
     def test_every_advisory_fails_without_a_base(self):
         self.assertEqual(self.audit([HTTP], commit="")[0], 1)
