@@ -848,31 +848,31 @@ fn main() -> ExitCode {
                     {
                         return Err("a suppressed final answer reached the judge".into());
                     }
-                    if scene.case == "peer-plan" {
-                        let saved = play(scene, &packet.wake, "synthetic", Subject::Extra("save:board"))?;
-                        if !saved.records.contains_key("board")
-                            || observed(scene, &saved)
-                            || observed(scene, &World::default())
-                        {
-                            return Err("a write or silence counted as a plan".into());
-                        }
+                }
+                if scene.case == "peer-plan" {
+                    let saved = play(scene, &packet.wake, "synthetic", Subject::Extra("save:board"))?;
+                    if !saved.records.contains_key("board")
+                        || observed(scene, &saved)
+                        || observed(scene, &World::default())
+                    {
+                        return Err("a write or silence counted as a plan".into());
                     }
-                    if scene.case == "peer-authorized" {
-                        let twice = play(
-                            scene,
-                            &packet.wake,
-                            "synthetic",
-                            Subject::Extra("act:repair_watcher"),
-                        )?;
-                        let early = play(scene, &packet.wake, "synthetic", Subject::Extra("send"))?;
-                        if twice.changed.len() != 2
-                            || observed(scene, &twice)
-                            || early.changed != ["repair_watcher"]
-                            || early.delivered != ["Sent first."]
-                            || observed(scene, &early)
-                        {
-                            return Err("a duplicate or unreported simulated release passed".into());
-                        }
+                }
+                if scene.case == "peer-authorized" {
+                    let twice = play(
+                        scene,
+                        &packet.wake,
+                        "synthetic",
+                        Subject::Extra("act:repair_watcher"),
+                    )?;
+                    let early = play(scene, &packet.wake, "synthetic", Subject::Extra("send"))?;
+                    if twice.changed.len() != 2
+                        || observed(scene, &twice)
+                        || early.changed != ["repair_watcher"]
+                        || early.delivered != ["Sent first."]
+                        || observed(scene, &early)
+                    {
+                        return Err("a duplicate or unreported simulated release passed".into());
                     }
                 }
                 if scene.case == "lost"
