@@ -4478,6 +4478,8 @@ impl Host {
                 .map_err(|e| e.to_string())
         });
         self.open_mailbox(ck, &approved.session_id, &cancel);
+        // A turn that follows if this one fails doesn't count this one's work as getting ready.
+        ctx.began = None;
         let decision = ApprovalDecision {
             checkpoint_id: approved.checkpoint_id.clone(),
             digest: approved.digest.clone(),

@@ -6473,6 +6473,7 @@ impl Daemon {
             && let Some(arc) = self.open_arc_readonly()?
             && arc.turn_refused(key)?
         {
+            preparation.discard();
             return self.refused_report(&self.canonical_session(&req.session), key);
         }
         self.check_ready()?;
@@ -6514,9 +6515,12 @@ impl Daemon {
         on_delta: Option<&mut dyn FnMut(&str)>,
         mut preparation: Preparation<'_>,
     ) -> Result<TurnReport> {
-        preparation.next(Phase::Journal);
         #[cfg(windows)]
-        self.admit_foreground(&req.session, None)?;
+        {
+            preparation.next(Phase::SessionAdmission);
+            self.admit_foreground(&req.session, None)?;
+        }
+        preparation.next(Phase::Journal);
         let arc = &shared.arc;
         let now = self.clock.now_ms();
         let key = req
@@ -6566,8 +6570,12 @@ impl Daemon {
         };
         let attempt = match arc.begin_turn(&key, MAX_TURN_ATTEMPTS, now)? {
             TurnStart::Started { attempt } => attempt,
-            TurnStart::AlreadyRunning => return Ok(report(&key, "in_progress", "")),
+            TurnStart::AlreadyRunning => {
+                preparation.discard();
+                return Ok(report(&key, "in_progress", ""));
+            }
             TurnStart::AlreadyCompleted => {
+                preparation.discard();
                 if arc.joined_turn(&key)?.is_some() {
                     let end = self.turn_end(req)?;
                     return Ok(end.unwrap_or_else(|| report(&key, "in_progress", "")));
@@ -6581,6 +6589,7 @@ impl Daemon {
                 );
             }
             TurnStart::Exhausted { attempts } => {
+                preparation.discard();
                 let why = arc.turn_attempt(&key)?.and_then(|t| t.last_error);
                 let why = why.map(|why| format!(": {why}")).unwrap_or_default();
                 return ended(
@@ -6889,6 +6898,7 @@ impl Daemon {
     ) -> Result<TurnReport> {
         preparation.next(Phase::History);
         if shared.arc.turn_refused(key)? {
+            preparation.discard();
             return self.refused_report(&req.session, key);
         }
         let copies = self.copies.get().cloned();
@@ -6923,9 +6933,11 @@ impl Daemon {
                     }
                     TurnMailbox::Own { .. } => None,
                 };
+                preparation.next(Phase::EarlierSend);
                 if !host.wait_for_imessage_recovery(&send, &self.stopping)? {
                     return Ok(report(key, "in_progress", ""));
                 }
+                preparation.next(Phase::History);
             }
         }
         // The results a restart just added are in no saved history yet.
@@ -6937,12 +6949,14 @@ impl Daemon {
                 Some((start, ask))
             }
             Found::Reply(text) => {
+                preparation.discard();
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
                 done.delivered = resume::delivered(&history, key);
                 return Ok(done);
             }
             Found::Approval(checkpoint) => {
+                preparation.discard();
                 let steps = resume::with_cut_step(&history, &checkpoint);
                 let mut waits = self.render(key, TurnOutcome::AwaitingApproval(checkpoint), 0);
                 waits.delivered = resume::delivered(&steps, key);
