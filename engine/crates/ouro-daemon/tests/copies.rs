@@ -2119,11 +2119,11 @@ mod machine_loss {
                 .contains("waiting_for_machine")
         );
         let at = w.clock.now_ms();
-        assert!(!has_left(&b.daemon, &a.machine, at));
+        assert!(!has_left(&b.daemon, a.machine, at));
         let said = declare(&b, "mini", Trust::Family).unwrap();
         println!("{said}");
-        assert!(has_left(&b.daemon, &a.machine, at));
-        assert!(!has_left(&b.daemon, &a.machine, at + 1));
+        assert!(has_left(&b.daemon, a.machine, at));
+        assert!(!has_left(&b.daemon, a.machine, at + 1));
         assert_eq!(
             said["contact_and_warnings"][0],
             "mini was last heard 0 seconds ago."
