@@ -1906,8 +1906,10 @@ describe("Telegram sense", () => {
       }))
       const sends = () => f.api.request.mock.calls.filter(([method]: [string]) => method === "sendMessage").map(([, body]: [string, any]) => body.text)
 
-      await f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 23, text: "The shelf is down." })
-      await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 23, text: "The shelf is down." })).resolves.toMatchObject({ status: "already_sent" })
+      // Held is saved, never sent, on the first call and on a retry.
+      const held = { status: "saved", detail: "Held while the owner's chat is handed off; the owner has not been sent this message." }
+      await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 23, text: "The shelf is down." })).resolves.toMatchObject(held)
+      await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:media", generation: 23, text: "The shelf is down." })).resolves.toMatchObject(held)
       // A held notice already speaks for the rest of its batch.
       await expect(f.app.sendExternalEventDecision({ source: "house-health", eventId: "endpoint:books", generation: 9, relatedEvents: [{ source: "house-health", eventId: "endpoint:media", generation: 23 }], text: "Books is down too." })).resolves.toMatchObject({ status: "covered" })
       await f.app.sendProactive("Self-recovered; the shelf was down for about 15 minutes.")

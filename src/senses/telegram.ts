@@ -51,7 +51,7 @@ import type { ProductHostApprovals, ProductOwnerSession, ProductTelegramAcceptan
 import { createTelegramApprovalRuntime, type TelegramApprovalRuntime } from "./telegram-approval-runtime"
 import { createTelegramAuditLedger, type TelegramAuditLedger } from "./telegram-audit-ledger"
 import { extractEventText, loadSessionEnvelopeFile, selectEffectiveSessionEvents } from "../heart/session-events"
-import { OWNER_ROUTE_WATCH_FAILURES, OWNER_ROUTE_WATCH_INTERVAL_MS, ownerRouteBackText, ownerRouteDownText, ownerRouteFallbackPrefix, ownerRouteForAgent, ownerRouteItem, ownerRouteRetry, ownerRouteWords, type OwnerRoute, type OwnerRouteWords } from "./telegram-owner-route"
+import { OWNER_ROUTE_WATCH_FAILURES, OWNER_ROUTE_WATCH_INTERVAL_MS, ownerRouteBackText, ownerRouteDownText, ownerRouteFallbackPrefix, ownerRouteForAgent, ownerRouteItem, ownerRoutePeerForAgent, ownerRouteRetry, ownerRouteWords, type OwnerRoute, type OwnerRouteWords } from "./telegram-owner-route"
 import { foldHeldNotices, handoffWordsForMessage, isCriticalNoticeKey, ownerChatHandedOff, readHeldNotices, readReleasedHeldKeys, recordReleasedHeldKeys, writeHeldNotices } from "./telegram-handoff"
 import type { ToolContext } from "../repertoire/tools-base"
 import { ExternalEventScanCache, getExternalEventRoot, type PrivilegedProtectiveAction } from "../heart/external-events/router"
@@ -150,8 +150,8 @@ export interface ExternalEventDecisionInput extends ExternalEventIdentity {
   relatedEvents?: readonly ExternalEventIdentity[]
   signal?: AbortSignal
 }
-/** `sent`: this call handled the message, including holding it. `already_sent`: a retry; `covered`: another batch member's message stands. */
-export interface ExternalEventOwnerDelivery { status: "sent" | "already_sent" | "covered"; effectKey: string; detail?: string }
+/** `sent`: this call sent the message. `saved`: it is held and goes out later. `already_sent`: a retry; the earlier message stands. `covered`: another batch member's message stands. */
+export interface ExternalEventOwnerDelivery { status: "sent" | "saved" | "already_sent" | "covered"; effectKey: string; detail?: string }
 
 export interface TelegramSenseApp {
   run(signal?: AbortSignal): Promise<void>
@@ -185,6 +185,9 @@ export interface TelegramSenseApp {
   checkOwnerRoute(): Promise<void>
   stop(): Promise<void>
 }
+
+const SENT_TO_OWNER = "Sent to the owner; the owner may not have seen it yet."
+const HELD_FOR_HANDOFF = "Held while the owner's chat is handed off; the owner has not been sent this message."
 
 export type TelegramOwnerNoticeOutcome = "sent" | "not_sent"
 
@@ -864,6 +867,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   const configuredOwnerTarget = (): Extract<TelegramEffectTarget, { kind: "approved_relationship" }> => ({ kind: "approved_relationship", friendId: configuredOwnerFriendId, sessionKey: configuredOwnerSessionKey })
   // Read only for an agent that has a route: they come from the product's own settings.
   const routeWords = (): OwnerRouteWords => options.ownerRoute?.words ?? ownerRouteWords(options.agentName)
+  const heldForPeer = (): string => `Held for ${ownerRoutePeerForAgent(routeWords().peer)}, until it can be reached; the owner has not been sent this message.`
   const fallbackText = (text: string): string => `${ownerRouteFallbackPrefix(routeWords().peer)}\n\n${text}`
   const executeOnTelegram = createTelegramAuthorizedEffectExecutor({
     store: getEffectJournal,
@@ -1147,24 +1151,24 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
    * Offers a self-started message to the owner route. A null text means the peer has it or it waits in the held file;
    * otherwise the text goes to Telegram, marked as a fallback if an urgent message could not reach the peer.
    */
-  const routeSelfStarted = async (text: string, key: string, critical = isCriticalNoticeKey(key), signal?: AbortSignal): Promise<{ text: string | null; detail: string }> => {
-    if (!options.ownerRoute) return { text, detail: "Sent to the owner; the owner may not have seen it yet." }
+  const routeSelfStarted = async (text: string, key: string, critical = isCriticalNoticeKey(key), signal?: AbortSignal): Promise<{ text: string | null; status: "sent" | "saved"; detail: string }> => {
+    if (!options.ownerRoute) return { text, status: "sent", detail: SENT_TO_OWNER }
     // Older held notices go first, so the peer hears them in order.
     await releaseHeldNotices(signal)
     const item = ownerRouteItem(key, text, critical, routeWords().keyPrefix)
     const outcome = await options.ownerRoute(item)
     if (outcome.status === "delivered") {
       recordReleasedHeldKeys(routedKeysPath, [key])
-      return { text: null, detail: `Sent to ${routeWords().peer}, the owner's main agent; the owner may not have seen it.` }
+      return { text: null, status: "sent", detail: `Sent to ${ownerRoutePeerForAgent(routeWords().peer)}; the owner may not have seen it.` }
     }
     if (critical) {
       emitNervesEvent({ level: "warn", component: "senses", event: "senses.telegram_owner_route_fallback", message: "the owner's primary agent can't be reached; an urgent message goes to Telegram", meta: { agentName: options.agentName, dedupeKey: item.dedupeKey, detail: outcome.detail } })
-      return { text: fallbackText(text), detail: "Sent directly to the owner; the owner may not have seen it yet." }
+      return { text: fallbackText(text), status: "sent", detail: "Sent directly to the owner; the owner may not have seen it yet." }
     }
     const held = readHeldNotices(heldNoticesPath)
     if (!held.some((notice) => notice.key === key)) writeHeldNotices(heldNoticesPath, [...held, { key, text }])
     emitNervesEvent({ component: "senses", event: "senses.telegram_notice_held_for_owner_route", message: "held a house notice until the owner's primary agent can be reached", meta: { agentName: options.agentName, dedupeKey: item.dedupeKey } })
-    return { text: null, detail: `Held until ${routeWords().peer}, the owner's main agent, can be reached; the owner has not been sent this message.` }
+    return { text: null, status: "saved", detail: heldForPeer() }
   }
   const ownerRouteWatchPath = path.join(agentRoot, "state", "telegram", "owner-route-watch.json")
   const readOwnerRouteWatch = (): { failures: number; alertedAt: string | null } => {
@@ -2196,11 +2200,11 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
           || getEffectJournal().readByIdempotencyKey(candidate) !== null
         const existingDetail = (candidate: string): string => {
           if (held.some((notice) => notice.key === candidate)) return options.ownerRoute
-            ? `Held until ${routeWords().peer}, the owner's main agent, can be reached; the owner has not been sent this message.`
-            : "Held while the owner's chat is handed off; the owner has not been sent this message."
+            ? heldForPeer()
+            : HELD_FOR_HANDOFF
           if (routedKeys.includes(candidate)) return "Previously sent to the owner's main agent; the owner may not have seen it. The original recipient's name was not recorded."
           if (releasedKeys.includes(candidate)) return "The earlier message was released; the owner may not have seen it."
-          return "Sent to the owner; the owner may not have seen it yet."
+          return SENT_TO_OWNER
         }
         if (ownerMessageExists(key)) {
           // A retry after the message went out (or was held): finish the original send, never send a reworded second one.
@@ -2212,7 +2216,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
               ...(input.signal ? { signal: input.signal } : {}),
             })])
           }
-          return { status: "already_sent", effectKey: key, detail: existingDetail(key) }
+          return { status: held.some((notice) => notice.key === key) ? "saved" : "already_sent", effectKey: key, detail: existingDetail(key) }
         }
         const coveredBy = relatedKeys.find(ownerMessageExists)
         if (coveredBy) {
@@ -2225,9 +2229,9 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
           return { status: "covered", effectKey: coveredBy, detail: existingDetail(coveredBy) }
         }
         const critical = [key, ...relatedKeys].some(isCriticalNoticeKey)
-        const { text: telegramText, detail } = await routeSelfStarted(text, key, critical, input.signal)
-        if (telegramText === null) return { status: "sent", effectKey: key, detail }
-        if (holdNoticeDuringHandoff(telegramText, key)) return { status: "sent", effectKey: key, detail: "Held while the owner's chat is handed off; the owner has not been sent this message." }
+        const { text: telegramText, status, detail } = await routeSelfStarted(text, key, critical, input.signal)
+        if (telegramText === null) return { status, effectKey: key, detail }
+        if (holdNoticeDuringHandoff(telegramText, key)) return { status: "saved", effectKey: key, detail: HELD_FOR_HANDOFF }
         await releaseHeldNotices(input.signal)
         const effect = await deliverButlerEffect(telegramText, key, input.signal)
         await recordAcceptedEffects(sessionPath, [effect])
@@ -2245,7 +2249,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       if (Buffer.byteLength(noticeId) > 512) throw new Error("Telegram owner notice id is invalid")
       if (noticeId.startsWith("delegated:")) {
         await sendDelegatedAuditNotice({ ...input, noticeId })
-        return { status: "sent", detail: "Sent to the owner; the owner may not have seen it yet." }
+        return { status: "sent", detail: SENT_TO_OWNER }
       }
       let outcome: TelegramOwnerNoticeOutcome = "not_sent"
       let detail = "Not sent to the owner."
@@ -2260,7 +2264,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         detail = routed.detail
         if (telegramText === null) return
         if (holdNoticeDuringHandoff(telegramText, `owner-notice:${noticeId}`)) {
-          detail = "Held while the owner's chat is handed off; the owner has not been sent this message."
+          detail = HELD_FOR_HANDOFF
           return
         }
         await releaseHeldNotices(input.signal)

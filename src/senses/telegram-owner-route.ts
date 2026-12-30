@@ -24,9 +24,14 @@ export interface OwnerRouteWords extends ProductIntroduction {
   keyPrefix: string
 }
 
+const UNNAMED_PEER = "your main agent"
+
+/** The peer as the sending agent reads it: "your main agent" is said to the owner. */
+export const ownerRoutePeerForAgent = (peer: string): string => peer === UNNAMED_PEER ? "the owner's main agent" : `${peer}, the owner's main agent`
+
 export function ownerRouteWords(agentName: string, peerName?: string): OwnerRouteWords {
   const own = productIntroduction(agentName) ?? { name: agentName, from: agentName, owner: "the owner", why: `${agentName} reports to the owner` }
-  return { ...own, peer: peerName ?? "your main agent", keyPrefix: productFor(agentName)?.id ?? agentName }
+  return { ...own, peer: peerName ?? UNNAMED_PEER, keyPrefix: productFor(agentName)?.id ?? agentName }
 }
 
 export interface OwnerRouteItem {
