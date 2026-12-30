@@ -1183,6 +1183,8 @@ pub struct Daemon {
     /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
     /// last looked, each with its session. `None` until it first does.
     in_doubt: Mutex<Option<BTreeMap<String, Value>>>,
+    /// Held while the one task that wakes the agent for failed messages is made, listed or settled.
+    unanswered_wake: Mutex<waiting::UnansweredWake>,
     #[cfg(windows)]
     foreground_exits: ouro_sandbox::ForegroundExits,
     #[cfg(windows)]
@@ -2750,6 +2752,7 @@ impl Daemon {
             silent_restarts: Mutex::default(),
             logs_providers: AtomicBool::new(false),
             in_doubt: Mutex::default(),
+            unanswered_wake: Mutex::default(),
             #[cfg(windows)]
             foreground_exits: ouro_sandbox::ForegroundExits::default(),
             #[cfg(windows)]
@@ -4402,6 +4405,7 @@ impl Daemon {
         let failed = RefCell::new(BTreeSet::new());
         let untold = RefCell::new(Vec::new());
         let owner_boot = hands::tools::child_registry::owner()["boot"].clone();
+        let wakes = Self::unanswered_wake_waits(&arc)?;
         arc.recover_incomplete_where(0, |t| {
             let Some(why) = &t.last_error else {
                 return false;
@@ -4413,13 +4417,13 @@ impl Daemon {
             if !t.payload["sense_id"].is_null() {
                 return false;
             }
-            // Whoever ran a command or stopped a turn knows, and of one that stood still the agent
-            // was told then.
-            let known = t.payload["command"] == true
-                || why == imessage_health::STOPPED_ON_REQUEST
-                || why.starts_with(imessage_health::STOOD_STILL);
+            let known = waiting::sender_sees_to_it(&t.payload, why);
             // Another machine tells of its own.
             let theirs = elsewhere(t.machine_id.as_deref());
+            // The task that waits to tell of it still does, unless its sender gets through first.
+            if wakes && !known && !theirs {
+                return false;
+            }
             if theirs || owner_stopped(&t.payload["owner"]) {
                 failed.borrow_mut().insert(t.inbound_key.clone());
                 if !known && !theirs {
@@ -4550,26 +4554,30 @@ impl Daemon {
         if turns.is_empty() {
             return Ok(());
         }
-        let arc = self.arc_store()?;
+        let list = self.unanswered_list(&self.arc_store()?, turns)?;
+        self.wake_agent("Messages were left unanswered".into(), list)?;
+        Ok(())
+    }
+
+    /// What wakes the agent for `turns`, each a failed message's key and why it failed.
+    fn unanswered_list(&self, arc: &ArcStore, turns: &[(String, String)]) -> Result<String> {
         let mut list = Vec::new();
         for (key, why) in turns {
-            list.push(format!("- `{key}`: {why}"));
+            // The key stays whole: it says which messages the agent was told of.
+            let why = self.redactor.redact(why);
+            list.push(format!("{}{why}", waiting::listed(key)));
             for with in arc.joined_to(key)? {
                 list.push(format!("- `{with}`: it was read together with `{key}`"));
             }
         }
-        self.wake_agent(
-            "Messages were left unanswered".into(),
-            self.redactor.redact(&format!(
-                "These messages failed and won't run again by themselves:\n{}\n\nEach is in \
-                 `inbound_journal` under its key: read it with `arc_query`. A turn may have acted \
-                 before it failed, so check before you repeat anything. Answer what still matters, \
-                 leave what was replaced or is out of date, and tell a sender who still waits if \
-                 you won't do what they asked.",
-                list.join("\n")
-            )),
-        )?;
-        Ok(())
+        Ok(format!(
+            "These messages failed and won't run again by themselves:\n{}\n\nEach is in \
+             `inbound_journal` under its key: read it with `arc_query`. A turn may have acted \
+             before it failed, so check before you repeat anything. Answer what still matters, \
+             leave what was replaced or is out of date, and tell a sender who still waits if \
+             you won't do what they asked.",
+            list.join("\n")
+        ))
     }
 
     /// Whether [`Self::interrupted_turns`] left turns whose process may still live.
@@ -6898,6 +6906,7 @@ impl Daemon {
                 TurnMailbox::Caller(cancel),
                 on_delta,
                 preparation,
+                false,
             )
         })?;
         self.after_turn();
@@ -7091,6 +7100,7 @@ impl Daemon {
                 TurnMailbox::own(req, by, Some(attempt)),
                 on_delta,
                 preparation,
+                true,
             )
         });
         match ran {
@@ -7230,7 +7240,7 @@ impl Daemon {
     ) -> Result<Option<ouro_arc::ScheduledTask>> {
         use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
         if matches!(sense.as_str(), "scheduler" | "habit" | "subagent")
-            || req.session == "mcp:local:doctor"
+            || req.session == waiting::DOCTOR
         {
             return Ok(None);
         }
@@ -7418,6 +7428,7 @@ impl Daemon {
         mailbox: TurnMailbox,
         on_delta: Option<&mut dyn FnMut(&str)>,
         mut preparation: Preparation<'_>,
+        show_failed: bool,
     ) -> Result<TurnReport> {
         preparation.next(Phase::History);
         if shared.arc.turn_refused(key)? {
@@ -7496,12 +7507,18 @@ impl Daemon {
             }
             Found::Approval(checkpoint) => {
                 preparation.discard();
+                if show_failed {
+                    shared.arc.note_failed_turns(key, &[])?;
+                }
                 let steps = resume::with_cut_step(&history, &checkpoint);
                 let mut waits = self.render(key, TurnOutcome::AwaitingApproval(checkpoint), 0);
                 waits.delivered = resume::delivered(&steps, key);
                 return Ok(waits);
             }
         };
+        if show_failed {
+            shared.arc.note_failed_turns(key, &[])?;
+        }
         let private_notice = req.transport.as_deref() == Some("scheduler")
             && req.session.starts_with("scheduled:refusal-");
         // Another turn may have sent something in this chat between two attempts of this one.
@@ -7757,6 +7774,10 @@ impl Daemon {
         }
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
+        if show_failed && let Some((text, keys)) = self.failed_before(&shared.arc, req, key)? {
+            push_line(&mut evidence, &text);
+            shared.arc.note_failed_turns(key, &keys)?;
+        }
         self.append_caller_claims(req, &mut evidence);
         let with_evidence = |history: &[Message]| {
             let mut evidence = evidence.clone();

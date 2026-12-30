@@ -1126,7 +1126,7 @@ impl ArcStore {
             let asked = |row: &str| {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
-                     '$.stepped', '$.alive_ms')"
+                     '$.stepped', '$.alive_ms', '$.read_failed')"
                 )
             };
             let sql = format!(
@@ -1173,8 +1173,32 @@ impl ArcStore {
         })
     }
 
+    /// Records the failed messages shown by this attempt, replacing an earlier attempt's list.
+    /// They stay pending until the reader completes.
+    pub fn note_failed_turns(&self, reader: &str, keys: &[String]) -> Result<()> {
+        self.transaction(|tx| {
+            let turn = load_turn(tx, reader)?.ok_or_else(|| ArcError::NotFound {
+                kind: "turn_attempts".into(),
+                id: reader.into(),
+            })?;
+            if turn.status != TurnStatus::Running {
+                return Err(ArcError::Invalid {
+                    what: "failed messages reader",
+                    detail: format!("`{reader}` is not running"),
+                });
+            }
+            tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_set(payload, '$.read_failed', json(?2))
+                 WHERE idempotency_key = ?1",
+                params![reader, serde_json::to_string(keys)?],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Settles a turn: `running` once its attempt is done, or `pending` when recovery finds
     /// the turn already answered and it must not run again. Terminal turns stay as they are.
+    /// Failed messages it read are settled in the same transaction, unless retried meanwhile.
     pub fn complete_turn(&self, inbound_key: &str) -> Result<()> {
         self.transaction(|tx| {
             let turn = load_turn(tx, inbound_key)?.ok_or_else(|| ArcError::NotFound {
@@ -1197,7 +1221,23 @@ impl ArcStore {
                 turn.attempts,
                 None,
                 None,
-            )
+            )?;
+            let failed = tx
+                .conn()
+                .prepare(
+                    "SELECT t.inbound_key, t.attempts FROM turn_attempts t
+                     JOIN inbound_journal i ON i.idempotency_key = ?1
+                     JOIN json_each(i.payload, '$.read_failed') f ON f.value = t.inbound_key
+                     WHERE t.status = 'pending' AND t.last_error IS NOT NULL",
+                )?
+                .query_map([inbound_key], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for (key, attempts) in failed {
+                set_turn(tx, &key, TurnStatus::Abandoned, attempts, None, None)?;
+            }
+            Ok(())
         })
     }
 
