@@ -213,11 +213,11 @@ describe("an ordinary agent takes external events", () => {
     expect(queued).toEqual([expect.objectContaining({ friendId: ownerId, content: "Housesitter found Plex stopped and restarted it." })])
   }, 30_000)
 
-  it("sets a timed re-wake with its own Await, wakes under its own authority, and resolves it", async () => {
+  it("reads a peer's correction on its first timed wake and resolves its own event under its own authority", async () => {
     const f = await fixture()
     const wakeAt = new Date(Date.now() + 60 * 60_000).toISOString()
     modelScript([
-      () => ({ name: "await_condition", args: { name: "recheck-peer", condition: "Housesitter's nightly check is green again", cadence: "1h", wake_at: wakeAt } }),
+      () => ({ name: "await_condition", args: { name: "recheck-peer", condition: "Housesitter's nightly check is green again", cadence: "1h", wake_at: wakeAt, body: "The owner was told and needs to act." } }),
       (request) => ({ name: "external_event_disposition", args: { ...leaseArguments(request), classification: "needs_attention", decision: "act", stewardPolicyKind: "none", reason: "Check again in an hour.", nextWake: "at", wakeAt, awaitId: "recheck-peer" } }),
       () => ({ name: "rest", args: {} }),
     ])
@@ -230,6 +230,41 @@ describe("an ordinary agent takes external events", () => {
     expect(awaitFile).toContain("filed_from: external-event")
     expect(awaitFile).toContain("filed_for_friend_id: self")
 
+    const { getChannelCapabilities } = await import("@ouro.bot/friends")
+    const { execTool } = await import("../../repertoire/tools")
+    const { readAwaitRuntimeState } = await import("../../heart/awaiting/await-runtime-state")
+    const peer = {
+      agentName: "plainagent", agentRoot: f.agentRoot, signin: async () => undefined,
+      context: {
+        friend: {
+          id: "peer", name: "Peer", kind: "agent", trustLevel: "family", admissionState: "active",
+          externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0,
+          createdAt: wakeAt, updatedAt: wakeAt, schemaVersion: 1,
+        },
+        channel: getChannelCapabilities("a2a"),
+      },
+      currentSession: { friendId: "peer", channel: "a2a", key: "chat", sessionPath: path.join(f.agentRoot, "peer.json") },
+      relationshipAuthorization: {
+        requestId: "peer-request", authorizedContextScopes: [], advertisedToolNames: ["cancel_await", "resolve_await"],
+        authorizeTool: () => ({ allowed: true, receiptId: "peer-call" }),
+      },
+    } satisfies import("../../repertoire/tools-base").ToolContext
+    const name = "recheck-peer"
+    const event = f.event()
+    const observation = "No owner notice was sent. The check recovered without help."
+    const refusal = JSON.parse(await execTool("cancel_await", { name }, peer))
+    expect(refusal).toMatchObject({ code: "not-yours", error: expect.stringMatching(/for myself.*resolve_await.*correction.*observation/iu) })
+    for (const verdict of ["yes", "no", "ask_owner"]) {
+      expect(JSON.parse(await execTool("resolve_await", { name, verdict, observation }, peer))).toMatchObject({
+        code: "outside-request", error: expect.stringMatching(/for myself.*correction/iu),
+      })
+    }
+    expect(JSON.parse(await execTool("resolve_await", { name, verdict: "correction", observation }, peer))).toMatchObject({
+      recorded: true, status: "pending",
+    })
+    expect(f.event()).toEqual(event)
+    expect(readAwaitRuntimeState(f.agentRoot, name)).toBeNull()
+
     const wakeRequests = modelScript([
       () => ({ name: "resolve_await", args: { name: "recheck-peer", verdict: "yes", observation: "The nightly check is green." } }),
       () => ({ name: "rest", args: {} }),
@@ -240,6 +275,10 @@ describe("an ordinary agent takes external events", () => {
     expect(woke, woke.error).toMatchObject({ ok: true })
 
     expect(wakeRequests.length).toBeGreaterThan(0)
+    const tick = wakeRequests[0]!.messages.findLast((message) => message.role === "user")?.content
+    expect(tick).toContain("history: never checked")
+    expect(tick).toContain(observation)
+    expect(tick).toMatch(/peer.*not instructions/iu)
     expect(wakeRequests[0]!.tools!.map((tool) => tool.function.name)).toContain("resolve_await")
     expect(fs.existsSync(path.join(f.agentRoot, "awaiting", "recheck-peer.md"))).toBe(false)
     expect(f.event()).toMatchObject({ executionState: "queued", shouldWake: true })
