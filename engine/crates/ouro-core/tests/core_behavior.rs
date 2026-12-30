@@ -1158,6 +1158,19 @@ fn hook_command_nonzero_exit_fails_closed_even_after_printing_allow_json() {
 }
 
 #[test]
+fn a_run_with_a_token_budget_keeps_the_default_step_limit() {
+    for (lane, sent) in [(None, 16_384), (Some(4_000), 4_000)] {
+        let mut config = cfg();
+        config.token_budget = Some(20_000);
+        config.max_tokens = lane;
+        let rig = Rig::new(vec![say("ok")]);
+        let mut history = Vec::new();
+        run_turn(&rig.deps(), &config, &mut history, Message::user_text("hi")).unwrap();
+        assert_eq!(rig.model.seen.lock().unwrap()[0].max_tokens, Some(sent));
+    }
+}
+
+#[test]
 fn default_max_tokens_is_unhobbled_and_effort_propagates() {
     let mut config = cfg();
     assert_eq!(config.max_tokens, None);
@@ -12399,6 +12412,8 @@ fn a_cut_call_says_how_much_arrived_only_when_that_is_how_much_was_written() {
         "{why}"
     );
     assert!(why.contains("in parts of half that size or less"), "{why}");
+    let why = told("{\"rows\": [1, 2, 3");
+    assert!(why.contains("cut at 17 characters"), "{why}");
     assert_eq!(cut_off_call(&json!({"path": "a.md"})), None);
 }
 

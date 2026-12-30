@@ -8,9 +8,9 @@
 
 use crate::breaker::{BreakReason, LoopBreaker};
 use crate::exec::{
-    Alive, CancelToken, Clock, Effort, ModelError, ModelExecutor, ModelRequest, Rng, StopReason,
-    SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust, Usage,
-    collect_response, collect_response_streaming, offered_tools, random_hex,
+    Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest,
+    Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome,
+    Trust, Usage, collect_response, collect_response_streaming, offered_tools, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
@@ -5956,7 +5956,9 @@ fn drive(
         let mut request = ModelRequest::new(&cfg.lane, &cfg.model, req_messages);
         request.system = system;
         request.tools = tools;
-        request.max_tokens = cfg.max_tokens;
+        // The budget is looked at between steps, so one step must not write many times over it.
+        let bounded = cfg.token_budget.map(|_| DEFAULT_MAX_TOKENS);
+        request.max_tokens = cfg.max_tokens.or(bounded);
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
 

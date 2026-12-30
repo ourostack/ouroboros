@@ -177,7 +177,7 @@ pub fn cut_off_call(input: &Value) -> Option<String> {
             "None of them arrived, so how much you had written isn't known.".to_string(),
             "smaller parts",
         )
-    } else if ends_in_a_string(got) {
+    } else if ends_inside_an_argument(got) {
         (
             format!(
                 "They were cut at {} characters, ending `{end}`.",
@@ -198,19 +198,21 @@ pub fn cut_off_call(input: &Value) -> Option<String> {
     ))
 }
 
-/// Whether cut JSON stops inside a string, which is where a long argument is cut when a provider
-/// sends arguments as they are written.
-fn ends_in_a_string(json: &str) -> bool {
-    let (mut inside, mut escaped) = (false, false);
+/// Whether cut arguments stop inside one of them: in a string, a list or an object. Then they came
+/// as they were written, and what arrived is how much that was.
+fn ends_inside_an_argument(json: &str) -> bool {
+    let (mut in_string, mut escaped, mut depth) = (false, false, 0_usize);
     for c in json.chars() {
         match c {
             _ if escaped => escaped = false,
-            '\\' if inside => escaped = true,
-            '"' => inside = !inside,
+            '\\' if in_string => escaped = true,
+            '"' => in_string = !in_string,
+            '{' | '[' if !in_string => depth += 1,
+            '}' | ']' if !in_string => depth = depth.saturating_sub(1),
             _ => {}
         }
     }
-    inside
+    in_string || depth > 1
 }
 
 /// What a provider is sent as the result of a stored tool call that never got one (a call

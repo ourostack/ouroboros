@@ -127,15 +127,19 @@ pub fn static_lookup(model: &str) -> &'static StaticModel {
 const BYTES_PER_TOKEN: usize = 3;
 
 /// The output token limit `req` is sent with. A limit the lane set wins, down to what the model can
-/// write: `discovered` on this route, else what its provider's listing or the built-in table says.
-/// With none set, it is all the model can write, as far as its context window has room beside the
-/// prompt, and never below [`DEFAULT_MAX_TOKENS`] for want of room. A model neither knows gets that
-/// default, or the lane's own number.
+/// write: `discovered` on this route, else what the built-in table says. With none set, it is all
+/// the model can write, as far as its context window has room beside the prompt, and never below
+/// [`DEFAULT_MAX_TOKENS`] for want of room. For a model the table lacks, that is what a listing
+/// says, which may be another provider's and so never lowers a limit the lane set; a model nobody
+/// knows gets that default.
 pub fn output_limit(req: &ModelRequest, discovered: Option<u32>) -> u32 {
     let entry = static_lookup(&req.model);
     let most = discovered
-        .or_else(|| listed(&req.model)?.max_output_tokens)
         .or_else(|| (!entry.prefix.is_empty()).then_some(entry.max_output_tokens))
+        .or_else(|| match req.max_tokens {
+            Some(_) => None,
+            None => listed(&req.model)?.max_output_tokens,
+        })
         .filter(|limit| *limit > 0);
     match (req.max_tokens, most) {
         (Some(asked), Some(most)) => asked.min(most).max(1),

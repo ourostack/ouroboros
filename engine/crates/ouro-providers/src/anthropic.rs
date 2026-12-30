@@ -6,9 +6,9 @@ use crate::media::{self, MediaRef};
 use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
-    DecodedStream, Decoder, ThinkingShape, anthropic_effort, anthropic_effort_levels,
+    DecodedStream, Decoder, Refusal, ThinkingShape, anthropic_effort, anthropic_effort_levels,
     anthropic_effort_needs_beta, anthropic_thinking_shape, ask_with_room, call_input, effort_for,
-    join_url, map_stream_error, parse_json, send_checked,
+    join_url, map_stream_error, parse_json, send_heard,
 };
 use ouro_core::exec::{
     CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelEvent, ModelExecutor,
@@ -133,7 +133,7 @@ fn attempt(
     request: &ModelRequest,
     options: &AnthropicOptions,
     cancel: &CancelToken,
-) -> Result<ModelStream, ModelError> {
+) -> Result<ModelStream, Refusal> {
     let body = build_body_with_options(request, options)?;
     let mut h = headers.to_vec();
     if body.pointer("/output_config/effort").is_some()
@@ -142,7 +142,7 @@ fn attempt(
         add_beta(&mut h, EFFORT_BETA);
     }
     h.push(("accept".into(), "text/event-stream".into()));
-    let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
+    let resp = send_heard(transport, HttpRequest::post_json(url, h, &body))?;
     Ok(DecodedStream::boxed(
         resp.body,
         AnthropicDecoder::default(),
@@ -599,7 +599,8 @@ fn map_stop(reason: &str) -> StopReason {
     match reason {
         "end_turn" | "stop_sequence" => StopReason::EndTurn,
         "tool_use" => StopReason::ToolUse,
-        "max_tokens" => StopReason::MaxTokens,
+        // The window filled before the step's own limit, so the step was cut all the same.
+        "max_tokens" | "model_context_window_exceeded" => StopReason::MaxTokens,
         other => StopReason::Other(other.to_string()),
     }
 }

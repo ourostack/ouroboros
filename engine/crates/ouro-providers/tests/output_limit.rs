@@ -1,8 +1,10 @@
 //! How much a step may write, on every route a model is reached by.
 
 use crate::common::*;
-use ouro_core::exec::{ManualClock, ModelError, ModelExecutor, ModelRequest};
-use ouro_core::message::Message;
+use ouro_core::exec::{
+    ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest, StopReason, SystemBlock,
+};
+use ouro_core::message::{ContentBlock, Message, ToolDescriptor};
 use ouro_providers::{
     AnthropicConfig, AnthropicProvider, CopilotConfig, CopilotProvider, FakeResponse,
     FakeTransport, OpenAiCompatConfig, OpenAiCompatibleProvider, OpenAiResponsesProvider,
@@ -180,53 +182,105 @@ fn a_long_conversation_leaves_the_step_the_room_its_window_has() {
 }
 
 #[test]
-fn a_refused_limit_is_asked_once_more_at_the_default() {
+fn the_system_text_and_the_tools_take_room_too() {
     for r in routes() {
-        for (status, why) in [
-            (
-                400,
-                "input length and `max_tokens` exceed context limit: 150000 + 64000 > 200000",
+        let mut full = req(r.model);
+        let filler = "abc".repeat((r.window - 40_000) / 2);
+        full.system = vec![SystemBlock::plain(&filler)];
+        full.tools = vec![ToolDescriptor::new(
+            "t",
+            "d",
+            json!({"type": "object", "description": filler}),
+        )];
+        r.answers();
+        events(&*r.provider, &full);
+        let asked = r.asked()[0];
+        assert!((39_900..=40_000).contains(&asked), "{}: {asked}", r.name);
+    }
+}
+
+const OVER: &str = "input length and `max_tokens` exceed context limit: 150000 + 64000 > 200000";
+
+#[test]
+fn a_refused_limit_is_asked_once_more_at_the_default() {
+    let said =
+        |message: &str| json!({"error": {"type": "invalid_request_error", "message": message}});
+    let refusals = [
+        (400, said(OVER)),
+        (
+            400,
+            said(
+                "This endpoint's maximum context length is 200000 tokens. However, you requested about 204000 tokens (140000 of text input, 64000 in the output).",
             ),
-            (
-                400,
-                "This model's maximum context length is 200000 tokens. However, you requested 210000 tokens (110000 in the messages, 100000 in the completion).",
-            ),
-            (
-                400,
-                "max_output_tokens is too large: 128000. This model supports at most 32768",
-            ),
-            (
-                402,
+        ),
+        (
+            400,
+            said("max_output_tokens is too large: 128000. This model supports at most 32768"),
+        ),
+        (
+            400,
+            json!({"error": {"message": "Provider returned error", "code": 400, "metadata": {"raw": "max_tokens: 64000 > 32000"}}}),
+        ),
+        (
+            402,
+            said(
                 "This request requires more credits, or fewer max_tokens. You requested up to 64000 tokens, but can only afford 20000",
             ),
-            (
-                429,
+        ),
+        (
+            429,
+            said(
                 "Request too large for o3 on tokens per min (TPM): Limit 30000, Requested 100010. The input or output tokens must be reduced in order to run successfully.",
             ),
-        ] {
+        ),
+        (
+            429,
+            said(
+                "Requests to this deployment have exceeded token rate limit of your current tier. Please retry after 26 seconds.",
+            ),
+        ),
+    ];
+    for r in routes() {
+        for (status, body) in &refusals {
             let before = r.asked().len();
-            r.refuses(status, why);
+            r.transport.push(FakeResponse::json(*status, body));
             r.answers();
-            assert_eq!(text_of(&events(&*r.provider, &req(r.model))), "ok", "{why}");
-            assert_eq!(r.asked()[before..], [r.most, 16_384], "{}: {why}", r.name);
+            assert_eq!(
+                text_of(&events(&*r.provider, &req(r.model))),
+                "ok",
+                "{body}"
+            );
+            assert_eq!(r.asked()[before..], [r.most, 16_384], "{}: {body}", r.name);
         }
     }
 }
 
 #[test]
+fn a_limit_refused_inside_the_stream_is_asked_once_more_too() {
+    for r in routes() {
+        let error =
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": OVER}});
+        r.transport
+            .push(FakeResponse::sse(&format!("data: {error}\n\n")));
+        r.answers();
+        assert_eq!(
+            text_of(&events(&*r.provider, &req(r.model))),
+            "ok",
+            "{}",
+            r.name
+        );
+        assert_eq!(r.asked(), [r.most, 16_384], "{}", r.name);
+    }
+}
+
+#[test]
 fn a_limit_the_lane_set_or_a_refusal_over_something_else_is_not_asked_again() {
-    let over = "input length and `max_tokens` exceed context limit: 190000 + 20000 > 200000";
     for r in routes() {
         let mut set = req(r.model);
         set.max_tokens = Some(20_000);
-        r.refuses(400, over);
+        r.refuses(400, OVER);
         assert!(matches!(
             fail(&*r.provider, &set),
-            ModelError::ContextOverflow(_)
-        ));
-        r.refuses(400, "prompt is too long: 210000 tokens > 200000 maximum");
-        assert!(matches!(
-            fail(&*r.provider, &req(r.model)),
             ModelError::ContextOverflow(_)
         ));
         r.refuses(400, "messages: text content blocks must be non-empty");
@@ -234,19 +288,95 @@ fn a_limit_the_lane_set_or_a_refusal_over_something_else_is_not_asked_again() {
             fail(&*r.provider, &req(r.model)),
             ModelError::InvalidRequest(_)
         ));
-        // Still refused at the default limit: the conversation itself is what has to shrink.
-        r.refuses(400, over);
-        r.refuses(400, over);
+        r.refuses(429, "slow down");
         assert!(matches!(
             fail(&*r.provider, &req(r.model)),
-            ModelError::ContextOverflow(_)
+            ModelError::RateLimited { .. }
         ));
+        assert_eq!(r.asked(), [20_000, r.most, r.most], "{}", r.name);
+        // Refused at the default limit as well: the conversation itself is what has to shrink.
+        r.refuses(400, OVER);
+        r.refuses(400, "prompt is too long: 210000 tokens > 200000 maximum");
         assert_eq!(
-            r.asked(),
-            [20_000, r.most, r.most, r.most, 16_384],
+            fail(&*r.provider, &req(r.model)),
+            ModelError::ContextOverflow(
+                "prompt is too long: 210000 tokens > 200000 maximum".into()
+            ),
             "{}",
             r.name
         );
+        assert_eq!(r.asked()[3..], [r.most, 16_384], "{}", r.name);
+    }
+}
+
+#[test]
+fn another_providers_listing_only_helps_a_model_the_table_lacks() {
+    let t = Arc::new(FakeTransport::new());
+    t.route(
+        "/models",
+        FakeResponse::json(
+            200,
+            &json!({"data": [
+                {"id": "grok-listed-low", "capabilities": {"limits": {"max_output_tokens": 2_000}}, "supported_endpoints": ["/chat/completions"]},
+                {"id": "homemade-1", "capabilities": {"limits": {"max_output_tokens": 50_000}}, "supported_endpoints": ["/chat/completions"]}
+            ]}),
+        ),
+    );
+    t.route("/chat/completions", FakeResponse::sse(CHAT));
+    let copilot = CopilotProvider::new(
+        CopilotConfig::new("k"),
+        t.clone(),
+        Arc::new(ManualClock::new(1_000)),
+    );
+    events(&copilot, &req("grok-listed-low"));
+    let limit = || t.last_request().unwrap().body_json().unwrap()["max_tokens"].clone();
+    assert_eq!(limit(), json!(2_000));
+
+    let direct = OpenAiCompatibleProvider::new(
+        OpenAiCompatConfig::generic("compat", "https://compat.test/v1", "k"),
+        t.clone(),
+    );
+    for (model, set, sent) in [
+        ("grok-listed-low", Some(30_000), 30_000),
+        ("grok-listed-low", None, 32_768),
+        ("homemade-1", Some(60_000), 60_000),
+        ("homemade-1", None, 50_000),
+    ] {
+        let mut r = req(model);
+        r.max_tokens = set;
+        events(&direct, &r);
+        assert_eq!(limit(), json!(sent), "{model} {set:?}");
+    }
+}
+
+#[test]
+fn a_claude_step_that_fills_its_window_is_cut_and_not_finished() {
+    let start = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{}}}\n\n\
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"write_file\",\"input\":{}}}\n\n";
+    let half = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\"}}\n\n";
+    let end = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":1}}\n\n\
+data: {\"type\":\"message_stop\"}\n\n";
+    for r in routes().iter().filter(|r| r.answer == MESSAGES) {
+        for (sent, got) in [(half, "{\"path\":"), ("", "")] {
+            r.transport
+                .push(FakeResponse::sse(&format!("{start}{sent}{end}")));
+            let ev = events(&*r.provider, &req(r.model));
+            assert!(
+                ev.contains(&ModelEvent::Block(ContentBlock::tool_use(
+                    "c",
+                    "write_file",
+                    json!(got)
+                ))),
+                "{}: {ev:?}",
+                r.name
+            );
+            assert_eq!(ev.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
+        }
+        r.transport.push(FakeResponse::sse(
+            &MESSAGES.replace("end_turn", "model_context_window_exceeded"),
+        ));
+        let ev = events(&*r.provider, &req(r.model));
+        assert_eq!(ev.last(), Some(&ModelEvent::Stop(StopReason::MaxTokens)));
     }
 }
 

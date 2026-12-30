@@ -7,7 +7,7 @@ use crate::sse::SseEvent;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
     DecodedStream, Decoder, ask_with_room, call_input, join_url, map_stream_error, parse_json,
-    resolved_openai_effort, send_checked, usage_with_cache,
+    resolved_openai_effort, send_heard, usage_with_cache,
 };
 use ouro_core::exec::{
     CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
@@ -114,15 +114,15 @@ pub(crate) fn run(
     }
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
-    let resp = ask_with_room(request, max_output_tokens_limit, |request| {
+    ask_with_room(request, max_output_tokens_limit, |request| {
         let body = build_body_with_limit(request, effort, max_output_tokens_limit)?;
-        send_checked(transport, HttpRequest::post_json(url, h.clone(), &body))
-    })?;
-    Ok(DecodedStream::boxed(
-        resp.body,
-        ResponsesDecoder::default(),
-        cancel.clone(),
-    ))
+        let resp = send_heard(transport, HttpRequest::post_json(url, h.clone(), &body))?;
+        Ok(DecodedStream::boxed(
+            resp.body,
+            ResponsesDecoder::default(),
+            cancel.clone(),
+        ))
+    })
 }
 
 pub fn build_body(req: &ModelRequest, effort: Option<&str>) -> Result<Value, ModelError> {
