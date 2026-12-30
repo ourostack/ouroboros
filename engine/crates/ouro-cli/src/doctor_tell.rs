@@ -2,8 +2,8 @@
 //! first turns red. Reminders after [`peers::SAY_AGAIN`] skip lines needing a person or owned by
 //! open work. A habit that can't run and a keychain replaced at a past restart are said once. A
 //! sign-in that ends soon is said once for each date, to one of the agent's copies
-//! ([`copies::end_left_to_another`]), so its person is asked once. When a line clears the agent
-//! hears it.
+//! ([`copies::end_left_to_another`]), so its person is asked once. A message that waits for a turn
+//! at work is said again when that turn stops. When a line clears the agent hears it.
 //!
 //! Each agent's daemon runs this for its own doctor ([`peers::watch_own`]). With `--all`, run on a
 //! schedule, it tells the agent about the whole fleet. Both keep what was told in one file, the
@@ -22,7 +22,7 @@ use crate::{ControlClient, Reached};
 use ouro_daemon::heart::copies;
 use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -167,9 +167,11 @@ pub(crate) fn news<'a>(
 }
 
 /// Each red line in `results` that was never told, or was so long `at` ago that it is said again.
+/// One of those that `eased` when last read is said as soon as it needs mending.
 fn to_say<'a>(
     results: &'a Read,
     at: &BTreeMap<String, u64>,
+    eased: &BTreeSet<String>,
     now: u64,
 ) -> Vec<(String, &'a Member, &'a Line)> {
     let (mut red, _) = news(results, &BTreeMap::new());
@@ -177,8 +179,8 @@ fn to_say<'a>(
         // Checking the affected sign-ins can't change what happened at boot.
         let once =
             l.area == HABITS || l.ends_ms.is_some() || l.problem.as_deref().is_some_and(at_login);
-        at.get(k)
-            .is_none_or(|&at| !once && actionable(l) && peers::say_again(at, now))
+        (eased.contains(k) && !peers::mends_itself(&l.says))
+            || (at.get(k)).is_none_or(|&at| !once && actionable(l) && peers::say_again(at, now))
     });
     red
 }
@@ -186,8 +188,49 @@ fn to_say<'a>(
 /// Members with the lines read from each.
 type Read = Vec<(Member, Vec<Line>)>;
 
-/// The message the agent gets: each newly red line with its fix, what cleared, then what doctor
-/// `repaired`, since a repair can change the agent's own files.
+/// What the agent hears of the line told as `key` once it is no longer red: when the agent was
+/// first and last told of it, in `since` and `at`. Its words then are marked as such, since their
+/// ages and counts were only true at that moment. `results` says whether its area is green now.
+/// While it isn't, another problem may only hide this one, so the notice doesn't call it over. Nor
+/// does it call an area green that doctor calls unproven, or of which something in `held` was told
+/// and has not cleared.
+fn cleared_line(
+    key: &str,
+    told: &str,
+    since: u64,
+    at: u64,
+    results: &Read,
+    held: &[&String],
+) -> String {
+    let name = key.split_once(": ").map_or(key, |(name, _)| name);
+    let any = |is: fn(&Line) -> bool| {
+        results.iter().any(|(m, lines)| {
+            let here = |l: &Line| is(l) && format!("{} {}", m.agent, l.area) == name;
+            lines.iter().any(here)
+        })
+    };
+    let now = if any(|l| !l.ok) {
+        "still red, but no longer for this"
+    } else if any(Line::unproven) || held.iter().any(|k| k.starts_with(&format!("{name}: "))) {
+        "no longer red for this, but not proven green"
+    } else {
+        "green now"
+    };
+    let said = told.strip_prefix(&format!("{name}: ")).unwrap_or(told);
+    let time = ouro_arc::format_iso8601_utc;
+    let when = if since == at {
+        "then".into()
+    } else {
+        format!("at {}", time(at))
+    };
+    format!(
+        "{name}: {now}. You were first told at {}. It said {when}: {said}",
+        time(since)
+    )
+}
+
+/// The message the agent gets: each newly red line with its fix, what `cleared` (each a
+/// [`cleared_line`]), then what doctor `repaired`, since a repair can change the agent's own files.
 pub(crate) fn message(
     fresh: &[(String, &Member, &Line)],
     cleared: &[String],
@@ -237,11 +280,8 @@ pub(crate) fn message(
         }
     }
     if !cleared.is_empty() {
-        out.push("Doctor: cleared, now green:".into());
-        for k in cleared {
-            let was = told.get(k).map_or(k.as_str(), String::as_str);
-            out.push(format!("- {was}"));
-        }
+        out.push("Doctor: no longer listed as red:".into());
+        out.extend(cleared.iter().map(|c| format!("- {c}")));
     }
     if !repaired.is_empty() {
         out.push("Doctor repaired this by itself:".into());
@@ -275,7 +315,9 @@ pub(crate) fn tell(
         None => told_before(home),
     };
     let last_run = modified(&from);
-    let kept = kept(&from);
+    let kept: BTreeMap<String, Value> = (kept(&from).into_iter())
+        .map(|(k, v)| (peers::renamed(&k), v))
+        .collect();
     let now = now_ms();
     // Only a run that probes clears what one told. Older versions kept only what it said, so that
     // may be one of those.
@@ -286,9 +328,19 @@ pub(crate) fn tell(
     // Older versions kept only what it said.
     let told_ms = |v: &Value| v["at_ms"].as_u64().or(last_run.map(ms)).unwrap_or(now);
     let mut at: BTreeMap<String, u64> = kept.iter().map(|(k, v)| (k.clone(), told_ms(v))).collect();
+    // When each was first told. Kept only once a reminder has made `at_ms` later than that.
+    let mut since: BTreeMap<String, u64> = kept
+        .iter()
+        .map(|(k, v)| (k.clone(), v["since_ms"].as_u64().unwrap_or(at[k])))
+        .collect();
     let mut told: BTreeMap<String, String> = kept
         .iter()
         .filter_map(|(k, v)| Some((k.clone(), v["says"].as_str().or(v.as_str())?.to_string())))
+        .collect();
+    // Those whose line needed no mending when last read.
+    let mut eased: BTreeSet<String> = (kept.iter())
+        .filter(|(_, v)| v["eased"] == true)
+        .map(|(k, _)| k.clone())
         .collect();
     // Only the first look repairs. An agent elsewhere hears of its own.
     let repaired: Vec<String> = results
@@ -301,6 +353,7 @@ pub(crate) fn tell(
     for (k, _, l) in news(results, &told).0 {
         if l.problem.as_deref() == Some(PEER_DARK) && k.starts_with(&format!("{target} ")) {
             at.insert(k.clone(), now);
+            since.insert(k.clone(), now);
             probed.insert(k.clone(), run.probe);
             told.insert(k, format!("{target} peers: {}", l.says));
         }
@@ -338,6 +391,7 @@ pub(crate) fn tell(
         };
         let Some(quiet) = left else {
             at.remove(&k);
+            since.remove(&k);
             probed.remove(&k);
             told.remove(&k);
             ends.remove(&k);
@@ -345,12 +399,13 @@ pub(crate) fn tell(
         };
         if !held {
             at.insert(k.clone(), now);
+            since.insert(k.clone(), now);
         }
         probed.insert(k.clone(), run.probe);
         told.insert(k.clone(), format!("{} {}: {}", m.agent, l.area, l.says));
         ends.insert(k, (date, Some(quiet.into())));
     }
-    let was_red: Vec<(Member, String)> = to_say(results, &at, now)
+    let was_red: Vec<(Member, String)> = to_say(results, &at, &eased, now)
         .into_iter()
         .map(|(_, m, l)| (m.clone(), l.area.clone()))
         .collect();
@@ -377,7 +432,7 @@ pub(crate) fn tell(
         }
     }
     let results = &*results;
-    let mut fresh = to_say(results, &at, now);
+    let mut fresh = to_say(results, &at, &eased, now);
     let mut cleared = news(results, &told).1;
     // Another run may have told of a failure since this one read that line as green.
     cleared.retain(|k| (run.probe || !probed[k]) && at[k] <= run.read_ms);
@@ -392,6 +447,11 @@ pub(crate) fn tell(
         let mut seen = was_red.iter().filter(|(was, _)| was == *m);
         seen.any(|(_, area)| *area == l.area || no_report(m, area))
     });
+    for (k, _, l) in news(results, &BTreeMap::new()).0 {
+        if peers::mends_itself(&l.says) {
+            eased.insert(k);
+        }
+    }
     let restarted = run
         .booted_ms
         .filter(|&at| last_run.is_some_and(|last| at > ms(last)));
@@ -405,8 +465,10 @@ pub(crate) fn tell(
         .collect();
     let record = |told: &BTreeMap<String, String>,
                   at: &BTreeMap<String, u64>,
+                  since: &BTreeMap<String, u64>,
                   probed: &BTreeMap<String, bool>,
-                  ends: &BTreeMap<String, (u64, Option<String>)>| {
+                  ends: &BTreeMap<String, (u64, Option<String>)>,
+                  eased: &BTreeSet<String>| {
         let kept: BTreeMap<&String, Value> = told
             .iter()
             .map(|(k, says)| {
@@ -414,6 +476,12 @@ pub(crate) fn tell(
                 if let Some((date, quiet)) = ends.get(k) {
                     kept["ends_ms"] = json!(date);
                     kept["quiet"] = json!(quiet);
+                }
+                if eased.contains(k) {
+                    kept["eased"] = json!(true);
+                }
+                if since.get(k) != at.get(k) {
+                    kept["since_ms"] = json!(since.get(k));
                 }
                 (k, kept)
             })
@@ -439,7 +507,7 @@ pub(crate) fn tell(
     }
     if fresh.is_empty() && cleared.is_empty() && starting.is_empty() && repaired.is_empty() {
         heard();
-        let recorded = record(&told, &at, &probed, &ends);
+        let recorded = record(&told, &at, &since, &probed, &ends, &eased);
         return json!({"agent": target, "sent": false, "new_red": 0, "cleared": 0,
             "recorded": recorded});
     }
@@ -449,7 +517,12 @@ pub(crate) fn tell(
         [(m, _)] => format!("`ouro-v2 doctor --agent {}`", m.agent),
         _ => "`ouro-v2 doctor --all`".into(),
     };
-    let text = message(&fresh, &cleared, &repaired, &told, restart, &whole);
+    let held: Vec<&String> = told.keys().filter(|k| !cleared.contains(k)).collect();
+    let gone: Vec<String> = cleared
+        .iter()
+        .map(|k| cleared_line(k, &told[k], since[k], at[k], results, &held))
+        .collect();
+    let text = message(&fresh, &gone, &repaired, &told, restart, &whole);
     let before = std::fs::read(&path).ok();
     let mut next = told;
     for k in &cleared {
@@ -459,6 +532,10 @@ pub(crate) fn tell(
     let now = now_ms();
     for (k, m, l) in &fresh {
         at.insert(k.clone(), now);
+        since.entry(k.clone()).or_insert(now);
+        if !peers::mends_itself(&l.says) {
+            eased.remove(k);
+        }
         probed.insert(k.clone(), run.probe);
         next.insert(k.clone(), format!("{} {}: {}", m.agent, l.area, l.says));
         if let Some(date) = l.ends_ms {
@@ -467,7 +544,7 @@ pub(crate) fn tell(
     }
     // Written before the agent's turn, which can take minutes, so a run that starts meanwhile
     // doesn't say it too.
-    let recorded = record(&next, &at, &probed, &ends);
+    let recorded = record(&next, &at, &since, &probed, &ends, &eased);
     if let Err(error) = send(&text) {
         // As it was, and as old: when it was written says when the agent last heard.
         let _ = match (before, recorded_at) {
@@ -607,16 +684,63 @@ mod tests {
         let (fresh, cleared) = news(&hours, &told);
         assert!(fresh.is_empty() && cleared.is_empty());
 
-        // Green again: it cleared, and says what it was.
+        // Green again: it cleared.
         let green = run("connected", false);
         let (fresh, cleared) = news(&green, &told);
         assert!(fresh.is_empty());
+        assert_eq!(cleared, [told.keys().next().unwrap().clone()]);
+    }
+
+    #[test]
+    fn a_cleared_line_says_when_it_was_red_and_marks_its_old_words() {
+        let runs = runs();
+        let says = "1 turn(s) failed in the last 24 h; the latest 5 min ago";
+        let mut failed = line("work", false, says);
+        failed.problem = Some("turn_failed imessage:1".into());
+        let lanes = line("lanes", true, "ok");
+        let red = vec![(member("slugger"), vec![lanes.clone(), failed])];
+        let green = vec![(member("slugger"), vec![lanes])];
+        let path = said(runs.home.path());
+        // Makes what was told `ms` older, and answers when that was.
+        let age = |ms: u64| {
+            let mut kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let told = kept.as_object_mut().unwrap().values_mut().next().unwrap();
+            for key in ["at_ms", "since_ms"] {
+                if let Some(at) = told[key].as_u64() {
+                    told[key] = json!(at - ms);
+                }
+            }
+            let at = told["at_ms"].as_u64().unwrap();
+            std::fs::write(&path, kept.to_string()).unwrap();
+            ouro_arc::format_iso8601_utc(at)
+        };
+        let hour = 3_600_000;
+
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
+        let since = age(3 * hour);
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
         assert_eq!(
-            message(&fresh, &cleared, &[], &told, None, "`ouro-v2 doctor --all`"),
-            "Doctor: cleared, now green:\n\
-             - slugger imessage: latest message 12 min ago, no reply\n\
-             The whole picture: `ouro-v2 doctor --all`."
+            runs.sent.borrow()[1],
+            format!(
+                "Doctor: no longer listed as red:\n\
+                 - slugger work: green now. You were first told at {since}. It said then: {says}\n\
+                 The whole picture: `ouro-v2 doctor --agent slugger`."
+            )
         );
+
+        // A reminder is newer than the start, and its words are from the reminder.
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
+        let since = age(7 * hour);
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
+        let kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let at = kept.as_object().unwrap().values().next().unwrap()["at_ms"].clone();
+        let at = ouro_arc::format_iso8601_utc(at.as_u64().unwrap());
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        let sent = runs.sent.borrow();
+        let line = format!(
+            "- slugger work: green now. You were first told at {since}. It said at {at}: {says}\n"
+        );
+        assert!(sent[4].contains(&line), "{}", sent[4]);
     }
 
     #[test]
@@ -747,6 +871,170 @@ mod tests {
         assert!(fresh.is_empty());
         assert_eq!(cleared.len(), 1);
         assert!(told[&cleared[0]].contains(gpt));
+    }
+
+    #[test]
+    fn a_message_still_unanswered_has_not_cleared_when_its_turn_gets_on() {
+        let found = |ok: bool, says: &str| {
+            let code = (!ok).then_some("sense_message_unanswered");
+            let data = json!({"senses": [{"sense": "teams", "ok": ok, "code": code,
+                "says": says}]});
+            let mut lines = crate::doctor_report::lines(&data);
+            lines.push(line("lanes", true, "ok"));
+            vec![(member("slugger"), lines)]
+        };
+        let unread = found(
+            false,
+            "no reply; the turn running in its chat hasn't read it",
+        );
+        let told: BTreeMap<String, String> = (news(&unread, &BTreeMap::new()).0.iter())
+            .map(|(k, _, l)| (k.clone(), l.says.clone()))
+            .filter(|(k, _)| k.contains(" teams: "))
+            .collect();
+        assert_eq!(told.len(), 1);
+        let stopped = found(false, "no reply; its turn has made no progress for 16 min");
+        let (fresh, cleared) = news(&stopped, &told);
+        assert!(fresh.iter().all(|(_, _, l)| l.area != "teams"));
+        assert!(cleared.is_empty(), "{cleared:?}");
+        assert_eq!(news(&found(true, "connected"), &told).1.len(), 1);
+    }
+
+    #[test]
+    fn a_message_that_mended_itself_is_told_again_once_its_turn_stops() {
+        let runs = runs();
+        let found = |turn: &str| {
+            let mut teams = line("teams", false, "");
+            teams.says = format!("the latest message came in 12 min ago and has no reply; {turn}");
+            teams.problem = Some("sense_message_unanswered".into());
+            vec![(member("slugger"), vec![line("lanes", true, "ok"), teams])]
+        };
+        let told = |turn: &str| {
+            let read = found(turn);
+            let did = runs.run(None, &read, &read);
+            (did["new_red"].clone(), did["cleared"].clone())
+        };
+        let (none, one) = ((json!(0), json!(0)), (json!(1), json!(0)));
+        let unread = "the turn running in its chat hasn't read it";
+        // An earlier version told of it under its words. It is still the same one.
+        let path = said(runs.home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before =
+            "the latest message came in 11 min ago and has no reply; its turn is still running";
+        let key = format!("slugger teams: {}", peers::steady(before));
+        let kept = json!({key: {"says": format!("slugger teams: {before}"),
+            "at_ms": now_ms(), "probe": false}});
+        std::fs::write(&path, kept.to_string()).unwrap();
+        assert_eq!(told(unread), none);
+        assert_eq!(told(unread), none);
+        assert_eq!(told("its turn failed and was given up on"), one);
+        assert_eq!(told("no turn started for it"), none);
+        assert_eq!(told(unread), none);
+        assert_eq!(told("no turn started for it"), one);
+    }
+
+    /// The login keychain's result can't be read, or isn't there at all, while it is still held as
+    /// told.
+    #[test]
+    fn a_problem_that_ends_in_an_area_not_proven_green_is_not_called_green() {
+        for unread in [true, false] {
+            let runs = runs();
+            let mut replaced = line("custody", false, "replaced at the last restart");
+            replaced.problem = Some(format!("{LOGIN_AT_BOOT} 1"));
+            let other = line("custody", false, "another finding");
+            let read = |custody: Vec<Line>| {
+                let mut lines = vec![line("lanes", true, "ok")];
+                lines.extend(custody);
+                vec![(member("slugger"), lines)]
+            };
+            let both = read(vec![replaced, other]);
+            assert_eq!(runs.run(None, &both, &both)["new_red"], 2);
+            let mut unknown = line("custody", true, "the last restart's result can't be read");
+            unknown.problem = Some(LOGIN_AT_BOOT.into());
+            unknown.unread = true;
+            let left = read(if unread { vec![unknown] } else { vec![] });
+            assert_eq!(runs.run(None, &left, &left)["cleared"], 1);
+            let sent = runs.sent.borrow();
+            let says = "- slugger custody: no longer red for this, but not proven green. You were ";
+            assert!(sent[1].contains(says), "{}", sent[1]);
+            assert!(sent[1].contains(": another finding"), "{}", sent[1]);
+        }
+    }
+
+    #[test]
+    fn a_problem_that_ends_in_an_area_still_red_is_not_called_green() {
+        let runs = runs();
+        let failed = |at: &str| {
+            let mut l = line("work", false, &format!("turn {at} failed"));
+            l.problem = Some(format!("turn_failed {at}"));
+            l
+        };
+        let read = |work: Vec<Line>| {
+            let mut lines = vec![line("lanes", true, "ok")];
+            lines.extend(work);
+            vec![(member("slugger"), lines)]
+        };
+        let both = read(vec![failed("a"), failed("b")]);
+        runs.run(None, &both, &both);
+        let one = read(vec![failed("b")]);
+        assert_eq!(runs.run(None, &one, &one)["cleared"], 1);
+        let green = read(vec![]);
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        let sent = runs.sent.borrow();
+        assert!(
+            sent[1].contains(
+                "- slugger work: still red, but no longer for this. You were first told at "
+            ),
+            "{}",
+            sent[1]
+        );
+        assert!(sent[1].contains(": turn a failed"), "{}", sent[1]);
+        assert!(
+            sent[2].contains("- slugger work: green now. "),
+            "{}",
+            sent[2]
+        );
+    }
+
+    #[test]
+    fn a_problem_another_one_hides_is_not_called_over() {
+        let read = |data: Value| {
+            let mut lines = crate::doctor_report::lines(&data);
+            lines.retain(|l| l.area == "teams" || l.area == "work");
+            lines.push(line("lanes", true, "ok"));
+            vec![(member("slugger"), lines)]
+        };
+        let sense = |code: &str, says: &str| {
+            read(json!({"senses": [{"sense": "teams", "ok": false, "code": code, "says": says}]}))
+        };
+        let failed = |at: u64, says: &str| {
+            read(
+                json!({"self_healing": {"failed_turns": {"latest_started_ms": at}},
+                "diagnostics": [{"severity": "warning", "code": "turn_failed_recently",
+                    "message": says, "repair": "fix it", "actor": "agent-runnable"}]}),
+            )
+        };
+        let waits =
+            "the latest message came in 12 min ago and has no reply; no turn started for it";
+        for (before, after) in [
+            (
+                sense("sense_message_unanswered", waits),
+                sense("sense_disconnected", "not connected"),
+            ),
+            (failed(7, "1 turn(s) failed"), failed(9, "2 turn(s) failed")),
+        ] {
+            let runs = runs();
+            assert_eq!(runs.run(None, &before, &before)["new_red"], 1);
+            let did = runs.run(None, &after, &after);
+            assert_eq!((&did["new_red"], &did["cleared"]), (&json!(1), &json!(1)));
+            let sent = runs.sent.borrow();
+            assert!(
+                sent[1].contains("teams: still red, but no longer for this. ")
+                    || sent[1].contains("work: still red, but no longer for this. "),
+                "{}",
+                sent[1]
+            );
+            assert!(!sent[1].contains("green now"), "{}", sent[1]);
+        }
     }
 
     #[test]
@@ -1096,10 +1384,11 @@ mod tests {
         let mut replacement = line("custody", false, "replaced at this boot");
         replacement.problem = Some(format!("{LOGIN_AT_BOOT} 1"));
         let red = vec![(member("one"), vec![replacement])];
-        let first = to_say(&red, &BTreeMap::new(), 0);
+        let first = to_say(&red, &BTreeMap::new(), &BTreeSet::new(), 0);
         assert_eq!(first.len(), 1);
         let told = BTreeMap::from([(first[0].0.clone(), 0)]);
-        assert!(to_say(&red, &told, peers::SAY_AGAIN.as_millis() as u64).is_empty());
+        let due = peers::SAY_AGAIN.as_millis() as u64;
+        assert!(to_say(&red, &told, &BTreeSet::new(), due).is_empty());
     }
 
     #[test]
@@ -1240,8 +1529,11 @@ mod tests {
                 ),
             ];
             for _ in 0..2 {
-                assert!(to_say(&red, &at, due - 1).is_empty());
-                for notices in [to_say(&red, &BTreeMap::new(), 0), to_say(&red, &at, due)] {
+                assert!(to_say(&red, &at, &BTreeSet::new(), due - 1).is_empty());
+                for notices in [
+                    to_say(&red, &BTreeMap::new(), &BTreeSet::new(), 0),
+                    to_say(&red, &at, &BTreeSet::new(), due),
+                ] {
                     assert_eq!(notices.len(), 1);
                     assert_eq!(notices[0].1.ssh.as_deref(), Some("box"));
                 }
@@ -1260,11 +1552,11 @@ mod tests {
                 "the habit `standup` isn't running as written",
             )],
         )];
-        let said = to_say(&red, &BTreeMap::new(), 0);
+        let said = to_say(&red, &BTreeMap::new(), &BTreeSet::new(), 0);
         assert_eq!(said.len(), 1);
         let at = BTreeMap::from([(said[0].0.clone(), 0)]);
         let later = 10 * peers::SAY_AGAIN.as_millis() as u64;
-        assert!(to_say(&red, &at, later).is_empty());
+        assert!(to_say(&red, &at, &BTreeSet::new(), later).is_empty());
     }
 
     #[test]
@@ -1507,7 +1799,7 @@ mod tests {
         };
         quiet(&refused);
         quiet(&failed);
-        // Red for another reason, it is told, and "cleared, now green" isn't said of the first.
+        // Red for another reason, it is told, and "cleared" isn't said of the first.
         let mut unreadable = mail_mx(Some(false), "couldn't check: Not Found (HTTP 404)");
         unreadable[0].1[1].unread = true;
         let did = runs.run(None, &unreadable, &unreadable);

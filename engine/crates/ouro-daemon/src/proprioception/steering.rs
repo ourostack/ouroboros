@@ -142,6 +142,8 @@ impl Steering {
             attempt: turn.attempt,
             started_ms: turn.started_ms,
             still_ms: turn.token.still().as_millis() as u64,
+            since_progress_ms: turn.token.since_beat().as_millis() as u64,
+            waits: turn.token.waits(),
             queued_count: 0,
             steerable: !turn.token.is_cancelled(),
         }));

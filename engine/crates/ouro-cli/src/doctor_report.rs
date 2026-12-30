@@ -11,10 +11,11 @@ use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::heart::launchd;
+use ouro_daemon::nerves::{imessage_health, sense_checks::codes};
 use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
 use ouro_daemon::providers::{LaneProbe, Silence, lane_probe_diagnostics};
 use ouro_daemon::senses::peers::SIGN_IN_ENDS;
-use ouro_daemon::{Daemon, HABIT_CANNOT_RUN, nerves::imessage_health};
+use ouro_daemon::{Daemon, HABIT_CANNOT_RUN};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -2428,6 +2429,11 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 says: text(&s["says"]),
                 fix: s["fix"].as_str().map(str::to_string),
                 actor: s["actor"].as_str().map(str::to_string),
+                // Its words change as its turn gets on, while the same person still waits.
+                problem: s["code"]
+                    .as_str()
+                    .filter(|&code| code == codes::SENSE_MESSAGE_UNANSWERED)
+                    .map(str::to_string),
                 unread: s["unread"] == true,
                 ..Line::default()
             }
