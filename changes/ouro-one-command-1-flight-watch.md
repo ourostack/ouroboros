@@ -1,0 +1,1 @@
+- A flight watch (`ouro flight --watch`) whose reader has gone, as when the program reading it closes, now ends quietly. Before, it ended with an error. Run again, the same watch also tells what the first one couldn't.
