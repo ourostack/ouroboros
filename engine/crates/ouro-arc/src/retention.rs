@@ -1181,7 +1181,7 @@ fn compact(
                 &replacement,
                 edit.generation
             )
-            .map_err(invalid)?,
+            .map_err(|error| invalid(error.to_string()))?,
             HistoryCasOutcome::Committed(..)
         ) {
             return Err(invalid("history generation changed"));

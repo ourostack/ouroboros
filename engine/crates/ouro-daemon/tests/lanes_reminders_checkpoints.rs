@@ -1024,6 +1024,108 @@ fn a_reminder_whose_turn_rests_is_over_and_says_why() {
 }
 
 #[test]
+fn a_reminder_does_not_run_again_when_its_saved_rest_cannot_be_saved_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "rest-save-agent", json!({}));
+    let t0 = ms("2026-12-10T17:00:00Z");
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    daemon.capture_test_telemetry();
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&reminder("rem-rest-save", t0))
+        .unwrap();
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_final_rest_save BEFORE UPDATE ON runtime_blobs
+         WHEN NEW.key = 'session_history:scheduled:rem-rest-save'
+          AND NEW.body = OLD.body AND NEW.body LIKE '%\"tool_result\"%'
+         BEGIN SELECT RAISE(FAIL, 'final history save failed'); END;",
+    )
+    .unwrap();
+    let model = ScriptedModel::new(|_, _| {
+        Ok(call(
+            "call-rest",
+            "rest",
+            json!({"reason": "already known"}),
+        ))
+    });
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+
+    let ran = scheduler.tick();
+    assert!(ran.errors.is_empty(), "{:?}", ran.errors);
+    assert!(
+        events(&daemon, "daemon", "history_final_save_failed")
+            .iter()
+            .any(|e| e.attrs["error"]
+                .as_str()
+                .unwrap()
+                .contains("final history save failed"))
+    );
+    let receipt = store
+        .latest_habit_receipt("rem-rest-save")
+        .unwrap()
+        .unwrap();
+    assert_ne!(receipt.outcome, "failed");
+    let task = store
+        .get_scheduled_task("rem-rest-save")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert!(matches!(task.status.as_str(), "completed" | "rested"));
+    assert_eq!(task.next_run_ms, None);
+    clock.advance(24 * 3_600_000);
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    assert_eq!(model.count(), 1);
+}
+
+#[test]
+fn a_scheduled_answer_is_not_run_again_when_its_final_save_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "answer-save-agent", json!({}));
+    let t0 = ms("2026-12-10T17:00:00Z");
+    let clock = Arc::new(ManualClock::new(t0));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    let mut task = reminder("answer-save", t0);
+    task.target_sense = None;
+    task.target_conversation_id = None;
+    store.create_scheduled_task(&task).unwrap();
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_final_answer_save BEFORE UPDATE ON runtime_blobs
+         WHEN NEW.key = 'session_history:scheduled:answer-save'
+          AND NEW.body = OLD.body AND NEW.body LIKE '%The work is finished.%'
+         BEGIN SELECT RAISE(FAIL, 'final answer save failed'); END;",
+    )
+    .unwrap();
+    let model = ScriptedModel::replying("The work is finished.");
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+
+    scheduler.tick();
+    let receipt = store.latest_habit_receipt("answer-save").unwrap().unwrap();
+    assert_eq!(receipt.outcome, "completed");
+    let task = store
+        .get_scheduled_task("answer-save")
+        .unwrap()
+        .unwrap()
+        .body;
+    assert_eq!(task.status, "completed");
+    assert_eq!(task.next_run_ms, None);
+    clock.advance(24 * 3_600_000);
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    assert_eq!(model.count(), 1);
+}
+
+#[test]
 fn a_reminder_that_meets_a_model_outage_runs_again_and_is_sent() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "outage-agent", json!({}));
