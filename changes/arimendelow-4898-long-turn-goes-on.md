@@ -1,0 +1,1 @@
+- A retried or approved turn that has grown too long for the model can usually go on again. The model is sent its question and its latest steps, without the oldest ones. The chat keeps all of them, and if the model then refuses, they stay hidden.

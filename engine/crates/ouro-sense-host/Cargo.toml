@@ -20,6 +20,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 ouro-mind.workspace = true
+rusqlite.workspace = true
 
 [lints]
 workspace = true

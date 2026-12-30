@@ -373,6 +373,8 @@ pub struct FnRunner {
     pub wrote: std::sync::atomic::AtomicBool,
     /// The one turn that did, when it matters which.
     pub wrote_as: Mutex<Option<String>>,
+    /// The calls its side turns made, when they are known.
+    pub did: Mutex<Option<Vec<String>>>,
 }
 
 impl FnRunner {
@@ -388,6 +390,7 @@ impl FnRunner {
             arrived_read: Mutex::default(),
             wrote: false.into(),
             wrote_as: Mutex::default(),
+            did: Mutex::default(),
         })
     }
 }
@@ -414,6 +417,9 @@ impl TurnRunner for FnRunner {
         self.arrived.lock().unwrap().push(told);
         let read = read.map(<[String]>::to_vec);
         self.arrived_read.lock().unwrap().push(read);
+    }
+    fn did_beside(&self, _: &str, _: &str) -> Option<Vec<String>> {
+        self.did.lock().unwrap().clone()
     }
     fn left_out(
         &self,

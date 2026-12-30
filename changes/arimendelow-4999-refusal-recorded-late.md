@@ -1,0 +1,2 @@
+- When a model refuses after a step someone approved and the agent can't save that at once, it now keeps trying while it runs, also after a chat was away for a while, and then says so once. Until then, what the model refused stays out of the chat's later turns.
+- A message waiting to be tried again is no longer left until the chat reconnects when saving that retry fails once.
