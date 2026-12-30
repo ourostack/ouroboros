@@ -267,7 +267,7 @@ fn step(
                         monitor.resume_job = false;
                         monitor.start_again = false;
                     }
-                    if wake.last && job.as_ref().is_some_and(|j| j.status == JobStatus::Running) {
+                    if wake.last {
                         let _ = jobs.kill(&monitor.job_id);
                     }
                     wake.tail = job.map_or_else(String::new, |j| {
@@ -653,19 +653,45 @@ fn follow_job(
                 monitor.resume_job = resume;
                 return caught_up;
             }
-            let started = if !expired && (resume || monitor.relaunches < MAX_RELAUNCHES) {
-                relaunch(daemon, monitor, task, next.map(|(id, _)| id))
-            } else {
-                Err(NotStarted::ForGood)
+            let again = !expired && (resume || monitor.relaunches < MAX_RELAUNCHES);
+            // Its first process ended, but the rest of the old copy may still run.
+            let left = match job.as_ref().filter(|_| again) {
+                Some(job) => jobs.end_left_behind(job),
+                None => Ok(false),
             };
-            if matches!(started, Err(NotStarted::Now(_))) {
+            if let (Ok(true), Some(job)) = (&left, &job) {
+                daemon.telemetry_sink().emit(
+                    TelemetryEvent::new("scheduler", "monitor_old_copy_ended", Level::Warn, now_ms)
+                        .attr("task_id", task.id.as_str())
+                        .attr("job_id", job.job_id.as_str()),
+                );
+                if monitor.wake_on == WakeOn::Line {
+                    // What it printed up to its end is told as its own, before the new job's.
+                    let from = monitor.offset;
+                    let log = job.log_path.as_ref();
+                    let caught_up = read_lines(daemon, monitor, log, false, now_ms, None);
+                    if monitor.offset != from {
+                        monitor.resume_job = resume;
+                        monitor.start_again = start_again;
+                        return caught_up;
+                    }
+                }
+            }
+            let started = match left {
+                Ok(_) if again => relaunch(daemon, monitor, task, next.map(|(id, _)| id)),
+                Ok(_) => Err(NotStarted::ForGood),
+                Err(e) => Err(NotStarted::Beside(e.to_string())),
+            };
+            if matches!(started, Err(NotStarted::Now(_) | NotStarted::Beside(_))) {
                 monitor.failed_starts += 1;
             }
             match started {
                 Ok(job_id) => {
                     follow_next(daemon, monitor, task, job.as_ref(), job_id, resume, now_ms)
                 }
-                Err(NotStarted::Now(why)) if monitor.failed_starts < MAX_FAILED_STARTS => {
+                Err(NotStarted::Now(why) | NotStarted::Beside(why))
+                    if monitor.failed_starts < MAX_FAILED_STARTS =>
+                {
                     monitor.resume_job = resume;
                     monitor.next_start_ms = Some(now_ms + START_AGAIN_MS);
                     daemon.telemetry_sink().emit(
@@ -680,6 +706,7 @@ fn follow_job(
                         .attr("error", why),
                     );
                 }
+                Err(NotStarted::Beside(_)) => monitor.ended = end("left_running", None),
                 Err(_) if resume => monitor.ended = end("resume_failed", None),
                 Err(_) if killed => monitor.ended = end("exited", Some(128 + 9)),
                 Err(_) => monitor.ended = end("crashed", None),
@@ -730,6 +757,8 @@ enum NotStarted {
     ForGood,
     /// It couldn't be started this time.
     Now(String),
+    /// What may be the old copy still runs, and a second one mustn't run beside it.
+    Beside(String),
 }
 
 /// Starts the monitor's command again as a background job through the `shell` tool, with the
@@ -1364,6 +1393,7 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         }
         "expired" => "it expired, so it was stopped before its condition held".to_string(),
         "resume_failed" => "its command couldn't be started again unattended; check the command and permissions before setting a new watch".into(),
+        "left_running" => "its shell was ended from outside, and something that may be the old copy still runs and couldn't be stopped, so no second copy was started. Find it with `ps`, and stop it if it is this command".into(),
         // `crashed`: a job stopped by hand never wakes.
         _ if monitor.failed_starts > 0 => format!(
             "its process vanished, and starting it again failed {} times in a row, a minute apart; \

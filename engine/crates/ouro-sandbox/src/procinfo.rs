@@ -432,24 +432,147 @@ fn send(to: i32, signal: i32) -> std::io::Result<()> {
 /// Whether any process of the group still runs, whoever owns it.
 #[cfg(target_os = "macos")]
 fn group_runs(group: i32) -> bool {
+    running_in(group).map_or(true, |pids| !pids.is_empty())
+}
+
+/// The processes that still run in the group process `group` led, whoever owns them. While there is
+/// one, no new process gets that id. An error means the look itself failed.
+#[cfg(unix)]
+pub fn group_members(group: u32) -> std::io::Result<Vec<u32>> {
+    let Ok(group @ 2..) = i32::try_from(group) else {
+        return Ok(Vec::new());
+    };
+    // SAFETY: `kill` takes plain integers, and signal 0 only asks whether the group is there.
+    #[allow(unsafe_code)]
+    let asked = unsafe { libc::kill(-group, 0) };
+    if asked != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return Ok(Vec::new());
+    }
+    running_in(group)
+}
+
+/// Windows has no process groups, and nothing there names the children of a process that is gone.
+#[cfg(windows)]
+pub fn group_members(_: u32) -> std::io::Result<Vec<u32>> {
+    Ok(Vec::new())
+}
+
+#[cfg(target_os = "macos")]
+fn running_in(group: i32) -> std::io::Result<Vec<u32>> {
     /// `PROC_PIDT_SHORTBSDINFO` (<sys/proc_info.h>): answers for any user's process, and for none
     /// that has ended.
     const SHORT_INFO: libc::c_int = 13;
     let mut pids = [0 as libc::pid_t; 1024];
     let mut info = [0u8; 64];
-    // SAFETY: each call writes at most the size it is given of the live buffer it points to.
+    // SAFETY: each call writes at most the size it is given of the live buffer it points to, and
+    // `__error` is this thread's own `errno`: a failed listing answers 0 and says so only there.
     #[allow(unsafe_code)]
     unsafe {
         let size = std::mem::size_of_val(&pids) as libc::c_int;
+        *libc::__error() = 0;
         let found = libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size);
-        let Ok(found) = usize::try_from(found) else {
-            return true;
-        };
-        pids.iter().take(found).any(|pid| {
+        if found <= 0 {
+            let e = std::io::Error::last_os_error();
+            return match e.raw_os_error() {
+                Some(0) => Ok(Vec::new()),
+                _ => Err(e),
+            };
+        }
+        let runs = |pid: &libc::pid_t| {
             let buffer = info.as_mut_ptr().cast();
             libc::proc_pidinfo(*pid, SHORT_INFO, 0, buffer, info.len() as libc::c_int) > 0
-        })
+        };
+        let found = pids.into_iter().take(found.unsigned_abs() as usize);
+        Ok(found.filter(runs).map(i32::unsigned_abs).collect())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn running_in(group: i32) -> std::io::Result<Vec<u32>> {
+    let mut running = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        // One that ends meanwhile, or that this user may not see, isn't counted.
+        let Ok(stat) = std::fs::read(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let stat = String::from_utf8_lossy(&stat);
+        if linux_group(&stat) == Some(group) && parse_linux_stat(&stat).is_some_and(|p| !p.zombie) {
+            running.push(pid);
+        }
+    }
+    Ok(running)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn running_in(_: i32) -> std::io::Result<Vec<u32>> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// The process group in `/proc/<pid>/stat`, two fields after the state.
+#[cfg(any(target_os = "linux", test))]
+fn linux_group(stat: &str) -> Option<i32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// Whether process `pid` has `file` open. `false` also when this system can't say.
+#[cfg(target_os = "linux")]
+pub fn holds_open(pid: u32, file: &std::path::Path) -> bool {
+    let Some(wanted) = linux_file_id(file) else {
+        return false;
+    };
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|fd| linux_file_id(&fd.path()).as_ref() == Some(&wanted))
+}
+
+/// Whether process `pid` has `file` open. `false` also when this system can't say.
+#[cfg(target_os = "macos")]
+pub fn holds_open(pid: u32, file: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    /// `PROC_PIDFDVNODEINFO` and its answer, `struct vnode_fdinfo` (<sys/proc_info.h>).
+    const FILE_INFO: libc::c_int = 1;
+    const SIZE: usize = 176;
+    const DEVICE: usize = 24;
+    const INODE: usize = 32;
+    let (Ok(pid), Ok(file)) = (libc::pid_t::try_from(pid), std::fs::metadata(file)) else {
+        return false;
+    };
+    let mut open = [libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    }; 1024];
+    let mut info = [0u8; SIZE];
+    // SAFETY: each call writes at most the size it is given of the live buffer it points to.
+    #[allow(unsafe_code)]
+    unsafe {
+        let size = std::mem::size_of_val(&open) as libc::c_int;
+        let list = open.as_mut_ptr().cast();
+        let bytes = libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, list, size);
+        let count = usize::try_from(bytes).unwrap_or(0) / std::mem::size_of::<libc::proc_fdinfo>();
+        open.iter()
+            .take(count)
+            .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
+            .any(|fd| {
+                let buffer = info.as_mut_ptr().cast();
+                let size = SIZE as libc::c_int;
+                libc::proc_pidfdinfo(pid, fd.proc_fd, FILE_INFO, buffer, size) == size
+                    && info[DEVICE..DEVICE + 4] == (file.dev() as u32).to_ne_bytes()
+                    && info[INODE..INODE + 8] == file.ino().to_ne_bytes()
+            })
+    }
+}
+
+/// Whether process `pid` has `file` open. `false` also when this system can't say.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn holds_open(_: u32, _: &std::path::Path) -> bool {
+    false
 }
 
 #[cfg(unix)]
@@ -469,6 +592,42 @@ pub fn kill_group(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_group_is_read_past_any_name() {
+        let stat = "41 (a) b (c) S 1 40 39 0 -1 4194560";
+        assert_eq!(linux_group(stat), Some(40));
+        assert_eq!(linux_group("41 (a"), None);
+    }
+
+    /// Checks the fixed offsets into the kernel's answers against real processes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_group_outlives_its_first_process_and_names_who_holds_a_file() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (log, other) = (dir.path().join("log"), dir.path().join("other"));
+        std::fs::write(&other, "").unwrap();
+        let mut first = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 60 &"])
+            .stdout(std::fs::File::create(&log).unwrap())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = first.id();
+        first.wait().unwrap();
+        let left = group_members(group).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_ne!(left, [group]);
+        assert!(holds_open(left[0], &log));
+        assert!(!holds_open(left[0], &other));
+        kill_group(group);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !group_members(group).unwrap().is_empty() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn the_boot_time_is_read_on_each_system() {

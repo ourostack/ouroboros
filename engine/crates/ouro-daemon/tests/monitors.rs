@@ -3135,3 +3135,183 @@ fn finishes_a_kill(restarted: bool) {
     w.call("cancel_scheduled_task", json!({"id": id}));
     w.scheduler.tick();
 }
+
+/// Ends only the shell around the watched command, as a stray `pkill` did, and waits until that
+/// is noticed. The command's own processes run on.
+#[cfg(unix)]
+fn end_only_the_shell(w: &World, id: &str) -> ouro_arc::JobRecord {
+    let job = w.job(id);
+    let ended = std::process::Command::new("/bin/kill")
+        .args(["-9", &job.pid.to_string()])
+        .status();
+    assert!(ended.unwrap().success());
+    assert!(wait_for(|| w.job(id).status != JobStatus::Running));
+    w.job(id)
+}
+
+/// The processes the command wrote to `pids` as it started, and how many of them still run.
+#[cfg(unix)]
+fn copies(w: &World) -> (usize, usize) {
+    let pids = std::fs::read_to_string(w.root.join("pids")).unwrap_or_default();
+    let pids: Vec<u32> = pids.lines().map(|pid| pid.parse().unwrap()).collect();
+    let alive = pids.iter().filter(|pid| ouro_sandbox::is_alive(**pid));
+    (pids.len(), alive.count())
+}
+
+/// A stray `pkill` once left ten old commands running beside their replacements, unheard.
+#[cfg(unix)]
+#[test]
+fn a_watch_that_lost_only_its_shell_runs_one_copy_and_hears_it() {
+    // The daemon that started the job sees how its shell ended; a later one finds it gone.
+    for seen in [true, false] {
+        let w = world();
+        let id = w
+            .monitor(
+                "echo $$ >> pids; echo started; while [ ! -f go ]; do sleep 0.1; done; \
+                 echo NEWS; sleep 60",
+                json!({"wake_on": "line", "match": "^NEWS", "max_wakes": 3}),
+            )
+            .unwrap();
+        w.wait_output(&id, "started");
+        let old = end_only_the_shell(&w, &id);
+        if !seen {
+            w.arc()
+                .set_job_status(&old.job_id, old.generation, JobStatus::Dead, None)
+                .unwrap();
+        }
+        assert_eq!(copies(&w), (1, 1));
+        assert!(wait_for(|| {
+            w.scheduler.tick();
+            w.record(&id).job_id != old.job_id
+        }));
+        w.wait_output(&id, "started");
+        assert_eq!(copies(&w), (2, 1), "seen: {seen}");
+
+        w.touch("go");
+        w.wait_output(&id, "NEWS");
+        w.clock.advance(1_000);
+        assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+        let told = w.model.all().pop().unwrap();
+        assert!(told.contains("Matched lines:\nNEWS\n"), "{told}");
+        w.call("cancel_scheduled_task", json!({"id": id}));
+        w.scheduler.tick();
+        assert!(wait_for(|| copies(&w) == (2, 0)));
+    }
+}
+
+/// A watch that ends says its job is stopped, so what its lost shell left is stopped too.
+#[cfg(unix)]
+#[test]
+fn a_watch_that_ends_with_its_shell_or_is_cancelled_leaves_no_command_running() {
+    for cancelled in [false, true] {
+        let w = world();
+        let id = w
+            .monitor(
+                "echo $$ >> pids; echo started; sleep 60; echo late",
+                json!({"wake_on": "exit"}),
+            )
+            .unwrap();
+        w.wait_output(&id, "started");
+        end_only_the_shell(&w, &id);
+        assert_eq!(copies(&w), (1, 1));
+        if cancelled {
+            w.call("cancel_scheduled_task", json!({"id": id}));
+            w.scheduler.tick();
+        } else {
+            assert_eq!(w.scheduler.tick().monitors_fired, [id.as_str()]);
+        }
+        assert!(wait_for(|| copies(&w) == (1, 0)), "cancelled: {cancelled}");
+    }
+}
+
+/// The old job's group can't be told from another program's: neither is it touched, nor does a
+/// second copy start.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn no_copy_starts_beside_a_group_that_may_be_the_old_one() {
+    use std::os::unix::process::CommandExt;
+    let w = world();
+    let id = w
+        .monitor(
+            "echo up >> starts; echo started; sleep 60",
+            json!({"wake_on": "exit"}),
+        )
+        .unwrap();
+    w.wait_output(&id, "started");
+    lose_job(&w, &id);
+    let mut first = std::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 60 &"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = first.id();
+    first.wait().unwrap();
+    let log = w.root.join("other.log");
+    std::fs::write(&log, "").unwrap();
+    w.arc()
+        .register_job(&ouro_arc::NewJob {
+            job_id: "job-old".into(),
+            pid: group,
+            pgid: Some(group),
+            start_time_ns: 1,
+            command: "test".into(),
+            sandbox_profile: "none".into(),
+            log_path: log.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    let change = |field: &str, to: Value| {
+        let saved = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+        let mut body = saved.body;
+        body[field] = to;
+        w.arc()
+            .cas_update(KIND_JOB_MONITORS, &id, saved.generation, &body)
+            .unwrap();
+    };
+    change("job_id", json!("job-old"));
+
+    assert!(w.scheduler.tick().monitors_fired.is_empty());
+    let watch = w.record(&id);
+    assert_eq!((watch.job_id.as_str(), watch.failed_starts), ("job-old", 1));
+
+    change("failed_starts", json!(MAX_FAILED_STARTS - 1));
+    w.clock.advance(START_AGAIN_MS);
+    assert_eq!(w.scheduler.tick().monitors_fired, [id.as_str()]);
+    let told = w.model.all().pop().unwrap();
+    assert!(told.contains("no second copy was started"), "{told}");
+    let starts = std::fs::read_to_string(w.root.join("starts")).unwrap();
+    assert_eq!(starts, "up\n");
+    assert_eq!(ouro_sandbox::group_members(group).unwrap().len(), 1);
+    ouro_sandbox::kill_group(group);
+}
+
+/// Another process changed the watch as its command was started again, so that couldn't be saved,
+/// and the new job couldn't be stopped either.
+#[cfg(unix)]
+#[test]
+fn a_new_job_neither_saved_nor_stopped_is_the_only_copy() {
+    let w = world();
+    let id = w
+        .monitor(
+            "echo $$ >> pids; echo started; sleep 60",
+            json!({"wake_on": "exit"}),
+        )
+        .unwrap();
+    w.wait_output(&id, "started");
+    lose_job(&w, &id);
+    let before = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    w.scheduler.tick();
+    w.wait_output(&id, "started");
+    let unsaved = w.job(&id);
+    let now = w.arc().get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+    w.arc()
+        .cas_update(KIND_JOB_MONITORS, &id, now.generation, &before.body)
+        .unwrap();
+
+    w.scheduler.tick();
+    w.scheduler.tick();
+    assert_eq!(w.record(&id).job_id, unsaved.job_id);
+    assert_eq!(copies(&w), (2, 1));
+    w.call("cancel_scheduled_task", json!({"id": id}));
+    w.scheduler.tick();
+    assert!(wait_for(|| copies(&w) == (2, 0)));
+}

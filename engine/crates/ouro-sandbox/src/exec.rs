@@ -115,7 +115,7 @@ pub fn kill_tree(pid: u32, container: Option<&ContainerHandle>) {
     }
 }
 
-pub(crate) fn remove_container(c: &ContainerHandle) {
+pub fn remove_container(c: &ContainerHandle) {
     let _ = Command::new(c.runtime.binary())
         .args(["rm", "-f", &c.name])
         .stdout(Stdio::null())

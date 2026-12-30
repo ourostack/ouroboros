@@ -1,0 +1,2 @@
+- When only the shell around a watch's command is ended from outside, the rest of the old copy is now ended before the command starts again. Before, the old command ran on beside the new one and nobody heard it. A watch that ends or is cancelled no longer leaves such a command running either.
+- If Ouro can't tell whether what still runs is the old copy, it starts no second one. It tries again each minute for an hour, then wakes the agent to look.

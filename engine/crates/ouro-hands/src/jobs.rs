@@ -7,7 +7,8 @@ use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
 use ouro_core::{OsRng, random_hex};
 use ouro_sandbox::{
     BackendKind, CommandSpec, ContainerHandle, ContainerRuntime, Detached, ProcInfo, Sandbox,
-    SandboxError, SandboxSpec, booted_at, inspect_process, kill_tree, open_plain,
+    SandboxError, SandboxSpec, booted_at, group_members, holds_open, inspect_process, kill_tree,
+    open_plain, remove_container,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -30,6 +31,8 @@ pub enum JobError {
     Io(String),
     #[error("job `{0}` wasn't stopped: its process couldn't be checked just now ({1}). Try again.")]
     Unchecked(String, std::io::Error),
+    #[error("something still runs in the process group of job `{0}` (group {1}): {2}")]
+    LeftRunning(String, u32, &'static str),
 }
 
 impl From<ArcError> for JobError {
@@ -65,6 +68,10 @@ fn waits_here(id: &str) -> bool {
 /// How long a kill gives the thread that waits on a job to record that it had just ended.
 // 1s: agent slugger-mini 2026-12-29, ouroboros#4762, the thread only has to save one row; guess
 const RECORD_WAIT: Duration = Duration::from_secs(1);
+
+/// How long what an ended job left running gets to be gone after it is killed.
+// 1s: agent slugger-mini 2026-12-29, ouroboros#5188, a killed process ends in milliseconds; guess
+const END_WAIT: Duration = Duration::from_secs(1);
 
 fn no_longer_waits(id: &str) {
     if let Some(ids) = waited().as_mut() {
@@ -217,6 +224,8 @@ impl JobManager {
         // Only the agent's command gets normal checkout modes. The job's outer shell
         // keeps the daemon's mask when it writes the exit file.
         const RUN: &str = r#"umask 022 && exec /bin/sh -c "$1""#;
+        // Descriptor 9 keeps the job's log open in whatever the command starts, also where its
+        // output goes elsewhere: `end_left_behind` knows the job's processes by it.
         let mut cmd = if cfg!(windows) {
             CommandSpec::new("cmd", &["/C", command], cwd)
         } else if let Some((exit, held)) = exit {
@@ -225,7 +234,7 @@ impl JobManager {
                 "/bin/sh",
                 &[
                     "-c",
-                    &format!(r#"{hold}({RUN}) </dev/null; printf '%s' "$?" > "$2""#),
+                    &format!(r#"{hold}({RUN}) </dev/null 9>&1; printf '%s' "$?" > "$2""#),
                     "ouro-job",
                     command,
                     &exit.to_string_lossy(),
@@ -396,8 +405,9 @@ impl JobManager {
         Ok(self.store.list_jobs(None)?)
     }
 
-    /// Kills the whole process tree and records `killed`; a finished job is left as it ended. A
-    /// process that can't be looked at may be another by now, so it isn't touched.
+    /// Kills the whole process tree and records `killed`; a finished job is left as it ended, but
+    /// what still runs of one that only lost its shell is ended. A process that can't be looked at
+    /// may be another by now, so it isn't touched.
     pub fn kill(&self, id: &str) -> Result<JobRecord, JobError> {
         self.kill_with(id, inspect_process)
     }
@@ -406,6 +416,9 @@ impl JobManager {
         let job = self.recorded(id)?;
         if job.status == JobStatus::Killed {
             self.finish_kill(&job, &inspect)?;
+        }
+        if self.lost_its_shell(&job) {
+            return self.kill_left_behind(job, inspect);
         }
         if job.status != JobStatus::Running {
             return Ok(job);
@@ -423,6 +436,9 @@ impl JobManager {
             }
         }
         let job = self.status_with(id, |_| Ok(seen.clone()))?;
+        if self.lost_its_shell(&job) {
+            return self.kill_left_behind(job, inspect);
+        }
         if job.status != JobStatus::Running {
             return Ok(job);
         }
@@ -432,6 +448,101 @@ impl JobManager {
             .set_job_status(id, job.generation, JobStatus::Killed, None);
         kill_tree(job.pid, container_of(&job).as_ref());
         self.status(id)
+    }
+
+    /// A paused watch asks for this at every scan, so it doesn't wait, and what can't be told from
+    /// another program's is left alone.
+    fn kill_left_behind(
+        &self,
+        job: JobRecord,
+        inspect: impl Fn(u32) -> Look,
+    ) -> Result<JobRecord, JobError> {
+        if let Err(e @ JobError::Unchecked(..)) = self.end_group(&job, Duration::ZERO, inspect) {
+            return Err(e);
+        }
+        let Some(container) = container_of(&job) else {
+            return Ok(job);
+        };
+        if self.store.elsewhere()(job.machine_id.as_deref()) {
+            return Ok(job);
+        }
+        remove_container(&container);
+        // Recorded, so the next scan doesn't run the container's client again.
+        let _ = self
+            .store
+            .set_job_status(&job.job_id, job.generation, JobStatus::Killed, None);
+        self.recorded(&job.job_id)
+    }
+
+    /// Whether the job's shell was ended before its command: it notes the command's end otherwise.
+    fn lost_its_shell(&self, job: &JobRecord) -> bool {
+        let signalled = job.status == JobStatus::Exited && job.exit_code.is_some_and(|c| c > 128);
+        (signalled || job.status == JobStatus::Dead) && read_exit(&self.dir, &job.job_id).is_none()
+    }
+
+    /// Ends what an ended job left running, so its command can be started again and be the only
+    /// copy, and says whether there was anything. An error means a copy may still run.
+    pub fn end_left_behind(&self, job: &JobRecord) -> Result<bool, JobError> {
+        let ended = self.end_group(job, END_WAIT, inspect_process)?;
+        if let Some(container) = container_of(job)
+            && !self.store.elsewhere()(job.machine_id.as_deref())
+        {
+            // It runs on without the client that started it.
+            remove_container(&container);
+        }
+        Ok(ended)
+    }
+
+    /// The group outlives its first process. Its id isn't used again while it has a process, but
+    /// can be once it has none, so it is killed only when known to be the job's: by its first
+    /// process, or by one that holds the job's log open.
+    fn end_group(
+        &self,
+        job: &JobRecord,
+        wait: Duration,
+        inspect: impl Fn(u32) -> Look,
+    ) -> Result<bool, JobError> {
+        if self.store.elsewhere()(job.machine_id.as_deref()) {
+            return Ok(false);
+        }
+        let unchecked = |e| JobError::Unchecked(job.job_id.clone(), e);
+        let first = inspect(job.pid).map_err(unchecked)?;
+        if first
+            .as_ref()
+            .is_some_and(|p| token(p.start_token) != job.start_time_ns)
+        {
+            return Ok(false); // another process has the id, so nothing of the job's group is left
+        }
+        let until = Instant::now() + wait;
+        let (mut known, mut ended) = (first.is_some(), false);
+        loop {
+            let left = group_members(job.pid).map_err(unchecked)?;
+            if left.is_empty() {
+                return Ok(ended);
+            }
+            known = known || left.iter().any(|p| holds_open(*p, job.log_path.as_ref()));
+            if known {
+                kill_tree(job.pid, None);
+                ended = true;
+            } else if self.started_before_boot(job) {
+                return Ok(false);
+            }
+            if Instant::now() >= until {
+                let why = if known {
+                    "it was told to end and hasn't"
+                } else {
+                    "it can't be told from another program's"
+                };
+                return Err(JobError::LeftRunning(job.job_id.clone(), job.pid, why));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn started_before_boot(&self, job: &JobRecord) -> bool {
+        std::fs::metadata(self.dir.join(&job.job_id))
+            .and_then(|made| made.modified())
+            .is_ok_and(|made| booted_at().is_some_and(|boot| made < boot))
     }
 
     /// The last `max_bytes` of the job's log without loading the full file into memory.
@@ -556,6 +667,91 @@ mod tests {
             job.child.wait().unwrap();
             assert_eq!((ran.exists(), exit.exists()), (go, go));
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn what_a_lost_shell_left_is_ended_only_when_it_is_the_jobs() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+        let runs = |pid: u32| group_members(pid).unwrap().len();
+        let soon = |done: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // Its output goes elsewhere, and still it is known as the job's.
+        for stop in [false, true] {
+            let spec = SandboxSpec::unsandboxed("owner");
+            let id = jobs
+                .start(&spec, "sleep 60 >/dev/null 2>&1", dir.path(), "s")
+                .unwrap();
+            let job = store.get_job(&id).unwrap().unwrap();
+            soon(&|| runs(job.pid) == 2);
+            let pid = i32::try_from(job.pid).unwrap();
+            let status = std::process::Command::new("/bin/kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+            assert!(status.unwrap().success());
+            soon(&|| jobs.status(&id).unwrap().status == JobStatus::Exited);
+            assert_eq!(runs(job.pid), 1);
+            if stop {
+                jobs.kill(&id).unwrap();
+                soon(&|| runs(job.pid) == 0);
+            } else {
+                assert!(jobs.end_left_behind(&job).unwrap());
+                assert_eq!(runs(job.pid), 0);
+                assert!(!jobs.end_left_behind(&job).unwrap());
+            }
+        }
+
+        // The job's group ended, and its id is another program's by now.
+        let mut other = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 60 & read -r go"])
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = other.id();
+        soon(&|| runs(pid) == 2);
+        std::fs::create_dir(dir.path().join("job-old")).unwrap();
+        let log = dir.path().join("job-old/out.log");
+        std::fs::write(&log, "").unwrap();
+        let start = token(inspect_process(pid).unwrap().unwrap().start_token);
+        store
+            .register_job(&NewJob {
+                job_id: "job-old".into(),
+                pid,
+                pgid: Some(pid),
+                start_time_ns: start ^ 1,
+                command: "test".into(),
+                sandbox_profile: "none".into(),
+                log_path: log.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let old = jobs.status("job-old").unwrap();
+        assert_eq!(old.status, JobStatus::Dead);
+        assert!(!jobs.end_left_behind(&old).unwrap());
+        assert_eq!(runs(pid), 2);
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        assert_eq!(runs(pid), 1);
+        assert!(matches!(
+            jobs.end_left_behind(&old),
+            Err(JobError::LeftRunning(..))
+        ));
+        assert!(matches!(
+            jobs.kill_with("job-old", |_| Err(std::io::ErrorKind::Other.into())),
+            Err(JobError::Unchecked(..))
+        ));
+        jobs.kill("job-old").unwrap();
+        assert_eq!(runs(pid), 1);
+        ouro_sandbox::kill_group(pid);
     }
 
     /// A Mac out of process slots couldn't start `ps`, and every running job was called dead.
