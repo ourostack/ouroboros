@@ -717,12 +717,29 @@ mod tests {
             .unwrap();
         assert!(
             plan.iter()
-                .any(|step| step.contains("USING COVERING INDEX inbound_peer_board")),
+                .any(|step| step.contains("USING INDEX inbound_peer_board")
+                    || step.contains("USING COVERING INDEX inbound_peer_board")),
             "{plan:#?}"
         );
         assert!(
             !plan.iter().any(|step| step.contains("TEMP B-TREE")),
             "{plan:#?}"
+        );
+        // The plan reads the same when the loop opens every message, so look at its steps: a
+        // `DeferredSeek` names the table (`p3`) that a later `Column` would open a message in.
+        let steps: Vec<(String, i64, i64)> = store
+            .read_transaction(|tx| {
+                let mut stmt = tx.conn().prepare(&format!("EXPLAIN {PEER_BOARDS_SQL}"))?;
+                let steps = stmt.query_map([], |r| Ok((r.get(1)?, r.get(2)?, r.get(4)?)))?;
+                Ok(steps.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        let mut seeks = steps.iter().filter(|(op, ..)| op == "DeferredSeek");
+        assert!(
+            !seeks.any(|(_, _, table)| steps
+                .iter()
+                .any(|(op, p1, _)| op == "Column" && p1 == table)),
+            "it opens a message for each row of the index: {steps:#?}"
         );
     }
 }
