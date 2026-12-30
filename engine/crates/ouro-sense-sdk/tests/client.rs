@@ -173,19 +173,39 @@ fn backpressure_fails_fast_when_credit_is_exhausted() {
         max_inflight: 1,
         ..Limits::default()
     };
-    let (_host, _c, _h, client, sink) = start("secret", limits, false);
+    let (host, _c, _h, client, sink) = start("secret", limits, false);
     assert!(client.wait_connected(T));
     let client = Arc::new(client);
     let first = {
         let client = Arc::clone(&client);
         std::thread::spawn(move || client.send_inbound(&inbound("k1")))
     };
-    std::thread::sleep(Duration::from_millis(100));
+    host.recv_method(method::INBOUND, T).unwrap();
     assert_eq!(
         client.send_inbound(&inbound("k2")),
         Err(ClientError::Backpressure)
     );
+    let heartbeat = || {
+        let Frame::Notification { params, .. } = host.recv_method(method::HEALTH, T).unwrap()
+        else {
+            panic!("expected a heartbeat");
+        };
+        params
+    };
+    let start = std::time::Instant::now();
+    loop {
+        let busy = heartbeat();
+        if busy["counters"]["inbound_refused"] == 1 {
+            assert!(busy["counters"]["inbound_busy_since_ms"].is_u64());
+            break;
+        }
+        assert!(start.elapsed() < T);
+    }
     assert_eq!(first.join().unwrap(), Err(ClientError::Timeout));
+    let start = std::time::Instant::now();
+    while heartbeat()["counters"]["inbound_refused"].is_number() {
+        assert!(start.elapsed() < T);
+    }
     assert!(sink.events().iter().any(|e| e.name == "backpressure"));
     assert_eq!(client.counters().get("backpressure"), Some(&1));
 }
@@ -325,7 +345,11 @@ fn a_host_that_stops_answering_heartbeats_is_dropped_unless_it_never_did() {
 /// The mock host's handshake says nothing is paused, as a real one does after a resume.
 #[test]
 fn a_reconnect_tells_the_handler_of_a_resume_it_missed() {
-    let (host, _c, handler, client, _s) = start("secret", Limits::default(), true);
+    let limits = Limits {
+        max_inflight: 1,
+        ..Limits::default()
+    };
+    let (host, _c, handler, client, _s) = start("secret", limits, false);
     assert!(client.wait_connected(T));
     let told = |expected: &[bool]| {
         let end = std::time::Instant::now() + T;
@@ -340,9 +364,50 @@ fn a_reconnect_tells_the_handler_of_a_resume_it_missed() {
     };
     assert!(host.push(method::PAUSE, &json!({"paused": true}), None));
     told(&[true]);
-    host.drop_connection();
+    std::thread::scope(|s| {
+        let pending = s.spawn(|| client.send_inbound(&inbound("before-reconnect")));
+        host.recv_method(method::INBOUND, T).unwrap();
+        assert_eq!(
+            client.send_inbound(&inbound("no-credit")),
+            Err(ClientError::Backpressure)
+        );
+        let end = std::time::Instant::now() + T;
+        loop {
+            let Frame::Notification { params, .. } = host.recv_method(method::HEALTH, T).unwrap()
+            else {
+                panic!("expected a heartbeat");
+            };
+            if params["counters"]["inbound_refused"] == 1 {
+                break;
+            }
+            assert!(std::time::Instant::now() < end);
+        }
+        host.drop_connection();
+        assert_eq!(pending.join().unwrap(), Err(ClientError::Disconnected));
+    });
     told(&[true, false]);
     assert!(!client.is_paused());
+    let end = std::time::Instant::now() + T;
+    loop {
+        let Frame::Notification { params, .. } = host.recv_method(method::HEALTH, T).unwrap()
+        else {
+            panic!("expected a heartbeat");
+        };
+        if params["counters"]["inbound_busy_since_ms"].is_null() {
+            assert!(params["counters"]["inbound_refused"].is_null());
+            assert_eq!(params["inflight"], 0);
+            break;
+        }
+        assert!(std::time::Instant::now() < end);
+    }
+    std::thread::scope(|s| {
+        let pending = s.spawn(|| client.send_inbound(&inbound("after-reconnect")));
+        let Frame::Request { id, .. } = host.recv_method(method::INBOUND, T).unwrap() else {
+            panic!("expected an inbound request");
+        };
+        assert!(host.answer(id, &json!({"accepted": true, "duplicate": false, "seq": 2})));
+        assert!(pending.join().unwrap().unwrap().accepted);
+    });
     client.shutdown();
 }
 
