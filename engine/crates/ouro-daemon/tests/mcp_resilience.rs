@@ -356,7 +356,7 @@ fn text(value: &Value) -> &str {
 }
 
 fn eventually(what: &str, mut check: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !check() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
@@ -475,6 +475,13 @@ fn startup_deadline_includes_secret_lookup_and_publishes_healthy_tools_first() {
 /// What a turn waits in the tests of servers slower than that. The test ends each start itself.
 const SHORT_WAIT: Duration = Duration::from_millis(200);
 
+/// Tools whose servers have a minute to start, however little of it a turn waits.
+fn slow_tools(root: &Path, entries: Vec<McpServerEntry>, turn_wait: Duration) -> McpClientTools {
+    mcp_tools(root, entries, quick_policy())
+        .with_timeout(Duration::from_secs(60))
+        .with_turn_wait(turn_wait)
+}
+
 #[test]
 fn a_server_slower_than_a_turn_waits_comes_up_by_itself() {
     let healthy = tempfile::tempdir().unwrap();
@@ -484,9 +491,7 @@ fn a_server_slower_than_a_turn_waits_comes_up_by_itself() {
         mock_entry("slow", slow.path(), "hold_list"),
         mock_entry("healthy", healthy.path(), ""),
     ];
-    let mcp = mcp_tools(healthy.path(), entries, quick_policy())
-        .with_turn_wait(SHORT_WAIT)
-        .with_startup_log(log.clone());
+    let mcp = slow_tools(healthy.path(), entries, SHORT_WAIT).with_startup_log(log.clone());
 
     mcp.ensure_connected();
     eventually("the healthy server", || {
@@ -496,7 +501,7 @@ fn a_server_slower_than_a_turn_waits_comes_up_by_itself() {
     assert_eq!(answer, "echo #1: one");
     let starting = server(&mcp, "slow");
     assert_eq!(starting["status"], "starting", "{starting}");
-    assert_eq!(starting["start_limit_secs"], 20, "{starting}");
+    assert_eq!(starting["start_limit_secs"], 60, "{starting}");
     assert!(starting["starting_for_secs"].is_u64(), "{starting}");
     let why = mcp.why_missing("mcp__slow__echo").unwrap();
     assert!(why.contains("still starting"), "{why}");
@@ -520,7 +525,8 @@ fn a_server_slower_than_a_turn_waits_comes_up_by_itself() {
 fn a_call_to_a_server_that_restarts_slowly_says_so_and_a_later_one_works() {
     let dir = tempfile::tempdir().unwrap();
     let entries = vec![mock_entry("mock", dir.path(), SLOW_RESTART)];
-    let mcp = mcp_tools(dir.path(), entries, quick_policy()).with_turn_wait(SHORT_WAIT);
+    let turn_wait = Duration::from_secs(3);
+    let mcp = slow_tools(dir.path(), entries, turn_wait);
     mcp.ensure_connected();
     eventually("the first start", || {
         server(&mcp, "mock")["connected"] == true
@@ -530,12 +536,18 @@ fn a_call_to_a_server_that_restarts_slowly_says_so_and_a_later_one_works() {
         server(&mcp, "mock")["connected"] != true
     });
 
-    // The first call starts it again; the second finds that start going on.
-    for _ in 0..2 {
+    // The first call starts it again and waits. The second finds that start going on, with the
+    // turn's wait for it used up.
+    let too_soon = || {
+        let since = Instant::now();
         let told = call(&mcp, "mcp__mock__echo", "too soon");
         assert!(told.is_error, "{told:?}");
         assert!(told.content.contains("still starting"), "{told:?}");
-    }
+        since.elapsed()
+    };
+    too_soon();
+    let again = too_soon();
+    assert!(again < turn_wait, "the second call waited {again:?}");
     assert_eq!(server(&mcp, "mock")["status"], "starting");
 
     append_line(&dir.path().join("release"), "go");
@@ -549,7 +561,7 @@ fn a_call_to_a_server_that_restarts_slowly_says_so_and_a_later_one_works() {
 fn dropping_the_registry_stops_a_start_that_outlived_the_turns_wait() {
     let dir = tempfile::tempdir().unwrap();
     let entries = vec![mock_entry("slow", dir.path(), "hold_list")];
-    let mcp = mcp_tools(dir.path(), entries, quick_policy()).with_turn_wait(SHORT_WAIT);
+    let mcp = slow_tools(dir.path(), entries, SHORT_WAIT);
     mcp.ensure_connected();
     eventually("the server listing its tools", || {
         dir.path().join("waiting").exists()
@@ -558,6 +570,32 @@ fn dropping_the_registry_stops_a_start_that_outlived_the_turns_wait() {
     drop(mcp);
     let pid = started_pids(dir.path())[0];
     eventually("the server to stop", || !ouro_sandbox::is_alive(pid));
+}
+
+#[test]
+fn dropping_the_registry_ends_a_start_whose_http_server_never_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let entry = McpServerEntry {
+        name: "silent".into(),
+        transport: McpEntryTransport::Http {
+            url: format!("http://{}/mcp", silent.local_addr().unwrap()),
+            headers: Vec::new(),
+        },
+        require_approval: false,
+        sampling: false,
+    };
+    let log = Arc::new(MemorySink::default());
+    let mcp = mcp_tools(dir.path(), vec![entry], quick_policy())
+        .with_timeout(Duration::from_secs(600))
+        .with_turn_wait(SHORT_WAIT)
+        .with_startup_log(log.clone());
+    mcp.ensure_connected();
+    // The request arrived, and nobody answers it.
+    let _request = silent.accept().unwrap();
+    assert_eq!(server(&mcp, "silent")["status"], "starting");
+    drop(mcp);
+    eventually("the start to let go", || Arc::strong_count(&log) == 1);
 }
 
 #[test]

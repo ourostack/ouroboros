@@ -576,6 +576,15 @@ impl Servers {
         }
     }
 
+    /// How long a started server may take over anything but a tool call. Tests that set `registry`
+    /// give it as long as a start.
+    pub(super) fn message_limit(&self) -> Duration {
+        match self.registry.get() {
+            Some(_) => self.start_limit(),
+            None => self.message_timeout.min(self.timeout),
+        }
+    }
+
     /// Exercise the production check against a synthetic registry in CLI tests.
     #[cfg(feature = "stand-in")]
     pub fn check_updates_on_loopback(
@@ -814,9 +823,12 @@ impl Servers {
         next: &Version,
         calls_wait: bool,
     ) -> Result<Connection, String> {
-        let wait = self.turn_wait();
-        let limit = if calls_wait { wait } else { self.start_limit() };
-        let budget = Arc::new(Startup::new(limit, wait, self.call_timeout));
+        let limit = if calls_wait {
+            self.turn_wait()
+        } else {
+            self.start_limit()
+        };
+        let budget = Arc::new(Startup::new(limit, self.message_limit(), self.call_timeout));
         let mut conn = self
             .connect_before(entry, &budget)
             .result
@@ -992,6 +1004,7 @@ impl Servers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hands::mcp_client::McpClientTools;
 
     #[test]
     fn npx_is_known_by_its_full_path_too() {

@@ -68,6 +68,9 @@ const START_LIMIT: Duration = Duration::from_secs(300);
 /// How long a turn, or a call that restarts a server, waits for a start before it goes on without.
 // 15 s: Copilot 2026-12-30, what a turn has waited since servers got a startup deadline, when it was also the whole start's limit; kept, not measured
 const TURN_WAIT: Duration = Duration::from_secs(15);
+/// How often a start looks whether it was aborted.
+// 250 ms: Copilot 2026-12-30, soon enough that closing a server frees its start at once for a person; a judgement, not measured
+const ABORT_LOOK: Duration = Duration::from_millis(250);
 const MAX_MCP_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_TOOL_NAME: usize = 64;
 /// How long to wait for a stopped server's stderr to end before reading it. The wait ends as
@@ -316,8 +319,9 @@ enum Status {
     Connected,
     /// Stopped; the next call to one of its tools restarts it.
     Down,
-    /// Won't be restarted by a call now: it never started (so it has no tools to call), its
-    /// restarts are used up for the window, or automatic restarts are off.
+    /// Can't be counted on to come back with the next call: it never started (so it has no tools
+    /// to call), its last restart used up its whole time, its restarts are used up for the
+    /// window, or automatic restarts are off.
     Failed,
 }
 
@@ -386,6 +390,9 @@ struct ServerSlot {
     last_error: Option<String>,
     /// The end of what the server wrote to stderr before that failure.
     last_stderr: Option<String>,
+    /// That failure was a restart that used up its whole time. Restarts that take minutes never
+    /// reach the policy's cap, so without this a server that hangs each time would read as down.
+    restart_hung: bool,
     /// An uninterruptible credential backend can outlive its deadline. Never queue another
     /// worker behind one that is still stuck.
     previous_start: Weak<Startup>,
@@ -414,6 +421,7 @@ impl ServerSlot {
             recent_restarts: VecDeque::new(),
             last_error: None,
             last_stderr: None,
+            restart_hung: false,
             previous_start: Weak::new(),
             boot_failures: 0,
             boot_retry_at: None,
@@ -448,6 +456,7 @@ impl ServerSlot {
         self.state = ServerState::Down;
         self.last_error = Some(error);
         self.last_stderr = stderr;
+        self.restart_hung = false;
     }
 
     /// What the server's tool list says about `tool` (its name on the server), or `None` when
@@ -481,7 +490,7 @@ impl ServerSlot {
             let gate =
                 (!self.tools.is_empty()).then(|| restart_gate(&self.recent_restarts, now, policy));
             let status = match gate {
-                Some(Gate::Go | Gate::Wait(_)) => Status::Down,
+                Some(Gate::Go | Gate::Wait(_)) if !self.restart_hung => Status::Down,
                 _ => Status::Failed,
             };
             let retry_after = self
@@ -665,6 +674,8 @@ pub struct Servers {
     redactor: Arc<SecretRedactor>,
     timeout: Duration,
     turn_wait: Duration,
+    /// [`Startup::message_timeout`].
+    message_timeout: Duration,
     call_timeout: Duration,
     restart_policy: RestartPolicy,
     startup_log: Arc<dyn TelemetrySink>,
@@ -2253,6 +2264,7 @@ impl McpClientTools {
             redactor,
             timeout: START_LIMIT,
             turn_wait: TURN_WAIT,
+            message_timeout: TURN_WAIT,
             call_timeout: ClientOptions::default().call_timeout,
             restart_policy: RestartPolicy::default(),
             startup_log: Arc::new(NullSink),
@@ -2304,9 +2316,10 @@ impl McpClientTools {
         self
     }
 
-    /// Gives a start `timeout`, all of which a turn waits.
+    /// Gives a start `timeout`, all of which a turn waits, and as much to any other message but a
+    /// tool call.
     pub fn set_timeout(&mut self, timeout: Duration) {
-        self.set(|s| (s.timeout, s.turn_wait) = (timeout, timeout));
+        self.set(|s| (s.timeout, s.turn_wait, s.message_timeout) = (timeout, timeout, timeout));
     }
 
     /// How long a turn waits for a start before it goes on without that server.
@@ -2472,7 +2485,7 @@ impl Servers {
     fn new_startup(&self) -> Arc<Startup> {
         Arc::new(Startup::new(
             self.start_limit(),
-            self.turn_wait(),
+            self.message_limit(),
             self.call_timeout,
         ))
     }
@@ -2571,7 +2584,16 @@ impl Servers {
             drop(budget);
             let _ = tx.send(ConnectOutcome { result, notes });
         });
-        let answer = rx.recv_timeout(startup.remaining());
+        // An abort ends a stdio server, and with it the worker. Nothing ends a request over HTTP
+        // early, so look for the abort too, and leave that worker to its own timeout.
+        let answer = loop {
+            let left = startup.remaining();
+            match rx.recv_timeout(left.min(ABORT_LOOK)) {
+                Err(mpsc::RecvTimeoutError::Timeout) if left > ABORT_LOOK && !startup.aborted() => {
+                }
+                answer => break answer,
+            }
+        };
         let abandoned = startup.aborted();
         let outcome = match answer {
             Ok(outcome) => outcome,
@@ -2656,11 +2678,18 @@ impl Servers {
         // Vault notes were reported when the server first started, so a restart drops them.
         let entry = self.pick_release(server, &startup);
         let result = self.connect_before(&entry, &startup).result;
+        let hung = startup.remaining().is_zero();
         drop(startup);
-        self.publish_restart(server, result);
+        self.publish_restart(server, result, hung);
     }
 
-    fn publish_restart(&self, server: &Server, result: Result<Connection, StartFailure>) {
+    /// `hung` says the restart used up its whole time.
+    fn publish_restart(
+        &self,
+        server: &Server,
+        result: Result<Connection, StartFailure>,
+        hung: bool,
+    ) {
         let mut inner = self.lock_inner();
         if inner.closed {
             return;
@@ -2677,21 +2706,30 @@ impl Servers {
                 };
                 inner.rebuild_routes();
             }
-            Err(failure) => slot.fail(failure.error, None),
+            Err(failure) => {
+                slot.fail(failure.error, None);
+                slot.restart_hung = hung;
+            }
         }
         drop(inner);
         self.start_ended.notify_all();
     }
 
-    /// The registry once `server` isn't starting, or a turn's wait is over.
+    /// The registry once `server` isn't starting, or it has been for as long as a turn waits: a
+    /// turn that makes several calls to it waits once.
     fn once_start_ended(&self, server: &Server) -> MutexGuard<'_, InnerState> {
         let starting = |inner: &mut InnerState| {
             let slot = inner.slot(server);
             slot.is_some_and(|slot| matches!(slot.state, ServerState::Starting(_)))
         };
-        let (inner, wait) = (self.lock_inner(), self.turn_wait());
+        let (mut inner, wait) = (self.lock_inner(), self.turn_wait());
         if wait < self.start_limit() {
-            let waited = self.start_ended.wait_timeout_while(inner, wait, starting);
+            let began = match inner.slot(server).map(|slot| &slot.state) {
+                Some(ServerState::Starting(startup)) => startup.began,
+                _ => return inner,
+            };
+            let left = wait.saturating_sub(began.elapsed());
+            let waited = self.start_ended.wait_timeout_while(inner, left, starting);
             waited.unwrap_or_else(PoisonError::into_inner).0
         } else {
             let waited = self.start_ended.wait_while(inner, starting);
@@ -2827,7 +2865,7 @@ impl McpClientTools {
             let began =
                 std::thread::Builder::new().spawn(move || servers.restart(&starting, startup));
             if began.is_err() {
-                self.publish_restart(&server, Err(StartFailure::no_thread()));
+                self.publish_restart(&server, Err(StartFailure::no_thread()), false);
             }
         }
         // The next call waits for this same start, not behind this one.
@@ -2903,7 +2941,7 @@ impl McpClientTools {
                 times(slot.restarts),
                 view.last_error.as_deref().unwrap_or("unknown")
             )),
-            (Status::Down, _) => Some(format!(
+            (Status::Down, _) | (Status::Failed, Some(Gate::Go | Gate::Wait(_))) => Some(format!(
                 "mcpServers.{name}: down: {error}. The next call to one of its tools will {} it.{stderr}",
                 revival.act
             )),
@@ -3722,6 +3760,20 @@ mod tests {
             ..policy
         };
         assert_eq!(off.boot_retry_after(1), None);
+    }
+
+    #[test]
+    fn a_restart_that_used_up_its_time_reads_as_failed_until_another_failure() {
+        let mut slot = ServerSlot::new(entry(stdio(), false));
+        slot.tools = vec![tool(json!({"name": "poke"}))];
+        let policy = RestartPolicy::default();
+        let status = |slot: &ServerSlot| slot.view(Instant::now(), &policy).status;
+        slot.fail("the server exited".into(), None);
+        assert_eq!(status(&slot), Status::Down);
+        slot.restart_hung = true;
+        assert_eq!(status(&slot), Status::Failed);
+        slot.fail("the server exited".into(), None);
+        assert_eq!(status(&slot), Status::Down);
     }
 
     #[test]

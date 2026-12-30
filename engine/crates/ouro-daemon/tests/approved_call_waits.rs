@@ -213,6 +213,27 @@ fn an_approval_answered_while_its_server_starts_runs_once_the_server_is_up() {
 }
 
 #[test]
+fn a_message_that_comes_while_an_approved_calls_server_starts_is_answered_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reply, ..) = approve_during_a_start(dir.path(), |daemon, _| {
+        let mut hello = TurnRequest::new("approval", "hello");
+        hello.trust = Trust::Own;
+        let (tell, told) = std::sync::mpsc::channel();
+        let daemon = Arc::clone(daemon);
+        std::thread::spawn(move || {
+            let answer = daemon.run_turn(&hello, &SyntheticModel);
+            let _ = tell.send(answer.map(|report| report.text));
+        });
+        // The mock holds its start for 60 seconds, so an answer before that didn't wait for it.
+        let answer = told.recv_timeout(Duration::from_secs(40));
+        assert!(matches!(&answer, Ok(Ok(_))), "{answer:?}");
+        assert_eq!(calls(dir.path()), 0);
+        std::fs::write(dir.path().join("release"), "").unwrap();
+    });
+    assert_eq!(calls(dir.path()), 1, "{reply:?}");
+}
+
+#[test]
 fn a_sub_agent_started_after_the_wait_has_the_servers_tools() {
     let dir = tempfile::tempdir().unwrap();
     let model = Arc::new(Spawns::default());
