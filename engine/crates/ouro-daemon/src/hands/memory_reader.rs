@@ -155,7 +155,10 @@ fn named(answer: &str, count: usize) -> Option<Vec<usize>> {
         let numbered = said
             .trim_start_matches([' ', ':', '*', '`'])
             .starts_with(|c: char| c.is_ascii_digit());
-        (none || numbered || list.starts_with('[') || (own_line && !prose)).then_some(list)
+        let bare = line.starts_with(|c: char| c.is_ascii_digit())
+            && !line.contains(char::is_alphabetic);
+        let replaces = numbered || bare || list.starts_with('[');
+        (replaces || (own_line && (none || !prose))).then_some(list)
     });
     let in_marked = |after: &str| numbers(after.strip_prefix('[')?.split_once(']')?.0);
     let unmarked = || {
@@ -597,6 +600,7 @@ mod tests {
             "PICKS [3, 1]\n\n**PICKS** explained: 5 is a repeat.",
             "PICKS [3, 1]\n\nWhy these PICKS:\n- 3 is a danger\n- 1 is a clash",
             "PICKS [3, 1]\n\nThese PICKS (2 in all) cover both days.",
+            "PICKS [3, 1]\n\nI stand by these PICKS — none is a repeat.",
             "PICKS [5, 2]\n\nFinal PICKS — [3, 1]",
             "## PICKS\n[3, 1]",
             "PICKS [5, 2]\n\nOn reflection:\nPICKS = [3, 1]",
@@ -643,6 +647,7 @@ mod tests {
             "PICKS [5, 2]\n\nOn reflection:\nPICKS (revised): [3, 1]",
             "PICKS [5, 2]\n\nOn reflection:\nPICKS:\n- 3\n- 1",
             "PICKS [5, 2]\n\nOn reflection:\nPICKS: lines 3 and 1",
+            "PICKS [5, 2]\n\nOn reflection, my final PICKS:\n3, 1",
             "PICKS [5, 2]\n\nOn reflection:\nPICKS: nothing",
             // "None" of something isn't "none matters".
             "PICKS: None of the lines names the interview, but [3, 1] matter.",
