@@ -99,6 +99,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 // 12 s: iMessage recovery lane 2026-12-27, the sense's 10 s VERDICT_BY plus 2 s
 // for the response to reach us; margin is a guess, not a measured transport bound.
 const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
+/// How long a turn or a look at a chat waits for that check.
+// 3 s: agent ouroboros 2026-12-30, a look that asks answers within 5 (ouroboros#5551); guess
+const CHECK_SOON: Duration = Duration::from_secs(3);
 
 /// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
 fn receipt_timeout(transport: &str, attachments: &[AttachmentRef]) -> Duration {
@@ -8920,6 +8923,31 @@ impl Host {
             store.checked_sends(session)
         } else {
             Ok(sends)
+        }
+    }
+
+    /// [`Self::check_sends`] for someone who can't wait on a sense that says nothing: what
+    /// isn't known within [`CHECK_SOON`] is still unconfirmed here. The check goes on, and keeps
+    /// what it learns for the next look. Its thread runs `first` before anything else.
+    pub fn check_sends_soon(&self, session: &str, first: fn()) -> ouro_arc::Result<Vec<Moment>> {
+        let sends = self.inner.store.checked_sends(session)?;
+        if sends.iter().all(|s| s.kind != MomentKind::Unconfirmed) {
+            return Ok(sends);
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        let (host, chat) = (self.clone(), session.to_string());
+        let started = std::thread::Builder::new()
+            .name("ouro-sends-check".into())
+            .spawn(move || {
+                first();
+                let _ = tell.send(host.check_sends(&chat));
+            });
+        if started.is_err() {
+            return Ok(sends);
+        }
+        match told.recv_timeout(CHECK_SOON) {
+            Ok(checked) => checked,
+            Err(_) => self.inner.store.checked_sends(session),
         }
     }
 

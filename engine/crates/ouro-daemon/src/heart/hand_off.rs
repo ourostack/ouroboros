@@ -13,6 +13,7 @@
 //! that restarts cut off wakes the agent first, and is left to the board only if that tells nobody.
 
 use crate::heart::asks::{self, WaitsFor};
+use crate::heart::looks;
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
@@ -1816,7 +1817,7 @@ pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
 
 /// Whether the model has answered since `history` showed the text beginning with `head`; `None`
 /// when it doesn't show it.
-fn answered(history: &[Message], head: &str) -> Option<bool> {
+pub(super) fn answered(history: &[Message], head: &str) -> Option<bool> {
     answered_since(history, |text| text.starts_with(head))
 }
 
@@ -1861,7 +1862,7 @@ fn running_turns() -> MutexGuard<'static, Running> {
 
 /// Whether a turn runs in `session` that may hear what a job with `trust` says. One left behind for
 /// dead may never return, so it hears nothing.
-fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
+pub(super) fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
     runs(arc, session, |turn| turn.trust >= trust)
 }
 
@@ -1877,8 +1878,8 @@ fn runs(arc: &ArcStore, session: &str, like: impl Fn(&RunningTurn) -> bool) -> b
         .is_some_and(|turns| turns.iter().any(|t| like(t) && !t.turn.is_abandoned()))
 }
 
-/// A running turn's hold on the news of the jobs its chat handed off, and on what its own job is
-/// told, until it is dropped.
+/// A running turn's hold on the news of the jobs its chat handed off, on what its slow looks
+/// found ([`looks`]), and on what its own job is told, until it is dropped.
 pub(crate) struct InTurn<'a> {
     arc: &'a ArcStore,
     redactor: &'a SecretRedactor,
@@ -1955,7 +1956,8 @@ impl<'a> InTurn<'a> {
         {
             self.read.store(told(&job, &task.body), Ordering::SeqCst);
         }
-        let news = news(self.arc, &self.key.1, self.trust, history);
+        let mut news = news(self.arc, &self.key.1, self.trust, history);
+        news.extend(looks::news(self.arc, &self.key.1, self.trust, history));
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
@@ -1996,6 +1998,7 @@ impl<'a> InTurn<'a> {
         }
         if !refused {
             settle(self.arc, session, self.trust, history);
+            looks::settle(self.arc, session, self.trust, history);
         }
     }
 }

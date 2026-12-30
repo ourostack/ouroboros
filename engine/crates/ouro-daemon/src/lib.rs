@@ -295,7 +295,7 @@ fn hands_off(req: &TurnRequest) -> bool {
 
 /// The `tools` a turn for `req` holds. One in a chat has those that read and those marked for it.
 fn chat_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
-    if !hands_off(req) {
+    if !hands_off(req) && !heart::looks::is_reminder(&req.session) {
         return tools;
     }
     held_in_chat(tools, None)
@@ -1271,6 +1271,8 @@ pub struct Daemon {
     extra_tools: Vec<Arc<dyn ToolExecutor>>,
     /// The home folder of the person whose Messages this Mac may have; `None` off a Mac.
     messages_home: Option<PathBuf>,
+    /// How long a chat's turn that has said nothing yet waits for its reads.
+    looks_soon: std::time::Duration,
     /// Whether a [`BackgroundScheduler`] of this process wakes its sessions.
     wakes: Arc<AtomicBool>,
     policy: PolicyEngine,
@@ -2879,6 +2881,7 @@ impl Daemon {
             last_words: friends_living::LastWords::default(),
             custom_tools: None,
             extra_tools: Vec::new(),
+            looks_soon: heart::looks::SOON,
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
             wakes: Arc::default(),
             policy: PolicyEngine::default(),
@@ -3018,6 +3021,13 @@ impl Daemon {
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Waits this long for a chat's reads before its turn goes on without them, for a caller that
+    /// holds one on purpose.
+    pub fn with_looks_waited_for(mut self, soon: std::time::Duration) -> Self {
+        self.looks_soon = soon;
         self
     }
 
@@ -7719,7 +7729,7 @@ impl Daemon {
         let imessage_sends =
             if req.session.starts_with("imessage:") || req.session.starts_with("a2a:") {
                 let sends = match self.sense_host() {
-                    Some(host) => host.check_sends(&req.session)?,
+                    Some(host) => host.check_sends_soon(&req.session, ouro_sandbox::alike())?,
                     None => shared.arc.checked_sends(&req.session)?,
                 };
                 // Judged by the whole chat, before a trim leaves any of it out.
@@ -7798,6 +7808,10 @@ impl Daemon {
         } else {
             Answering::new(answers)
         }));
+        let lets_go = |tools| {
+            let asked = (req.reply_to.as_ref(), req.message.as_str());
+            self.letting_slow_looks_go(req, &cfg, shared, &hooks, asked, tools)
+        };
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
@@ -7807,7 +7821,7 @@ impl Daemon {
                 &req.session,
                 Arc::new(CompositeTools::new(vec![
                     rest.clone(),
-                    rest.watch(chat_tools(
+                    rest.watch(lets_go(chat_tools(
                         req,
                         self.tools_with_subagents(
                             self.new_habit_origin(
@@ -7820,7 +7834,7 @@ impl Daemon {
                             self.subagent_turn_config(req, &cfg, &evidence),
                             child_model,
                         ),
-                    )),
+                    ))),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
                 ])),
             )
@@ -8299,6 +8313,37 @@ impl Daemon {
         self.run_turn_journaled_inner(req, m_ref.as_ref(), Some(model), Some(&mut text_only))
     }
 
+    /// `tools`, of which a chat's turn lets slow reads go while whoever wrote has had no word.
+    fn letting_slow_looks_go(
+        &self,
+        req: &TurnRequest,
+        cfg: &TurnConfig,
+        shared: &SharedState,
+        hooks: &Arc<Hooks>,
+        (to, asked): (Option<&ReplyTo>, &str),
+        tools: Arc<dyn ToolExecutor>,
+    ) -> Arc<dyn ToolExecutor> {
+        let Some(to) = to.filter(|_| hands_off(req)) else {
+            return tools;
+        };
+        let chat = heart::looks::Chat {
+            session: req.session.clone(),
+            trust: req.trust,
+            to: to.arguments(),
+            asked: asked.into(),
+            place: cfg.chat.clone(),
+        };
+        Arc::new(heart::looks::Looks::new(
+            tools,
+            chat,
+            Arc::clone(&shared.arc),
+            Arc::clone(&self.redactor),
+            Arc::clone(hooks),
+            Arc::clone(&self.clock),
+            self.looks_soon,
+        ))
+    }
+
     fn deps<'a>(
         &'a self,
         model: &'a dyn ModelExecutor,
@@ -8708,6 +8753,13 @@ impl Daemon {
             let approved = checkpoint.as_ref().map(|cp| cp.tool_call.name.as_str());
             tools = held_in_chat(tools, approved);
         }
+        let to = req.reply_to.clone().map(|to| ReplyTo {
+            in_reply_to: None,
+            ..to
+        });
+        let brief = history.get(opened).map(spoken_text).unwrap_or_default();
+        let tools =
+            self.letting_slow_looks_go(req, &cfg, shared, &hooks, (to.as_ref(), &brief), tools);
         let active_tools = self.turn_tools(
             shared,
             &req.session,
@@ -8761,7 +8813,6 @@ impl Daemon {
             .and_then(|key| resume::span(&history, key))
             .map_or(opened, |(first, _, _)| first);
         let rng = OsRng;
-        let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
         let note_ran = |history: &[Message]| {
             let (before, new) = history.split_at(turn_start.min(history.len()));

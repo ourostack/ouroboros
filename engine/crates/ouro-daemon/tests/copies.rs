@@ -7443,10 +7443,18 @@ fn tool_in(chat: &str, daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Resul
         .find(|b| b["type"] == "tool_result")
         .unwrap();
     let text = result["content"].as_str().unwrap();
+    // On a slow machine a result also says how long its call took.
+    let text = text
+        .rsplit_once("\n\n[took ")
+        .map_or(text, |(said, _)| said);
     if result["is_error"] == true {
         return Err(text.into());
     }
-    Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
+    let mut out = serde_json::from_str(text).unwrap_or_else(|_| text.into());
+    if let Value::Object(out) = &mut out {
+        out.remove("took_seconds");
+    }
+    Ok(out)
 }
 
 #[cfg(unix)]
