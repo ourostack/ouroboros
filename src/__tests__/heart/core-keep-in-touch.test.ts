@@ -334,4 +334,148 @@ describe("nobody is left on read (keep in touch)", () => {
     expect(work.length).toBeGreaterThan(5)
     expect(mockEmitNervesEvent.mock.calls.filter(([event]: any[]) => event.event === "engine.keep_in_touch_held")).toHaveLength(1)
   })
+
+  describe("an answer after a held call that was never made again", () => {
+    const CHANGE = { path: "/tmp/priority.txt", content: "-100" }
+    const FALSE_DONE = "Reverted, the priority is back to what it was."
+    const TRUE_DONE = "It's back to -100 now."
+
+    /** Plays the given steps in order, each after `ms`. A string is a plain-text reply. */
+    function script(...steps: Array<[ms: number, reply: string | any[]]>) {
+      for (const [ms, reply] of steps) {
+        mockCreate.mockImplementationOnce(() => {
+          advance(ms)
+          return typeof reply === "string" ? makeStream([makeChunk(reply)]) : batch(...reply)
+        })
+      }
+    }
+    const settle = (id: string, answer: string) => [call(id, "settle", { answer, intent: "complete" })]
+    const answered = (callbacks: ChannelCallbacks) => {
+      let text = ""
+      const chunks = vi.mocked(callbacks.onTextChunk).mock
+      const clears = vi.mocked(callbacks.onClearText!).mock.invocationCallOrder
+      chunks.calls.forEach(([chunk], index) => { if (!clears.some((at) => at > chunks.invocationCallOrder[index]!)) text += chunk })
+      return text
+    }
+    const lastSent = (step: number) => JSON.stringify(mockCreate.mock.calls[step]![0].messages.at(-1))
+    const nudges = () => mockEmitNervesEvent.mock.calls.filter(([event]: any[]) => event.event === "engine.answer_skips_held_calls").length
+
+    it.each([
+      ["a settle", settle("settle_2", FALSE_DONE)],
+      ["plain text", FALSE_DONE],
+    ])("goes back once as %s, naming the call, and the change is then made", async (_how, falseDone) => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, falseDone],
+        [2_000, [call("speak_3", "speak", { message: ACK }), call("write_3", "write_file", CHANGE)]],
+        [2_000, settle("settle_4", TRUE_DONE)],
+      )
+      const { work, callbacks, run } = harness({ toolMs: 1_000 })
+
+      expect((await run()).outcome).toBe("settled")
+
+      expect(lastSent(2)).toContain("held-call-not-made")
+      expect(lastSent(2)).toContain("write_file(")
+      expect(lastSent(2)).toContain("/tmp/priority.txt")
+      expect(work.map(({ name }) => name)).toEqual(["write_file"])
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
+      expect(answered(callbacks)).toContain(TRUE_DONE)
+    })
+
+    it("goes back when the agent spoke first and then forgot the call, which it can still see was held", async () => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, [call("speak_2", "speak", { message: ACK })]],
+        [2_000, settle("settle_3", FALSE_DONE)],
+        [2_000, settle("settle_4", "I haven't changed it yet.")],
+      )
+      const { callbacks, run } = harness()
+
+      await run()
+
+      const beforeTheAnswer = mockCreate.mock.calls[2]![0].messages
+      expect(JSON.stringify(beforeTheAnswer)).toContain("not run: held:")
+      expect(lastSent(3)).toContain("held-call-not-made")
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
+    })
+
+    it("lets the answer go once the agent has been told and drops the call", async () => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_2", FALSE_DONE)],
+        [2_000, settle("settle_3", "I decided against changing it.")],
+      )
+      const { work, callbacks, run } = harness()
+
+      expect((await run()).outcome).toBe("settled")
+
+      expect(work).toEqual([])
+      expect(nudges()).toBe(1)
+      expect(answered(callbacks)).toContain("I decided against changing it.")
+    })
+
+    it("asks again when the call it was told to make is held a second time", async () => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_2", FALSE_DONE)],
+        [2_000, [call("write_3", "write_file", CHANGE)]],
+        [2_000, settle("settle_4", FALSE_DONE)],
+        [2_000, [call("speak_5", "speak", { message: ACK }), call("write_5", "write_file", CHANGE)]],
+        [2_000, settle("settle_6", TRUE_DONE)],
+      )
+      const { work, callbacks, run } = harness({ toolMs: 1_000 })
+
+      await run()
+
+      expect(nudges()).toBe(2)
+      expect(work.map(({ name }) => name)).toEqual(["write_file"])
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
+    })
+
+    it.each([
+      ["the same change", call("write_1", "write_file", CHANGE), call("write_2", "write_file", { content: "-100", path: "/tmp/priority.txt" })],
+      ["a reworded lookup", call("search_1", "web_search", { query: "soup" }), call("search_2", "web_search", { query: "soup recipes" })],
+    ])("goes out as before when the agent makes %s", async (_what, held, again) => {
+      script(
+        [20_000, [held]],
+        [2_000, [call("speak_2", "speak", { message: ACK }), again]],
+        [2_000, settle("settle_3", TRUE_DONE)],
+      )
+      const { work, run } = harness({ toolMs: 1_000 })
+
+      expect((await run()).outcome).toBe("settled")
+
+      expect(work).toHaveLength(1)
+      expect(mockCreate).toHaveBeenCalledTimes(3)
+      expect(nudges()).toBe(0)
+    })
+
+    it("still asks when the agent only read the setting it meant to change", async () => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, [call("speak_2", "speak", { message: ACK }), call("read_2", "read_file", { path: "/tmp/priority.txt" })]],
+        [2_000, settle("settle_3", FALSE_DONE)],
+        [2_000, settle("settle_4", "It isn't changed yet.")],
+      )
+      const { callbacks, run } = harness({ toolMs: 1_000 })
+
+      await run()
+
+      expect(lastSent(3)).toContain("held-call-not-made")
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
+    })
+
+    it("leaves it to the newer refusal when the call is made again and refused", async () => {
+      script(
+        [20_000, [call("read_1", "read_file", { path: "/tmp/a" })]],
+        [2_000, [call("speak_2", "speak", { message: ACK }), call("read_2", "read_file", {})]],
+        [2_000, settle("settle_3", "I couldn't read it.")],
+      )
+      const { run } = harness({ toolMs: 1_000 })
+
+      expect((await run()).outcome).toBe("settled")
+
+      expect(nudges()).toBe(0)
+    })
+  })
 })

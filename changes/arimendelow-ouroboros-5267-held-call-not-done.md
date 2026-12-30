@@ -1,0 +1,1 @@
+An agent no longer tells you a change is made when it never was. In a chat, a call it makes before it has said anything can be held until it speaks. If it never makes that call again, it's now told so once before its answer goes out, so it can make the change or say it isn't done. It can also still see later that the call was held.
