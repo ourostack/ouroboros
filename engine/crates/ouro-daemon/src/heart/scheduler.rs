@@ -1886,6 +1886,11 @@ impl BackgroundScheduler {
                 {
                     report.errors.push(e);
                 }
+                if outcome_str == "refused"
+                    && let Err(e) = super::obligations::carry::refused(arc, id)
+                {
+                    report.errors.push(e.to_string());
+                }
                 let settled = match again {
                     Some(at_ms) => arc.retry_scheduled_task(id, claim, at_ms).map(|_| ()),
                     None => arc

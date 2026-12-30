@@ -56,6 +56,9 @@ struct Carry {
     report_version: u64,
     /// No issue or live wait is confirmed. This is a failure, never a successful escalation.
     stop_reason: Option<String>,
+    /// The chat that asked was told of the stop, in fixed words.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stop_told: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +110,7 @@ impl Carry {
             self.task.clone_from(&other.task);
         }
         self.stop_reason = self.stop_reason.clone().max(other.stop_reason.clone());
+        self.stop_told |= other.stop_told;
         if self.stop_reason.is_some() {
             self.task = None;
         }
@@ -584,7 +588,9 @@ fn begun(arc: &ArcStore) -> ouro_arc::Result<BTreeMap<String, Begun>> {
             'assigned', json_extract(i.payload, '$.scheduled_steps')))
          FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
          WHERE t.status != 'pending'
-           AND json_extract(i.payload, '$.stepped') > 0
+           -- A handed-off job was given the work, even when its first turn finished no step.
+           AND (json_extract(i.payload, '$.stepped') > 0
+             OR json_extract(i.payload, '$.session') GLOB 'scheduled:handoff-*')
            AND (instr(json_extract(i.payload, '$.message'), 'Promise-Step: ') > 0
                 OR json_array_length(i.payload, '$.scheduled_steps') > 0)
            AND (instr(json_extract(i.payload, '$.session'), ':') = 0
@@ -1053,6 +1059,87 @@ fn stop_detail(ask: &str) -> String {
          acceptance is confirmed. Agent-runnable: inspect the last result and file the \
          issue, or report its exact failure and unblocker. Do not retry the work."
     )
+}
+
+/// The model refused continuation `task_id`. A further round would put the same request to it, so
+/// there is none. Kept before the task is settled, so no copy sees it over without this.
+pub(crate) fn refused(arc: &ArcStore, task_id: &str) -> ouro_arc::Result<()> {
+    let _publication = publication_lock()?;
+    let Some((id, _)) = task_id.rsplit_once('-').filter(|_| is_carry(task_id)) else {
+        return Ok(());
+    };
+    arc.transaction(|tx| {
+        let Some(record) = tx.get_record(KIND, id)? else {
+            return Ok(());
+        };
+        let mut state: Carry = serde_json::from_value(record.body)?;
+        if state.closed || state.task.as_deref() != Some(task_id) {
+            return Ok(());
+        }
+        state.stop_reason = Some(format!(
+            "The model refused to carry on promise {}, so nobody is on it. Agent-runnable: tell \
+             them it stopped and what is left as far as you know. Don't repeat, reword or retry \
+             what was refused.",
+            state.ask
+        ));
+        state.ended.insert(state.round);
+        state.task = None;
+        save(tx, id, Some(record.generation), &state)
+    })
+}
+
+/// Whether any step `task` names has been taken up here since, or is over: then its own end is
+/// not news. What becomes of the work is told by whoever has it, or by [`stopped`].
+pub(crate) fn has_taken_up(arc: &ArcStore, task: &ScheduledTask) -> bool {
+    step_refs(&task.prompt)
+        .filter_map(|key| {
+            let (ask, step) = key.rsplit_once('#')?;
+            Some(stem(ask, step.parse().ok()?))
+        })
+        .any(|id| arc.get_record(KIND, &id).is_ok_and(|r| r.is_some()))
+}
+
+/// A part whose continuations stopped, with nobody told yet: its id, the session that asked, and
+/// what was asked there.
+pub(crate) struct Stopped {
+    pub id: String,
+    pub session: String,
+    pub words: String,
+}
+
+pub(crate) fn stopped(arc: &ArcStore) -> ouro_arc::Result<Vec<Stopped>> {
+    let mut stopped = Vec::new();
+    for record in arc.list(KIND)? {
+        let state: Carry = serde_json::from_value(record.body)?;
+        if state.closed || state.stop_told || state.stop_reason.is_none() {
+            continue;
+        }
+        let Some(ask) = arc.get_record(KIND_OBLIGATIONS, &state.ask)? else {
+            continue;
+        };
+        let body = &ask.body;
+        if let Some(session) = body["origin"]["key"].as_str() {
+            stopped.push(Stopped {
+                id: record.id,
+                session: session.into(),
+                words: body["words"].as_str().unwrap_or_default().into(),
+            });
+        }
+    }
+    Ok(stopped)
+}
+
+/// The chat that asked was told that part `id` stopped, or there is none to tell.
+pub(crate) fn told_stopped(arc: &ArcStore, id: &str) -> ouro_arc::Result<()> {
+    let _publication = publication_lock()?;
+    arc.transaction(|tx| {
+        let Some(record) = tx.get_record(KIND, id)? else {
+            return Ok(());
+        };
+        let mut state: Carry = serde_json::from_value(record.body)?;
+        state.stop_told = true;
+        save(tx, id, Some(record.generation), &state)
+    })
 }
 
 /// Keep only the delivery identity and its assignment. A failed bookkeeping write

@@ -1208,3 +1208,126 @@ fn a_try_that_finished_is_told_though_another_was_refused() {
     }
     assert!(!sent[0].contains("Tell them it stopped"), "{}", sent[0]);
 }
+
+/// A model for a promise's work: `job` does the first job, `next` the session that carries on, and
+/// each reminder about the job is refused.
+fn carried_on(
+    job: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
+    next: impl Fn(&ModelRequest) -> Reply + Send + Sync + 'static,
+) -> Arc<ScriptedModel> {
+    refuses_wakes(move |prompt, request| match prompt.contains(CARRIES_ON) {
+        true => next(request),
+        false => job(request),
+    })
+}
+
+type Job = Box<dyn Fn(&ModelRequest) -> Reply + Send + Sync>;
+
+const CARRIES_ON: &str = "Carry on from the existing result";
+
+/// Does Nora's step and ticks it.
+fn finishes(request: &ModelRequest) -> Reply {
+    Ok(match has_result(request) {
+        true => say("Done."),
+        false => call(
+            "tick",
+            "track_promise",
+            json!({"action": "step", "id": "trams", "step_number": 1, "note": "The fares are in."}),
+        ),
+    })
+}
+
+fn a_step_then(end: ModelError) -> impl Fn(&ModelRequest) -> Reply + Send + Sync {
+    move |request| match has_result(request) {
+        true => Err(end.clone()),
+        false => Ok(call("look", "list_scheduled_tasks", json!({}))),
+    }
+}
+
+impl World {
+    /// Hands off the one step of what Nora asked.
+    fn hand_off_noras_step(&self) -> String {
+        let ask = json!({
+            "status": "asked", "words": "Which tram is cheaper?",
+            "createdAt": "2026-12-27T16:00:00Z",
+            "origin": {"friendId": "nora", "channel": "teams", "key": "teams:conv-nora"},
+            "steps": [{"step": "compare the fares", "done": null}],
+        });
+        self.arc()
+            .put_record(KIND_OBLIGATIONS, "trams", &ask)
+            .unwrap();
+        let mut job = comparison();
+        job["job"] = json!("Promise-Step: trams#1\nCompare tram A and tram B.");
+        self.hand_off(&job).remove(0)
+    }
+
+    fn step_is_done(&self) -> bool {
+        let ask = self.arc().get_record(KIND_OBLIGATIONS, "trams").unwrap();
+        !ask.unwrap().body["steps"][0]["done"].is_null()
+    }
+
+    /// The prompts of the turns that carried on, one for each time one was started.
+    fn carried_on(&self) -> Vec<String> {
+        let asked = self.model.requests();
+        let starts = asked.iter().filter(|request| !has_result(request));
+        let prompts = starts.map(newest_prompt);
+        prompts.filter(|p| p.contains(CARRIES_ON)).collect()
+    }
+}
+
+#[test]
+fn the_work_of_a_job_that_died_is_finished_by_another_session() {
+    let refused = || ModelError::Refused("safety".into());
+    let crashed = || ModelError::Invalid("the connection broke".into());
+    let ends: [Job; 3] = [
+        Box::new(a_step_then(refused())),
+        Box::new(move |_| Err(refused())),
+        Box::new(a_step_then(crashed())),
+    ];
+    for (n, job) in ends.into_iter().enumerate() {
+        let w = world(carried_on(job, finishes));
+        w.hand_off_noras_step();
+        for _ in 0..4 {
+            w.run_on();
+        }
+        assert!(w.step_is_done(), "case {n}");
+        let carried = w.carried_on();
+        assert_eq!(carried.len(), 1, "case {n}: one session took it up");
+        assert!(
+            carried[0].contains("Which tram is cheaper?")
+                && !carried[0].contains("Compare tram A and tram B."),
+            "from what was asked, not from the brief: {}",
+            carried[0]
+        );
+        assert_eq!(
+            w.sent(),
+            Vec::<String>::new(),
+            "case {n}: nothing to be told"
+        );
+    }
+}
+
+#[test]
+fn work_that_is_refused_again_stops_and_its_chat_is_told_once() {
+    let refused = || ModelError::Refused("safety".into());
+    let w = world(carried_on(a_step_then(refused()), move |_| Err(refused())));
+    w.hand_off_noras_step();
+    for _ in 0..12 {
+        w.run_on();
+    }
+    assert!(!w.step_is_done());
+    assert_eq!(w.carried_on().len(), 1, "a refusal isn't tried again");
+    assert_eq!(
+        w.teams
+            .as_ref()
+            .unwrap()
+            .sent()
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Something you asked me for stopped before it was done, and it isn't running now. You \
+             asked: \"Which tram is cheaper?\""
+        ]
+    );
+}

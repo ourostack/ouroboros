@@ -1,0 +1,1 @@
+When a handed-off job dies before its work is done, the chat is told only if nobody could take the work up. The agent's follow-up for the promise carries it on, also when the job's very first turn was refused. If the model refuses that follow-up too, there is no further try: the chat that asked gets one fixed line. The same line goes out when all five follow-ups got nowhere.

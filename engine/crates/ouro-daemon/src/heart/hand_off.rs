@@ -1087,10 +1087,12 @@ pub(crate) struct Unheard {
     pub stopped: bool,
     pub refused: bool,
     pub plain: Plain,
+    /// It names a step of a promise, so another session may be about to take the work up.
+    pub may_be_taken_up: bool,
 }
 
 /// The jobs whose news was lost with the reminder that carried it, until each goes on or is
-/// cancelled.
+/// cancelled. One whose work another session took up isn't: that session has it now.
 pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
     let elsewhere = arc.elsewhere();
     let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
@@ -1105,7 +1107,8 @@ pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
         let lost = task(&wake.id)?.status == "failed"
             && of_job.status != "cancelled"
             && !elsewhere(of_job.machine_id.as_deref());
-        lost.then_some(Unheard {
+        let taken_up = || wake.stopped && super::obligations::carry::has_taken_up(arc, &of_job);
+        (lost && !taken_up()).then(|| Unheard {
             id: rec.id,
             wake: wake.id,
             asker: job.asker,
@@ -1114,6 +1117,10 @@ pub(crate) fn unheard(arc: &ArcStore) -> Vec<Unheard> {
             stopped: wake.stopped,
             refused: wake.refused,
             plain: wake.plain,
+            may_be_taken_up: wake.stopped
+                && super::obligations::step_refs(&of_job.prompt)
+                    .next()
+                    .is_some(),
         })
     });
     jobs.collect()
@@ -1180,6 +1187,23 @@ pub(crate) fn told_plainly(arc: &ArcStore, id: &str, how: Plain) -> Result<(), S
         }
         Ok(())
     })
+}
+
+/// What a chat is told of an ask of its own, in `words`, that nobody is on any more.
+pub(crate) fn stopped_word(id: &str, sense: String, chat: String, words: &str) -> PlainWord {
+    let mut text =
+        "Something you asked me for stopped before it was done, and it isn't running now."
+            .to_string();
+    if !words.trim().is_empty() {
+        text.push_str(&format!(" You asked: \"{}\"", start_of(words)));
+    }
+    PlainWord {
+        sense,
+        chat,
+        in_reply_to: None,
+        text,
+        key: format!("promise_stopped:{id}"),
+    }
 }
 
 /// The start of `words` on one line, enough to know them by.
