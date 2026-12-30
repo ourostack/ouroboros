@@ -840,7 +840,8 @@ fn red_prompt(name: &str, host: &str, agent: &str, fresh: &[String]) -> String {
          `ssh {host} '~/.local/bin/ouro-v2 doctor --bundle ~/AgentBundles/{agent}.ouro'`. If it \
          is in hand and has to wait for a day, stop the reminders until then: `ouro-v2 doctor \
          --agent {agent} --on {host} --in-hand <area> --owner <track/task or org/repo#123> \
-         --until <YYYY-MM-DDTHH:MMZ>`.",
+         --until <YYYY-MM-DDTHH:MMZ>`. That stops them only on the machine you run it on, so \
+         run it on each machine you run on.",
         fresh.len(),
         fresh.join("\n"),
         SAY_AGAIN.as_secs() / 3600,

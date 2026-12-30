@@ -1224,6 +1224,8 @@ fn a_peers_red_line_in_hand_here_wakes_nobody_until_its_day() {
     assert_eq!(woken.len(), 1);
     let says = "--agent ouroboros --on aris-mac-mini --in-hand <area> --owner";
     assert!(woken[0].prompt.contains(says), "{}", woken[0].prompt);
+    let each = "run it on each machine you run on";
+    assert!(woken[0].prompt.contains(each), "{}", woken[0].prompt);
 
     let line = Red {
         area: "copies",

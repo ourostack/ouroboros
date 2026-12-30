@@ -673,7 +673,7 @@ pub(crate) fn in_hand(
         )
     })?;
     let mut summary = format!(
-        "{agent}'s {} line on {} is in hand with {} until {until}: no reminders of it before then. It stays red, and another problem is still told",
+        "{agent}'s {} line on {} is in hand with {} until {until}: no reminders of it from this machine before then. It stays red, and another problem is still told",
         line.area,
         member.ssh.as_deref().unwrap_or("this machine"),
         ask.owner
