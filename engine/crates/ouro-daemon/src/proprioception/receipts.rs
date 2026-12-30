@@ -21,9 +21,9 @@ pub(crate) const COUNT: &str = "with another agent, count receipts, not voices: 
     output from this turn, or say you don't know. Agreeing within one message is a sign to slow down.";
 
 /// The tools `turn` called to find something out or change it, each once, in order.
-pub(crate) fn ran(turn: &[Message]) -> Vec<String> {
+pub(crate) fn ran<'m>(turn: impl IntoIterator<Item = &'m Message>) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    for (_, name, _) in turn.iter().flat_map(Message::tool_uses) {
+    for (_, name, _) in turn.into_iter().flat_map(Message::tool_uses) {
         if !TALK.contains(&name) && !names.iter().any(|n| n == name) {
             names.push(name.into());
         }

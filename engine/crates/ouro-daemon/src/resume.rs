@@ -188,6 +188,17 @@ pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
     sent
 }
 
+/// Turn `key`'s own messages from all its attempts, without what another turn wrote between them.
+pub(crate) fn own<'h>(history: &'h [Message], key: &str) -> impl Iterator<Item = &'h Message> {
+    let mut own = false;
+    history.iter().filter(move |message| {
+        if let Some(turn) = turn_key(message) {
+            own = turn == key;
+        }
+        own
+    })
+}
+
 /// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint
 /// holds until the turn goes on.
 pub(crate) fn with_cut_step(history: &[Message], waiting: &ApprovalCheckpoint) -> Vec<Message> {
