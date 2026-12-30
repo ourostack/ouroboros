@@ -3061,6 +3061,7 @@ impl Host {
         let mut ctx = Ctx {
             origin: ApprovalOrigin {
                 key: job.key.clone(),
+                continuations: Vec::new(),
                 friend_id: sender.friend_id.clone(),
                 trust: sender.effective,
             },
@@ -4014,7 +4015,7 @@ impl Host {
 
     /// Whether the turn wrote to the chat it answers, with `send_message`, before it failed.
     fn wrote_here(&self, ctx: &Ctx<'_>) -> bool {
-        self.wrote_in(&ctx.session_id, &ctx.origin.key, ctx.job)
+        self.wrote_in(&ctx.session_id, Some(&ctx.origin), ctx.job)
             .unwrap_or_else(|error| {
                 self.alert("delivery_check_failed", &ctx.job.key, &error);
                 false
@@ -4029,15 +4030,19 @@ impl Host {
             .map_err(|e| e.to_string())?
         {
             Some(Decided::Approval(approved)) => {
-                let key = approved.origin.as_ref().map_or(&job.key, |o| &o.key);
-                self.wrote_in(&approved.session_id, key, job)
+                self.wrote_in(&approved.session_id, approved.origin.as_ref(), job)
             }
-            None => self.wrote_in(&session_of(ck, &job.params), &job.key, job),
+            None => self.wrote_in(&session_of(ck, &job.params), None, job),
         }
     }
 
     /// An approval may arrive in the main chat for a turn that opened in a thread.
-    fn wrote_in(&self, session: &str, key: &str, job: &Job) -> Result<bool, String> {
+    fn wrote_in(
+        &self,
+        session: &str,
+        origin: Option<&ApprovalOrigin>,
+        job: &Job,
+    ) -> Result<bool, String> {
         let Some((transport, chat)) = session.split_once(':') else {
             return Ok(false);
         };
@@ -4058,11 +4063,15 @@ impl Host {
             message_id: None,
             in_reply_to: None,
         };
-        // A resume writes under the original turn. After the approval is spent,
-        // carry_on starts a new turn under the approval message's key.
         let runner = &self.inner.runner;
-        Ok(runner.already_sent(session, key, &to)?
-            || (key != job.key && runner.already_sent(session, &job.key, &to)?))
+        if let Some(origin) = origin {
+            for key in std::iter::once(&origin.key).chain(&origin.continuations) {
+                if key != &job.key && runner.already_sent(session, key, &to)? {
+                    return Ok(true);
+                }
+            }
+        }
+        runner.already_sent(session, &job.key, &to)
     }
 
     /// Runs the recovery turn for a turn that failed without an answer. It runs in the same
@@ -4652,6 +4661,7 @@ impl Host {
                 let (key, _) = pending.out_key.strip_prefix("out:")?.rsplit_once(':')?;
                 Some(ApprovalOrigin {
                     key: key.into(),
+                    continuations: Vec::new(),
                     friend_id: None,
                     trust: Trust::Stranger,
                 })
@@ -4952,7 +4962,7 @@ impl Host {
                 return Some(false);
             }
         };
-        let already_sent = match self.wrote_in(&approved.session_id, &ctx.origin.key, ctx.job) {
+        let already_sent = match self.wrote_in(&approved.session_id, Some(&ctx.origin), ctx.job) {
             Ok(sent) => sent,
             Err(error) => {
                 self.alert("refusal_delivery_unreadable", &ctx.job.key, &error);
@@ -5127,6 +5137,9 @@ impl Host {
         disposition: Option<ResumedDisposition>,
     ) -> bool {
         ctx.sender.effective = approved.trust(ctx.sender.effective);
+        if ctx.job.key != ctx.origin.key && !ctx.origin.continuations.contains(&ctx.job.key) {
+            ctx.origin.continuations.push(ctx.job.key.clone());
+        }
         let note = carry_on_note(approved, disposition);
         self.run_model(ctx, ck, &approved.session_id, note, Vec::new())
     }

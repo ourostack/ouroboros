@@ -1130,11 +1130,29 @@ fn a_denial_cut_off_by_an_outage_carries_on_with_what_was_decided() {
 
 #[test]
 fn a_failed_continuation_counts_its_own_answer_in_the_approved_thread() {
+    check_continuation_answer(false, false);
+}
+
+#[test]
+fn a_second_approval_keeps_the_continuations_answer_after_failure_or_crash() {
+    check_continuation_answer(true, false);
+    check_continuation_answer(true, true);
+}
+
+fn check_continuation_answer(second: bool, crash: bool) {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));
-    let mut runner = FnRunner::new(|req, _| {
+    let mut runner = FnRunner::new(move |req, _| {
         if req.text == "deploy it" {
             return TurnReply::NeedsApproval(deploy_prompt());
+        }
+        if second && !req.clean_context {
+            return TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: "cp2".into(),
+                digest: "dig2".into(),
+                summary: "Run `publish`".into(),
+                ..deploy_prompt()
+            });
         }
         TurnReply::Failed {
             retryable: false,
@@ -1142,12 +1160,16 @@ fn a_failed_continuation_counts_its_own_answer_in_the_approved_thread() {
             detail: "failed after writing".into(),
         }
     });
-    Arc::get_mut(&mut runner).unwrap().resume = Box::new(|_| TurnReply::Failed {
-        retryable: true,
-        outage: true,
-        detail: "provider unreachable".into(),
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(move |decision| {
+        let first = decision.checkpoint_id == "cp1";
+        assert!(first || !crash, "crash after answering the second approval");
+        TurnReply::Failed {
+            retryable: first,
+            outage: first,
+            detail: "provider unreachable".into(),
+        }
     });
-    let rig = host_on(dir.path(), &clock, runner.clone());
+    let rig = host_on_with_attempts(dir.path(), &clock, runner.clone(), 2);
     let (client, rec) = connected(&rig);
     let mut request = dm("a1", "deploy it");
     request.thread_id = Some("release".into());
@@ -1160,7 +1182,7 @@ fn a_failed_continuation_counts_its_own_answer_in_the_approved_thread() {
     *runner.wrote_as.lock().unwrap() = Some(turn_key("a2"));
     *runner.wrote_in.lock().unwrap() =
         Some(("chat-dm:c1#release".into(), "chat:c1#release".into()));
-    runner.wrote.store(true, Ordering::SeqCst);
+    runner.wrote.store(!second, Ordering::SeqCst);
     clock.advance(15_000);
     assert_eq!(rig.host.poll_outage_replays(), 1);
     assert!(rig.host.wait_idle(T));
@@ -1169,6 +1191,31 @@ fn a_failed_continuation_counts_its_own_answer_in_the_approved_thread() {
         "carry_on"
     );
     assert_eq!(turn(&rig, "a2"), (TurnStatus::Completed, 2));
+    if second {
+        assert!(rec.texts().last().unwrap().contains("publish"));
+        stop(rig, client);
+        runner.wrote.store(true, Ordering::SeqCst);
+        let rig = host_on_with_attempts(dir.path(), &clock, runner, 1);
+        let (client, rec) = connected(&rig);
+        client.send_inbound(&dm("a3", "1")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let expected = if crash {
+            TurnStatus::Abandoned
+        } else {
+            TurnStatus::Completed
+        };
+        assert_eq!(turn(&rig, "a3"), (expected, 1));
+        let decision = rig
+            .store
+            .side_effect_payload(&format!("decisions:turn:{}", turn_key("a3")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision["checkpoint_id"], "cp2");
+        assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+        assert!(rig.store.owed_inbound(0).unwrap().is_empty());
+        stop(rig, client);
+        return;
+    }
     assert_eq!(rec.texts(), before);
     assert!(rig.store.owed_inbound(0).unwrap().is_empty());
     stop(rig, client);
