@@ -938,8 +938,11 @@ fn told_of_quiet(history: &[Message], before_ms: Option<u64>) -> String {
         claim();
     }
     w.clock.advance(16 * MINUTE);
-    let wake = scan().remove(0);
-    arc.get_scheduled_task(&wake).unwrap().unwrap().body.prompt
+    let fired = scan();
+    assert!(fired.is_empty(), "{fired:?}");
+    let news = w.news();
+    assert_eq!(news.len(), 1, "{news:#?}");
+    news[0].clone()
 }
 
 fn shell(id: &str, command: &str) -> ContentBlock {
@@ -1054,7 +1057,9 @@ fn a_retry_that_goes_quiet_is_not_said_to_be_still_to_come() {
         }
         let (daemon, clock) = seen.get().unwrap();
         clock.advance(16 * MINUTE);
-        assert_eq!(scan(daemon, clock.now_ms()).fired.len(), 1);
+        let found = scan(daemon, clock.now_ms());
+        assert!(found.errors.is_empty(), "{:?}", found.errors);
+        assert!(found.fired.is_empty(), "{:?}", found.fired);
         Ok(say("Here at last."))
     }));
     let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock)));
