@@ -368,7 +368,18 @@ fn first_guess_session_and_obligation_selectors_work_and_reject_conflicts() {
     for args in [
         &["sessions", "texts-sam", "--show", "other"][..],
         &["sessions", "--session", "texts-sam", "--show", "other"],
+        &["sessions", "texts-sam", "--message", "message-id"],
+        &[
+            "sessions",
+            "--session",
+            "texts-sam",
+            "--message",
+            "message-id",
+        ],
+        &["sessions", "--show", "texts-sam", "--message", "message-id"],
         &["obligations", "--all", "--status", "pending"],
+        &["obligations", "--all=false"],
+        &["obligations", "--all=garbage"],
         &["obligations", "--to", "Sam", "--friend", "jordan"],
     ] {
         assert_eq!(call(args).exit, EXIT_USAGE, "{args:?}");

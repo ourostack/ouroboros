@@ -1764,7 +1764,15 @@ fn parse_command(
             }
             flags.insert("friend".into(), to);
         }
-        if flags.remove("all").is_some() {
+        if let Some(all) = flags.remove("all") {
+            if all.is_some() {
+                return Err(Usage {
+                    thing: "--all".into(),
+                    problem: "--all does not take a value".into(),
+                    fix: "use --all to include closed promises, or omit it".into(),
+                    valid: vec!["--all".into()],
+                });
+            }
             if flags
                 .get("status")
                 .is_some_and(|s| s.as_deref() != Some("all"))
@@ -1785,13 +1793,17 @@ fn parse_command(
         if usize::from(positional.is_some())
             + usize::from(alias.is_some())
             + usize::from(flags.contains_key("show"))
+            + usize::from(flags.contains_key("message"))
             > 1
         {
             return Err(Usage {
                 thing: "sessions".into(),
                 problem: "more than one session selector was given".into(),
-                fix: "pass one session id, --session or --show".into(),
-                valid: vec!["--show <session-id>".into()],
+                fix: "pass one session id, --session, --show or --message".into(),
+                valid: vec![
+                    "--show <session-id>".into(),
+                    "--message <message-id>".into(),
+                ],
             });
         }
         if let Some(session) = positional.or(alias) {
