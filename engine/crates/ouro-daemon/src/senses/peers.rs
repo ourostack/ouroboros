@@ -1577,6 +1577,13 @@ mod tests {
             ("timed out reading response", Some(true), true, 1),
             ("timed out reading response", Some(true), false, 1),
             ("timed out reading response", Some(false), true, 0),
+            ("Dns Failed: resolve dns name", None, true, 1),
+            (
+                "Connect error: Network is down (os error 50)",
+                None,
+                true,
+                1,
+            ),
             ("connection refused", None, true, 0),
         ] {
             let dir = tempfile::tempdir().unwrap();
