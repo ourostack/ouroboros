@@ -541,14 +541,13 @@ fn outbound_attachments_are_noted_not_silently_dropped() {
     let text = r.fake.posts()[0].body["text"].as_str().unwrap().to_string();
     assert_eq!(
         text,
-        "here you go\n\n(2 attachments not delivered: Teams takes only pictures from an \
-         agent)\n- `Q3 report final.pdf` (application/pdf, 12.1 KB)\n- `attachment 2` \
+        "here you go\n\n(2 attachments not delivered)\n- `Q3 report final.pdf` (application/pdf, 12.1 KB)\n- `attachment 2` \
          (image/png, 512 B)"
     );
     assert_eq!(
         err.message,
-        "The text and 0 of 2 files arrived; don't send those again. `Q3 report final.pdf` didn't: \
-         its file isn't here. `a file` didn't: its file isn't here."
+        "The text arrived. `Q3 report final.pdf` didn't arrive: its file isn't here. \
+         `attachment 2` didn't arrive: its file isn't here. Don't send again what arrived."
     );
     let noted = r.events("attachments_not_delivered");
     assert_eq!(noted.len(), 1);
@@ -568,7 +567,7 @@ fn attachment_note_stands_alone_counts_the_overflow_and_trims_long_labels() {
     assert_eq!(err.data, Some(json!({"partial": true})));
     let text = r.fake.posts()[0].body["text"].as_str().unwrap().to_string();
     assert!(
-        text.starts_with("(12 attachments not delivered:"),
+        text.starts_with("(12 attachments not delivered)"),
         "the note stands alone: {text}"
     );
     assert!(text.contains(&format!("- `{}\u{2026}` (", "n".repeat(79))));
@@ -586,7 +585,7 @@ fn attachment_note_stands_alone_counts_the_overflow_and_trims_long_labels() {
     )];
     err_of(r.handler.outbound(one));
     let text = r.fake.posts()[1].body["text"].as_str().unwrap().to_string();
-    assert!(text.contains("(1 attachment not delivered:"), "{text}");
+    assert!(text.contains("(1 attachment not delivered)"), "{text}");
     assert!(text.ends_with("- `a.txt` (text/plain, 3.0 GB)"), "{text}");
 }
 
@@ -609,7 +608,7 @@ fn stream_attachments_are_listed_under_the_final_text() {
     r.handler.outbound(fin).unwrap();
     let text = &r.chat()[0].0;
     assert!(
-        text.starts_with("Partial answer\n\n(1 attachment not delivered:"),
+        text.starts_with("Partial answer\n\n(1 attachment not delivered)"),
         "{text}"
     );
     assert!(text.contains("- `one.png` (image/png, 10 B)"), "{text}");
@@ -699,8 +698,10 @@ fn pictures_arrive_inside_their_own_messages_under_the_words() {
             ("image/png".into(), name.into(), small.clone())
         );
     }
-    // The same send again posts nothing more.
-    r.handler.outbound(p).unwrap();
+    // The same send again posts nothing more and says the same.
+    let again = r.handler.outbound(p).unwrap();
+    assert_eq!(again.external_message_id, "m1");
+    assert_eq!(again.other_message_ids, ["m2", "m3"]);
     assert_eq!(r.fake.posts().len(), 3);
 
     let mut alone = msg("alone", " ");
@@ -724,17 +725,8 @@ fn a_picture_too_big_for_teams_is_made_to_fit() {
     r.handler.outbound(p).unwrap();
     let (mime, name, bytes) = shown(&r.fake.posts()[0].body);
     assert!(bytes.len() <= 1024 * 1024);
-    assert_eq!(
-        name,
-        if mime == "image/png" {
-            "wide.png"
-        } else {
-            "wide.jpg"
-        }
-    );
-    if mime == "image/png" {
-        assert_eq!(bytes[16..24], [0, 0, 4, 0, 0, 0, 1, 0], "1024 by 256");
-    }
+    assert_eq!((mime.as_str(), name.as_str()), ("image/png", "wide.png"));
+    assert_eq!(bytes[16..24], [0, 0, 4, 0, 0, 0, 1, 0], "1024 by 256");
 }
 
 /// #5503: the words arrive whatever becomes of the files, and the agent hears which didn't.
@@ -752,15 +744,16 @@ fn a_refused_file_takes_no_words_with_it() {
     let err = err_of(r.handler.outbound(p.clone()));
     assert_eq!(
         err.message,
-        "The text and 1 of 3 files arrived; don't send those again. `notes.pdf` didn't: Teams \
-         takes only pictures from an agent. `one.png` didn't: connector answered HTTP 413."
+        "The text arrived. `notes.pdf` didn't arrive: Teams takes only pictures from an agent. \
+         `one.png` didn't arrive: connector answered HTTP 413. `two.png` arrived. Don't send \
+         again what arrived."
     );
     assert_eq!(err.data, Some(json!({"partial": true})));
     let chat = r.fake.chat();
     assert!(
         chat[0]
             .text
-            .starts_with("Here you go\n\n(1 attachment not delivered:")
+            .starts_with("Here you go\n\n(1 attachment not delivered)")
     );
     assert_eq!(
         chat.len(),
@@ -769,8 +762,33 @@ fn a_refused_file_takes_no_words_with_it() {
     );
     // Asked again, it says the same and posts nothing.
     let posts = r.fake.posts().len();
-    err_of(r.handler.outbound(p));
+    assert_eq!(err_of(r.handler.outbound(p)).message, err.message);
     assert_eq!(r.fake.posts().len(), posts);
+
+    // A refusal is still told once a later picture, held up at first, has gone.
+    let mut p = msg("k2", "");
+    p.attachments = vec![
+        staged(dir.path(), "one.png", "image/png", &png(3, 2)),
+        staged(dir.path(), "two.png", "image/png", &png(2, 3)),
+        staged(dir.path(), "three.png", "image/png", &png(2, 3)),
+    ];
+    r.fake.fail_next(413, None);
+    r.fake.fail_next(429, None);
+    let held = err_of(r.handler.outbound(p.clone()));
+    assert_eq!(held.code, code::RETRYABLE);
+    assert_eq!(
+        held.message,
+        "`one.png` didn't arrive: connector answered HTTP 413. `two.png` didn't get an answer: \
+         connector answered HTTP 429. `three.png` wasn't tried. Don't send again what arrived."
+    );
+    // What went is counted by file, so one that can only be read later isn't sent in its place.
+    let before = r.fake.posts().len();
+    let then = err_of(r.handler.outbound(p));
+    assert!(
+        then.message.starts_with("`one.png` didn't arrive: "),
+        "{then:?}"
+    );
+    assert_eq!(r.fake.posts().len(), before + 2);
 }
 
 #[test]
@@ -785,7 +803,7 @@ fn a_picture_whose_answer_is_lost_is_not_posted_twice() {
     assert!(
         first
             .message
-            .starts_with("The text and 0 of 1 files arrived;"),
+            .starts_with("The text arrived. `one.png` didn't get an answer: "),
         "{first:?}"
     );
     r.restart_from("then.json");
