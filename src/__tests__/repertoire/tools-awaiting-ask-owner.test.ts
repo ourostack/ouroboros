@@ -124,6 +124,12 @@ describe("resolve_await ask_owner", () => {
     expect(telegram).not.toHaveBeenCalled()
   })
 
+  it("tells the owner what was tried and what only they can give, between the question and the choices", async () => {
+    await fileAwaitDef.handler({ name: "chef", condition: "c", cadence: "30m", alert: "telegram" }, ownerCtx)
+    await resolveAwaitDef.handler({ name: "chef", ...ASK, why: "Three other copies failed too.\nThe next one costs money." }, ownerCtx)
+    expect(notifyOwner.mock.calls[0]![0].text).toBe(`${QUESTION}\n\nThree other copies failed too. The next one costs money.${LIST}`)
+  })
+
   it("asks again for a refiled await that reuses the name, because each instance has its own notice id", async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date("2026-10-08T10:00:00.000Z"))
