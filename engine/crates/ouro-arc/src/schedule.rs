@@ -1086,6 +1086,9 @@ fn parse_receipt_record(rec: Record) -> Option<HabitReceipt> {
     Some(receipt)
 }
 
+/// How the id of a task starts that wakes the agent for this machine's messages that failed.
+pub const UNANSWERED_WAKE: &str = "unanswered-";
+
 impl ArcStore {
     /// A private one-shot due on this machine now. The caller may save it in the same
     /// transaction as the event that needs the agent's attention.
@@ -1314,11 +1317,15 @@ impl ArcStore {
         self.transaction(|tx| {
             let here = remembered(tx)?;
             // A monitor's wake is for the machine whose job or events it watches, and a handed-off
-            // job is told of only by the machine it was handed off on.
+            // job is told of only by the machine it was handed off on. Failed messages are only in
+            // the store of the machine they came in on.
             let watched_elsewhere = |t: &ScheduledTask| {
                 let elsewhere = t.machine_id.is_some() && here.is_some() && t.machine_id != here;
                 let kept = |kind| matches!(tx.get_record(kind, &t.id), Ok(Some(_)));
-                elsewhere && (kept(KIND_JOB_MONITORS) || kept(crate::jobs::KIND_HAND_OFFS))
+                elsewhere
+                    && (t.id.starts_with(UNANSWERED_WAKE)
+                        || kept(KIND_JOB_MONITORS)
+                        || kept(crate::jobs::KIND_HAND_OFFS))
             };
             let mut candidates: Vec<(ScheduledTask, u64)> = tx
                 .list_records(KIND_SCHEDULED_TASKS)?
@@ -2470,5 +2477,23 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(latest.id, "rcpt-4");
+    }
+
+    /// Only the machine the messages came in on has them, so any other would find none and end it.
+    #[test]
+    fn a_wake_for_failed_messages_stays_with_the_machine_they_came_in_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("arc.db")).unwrap();
+        store.set_machine("kitchen").unwrap();
+        for id in [format!("{UNANSWERED_WAKE}1"), "wake-1".into()] {
+            let task = store.wake_task(id, "Wake".into(), "Look.".into(), "family", 1_000);
+            store.create_local_task(&task, None).unwrap();
+        }
+        store.set_machine("studio").unwrap();
+        let claim = || store.claim_due_scheduled_task(1_000, "claim", false, &[]);
+        assert_eq!(claim().unwrap().unwrap().task.id, "wake-1");
+        assert!(claim().unwrap().is_none());
+        store.set_machine("kitchen").unwrap();
+        assert_eq!(claim().unwrap().unwrap().task.id, "unanswered-1");
     }
 }

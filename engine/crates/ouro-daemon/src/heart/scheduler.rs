@@ -1834,8 +1834,8 @@ impl BackgroundScheduler {
         report.errors.push(error);
     }
 
-    /// Runs the turn of a claimed task and settles the task by how it went. False when its session
-    /// turned out busy and the claim was released.
+    /// Runs the turn of a claimed task and settles the task by how it went. False when no turn
+    /// ran: its session was busy and the claim was released, or it had nothing left to tell.
     fn run_task(
         &self,
         arc: &ArcStore,
@@ -1843,6 +1843,19 @@ impl BackgroundScheduler {
         now_ms: u64,
         report: &mut TickReport,
     ) -> bool {
+        let unanswered = claimed.task.id.starts_with(ouro_arc::UNANSWERED_WAKE);
+        if unanswered {
+            let (id, claim) = (&claimed.task.id, &claimed.claim_token);
+            match self.daemon.unanswered_prompt(arc, id, claim) {
+                Ok(Some(prompt)) => claimed.task.prompt = prompt,
+                Ok(None) => return false,
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    self.release(arc, &claimed, report);
+                    return false;
+                }
+            }
+        }
         // A peer that changed its key since the task was made is reached at its DID now.
         let root = self.daemon.bundle().root();
         let address = |conv: &str| BundleFriends::new(root).current_did(conv);
@@ -2253,7 +2266,7 @@ impl BackgroundScheduler {
                         (_, _, other) => Some(format!("its turn ended `{other}`")),
                     };
                     let went = Went {
-                        key,
+                        key: key.clone(),
                         text: wrote,
                         stopped,
                         again: again.is_some(),
@@ -2266,8 +2279,10 @@ impl BackgroundScheduler {
                         .errors
                         .extend(told.and_then(std::result::Result::err));
                 }
+                let daemon = Arc::clone(&self.daemon);
                 self.close(arc, &run_session, report, move |arc| match again {
                     Some(at_ms) => arc.retry_scheduled_task(&id, &claim, at_ms).map(|_| ()),
+                    None if unanswered => daemon.unanswered_told(arc, &key, &id, &claim),
                     None => arc
                         .complete_scheduled_task(&id, &claim, &task_outcome)
                         .map(|_| ()),
