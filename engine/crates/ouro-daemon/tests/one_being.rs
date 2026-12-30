@@ -1897,6 +1897,14 @@ fn the_first_turn_names_the_step_nobody_has_even_on_a_busy_card() {
     let first = board("cli:reader");
     let direct = restricted();
     clock.advance(MIN);
+    let waiting = board("cli:waiting");
+    assert!(
+        waiting.contains("nobody linked: #1 check proof; watch back: #2 check proof"),
+        "{waiting}"
+    );
+    let scan = ouro_daemon::heart::monitors::scan(&d, clock.now_ms());
+    assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+    assert_eq!(scan.fired, ["back"]);
     let expired = board("cli:later");
     println!("FIRST\n{first}\nDIRECT\n{direct}\nEXPIRED\n{expired}");
     let finish = |fields: serde_json::Value| {
