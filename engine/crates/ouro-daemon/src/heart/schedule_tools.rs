@@ -1353,7 +1353,7 @@ impl ToolExecutor for ScheduleTools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat: what to do, and the files, links and facts it needs."},
+                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat: what to do, and the files, links and facts it needs. Write a limit as what mustn't happen, such as new spending, or a step the person kept for themselves. Don't tell it to stop and ask them just because a site may want a code or a sign-in: it tries the ways it's allowed first, and asks only for what's really missing."},
                         "done_when": {"type": "string", "description": "With job: what is true when it is done, so the result can be checked."},
                         "words": {"type": "string", "description": "With job: what the person wrote, copied letter for letter. Needed with answer_to."},
                         "part_of": {"type": "string", "description": "With job: the plan this belongs to, so it's done as part of that and not beside it. Always give it. Look before you hand off: an open card, or a bigger ask of theirs, that this helps finish or would change. Give its `track/slug` and which part, once you've opened it. If nothing covers it, say where you looked."},
