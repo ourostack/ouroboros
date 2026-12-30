@@ -6958,10 +6958,8 @@ impl Daemon {
             }
             Found::Reply(text) => {
                 // An earlier attempt ran them on a token of its own.
-                if let (TurnMailbox::Caller(cancel), Some((start, _, end))) =
-                    (&mailbox, resume::span(&history, key))
-                {
-                    let tools = receipts::ran(&history[start..end]);
+                if let TurnMailbox::Caller(cancel) = &mailbox {
+                    let tools = receipts::ran(resume::own(&history, key));
                     self.steering.note_ran(&req.session, cancel, tools);
                 }
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
@@ -7324,7 +7322,7 @@ impl Daemon {
                 .note_cut(&chat_history.shown()[..trim.messages_dropped]);
         }
         let note_ran = |history: &[Message]| {
-            let tools = receipts::ran(history.get(mine..).unwrap_or_default());
+            let tools = receipts::ran(resume::own(history.get(mine..).unwrap_or_default(), key));
             self.steering.note_ran(&req.session, &cancel, tools);
         };
         note_ran(&history);
@@ -7972,7 +7970,9 @@ impl Daemon {
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
         let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
         let note_ran = |history: &[Message]| {
-            let tools = receipts::ran(history.get(opened..).unwrap_or_default());
+            let (before, new) = history.split_at(turn_start.min(history.len()));
+            let earlier = original_key.iter().flat_map(|key| resume::own(before, key));
+            let tools = receipts::ran(earlier.chain(new));
             self.steering.note_ran(&req.session, &cancel, tools);
         };
         note_ran(&history);
