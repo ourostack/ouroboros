@@ -809,15 +809,17 @@ impl MemoryTools {
         let mut body = record.body.clone();
         let publication =
             crate::heart::obligations::carry::publication_lock().map_err(|e| e.to_string())?;
-        if kind == KIND_OBLIGATIONS {
+        let reporting = if kind == KIND_OBLIGATIONS {
             crate::heart::obligations::carry::inherit_report_revision(
                 &self.store,
                 &id,
                 &ctx.session_id,
                 &mut body,
             )
-            .map_err(|e| e.to_string())?;
-        }
+            .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
         let Some(obj) = body.as_object_mut() else {
             return Err(format!(
                 "promise `{id}` is not a JSON object; inspect it with arc_query"
@@ -839,6 +841,7 @@ impl MemoryTools {
         } else {
             Value::Null
         };
+        crate::heart::obligations::carry::acknowledge_report(&mut body, reporting);
         let title = current
             .first()
             .map(|hit| hit.title.clone())

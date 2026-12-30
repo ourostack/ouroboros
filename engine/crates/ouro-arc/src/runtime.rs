@@ -64,15 +64,20 @@ fn write_approval_disposition(conn: &rusqlite::Connection, key: &str, payload: &
 }
 
 impl Tx<'_> {
-    /// Claiming an occurrence is not evidence that its model took a step.
-    pub fn scheduled_turn_stepped(&self, task: &str) -> Result<bool> {
-        Ok(self.conn().query_row(
-            "SELECT EXISTS(SELECT 1 FROM inbound_journal
-             WHERE idempotency_key > ?1 AND idempotency_key < ?2
-               AND json_extract(payload, '$.stepped') > 0)",
-            params![format!("scheduled:{task}:"), format!("scheduled:{task};")],
-            |row| row.get(0),
-        )?)
+    /// No turn for a bare claim. A running turn may be inside its first tool,
+    /// before the step marker is durable.
+    pub fn scheduled_turn_progress(&self, task: &str) -> Result<Option<(bool, bool)>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT t.status = 'running', COALESCE(json_extract(i.payload, '$.stepped'), 0) > 0
+             FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+             WHERE i.idempotency_key > ?1 AND i.idempotency_key < ?2
+             ORDER BY i.seq DESC LIMIT 1",
+                params![format!("scheduled:{task}:"), format!("scheduled:{task};")],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// Unknown outcomes retain their session after the original checkpoint has been retired.

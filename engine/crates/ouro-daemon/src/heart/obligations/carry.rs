@@ -781,11 +781,15 @@ fn remember_report(
                     what: "promise continuation",
                     detail: format!("Missing report {old}. Agent-runnable: sync the bundle and reconcile its outcome before reporting again."),
                 })?;
+                let progress = tx.scheduled_turn_progress(&old)?;
+                if task.body["status"] == "running" && progress == Some((true, false)) {
+                    return Ok(false);
+                }
                 state.proof.sessions.insert(format!("scheduled:{old}"));
                 // A correction can arrive during the reporting turn, before the scheduler
                 // saves its receipt. Only an unstarted queued report is free to replace.
                 if matches!(task.body["status"].as_str(), Some("active" | "running" | "paused"))
-                    && !tx.scheduled_turn_stepped(&old)?
+                    && !matches!(progress, Some((_, true)))
                 {
                     state.round = state.ended.last().copied().unwrap_or_default();
                 } else {
@@ -1009,13 +1013,15 @@ pub(crate) fn inherit_report_revision(
     id: &str,
     session: &str,
     body: &mut Value,
-) -> ouro_arc::Result<()> {
+) -> ouro_arc::Result<Option<u64>> {
     if let Some(record) = arc.get_record(KIND, &stem(id, 0))? {
         let state: Carry = serde_json::from_value(record.body)?;
-        if let Some(task) = session.strip_prefix("scheduled:")
-            && task.starts_with(&format!("{}-", record.id))
-            && (state.task.as_deref() != Some(task) || state.report_version < body_version(body))
-        {
+        let reporting = session
+            .strip_prefix("scheduled:")
+            .filter(|task| task.starts_with(&format!("{}-", record.id)));
+        if reporting.is_some_and(|task| {
+            state.task.as_deref() != Some(task) || state.report_version < body_version(body)
+        }) {
             return Err(ouro_arc::ArcError::Invalid {
                 what: "promise report",
                 detail: "This report was superseded. Check the current result with `track_promise` before reporting it. Do not repeat the earlier send.".into(),
@@ -1026,8 +1032,20 @@ pub(crate) fn inherit_report_revision(
         {
             body["outcomeRevision"] = Value::from(state.report_version.0);
         }
+        return Ok(reporting.map(|_| state.report_version.0));
     }
-    Ok(())
+    Ok(None)
+}
+
+/// A receipt settles the revision that sent it. It is not the next revision,
+/// which another copy may already have created without hearing of this send.
+pub(crate) fn acknowledge_report(body: &mut Value, sent: Option<u64>) {
+    if let Some(revision) = sent
+        && body["status"] == "kept"
+        && body["told"].is_string()
+    {
+        body["outcomeRevision"] = Value::from(revision);
+    }
 }
 
 fn report_ended(body: &Value) -> bool {
@@ -1053,6 +1071,7 @@ pub(crate) fn record_delivery(arc: &ArcStore, session: &str, part: &str, receipt
         || receipt["confirmed"] == false
         || receipt["replayed"] == true
         || receipt["handed"] == true
+        || !receipt["attachment_error"].is_null()
         || receipt["delivered_at"] == 0
     {
         return;
@@ -2522,10 +2541,10 @@ mod tests {
     #[test]
     fn a_corrected_outcome_owes_the_result_even_after_an_old_closure_arrives() {
         let w = World::new();
-        let update = |arc: &ArcStore, status: &str, note: &str, told: Value| {
+        let update = |arc: &ArcStore, session: &str, status: &str, note: &str, told: Value| {
             let ask = arc.get_record(KIND_OBLIGATIONS, "proof").unwrap().unwrap();
             let mut body = ask.body;
-            inherit_report_revision(arc, "proof", "helper", &mut body).unwrap();
+            let reporting = inherit_report_revision(arc, "proof", session, &mut body).unwrap();
             super::super::close_obligation(
                 body.as_object_mut().unwrap(),
                 "2026-12-29T00:00:00Z",
@@ -2533,11 +2552,12 @@ mod tests {
                 Some(note),
             );
             body["told"] = told;
+            acknowledge_report(&mut body, reporting);
             arc.cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
                 .unwrap();
         };
-        update(&w.arc, "moot", "Old decision", Value::Null);
-        update(&w.arc, "unknown", "Checking it", Value::Null);
+        update(&w.arc, "helper", "moot", "Old decision", Value::Null);
+        update(&w.arc, "helper", "unknown", "Checking it", Value::Null);
         scan(&w.daemon).unwrap();
         let stale = share(&w.arc).unwrap();
         ouro_arc::export_snapshots(&w.arc, w.dir.path()).unwrap();
@@ -2552,7 +2572,13 @@ mod tests {
             .with_clock(w.clock.clone());
         let arc = back.arc_store().unwrap();
         ouro_arc::rebuild_from_snapshots(w.dir.path(), &arc).unwrap();
-        update(&arc, "kept", "The proofs are in locker 23.", json!(false));
+        update(
+            &arc,
+            "helper",
+            "kept",
+            "The proofs are in locker 23.",
+            json!(false),
+        );
         assert_eq!(scan(&back).unwrap(), 1);
         for value in stale {
             learn(&arc, &read_shared(&value).unwrap()).unwrap();
@@ -2560,9 +2586,52 @@ mod tests {
         assert_eq!(scan(&back).unwrap(), 0);
         let old = arc.list_scheduled_tasks().unwrap().pop().unwrap();
         assert!(old.prompt.contains("locker 23"));
-        update(&arc, "kept", "The proofs are in locker 42.", json!(false));
+        let delayed = World::new();
+        for value in share(&arc).unwrap() {
+            let shared = read_shared(&value).unwrap();
+            if let Some(task) = &shared.task {
+                delayed.arc.create_scheduled_task(task).unwrap();
+            }
+            learn(&delayed.arc, &shared).unwrap();
+        }
+        update(
+            &arc,
+            "helper",
+            "kept",
+            "The proofs are in locker 42.",
+            json!(false),
+        );
+        update(
+            &delayed.arc,
+            &format!("scheduled:{}", old.id),
+            "kept",
+            "Sent locker 23.",
+            json!("old-receipt"),
+        );
+        scan(&delayed.daemon).unwrap();
         assert!(!ready(&back, &old, NOW).unwrap());
         scan(&back).unwrap();
+        let latest = share(&arc).unwrap();
+        for value in share(&delayed.arc).unwrap() {
+            learn(&arc, &read_shared(&value).unwrap()).unwrap();
+        }
+        scan(&back).unwrap();
+        for value in latest {
+            let shared = read_shared(&value).unwrap();
+            if let Some(task) = &shared.task {
+                delayed.arc.create_scheduled_task(task).unwrap();
+            }
+            learn(&delayed.arc, &shared).unwrap();
+        }
+        scan(&delayed.daemon).unwrap();
+        assert_eq!(
+            delayed
+                .wakes()
+                .iter()
+                .filter(|t| t.enabled && t.prompt.contains("locker 42"))
+                .count(),
+            1
+        );
         let live: Vec<_> = arc
             .list_scheduled_tasks()
             .unwrap()
@@ -2603,19 +2672,21 @@ mod tests {
             .is_err()
         );
         assert!(ready(&other.daemon, &tasks[0], NOW).unwrap());
-        inherit_report_revision(
+        update(
             &other.arc,
-            "proof",
             &format!("scheduled:{}", tasks[0].id),
-            &mut local,
-        )
-        .unwrap();
-        update(&other.arc, "kept", "Reported.", json!("synthetic-receipt"));
+            "kept",
+            "Reported.",
+            json!("synthetic-receipt"),
+        );
         scan(&other.daemon).unwrap();
         assert!(other.wakes().iter().all(|task| !task.enabled));
         for value in share(&other.arc).unwrap() {
             learn(&arc, &read_shared(&value).unwrap()).unwrap();
+            learn(&delayed.arc, &read_shared(&value).unwrap()).unwrap();
         }
+        scan(&delayed.daemon).unwrap();
+        assert!(delayed.wakes().iter().all(|task| !task.enabled));
         scan(&back).unwrap();
         for value in current {
             learn(&arc, &read_shared(&value).unwrap()).unwrap();
@@ -2694,6 +2765,82 @@ mod tests {
             STOP_AFTER as usize
         );
         assert!(w.wakes().iter().all(|task| !task.enabled));
+    }
+
+    #[test]
+    fn a_correction_inside_the_first_tool_waits_for_its_turn_step() {
+        let w = World::new();
+        let correct = || {
+            let ask = w
+                .arc
+                .get_record(KIND_OBLIGATIONS, "proof")
+                .unwrap()
+                .unwrap();
+            let mut body = ask.body;
+            super::super::close_obligation(
+                body.as_object_mut().unwrap(),
+                "2026-12-29T00:00:00Z",
+                "kept",
+                Some("A note, not a delivery"),
+            );
+            body["told"] = json!(false);
+            w.arc
+                .cas_update(KIND_OBLIGATIONS, "proof", ask.generation, &body)
+                .unwrap();
+        };
+        correct();
+        for _ in 1..STOP_AFTER {
+            scan(&w.daemon).unwrap();
+            w.end_wake();
+        }
+        scan(&w.daemon).unwrap();
+        let task = w
+            .arc
+            .claim_due_scheduled_task(NOW, "claim", false, &[])
+            .unwrap()
+            .unwrap()
+            .task;
+        let session = format!("scheduled:{}", task.id);
+        let key = format!("{session}:0");
+        w.arc
+            .record_inbound(
+                &InboundEvent {
+                    transport: "scheduler",
+                    idempotency_key: &key,
+                    payload: &json!({"session":session,"message":task.prompt,"trust":"own"}),
+                },
+                NOW,
+            )
+            .unwrap();
+        w.arc.begin_turn(&key, 3, NOW).unwrap();
+        correct();
+        assert_eq!(scan(&w.daemon).unwrap(), 0);
+        w.arc.note_turn_step(&key).unwrap();
+        w.arc.complete_turn(&key).unwrap();
+        assert!(scan(&w.daemon).is_err());
+        assert_eq!(w.wakes().len(), STOP_AFTER as usize);
+        assert!(w.wakes().iter().all(|t| !t.enabled));
+    }
+
+    #[test]
+    fn a_caption_without_the_deliverable_does_not_count_as_progress() {
+        let w = World::new();
+        w.began("helper", Trust::Own);
+        scan(&w.daemon).unwrap();
+        for accepted in [false, true] {
+            let mut receipt = json!({"delivered":true,"sense":"a2a","conversation_id":"synthetic-kit",
+                "message_id":"synthetic-file","attachments":[{"name":"proof.txt"}]});
+            if !accepted {
+                receipt["attachment_error"] = json!("Only the text was sent.");
+                receipt["attachments"] = json!([]);
+            }
+            record_delivery(&w.arc, "helper", "proof#1", &mut receipt);
+            assert_eq!(receipt["promise_step"].is_string(), accepted);
+            assert_eq!(
+                evidence(&w.arc, 1, &stem("proof", 1)).unwrap().len(),
+                usize::from(accepted)
+            );
+        }
     }
 
     #[test]
