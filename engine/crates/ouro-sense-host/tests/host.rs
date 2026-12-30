@@ -894,6 +894,8 @@ fn a_probe_reaches_a_connected_sense_and_its_unsupported_answer_is_no_answer() {
         "a sense older than sense.probe"
     );
     assert_eq!(probe(), Ok((None, false)), "an older sense may have one");
+    *rec.probe.lock().unwrap() = Some(Err("not serving yet".into()));
+    assert_eq!(probe(), Ok((None, false)), "it has one for later");
     client.shutdown();
 }
 

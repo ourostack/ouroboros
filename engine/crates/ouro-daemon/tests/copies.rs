@@ -1927,13 +1927,14 @@ fn a_machine_copied_from_one_whose_note_cannot_be_read_says_so() {
     let lost = || {
         let found = had_elsewhere_at(&place, w.clock.now_ms());
         assert_eq!(found.machines, ["laptop"], "{found:?}");
-        found.lost.len()
+        assert!(found.lost.is_empty(), "{found:?}");
+        found.lost_here
     };
     let new = w.start_as("mini", "studio", "host-mini");
     for _ in 0..3 {
         w.clock.advance(MINUTE);
         new.copies.beat();
-        assert_eq!(lost(), 1);
+        assert!(lost());
     }
 }
 

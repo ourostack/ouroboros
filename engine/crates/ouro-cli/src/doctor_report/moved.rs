@@ -318,7 +318,7 @@ fn bring_sense(name: &str, command: Option<&str>, mac: bool) -> String {
         Some(command) => {
             format!("run `{command}` here, which sets it up from what the agent's vault keeps")
         }
-        None if name == "a2a" => {
+        None if mac && name == "a2a" => {
             "set it up here with `ouro connect a2a`: its address belongs to the machine it was on"
                 .into()
         }
@@ -525,10 +525,14 @@ fn compared(elsewhere: &Elsewhere) -> String {
             elsewhere.older.join(", ")
         ));
     }
-    if !elsewhere.lost.is_empty() {
+    let mut lost = elsewhere.lost.clone();
+    if elsewhere.lost_here {
+        lost.push("this machine (or the one it was copied from)".into());
+    }
+    if !lost.is_empty() {
         says.push_str(&format!(
             " What worked on {} before the key for the machines' notes was replaced isn't known, so think of what it had yourself.",
-            elsewhere.lost.join(", ")
+            lost.join(" and ")
         ));
     }
     match elsewhere.unreadable {
@@ -552,7 +556,8 @@ fn to_json(all: &[Ability], elsewhere: &Elsewhere) -> Value {
     let compared = !elsewhere.machines.is_empty()
         && elsewhere.unreadable == 0
         && elsewhere.older.is_empty()
-        && elsewhere.lost.is_empty();
+        && elsewhere.lost.is_empty()
+        && !elsewhere.lost_here;
     json!({
         // Only when nothing is missing, unproven or left out of the comparison.
         "ok": compared && count(State::Not) == 0 && count(State::Untried) == 0,
@@ -566,7 +571,7 @@ fn to_json(all: &[Ability], elsewhere: &Elsewhere) -> Value {
         "for_a_person": all.iter().filter(|a| a.needs_person()).map(|a| json!({
             "name": a.name, "ask": a.fix,
         })).collect::<Vec<_>>(),
-        "compared_with": {"machines": elsewhere.machines, "unreadable": elsewhere.unreadable, "older": elsewhere.older, "lost": elsewhere.lost, "off": elsewhere.off},
+        "compared_with": {"machines": elsewhere.machines, "unreadable": elsewhere.unreadable, "older": elsewhere.older, "lost": elsewhere.lost, "lost_here": elsewhere.lost_here, "off": elsewhere.off},
     })
 }
 
@@ -774,11 +779,14 @@ mod tests {
             a2a.contains("ouro connect a2a") && !a2a.contains("--bring"),
             "{a2a}"
         );
-        let linux = sense("mail", true, false, json!({}));
-        assert!(
-            linux.contains("service manager") && !linux.contains("--bring"),
-            "{linux}"
-        );
+        for name in ["mail", "a2a"] {
+            let linux = sense(name, true, false, json!({}));
+            assert!(linux.contains("service manager"), "{linux}");
+            assert!(
+                !linux.contains("--bring") && !linux.contains("ouro connect"),
+                "{linux}"
+            );
+        }
         // Another machine has it, or had it and went quiet.
         let quiet = sense("mail", true, true, json!({"runs_on": "old-mac"}));
         assert!(
@@ -961,7 +969,22 @@ mod tests {
                     lost: vec!["old-mac".into()],
                     ..before(false)
                 },
-                "key for the machines' notes was replaced",
+                "What worked on old-mac before the key for the machines' notes was replaced",
+            ),
+            (
+                Elsewhere {
+                    lost_here: true,
+                    ..before(false)
+                },
+                "on this machine (or the one it was copied from) before the key",
+            ),
+            (
+                Elsewhere {
+                    lost: vec!["old-mac".into()],
+                    lost_here: true,
+                    ..before(false)
+                },
+                "on old-mac and this machine (or the one it was copied from) before the key",
             ),
         ] {
             assert_eq!(to_json(&works, &unknown)["ok"], false, "{says}");

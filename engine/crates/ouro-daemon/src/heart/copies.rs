@@ -317,6 +317,8 @@ pub struct Elsewhere {
     pub older: Vec<String>,
     /// Those that lost their own record when the key for the notes was replaced.
     pub lost: Vec<String>,
+    /// This machine did, or the one whose home folder it is a copy of.
+    pub lost_here: bool,
     /// Why no machine leaves notes ([`report`]).
     pub off: Option<String>,
 }
@@ -2426,11 +2428,8 @@ pub fn had_elsewhere_at(place: &Place, now: u64) -> Elsewhere {
     Elsewhere {
         had,
         older: older.map(|(n, _)| n.name.clone()).collect(),
-        lost: (mine
-            .then(|| "this machine, or the one it was copied from,".into())
-            .into_iter())
-        .chain(lost.map(|(n, _)| n.name.clone()))
-        .collect(),
+        lost: lost.map(|(n, _)| n.name.clone()).collect(),
+        lost_here: mine,
         machines: others.iter().map(|(n, _)| n.name.clone()).collect(),
         unreadable: unread.len(),
         off: None,
