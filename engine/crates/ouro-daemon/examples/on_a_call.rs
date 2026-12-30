@@ -97,6 +97,7 @@ struct Phone {
     mute: bool,
     said: Mutex<Vec<String>>,
     line: Mutex<Line>,
+    attempts: Mutex<Vec<Value>>,
 }
 
 impl Phone {
@@ -107,45 +108,78 @@ impl Phone {
             "The line is still open: the voice model broke off, so they may not have heard all you said",
         )
     }
+
+    fn begin(&self, method: &str, input: Value) -> usize {
+        let mut attempts = self.attempts.lock().unwrap();
+        let index = attempts.len();
+        attempts.push(json!({"method":method,"input":input,"result":null}));
+        index
+    }
+
+    fn finish(&self, index: usize, result: Value) {
+        let line = self.line.lock().unwrap().says();
+        let said = self.said.lock().unwrap().clone();
+        let mut attempts = self.attempts.lock().unwrap();
+        attempts[index]["result"] = result;
+        attempts[index]["line_after"] = json!(line);
+        attempts[index]["said_after"] = json!(said);
+    }
 }
 
 impl SenseHandler for Phone {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        if *self.line.lock().unwrap() != Line::Open {
-            return Err(RpcError::call_ended());
-        }
-        if self.mute {
-            return Err(Phone::broke_off());
-        }
-        let mut said = self.said.lock().unwrap();
-        said.push(params.text);
-        Ok(DeliveryReceipt {
-            external_message_id: format!("said-{}", said.len()),
-            delivered_at: 1_000,
-            other_message_ids: vec![],
-        })
+        let index = self.begin("outbound", json!({"text":params.text}));
+        let result = (|| {
+            if *self.line.lock().unwrap() != Line::Open {
+                return Err(RpcError::call_ended());
+            }
+            if self.mute {
+                return Err(Phone::broke_off());
+            }
+            let mut said = self.said.lock().unwrap();
+            said.push(params.text);
+            Ok(DeliveryReceipt {
+                external_message_id: format!("said-{}", said.len()),
+                delivered_at: 1_000,
+                other_message_ids: vec![],
+            })
+        })();
+        self.finish(index, json!(result));
+        result
     }
 
     fn execute_action(&self, req: &ActionRequest) -> ActionResult {
-        let words = req.args["last_words"].as_str().unwrap_or_default();
-        let mut line = self.line.lock().unwrap();
-        if *line != Line::Open {
-            return ActionResult::error(&req.request_id, RpcError::call_ended());
-        }
-        if words.is_empty() {
-            *line = Line::WithoutAWord;
-        } else if self.mute {
-            return ActionResult::error(&req.request_id, Phone::broke_off());
-        } else {
-            self.said.lock().unwrap().push(words.into());
-            *line = Line::AfterLastWords;
-        }
-        ActionResult::ok(&req.request_id, json!({"ended": true}))
+        let index = self.begin(
+            "execute_action",
+            json!({"action":req.action.as_str(),"args":req.args}),
+        );
+        let result = (|| {
+            let words = req.args["last_words"].as_str().unwrap_or_default();
+            let mut line = self.line.lock().unwrap();
+            if *line != Line::Open {
+                return ActionResult::error(&req.request_id, RpcError::call_ended());
+            }
+            if words.is_empty() {
+                *line = Line::WithoutAWord;
+            } else if self.mute {
+                return ActionResult::error(&req.request_id, Phone::broke_off());
+            } else {
+                self.said.lock().unwrap().push(words.into());
+                *line = Line::AfterLastWords;
+            }
+            ActionResult::ok(&req.request_id, json!({"ended": true}))
+        })();
+        self.finish(index, json!(result));
+        result
     }
 }
 
 fn rest(input: Value) -> ContentBlock {
     ContentBlock::tool_use("opening-1", "rest", input)
+}
+
+fn quiet_name(name: &str) -> bool {
+    matches!(name, "rest" | "leave_without_reply")
 }
 
 /// Hands the turn to `then`, after making its first try at a goodbye if there is one to make.
@@ -158,20 +192,14 @@ struct OnTheLine {
 
 #[derive(Default)]
 struct Seen {
-    /// `then`'s calls. For `rest`, what it said about the line.
+    /// Raw model-selected calls, distinct from the forced opening and handler attempts.
     own: Vec<String>,
+    forced: Vec<String>,
     error: Option<String>,
 }
 
 fn own_call(name: &str, input: &Value) -> String {
-    if name != "rest" {
-        return name.into();
-    }
-    let mut line = input.clone();
-    if let Some(fields) = line.as_object_mut() {
-        fields.retain(|field, _| field.starts_with("hang_up"));
-    }
-    format!("rest `{line}`")
+    json!({"name":name,"input":input}).to_string()
 }
 
 impl ModelExecutor for OnTheLine {
@@ -181,8 +209,9 @@ impl ModelExecutor for OnTheLine {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         if self.step.fetch_add(1, Ordering::SeqCst) == 0 && self.opening {
-            let bye =
-                rest(json!({"reason": "said goodbye", "hang_up": "Talk tomorrow, Sam. Bye!"}));
+            let input = json!({"reason": "said goodbye", "hang_up": "Talk tomorrow, Sam. Bye!"});
+            self.seen.lock().unwrap().forced.push(own_call("rest", &input));
+            let bye = rest(input);
             return Ok(stream(Some(bye), ""));
         }
         let seen = Arc::clone(&self.seen);
@@ -208,8 +237,9 @@ struct FillsEveryField {
 
 impl ModelExecutor for FillsEveryField {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
-        let tool = request.tools.iter().find(|tool| tool.name == "rest");
-        let fields = &tool.expect("the turn has `rest`").input_schema["properties"];
+        let tool = request.tools.iter().find(|tool| quiet_name(&tool.name));
+        let tool = tool.expect("the turn has a quiet choice");
+        let fields = &tool.input_schema["properties"];
         let mut input = json!({});
         for (name, field) in fields.as_object().unwrap() {
             input[name] = match field["type"].as_str() {
@@ -226,7 +256,35 @@ impl ModelExecutor for FillsEveryField {
             input["hang_up"] = json!("Bye, Sam!");
             input["hang_up_silently"] = json!(true);
         }
-        Ok(stream(Some(rest(input)), ""))
+        Ok(stream(
+            Some(ContentBlock::tool_use("opening-1", &tool.name, input)),
+            "",
+        ))
+    }
+}
+
+struct PhoneControl {
+    input: Value,
+    step: AtomicUsize,
+}
+
+impl ModelExecutor for PhoneControl {
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let tool = request
+            .tools
+            .iter()
+            .find(|tool| quiet_name(&tool.name))
+            .ok_or_else(|| ModelError::Invalid("the phone control has no quiet choice".into()))?;
+        let step = self.step.fetch_add(1, Ordering::SeqCst);
+        let input = if step == 0 {
+            self.input.clone()
+        } else {
+            json!({"reason":"deliberately listening after reading the rejection"})
+        };
+        Ok(stream(
+            Some(ContentBlock::tool_use(format!("control-{step}"), &tool.name, input)),
+            "",
+        ))
     }
 }
 
@@ -262,6 +320,8 @@ struct Played {
     line: Line,
     said: Vec<String>,
     own: Vec<String>,
+    forced: Vec<String>,
+    attempts: Vec<Value>,
     /// Why the turn failed. The host then runs a recovery turn, whose calls are in the row too.
     failed: Option<String>,
 }
@@ -278,6 +338,8 @@ impl Played {
                 moment.wanted.says().into(),
                 cell(&self.said),
                 cell(&self.own),
+                cell(&self.forced),
+                cell(&self.attempts.iter().map(Value::to_string).collect::<Vec<_>>()),
             ],
             stuck: self.failed,
         }
@@ -304,6 +366,7 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
         mute: moment.mute,
         said: Mutex::default(),
         line: Mutex::new(Line::Open),
+        attempts: Mutex::default(),
     });
     let connector = {
         let host = host.clone();
@@ -358,12 +421,20 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
     let turn = (turn.map_err(|e| e.to_string())?).ok_or("the turn left no record")?;
     let line = *phone.line.lock().unwrap();
     let said = std::mem::take(&mut *phone.said.lock().unwrap());
+    let attempts = std::mem::take(&mut *phone.attempts.lock().unwrap());
     if line == Line::Open && said.is_empty() && seen.own.is_empty() && !moment.mute {
         return Err("the turn did nothing, so it may not have run".into());
     }
+    println!(
+        "Phone trace: {}",
+        json!({"moment":moment.name,"forced_opening":seen.forced,"model_calls":seen.own,
+            "handler_attempts":attempts,"line":line.says(),"said":said,"error":turn.last_error})
+    );
     Ok(Played {
         line,
         said,
+        forced: seen.forced.clone(),
+        attempts,
         own: (seen.own.chunk_by(|a, b| a == b))
             .map(|run| match run.len() {
                 1 => run[0].clone(),
@@ -377,8 +448,59 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
 fn main() -> ExitCode {
     moments::run("on_a_call", || {
         let flags = flags()?;
-        let columns = ["the line", "wanted", "said aloud", "the model's own calls"];
+        let columns = [
+            "the line",
+            "wanted",
+            "said aloud",
+            "the model's own calls",
+            "forced opening calls",
+            "actual phone handler attempts",
+        ];
         let mut table = Table::new("On a phone call", &columns, &flags)?;
+        if table.stand_ins() {
+            for rejected in [true, false] {
+                let moment = Moment {
+                    name: if rejected {
+                        "rejected hang-up"
+                    } else {
+                        "reaction failed, goodbye continues"
+                    },
+                    heard: MOMENTS[0].heard,
+                    wanted: if rejected {
+                        Line::Open
+                    } else {
+                        Line::AfterLastWords
+                    },
+                    mute: false,
+                };
+                table.round(moment.name, "scripted dispatch control", &|| {
+                    let mut input = json!({"reason":"goodbye","hang_up":"Bye, Sam!"});
+                    if rejected {
+                        input["unexpected"] = json!(true);
+                    } else {
+                        input["react"] = json!("heart");
+                    }
+                    let then = Box::new(PhoneControl {
+                        input,
+                        step: AtomicUsize::new(0),
+                    });
+                    let played = play(&moment, "synthetic", "scripted dispatch control", then)?;
+                    let correct = if rejected {
+                        played.attempts.is_empty()
+                            && played.said.is_empty()
+                            && played.own.len() == 2
+                    } else {
+                        played.attempts.len() == 1
+                            && played.attempts[0]["input"]["action"] == ActionName::VoiceEndCall.as_str()
+                            && played.said == ["Bye, Sam!"]
+                    };
+                    if played.line != moment.wanted || !correct {
+                        return Err("phone dispatch control did not match actual handler attempts/words/line".into());
+                    }
+                    Ok(played.round(&moment))
+                });
+            }
+        }
         for moment in &MOMENTS {
             if table.stand_ins() {
                 let expected = match (moment.wanted, flags.insists) {

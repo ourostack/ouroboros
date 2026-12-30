@@ -5661,6 +5661,21 @@ fn completed_assistant_reply_for(
     })
 }
 
+/// The model's name for the built-in quiet choice; runtime policies and hooks still use `rest`.
+pub const QUIET_MODEL_TOOL: &str = "leave_without_reply";
+
+fn rename_tool_uses(message: &mut Message, from: &str, to: &str) {
+    if message.role == Role::Assistant {
+        for block in &mut message.content {
+            if let ContentBlock::ToolUse { name, .. } = block
+                && name == from
+            {
+                *name = to.into();
+            }
+        }
+    }
+}
+
 /// The calls in `msg`, in the order they run: `rest` ends the turn, so it goes last.
 fn message_tool_calls(msg: &Message) -> Result<Vec<ToolCall>, TurnError> {
     if msg.role != Role::Assistant || !msg.has_tool_use() {
@@ -5931,12 +5946,23 @@ fn drive(
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
         let continuing = so_far.is_some();
+        let mut tools = offered_tools(deps.tools, cfg.trust);
+        let quiet_alias = cfg.rest_enabled && tools.iter().any(|tool| tool.name == "rest");
+        if quiet_alias && tools.iter().any(|tool| tool.name == QUIET_MODEL_TOOL) {
+            return Err(ModelError::InvalidRequest(format!(
+                "Tool name {QUIET_MODEL_TOOL:?} conflicts with the built-in no-reply choice. Rename the custom tool before retrying."
+            ))
+            .into());
+        }
         let mut req_messages = history.clone();
         for message in &mut req_messages {
             message.read_notes.clear();
             message.group_all_family = None;
             message.pending_trim = None;
             message.wait = None;
+            if quiet_alias {
+                rename_tool_uses(message, "rest", QUIET_MODEL_TOOL);
+            }
         }
         // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
         // may be signed for another route, which refuses the request.
@@ -5944,7 +5970,6 @@ fn drive(
             m.content.retain(|b| !b.is_thinking());
         }
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
-        let mut tools = offered_tools(deps.tools, cfg.trust);
         sort_tool_descriptors(&mut tools);
         if cfg.rest_enabled
             && cfg
@@ -5959,6 +5984,13 @@ fn drive(
                 "No send_message has reported success for this chat in this turn."
             };
             rest.description = format!("{sent} {}", rest.description);
+        }
+        if quiet_alias {
+            for tool in &mut tools {
+                if tool.name == "rest" {
+                    tool.name = QUIET_MODEL_TOOL.into();
+                }
+            }
         }
 
         let mut system = cfg.system.clone();
@@ -6091,6 +6123,9 @@ fn drive(
             response.stop.clone()
         };
         let mut message = response.into_message();
+        if quiet_alias {
+            rename_tool_uses(&mut message, QUIET_MODEL_TOOL, "rest");
+        }
         if message.id.is_none() {
             message.id = Some(format!("step_{}", random_hex(deps.rng, 8)));
         }
@@ -6414,7 +6449,7 @@ fn go_on(calls: &[ToolCall]) -> Option<ContentBlock> {
 
 /// Why a `rest` beside other calls didn't end the turn: there is something the agent hasn't seen.
 const NOT_RESTED: &str = "a call beside this one failed or waited for an approval, or a message came \
-                          while they ran, so the turn goes on and you can read it. Call rest again \
+                          while they ran, so the turn goes on and you can read it. Choose no reply again \
                           to end it";
 
 fn skip(call: &ToolCall, why: &str) -> ContentBlock {

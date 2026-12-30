@@ -222,7 +222,7 @@ fn rest_knows_reported_sends_before_the_first_choice_and_after_tools() {
         .map(|req| {
             req.tools
                 .iter()
-                .find(|tool| tool.name == "rest")
+                .find(|tool| tool.name == QUIET_MODEL_TOOL)
                 .unwrap()
                 .description
                 .as_str()
@@ -268,7 +268,7 @@ fn rest_does_not_invent_delivery_from_wait_timing_or_streaming() {
         let door = &requests[0]
             .tools
             .iter()
-            .find(|tool| tool.name == "rest")
+            .find(|tool| tool.name == QUIET_MODEL_TOOL)
             .unwrap()
             .description;
         assert!(door.starts_with(expected), "{door}");
@@ -296,8 +296,8 @@ fn each_batch_says_how_long_they_have_waited_and_nothing_is_held() {
         lines(&history),
         [
             "[Ari has waited 20 s for your reply; you have not written to them yet this turn.]",
-            "[Ari has waited 30 s for your reply; you last wrote to them 0 s ago. Only send_message reaches them now, so send anything more with it, then call rest.]",
-            "[Ari has waited 90 s for your reply; you last wrote to them 60 s ago. Only send_message reaches them now, so send anything more with it, then call rest.]",
+            "[Ari has waited 30 s for your reply; you last wrote to them 0 s ago. Only send_message reaches them now, so send anything more with it, then choose no reply.]",
+            "[Ari has waited 90 s for your reply; you last wrote to them 60 s ago. Only send_message reaches them now, so send anything more with it, then choose no reply.]",
         ]
     );
 }

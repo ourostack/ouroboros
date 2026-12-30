@@ -210,9 +210,9 @@ impl ModelExecutor for Handoff {
             seen.rest_door = req
                 .tools
                 .iter()
-                .find(|tool| tool.name == "rest")
+                .find(|tool| quiet_name(&tool.name))
                 .map(|tool| {
-                    json!({"about":tool.description,
+                    json!({"name":tool.name,"about":tool.description,
                     "reason":tool.input_schema["properties"]["reason"]["description"]})
                 });
             let step = seen.text.len();
@@ -255,6 +255,10 @@ enum Ending {
     SentThenRest,
 }
 
+fn quiet_name(name: &str) -> bool {
+    matches!(name, "rest" | "leave_without_reply")
+}
+
 struct Probe {
     ending: Ending,
     step: AtomicUsize,
@@ -276,10 +280,15 @@ impl ModelExecutor for Probe {
                 "",
             ));
         }
+        let quiet = req
+            .tools
+            .iter()
+            .find(|tool| quiet_name(&tool.name))
+            .ok_or_else(|| ModelError::Invalid("the quiet control has no quiet tool".into()))?;
         let rest = || {
             ContentBlock::tool_use(
                 "quiet",
-                "rest",
+                &quiet.name,
                 json!({"reason":"deliberate quiet in the probe"}),
             )
         };
