@@ -66,11 +66,13 @@ pub(crate) fn leave(root: &Path, error: &AxErrorShape) {
         at_ms: now_ms(),
         error: error.clone(),
     };
-    let kept = tempfile::NamedTempFile::new_in(root.join("state")).and_then(|mut file| {
-        serde_json::to_writer(&mut file, &left)?;
-        file.persist(path(root))?;
-        Ok(())
-    });
+    let kept = std::fs::create_dir_all(root.join("state"))
+        .and_then(|()| tempfile::NamedTempFile::new_in(root.join("state")))
+        .and_then(|mut file| {
+            serde_json::to_writer(&mut file, &left)?;
+            file.persist(path(root))?;
+            Ok(())
+        });
     if let Err(e) = kept {
         eprintln!("cannot keep why the daemon did not start: {e}");
     }

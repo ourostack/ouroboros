@@ -1120,6 +1120,7 @@ dependencies = [
  "regex",
  "regex-syntax",
  "rusqlite",
+ "rustix",
  "semver",
  "sense-a2a",
  "sense-imessage",

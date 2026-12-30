@@ -29,6 +29,17 @@ fn isolated(program: &str, home: &Path) -> Command {
 
 #[test]
 fn a_daemon_started_with_256_files_reports_its_own_raised_limit() {
+    for (soft, hard, expected) in [
+        (256, 512, 512),
+        (256, 256, 256),
+        (256, 20_000, 10_240),
+        (20_000, 20_000, 20_000),
+    ] {
+        daemon_limits(soft, hard, expected);
+    }
+}
+
+fn daemon_limits(soft: u64, hard: u64, expected: u64) {
     let home = tempfile::tempdir().unwrap();
     let root = home.path().join("files.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();
@@ -52,7 +63,7 @@ fn a_daemon_started_with_256_files_reports_its_own_raised_limit() {
         isolated("python3", home.path())
             .args([
                 "-c",
-                "import os,resource,sys; resource.setrlimit(resource.RLIMIT_NOFILE,(256,512)); os.execv(sys.argv[1],sys.argv[1:])",
+                &format!("import os,resource,sys; resource.setrlimit(resource.RLIMIT_NOFILE,({soft},{hard})); os.execv(sys.argv[1],sys.argv[1:])"),
                 exe,
                 "up",
                 "--foreground",
@@ -85,10 +96,12 @@ fn a_daemon_started_with_256_files_reports_its_own_raised_limit() {
     let status = client.status().unwrap();
     let files = &status["process_files"];
     assert_eq!(files["pid"], daemon.0.id(), "{status}");
-    assert_eq!(files["soft_limit"], 512, "{status}");
-    assert_eq!(files["hard_limit"], 512, "{status}");
+    assert_eq!(files["soft_limit"], expected, "{status}");
+    assert_eq!(files["hard_limit"], hard, "{status}");
     assert!(
-        files["open"].as_u64().is_some_and(|n| n > 3 && n < 512),
+        files["open"]
+            .as_u64()
+            .is_some_and(|n| n > 3 && n < expected),
         "{status}"
     );
 
@@ -113,7 +126,7 @@ fn a_daemon_started_with_256_files_reports_its_own_raised_limit() {
         "{answer}"
     );
     assert_eq!(
-        answer["data"]["process_files"]["soft_limit"], 512,
+        answer["data"]["process_files"]["soft_limit"], expected,
         "{answer}"
     );
     println!(
@@ -129,4 +142,83 @@ fn a_daemon_started_with_256_files_reports_its_own_raised_limit() {
         .unwrap();
     let offline: Value = serde_json::from_slice(&offline.stdout).unwrap();
     assert!(offline["data"]["process_files"].is_null(), "{offline}");
+}
+
+#[test]
+fn bounded_exhaustion_recovers_and_a_select_child_gets_low_descriptors() {
+    let home = tempfile::tempdir().unwrap();
+    let output = isolated("python3", home.path())
+        .args([
+            "-c",
+            "import os,resource,sys; resource.setrlimit(resource.RLIMIT_NOFILE,(256,1536)); os.execv(sys.argv[1],sys.argv[1:])",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "process_files::the_bounded_pressure_fixture",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    println!("{}", String::from_utf8_lossy(&output.stdout));
+}
+
+#[test]
+#[ignore = "bounded child-process helper, started with its own limits"]
+fn the_bounded_pressure_fixture() {
+    use ouro_daemon::heart::git::run_until;
+    use ouro_daemon::process_files::{raise_soft_limit, snapshot};
+    use std::sync::atomic::AtomicBool;
+
+    raise_soft_limit().unwrap();
+    let mut held = Vec::new();
+    for _ in 0..1100 {
+        held.push(std::fs::File::open("/dev/null").unwrap());
+    }
+    let measured = snapshot().unwrap();
+    assert!(measured["open"].as_u64().unwrap() >= 1100, "{measured}");
+    println!("busy fixture: {measured}");
+    let child = || {
+        let mut child = Command::new("python3");
+        child.args(["-c", "import os,resource,select,json; fd=os.open(os.devnull,os.O_RDONLY); assert fd<1024; select.select([fd],[],[],0); print(json.dumps({'child_fd':fd,'limits':resource.getrlimit(resource.RLIMIT_NOFILE)}))"]);
+        child
+    };
+    let run = |command| {
+        run_until(
+            command,
+            None,
+            Duration::from_secs(10),
+            &AtomicBool::new(false),
+        )
+    };
+    // The actual reference runner's temporary files and pipes are not inherited at high numbers.
+    let working = run(child()).unwrap();
+    assert!(working.contains("\"child_fd\": 3"), "{working}");
+    println!("select child under pressure: {working}");
+    let exhaustion = loop {
+        assert!(held.len() < 1536, "fixture exceeded its own hard limit");
+        match std::fs::File::open("/dev/null") {
+            Ok(file) => held.push(file),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(exhaustion.raw_os_error(), Some(24));
+    let failed = run(child()).unwrap_err();
+    assert!(failed.contains("(os error 24)"), "{failed}");
+    let unavailable = snapshot().unwrap();
+    assert!(unavailable["open"].is_null(), "{unavailable}");
+    assert!(
+        unavailable["error"]
+            .as_str()
+            .unwrap()
+            .contains("(os error 24)"),
+        "{unavailable}"
+    );
+    assert_eq!(unavailable["soft_limit"], 1536);
+    println!("transient reference read: {failed}; count: {unavailable}");
+    drop(held);
+    assert!(run(child()).unwrap().contains("\"child_fd\": 3"));
 }

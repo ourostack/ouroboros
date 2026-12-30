@@ -206,25 +206,44 @@ fn candidates(
 fn bare_number<'a>(
     names: &'a [String],
     found: &BTreeMap<&String, Ended>,
-    rules_out: &mut impl FnMut(&str, u64) -> bool,
-) -> Option<&'a String> {
+    rules_out: &mut impl FnMut(&str, u64) -> Result<bool, String>,
+) -> Result<Option<&'a String>, String> {
     if let [only] = names {
-        return Some(only);
+        return Ok(Some(only));
     }
     let mut matches = names.iter().filter(|name| found[*name].is_ok());
-    let only = matches.next()?;
+    let only = matches.next();
     if matches.next().is_some() {
-        return None;
+        return Ok(None);
     }
+    if let Some(why) = names.iter().find_map(|name| {
+        found[name]
+            .as_ref()
+            .err()
+            .filter(|why| exhausted_files(why))
+    }) {
+        return Err(why.clone());
+    }
+    let Some(only) = only else { return Ok(None) };
     // GitHub also returns 404 for a repository the caller can't see.
     for name in names {
         let Err(why) = &found[name] else { continue };
-        let (repo, number) = name.split_once('#')?;
-        if !why.ends_with("(HTTP 404)") || !rules_out(repo, number.parse().ok()?) {
-            return None;
+        let Some((repo, number)) = name.split_once('#') else {
+            return Ok(None);
+        };
+        let Ok(number) = number.parse() else {
+            return Ok(None);
+        };
+        if !why.ends_with("(HTTP 404)") {
+            return Ok(None);
+        }
+        match rules_out(repo, number) {
+            Ok(true) => {}
+            Err(why) if exhausted_files(&why) => return Err(why),
+            _ => return Ok(None),
         }
     }
-    Some(only)
+    Ok(Some(only))
 }
 
 /// The notes past what they waited for, as of `now_ms`, once the lines that said to drop them
@@ -268,14 +287,17 @@ pub(crate) fn past(
     let mut samples = BTreeMap::new();
     let mut rules_out = |repo: &str, number: u64| {
         let sample = samples.entry(repo.to_string()).or_insert_with(|| {
-            let text = get(&format!("repos/{repo}/issues?state=all&per_page=1")).ok()?;
-            serde_json::from_str::<Vec<Value>>(&text).ok()
+            let text = get(&format!("repos/{repo}/issues?state=all&per_page=1"))?;
+            serde_json::from_str::<Vec<Value>>(&text).map_err(|e| e.to_string())
         });
-        sample.as_ref().is_some_and(|items| {
-            items
-                .iter()
-                .all(|issue| issue["number"].as_u64().is_some_and(|n| n != number))
-        })
+        sample
+            .as_ref()
+            .map(|items| {
+                items
+                    .iter()
+                    .all(|issue| issue["number"].as_u64().is_some_and(|n| n != number))
+            })
+            .map_err(Clone::clone)
     };
 
     let mut past = Vec::new();
@@ -305,7 +327,13 @@ pub(crate) fn past(
             let mut how = Vec::new();
             for (raw, names) in references(note, refs) {
                 let full = if raw.starts_with('#') {
-                    bare_number(&names, &found, &mut rules_out)
+                    match bare_number(&names, &found, &mut rules_out) {
+                        Ok(full) => full,
+                        Err(_) => {
+                            last = None;
+                            continue;
+                        }
+                    }
                 } else {
                     names.first()
                 };
@@ -402,6 +430,13 @@ pub(crate) fn passing(why: &str) -> bool {
     ["no answer in", "error connecting", "HTTP 5", "rate limit"]
         .iter()
         .any(|passing| why.contains(passing))
+        || exhausted_files(why)
+}
+
+fn exhausted_files(why: &str) -> bool {
+    ["(os error 24)", "(os error 23)"]
+        .iter()
+        .any(|error| why.contains(error))
 }
 
 /// Read through the `gh` this machine is signed in to.
@@ -667,6 +702,53 @@ mod tests {
                 "tool: {tool}, issue: {issue:?}, list: {list:?}"
             );
         }
+    }
+
+    #[test]
+    fn file_exhaustion_defers_candidate_and_access_checks_but_not_known_ambiguity() {
+        let dir = agent("", &[]);
+        let card = dir.path().join("desk/work/merge");
+        fs::create_dir_all(&card).unwrap();
+        fs::write(
+            card.join("task.md"),
+            "---\nstatus: processing\nrepos:\n  - name: a/tool\n  - name: a/docs\n---\n**Next step:** When #1 and a/tool#2 merge\n",
+        ).unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for access in [false, true] {
+            let found = past(&arc, dir.path(), NOW, &|path| match path {
+                "repos/a/docs/issues/1" if access => Err("gh: Not Found (HTTP 404)".into()),
+                "repos/a/docs/issues/1" | "repos/a/docs/issues?state=all&per_page=1" => {
+                    Err("gh: Too many open files (os error 24)".into())
+                }
+                "repos/a/tool/issues/2" => Err("gh: Bad credentials (HTTP 401)".into()),
+                _ => github(path),
+            });
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].what.contains("Bad credentials"), "{found:?}");
+        }
+        fs::write(
+            card.join("task.md"),
+            "---\nstatus: processing\nrepos:\n  - name: a/tool\n  - name: a/docs\n---\n**Next step:** When #1 merges\n",
+        ).unwrap();
+        let recovered = past(&arc, dir.path(), NOW, &|path| match path {
+            "repos/a/docs/issues/1" => Err("gh: Not Found (HTTP 404)".into()),
+            "repos/a/docs/issues?state=all&per_page=1" => Ok("[]".into()),
+            _ => github(path),
+        });
+        assert!(
+            recovered.iter().any(|p| p.what.contains("a/tool#1 merged")),
+            "{recovered:?}"
+        );
+        let ambiguous = past(&arc, dir.path(), NOW, &|path| match path {
+            "repos/a/docs/issues/1" => Ok(r#"{"number":1,"state":"open"}"#.into()),
+            _ => github(path),
+        });
+        assert!(
+            ambiguous
+                .iter()
+                .any(|p| p.what.contains("doesn't say whose repository")),
+            "{ambiguous:?}"
+        );
     }
 
     #[test]
