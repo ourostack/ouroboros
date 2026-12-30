@@ -82,7 +82,7 @@ describe("a2aKeySlot", () => {
   })
 
   it("says why a keychain did not answer instead of saying it has no key", () => {
-    for (const [ran, says] of [[{ status: 36, stderr: "User interaction is not allowed." }, "User interaction is not allowed."], [{ status: 51 }, "exit 51"], [{ status: null }, "the tool was stopped"], [{ status: null, error: new Error("spawn ENOENT") }, "spawn ENOENT"]] as [Ran, string][]) {
+    for (const [ran, says] of [[{ status: 36, stderr: "User interaction is not allowed." }, "User interaction is not allowed."], [{ status: 50 }, "exit 50"], [{ status: null }, "the tool was stopped"], [{ status: null, error: new Error("spawn ENOENT") }, "spawn ENOENT"]] as [Ran, string][]) {
       expect(() => a2aKeySlot("default", { platform: "darwin", spawnSync: tool(() => ran).spawnSync }).read()).toThrow(`failed to read A2A signing key from macOS Keychain: ${says}`)
     }
   })
@@ -166,7 +166,8 @@ describe("a2aKeySlot", () => {
 
   it.each([
     ["nobody answers", { status: null, error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }) }, "did not respond"],
-    ["somebody presses Cancel", { status: 128, stderr: "security: SecKeychainItemCopyContent: User canceled the operation." }, "somebody pressed Cancel when macOS asked for the keychain password. Blocked by the person at this Mac. Fix: unlock the login keychain"],
+    ["somebody presses Cancel", { status: 128, stderr: "security: SecKeychainItemCopyContent: User canceled the operation." }, "somebody pressed Cancel or Deny when macOS asked about the keychain. Blocked by the person at this Mac. Fix: if the login keychain is locked, unlock it"],
+    ["somebody types the wrong password", { status: 51, stderr: "security: SecKeychainItemCopyContent: The user name or passphrase you entered is not correct." }, "macOS didn't accept the keychain password that was typed. Blocked by macOS. Fix: if the login keychain is locked, unlock it"],
   ] as [string, Ran, string][])("doesn't ask anyone to unlock a keychain when there is a copy, and asks only once when there is none and %s", (_how, unanswered, says) => {
     let locked = true
     const { calls, spawnSync } = tool((args) => {
