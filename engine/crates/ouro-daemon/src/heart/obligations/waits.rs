@@ -414,7 +414,9 @@ pub(crate) fn record(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> ouro_ar
                 };
                 let since = match at_ms {
                     Some(at_ms) => json!(at_ms),
-                    None if before && goes_on(&was, state, &reason) => was["since"].clone(),
+                    None if (new || before) && goes_on(&was, state, &reason) => {
+                        was["since"].clone()
+                    }
                     None => json!((recent && (new || before)).then_some(now_ms)),
                 };
                 let wait = json!({"state": state, "reason": reason, "since": since});
