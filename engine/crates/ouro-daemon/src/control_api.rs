@@ -243,8 +243,7 @@ impl Startup {
             &mut stamp,
             &StartupOwner(self.identity.0, self.identity.1, phase),
         )?;
-        stamp.persist(&self.owner)?;
-        Ok(())
+        crate::interruptions::replace(stamp, &self.owner)
     }
 
     pub fn in_progress(root: &Path) -> bool {

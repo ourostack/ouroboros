@@ -2887,6 +2887,7 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
             eprintln!("{TOOL_NAME}: {}", minder.trim());
         }
         if let Err(e) = starting.set_phase(DaemonPhase::Running) {
+            daemon.finish_run();
             return refused(Box::new(failure(
                 "up",
                 "control_api_error",
@@ -2900,6 +2901,9 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         while !server.is_stopped() {
             if !marked_stopping && server.is_stopping() {
                 marked_stopping = true;
+                // It was asked to stop, so however long its last turns take, this isn't an
+                // interruption.
+                daemon.finish_run();
                 phase_error = starting.set_phase(DaemonPhase::Stopping).err();
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -2913,7 +2917,6 @@ fn start_daemon(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read
         if !marked_stopping {
             phase_error = starting.set_phase(DaemonPhase::Stopping).err();
         }
-        // It was asked to stop, so however long the rest takes, this isn't an interruption.
         daemon.finish_run();
         if let Some(mut srv) = sense_socket_server {
             srv.stop();

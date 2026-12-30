@@ -216,9 +216,14 @@ fn save(root: &Path, path: &str, value: &impl Serialize) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(root.join("state"))?;
     serde_json::to_writer(&mut file, value)?;
     file.as_file().sync_all()?;
-    // Windows refuses while a `status` has the old file open, which is over in a moment.
+    replace(file, &root.join(path))
+}
+
+/// Puts `file` at `path`. Windows refuses while a `status` has the old file open, which is over
+/// in a moment.
+pub(crate) fn replace(mut file: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
     let mut tries = 0;
-    while let Err(e) = file.persist(root.join(path)) {
+    while let Err(e) = file.persist(path) {
         // 5 tries, 20 ms apart: Claude 2026-12-27, far longer than reading a small file; guess.
         tries += 1;
         if tries == 5 {
