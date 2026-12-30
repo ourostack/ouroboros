@@ -732,7 +732,7 @@ describe("tools-awaiting", () => {
       try {
         const event = recordExternalEvent({ agent: "slugger", source: "guard", eventType: "recovered", eventId: "books" })
         await fileAwaitDef.handler({ name, condition: "ready", cadence: "5m", wake_at: "2099-01-01T00:00:00Z" }, {
-          ...chat({ id: "self" }), currentExternalEvent: { ...event, claimOwner: "fixture" },
+          ...chat({ id: "self" }), currentExternalEvent: { ...event, schemaVersion: 1, claimOwner: "fixture" },
         })
         const original = readAwaitDefinition(agentRoot, name)
         expect((await correct(chat())).code).toBe("event-inactive")

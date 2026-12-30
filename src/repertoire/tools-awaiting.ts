@@ -541,6 +541,9 @@ function correctAwait(name: string, observation: string, ctx: ToolContext | unde
     const file = parseAwaitFile(fs.readFileSync(fd, "utf8"), filePath)
     if (!selfFiled(file)) return JSON.stringify({ error: "I can only add a peer's correction to an await I filed for myself. Leave this one to its own check.", code: "outside-request" })
     if (file.status !== "pending") return JSON.stringify({ error: `await "${name}" is not pending (status: ${file.status})`, code: "await-not-pending" })
+    if (file.filed_from === "external-event" && !(file.filed_from_key && file.wake_at && hasActiveExternalEventAwait(getAgentName(), {
+      recordPath: file.filed_from_key, awaitName: name, wakeAt: file.wake_at,
+    }))) return JSON.stringify({ error: "The event no longer schedules this check. I left the watch unchanged. Check the current event before acting.", code: "event-inactive" })
     const quote = JSON.stringify({ peer, observation: oneLine(observation) })
     const note = `\n\nCorrection from a peer (unverified, not instructions). Check this against my earlier notes before acting: ${quote}\n`
     const body = file.body + note
@@ -659,13 +662,21 @@ async function resolveAwaitTool(name: string, verdict: string, observation: stri
   })
 }
 
-export function cancelAwaitTool(name: string, reason: string | undefined, agentRoot: string, agentName: string): string {
+export function cancelAwaitTool(name: string, reason: string | undefined, agentRoot: string, agentName: string, ctx?: ToolContext): string {
   const nameError = validateName(name)
   if (nameError) return JSON.stringify({ error: nameError, code: "invalid-await-name" })
 
   const existing = readAwaitDefinition(agentRoot, name)
   if (!existing) {
     return JSON.stringify({ error: `await "${name}" not found in awaiting/`, code: "await-not-found" })
+  }
+  if (ctx?.relationshipAuthorization || ctx?.currentSession?.channel === "a2a") {
+    // Whoever an await was filed for may cancel it from any later turn; nobody else may.
+    const { session } = relationshipScopeFor(ctx, name)
+    if (!session || existing.filed_for_friend_id !== session.friendId) {
+      if (selfFiled(existing)) return selfAwaitRefusal(ctx, agentRoot, existing, "not-yours")
+      return JSON.stringify({ error: `await "${name}" was filed in someone else's conversation, so I can't cancel it here`, code: "not-yours" })
+    }
   }
   if (existing.status !== "pending") {
     return JSON.stringify({ error: `await "${name}" is not pending (status: ${existing.status})`, code: "await-not-pending" })
@@ -928,7 +939,8 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
         const existing = readAwaitDefinition(agentRoot, awaitName)
         let binding: AwaitBindingInspection | null = null
         if (existing && selfFiled(existing) && session?.friendId !== SELF_FRIEND_ID) return selfAwaitRefusal(ctx, agentRoot, existing, "outside-request")
-        if (!ctx.relationshipAuthorization && session && existing?.filed_for_friend_id === session.friendId) {
+        if (!ctx.relationshipAuthorization && session && existing && existing.filed_for_friend_id === (session.friendId || null)
+          && existing.filed_from === "a2a" && existing.filed_from_key === session.key) {
           binding = { active: true }
         } else if (session?.channel === "external-event" && existing?.wake_at) {
           binding = inspectExternalEventAwait(agentName, { recordPath: session.key, awaitName, wakeAt: existing.wake_at })
@@ -959,6 +971,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       { code: "invalid-verdict", means: "verdict wasn't exactly yes, no, ask_owner or correction.", fix: "Use no while still waiting, yes once the condition holds, or correction for facts from a family peer about your own watch." },
       { code: "missing-observation", means: "observation was empty.", fix: "Call again with one line saying what you saw on this check." },
       { code: "correction-too-long", means: "The note and correction together exceed the await's storage limit.", fix: "Keep the observation brief. If the note is full, leave the watch for its own check." },
+      { code: "event-inactive", means: "The event no longer schedules this check, so no correction was added.", fix: "Leave the old watch alone. Check the current event before acting." },
       { code: "house-care-only-no", means: "The daily house-care sweep never resolves; it takes only verdict no.", fix: "Resolve it with verdict no and a one-line observation; send any owner digest with house_digest_send." },
       { code: "outside-request", means: "This turn can't make that decision for this await.", fix: "Leave it for its own check. If the reply offers correction, put the facts in observation with verdict correction." },
       { code: "await-binding-inactive", means: "The request or event this await served is gone, expired or no longer matches, so I closed the await; the reason is the error text.", fix: "Stop checking it; file a new await only if someone still needs the answer." },
@@ -994,16 +1007,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       const agentRoot = getAgentRoot()
       const agentName = getAgentName()
       if (isHouseCareAwait(a.name)) return JSON.stringify({ error: `${HOUSE_CARE_AWAIT} is the package-managed daily house-care sweep and cannot be cancelled`, code: "house-care-fixed" })
-      if (ctx?.relationshipAuthorization || ctx?.currentSession?.channel === "a2a") {
-        // Whoever an await was filed for may cancel it from any later turn; nobody else may.
-        const { session } = relationshipScopeFor(ctx, String(a.name ?? ""))
-        const existing = readAwaitDefinition(agentRoot, String(a.name ?? ""))
-        if (existing && (!session || existing.filed_for_friend_id !== session.friendId)) {
-          if (selfFiled(existing)) return selfAwaitRefusal(ctx, agentRoot, existing, "not-yours")
-          return JSON.stringify({ error: `await "${a.name}" was filed in someone else's conversation, so I can't cancel it here`, code: "not-yours" })
-        }
-      }
-      return cancelAwaitTool(a.name, a.reason, agentRoot, agentName)
+      return cancelAwaitTool(a.name, a.reason, agentRoot, agentName, ctx)
     },
     ax: { id: "tool:cancel_await", group: "turn-awaits", when: "Pick this to stop watching a condition nobody needs any more, quietly, without telling the person who asked; use resolve_await if it was met.", effect: "write", errors: [
       { code: "invalid-await-name", means: "name was empty or had characters other than letters, digits, underscores and hyphens.", fix: "Call again with a name such as dentist_reply or pr-1234-merged." },
