@@ -48,8 +48,8 @@ fn status_shows_each_lane_the_work_waiting_and_the_senses_at_a_glance() {
         lines,
         [
             "agent plane: ready",
-            "  outward: anthropic/claude-opus-5, effort high, 400k window (oldest messages drop past 320k)",
-            "  inner: synthetic/synthetic-1, effort provider default, 200k window (oldest messages drop past 160k)",
+            "  outward: anthropic/claude-opus-5, effort high, 400k window (oldest messages drop past about 400k)",
+            "  inner: synthetic/synthetic-1, effort provider default, 200k window (oldest messages drop past about 183.6k)",
             "  work: 0 approval(s) waiting; 0 job(s) running",
             "  senses: cli configured, teams disabled",
         ]
@@ -93,7 +93,7 @@ fn chat_reports_the_model_that_answers_and_where_history_trims() {
     assert_eq!(status["lane"]["model"], "claude-opus-5");
     assert_eq!(status["lane"]["effort"], "high");
     assert_eq!(status["context"]["context_window"], 400_000);
-    assert_eq!(status["context"]["trims_at"], 320_000);
+    assert_eq!(status["context"]["trims_at"], 400_000);
     assert!(
         status["context"]["session_text_tokens_estimate"]
             .as_u64()

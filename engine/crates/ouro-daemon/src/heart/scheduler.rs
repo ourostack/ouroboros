@@ -49,8 +49,7 @@ use ouro_core::turn::{
 use ouro_core::{
     CancelToken, Clock, Message, ModelExecutor, OsRng, SystemBlock, ToolExecutor, Trust, random_hex,
 };
-use ouro_mind::{ContextBudget, Diagnostic, LaneName, RepairActor, Severity};
-use ouro_providers::model_context_window;
+use ouro_mind::{Diagnostic, LaneName, RepairActor, Severity};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -2359,12 +2358,7 @@ impl HabitRunner for LiveHabitRunner {
         cfg.effort = lane_cfg.effort;
         cfg.thinking = lane_cfg.thinking.clone();
 
-        let model_window = model_context_window(&model_name);
-        let context_window = match bundle.agent.context.max_tokens {
-            Some(configured) => configured.min(model_window),
-            None => model_window,
-        };
-        let budget = ContextBudget::from_settings(context_window, &bundle.agent.context);
+        let budget = crate::context_budget(&model_name, cfg.max_tokens, &bundle.agent.context);
         let mut evidence = format!(
             "time_utc: {}\nsense: habit\ntrust: {}",
             format_utc_iso8601(now_ms),

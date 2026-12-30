@@ -5307,7 +5307,7 @@ fn execute_for_bundle(
                     }
                     for view in &lanes {
                         lines.push(format!(
-                            "  {}: {}, effort {}, {} window (oldest messages drop past {})",
+                            "  {}: {}, effort {}, {} window (oldest messages drop past about {})",
                             view.lane.as_str(),
                             view.label(),
                             view.effort_label(),
