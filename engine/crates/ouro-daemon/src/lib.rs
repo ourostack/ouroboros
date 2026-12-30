@@ -2262,9 +2262,12 @@ impl<'a> TrimmingExecutor<'a> {
         state.refused = match &result {
             Err(ModelError::InvalidRequest(detail)) => ouro_core::message::pointed_message(detail)
                 .and_then(|n| ouro_core::message::sendable_with_sources(sent).get(n)?.0)
-                .map(|i| {
+                .and_then(|i| {
                     let whole = stored.and_then(|h| h.get(first + i));
-                    (whole.unwrap_or(&sent[i]).clone(), first + i)
+                    let message = whole.unwrap_or(&sent[i]).clone();
+                    // Looked up in saved history, which carries no cache marks.
+                    let message = without_cache_marks(vec![message]).pop()?;
+                    Some((message, first + i))
                 }),
             _ => None,
         };
