@@ -1,0 +1,57 @@
+name: Synthetic mixed update deadlines for 4732
+on:
+  push:
+    branches: [probe/4732-final-check]
+permissions:
+  contents: read
+jobs:
+  updater:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the shipping commit without this probe
+        run: git checkout --detach HEAD^
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: bash scripts/ci-install.sh
+      - name: Synthetic updater, Mac status, CLI and release sources
+        run: |
+          npm test -- --reporter=verbose src/__tests__/heart/versioning/{self-update,mac-updates,release-sources,update-state,ouro-version-manager}.test.ts src/__tests__/heart/daemon/{daemon-cli-self-update,daemon-cli-up-progress}.test.ts
+      - run: npm run check:cards
+      - run: node_modules/.bin/tsc --noEmit
+      - run: node_modules/.bin/eslint src/heart/versioning/{release-sources,self-update,self-update-defaults,update-state,mac-updates}.ts src/heart/daemon/update-everything.ts
+      - run: npm run release:preflight -- --base-ref origin/main
+  doctor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: engine
+    env:
+      RUSTFLAGS: -C debuginfo=0
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the shipping commit without this probe
+        run: git checkout --detach HEAD^
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - run: cargo fmt -p ouro-cli -p ouro-core --check
+      - run: cargo test --locked -p ouro-cli --lib ouro_update::tests -- --nocapture
+      - run: cargo test --locked -p ouro-daemon --lib stalled_lookup_stops_and_reaps_the_helper
+      - run: cargo clippy --locked -p ouro-cli -p ouro-core --lib --tests --no-deps -- -D warnings
