@@ -2322,6 +2322,40 @@ fn a_task_is_settled_by_what_its_turn_did_before_the_restart() {
 }
 
 #[test]
+fn scheduled_looks_at_an_in_doubt_session_do_not_record_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (daemon, model, store) = quiet(&root);
+    let old = lives_until_told_to_end();
+    cut_off_in(old.id(), &store, "scheduled:rem-1", REMINDER, 1, false);
+    assert!(daemon.interrupted_turns().unwrap().is_empty());
+    let count = || {
+        store
+            .query_readonly(
+                "SELECT count(*) AS n FROM daemon_events WHERE kind = 'turn_preparation'",
+                ouro_arc::QueryOptions::default(),
+            )
+            .unwrap()
+            .rows[0]["n"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = count();
+    let request = TurnRequest::new("scheduled:rem-1", "note it");
+    for _ in 0..4 {
+        assert!(
+            daemon
+                .try_run_scheduled_turn_arc(&request, model.clone())
+                .unwrap()
+                .is_none()
+        );
+    }
+    let after = count();
+    end(old);
+    assert_eq!(after, before);
+}
+
+#[test]
 fn a_turn_whose_daemon_may_still_live_goes_on_once_it_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

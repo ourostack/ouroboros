@@ -256,7 +256,8 @@ CREATE TABLE IF NOT EXISTS daemon_events (
     level TEXT NOT NULL,
     component TEXT NOT NULL,
     kind TEXT NOT NULL,
-    turn_id INTEGER
+    turn_id INTEGER,
+    preparation TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS daemon_event_slot ON daemon_events (seq % 512);";
 
@@ -265,6 +266,7 @@ fn has_unversioned(conn: &Connection) -> Result<bool> {
     let found: usize = conn.query_row(
         "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
+         AND EXISTS (SELECT 1 FROM pragma_table_info('daemon_events') WHERE name = 'preparation') \
          AND 3 = (SELECT count(*) FROM sqlite_master \
                   WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity', 'daemon_event_slot'))",
         [],
@@ -406,6 +408,14 @@ fn migrate_locked(
     tx.execute_batch(INBOUND_ACTIVITY)?;
     step(OpenPhase::DaemonEvents);
     tx.execute_batch(DAEMON_EVENTS)?;
+    ensure_column(
+        &tx,
+        &mut step,
+        SCHEMA_VERSION as usize,
+        "daemon_events",
+        "preparation",
+        "TEXT",
+    )?;
     step(OpenPhase::Commit(SCHEMA_VERSION));
     tx.commit()?;
     Ok(())

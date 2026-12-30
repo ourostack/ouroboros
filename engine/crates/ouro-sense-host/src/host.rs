@@ -2852,6 +2852,7 @@ impl Host {
 
     /// Returns whether the turn was settled (completed), which the messages it took in follow.
     fn process(&self, job: &Job, ck: &str) -> bool {
+        let began = Instant::now();
         #[cfg(windows)]
         let (link, decided) = {
             let session = session_of(ck, &job.params);
@@ -2957,6 +2958,7 @@ impl Host {
             return self.hold_stranger(job, ck, unchecked.map(|e| e.message));
         }
         let mut ctx = Ctx {
+            began: Some(began),
             origin: ApprovalOrigin {
                 key: job.key.clone(),
                 friend_id: sender.friend_id.clone(),
@@ -3285,6 +3287,9 @@ impl Host {
             None => text,
         };
         let cancel = CancelToken::new();
+        if let Some(began) = ctx.began.take() {
+            cancel.set_taken_at(began);
+        }
         self.open_mailbox(ck, session_id, &cancel);
         let req = TurnRequest {
             session_id: session_id.to_string(),
@@ -7740,6 +7745,8 @@ fn unless_cancelled(cancel: &CancelToken, reply: TurnReply) -> TurnReply {
 }
 
 struct Ctx<'a> {
+    /// When the turn was taken up, until its first model run has it for the records.
+    began: Option<Instant>,
     origin: ApprovalOrigin,
     refusal_settled: bool,
     link: &'a Arc<SenseLink>,

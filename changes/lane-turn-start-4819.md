@@ -1,0 +1,1 @@
+When a turn is slow to start, the agent can now see which step was slow. `daemon_events` keeps, for each turn, how long every step before it took: the sense host, refreshing the bundle, waiting for the model or the session, history, the desk, the board, tools and startup hooks. It holds no message or account details, and `turn_id` says which turn each row is about.
