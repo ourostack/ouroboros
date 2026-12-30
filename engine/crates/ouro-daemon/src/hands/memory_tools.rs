@@ -804,6 +804,10 @@ impl MemoryTools {
                 .to_string()
         });
         let mut body = record.body.clone();
+        if kind == KIND_OBLIGATIONS {
+            crate::heart::obligations::carry::inherit_report_revision(&self.store, &id, &mut body)
+                .map_err(|e| e.to_string())?;
+        }
         let Some(obj) = body.as_object_mut() else {
             return Err(format!(
                 "promise `{id}` is not a JSON object; inspect it with arc_query"
