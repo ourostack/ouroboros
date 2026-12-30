@@ -1,7 +1,7 @@
 name: probe-5345
 on:
   push:
-    branches: [probe/5345-windows-watch]
+    branches: [probe/5345-old]
 permissions:
   contents: read
 jobs:
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        code: [new, old]
+        code: [old]
     runs-on: windows-latest
     timeout-minutes: 60
     env:
