@@ -5,6 +5,10 @@
 //! "One answer per message").
 
 use crate::copy_repos::{git, init_bundle, init_remote};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 #[cfg(unix)]
 use ouro_arc::extract_habit_status;
 use ouro_arc::{ArcStore, ScheduledTask};
@@ -2460,6 +2464,50 @@ fn a_copy_on_its_own_answers_at_once_and_knows_the_others_by_their_notes() {
     assert_eq!(a.asked("question two"), 1);
 }
 
+/// The first of `private` that can be read in `log`, and where, without the text around it. A
+/// commit there is a line of addresses, then its message. A sealed line's own letters can spell a
+/// short name by chance, so a line that opens with one of `keys` isn't searched.
+fn shown(log: &str, keys: &[XChaCha20Poly1305], private: &[&str]) -> Option<String> {
+    let sealed = |line: &str| {
+        let bytes = BASE64.decode(line).unwrap_or_default();
+        bytes.split_at_checked(24).is_some_and(|(nonce, sealed)| {
+            let nonce = XNonce::from_slice(nonce);
+            keys.iter().any(|key| key.decrypt(nonce, sealed).is_ok())
+        })
+    };
+    log.lines().filter(|line| !sealed(line)).find_map(|line| {
+        let name = private.iter().find(|name| line.contains(**name))?;
+        let field = match line.contains('@') {
+            true => "addresses",
+            false => "message",
+        };
+        Some(format!("{name} in a commit's {field}"))
+    })
+}
+
+#[test]
+fn a_name_shown_in_a_note_is_told_from_the_same_letters_in_its_sealed_text() {
+    let key = XChaCha20Poly1305::new(&[7; 32].into());
+    // The nonce comes first, so this one makes the sealed text start with "mini".
+    let mut bytes = BASE64.decode("mini").unwrap();
+    bytes.resize(24, 0);
+    let note = key.encrypt(XNonce::from_slice(&bytes), &b"a note"[..]);
+    bytes.extend(note.unwrap());
+    let sealed = BASE64.encode(bytes);
+    assert!(sealed.starts_with("mini"));
+    let keys = [key];
+    let look = |log: String| shown(&log, &keys, &["bins", "mini"]);
+    assert_eq!(look(format!("twin@work twin@work\n{sealed}\n")), None);
+    let message = Some("mini in a commit's message".to_string());
+    let plain = BASE64.encode([0; 48]);
+    for exposed in ["mini", &format!("{sealed}mini"), &format!("mini{plain}")] {
+        let log = format!("twin@work twin@work\n{sealed}\n{exposed}\n");
+        assert_eq!(look(log), message);
+    }
+    let addresses = Some("mini in a commit's addresses".to_string());
+    assert_eq!(look(format!("twin@mini twin@work\n{sealed}\n")), addresses);
+}
+
 #[test]
 fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor() {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
@@ -2483,9 +2531,12 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     let said = String::from_utf8(out.stdout).unwrap();
     assert!(said.len() > 100);
     assert!(said.contains("twin@work twin@work") && !said.contains("localhost"));
-    for private in ["15550199", "bins", "imessage", "mini"] {
-        assert!(!said.contains(private), "{private}");
-    }
+    let keys = ["mini", "studio"].map(|machine| {
+        let key = std::fs::read_to_string(w.root(machine).join("state/copies.key")).unwrap();
+        XChaCha20Poly1305::new_from_slice(&BASE64.decode(key.trim()).unwrap()).unwrap()
+    });
+    let private = ["15550199", "bins", "imessage", "mini"];
+    assert_eq!(shown(&said, &keys, &private), None);
     let seen = report(&w.root("mini"), w.clock.now_ms());
     let seen = seen.as_array().unwrap();
     assert!(
