@@ -204,6 +204,17 @@ impl Unheard {
     }
 }
 
+/// A side turn's words while they are being sent, which can wait on their sense.
+pub(super) struct Sending {
+    to: InboundParams,
+    /// When the first message they answer came.
+    since_ms: u64,
+    takes: bool,
+    stop: CancelToken,
+    /// Why they were dropped during such a wait.
+    dropped: Option<&'static str>,
+}
+
 /// What a side turn is started with.
 struct Errand {
     key: String,
@@ -439,10 +450,35 @@ impl Host {
         let _ = self.steer_active_note(&transport, conversation_id, &words, None, false);
     }
 
+    /// Whether the words the side turn `key` is sending are out of place by now, so they stay
+    /// unsent. Never for a send of anything else.
+    pub(super) fn side_send_dropped(&self, key: &str) -> bool {
+        let mut sends = lock(&self.inner.side_sends);
+        let Some(sending) = sends.get_mut(key) else {
+            return false;
+        };
+        sending.dropped = if sending.stop.is_cancelled() {
+            Some("gave way")
+        } else if !sending.takes && self.spoke(&sending.to, sending.since_ms) {
+            Some("overtaken")
+        } else {
+            None
+        };
+        sending.dropped.is_some()
+    }
+
     /// Whether anything reached the chat of `p` since `since_ms`, and when it last did.
     fn reached(&self, p: &InboundParams, since_ms: u64) -> Option<u64> {
         let sent = self.inner.store.last_sent(&p.conversation_id, since_ms);
         sent.ok().flatten()
+    }
+
+    /// Whether the agent has said anything in the chat of `p` since `since_ms`. A notice that a
+    /// turn failed is no answer. A send counts from when it was first tried, so ask from when the
+    /// message came: one that was waiting before the side turn began can land during it.
+    fn spoke(&self, p: &InboundParams, since_ms: u64) -> bool {
+        let said = self.inner.store.last_said(&p.conversation_id, since_ms);
+        said.is_ok_and(|at| at.is_some())
     }
 
     fn look_beside(&self, ck: &str) {
@@ -485,7 +521,7 @@ impl Host {
 
     /// Runs `errand` in the session `side` and sends what it says. Returns how that went.
     fn run_beside(&self, side: &str, errand: &Errand) -> &'static str {
-        let (first, began) = (&errand.jobs[0], self.now());
+        let first = &errand.jobs[0];
         let p = &first.params;
         let Some(binding) = self.inner.config.binding(&first.sense_id) else {
             return "no sense";
@@ -524,10 +560,8 @@ impl Host {
             TurnReply::Silent => return "said nothing",
             _ => return "failed",
         };
-        // The busy turn had these too, and has spoken: a second answer would only repeat it. A
-        // notice that it failed is no answer.
-        let said = self.inner.store.last_said(&p.conversation_id, began);
-        if !errand.takes() && said.is_ok_and(|at| at.is_some()) {
+        // The busy turn had these too, and has spoken: a second answer would only repeat it.
+        if !errand.takes() && self.spoke(p, errand.since_ms) {
             return "overtaken";
         }
         let handed = Handed {
@@ -536,8 +570,20 @@ impl Host {
             in_reply_to: to.as_ref().and_then(|to| to.in_reply_to.as_deref()),
             key: &errand.key,
         };
+        let sending = Sending {
+            to: p.clone(),
+            since_ms: errand.since_ms,
+            takes: errand.takes(),
+            stop: errand.stop.clone(),
+            dropped: None,
+        };
+        lock(&self.inner.side_sends).insert(errand.key.clone(), sending);
         let runner = &self.inner.runner;
         let sent = runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed);
+        let sending = lock(&self.inner.side_sends).remove(&errand.key);
+        if let Some(dropped) = sending.and_then(|sending| sending.dropped) {
+            return dropped;
+        }
         let kept = self.inner.store.get_side_effect(&errand.key);
         let receipt = kept.ok().flatten().and_then(|kept| kept.receipt);
         // With a receipt it arrived, and only its record failed.

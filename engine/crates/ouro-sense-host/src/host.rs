@@ -756,6 +756,8 @@ struct Inner {
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<HashMap<String, Conv>>,
     active_keys: Mutex<HashSet<String>>,
+    /// The side turns whose words are on their way out, by key.
+    side_sends: Mutex<HashMap<String, side::Sending>>,
     queued: AtomicUsize,
     /// The agent's other copies, when it may have any.
     copies: OnceLock<Arc<dyn Copies>>,
@@ -1061,6 +1063,7 @@ impl Host {
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::new(HashMap::new()),
                 active_keys: Mutex::new(HashSet::new()),
+                side_sends: Mutex::new(HashMap::new()),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
                 held: Mutex::new(Vec::new()),
@@ -6668,12 +6671,15 @@ impl Host {
                 ],
             );
             std::thread::sleep(Duration::from_millis(wait_ms));
-            if self.check_unprompted(sense_id).is_err() {
+            if self.inner.closed.load(Ordering::SeqCst)
+                || self.check_unprompted(sense_id).is_err()
+                || self.side_send_dropped(idempotency_key)
+            {
                 break;
             }
-            // The sense may have reconnected during the wait.
+            // The sense may have reconnected during the wait, or still be on its way back.
             let Ok(link) = self.link_for(sense_id) else {
-                break;
+                continue;
             };
             result = send(&link);
         }

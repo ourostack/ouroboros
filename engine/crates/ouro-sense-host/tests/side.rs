@@ -609,6 +609,81 @@ fn a_side_answer_is_dropped_when_the_busy_turn_spoke_before_a_tool_call() {
     chat.end(&gate);
 }
 
+/// Its words wait for their sense, which can't look up what they answer yet. They go once it can,
+/// unless the busy turn has answered by then, even with words that began to wait before the side turn.
+#[test]
+fn a_side_answer_that_waits_is_dropped_once_the_busy_turn_has_answered() {
+    for answered in ["since", "from before", "never"] {
+        let gate = Arc::new(Gate::default());
+        let busy = gate.clone();
+        let runner = FnRunner::new(move |req, _| {
+            if req.session_id.ends_with("#side") {
+                return TurnReply::Text("Still on it.".into());
+            }
+            busy.pass();
+            TurnReply::Silent
+        });
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let rig = rig_on(clock.clone(), runner, |c| {
+            c.settle_ms = 0;
+            c.outbound_retry_ms = vec![5_000];
+            c.senses[0] = ouro_sense_host::config::SenseBinding::new(
+                "imessage",
+                "tok-imessage",
+                vec![ouro_sense_host::config::TransportBinding {
+                    transport: "imessage".into(),
+                    trust_ceiling: Trust::Friend,
+                }],
+                true,
+            );
+        });
+        let (client, rec) = connect(&rig.host, "imessage", "tok-imessage", typing());
+        assert!(client.wait_connected(T));
+        let mut error = RpcError::new(code::RETRYABLE, "Nothing was sent. No lookup");
+        error.data = Some(json!({"nothing_sent": true, "target_not_looked_up": true}));
+        *rec.refusal.lock().unwrap() = Some(error);
+        let asked = inbound("imessage", "c1", "dana-ext", "k1", "what time's the van?");
+        client.send_inbound(&asked).unwrap();
+        gate.wait_reached(1);
+        let waits = |n: usize| {
+            let events = rig.sink.events();
+            events.iter().filter(|e| e.name == "outbound_retry").count() == n
+        };
+        let host = rig.host.clone();
+        let answer = move || {
+            host.send_proactive("imessage", "c1", "At two.", "w1")
+                .unwrap()
+        };
+        let before = (answered == "from before").then(|| {
+            let answering = std::thread::spawn(answer.clone());
+            wait_for("the busy turn's wait", || waits(1));
+            // Its next try, and so its words, come before the side turn's.
+            std::thread::sleep(Duration::from_millis(500));
+            answering
+        });
+        clock.advance(30 * SEC);
+        wait_for("the side turn's wait", || waits(1 + before.iter().count()));
+        *rec.refusal.lock().unwrap() = None;
+        if answered == "since" {
+            answer();
+        }
+        wait_for("the side turn's end", || ended(&rig).len() == 1);
+        let (end, texts) = match answered {
+            "since" => ("overtaken", vec!["Still on it.", "At two."]),
+            "from before" => ("overtaken", vec!["At two.", "Still on it.", "At two."]),
+            _ => ("said", vec!["Still on it.", "Still on it."]),
+        };
+        assert_eq!(ended(&rig), [end], "{answered}");
+        assert_eq!(rec.texts(), texts, "{answered}");
+        if let Some(answering) = before {
+            answering.join().unwrap();
+        }
+        (0..9).for_each(|_| gate.release());
+        assert!(rig.host.wait_idle(T));
+        client.shutdown();
+    }
+}
+
 /// A side turn answers messages the busy turn has read too, and none that came after it started.
 #[test]
 fn a_side_answer_is_told_with_every_message_it_answers_and_none_that_came_since() {

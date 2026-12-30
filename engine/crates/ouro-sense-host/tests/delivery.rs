@@ -1319,6 +1319,53 @@ fn a_threaded_send_waits_out_a_failed_lookup_but_no_other_refusal() {
     }
 }
 
+/// The sense drops out while a send waits to be tried again, and is still away at the next try.
+#[test]
+fn a_threaded_send_that_waits_goes_out_once_its_sense_is_back() {
+    struct Phone(Mutex<Vec<String>>, bool);
+    impl SenseHandler for Phone {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.0.lock().unwrap().push(p.idempotency_key);
+            if self.1 {
+                return Ok(DeliveryReceipt {
+                    external_message_id: "landed".into(),
+                    delivered_at: 1,
+                    other_message_ids: vec![],
+                });
+            }
+            let mut error = RpcError::new(code::RETRYABLE, "Nothing was sent. No lookup");
+            error.data =
+                Some(serde_json::json!({"nothing_sent": true, "target_not_looked_up": true}));
+            Err(error)
+        }
+    }
+    let rig = rig_with(FnRunner::new(|_, _| TurnReply::Silent), |c| {
+        imessage(c);
+        c.outbound_retry_ms = vec![1_000, 5_000];
+    });
+    let away = Arc::new(Phone(Mutex::default(), false));
+    let client = connect_as(&rig, "imessage", away.clone());
+    let host = rig.host.clone();
+    let key = "tool:send_message:drop:1:d";
+    let sending = std::thread::spawn(move || {
+        host.send_proactive_with_receipt("imessage", "room", Some("q"), ANSWER, &[], key)
+    });
+    let waits = |n: usize| {
+        let events = rig.sink.events();
+        events.iter().filter(|e| e.name == "outbound_retry").count() == n
+    };
+    wait_for("the first wait", || waits(1));
+    client.shutdown();
+    wait_for("the second wait", || waits(2));
+    let back = Arc::new(Phone(Mutex::default(), true));
+    let client = connect_as(&rig, "imessage", back.clone());
+    let sent = sending.join().unwrap();
+    assert_eq!(sent, Ok(("landed".to_string(), false)));
+    assert_eq!(*away.0.lock().unwrap(), [key]);
+    assert_eq!(*back.0.lock().unwrap(), [key]);
+    client.shutdown();
+}
+
 #[test]
 fn a_definitive_imessage_recovery_refusal_releases_the_words_but_not_the_key() {
     use ouro_core::{Clock, ManualClock};
