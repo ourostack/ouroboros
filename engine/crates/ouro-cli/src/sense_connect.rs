@@ -21,13 +21,13 @@ use ouro_daemon::nerves::sense_checks::copy_with;
 use ouro_daemon::sense_bridge::ensure_sense_token;
 use ouro_daemon::senses::teams_endpoint::{self, Controller, Unready};
 use serde_json::{Value, json};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod carry;
-pub(crate) use carry::{bring, keep};
+pub(crate) use carry::{bring, keep, to_bring};
 mod mail;
 pub(crate) use mail::{Mail, mail};
 mod voice;
@@ -254,6 +254,12 @@ fn on_this<T>(
             false => restart_cli::start_again(bundle, ready.busy),
         },
         copies: &|| copies::report(bundle, daemon.clock().now_ms()),
+        machine: &|| {
+            let id = ouro_core::turn::local_machine_id().ok()?;
+            let name = ouro_core::turn::read_local_machine_name();
+            Some((id, name.unwrap_or_default()))
+        },
+        left: &|machine, since| copies::has_left(daemon, machine, since),
         senses: &|| {
             let (_, client) = live_client_for(bundle).ok_or("the daemon does not answer")?;
             client.senses()
@@ -296,6 +302,10 @@ struct Connect<'a> {
     restart: &'a dyn Fn(&Ready) -> Result<(), String>,
     /// What the agent's copies on other machines last said, as [`copies::report`] gives it.
     copies: &'a dyn Fn() -> Value,
+    /// This computer's id and name.
+    machine: &'a dyn Fn() -> Option<(String, String)>,
+    /// Whether the agent no longer runs on the machine with this id, as [`copies::has_left`] says.
+    left: &'a dyn Fn(&str, u64) -> bool,
     senses: &'a dyn Fn() -> Result<Value, String>,
     pause: Duration,
     /// Whether the daemon has read lately what its copies on other machines are doing.
@@ -1606,6 +1616,13 @@ mod tests {
         comes_back: bool,
         /// What the agent's copies say, and whether the daemon hears them.
         copies: Value,
+        /// Those that said they stopped.
+        stopped: Vec<&'static str>,
+        /// How often they still say so before they start again.
+        says_stopped: Cell<usize>,
+        /// When `old` was declared lost.
+        lost: Option<u64>,
+        id: &'static str,
         hears: bool,
         /// The daemon that runs is its LaunchAgent's.
         is_the_job: bool,
@@ -1680,6 +1697,10 @@ mod tests {
                 says: RefCell::new(vec![json!({"id": "telegram"}), working()]),
                 comes_back: true,
                 copies: json!({"off": "sync_off"}),
+                stopped: vec!["old"],
+                says_stopped: Cell::new(usize::MAX),
+                lost: None,
+                id: "old",
                 hears: true,
                 is_the_job: true,
                 fails: Cell::default(),
@@ -1836,6 +1857,15 @@ mod tests {
                 hears: &|| self.hears,
                 hears_limit: Duration::from_millis(5),
                 copies: &|| self.copies.clone(),
+                machine: &|| Some((self.id.into(), format!("{} Mac", self.id))),
+                left: &|machine, since| {
+                    if machine == "old" && self.lost.is_some_and(|at| at >= since) {
+                        return true;
+                    }
+                    let left = self.says_stopped.get();
+                    self.says_stopped.set(left.saturating_sub(1));
+                    left > 0 && self.stopped.contains(&machine)
+                },
                 senses: &|| {
                     let mut says = self.says.borrow_mut();
                     let mut now = if says.len() > 1 {

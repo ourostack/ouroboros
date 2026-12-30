@@ -2135,6 +2135,22 @@ pub fn end_left_to_another(
         .then_some(peers::HELD)
 }
 
+/// Whether the agent no longer runs on `machine`: that machine's last word was that it stopped,
+/// however long ago, or its person declared it lost at `since` or later. One that was only put to
+/// sleep, or that keeps no notes, never says so.
+pub fn has_left(daemon: &Daemon, machine: &str, since: u64) -> bool {
+    let store = daemon.report_store().ok().flatten();
+    let losses = store.and_then(|store| store.machine_losses().ok());
+    let lost = losses.is_some_and(|all| all.get(machine).is_some_and(|at| *at >= since));
+    lost || Place::find(daemon.bundle().root()).is_ok_and(|place| has_stopped_at(&place, machine))
+}
+
+/// The stop half of [`has_left`] for a place given by hand, as [`report_at`].
+pub fn has_stopped_at(place: &Place, machine: &str) -> bool {
+    let (notes, _) = read_notes(place).unwrap_or_default();
+    notes.iter().any(|n| n.machine == machine && n.stopped)
+}
+
 /// The machines the agent in `bundle` is known to run on, by id and name, this one first.
 pub fn machines(bundle: &Path) -> Vec<(String, String)> {
     let Some(here) = ouro_core::turn::read_local_machine_id() else {
