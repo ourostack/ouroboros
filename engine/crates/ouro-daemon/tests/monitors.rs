@@ -117,14 +117,22 @@ impl World {
     }
 
     fn call_as(&self, trust: Trust, tool: &str, input: Value) -> (Value, bool) {
+        self.call_in("cli", trust, tool, input)
+    }
+
+    fn call_in(&self, session: &str, trust: Trust, tool: &str, input: Value) -> (Value, bool) {
         self.clock.advance(1_000);
-        let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+        let mut req = TurnRequest::new(session, &format!("/tool {tool} {input}"));
         req.trust = trust;
         self.daemon
             .run_turn_arc(&req, Arc::new(SyntheticModel))
             .unwrap();
         let history: Vec<Value> = serde_json::from_str(
-            &std::fs::read_to_string(self.root.join("state/sessions/cli.history.json")).unwrap(),
+            &std::fs::read_to_string(
+                self.root
+                    .join(format!("state/sessions/{session}.history.json")),
+            )
+            .unwrap(),
         )
         .unwrap();
         let block = history
@@ -1458,6 +1466,33 @@ fn cancelling_a_watch_gives_the_matched_lines_no_turn_has_had() {
     assert_eq!(w.scheduler.tick().tasks_ran, [told.as_str()]);
     assert!(cancel(&told).get("unsent_lines").is_none());
     assert!(w.scheduler.tick().tasks_ran.is_empty());
+}
+
+#[test]
+fn a_cancel_from_another_chat_hides_a_private_links_key_in_the_unsent_lines() {
+    let w = world();
+    let made = json!({"title": "Build", "prompt": "Check it", "on_event": "^build"});
+    let (made, failed) = w.call("schedule_task", made);
+    assert!(!failed, "{made}");
+    let id = json!({"id": made["watch_id"]});
+    // Made up: it opens nothing.
+    let line = "build at https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    ouro_daemon::senses::events::append(&w.root, &[line.to_string()]).unwrap();
+    let by = |session, tool| w.call_in(session, Trust::Family, tool, id.clone()).0;
+
+    let other = by("other", "cancel_scheduled_task");
+    let hidden = "build at https://plans.example/s/[REDACTED:link-key]";
+    assert_eq!(other["unsent_lines"], json!([hidden]), "{other}");
+    // It says where the line is whole, and it is.
+    let how = other["hidden"].as_str().unwrap();
+    assert!(how.contains("list_scheduled_tasks"), "{how}");
+    let whole = by("other", "list_scheduled_tasks");
+    let watch = &whole["scheduled_tasks"][0]["watch"];
+    assert_eq!(watch["matched"], json!([line]), "{whole}");
+
+    let own = by("cli", "cancel_scheduled_task");
+    assert_eq!(own["unsent_lines"], json!([line]), "{own}");
+    assert!(own.get("hidden").is_none(), "{own}");
 }
 
 #[test]
