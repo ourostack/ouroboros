@@ -188,7 +188,9 @@ git push -q origin main"#,
             r#"#!/bin/sh
 case " $* " in
   *" gc --auto "*)
-    sh -c 'echo $$ > "$1/state/pid.tmp"; mv "$1/state/pid.tmp" "$1/state/tidy-child"; sleep 60; touch "$1/state/tidied"' sh "$2"
+    sh -c 'trap "echo asked > \"$1/state/tidy-asked\"; exit 1" TERM
+      echo $$ > "$1/state/pid.tmp"; mv "$1/state/pid.tmp" "$1/state/tidy-child"
+      sleep 60 & wait; touch "$1/state/tidied"' sh "$2"
     exit ;;
 esac
 export PATH="${PATH#*:}"
@@ -239,6 +241,11 @@ exec git "$@"
         }
         wait_for("tidying is gone", || (!signal("-0", child)).then_some(()));
         assert!(!root.join("state/tidied").exists());
+        // Git takes its locks away when it is asked to end, not when it is killed.
+        if stop != "control" {
+            // That one asks too, but waits only 250 ms, which a busy machine can miss.
+            assert!(root.join("state/tidy-asked").exists(), "{stop}");
+        }
     }
 }
 

@@ -47,6 +47,23 @@ static NOTED: Mutex<Option<(PathBuf, Value)>> = Mutex::new(None);
 /// The signal that told this process to stop, or 0.
 static TOLD: AtomicI32 = AtomicI32::new(0);
 
+/// How long the commands a stopping process ends may take to clean up, all together.
+// 1 s: slugger-mini-ouroboros-4080 2026-12-30, #4791, for git to take its locks away on a busy Mac and leave most of launchd's 5 s to save the last changes; guess
+#[cfg(unix)]
+const ASKED: Duration = Duration::from_secs(1);
+
+/// Asks each of these groups to end, and waits until they have or [`ASKED`] is over.
+#[cfg(unix)]
+fn ask_to_end(pids: &[u32]) {
+    for pid in pids {
+        let _ = procinfo::signal_group(*pid, libc::SIGTERM);
+    }
+    let asked = Instant::now();
+    while asked.elapsed() < ASKED && pids.iter().any(|pid| procinfo::group_left(*pid)) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn running() -> MutexGuard<'static, Vec<Arc<Running>>> {
     RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -93,6 +110,10 @@ pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> usize {
                 .is_some_and(|p| p.start_token != 0 && command["start"] == p.start_token)
         };
         if let Some(pid) = pid.filter(same) {
+            #[cfg(unix)]
+            if command["container"].is_null() {
+                ask_to_end(&[pid]);
+            }
             procinfo::kill_group(pid);
             stopped += 1;
         }
@@ -306,11 +327,16 @@ fn windows_cancel_or_deadline_at_the_launch_lock_never_runs_the_command() {
     }
 }
 
-/// Kills every foreground command and all it started. Until the answer is dropped, none starts
+/// Ends every foreground command and all it started, asking them first. Until the answer is dropped, none starts
 /// and none that was killed reports back, so hold it until the process ends.
 #[must_use]
 pub fn stop_foreground() -> impl Sized {
     let running = running();
+    #[cfg(unix)]
+    {
+        let plain = running.iter().filter(|c| c.container.is_none());
+        ask_to_end(&plain.map(|c| c.pid).collect::<Vec<_>>());
+    }
     for command in running.iter() {
         command.stop();
     }

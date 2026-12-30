@@ -1,13 +1,31 @@
 //! Git commands for the bundle that end in time and aren't steered by whoever started the daemon.
 
+use std::fs::{File, TryLockError};
 use std::io::{Read, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 /// Without a finished try for this long, the bundle's sync has stopped.
 pub const SYNC_STALE_MS: u64 = 60 * 60 * 1000;
+
+/// Held while the bundle in `root` syncs or tidies.
+pub fn sync_lock(root: &Path) -> PathBuf {
+    root.join("state/bundle-sync.lock")
+}
+
+/// Whether the sync that wrote `last` is tidying the repository now. A dead one holds no lock.
+pub fn tidying(root: &Path, last: &Value) -> bool {
+    last["maintenance"] == true
+        && File::options()
+            .read(true)
+            .write(true)
+            .open(sync_lock(root))
+            .is_ok_and(|lock| matches!(lock.try_lock(), Err(TryLockError::WouldBlock)))
+}
 
 /// The address to commit under in the bundle's repository, which `git` runs in. A work remote may
 /// refuse one it doesn't know. With none set for the repository, one the remote already took is

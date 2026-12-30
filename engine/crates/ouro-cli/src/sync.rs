@@ -19,7 +19,7 @@ use std::{fs, thread};
 
 use ouro_arc::not_live_db;
 use ouro_core::{CancelToken, Clock, SystemClock};
-use ouro_daemon::heart::git::{SYNC_STALE_MS, address, git_in, run_until};
+use ouro_daemon::heart::git::{SYNC_STALE_MS, address, git_in, run_until, sync_lock, tidying};
 use ouro_sandbox::{BackendKind, Launch, Limits, run_foreground};
 use serde_json::{Value, json};
 
@@ -1352,10 +1352,6 @@ fn last(root: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn lock_path(root: &Path) -> PathBuf {
-    root.join("state/bundle-sync.lock")
-}
-
 fn lock(root: &Path, stopped: &AtomicBool) -> Result<fs::File, String> {
     let _ = fs::create_dir_all(root.join("state"));
     let file = fs::OpenOptions::new()
@@ -1363,7 +1359,7 @@ fn lock(root: &Path, stopped: &AtomicBool) -> Result<fs::File, String> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_path(root))
+        .open(sync_lock(root))
         .map_err(|e| format!("could not open the bundle sync lock: {e}"))?;
     loop {
         if stopped.load(Ordering::SeqCst) {
@@ -1490,12 +1486,7 @@ pub(crate) fn start(root: &Path) -> Syncing {
 pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
     settings(root)?;
     let mut last = last(root);
-    let maintaining = last["maintenance"] == json!(true)
-        && fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(lock_path(root))
-            .is_ok_and(|lock| matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    let maintaining = tidying(root, &last);
     last["maintenance"] = json!(maintaining);
     let age = last["at_ms"].as_u64().map(|at| now_ms.saturating_sub(at));
     if !maintaining && age.is_none_or(|age| age > SYNC_STALE_MS) {
@@ -1533,22 +1524,21 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
         );
     }
     let pushed = &report["pushed"];
+    let level = if report["maintenance"] == json!(true) {
+        "the bundle was level with its git remote when it last synced. Repository maintenance is running, and later changes are pushed after it"
+    } else {
+        "the bundle is level with its git remote"
+    };
     let mut said = match pushed["commit"].as_str() {
         Some(commit) => format!(
-            "the bundle is level with its git remote; last push {} ({}), repository {}",
+            "{level}; last push {} ({}), repository {}",
             size(&pushed["bytes"]),
             commit.get(..9).unwrap_or(commit),
             size(&report["repo_bytes"])
         ),
-        None => format!(
-            "the bundle is level with its git remote; repository {}",
-            size(&report["repo_bytes"])
-        ),
+        None => format!("{level}; repository {}", size(&report["repo_bytes"])),
     };
     let mut fix = None;
-    if report["maintenance"] == json!(true) {
-        said.push_str(". Repository maintenance is running");
-    }
     if pushed["bytes"].as_u64().is_some_and(|b| b > BIG_PUSH) {
         said.push_str(". Warning: that push was over 200 MB, and GitHub refuses one over 2 GB");
         fix = Some("find what grew and add it to the bundle's `.gitignore` if it needn't be kept off this machine".to_string());
@@ -1618,12 +1608,11 @@ mod tests {
         // A child test alone sees this git. Its two copies, commits, remote and repack are real.
         fn with_git(mode: &str) -> bool {
             if std::env::var_os("OURO_TEST_TIDY").is_some() {
-                // A loaded Mac exceeded 200 ms in ordinary Git work. Only hung-transfer tests
-                // need that budget; slow maintenance still outlasts its own transfer budget.
+                // A loaded Mac exceeded 200 ms in ordinary Git work, so a real transfer has 5 s:
+                // less than slow maintenance takes, and than a hung one would.
                 let budget = match mode {
-                    "fetch" | "push" => Duration::from_millis(200),
-                    "slow" => Duration::from_secs(2),
-                    _ => LONG,
+                    "failed" => LONG,
+                    _ => Duration::from_secs(5),
                 };
                 NETWORK_LIMIT.with(|limit| limit.set(budget));
                 return true;
@@ -1640,7 +1629,7 @@ case " $* " in
     case " $* " in
       *" $OURO_TEST_TIDY "*)
         touch "$2/state/transfer"
-        exec sleep 30 ;;
+        exec sleep 60 ;;
     esac ;;
 esac
 tidy() {
@@ -1653,7 +1642,7 @@ tidy() {
         echo 'controlled maintenance failure' >&2
         exit 1
     fi
-    sleep 3
+    sleep 6
     export GIT_TRACE2_EVENT="$root/state/tidy-trace"
     git "$@"
     echo end >> "$root/state/tidy-tries"
@@ -1723,7 +1712,7 @@ exec git "$@"
                   git hash-object -w --stdin-paths < state/objects/list > /dev/null");
             let started = Instant::now();
             assert!(w.sync(), "{:?}", w.line());
-            assert!(started.elapsed() > Duration::from_secs(3));
+            assert!(started.elapsed() > Duration::from_secs(6));
             both_reached(&w);
             assert_eq!(w.sh("cat twin.ouro/state/tidy-tries"), "start\nend");
             assert!(!w.bundle().join("state/tidying").exists());
@@ -1760,7 +1749,8 @@ exec git "$@"
             let remote = w.sh("git -C remote.git rev-parse main");
             let started = Instant::now();
             assert!(!w.sync());
-            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(started.elapsed() < Duration::from_secs(50));
+            assert!(w.bundle().join("state/transfer").exists());
             assert!(w.line().1.contains("no answer"), "{:?}", w.line());
             assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
             assert!(!w.bundle().join("state/tidy-tries").exists());
@@ -1787,17 +1777,21 @@ exec git "$@"
             let to = settings(&root).unwrap();
             thread::scope(|scope| {
                 let replacing = scope.spawn(|| {
-                    NETWORK_LIMIT.with(|limit| limit.set(Duration::from_millis(200)));
+                    NETWORK_LIMIT.with(|limit| limit.set(Duration::from_secs(5)));
                     sync(&root, &to, &AtomicBool::new(false))
                 });
                 let started = Instant::now();
                 while !root.join("state/transfer").exists() {
-                    assert!(started.elapsed() < Duration::from_secs(10));
+                    assert!(started.elapsed() < Duration::from_secs(60));
                     thread::sleep(Duration::from_millis(1));
                 }
                 let stale = report(&root, SystemClock.now_ms()).unwrap();
                 assert_eq!(stale["stopped"], json!(true), "{stale}");
-                assert!(!says(&stale).1.contains("maintenance is running"));
+                assert!(
+                    !says(&stale)
+                        .1
+                        .contains("maintenance is running, and later changes")
+                );
                 assert!(!replacing.join().unwrap());
             });
         }
@@ -1811,17 +1805,21 @@ exec git "$@"
             let syncing = start(&w.bundle());
             let started = Instant::now();
             while !w.bundle().join("state/tidying").exists() {
-                assert!(started.elapsed() < Duration::from_secs(10));
+                assert!(started.elapsed() < Duration::from_secs(60));
                 thread::sleep(Duration::from_millis(5));
             }
             both_reached(&w);
             let later = SystemClock.now_ms() + SYNC_STALE_MS + 1;
             let active = report(&w.bundle(), later).unwrap();
             assert!(active["problem"].is_null(), "{active}");
-            assert!(says(&active).1.contains("maintenance is running"));
+            assert!(
+                says(&active)
+                    .1
+                    .contains("maintenance is running, and later changes")
+            );
             syncing.stop();
             // Longer than the rest of it would have taken.
-            thread::sleep(Duration::from_secs(4));
+            thread::sleep(Duration::from_secs(7));
             assert_eq!(w.sh("cat twin.ouro/state/tidy-tries"), "start");
             assert_eq!(last(&w.bundle())["maintenance"], json!(false));
             let stopped_at = SystemClock.now_ms() + SYNC_STALE_MS + 1;
@@ -1858,23 +1856,28 @@ exec git "$@"
             let w = copies();
             let root = w.bundle();
             let to = settings(&root).unwrap();
-            let stopped = AtomicBool::new(false);
+            let (going, stopped) = (AtomicBool::new(false), AtomicBool::new(false));
             thread::scope(|scope| {
-                let first = scope.spawn(|| sync(&root, &to, &AtomicBool::new(false)));
+                let first = scope.spawn(|| sync(&root, &to, &going));
                 let started = Instant::now();
                 while !root.join("state/tidying").exists() {
-                    assert!(started.elapsed() < Duration::from_secs(10));
+                    assert!(started.elapsed() < Duration::from_secs(60));
                     thread::sleep(Duration::from_millis(5));
                 }
-                let second = scope.spawn(|| sync(&root, &to, &stopped));
-                thread::sleep(Duration::from_millis(50));
-                assert!(!second.is_finished());
+                // The shim refuses to tidy beside another, so a second that didn't wait is missing
+                // from the tries below.
+                let second = scope.spawn(|| sync(&root, &to, &going));
+                let third = scope.spawn(|| sync(&root, &to, &stopped));
                 stopped.store(true, Ordering::SeqCst);
-                assert!(!second.join().unwrap());
+                assert!(!third.join().unwrap());
                 assert!(first.join().unwrap());
+                assert!(second.join().unwrap());
             });
             both_reached(&w);
-            assert_eq!(w.sh("cat twin.ouro/state/tidy-tries"), "start\nend");
+            assert_eq!(
+                w.sh("cat twin.ouro/state/tidy-tries"),
+                "start\nend\nstart\nend"
+            );
         }
     }
 
