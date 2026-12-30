@@ -2841,7 +2841,9 @@ fn a_review_that_breaks_after_its_yes_goes_on_only_when_nothing_was_recorded() {
     }
     let receipt = world.family_request("imessage:guest", Trust::Friend, json!({"id": id}));
     assert_eq!(receipt["status"], "done");
-    let asked = world.outbox.sent();
-    let asked = asked.iter().filter(|(_, t)| t.contains("Run `book`"));
-    assert_eq!(asked.count(), 1, "the call isn't made again");
+    let job = world.job_said(&ouro_arc::family_review_task(&id));
+    assert_eq!(job.matches("booked").count(), 1, "{job}");
+    let sent = world.outbox.sent();
+    let again = sent.iter().any(|(_, t)| t.contains("approve 102"));
+    assert!(!again, "{sent:?}");
 }
