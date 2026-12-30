@@ -820,14 +820,23 @@ fn unfinished(folder: &Path) -> PathBuf {
 }
 
 /// Keeps every other daemon and `connect-messages` from replacing `imsg` until it is dropped.
-fn lock(home: &Path) -> Result<std::fs::File, String> {
+struct Updating(std::fs::File);
+
+impl Drop for Updating {
+    fn drop(&mut self) {
+        // A starting child can still hold a copy of the file after our handle closes.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(home: &Path) -> Result<Updating, String> {
     let folder = folder(home);
     let lock = std::fs::create_dir_all(&folder)
         .and_then(|()| std::fs::File::create(folder.join("update.lock")))
         .map_err(|e| format!("can't write {}: {e}", folder.display()))?;
     lock.try_lock()
         .map_err(|e| format!("something else is updating `imsg`: {e}"))?;
-    Ok(lock)
+    Ok(Updating(lock))
 }
 
 fn plist(home: &Path) -> PathBuf {
@@ -1451,6 +1460,28 @@ mod tests {
         std::fs::write(folder(home.path()).join("imsg"), "").unwrap();
         let why = update(&run, home.path(), "").unwrap_err();
         assert!(why.contains("something else is updating"), "{why}");
+    }
+
+    #[test]
+    fn a_dropped_update_lock_is_free_while_a_copy_of_its_file_is_open() {
+        let home = tempfile::tempdir().unwrap();
+        let other_home = tempfile::tempdir().unwrap();
+        let updating = lock(home.path()).unwrap();
+        let inherited = updating.0.try_clone().unwrap();
+        let elsewhere = lock(other_home.path()).unwrap();
+        for _ in 0..2 {
+            assert!(
+                lock(home.path()).is_err(),
+                "the active updater still owns it"
+            );
+        }
+        drop(updating);
+        let next = lock(home.path()).unwrap();
+        drop(inherited);
+        assert!(lock(home.path()).is_err(), "the next updater still owns it");
+        drop(next);
+        assert!(lock(home.path()).is_ok());
+        drop(elsewhere);
     }
 
     #[test]
