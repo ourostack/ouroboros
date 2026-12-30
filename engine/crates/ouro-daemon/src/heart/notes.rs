@@ -573,6 +573,41 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_files_retry_the_reference_without_settling_or_dropping_its_note() {
+        let dir = agent(
+            "- Wait. Drop this line once a/tool#1 merges.\n",
+            &[("go", "processing", "When #1 merges")],
+        );
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for why in [
+            "gh: Too many open files (os error 24)",
+            "gh: Too many open files in system (os error 23)",
+        ] {
+            assert!(past(&arc, dir.path(), NOW, &|_| Err(why.into())).is_empty());
+            assert!(
+                fs::read_to_string(dir.path().join("psyche/TACIT.md"))
+                    .unwrap()
+                    .contains("Drop this line")
+            );
+        }
+        for why in [
+            "gh: No such file or directory (os error 2)",
+            "gh: Permission denied (os error 13)",
+            "gh: Not Found (HTTP 404)",
+            "gh: Bad credentials (HTTP 401)",
+        ] {
+            let findings = past(&arc, dir.path(), NOW, &|_| Err(why.into()));
+            assert!(findings.iter().any(|p| p.what.contains(why)), "{why}");
+        }
+        assert!(!past(&arc, dir.path(), NOW, &github).is_empty());
+        assert!(
+            !fs::read_to_string(dir.path().join("psyche/TACIT.md"))
+                .unwrap()
+                .contains("Drop this line")
+        );
+    }
+
+    #[test]
     fn a_bare_number_needs_one_match_and_proof_the_other_repositories_are_readable() {
         let dir = agent("", &[]);
         let card = dir.path().join("desk/work/merge");
