@@ -19,6 +19,8 @@ mod container;
 mod exec;
 mod landlock;
 mod paths;
+#[cfg(unix)]
+mod peer;
 mod probe;
 mod procinfo;
 mod seatbelt;
@@ -49,6 +51,8 @@ pub use paths::{
     ResolvedPaths, canonical, open_plain, protected_folders, resolve as resolve_paths,
     system_read_paths,
 };
+#[cfg(unix)]
+pub use peer::peer_uid;
 pub use probe::{
     CanaryResult, Capabilities, ContainerObservation, ContainerProbe, HostOs, LandlockProbe,
     SeatbeltProbe, Selection, WindowsProbe, container_report, landlock_report, seatbelt_report,
