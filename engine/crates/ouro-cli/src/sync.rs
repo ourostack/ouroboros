@@ -58,6 +58,41 @@ struct Settings {
 /// What a git step says when another git command holds the index. It changed nothing then.
 const HELD: &str = "index.lock': File exists";
 
+fn vanished(why: &str) -> bool {
+    why.contains("No such file or directory")
+        && ["unable to stat '", "open(\""]
+            .iter()
+            .any(|said| why.contains(said))
+}
+
+/// Only known races and transport failures get a grace try; configuration and conflicts need help.
+fn may_pass(why: &str) -> bool {
+    if why.starts_with("git: ") {
+        return vanished(why)
+            || [
+                HELD,
+                "cannot lock ref",
+                "non-fast-forward",
+                "Not possible to fast-forward",
+                "no answer in ",
+                "Could not resolve host",
+                "Failed to connect",
+                "Connection timed out",
+                "Connection reset",
+                "Connection refused",
+                "(pre-receive hook declined)",
+                "The requested URL returned error: 500",
+                "The requested URL returned error: 502",
+                "The requested URL returned error: 503",
+                "The requested URL returned error: 504",
+            ]
+            .iter()
+            .any(|said| why.contains(said));
+    }
+    why.ends_with("; check `git status`")
+        || why.contains(" changed on the remote while being changed here. ")
+}
+
 /// Starts the marker of an index that lacks what commits after the one it names changed.
 const BEHIND: &str = "behind ";
 
@@ -280,12 +315,20 @@ impl Repo<'_> {
 
     /// Runs `step`, which changes the index, again until no other git command holds it. That
     /// command may commit, so `step` looks at what it relies on itself.
-    fn unheld<T>(&self, mut step: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    fn unheld<T>(&self, step: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        self.again_while(|why| why.contains(HELD), step)
+    }
+
+    fn again_while<T>(
+        &self,
+        passing: impl Fn(&str) -> bool,
+        mut step: impl FnMut() -> Result<T, String>,
+    ) -> Result<T, String> {
         let since = Instant::now();
         loop {
             match step() {
                 Err(why)
-                    if why.contains(HELD)
+                    if passing(&why)
                         && since.elapsed() < INDEX_WAIT
                         && !self.stopped.load(Ordering::SeqCst) =>
                 {
@@ -703,7 +746,10 @@ impl Repo<'_> {
     fn commit(&self, again: &mut u8) -> Result<Vec<String>, String> {
         let big = |bytes: u64| bytes > FILE_LIMIT;
         let branch = format!("refs/heads/{}", self.to.branch);
-        let (before, mut left_out, unowned, mut maybe) = self.unheld(|| self.stage(again))?;
+        let (before, mut left_out, unowned, mut maybe) = self.again_while(
+            |why| why.contains(HELD) || vanished(why),
+            || self.stage(again),
+        )?;
         let mut tree = self.staged_tree()?;
 
         // What is staged now is what counts: a file can grow, or have been staged before.
@@ -2028,10 +2074,11 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     let mut now = match done {
         Ok(now) => now,
         Err(why) => {
+            let trying_again = may_pass(&why) && before["problem"].is_null();
             if before["problem"] != json!(why) {
                 eprintln!("bundle sync: {why}");
             }
-            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why})
+            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why, "trying_again": trying_again})
         }
     };
     if now["pushed"].is_null() {
@@ -2087,10 +2134,11 @@ fn size(bytes: &Value) -> String {
     }
 }
 
-/// The `sync` line: whether it works, what it says, and what to do about it. A big push or a file
-/// left out is said, with a fix, but is not a failure.
+/// The `sync` line: whether it works, what it says, and what to do about it. A big push, a file
+/// left out or one failed try that may pass is said, but is not a failure.
 pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
-    if let Some(why) = report["problem"].as_str() {
+    let trying_again = report["trying_again"] == json!(true);
+    if let Some(why) = report["problem"].as_str().filter(|_| !trying_again) {
         let fix = if report["stopped"] == json!(true) {
             "check the daemon is up and on this build (`ouro-v2 status`)"
         } else {
@@ -2104,6 +2152,13 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
     }
     let pushed = &report["pushed"];
     let mut said = match pushed["commit"].as_str() {
+        _ if trying_again => format!(
+            "the last try to reach the bundle's git remote failed, and the daemon tries again within 3 minutes; last push {}: {}",
+            pushed["at_ms"]
+                .as_u64()
+                .map_or("not known".into(), ouro_arc::format_iso8601_utc),
+            report["problem"].as_str().unwrap_or_default()
+        ),
         Some(commit) => format!(
             "the bundle is level with its git remote; last push {} ({}), repository {}",
             size(&pushed["bytes"]),
@@ -3782,9 +3837,10 @@ esac"#
             assert_eq!(w.sh("cat twin.ouro/state/tries"), "x\nx\nx\nx");
             let (ok, said, _) = w.line();
             assert!(
-                !ok && said.contains("fast-forward") && !said.contains("hint:"),
+                ok && said.contains("fast-forward") && !said.contains("hint:"),
                 "{said}"
             );
+            assert!(!w.sync() && !w.line().0, "{:?}", w.line());
         }
     }
 
@@ -3856,8 +3912,120 @@ esac"#
                 > hooks/pre-receive && chmod +x hooks/pre-receive
               echo hi > ../twin.ouro/ours.md");
         assert!(!w.sync());
+        assert!(w.line().0, "{:?}", w.line());
         assert!(w.line().1.contains("not today"), "{:?}", w.line());
         assert_eq!(w.sh("cat remote.git/tries"), "x");
+    }
+
+    #[test]
+    fn a_file_that_vanishes_while_git_adds_is_staged_again_in_the_same_pass() {
+        let w = World::new();
+        // Git lists both files, then reads a.md through a filter that takes z.new away.
+        w.sh(
+            "cd twin.ouro && echo '/a.md filter=takes' > .git/info/attributes
+             git config filter.takes.clean 'rm -f z.new; cat'
+             echo hi > a.md && echo hi > z.new",
+        );
+        assert!(w.sync(), "{:?}", w.line());
+        assert!(w.line().0, "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git show main:a.md"), "hi");
+        assert_eq!(w.sh("git -C remote.git ls-tree --name-only main z.new"), "");
+    }
+
+    #[test]
+    fn one_failed_try_is_said_but_only_a_second_in_a_row_is_red() {
+        let w = World::new();
+        w.sh("echo hi > twin.ouro/one.md");
+        assert!(w.sync());
+        let pushed = last(&w.bundle())["pushed"]["at_ms"].as_u64().unwrap();
+        let refuse = |why: &str| {
+            w.sh(&format!(
+                "printf '%s\\n' '#!/bin/sh' 'echo {why} >&2' 'exit 1' > remote.git/hooks/pre-receive
+                 chmod +x remote.git/hooks/pre-receive"
+            ));
+        };
+        refuse("not today");
+        w.sh("echo hi > twin.ouro/two.md");
+        assert!(!w.sync());
+        let (ok, said, _) = w.line();
+        assert!(ok, "{said}");
+        for part in [
+            "not today",
+            "tries again",
+            &ouro_arc::format_iso8601_utc(pushed),
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains("is level"), "{said}");
+
+        let pending = last(&w.bundle());
+        let overdue = report(
+            &w.bundle(),
+            pending["at_ms"].as_u64().unwrap() + SYNC_STALE_MS + 1,
+        )
+        .unwrap();
+        let (ok, said, fix) = says(&overdue);
+        assert!(
+            !ok && said.contains("it last ran") && fix.is_some(),
+            "{said}"
+        );
+
+        w.sh("rm remote.git/hooks/pre-receive");
+        assert!(w.sync());
+        assert!(
+            w.line().0 && w.line().1.contains("is level"),
+            "{:?}",
+            w.line()
+        );
+        assert!(last(&w.bundle())["problem"].is_null());
+
+        // A good try ends the count. Two later failures with different reasons are red.
+        refuse("not today");
+        w.sh("echo hi > twin.ouro/three.md");
+        assert!(!w.sync() && w.line().0, "{:?}", w.line());
+        refuse("nor tomorrow");
+        assert!(!w.sync());
+        let (ok, said, fix) = w.line();
+        assert!(
+            !ok && said.contains("nor tomorrow") && fix.is_some(),
+            "{said}"
+        );
+        assert!(!w.sync() && !w.line().0, "{:?}", w.line());
+    }
+
+    #[test]
+    fn a_failed_first_push_says_that_no_successful_push_is_known() {
+        let w = World::new();
+        w.sh(
+            "printf '%s\\n' '#!/bin/sh' 'exit 1' > remote.git/hooks/pre-receive
+             chmod +x remote.git/hooks/pre-receive
+             echo hi > twin.ouro/one.md",
+        );
+        assert!(!w.sync());
+        let (ok, said, _) = w.line();
+        assert!(ok && said.contains("last push not known"), "{said}");
+    }
+
+    #[test]
+    fn a_missing_remote_branch_is_red_on_the_first_try() {
+        let w = World::new();
+        w.sh("git -C remote.git update-ref -d refs/heads/main");
+        assert!(!w.sync());
+        let (ok, said, fix) = w.line();
+        assert!(!ok && fix.is_some(), "{said}");
+        assert!(!said.contains("last try"), "{said}");
+    }
+
+    #[test]
+    fn authentication_and_unknown_git_failures_need_help_immediately() {
+        for why in [
+            "git: fatal: Authentication failed",
+            "git: Permission denied (publickey)",
+            "git: fatal: 'origin' does not appear to be a git repository",
+            "git: fatal: unable to read an unknown object",
+        ] {
+            assert!(!may_pass(why), "{why}");
+        }
     }
 
     #[test]
