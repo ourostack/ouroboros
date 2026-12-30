@@ -1,0 +1,1 @@
+Windows shell commands now keep quoted arguments intact in background jobs and foreground calls, including quoted Python programs, script filenames and executable paths containing spaces. Saved job output and exit codes retain their existing behavior; trust, permissions and process lifetime are unchanged.

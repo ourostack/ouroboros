@@ -215,6 +215,8 @@ pub struct CommandSpec {
     pub env: Vec<(String, String)>,
     /// Stable container name so a later process can kill the container; ignored natively.
     pub container_name: Option<String>,
+    #[cfg(windows)]
+    pub(crate) windows_shell_source: Option<String>,
 }
 
 impl CommandSpec {
@@ -225,7 +227,17 @@ impl CommandSpec {
             cwd: cwd.into(),
             env: Vec::new(),
             container_name: None,
+            #[cfg(windows)]
+            windows_shell_source: None,
         }
+    }
+
+    /// Shell source is explicit: ordinary `cmd` argument lists keep their normal argv encoding.
+    #[cfg(windows)]
+    pub fn windows_shell(source: &str, cwd: impl Into<PathBuf>) -> Self {
+        let mut command = Self::new("cmd", &["/C", source], cwd);
+        command.windows_shell_source = Some(source.into());
+        command
     }
 }
 

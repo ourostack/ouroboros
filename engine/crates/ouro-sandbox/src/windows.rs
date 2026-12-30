@@ -11,18 +11,37 @@ use crate::spec::{CommandSpec, SandboxError, SandboxSpec};
 #[cfg(windows)]
 use windows_spawn::{Command, Job, SpawnOptions, Stdio, SuspendedChild};
 
+/// `/C` takes shell source, not a C-runtime argument. `/S` removes exactly our outer quote pair,
+/// leaving the command's own quotes (including a leading quoted executable) untouched.
+#[cfg(windows)]
+pub(crate) fn unconfined_command(cmd: &CommandSpec) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new(&cmd.program);
+    if let Some(script) = &cmd.windows_shell_source {
+        command.args(["/S", "/C"]).raw_arg(format!("\"{script}\""));
+    } else {
+        command.args(&cmd.args);
+    }
+    command
+}
+
 /// PROC_THREAD_ATTRIBUTE_JOB_LIST puts the child in the job as part of CreateProcess.
 /// Even a crash before resume cannot leave an unassigned suspended process behind.
 #[cfg(windows)]
 fn create_suspended(
     command: &std::process::Command,
+    shell_source: Option<&str>,
     observation: Option<&Job>,
 ) -> std::io::Result<(SuspendedChild, Job)> {
     let job = Job::create()?;
     job.set_kill_on_close(true)?;
     let mut spawn = Command::new(command.get_program());
+    if let Some(script) = shell_source {
+        spawn.args(["/S", "/C"]).raw_arg(format!("\"{script}\""));
+    } else {
+        spawn.args(command.get_args());
+    }
     spawn
-        .args(command.get_args())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -46,13 +65,17 @@ fn create_suspended(
 
 #[cfg(windows)]
 pub(crate) fn prepare_foreground(
-    command: &std::process::Command,
+    launch: &Launch,
     cancel: &ouro_core::CancelToken,
     deadline: std::time::Instant,
 ) -> std::io::Result<(SuspendedChild, Job, Option<crate::winjob::Observer>)> {
     let scope = cancel.foreground_scope();
     let observation = scope.map(|_| Job::create()).transpose()?;
-    let (child, job) = create_suspended(command, observation.as_ref())?;
+    let (child, job) = create_suspended(
+        &launch.command,
+        launch.windows_shell_source.as_deref(),
+        observation.as_ref(),
+    )?;
     let observer = scope
         .zip(observation)
         .map(|(scope, outer)| crate::winjob::Observer::start(scope, outer, cancel, deadline))
@@ -211,7 +234,7 @@ mod tests {
         let mut command = Command::new("cmd");
         command.args(["/C", "echo ran>marker"]);
         let observation = windows_spawn::Job::create().unwrap();
-        let (child, job) = create_suspended(&command, Some(&observation)).unwrap();
+        let (child, job) = create_suspended(&command, None, Some(&observation)).unwrap();
         let process = child.as_handle().as_raw_handle();
         let mut member = 0;
         // SAFETY: the returned process and job are still owned here. Clean up the exact
