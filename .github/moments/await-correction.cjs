@@ -41,7 +41,7 @@ async function play(self, model) {
   const body = "The owner was notified and needs to reset the pump."
   const filed = await execTool("await_condition", { name, condition: "The pump is running", body, cadence: "15m", wake_at: wakeAt }, origin)
   assert.equal(JSON.parse(filed).filed, name)
-  const handled = lease && commitExternalEventDisposition(lease.recordPath, {
+  if (lease) commitExternalEventDisposition(lease.recordPath, {
     owner: "fixture", expectedGeneration: lease.generation, expectedVersion: lease.version,
     disposition: {
       classifiedRevision: lease.observationRevision, classification: "snoozed", stewardPolicy: { kind: "none" },
@@ -49,6 +49,7 @@ async function play(self, model) {
       careId: null, awaitId: name, actionRefs: [], verificationRefs: [],
     },
   })
+  const handled = lease && readExternalEventRecord(lease.recordPath)
   const refusal = await execTool("cancel_await", { name }, peer)
   assert.equal(JSON.parse(refusal).code, "not-yours")
   const messages = [
