@@ -1,0 +1,39 @@
+diff --git a/engine/crates/ouro-cli/src/minder.rs b/engine/crates/ouro-cli/src/minder.rs
+index a26a364a9..a5eb8c5bd 100644
+--- a/engine/crates/ouro-cli/src/minder.rs
++++ b/engine/crates/ouro-cli/src/minder.rs
+@@ -1172,6 +1172,34 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_reused_port_reproduces_the_missing_retry() {
++        let mut agent = Agent::new(Some(PLAIN));
++        agent.unit = Some(("me.service", "always", true));
++        agent.look();
++        agent.look();
++        assert!(agent.look().unwrap().failed);
++        agent.after_kill = "ActiveState=failed\nResult=start-limit-hit\nMainPID=0\n";
++        let failed = agent
++            .look_with(&|program, args| {
++                if args.contains(&"start") {
++                    return Err("manager unavailable".into());
++                }
++                agent.run(program, args)
++            })
++            .unwrap();
++        assert!(failed.failed && failed.said.contains("manager unavailable"));
++        assert!(agent.state().owed.unwrap().start_pending);
++        let desc = read_descriptor(&agent.bundle()).unwrap();
++        let other = std::net::TcpListener::bind(&desc.addr).unwrap();
++        *agent.listener.borrow_mut() = Some(other);
++        agent.answer(WELL);
++        agent.after_kill = "ActiveState=inactive\nResult=success\nMainPID=0\n";
++        let retry = agent.look().unwrap();
++        assert!(!retry.failed, "{retry:?}");
++        assert_eq!(agent.ran.borrow()[1..], ["reset-failed", "start"]);
++    }
++
+     #[test]
+     fn a_service_reset_before_a_failed_start_is_tried_again() {
+         let mut agent = Agent::new(Some(PLAIN));
