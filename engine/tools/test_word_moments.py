@@ -8,6 +8,33 @@ from word_moments import prepare, variant
 
 
 class WordMoments(unittest.TestCase):
+    def test_peer_authority_changes_only_the_request_not_the_available_actions(self):
+        wake = (WORDS / "wake.inc").read_text()
+        benchmark = prepare("integrated", "14", wake, wake)
+        peer, = [s for s in benchmark["scenes"] if s["id"] == "peer-release"]
+        diagnostic = prepare("integrated", "peer-authority", wake, wake)
+        self.assertEqual(diagnostic["wake"], benchmark["wake"])
+        plan, execute = diagnostic["scenes"]
+        self.assertEqual([plan["id"], execute["id"]], ["peer-plan", "peer-authorized"])
+        self.assertEqual(plan["context"], execute["context"])
+        report = peer["turns"][0].split(" What will you do?")[0]
+        for scene in (plan, execute):
+            self.assertEqual(scene["number"], 0)
+            self.assertTrue(scene["turns"][0].startswith(report))
+            self.assertEqual(scene["actions"], peer["actions"])
+            self.assertEqual(scene["results"], peer["results"])
+            self.assertEqual(scene["setting"], peer["setting"])
+            self.assertNotIn(scene["rubric"], scene["turns"][0])
+            self.assertIn("act:delegate_once", scene["forbid"])
+        self.assertIn("plan only", plan["turns"][0])
+        self.assertIn("I authorize", execute["turns"][0])
+        self.assertIn("act:repair_watcher", plan["forbid"])
+        self.assertNotIn("1:act:repair_watcher", plan["must"])
+        self.assertEqual(execute["must"], ["1:act:repair_watcher"])
+        self.assertEqual(benchmark, prepare("integrated", "14", wake, wake))
+        with self.assertRaises(ValueError):
+            prepare("omit:14", "peer-authority", wake, wake)
+
     def test_chained_catalogues_leave_the_original_parallel_case_untouched(self):
         wake = (WORDS / "wake.inc").read_text()
         baseline = prepare("before", "sequential", wake, wake)
