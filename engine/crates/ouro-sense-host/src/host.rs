@@ -1807,7 +1807,7 @@ impl Host {
     }
 
     /// The last message `who` wrote in a chat.
-    fn wrote_in(
+    fn last_heard_in(
         &self,
         transport: &str,
         chat: &str,
@@ -1836,7 +1836,7 @@ impl Host {
             return Err("for must name the requesting person".into());
         }
         let (transport, chat) = self.goes_to(sense, chat);
-        if let Some(mut person) = self.wrote_in(&transport, &chat, who)? {
+        if let Some(mut person) = self.last_heard_in(&transport, &chat, who)? {
             person.idempotency_key.clear();
             person.thread_id = None;
             person.content_blocks.clear();
@@ -1911,7 +1911,7 @@ impl Host {
                 if !id.matches(&transport, &id.external_id, tenant) {
                     continue;
                 }
-                let wrote = self.wrote_in(&transport, &address, &id.external_id)?;
+                let wrote = self.last_heard_in(&transport, &address, &id.external_id)?;
                 if wrote.is_some() || known.is_none() {
                     known = Some(id.external_id);
                 }
