@@ -518,15 +518,19 @@ fn is_called(chat: &str, title: Option<&str>, people: &[String]) -> bool {
         return false;
     }
     let mut left: Vec<&String> = people.iter().collect();
-    // A name can have a comma of its own, as in `Rivera, Pat (+15550142)`.
+    // A name can have a comma of its own, as in `Rivera, Pat (+15550142)`. Only a part with the
+    // name's own address ends it; before a bare one, what was read is someone else, not a name.
     let mut in_name = false;
     for part in chat.split(", ") {
-        let handle = part.strip_suffix(')').and_then(|p| p.rsplit_once('('));
-        let handle = handle.map_or(part, |(_, handle)| handle);
+        let named = part.strip_suffix(')').and_then(|p| p.rsplit_once('('));
+        let handle = named.map_or(part, |(_, handle)| handle);
         if let Some(n) = left.iter().position(|p| same_address(p, handle)) {
+            if in_name && named.is_none() {
+                return false;
+            }
             left.swap_remove(n);
             in_name = false;
-        } else if part.contains(['@', '(', ')']) || phone(part).is_some() {
+        } else if part.contains(['@', '(', ')']) || !part.contains(char::is_alphabetic) {
             return false;
         } else {
             in_name = true;

@@ -466,6 +466,19 @@ impl Chats {
         lines_joined(&line, " ")
     }
 
+    /// Whether another chat has the same name and people as `chat`, so only its number is its own.
+    fn has_twin(&self, chat: &Value) -> bool {
+        let title = |c: &Value| text(c, "display_name").map(|title| lines_joined(title, " "));
+        let (called, people) = (title(chat), handles(chat));
+        self.list.iter().any(|c| {
+            let theirs = handles(c);
+            c["id"] != chat["id"]
+                && title(c) == called
+                && theirs.len() == people.len()
+                && (people.iter()).all(|p| theirs.iter().any(|t| same_address(p, t)))
+        })
+    }
+
     /// The one chat `wanted` means: its number, its name, or the people in it. A chat of exactly
     /// those people comes before one that has others too.
     fn find(&self, wanted: &str, here: &str) -> Result<&Value, Why> {
@@ -808,7 +821,12 @@ impl MessagesTools {
             .join("\n");
         let left = count.saturating_sub(messages.len() as u64);
         let oldest = messages.first().and_then(|m| text(m, "created_at"));
-        let short = reader.login.is_some() && extra.is_none() && left > 0;
+        let mut short = reader.login.is_some() && extra.is_none() && left > 0;
+        if short && chats.has_twin(chat) {
+            // Nothing says which of the two another place's older messages belong to.
+            head += "Another chat here has the same name and people, so older messages weren't looked for elsewhere.\n";
+            short = false;
+        }
         Ok(Page {
             said: format!("{head}\n{lines}"),
             short: short.then(|| Short {
@@ -966,8 +984,17 @@ pub fn install(
             ),
         })?;
     let shut = shut_out(run, home, named.as_ref())?;
+    let _updating = lock(home).map_err(|why| {
+        format!(
+            "{why}. If that is another `connect-messages`, it may still let a login read these Messages. Run this again once it is done."
+        )
+    })?;
+    // One that ended just now may have let a login in after the first look.
+    let shut = match shut_out(run, home, named.as_ref())? {
+        "" => shut,
+        again => again,
+    };
     let rest = || -> Result<_, String> {
-        let _updating = lock(home)?;
         let ours = read_version(VERSION)?;
         let set_up = folder(home).join("imsg").exists();
         if !set_up || !installed(run, home).is_ok_and(|version| version > ours) {

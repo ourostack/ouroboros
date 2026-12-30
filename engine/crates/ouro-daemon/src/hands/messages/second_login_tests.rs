@@ -404,6 +404,48 @@ fn a_chat_only_listed_in_an_answer_doesnt_pass_for_the_one_it_read() {
 }
 
 #[test]
+fn someone_known_by_a_short_number_or_a_word_is_never_taken_for_part_of_a_name() {
+    let pat = ["+15550142".to_string()];
+    let only_pat = |people: &str| {
+        let said = format!("chat 5: {people}, last message 2026-12-22");
+        places::is_chat(&said, None, &pat)
+    };
+    for yes in ["+15550142", "Pat (+15550142)", "Rivera, Pat (+15550142)"] {
+        assert!(only_pat(yes), "{yes}");
+    }
+    for no in [
+        "22395, +15550142",
+        "22395, Pat (+15550142)",
+        "+15550142, 22395",
+        "ACMEBANK, +15550142",
+    ] {
+        assert!(!only_pat(no), "{no}");
+    }
+}
+
+#[test]
+fn one_of_two_chats_with_the_same_name_and_people_is_not_joined_to_another_places() {
+    let homes = Homes::new();
+    let mut answers = chats("Ski trip");
+    let list = answers["chats.list"]["result"]["chats"]
+        .as_array_mut()
+        .unwrap();
+    let mut twin = list[0].clone();
+    twin["id"] = json!(9);
+    twin["participants"] = json!(["+1 555 0142"]);
+    list.push(twin);
+    homes.imsg("pat", answers);
+    homes.open_door(homes.me);
+    let login = &offered(&homes.home("agent"), || None, 0, false)[0].login;
+    let from = format!("{} on this Mac", login.as_deref().unwrap());
+    let said = homes.read(json!({"chat": 3, "from": from})).unwrap();
+    assert!(said.contains("see you there"), "{said}");
+    assert!(said.contains("goes back only to "), "{said}");
+    assert!(said.contains("weren't looked for elsewhere"), "{said}");
+    assert!(!said.contains("This may not be all"), "{said}");
+}
+
+#[test]
 fn letting_a_login_in_adds_a_door_beside_the_private_socket_and_leaving_it_out_removes_it() {
     let homes = Homes::new();
     let pat = homes.home("pat");
@@ -487,6 +529,14 @@ fn letting_a_login_in_adds_a_door_beside_the_private_socket_and_leaving_it_out_r
     assert!(why.contains("no network"), "{why}");
     assert!(why.contains("no longer can"), "{why}");
     assert!(!made.exists());
+    // While another run is under way, which may let one in, it never says that none can read.
+    let_in(&run, &pat, Some(&login), &program).unwrap();
+    let other_run = lock(&pat).unwrap();
+    let why = install(&run, &pat, || None, 0, None, &program).unwrap_err();
+    assert!(why.contains("Run this again"), "{why}");
+    assert!(!why.contains("no longer can"), "{why}");
+    assert!(!made.exists());
+    drop(other_run);
     let_in(&run, &pat, Some(&login), &program).unwrap();
     let said = shut_out(&run, &pat, Some(&named(778))).unwrap();
     assert!(said.contains("no longer can"), "{said}");
