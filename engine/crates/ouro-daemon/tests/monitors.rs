@@ -3218,8 +3218,10 @@ fn a_pause_right_after_a_watch_lost_its_shell_keeps_the_watch() {
                 .advance(w.record(&id).expires_at_ms - w.clock.now_ms());
             w.tune(&id, "watching");
             assert_eq!(w.scheduler.tick().monitors_fired, [id.as_str()]);
-            let told = w.model.all().pop().unwrap();
+            // The heartbeat is due by then too, and its turn may be the later one.
+            let told = w.model.all().join("\n");
             assert!(told.contains("it expired"), "{told}");
+            assert!(!told.contains("it exited"), "{told}");
             assert_eq!(copies(&w), (1, 0));
             continue;
         }
