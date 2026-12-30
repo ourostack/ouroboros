@@ -869,7 +869,7 @@ pub struct ToolDescriptor {
     pub in_chat: bool,
     /// Nothing takes back what a call did, such as a message that went, though it isn't
     /// [`Effect::Consequential`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lasting: bool,
 }
 
