@@ -115,7 +115,11 @@ fn room_in(session: &str) -> Option<ReplyTo> {
     let (sense, chat) = session.split_once(':')?;
     Some(ReplyTo {
         sense: sense.into(),
-        conversation_id: chat.into(),
+        conversation_id: if ouro_arc::split_thread(sense, chat).1.is_some() {
+            session.into()
+        } else {
+            chat.into()
+        },
         message_id: None,
         in_reply_to: None,
     })
@@ -220,7 +224,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
         {
             for _ in crate::deliveries(&messages[index - 1..=index])
                 .iter()
-                .filter(|sent| sent.is_to(&room.sense, &room.conversation_id))
+                .filter(|sent| sent.in_room(room))
             {
                 out.push(Said {
                     from_agent: true,

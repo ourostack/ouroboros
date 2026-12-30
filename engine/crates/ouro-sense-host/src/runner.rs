@@ -38,8 +38,7 @@ pub struct TurnRequest {
     pub media: Vec<StagedMedia>,
     /// Who else is in the conversation when the sense marked it a group.
     pub group: Option<GroupChat>,
-    /// The `send_message` arguments for this session. A sense without threading
-    /// reports a main-chat fallback on its receipt.
+    /// The `send_message` arguments that reach this session, never a main-chat fallback.
     pub reply_to: Option<ReplyTo>,
     /// Run without the conversation's stored history, appending what the turn says to it: a
     /// recovery turn after a failure starts clean in case something stored caused it.
@@ -53,7 +52,7 @@ pub struct TurnRequest {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReplyTo {
     pub sense: String,
-    /// The part of the session name after its transport, including `#thread` when separate.
+    /// The exact tool argument: a native chat id, or a qualified session for a thread.
     pub conversation_id: String,
     /// The platform id of the message the turn answers (the sense's `transport_meta.message_id`),
     /// which `in_reply_to` takes to answer it inline.
@@ -64,15 +63,18 @@ pub struct ReplyTo {
 }
 
 impl ReplyTo {
+    pub fn chat(&self) -> &str {
+        ouro_core::session::session_chat(&self.sense, &self.conversation_id)
+            .unwrap_or(&self.conversation_id)
+    }
+
+    pub fn session(&self) -> String {
+        format!("{}:{}", self.sense, self.chat())
+    }
+
     /// The exact `send_message` arguments for a word there.
     pub fn arguments(&self) -> Value {
         let mut args = json!({"sense": self.sense, "conversation_id": self.conversation_id});
-        if ouro_arc::split_thread(&self.sense, &self.conversation_id)
-            .1
-            .is_some()
-        {
-            args["conversation_id"] = json!(format!("{}:{}", self.sense, self.conversation_id));
-        }
         if let Some(id) = &self.in_reply_to {
             args["in_reply_to"] = json!(id);
         }

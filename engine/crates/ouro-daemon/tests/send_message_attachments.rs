@@ -1173,7 +1173,7 @@ fn rest_in_a_thread_recalls_its_unconfirmed_reply() {
     req.transport = Some("teams".into());
     let to = req.reply_to.as_mut().unwrap();
     to.sense = "teams".into();
-    to.conversation_id = "club#fares".into();
+    to.conversation_id = "teams:club#fares".into();
     let result = rest_in(&w, req, vec![]);
     assert!(
         result.contains("unconfirmed") && result.contains("confirm the fare"),

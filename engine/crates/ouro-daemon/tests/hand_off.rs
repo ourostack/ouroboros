@@ -229,7 +229,7 @@ fn check_thread_wake(threading: bool) {
     let mut input = comparison();
     input["answer_to"] = ReplyTo {
         sense: "teams".into(),
-        conversation_id: "conv-nora#fares".into(),
+        conversation_id: "teams:conv-nora#fares".into(),
         message_id: None,
         in_reply_to: None,
     }

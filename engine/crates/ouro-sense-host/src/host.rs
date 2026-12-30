@@ -3416,7 +3416,7 @@ impl Host {
         })
     }
 
-    /// The requested address, including the thread even when delivery must fall back.
+    /// Where `send_message` reaches the session `job`'s turn runs in, if it does.
     fn reply_to(&self, job: &Job, session_id: &str) -> Option<ReplyTo> {
         self.address(&job.sense_id, &job.params, session_id)
     }
@@ -3424,14 +3424,14 @@ impl Host {
     /// The same for the message `p` that came in through `sense`.
     fn address(&self, sense: &str, p: &InboundParams, session_id: &str) -> Option<ReplyTo> {
         let transport = self.unprompted_transport(sense);
-        // Match the turn before routing. Otherwise a fallback loses the waiting turn
-        // and its final words can stream out after the tool has already answered.
-        let conversation_id = ouro_arc::with_thread(
-            &transport,
-            p.conversation_id.clone(),
-            p.thread_id.as_deref(),
-        );
-        let sent_to = conv_key(&transport, &conversation_id);
+        let thread = p
+            .thread_id
+            .as_deref()
+            .filter(|_| !unified_threads(&transport));
+        if thread.is_some() && !self.supports_threads(sense) {
+            return None;
+        }
+        let sent_to = ouro_arc::chat_session(&transport, &p.conversation_id, thread);
         let message_id = [NEWEST_META, "message_id"]
             .iter()
             .find_map(|key| p.transport_meta.get(*key).and_then(id_text));
@@ -3442,7 +3442,10 @@ impl Host {
         let under = message_id.clone().or(brought);
         (session_id == sent_to).then(|| ReplyTo {
             sense: sense.into(),
-            conversation_id,
+            conversation_id: match thread {
+                Some(_) => ouro_arc::chat_session(sense, &p.conversation_id, thread),
+                None => p.conversation_id.clone(),
+            },
             in_reply_to: under.filter(|_| threaded),
             message_id,
         })
@@ -3884,7 +3887,11 @@ impl Host {
         }
         let to = ReplyTo {
             sense: ctx.job.sense_id.clone(),
-            conversation_id: chat.into(),
+            conversation_id: if chat == p.conversation_id {
+                chat.into()
+            } else {
+                format!("{}:{chat}", ctx.job.sense_id)
+            },
             message_id: None,
             in_reply_to: None,
         };
@@ -6340,7 +6347,7 @@ impl Host {
             meta: SenseLink::blank_meta(),
             idempotency_key: key.clone(),
             transport: self.unprompted_transport(&to.sense),
-            conversation_id: ouro_arc::split_thread(&to.sense, &to.conversation_id)
+            conversation_id: ouro_core::session::send_target(&to.sense, &to.conversation_id)
                 .0
                 .into(),
             target_external_id: target.into(),

@@ -197,7 +197,8 @@ impl Rest {
         let (Some(chat), Ok(to)) = (&self.reply, tools::destination(input)) else {
             return;
         };
-        let (conversation, thread) = ouro_arc::split_thread(&chat.sense, &chat.conversation_id);
+        let (conversation, thread) =
+            ouro_core::session::send_target(&chat.sense, &chat.conversation_id);
         if to.sense != chat.sense || to.conversation_id != conversation || to.thread_id != thread {
             return;
         }
@@ -227,10 +228,7 @@ impl Rest {
             let delivered = receipt
                 .as_ref()
                 .and_then(|r| Delivered::from_receipt(input, r));
-            if delivered
-                .as_ref()
-                .is_some_and(|d| !d.is_to(&chat.sense, &chat.conversation_id))
-            {
+            if delivered.as_ref().is_some_and(|d| !d.in_room(chat)) {
                 return;
             }
             // Without a turn-bound key a replay can belong to a previous turn.
@@ -309,7 +307,7 @@ impl Rest {
         let questions = owed.len();
         if let Some(to) = &req.reply_to {
             let transport = req.transport.as_deref().unwrap_or(&to.sense);
-            let (chat, thread) = ouro_arc::split_thread(transport, &to.conversation_id);
+            let (chat, thread) = ouro_core::session::send_target(&to.sense, &to.conversation_id);
             if let Ok(messages) =
                 store.owed_in_chat(transport, chat, now.saturating_sub(OWED_WINDOW_MS))
             {

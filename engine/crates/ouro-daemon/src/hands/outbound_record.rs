@@ -544,7 +544,7 @@ fn session_named(text: &str) -> Option<std::ops::Range<usize>> {
 /// Takes the names of the agent's sessions outside `room` out of the lines the harness wrote in
 /// `history`: a chat's session is named after it, so one can be another person's phone number.
 pub(crate) fn hide_sessions(history: &mut Cow<'_, [Message]>, room: Option<&ReplyTo>) {
-    let room = room.map(|room| format!("{}:{}", room.sense, room.conversation_id));
+    let room = room.map(ReplyTo::session);
     // This chat's own turn, or one beside it (`<chat>#side`).
     let here = |name: &str| {
         let rest = room.as_deref().and_then(|room| name.strip_prefix(room));

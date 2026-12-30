@@ -3543,19 +3543,20 @@ fn a_sense_without_threads_reports_the_main_chat_it_used() {
 
 #[test]
 fn a_thread_answer_that_falls_back_to_main_is_not_sent_twice() {
-    assert_eq!(thread_answer("teams:a:chat#topic", false), ["Ready."]);
-    assert_eq!(thread_answer("teams: a:chat#topic", true), ["Ready."]);
+    assert_eq!(thread_answer("teams:a:chat#topic", false, true), ["Ready."]);
+    assert_eq!(thread_answer("teams: a:chat#topic", true, true), ["Ready."]);
 }
 
 #[test]
 fn a_send_to_a_native_id_with_a_hash_does_not_answer_a_thread() {
-    let sent = thread_answer("a:chat#topic", false);
+    let sent = thread_answer("a:chat#topic", false, true);
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert_eq!(sent[0], "Ready.");
     assert!(sent[1].contains("synthetic:"), "{sent:?}");
+    assert_eq!(thread_answer("a:chat#topic", true, false), ["Ready."]);
 }
 
-fn thread_answer(chat: &str, streaming_edits: bool) -> Vec<String> {
+fn thread_answer(chat: &str, streaming_edits: bool, threaded: bool) -> Vec<String> {
     let w = World::new();
     let friend = json!({"id":"pat", "name":"Pat", "trustLevel":"friend",
         "externalIds":[{"provider":"aad","externalId":"aad-pat"}]});
@@ -3566,7 +3567,11 @@ fn thread_answer(chat: &str, streaming_edits: bool) -> Vec<String> {
     *w.tool.lock().unwrap() = Some(("send_message", input));
     let mut question = w.in_teams();
     question.sender_external_id = "aad-pat".into();
-    question.thread_id = Some("topic".into());
+    if threaded {
+        question.thread_id = Some("topic".into());
+    } else {
+        question.conversation_id = "a:chat#topic".into();
+    }
     assert!(teams.sense.send_inbound(&question).unwrap().accepted);
     assert!(a.host.wait_idle(Duration::from_secs(30)));
     teams.sent.lock().unwrap().clone()

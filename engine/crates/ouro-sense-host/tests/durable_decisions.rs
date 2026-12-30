@@ -1586,7 +1586,7 @@ impl TurnRunner for DiskCoreRunner {
             session == room
                 && key == turn
                 && to.sense == "chat"
-                && session == format!("chat-dm:{}", to.conversation_id)
+                && to.conversation_id == "chat:c1#release"
         }))
     }
 

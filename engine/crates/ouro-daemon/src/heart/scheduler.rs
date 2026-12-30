@@ -480,7 +480,7 @@ impl Daemon {
             (name, id) => id.or(name)?,
         };
         let chat = match &req.reply_to {
-            Some(to) => format!("{}:{}", to.sense, to.conversation_id),
+            Some(to) => to.session(),
             None => req.session.clone(),
         };
         Some(ouro_arc::HabitOrigin::Requested {
@@ -1586,22 +1586,21 @@ impl BackgroundScheduler {
             false
         };
         let verdict = target.as_ref().map(|(sense, conv)| {
-            // Only a qualified session names a thread. A native id can itself contain `#`.
-            let threaded = claimed
+            let requested = claimed
                 .task
                 .target_conversation_id
                 .as_deref()
-                .and_then(|id| session_chat(sense, id))
-                .is_some_and(|chat| ouro_arc::split_thread(sense, chat).1.is_some());
+                .unwrap_or(conv);
             // The turn may still name it by the DID its notes hold.
             let there = |d: &Delivered| {
-                if threaded != d.thread_session.is_some() {
-                    return false;
-                }
-                d.is_to(sense, conv)
-                    || (threaded && d.answers(sense, conv))
-                    || address(&d.conversation_id)
-                        .is_some_and(|now| d.sense == *sense && now == *conv)
+                d.answers(sense, requested)
+                    || (sense == "a2a"
+                        && d.sense == *sense
+                        && d.thread_session.is_some()
+                            == ouro_core::session::send_target(sense, requested)
+                                .1
+                                .is_some()
+                        && address(&d.conversation_id).is_some_and(|now| now == *conv))
             };
             if !handed && delivered.iter().any(there) {
                 return ReminderVerdict::Delivered;

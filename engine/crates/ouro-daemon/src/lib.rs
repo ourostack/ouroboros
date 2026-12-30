@@ -577,21 +577,10 @@ impl Delivered {
                 receipt["thread_id"].as_str(),
             )
         };
-        let thread_session = if receipt["thread_id"].is_string() {
-            receipt["session"].as_str().map(str::to_owned)
-        } else if receipt["thread_fallback"].is_string()
-            && let Some(session) = receipt["session"].as_str()
-            && let Ok(to) = hands::tools::destination(input)
-            && let Some(thread) = to.thread_id
-        {
-            Some(ouro_arc::with_thread(&sense, session.into(), Some(thread)))
-        } else {
-            None
-        };
         Some(Self {
             sense,
             conversation_id,
-            thread_session,
+            thread_session: ouro_core::session::answered_thread(input, receipt),
             message_id: (receipt["message_id"].as_str())
                 .filter(|id| !id.trim().is_empty())
                 .map(str::to_string),
@@ -626,16 +615,27 @@ impl Delivered {
     }
 
     /// An explicit fallback settles the request without putting the send in the thread's history.
-    fn answers(&self, sense: &str, conversation_id: &str) -> bool {
-        if ouro_arc::split_thread(sense, conversation_id).1.is_none() {
-            return self.is_to(sense, conversation_id);
+    fn answers(&self, sense: &str, target: &str) -> bool {
+        let (chat, thread) = ouro_core::session::send_target(sense, target);
+        if thread.is_none() {
+            return self.thread_session.is_none() && self.is_to(sense, chat);
         }
         self.sense == sense
             && self
                 .thread_session
                 .as_deref()
                 .and_then(|session| session.split_once(':'))
-                .is_some_and(|(_, chat)| chat == conversation_id)
+                .is_some_and(|(_, room)| ouro_arc::split_thread(sense, room) == (chat, thread))
+    }
+
+    fn in_room(&self, room: &ReplyTo) -> bool {
+        let in_thread = self
+            .thread_session
+            .as_deref()
+            .and_then(|s| s.split_once(':'))
+            .is_some_and(|(_, chat)| chat == self.conversation_id);
+        let (_, thread) = ouro_core::session::send_target(&room.sense, &room.conversation_id);
+        in_thread == thread.is_some() && self.is_to(&room.sense, room.chat())
     }
 
     fn to_json(&self) -> Value {
@@ -687,8 +687,7 @@ fn sent_to(turn: &[Message], room: &ReplyTo) -> Vec<String> {
         .filter_map(|(input, content, _)| {
             let receipt = serde_json::from_str(content).ok()?;
             let sent = Delivered::from_receipt(input, &receipt)?;
-            sent.is_to(&room.sense, &room.conversation_id)
-                .then(|| said_in(input, &receipt))
+            sent.in_room(room).then(|| said_in(input, &receipt))
         })
         .collect()
 }
@@ -6180,7 +6179,7 @@ impl Daemon {
         let last_word = (!friends_living::takes_late(running.as_ref())).then(|| {
             // Asked once, so of all it ever sent there: a message told later may be older.
             self.last_words.in_room(&room, || {
-                let chat = &req.reply_to.as_ref()?.conversation_id;
+                let chat = req.reply_to.as_ref()?.chat();
                 self.arc_store().ok()?.last_sent(chat, 0).ok()?
             })
         });
@@ -6357,7 +6356,7 @@ impl Daemon {
             .reply_to
             .as_ref()
             .map(|to| {
-                let (id, thread) = ouro_arc::split_thread(&to.sense, &to.conversation_id);
+                let (id, thread) = ouro_core::session::send_target(&to.sense, &to.conversation_id);
                 let mut chat =
                     json!({"sense": to.sense, "conversation_id": id, "message_id": to.message_id});
                 if let Some(thread) = thread {
@@ -10158,21 +10157,24 @@ mod waiting_tests {
         let sent = Delivered::from_receipt(&input, &replay).unwrap();
         assert!(sent.is_to("teams", "club"));
         assert!(!sent.is_to("teams", "club#fares "));
-        assert!(sent.answers("teams", "club#fares "));
-        assert!(!sent.answers("teams", "club#fares"));
-        assert!(!sent.answers("teams", "another#fares "));
-        assert!(!sent.answers("telegram", "club#fares "));
+        let mut room = dm("teams").reply_to.unwrap();
+        room.conversation_id = "club".into();
+        assert!(sent.in_room(&room));
+        room.conversation_id = "teams:club#fares ".into();
+        assert!(!sent.in_room(&room));
+        assert!(sent.answers("teams", "teams:club#fares "));
+        assert!(!sent.answers("teams", "teams:club#fares"));
+        assert!(!sent.answers("teams", "teams:another#fares "));
+        assert!(!sent.answers("telegram", "telegram:club#fares "));
         let main = json!({"sense":"teams","conversation_id":"club","text":"Hi"});
         let sent = Delivered::from_receipt(&main, &replay).unwrap();
-        assert!(!sent.answers("teams", "club#fares "));
+        assert!(!sent.answers("teams", "teams:club#fares "));
         let bare = json!({"sense":"teams","conversation_id":"club#fares","text":"Hi"});
         let native = json!({"delivered":true,"sense":"teams","conversation_id":"club#fares",
             "session":"teams:club#fares"});
-        assert!(
-            !Delivered::from_receipt(&bare, &native)
-                .unwrap()
-                .answers("teams", "club#fares")
-        );
+        let sent = Delivered::from_receipt(&bare, &native).unwrap();
+        assert!(sent.answers("teams", "club#fares"));
+        assert!(!sent.answers("teams", "teams:club#fares"));
     }
 
     #[test]

@@ -40,3 +40,21 @@ pub fn send_target<'a>(sense: &str, id: &'a str) -> (&'a str, Option<&'a str>) {
         session_chat(sense, id).map_or((id.trim_start(), None), |chat| split_thread(sense, chat));
     (chat.trim_end(), thread)
 }
+
+/// The thread this send answered. A fallback keeps the actual main-chat session
+/// on the receipt, so only the original call can supply the requested thread.
+pub fn answered_thread(input: &serde_json::Value, receipt: &serde_json::Value) -> Option<String> {
+    if receipt["delivered"] != true {
+        return None;
+    }
+    let session = receipt["session"].as_str()?;
+    if receipt["thread_id"].is_string() {
+        return Some(session.into());
+    }
+    if !receipt["thread_fallback"].is_string() {
+        return None;
+    }
+    let sense = input["sense"].as_str()?.trim();
+    let (_, thread) = send_target(sense, input["conversation_id"].as_str()?);
+    Some(format!("{session}#{}", thread?))
+}
