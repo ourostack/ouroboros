@@ -176,12 +176,9 @@ impl OsKeychainKeyStore {
             .tool
             .mac_read(&["find-generic-password", "-s", &self.service, "-a", id, "-w"])
             .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                if e.kind() == std::io::ErrorKind::NotFound && e.get_ref().is_none() {
                     KeyStoreError::Unavailable {
-                        reason: e.get_ref().map_or_else(
-                            || format!("{SECURITY} is not installed"),
-                            ToString::to_string,
-                        ),
+                        reason: format!("{SECURITY} is not installed"),
                     }
                 } else {
                     KeyStoreError::Backend(format!("cannot run {SECURITY}: {e}"))
