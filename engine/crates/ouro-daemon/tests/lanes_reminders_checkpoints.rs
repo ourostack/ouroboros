@@ -1215,7 +1215,7 @@ fn a_provider_failure_at_step_two_keeps_step_one_in_saved_history() {
     assert_eq!(model.count(), 2);
 
     // Step 1's call and its result were saved before step 2's request went out.
-    let (_, saved) = saved_history(&root, "cli");
+    let (_, mut saved) = saved_history(&root, "cli");
     assert_eq!(saved.len(), 3, "{saved:?}");
     assert_eq!(saved[0].role, Role::User);
     // The user turn is saved with the harness's evidence in front of what the sender wrote.
@@ -1239,7 +1239,9 @@ fn a_provider_failure_at_step_two_keeps_step_one_in_saved_history() {
     };
     assert_eq!(tool_use_id, "call-list-1");
     assert!(!is_error, "{content}");
-    // The saved steps are what step 2 was asked to continue from.
+    // The saved steps are what step 2 was asked to continue from, but for the turn's clock, which
+    // is saved and never sent.
+    assert!(saved[0].turn_clock.take().is_some());
     assert_eq!(without_cache_marks(&model.requests()[1].messages), saved);
 }
 
