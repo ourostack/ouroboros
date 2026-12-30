@@ -286,6 +286,15 @@ fn a_handoff_keeps_only_existing_threads_in_the_named_chat() {
     heard("chat", "threaded", Some("root"), None);
     heard("chat", "quoted", None, Some("root"));
     let main = json!({"sense": "imessage", "conversation_id": "chat"});
+    assert_eq!(address("BLUEBIRD-two"), main);
+    w.heard(
+        "imessage",
+        "imessage",
+        json!({
+            "conversation_id": "chat", "thread_id": "BLUEBIRD-two",
+            "transport_meta": {"message_guid": "another", "brought_by": "another copy"}
+        }),
+    );
     for id in ["BLUEBIRD-one", "bluebird-one", "bluebird"] {
         assert_eq!(address(id), main, "{id}");
     }
@@ -293,8 +302,11 @@ fn a_handoff_keeps_only_existing_threads_in_the_named_chat() {
         assert_eq!(address(id)["in_reply_to"], id);
     }
     let saved = address("THREA");
+    let parent = address("roo");
     heard("chat", "threaded-too", None, None);
+    heard("chat", "room", None, None);
     assert_eq!(saved["in_reply_to"], "threaded");
+    assert_eq!(parent["in_reply_to"], "root");
     heard("chat", "later", Some("BLUEBIRD-one"), None);
     assert_eq!(address("bluebird")["in_reply_to"], "BLUEBIRD-one");
     heard("chat", "red-one", None, None);
@@ -302,7 +314,22 @@ fn a_handoff_keeps_only_existing_threads_in_the_named_chat() {
     assert_eq!(address("red")["in_reply_to"], "red");
     heard("chat", "red", None, None);
     assert_eq!(address("red"), main);
+}
 
+#[test]
+fn a_short_acknowledgement_only_starts_a_thread_under_its_original_target() {
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    let heard = |id: &str| {
+        w.heard(
+            "imessage",
+            "imessage",
+            json!({
+                "conversation_id": "chat", "transport_meta": {"message_id": id}
+            }),
+        );
+    };
+    let address = |id: &str| w.saved_address("imessage", "chat", id);
+    let main = json!({"sense": "imessage", "conversation_id": "chat"});
     let arc = w.arc();
     let ack = |key: &str, prefix: &str| {
         arc.begin_side_effect_with_payload(
@@ -325,16 +352,30 @@ fn a_handoff_keeps_only_existing_threads_in_the_named_chat() {
     };
     ack("earlier", "silver");
     delivered("earlier");
-    heard("chat", "SILVER-new", None, None);
+    heard("SILVER-new");
     assert_eq!(address("SILVER-new"), main);
 
-    heard("chat", "GOLD-one", None, None);
+    heard("GOLD-one");
     ack("ack", "gold");
     assert_eq!(address("GOLD-one"), main);
     delivered("ack");
-    heard("chat", "GOLD-two", None, None);
+    heard("GOLD-two");
+    heard("gold");
     assert_eq!(address("GOLD-one")["in_reply_to"], "GOLD-one");
     assert_eq!(address("GOLD-two"), main);
+    assert_eq!(address("gold"), main);
+    w.heard(
+        "imessage",
+        "imessage",
+        json!({
+            "conversation_id": "chat", "thread_id": "earlier",
+            "transport_meta": {"message_guid": "forwarded", "brought_by": "another copy"}
+        }),
+    );
+    assert_eq!(address("forwarded")["in_reply_to"], "earlier");
+    let root = address("earl");
+    heard("early");
+    assert_eq!(root["in_reply_to"], "earlier");
 }
 
 #[test]

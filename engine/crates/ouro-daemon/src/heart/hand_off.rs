@@ -334,17 +334,16 @@ fn answer_to(store: &ArcStore, host: Option<&Host>, input: &Value) -> Result<Val
 // The host journals each message; a directly run turn journals its ReplyTo. Reactions can
 // reuse the original id. A send's thread_id alone doesn't put it in a thread, only in_reply_to.
 // iMessage accepts an exact id first, then a unique case-insensitive prefix in that chat.
-// A message brought by another machine isn't in this one's Messages. Judge a shortened
-// acknowledgement against the ids known when it was sent, not ones that arrived later.
+// A message brought by another machine can tell us its address, but its own GUID isn't
+// a local prefix candidate. Judge an acknowledgement against ids known when it was sent.
 // No row means unknown; JSON null means the main chat; a string names an existing thread.
 const REPLY_DESTINATION: &str = "
 WITH received AS NOT MATERIALIZED (
-    SELECT CASE WHEN payload ->> '$.params.transport_meta.brought_by' IS NULL
-                THEN trim(coalesce(payload ->> '$.params.transport_meta.message_id',
-                                   payload ->> '$.params.transport_meta.message_guid')) END AS id,
+    SELECT trim(coalesce(payload ->> '$.params.transport_meta.message_id',
+                         payload ->> '$.params.transport_meta.message_guid')) AS id,
            coalesce(nullif(trim(payload ->> '$.params.transport_meta.reply_to.message_id'), ''),
                     nullif(trim(payload ->> '$.params.thread_id'), '')) AS parent,
-           received_at_ms AS at
+           received_at_ms AS at, payload ->> '$.params.transport_meta.brought_by' IS NOT NULL AS brought
     FROM inbound_journal
     WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
       AND coalesce(payload ->> '$.sense_id', transport) = ?4
@@ -353,7 +352,7 @@ WITH received AS NOT MATERIALIZED (
       AND payload ->> '$.params.transport_meta.late_transcript' IS NULL
     UNION ALL
     SELECT trim(payload ->> '$.reply_to.message_id'), nullif(trim(payload ->> '$.reply_to.in_reply_to'), ''),
-           received_at_ms
+           received_at_ms, 0
     FROM inbound_journal
     WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') IS NULL
       AND payload ->> '$.reply_to.conversation_id' = ?2 AND payload ->> '$.reply_to.sense' = ?4
@@ -363,27 +362,31 @@ WITH received AS NOT MATERIALIZED (
     WHERE j.action = 'sense.outbound' AND j.status = 'receipt'
       AND p.payload ->> '$.transport' = ?1 AND p.payload ->> '$.conversation_id' = ?2
 ), ids(id, at) AS (
-    SELECT id, at FROM received UNION ALL SELECT parent, at FROM received
+    SELECT id, at FROM received WHERE NOT brought
+    UNION ALL SELECT parent, at FROM received WHERE parent NOT IN
+        (SELECT id FROM received WHERE brought AND id IS NOT NULL)
     UNION ALL SELECT receipt ->> '$.external_message_id', at FROM sent
     UNION ALL SELECT part.value, at FROM sent, json_each(receipt, '$.other_message_ids') part
 ), target AS (
     SELECT CASE WHEN ?1 != 'imessage' OR EXISTS (SELECT 1 FROM received WHERE id = ?3)
+        OR EXISTS (SELECT 1 FROM ids WHERE id = ?3)
         THEN ?3 ELSE (SELECT min(id) FROM ids
             WHERE substr(id, 1, length(?3)) = ?3 COLLATE NOCASE HAVING count(DISTINCT id) = 1)
         END AS id
 ), request AS (
-    SELECT id, min(at) AS at, max(parent IS NOT NULL) AS threaded
-    FROM received WHERE id = (SELECT id FROM target) GROUP BY id
+    SELECT t.id, min(m.at) AS at, max(m.parent) AS parent, min(m.brought) AS brought
+    FROM target t LEFT JOIN received m ON m.id = t.id WHERE t.id IS NOT NULL GROUP BY t.id
 )
-SELECT json_quote(CASE WHEN r.threaded
+SELECT json_quote(CASE WHEN r.brought THEN r.parent
+  WHEN r.at IS NULL OR r.parent IS NOT NULL
   OR EXISTS (SELECT 1 FROM received WHERE parent = r.id)
   OR EXISTS (
-    SELECT 1 FROM sent s WHERE s.parent = r.id OR (
-        ?1 = 'imessage' AND s.at >= r.at AND length(s.parent) > 0
+    SELECT 1 FROM sent s WHERE s.at >= r.at AND (s.parent = r.id OR (
+        ?1 = 'imessage' AND length(s.parent) > 0
         AND substr(r.id, 1, length(s.parent)) = s.parent COLLATE NOCASE
         AND NOT EXISTS (SELECT 1 FROM ids WHERE id != r.id AND at <= s.at
             AND substr(id, 1, length(s.parent)) = s.parent COLLATE NOCASE)
-    )
+    ))
   ) THEN r.id END) FROM request r";
 
 /// The `hand_off` tool: hands a job off, says something to one, or asks from inside one.
