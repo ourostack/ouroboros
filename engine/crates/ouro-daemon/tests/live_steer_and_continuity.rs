@@ -1324,6 +1324,46 @@ fn what_a_side_turn_finished_is_not_done_again() {
     assert_eq!(got, ["Looking now.", "Booked for two."]);
 }
 
+/// The agent can see how long each turn took to get ready, the busy one and the one beside it, from
+/// when the sense host took it up.
+#[test]
+fn how_long_a_chats_turns_took_to_get_ready_is_recorded_for_each() {
+    let (w, _) = after_a_side_turn_books(|| Ok(says("Booked for two.")));
+    let started = events(&w.daemon, "engine", "turn_start");
+    let ready = events(&w.daemon, "daemon", "turn_preparation");
+    assert!(ready.iter().any(|row| row.attrs["side"] == true));
+    assert!(ready.iter().any(|row| row.attrs["side"] == false));
+    for row in &ready {
+        assert_eq!(row.attrs["finished"], true, "{row:?}");
+        assert!(row.attrs["phases_ms"]["host"].is_u64(), "{row:?}");
+        let its = |turn: &&TelemetryEvent| turn.attrs["turn_id"] == row.attrs["turn_id"];
+        assert_eq!(started.iter().filter(its).count(), 1, "{row:?}");
+    }
+    assert_eq!(ready.len(), started.len());
+}
+
+/// A stall before the engine has the turn is counted, and named.
+#[test]
+fn time_the_host_took_before_the_engine_had_the_turn_is_counted() {
+    let w = SenseWorld::with(Arc::new(quick_model()), Arc::new(ManualClock::new(NOW)));
+    let cancel = CancelToken::new();
+    let took = Duration::from_secs(5);
+    cancel.set_taken_at(Instant::now().checked_sub(took).unwrap());
+    let model: Arc<dyn ModelExecutor> = Arc::new(quick_model());
+    let turn = TurnRequest::new("terminal", "hello");
+    (w.daemon
+        .run_turn_unjournaled_arc_streaming(&turn, model, cancel, &mut |_| {}))
+    .unwrap();
+    let ready = events(&w.daemon, "daemon", "turn_preparation");
+    assert_eq!(ready.len(), 1);
+    assert!(ready[0].attrs["phases_ms"]["host"].as_u64().unwrap() >= 5_000);
+    assert!(ready[0].attrs["elapsed_ms"].as_u64().unwrap() >= 5_000);
+}
+
+fn quick_model() -> ScriptedModel {
+    ScriptedModel::new(Box::new(|_, _| Ok(says("Hello."))))
+}
+
 const TRAIN: &str = "Your train is at 9, from platform 2.";
 
 /// The reminder hands its message to Sam's chat while the lookup is still running.

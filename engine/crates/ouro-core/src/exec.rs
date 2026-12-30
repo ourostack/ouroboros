@@ -323,6 +323,8 @@ impl std::fmt::Debug for ApprovalStop {
 
 #[derive(Debug, Default)]
 struct TurnSignals {
+    /// When its host took the turn up, where one said so.
+    taken_at: std::sync::OnceLock<Instant>,
     cancelled: AtomicBool,
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
@@ -498,6 +500,15 @@ impl CancelToken {
     #[cfg(windows)]
     pub fn foreground_scope(&self) -> Option<&ForegroundScope> {
         self.1.as_deref()
+    }
+
+    /// Says when its host took the turn up, before the engine had it.
+    pub fn set_taken_at(&self, at: Instant) {
+        let _ = self.0.root().taken_at.set(at);
+    }
+
+    pub fn taken_at(&self) -> Option<Instant> {
+        self.0.root().taken_at.get().copied()
     }
 
     pub fn cancel(&self) {

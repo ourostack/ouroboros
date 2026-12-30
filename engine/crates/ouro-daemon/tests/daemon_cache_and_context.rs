@@ -1506,6 +1506,54 @@ fn a_follow_up_that_steers_a_running_turn_reaches_the_model_and_the_session_defu
 }
 
 #[test]
+fn scheduled_looks_at_a_busy_session_do_not_record_preparation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|_, _| reply("ok", Usage::default()));
+    assert_completed(
+        &d.run_turn(&turn("other", "initialize", "init"), model.as_ref())
+            .unwrap(),
+    );
+    let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    let count = || {
+        store
+            .query_readonly(
+                "SELECT count(*) AS n FROM daemon_events WHERE kind = 'turn_preparation'",
+                ouro_arc::QueryOptions::default(),
+            )
+            .unwrap()
+            .rows[0]["n"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = count();
+    let lock = d.session_lock("busy");
+    let guard = lock.lock().unwrap();
+    for n in 0..4 {
+        assert!(
+            d.try_run_scheduled_turn_arc(
+                &turn("busy", "scheduled", &format!("busy-{n}")),
+                Arc::clone(&model) as Arc<dyn ModelExecutor>,
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+    assert_eq!(count(), before);
+    drop(guard);
+    assert!(
+        d.try_run_scheduled_turn_arc(
+            &turn("busy", "scheduled", "runs"),
+            Arc::clone(&model) as Arc<dyn ModelExecutor>,
+        )
+        .unwrap()
+        .is_some()
+    );
+    assert_eq!(count(), before + 1);
+}
+
+#[test]
 fn a_session_saved_under_a_hashed_file_name_lists_reads_and_locks_under_its_own_id() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
