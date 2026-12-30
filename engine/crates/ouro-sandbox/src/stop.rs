@@ -1,6 +1,6 @@
 //! Stopping foreground commands when their owner ends, before another process resumes its turns.
 
-use crate::exec::{ContainerHandle, Launch, container_removal, remove_container};
+use crate::exec::{ContainerHandle, Launch, container_removal, container_running, remove_container};
 use crate::procinfo;
 use crate::spec::SandboxError;
 #[cfg(windows)]
@@ -127,7 +127,14 @@ fn note(pid: u32, container: Option<&ContainerHandle>) -> Option<PathBuf> {
         "start_us": process.and_then(|p| p.start_unix_us),
         "container": container.map(|c| json!({"runtime": c.runtime, "name": c.name})),
     });
-    std::fs::write(&path, command.to_string()).ok()?;
+    // Moved into place whole: half a record couldn't say whose command it is.
+    let new = path.with_extension("new");
+    std::fs::write(&new, command.to_string())
+        .and_then(|()| std::fs::rename(&new, &path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&new);
+        })
+        .ok()?;
     Some(path)
 }
 
@@ -234,12 +241,15 @@ impl LeftBehind {
     }
 }
 
-/// Kills each foreground command written down in `dir` whose owner `gone` says has ended. A process
-/// is killed only while it is the very one written down; one
-/// that can't be looked at now stays written down for the next call.
+/// Kills each foreground command written down in `dir` whose owner `gone` says has ended, and
+/// removes its container. A process is killed only while it is the very one written down. A command
+/// stays written down for the next call until its process and its container are known to be gone.
 /// Windows ends foreground jobs when their owner dies; it never relies on a saved pid.
 pub fn stop_left_behind(dir: &Path, gone: impl Fn(&Value) -> bool) -> LeftBehind {
-    stop_left_with(dir, gone, procinfo::inspect, stop_noted)
+    stop_left_with(dir, gone, procinfo::inspect, stop_noted, |container| {
+        remove_container(container);
+        container_running(container) == Some(false)
+    })
 }
 
 #[cfg(unix)]
@@ -257,6 +267,7 @@ fn stop_left_with(
     gone: impl Fn(&Value) -> bool,
     inspect: impl Fn(u32) -> std::io::Result<Option<procinfo::ProcInfo>>,
     kill: impl Fn(u32) -> bool,
+    end_container: impl Fn(&ContainerHandle) -> bool,
 ) -> LeftBehind {
     let mut result = LeftBehind::default();
     let entries = match std::fs::read_dir(dir) {
@@ -272,55 +283,58 @@ fn stop_left_with(
             result.owners.push(Value::Null);
             continue;
         };
-        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
-        let Ok(command) = serde_json::from_str::<Value>(&text) else {
-            result.owners.push(Value::Null);
-            continue;
-        };
-        if !gone(&command["owner"]) {
-            result.owners.push(command["owner"].clone());
+        let path = entry.path();
+        // A record still being written is of a command that hasn't been let run.
+        if path.extension().is_none_or(|kind| kind != "json") {
             continue;
         }
-        // A host client's identity cannot establish that its container has stopped, and a
-        // best-effort runtime removal is not confirmation. Keep its ownership and replay hold.
-        if !command["container"].is_null() {
-            result.owners.push(command["owner"].clone());
+        let read = std::fs::read_to_string(&path);
+        let Some(command) = read
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        else {
+            // An earlier version could be killed halfway through writing it. Its name still says
+            // which process it was, and with that one gone there is nothing left to wait for.
+            let pid = path.file_stem().and_then(|pid| pid.to_str()?.parse().ok());
+            let ended = pid.is_some_and(|pid| {
+                inspect(pid).is_ok_and(|found| found.is_none_or(|process| process.zombie))
+            });
+            if !ended || std::fs::remove_file(&path).is_err() {
+                result.owners.push(Value::Null);
+            }
+            continue;
+        };
+        let owner = &command["owner"];
+        if !gone(owner) {
+            result.owners.push(owner.clone());
             continue;
         }
         let pid = command["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
-        if let Some(pid) = pid {
-            let Ok(found) = inspect(pid) else {
-                result.owners.push(command["owner"].clone());
-                continue;
-            };
-            let same = match found {
-                Some(p) if !p.zombie => p.matches_start(
-                    command["start"].as_u64().unwrap_or(0),
-                    command["start_us"].as_u64(),
-                    u64::MAX,
-                ),
-                _ => Some(false),
-            };
-            match same {
-                None => {
-                    result.owners.push(command["owner"].clone());
-                    continue;
-                }
-                Some(true) => {
-                    if !kill(pid) {
-                        result.owners.push(command["owner"].clone());
-                        continue;
-                    }
-                    result.stopped += 1;
-                }
-                Some(false) => {}
-            }
-        } else {
-            result.owners.push(command["owner"].clone());
-            continue;
+        let same = match pid.map(&inspect) {
+            Some(Ok(Some(process))) if !process.zombie => process.matches_start(
+                command["start"].as_u64().unwrap_or(0),
+                command["start_us"].as_u64(),
+                u64::MAX,
+            ),
+            Some(Ok(_)) => Some(false),
+            Some(Err(_)) | None => None,
+        };
+        let mut ended = same == Some(false);
+        if let (Some(true), Some(pid)) = (same, pid) {
+            ended = kill(pid);
+            result.stopped += usize::from(ended);
         }
-        if std::fs::remove_file(entry.path()).is_err() {
-            result.owners.push(command["owner"].clone());
+        // After its client, which could still have started it.
+        if !command["container"].is_null() {
+            let runtime = serde_json::from_value(command["container"]["runtime"].clone());
+            let name = command["container"]["name"].as_str();
+            ended &= runtime.ok().zip(name).is_some_and(|(runtime, name)| {
+                let name = name.to_string();
+                end_container(&ContainerHandle { runtime, name })
+            });
+        }
+        if !ended || std::fs::remove_file(&path).is_err() {
+            result.owners.push(owner.clone());
         }
     }
     result
@@ -332,9 +346,9 @@ mod identity_tests {
     use std::cell::RefCell;
 
     #[test]
-    fn process_identity_leftovers_keep_unknown_records_and_containers() {
+    fn process_identity_leftovers_keep_what_is_not_known_to_be_gone() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("synthetic.json");
+        let path = dir.path().join("2000000000.json");
         let calls = RefCell::new(Vec::new());
         let process = procinfo::ProcInfo {
             start_token: 42,
@@ -352,6 +366,8 @@ mod identity_tests {
             )
             .unwrap();
         };
+        let no_container = |_: &ContainerHandle| -> bool { panic!("it has no container") };
+        let removed = std::cell::Cell::new(true);
         let run = |found: Option<procinfo::ProcInfo>| {
             stop_left_with(
                 dir.path(),
@@ -360,6 +376,11 @@ mod identity_tests {
                 |_| {
                     calls.borrow_mut().push("kill");
                     true
+                },
+                |container| {
+                    assert_eq!(container.name, "synthetic-container");
+                    calls.borrow_mut().push("remove");
+                    removed.get()
                 },
             )
         };
@@ -370,6 +391,7 @@ mod identity_tests {
                 |_| true,
                 |_| Err(std::io::ErrorKind::PermissionDenied.into()),
                 |_| panic!("unchecked pid"),
+                no_container,
             )
             .stopped,
             0
@@ -380,25 +402,33 @@ mod identity_tests {
             |_| true,
             |_| Ok(Some(process.clone())),
             |_| false,
+            no_container,
         );
         assert_eq!(refused.stopped, 0);
         assert!(refused.blocks(&json!({"boot": "earlier-owner"})));
         assert!(path.exists());
         let container = json!({"runtime": "docker", "name": "synthetic-container"});
-        for found in [
-            None,
-            Some(process.clone()),
-            Some(procinfo::ProcInfo {
-                start_unix_us: Some(43),
-                ..process.clone()
-            }),
+        let reused = procinfo::ProcInfo {
+            start_unix_us: Some(43),
+            ..process.clone()
+        };
+        for (found, asked) in [
+            (None, vec!["remove"]),
+            (Some(process.clone()), vec!["kill", "remove"]),
+            (Some(reused), vec!["remove"]),
         ] {
+            removed.set(false);
             record(json!(42), container.clone());
-            let result = run(found);
-            assert_eq!(result.stopped, 0);
+            let result = run(found.clone());
             assert!(result.blocks(&json!({"boot": "earlier-owner"})));
             assert!(!result.blocks(&json!({"boot": "another-owner"})));
             assert!(path.exists(), "a host pid cannot settle its container");
+            assert_eq!(calls.take(), asked);
+            removed.set(true);
+            let result = run(found);
+            assert!(!result.blocks(&json!({"boot": "earlier-owner"})));
+            assert!(!path.exists(), "its container is gone");
+            assert_eq!(calls.take(), asked);
         }
         record(Value::Null, Value::Null);
         assert_eq!(
@@ -418,13 +448,24 @@ mod identity_tests {
             None,
             Some(procinfo::ProcInfo {
                 start_unix_us: Some(43),
-                ..process
+                ..process.clone()
             }),
         ] {
             record(json!(42), Value::Null);
             assert_eq!(run(found).stopped, 0);
             assert!(!path.exists());
         }
+        assert!(calls.borrow().is_empty());
+
+        // Half a record from an earlier version holds turns only while its process may run.
+        std::fs::write(&path, "{\"owner\":").unwrap();
+        assert!(run(Some(process.clone())).blocks(&json!({"boot": "any"})));
+        assert!(path.exists());
+        assert!(!run(None).blocks(&json!({"boot": "any"})));
+        assert!(!path.exists());
+        // One still being written is of a command that never ran.
+        std::fs::write(path.with_extension("new"), "{").unwrap();
+        assert!(!run(Some(process)).blocks(&json!({"boot": "any"})));
         assert!(calls.borrow().is_empty());
     }
 }
