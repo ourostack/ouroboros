@@ -763,19 +763,35 @@ impl KeychainBackend for OsKeychain {
 
     fn delete(&self, service: &str, account: &str) -> Result<(), String> {
         #[cfg(target_os = "macos")]
+        let mut remove = Command::new("security");
+        #[cfg(target_os = "macos")]
+        remove.args(["delete-generic-password", "-s", service, "-a", account]);
+        #[cfg(target_os = "linux")]
+        let mut remove = Command::new("secret-tool");
+        #[cfg(target_os = "linux")]
+        remove.args(["clear", "service", service, "account", account]);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             // `security` prints the removed item's record, which would land in our own `--json`.
-            let _ = Command::new("security")
-                .args(["delete-generic-password", "-s", service, "-a", account])
-                .output();
-            Ok(())
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = Command::new("secret-tool")
-                .args(["clear", "service", service, "account", account])
-                .output();
-            Ok(())
+            let out = match remove.output() {
+                Ok(out) => out,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(format!("the keychain's tool didn't start: {e}")),
+            };
+            // `security` exits 44 when there was no such item. `secret-tool` fails alike for that
+            // and for a refusal, so only a look tells them apart.
+            #[cfg(target_os = "macos")]
+            let gone = out.status.code() == Some(44);
+            #[cfg(target_os = "linux")]
+            let gone = out.status.success() || self.lookup(service, account, None)?.is_none();
+            if out.status.success() || gone {
+                return Ok(());
+            }
+            let said = String::from_utf8_lossy(&out.stderr);
+            Err(match said.trim() {
+                "" => format!("the keychain didn't remove it ({})", out.status),
+                said => said.into(),
+            })
         }
         #[cfg(windows)]
         {
@@ -1812,9 +1828,12 @@ impl CredentialManager {
                 let _ = vault.delete_secret(&item, field);
             }
         }
-        let _ = self.keychain.delete(&self.service_name(), &item);
+        let removed = self.keychain.delete(&self.service_name(), &item);
         self.forget(provider);
-        Ok(())
+        removed.map_err(|detail| CredentialError::Backend {
+            backend: self.keychain.backend_name(),
+            detail,
+        })
     }
 
     /// Checks whether a provider credential is available without exposing its value.
