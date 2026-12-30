@@ -128,7 +128,7 @@ ORDER BY i.seq";
 /// The messages received since `?1` that are owed. Only a failed turn's message and those of its
 /// chat are opened: this runs before every turn, over all the agent heard in that time.
 const OWED_SQL: &str = "\
-WITH turns AS NOT MATERIALIZED (
+WITH turns AS (
   -- The flag is sought by its name (see `joined_flag`): a join would walk every one for each turn.
   SELECT t.*, CASE WHEN t.attempts = 0 THEN coalesce(
       (SELECT substr(f.name, length('joined:' || t.inbound_key) + 2) FROM control_flags f
@@ -137,8 +137,12 @@ WITH turns AS NOT MATERIALIZED (
       t.inbound_key) ELSE t.inbound_key END AS answerer
   FROM turn_attempts t
 ),
-sent AS NOT MATERIALIZED (
-  SELECT t.*,
+chat AS (
+  SELECT i.seq, i.idempotency_key AS k, i.transport AS tr,
+         json_extract(i.payload, '$.params.conversation_id') AS conv,
+         i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
+         EXISTS (SELECT 1 FROM control_flags f
+                 WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
          EXISTS (SELECT 1 FROM side_effect_journal j
                  WHERE j.idempotency_key > 'out:' || t.answerer || ':'
                  AND j.idempotency_key < 'out:' || t.answerer || ';'
@@ -146,22 +150,7 @@ sent AS NOT MATERIALIZED (
                  -- A stream that could not be finished is sent again whole, under its own key.
                  AND NOT EXISTS (SELECT 1 FROM side_effect_journal w
                                  WHERE w.idempotency_key = j.idempotency_key || ':whole'
-                                 AND (w.receipt IS NOT NULL OR w.status = 'attempted'))) AS lost
-  FROM turns t
-),
--- Found without opening a message: nearly every turn went well, and messages are long.
-failed AS MATERIALIZED (
-  SELECT i.seq FROM inbound_journal i CROSS JOIN sent t ON t.inbound_key = i.idempotency_key
-  WHERE i.received_at_ms >= ?1 AND substr(i.idempotency_key, 1, 5) <> 'owed:'
-  AND (t.status = 'abandoned' OR (t.status = 'completed' AND (t.last_error IS NOT NULL OR t.lost)))
-),
-chat AS NOT MATERIALIZED (
-  SELECT i.seq, i.idempotency_key AS k, i.transport AS tr,
-         json_extract(i.payload, '$.params.conversation_id') AS conv,
-         i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
-         EXISTS (SELECT 1 FROM control_flags f
-                 WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
-         t.lost,
+                                 AND (w.receipt IS NOT NULL OR w.status = 'attempted'))) AS lost,
          EXISTS (SELECT 1 FROM side_effect_journal j
                  WHERE j.idempotency_key > 'out:' || t.answerer || ':'
                  AND j.idempotency_key < 'out:' || t.answerer || ';'
@@ -169,7 +158,7 @@ chat AS NOT MATERIALIZED (
          (EXISTS (SELECT 1 FROM json_each(i.payload, '$.params.content_blocks') b
                   WHERE json_extract(b.value, '$.kind') = 'text')
           OR coalesce(json_array_length(i.payload, '$.params.attachments'), 0) > 0) AS words
-  FROM inbound_journal i JOIN sent t ON t.inbound_key = i.idempotency_key
+  FROM inbound_journal i JOIN turns t ON t.inbound_key = i.idempotency_key
   WHERE i.received_at_ms >= ?1
   AND NOT EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'turn-refused:' || i.idempotency_key AND f.value = 1)
@@ -180,28 +169,22 @@ chat AS NOT MATERIALIZED (
   -- What another of the agent's sessions handed the chat is neither owed nor an answer.
   AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL
 ),
-owed AS MATERIALIZED (
-  SELECT c.seq, c.k, c.tr, c.conv, c.at, c.lost, c.last_error, c.machine_id
-  FROM failed CROSS JOIN chat c ON c.seq = failed.seq
-  WHERE c.words AND c.conv IS NOT NULL AND NOT c.settled AND (c.lost OR NOT c.replied)
-),
--- The newest answer in each chat that has one of those. One before all of them settles none, so
--- the search ends there: the chat may be long.
-answered AS MATERIALIZED (
-  SELECT o.tr, o.conv, (
-    SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest
-    AND (c.settled OR (NOT c.lost AND (c.replied
-       OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
-           AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
-           AND (c.words OR substr(c.k, 1, 5) = 'owed:')))))
-    ORDER BY c.seq DESC LIMIT 1) AS s
-  FROM (SELECT tr, conv, min(seq) AS oldest FROM owed GROUP BY tr, conv) o
+answered AS (
+  SELECT tr, conv, max(seq) AS s FROM chat
+  WHERE settled OR (NOT lost AND (replied
+     OR (status = 'completed' AND last_error IS NULL AND attempts > 0
+         AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
+         AND (words OR substr(k, 1, 5) = 'owed:'))))
+  GROUP BY tr, conv
 )
-SELECT o.k, o.tr, o.conv, i.payload, o.at, CASE WHEN o.lost THEN ?2 ELSE o.last_error END, o.machine_id
-FROM owed o JOIN inbound_journal i ON i.seq = o.seq
-JOIN answered a ON a.tr = o.tr AND a.conv = o.conv
-WHERE o.seq > coalesce(a.s, 0)
-ORDER BY o.seq";
+SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost THEN ?2 ELSE c.last_error END, c.machine_id
+FROM chat c
+LEFT JOIN answered a ON a.tr = c.tr AND a.conv IS c.conv
+WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
+  AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
+  AND NOT c.settled AND (c.lost OR NOT c.replied)
+  AND c.seq > coalesce(a.s, 0)
+ORDER BY c.seq";
 
 impl ArcStore {
     /// The chats with owed messages among turns received since `since_ms`, in the order their
