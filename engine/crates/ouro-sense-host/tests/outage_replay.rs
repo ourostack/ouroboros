@@ -217,6 +217,37 @@ fn a_sense_that_stays_connected_gets_the_answer_once_the_model_is_back() {
     client.shutdown();
 }
 
+#[test]
+fn a_failed_replay_store_read_keeps_the_booking() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    provider.set_down(false);
+    clock.advance(15_000);
+
+    let db = rusqlite::Connection::open(rig.store.path()).unwrap();
+    db.execute_batch("ALTER TABLE turn_attempts RENAME TO unavailable_turn_attempts")
+        .unwrap();
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    assert_eq!(provider.runs(), 1);
+    assert!(
+        rig.host
+            .take_alerts()
+            .iter()
+            .any(|alert| alert.kind == "outage_replay_failed")
+    );
+    db.execute_batch("ALTER TABLE unavailable_turn_attempts RENAME TO turn_attempts")
+        .unwrap();
+
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(provider.runs(), 2);
+    assert_eq!(turn(&rig, KEY), (TurnStatus::Completed, 2));
+    assert_eq!(rec.texts()[1], "answer: are you there?");
+    client.shutdown();
+}
+
 /// A replay goes on from the steps its first attempt saved, without reading its message again, so
 /// a note left in between waits for the chat's next turn.
 #[test]

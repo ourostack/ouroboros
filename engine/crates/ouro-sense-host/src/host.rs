@@ -7496,8 +7496,9 @@ impl Host {
     }
 
     /// Claims the due turns of the `ready` senses that no worker holds, in arrival order, and
-    /// drops their bookings. The live set stays locked across both, as in [`Self::plan_recovery`],
-    /// so no turn can start between check and claim and two polls never claim one turn.
+    /// drops their bookings only if the store read succeeds. The live set stays locked across
+    /// both, as in [`Self::plan_recovery`], so no turn can start between check and claim and
+    /// two polls never claim one turn.
     fn claim_replays(
         &self,
         now: u64,
@@ -7520,9 +7521,11 @@ impl Host {
             .recover_incomplete_where(self.inner.config.max_turn_attempts, |t| {
                 claimed.contains_key(&t.inbound_key)
             });
-        // Claimed now, or settled since it was booked: either way nothing waits on it.
-        for (key, booking) in &claimed {
-            self.inner.replays.remove_if_unchanged(key, booking);
+        if turns.is_ok() {
+            // Claimed now, or settled since it was booked: either way nothing waits on it.
+            for (key, booking) in &claimed {
+                self.inner.replays.remove_if_unchanged(key, booking);
+            }
         }
         (claimed, turns)
     }
