@@ -1,0 +1,61 @@
+name: daily-read
+
+# Has live models read a made-up week back, and marks the lines they keep against answers written
+# beforehand (#4114). What a model keeps never fails the run.
+#
+# Run it by hand after changing a prompt of the daily read. On a pull request a stand-in model proves
+# the reading still works; no secret or live model is used there.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "How many times each model reads the week"
+        default: "1"
+  pull_request:
+    paths:
+      - .github/workflows/daily-read.yml
+      - engine/crates/ouro-daemon/examples/daily_read.rs
+      - engine/crates/ouro-daemon/src/heart/daily*
+
+permissions:
+  contents: read
+
+jobs:
+  week:
+    name: a made-up week, read back
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-27 by the author of #4114: a cold engine build plus some 30 short requests for
+    # each model and round, with room; a guess, not measured.
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build the daily read
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example daily_read
+
+      - name: Read the week with a stand-in model
+        run: |
+          set -o pipefail
+          engine/target/debug/examples/daily_read | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Same secret and pattern as moments.yml. The file is deleted once it has been read.
+      - name: Read it with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/week-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          engine/target/debug/examples/daily_read --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
