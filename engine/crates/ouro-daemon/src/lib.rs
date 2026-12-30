@@ -2200,9 +2200,61 @@ impl<'a> TrimmingExecutor<'a> {
         kept
     }
 
-    /// How many of the loop's messages its steps have dropped.
-    fn dropped(&self) -> usize {
-        self.state().dropped
+    /// A prompt can leave out an approval's step or just its output. Neither
+    /// cut may change what a late answer will find in the saved history.
+    fn saved_with_held<'h>(
+        &self,
+        arc: &ArcStore,
+        original: &[Message],
+        history: &'h [Message],
+        initial: Option<&ouro_mind::context::TrimReport>,
+    ) -> Result<(Cow<'h, [Message]>, chat_history::OnDisk)> {
+        let mut saved = self.saved(history);
+        let before = initial.map_or(0, |trim| trim.messages_dropped);
+        let dropped = before + self.state().dropped;
+        let outputs_before = initial
+            .map_or(0, |trim| trim.outputs_before)
+            .max(before + self.state().outputs_before);
+        let mut held = resume::held_before(
+            self.inner.bundle_root,
+            arc,
+            self.session_id,
+            original,
+            dropped,
+            outputs_before,
+        )?;
+        let prefix = held.partition_point(|&at| at < dropped);
+        for at in held.drain(prefix..) {
+            let source = &original[at];
+            for (i, block) in source.content.iter().enumerate() {
+                if matches!(block, ContentBlock::ToolResult { .. })
+                    && let Some(current) = saved[at - dropped].content.get(i)
+                    && current != block
+                {
+                    saved.to_mut()[at - dropped].content[i] = block.clone();
+                }
+            }
+        }
+        if !held.is_empty() {
+            let mut restored = Vec::with_capacity(held.len() + saved.len());
+            for &at in &held {
+                let mut message = original[at].clone();
+                // In an ordinary turn the snapshot predates TrimNotice::unseen.
+                if initial.is_some() {
+                    message.pending_trim = None;
+                }
+                restored.push(message);
+            }
+            restored.extend_from_slice(&saved);
+            saved = Cow::Owned(restored);
+        }
+        let disk = chat_history::OnDisk {
+            dropped,
+            held,
+            end: before + history.len(),
+            ..chat_history::OnDisk::default()
+        };
+        Ok((saved, disk))
     }
 
     /// The prompt tokens the provider measured for the turn's last request, if it reported any
@@ -5430,13 +5482,16 @@ impl Daemon {
     fn checkpoint_history(
         &self,
         session: &str,
-        history: &[Message],
+        history: Result<(Vec<Message>, chat_history::OnDisk)>,
         history_gen: &Cell<u64>,
-    ) -> bool {
-        match self.save_history_cas(session, history, history_gen.get()) {
-            Ok(new_gen) => {
+    ) -> Option<chat_history::OnDisk> {
+        match history.and_then(|(saved, disk)| {
+            self.save_history_cas(session, &saved, history_gen.get())
+                .map(|generation| (generation, disk))
+        }) {
+            Ok((new_gen, disk)) => {
                 history_gen.set(new_gen);
-                true
+                Some(disk)
             }
             Err(error) => {
                 self.sink.emit(
@@ -5449,7 +5504,7 @@ impl Daemon {
                     .attr("session_id", session)
                     .attr("error", error.to_string()),
                 );
-                false
+                None
             }
         }
     }
@@ -6879,6 +6934,12 @@ impl Daemon {
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
+        let mut unsaved = outbound_record::restore_held_sends(
+            self.bundle().root(),
+            &shared.arc,
+            &req.session,
+            &mut history,
+        )?;
         // All callers (including scheduled and sense turns) have claimed this turn
         // before reaching here. Do not save an invented unknown result while the
         // actual attempt is still being reconciled.
@@ -6903,11 +6964,10 @@ impl Daemon {
             }
         }
         // The results a restart just added are in no saved history yet.
-        let mut unsaved = None;
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
             Found::Nothing => None,
             Found::Steps { start, ask, added } => {
-                unsaved = added;
+                unsaved.extend(added);
                 Some((start, ask))
             }
             Found::Reply(text) => {
@@ -7068,13 +7128,6 @@ impl Daemon {
         };
         // Where the turn's own messages start: at its first step when it goes on from one.
         let own = cut_off.as_ref().map_or(history.len(), |(start, _)| *start);
-        // `dropped` is how many stored items `turn` no longer holds.
-        let stored = |turn: Cow<'_, [Message]>, dropped: usize| -> Vec<Message> {
-            let mut saved: Vec<Message> =
-                kept.iter().cloned().chain(turn.iter().cloned()).collect();
-            chat_history.apply(&mut saved, dropped);
-            saved
-        };
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| req.beside.is_none() && !hands_off(req));
         let mut cfg = self.conversation_turn_config(req, model_name);
@@ -7265,22 +7318,29 @@ impl Daemon {
         };
         note_ran(&history);
         let before = kept.len() + trim.messages_dropped;
-        let on_disk = Cell::new(chat_history::OnDisk {
-            dropped: 0,
+        let mut on_disk = chat_history::OnDisk {
             end: before + turn_start,
             unsaved,
-        });
+            ..chat_history::OnDisk::default()
+        };
+        let stored = |history: &[Message]| -> Result<(Vec<Message>, chat_history::OnDisk)> {
+            let (turn, mut disk) =
+                looped.saved_with_held(&shared.arc, chat_history.stored(), history, Some(&trim))?;
+            disk.end += kept.len();
+            let mut saved = if kept.is_empty() {
+                turn.into_owned()
+            } else {
+                kept.iter().chain(turn.iter()).cloned().collect()
+            };
+            chat_history.apply(&mut saved, &disk);
+            looped.keep_untold(history, &mut saved, key);
+            Ok((saved, disk))
+        };
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
-            let dropped = trim.messages_dropped + looped.dropped();
-            let mut saved = stored(looped.saved(history), dropped);
-            looped.keep_untold(history, &mut saved, key);
-            if self.checkpoint_history(&req.session, &saved, &history_gen) {
-                on_disk.set(chat_history::OnDisk {
-                    dropped,
-                    end: before + history.len(),
-                    unsaved: None,
-                });
+            if let Some(disk) = self.checkpoint_history(&req.session, stored(history), &history_gen)
+            {
+                on_disk = disk;
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
                 if since.iter().any(|m| m.role == Role::Assistant)
@@ -7322,6 +7382,26 @@ impl Daemon {
             req.trust,
             &cancel,
         );
+        // Only the prompt was trimmed. Receipts in a retained turn still count.
+        let mut dropped = trim.messages_dropped;
+        let mut waiting = |history: &[Message]| {
+            let held = resume::held_before(
+                self.bundle().root(),
+                &shared.arc,
+                &req.session,
+                chat_history.stored(),
+                std::mem::take(&mut dropped),
+                0,
+            )
+            .map_err(|e| e.to_string())?;
+            if held.is_empty() {
+                return waiting(history);
+            }
+            let mut recorded = Vec::with_capacity(held.len() + history.len());
+            recorded.extend(held.into_iter().map(|at| chat_history.stored()[at].clone()));
+            recorded.extend_from_slice(history);
+            waiting(&recorded)
+        };
         let mut news = |history: &[Message]| {
             if private_notice {
                 return Ok(Vec::new());
@@ -7364,12 +7444,9 @@ impl Daemon {
             return Ok(report(key, "in_progress", ""));
         }
         let outcome = outcome
-            .map_err(|e| self.name_refused_item(&req.session, e, &looped, before, on_disk.get()))?;
-        let dropped = trim.messages_dropped + looped.dropped();
-        let mut saved = stored(looped.saved(&history), dropped);
-        looped.keep_untold(&history, &mut saved, key);
-        let new_gen = self
-            .save_history_cas(&req.session, &saved, history_gen.get())
+            .map_err(|e| self.name_refused_item(&req.session, e, &looped, before, &on_disk))?;
+        let new_gen = stored(&history)
+            .and_then(|(saved, _)| self.save_history_cas(&req.session, &saved, history_gen.get()))
             .inspect_err(|_| {
                 let turn = history.get(own - trim.messages_dropped..);
                 self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
@@ -7405,7 +7482,7 @@ impl Daemon {
         error: TurnError,
         looped: &TrimmingExecutor<'_>,
         before: usize,
-        on_disk: chat_history::OnDisk,
+        on_disk: &chat_history::OnDisk,
     ) -> TurnError {
         let TurnError::Model(ModelError::InvalidRequest(detail)) = &error else {
             return error;
@@ -7767,6 +7844,14 @@ impl Daemon {
         };
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
+        if let Err(err) = outbound_record::restore_held_sends(
+            self.bundle().root(),
+            &shared.arc,
+            &req.session,
+            &mut history,
+        ) {
+            return early_err(err);
+        }
         if history.is_empty() {
             return early_err(DaemonError::NoPendingApproval(req.session.clone()));
         }
@@ -7784,14 +7869,20 @@ impl Daemon {
             trust: req.trust.min(asker.unwrap_or(req.trust)),
             ..req.clone()
         };
-        let origin = checkpoint
-            .as_ref()
-            .and_then(|cp| cp.assistant_message_id.as_deref())
-            .and_then(|id| {
-                history
-                    .iter()
-                    .rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id))
-            });
+        let origin = match &checkpoint {
+            Some(cp) => match resume::approval_origin(&shared.arc, &history, cp) {
+                Ok(origin) => origin,
+                Err(error) => return early_err(error.into()),
+            },
+            None => None,
+        };
+        // The approval loop expects its own call, result or reply at the tail. A later
+        // turn can already have read a queued send and answered a different question.
+        let later = origin
+            .and_then(|at| {
+                (at + 1..history.len()).find(|&i| resume::turn_key(&history[i]).is_some())
+            })
+            .map_or_else(Vec::new, |end| history.split_off(end));
         let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
         let asked = history.get(opened).and_then(resume::turn_key);
         let habit_origin = match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
@@ -7925,6 +8016,16 @@ impl Daemon {
         } else {
             None
         };
+        let approvals = if later.is_empty() {
+            approvals
+        } else {
+            Some(
+                approvals
+                    .as_ref()
+                    .unwrap_or(&shared.arc)
+                    .before_later_turns(&later),
+            )
+        };
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -7938,10 +8039,13 @@ impl Daemon {
         // persisting fails, and never let a stalled writer overwrite history after another
         // process took over ownership or advanced history generation.
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
-            let mut saved = looped.saved(history).into_owned();
+            let (mut saved, _) = looped
+                .saved_with_held(&shared.arc, history, history, None)
+                .map_err(|error| HistoryCommitError::Io(error.to_string()))?;
             if let Some(key) = &original_key {
-                looped.keep_untold(history, &mut saved, key);
+                looped.keep_untold(history, saved.to_mut(), key);
             }
+            let saved = resume::with_later_turns(saved, &later);
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);
@@ -7980,6 +8084,16 @@ impl Daemon {
             req.trust,
             &cancel,
         );
+        // A newer send belongs after the later conversation. Leave its queued
+        // record for the normal drain, even if a live push races this resume.
+        let _defer = (!later.is_empty()).then(|| cancel.defer_notes(outbound_record::SEND_MARK));
+        let mut receipts = Some(later.as_slice());
+        let mut waiting = |history: &[Message]| {
+            waiting(&resume::with_later_turns(
+                Cow::Borrowed(history),
+                receipts.take().unwrap_or_default(),
+            ))
+        };
         let mut news = |history: &[Message]| {
             let mut news = waiting(history)?;
             news.extend(own_jobs.news(history));
@@ -8034,6 +8148,10 @@ impl Daemon {
             observer,
             Some(&mut commit_history),
         );
+        // The provider measured only the part up to this approval, not the whole chat.
+        if !later.is_empty() {
+            looped.state().partial = true;
+        }
         #[cfg(test)]
         if resume.checkpoint_retired
             && matches!(
@@ -9094,6 +9212,808 @@ mod approval_durability_tests {
     fn an_approved_tool_that_panics_is_not_run_again_and_its_outcome_is_unknown() {
         let unknown = (Some(ApprovalDisposition::InterruptedUnknown), 1);
         assert_eq!(replay_after_a_panic(true), unknown);
+    }
+
+    fn ask_to_ship(daemon: &Daemon, session: &str) -> ApprovalAnswer {
+        let mut req = TurnRequest::new(session, "ship v9");
+        req.trust = Trust::Family;
+        req.inbound_key = Some("original".into());
+        let model = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        let card = daemon.run_turn(&req, &model).unwrap().approval.unwrap();
+        ApprovalAnswer {
+            checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+            digest: card["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        }
+    }
+
+    #[test]
+    #[ignore = "child process of the approval restart test"]
+    fn exit_after_approved_tool() {
+        let mut path = String::new();
+        std::io::stdin().read_line(&mut path).unwrap();
+        if path.trim().is_empty() {
+            return;
+        }
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(path.trim())
+            .unwrap()
+            .with_clock(Arc::new(ManualClock::new(1_000_000)))
+            .with_tools(Box::new(DeployOnceTool(runs.clone())));
+        let answer = ask_to_ship(&daemon, "teams:crashed-approval");
+        let crash = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
+            assert_eq!(runs.load(Ordering::SeqCst), 1);
+            std::process::exit(42)
+        }));
+        daemon
+            .decide_approval(&answer, None, LaneName::Outward, &crash)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_later_turn_sees_the_send_without_finishing_the_crashed_approval() {
+        use ouro_mind::testing::ScriptedModel;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let session = "teams:crashed-approval";
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "approval_durability_tests::exit_after_approved_tool",
+            ])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", root.display()).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(42));
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let open = || {
+            Daemon::open(&root)
+                .unwrap()
+                .with_clock(clock.clone())
+                .with_tools(Box::new(DeployOnceTool(runs.clone())))
+        };
+        let daemon = open();
+        let store = daemon.arc_store().unwrap();
+        let cp = store
+            .list_session_approvals(session)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(matches!(
+            cp.stage,
+            ApprovalStage::Executed { approved: true, .. }
+        ));
+        assert!(!ouro_core::turn::is_execution_owner_live_default(
+            &cp.stage,
+            clock.now_ms()
+        ));
+        clock.advance(cp.expires_at_ms - clock.now_ms() + 1);
+        let saved = daemon.load_history_with_generation(session).unwrap();
+        let queue = root.join("state/outbound-records").join(sanitize(session));
+        std::fs::create_dir_all(&queue).unwrap();
+        let ping = json!({
+            "session": session, "delivery_id": "ping", "via": "send_message",
+            "text": "status ping", "sent_at_ms": 1_000_000, "tracks_note_id": true,
+            "guidance": "[you sent this to this chat via send_message from cli at 1970-01-01T00:16:40Z] status ping"
+        });
+        std::fs::write(queue.join("ping.json"), ping.to_string()).unwrap();
+        {
+            let lock = daemon.session_lock(session);
+            let _guard = lock.lock().unwrap();
+            daemon.drain_outbound_records(session);
+            daemon.drain_outbound_records(session);
+        }
+        assert_eq!(
+            daemon
+                .load_history_with_generation(session)
+                .unwrap()
+                .generation,
+            saved.generation
+        );
+        let next = ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta("separate reply".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let mut later = TurnRequest::new(session, "what did you send?");
+        later.trust = Trust::Family;
+        later.inbound_key = Some("later".into());
+        daemon.run_turn(&later, &next).unwrap();
+        let seen = serde_json::to_string(&next.requests()[0].messages).unwrap();
+        assert_eq!(seen.matches("status ping").count(), 1);
+        let after = daemon.load_history(session).unwrap();
+        assert!(after.starts_with(&saved.messages));
+        assert_eq!(after.last().unwrap().text(), "separate reply");
+        assert_eq!(store.get(&cp.id).unwrap().as_ref(), Some(&cp));
+        drop(daemon);
+
+        // The queue file might outlive the later turn's save.
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::write(queue.join("ping.json"), ping.to_string()).unwrap();
+        // An independent delivery can have exactly the same text and time.
+        let mut another = ping.clone();
+        another["delivery_id"] = json!("second-ping");
+        std::fs::write(queue.join("second.json"), another.to_string()).unwrap();
+        let mut newest = ping.clone();
+        newest["delivery_id"] = json!("newest");
+        newest["sent_at_ms"] = json!(1_001_000);
+        newest["text"] = json!("newer send");
+        newest["guidance"] = json!(
+            "[you sent this to this chat via send_message from cli at 1970-01-01T00:16:41Z] newer send"
+        );
+        std::fs::write(queue.join("newest.json"), newest.to_string()).unwrap();
+        let reopened = open();
+        let answer = ApprovalAnswer {
+            checkpoint_id: cp.id.clone(),
+            digest: cp.digest,
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let model = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        let cancel = CancelToken::new();
+        let words = newest["guidance"].as_str().unwrap();
+        assert!(cancel.steer_note(
+            words,
+            Some(&outbound_record::send_id("newest", words)),
+            false
+        ));
+        let mut resume = TurnRequest::new(session, "");
+        resume.trust = Trust::Family;
+        let report = reopened
+            .resume_with_cancel(&resume, &answer, &model, cancel)
+            .unwrap();
+        assert_eq!(report.text, "done");
+        assert_eq!(
+            store
+                .get_approval_checkpoint_and_disposition(&cp.id)
+                .unwrap(),
+            (None, Some(ApprovalDisposition::Executed))
+        );
+        let finished = reopened.load_history(session).unwrap();
+        let (newest, rest) = finished.split_last().unwrap();
+        let (second, rest) = rest.split_last().unwrap();
+        assert!(rest.ends_with(&after[saved.messages.len()..]));
+        assert!(second.proactive_outbound && second.text().ends_with("status ping"));
+        assert!(newest.proactive_outbound && newest.text().ends_with("newer send"));
+        let all = serde_json::to_string(&finished).unwrap();
+        assert_eq!(all.matches("newer send").count(), 1);
+        assert_eq!(all.matches("status ping").count(), 2);
+        assert!(!outbound_record::has_pending_records(&root, session).unwrap());
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "no second execution");
+    }
+
+    #[test]
+    fn a_trim_keeps_edits_and_refused_item_numbers_with_their_messages_around_an_approval() {
+        use ouro_mind::testing::ScriptedModel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(Arc::default())));
+        let answer = ask_to_ship(&daemon, "chat");
+        let loaded = daemon.load_history_with_generation("chat").unwrap();
+        let mut messages = loaded.messages;
+        for key in ["trimmed", "kept", "last"] {
+            messages.push(resume::mark(Message::user_text(key), key));
+            messages.push(Message::assistant_text("same reply"));
+        }
+        daemon
+            .save_history_cas("chat", &messages, loaded.generation)
+            .unwrap();
+        // Of eight messages, cut four from the prompt. Only the middle pair
+        // leaves storage: the opening and call still belong to the approval.
+        let target = daemon.budget("synthetic-outward").target_tokens();
+        daemon.save_measured_prompt_tokens("chat", Some((target * 7 / 4) as u64));
+        let model = ScriptedModel::new(Box::new(|req, step| {
+            if step == 0 {
+                return Ok(vec![
+                    ModelEvent::Block(ContentBlock::tool_use(
+                        "edit",
+                        "chat_history",
+                        json!({"remove":8}),
+                    )),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]);
+            }
+            let at = req
+                .sendable()
+                .messages
+                .iter()
+                .rposition(|m| m.text() == "same reply")
+                .unwrap();
+            Err(ModelError::InvalidRequest(format!(
+                "HTTP 400: messages.{at}.content.0: refused"
+            )))
+        }));
+        let mut later = TurnRequest::new("chat", "edit the last reply");
+        later.trust = Trust::Family;
+        let error = daemon.run_turn(&later, &model).unwrap_err().to_string();
+        let saved = daemon.load_history("chat").unwrap();
+        assert_eq!(resume::turn_key(&saved[2]), Some("kept"));
+        assert!(saved[3].removed.is_none());
+        assert!(saved[5].removed.is_some());
+        assert!(error.contains("[stored history item 6]"), "{error}");
+        assert!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .get(&answer.checkpoint_id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn trimming_only_output_keeps_the_interrupted_approvals_result_on_disk() {
+        use ouro_mind::testing::ScriptedModel;
+
+        struct LongResult(DeployOnceTool);
+        impl ToolExecutor for LongResult {
+            fn descriptors(&self) -> Vec<ToolDescriptor> {
+                self.0.descriptors()
+            }
+            fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+                let _ = self.0.execute(call, ctx);
+                ToolOutcome::ok("deployment receipt ".repeat(2_000))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(LongResult(DeployOnceTool(runs.clone()))));
+        let answer = ask_to_ship(&daemon, "chat");
+        let crash = ScriptedModel::new(Box::new(|_, _| panic!("post-tool crash")));
+        assert!(matches!(
+            daemon.decide_approval(&answer, None, LaneName::Outward, &crash),
+            Err(DaemonError::TurnPanicked(_))
+        ));
+        let original = daemon.load_history("chat").unwrap();
+        let target = daemon.budget("synthetic-outward").target_tokens();
+        daemon.save_measured_prompt_tokens("chat", Some(target as u64));
+        let later = ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta("separate answer".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let mut req = TurnRequest::new("chat", "another question");
+        req.trust = Trust::Family;
+        let report = daemon.run_turn(&req, &later).unwrap();
+        assert_eq!(report.trimmed_messages, 0);
+        assert!(
+            serde_json::to_string(&later.requests()[0].messages)
+                .unwrap()
+                .contains(ouro_mind::context::OUTPUT_LEFT)
+        );
+        assert!(daemon.load_history("chat").unwrap().starts_with(&original));
+        let finish = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        daemon
+            .decide_approval(&answer, None, LaneName::Outward, &finish)
+            .unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn an_unanswered_call_can_still_be_approved_after_another_turn_trims_its_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(runs.clone())));
+        let answer = ask_to_ship(&daemon, "chat");
+        let first = daemon.load_history("chat").unwrap();
+        let mut interrupted = first.clone();
+        interrupted[0].pending_trim = Some(PendingTrim {
+            times: None,
+            trust: Trust::Family,
+        });
+        let generation = daemon
+            .load_history_with_generation("chat")
+            .unwrap()
+            .generation;
+        daemon
+            .save_history_cas("chat", &interrupted, generation)
+            .unwrap();
+        let mut later = TurnRequest::new("chat", "separate question");
+        later.inbound_key = Some("later".into());
+        daemon.save_measured_prompt_tokens("chat", Some(1_000_000_000));
+        assert!(
+            daemon
+                .run_turn(&later, &SyntheticModel)
+                .unwrap()
+                .trimmed_messages
+                > 0
+        );
+        let saved = daemon.load_history("chat").unwrap();
+        assert!(
+            saved.starts_with(&first),
+            "the retained turn must not replay an already reported trim"
+        );
+        let model = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        let report = daemon
+            .decide_approval(&answer, None, LaneName::Outward, &model)
+            .unwrap();
+        assert_eq!(report.text, "done");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert!(
+            daemon
+                .load_history("chat")
+                .unwrap()
+                .ends_with(&saved[first.len()..])
+        );
+    }
+
+    #[test]
+    fn a_later_turns_approval_is_not_the_crashed_turns_successor() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(runs.clone())));
+        let answer = ask_to_ship(&daemon, "chat");
+        let crash =
+            ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| panic!("post-tool crash")));
+        assert!(matches!(
+            daemon.decide_approval(&answer, None, LaneName::Outward, &crash),
+            Err(DaemonError::TurnPanicked(_))
+        ));
+        let mut req = TurnRequest::new("chat", r#"/tool deploy {"release":"v10"}"#);
+        req.trust = Trust::Family;
+        req.inbound_key = Some("second".into());
+        let later = daemon
+            .run_turn(&req, &SyntheticModel)
+            .unwrap()
+            .approval
+            .unwrap();
+        let store = daemon.arc_store().unwrap();
+        let second = later["checkpoint_id"].as_str().unwrap();
+        let untouched = store.get_with_generation(second).unwrap().unwrap();
+        let model = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        let report = daemon
+            .decide_approval(&answer, None, LaneName::Outward, &model)
+            .unwrap();
+        assert_eq!(report.text, "done");
+        assert_eq!(store.get_with_generation(second).unwrap(), Some(untouched));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn trimming_through_a_later_opening_cannot_attach_its_reply_to_an_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(Arc::default())));
+        let answer = ask_to_ship(&daemon, "chat");
+        let crash = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| panic!("after tool")));
+        assert!(matches!(
+            daemon.decide_approval(&answer, None, LaneName::Outward, &crash),
+            Err(DaemonError::TurnPanicked(_))
+        ));
+        let mut later = TurnRequest::new("chat", "later question");
+        later.inbound_key = Some("later".into());
+        daemon.run_turn(&later, &SyntheticModel).unwrap();
+        let messages = daemon.load_history("chat").unwrap();
+        let dropped = messages.len() - 1;
+        let held = resume::held_before(
+            daemon.bundle().root(),
+            &daemon.arc_store().unwrap(),
+            "chat",
+            &messages,
+            dropped,
+            0,
+        )
+        .unwrap();
+        assert_eq!(held, (0..dropped).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_intervening_trim_keeps_the_first_attempt_hidden_after_a_refused_retry() {
+        use ouro_mind::testing::ScriptedModel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(Arc::default())));
+        let mut first = TurnRequest::new("chat", "ship v9");
+        first.inbound_key = Some("original".into());
+        first.trust = Trust::Family;
+        let interrupted = ScriptedModel::new(Box::new(|_, step| {
+            if step == 0 {
+                return Ok(vec![
+                    ModelEvent::TextDelta("PRIVATE partial reply".into()),
+                    ModelEvent::Stop(StopReason::MaxTokens),
+                ]);
+            }
+            Err(ModelError::InvalidRequest("interrupted".into()))
+        }));
+        let error = daemon.run_turn(&first, &interrupted).unwrap_err();
+        assert!(error.to_string().contains("interrupted"));
+        let answer = ask_to_ship(&daemon, "chat");
+
+        // The new question puts the prompt just over budget, cutting the first opening.
+        let target = daemon.budget("synthetic-outward").target_tokens();
+        daemon.save_measured_prompt_tokens("chat", Some(target as u64));
+        let mut later = TurnRequest::new("chat", "unrelated question");
+        later.inbound_key = Some("later".into());
+        assert_eq!(
+            daemon
+                .run_turn(&later, &SyntheticModel)
+                .unwrap()
+                .trimmed_messages,
+            1
+        );
+        let refusing = ScriptedModel::failing(ModelError::Refused("safety".into()));
+        let report = daemon
+            .decide_approval(&answer, None, LaneName::Outward, &refusing)
+            .unwrap();
+        assert_eq!(report.status, "refused");
+        let saved = daemon.load_history("chat").unwrap();
+        let visible = saved
+            .iter()
+            .filter(|m| m.removed.is_none())
+            .map(Message::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(visible.contains("unrelated question"));
+        assert!(!visible.contains("PRIVATE partial reply"));
+    }
+
+    fn queue_delivery(root: &Path, id: &str, text: &str, sent_at_ms: u64) {
+        let queue = root.join("state/outbound-records/chat");
+        std::fs::create_dir_all(&queue).unwrap();
+        let record = json!({
+            "session": "chat", "delivery_id": id, "via": "send_message",
+            "text": text, "sent_at_ms": sent_at_ms, "tracks_note_id": true,
+            "guidance": format!("[you sent this to this chat via send_message from cli at 1970-01-01T00:16:40Z] {text}")
+        });
+        std::fs::write(queue.join(format!("{id}.json")), record.to_string()).unwrap();
+    }
+
+    #[test]
+    fn an_earlier_refusal_keeps_its_send_before_the_next_approvals_send() {
+        use ouro_mind::testing::ScriptedModel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(runs.clone())));
+        let first = ask_to_ship(&daemon, "chat");
+        queue_delivery(&root, "one", "first delivery", 1_000_000);
+        let crash = ScriptedModel::new(Box::new(|_, _| panic!("after guidance")));
+        assert!(matches!(
+            daemon.decide_approval(&first, None, LaneName::Outward, &crash),
+            Err(DaemonError::TurnPanicked(_))
+        ));
+        queue_delivery(&root, "two", "second delivery", 1_000_001);
+        let mut req = TurnRequest::new("chat", "ship v10");
+        req.trust = Trust::Family;
+        req.inbound_key = Some("second".into());
+        let ask = ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::tool_use(
+                    "second-call",
+                    "deploy",
+                    json!({"release":"v10"}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        }));
+        let card = daemon.run_turn(&req, &ask).unwrap().approval.unwrap();
+        let second = ApprovalAnswer {
+            checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+            digest: card["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let refusing = ScriptedModel::failing(ModelError::Refused("safety".into()));
+        let refused = daemon
+            .decide_approval(&first, None, LaneName::Outward, &refusing)
+            .unwrap();
+        assert_eq!(refused.status, "refused");
+        drop(daemon);
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(runs.clone())));
+        let reply = ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta("done".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        daemon
+            .decide_approval(&second, None, LaneName::Outward, &reply)
+            .unwrap();
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        for history in [
+            &reply.requests()[0].messages,
+            &daemon.load_history("chat").unwrap(),
+        ] {
+            let visible = history
+                .iter()
+                .filter(|m| m.removed.is_none())
+                .map(Message::text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(!visible.contains("ship v9"));
+            assert_eq!(visible.matches("first delivery").count(), 1);
+            assert_eq!(visible.matches("second delivery").count(), 1);
+            assert!(
+                visible.find("first delivery").unwrap() < visible.find("second delivery").unwrap()
+            );
+        }
+        assert!(!outbound_record::has_pending_records(&root, "chat").unwrap());
+    }
+
+    #[test]
+    fn an_intervening_trim_cannot_replay_an_older_send_after_a_newer_one() {
+        use ouro_mind::testing::ScriptedModel;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(Arc::default())));
+        let answer = ask_to_ship(&daemon, "chat");
+        let turn = |key: &str| {
+            let mut req = TurnRequest::new("chat", "what changed?");
+            req.inbound_key = Some(key.into());
+            req.trust = Trust::Family;
+            req
+        };
+        let next = ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta("independent reply".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        queue_delivery(&root, "one", "first delivery", 1_000_000);
+        daemon.run_turn(&turn("b"), &next).unwrap();
+        queue_delivery(&root, "two", "second delivery", 1_000_001);
+        daemon.run_turn(&turn("c"), &next).unwrap();
+        // Queue files can outlive their turns' saves while the approval blocks the drain.
+        queue_delivery(&root, "one", "first delivery", 1_000_000);
+        queue_delivery(&root, "two", "second delivery", 1_000_001);
+        // An unread delivery also keeps the batch pending on stores that can
+        // otherwise settle an entirely recorded batch without writing history.
+        queue_delivery(&root, "three", "fresh delivery", 1_000_002);
+        // Leave room for the two messages of C, but not B's reply.
+        let target = daemon.budget("synthetic-outward").target_tokens();
+        daemon.save_measured_prompt_tokens("chat", Some((target * 5 / 2) as u64));
+        let report = daemon.run_turn(&turn("d"), &next).unwrap();
+        assert_eq!(report.trimmed_messages, 4);
+        let shown = serde_json::to_string(&next.requests().last().unwrap().messages).unwrap();
+        assert!(shown.contains("second delivery"));
+        assert_eq!(shown.matches("fresh delivery").count(), 1);
+        assert!(
+            !shown.contains("first delivery"),
+            "replayed the earlier send"
+        );
+        let model = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        daemon
+            .decide_approval(&answer, None, LaneName::Outward, &model)
+            .unwrap();
+        let saved = serde_json::to_string(&daemon.load_history("chat").unwrap()).unwrap();
+        assert_eq!(saved.matches("first delivery").count(), 1);
+        assert_eq!(saved.matches("second delivery").count(), 1);
+        assert_eq!(saved.matches("fresh delivery").count(), 1);
+        assert!(saved.find("first delivery").unwrap() < saved.find("second delivery").unwrap());
+        assert!(saved.find("second delivery").unwrap() < saved.find("fresh delivery").unwrap());
+        assert!(!outbound_record::has_pending_records(&root, "chat").unwrap());
+    }
+
+    #[test]
+    fn a_trimmed_approval_still_owns_the_send_it_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let daemon = Daemon::open(&root)
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(Arc::default())));
+        let answer = ask_to_ship(&daemon, "chat");
+        let queue = root.join("state/outbound-records/chat");
+        std::fs::create_dir_all(&queue).unwrap();
+        let ping = json!({
+            "session": "chat", "delivery_id": "ping", "via": "send_message",
+            "text": "already read", "sent_at_ms": 1_000_000, "tracks_note_id": true,
+            "guidance": "[you sent this to this chat via send_message from cli at 1970-01-01T00:16:40Z] already read"
+        });
+        std::fs::write(queue.join("ping.json"), ping.to_string()).unwrap();
+        let crash =
+            ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| panic!("after guidance")));
+        assert!(matches!(
+            daemon.decide_approval(&answer, None, LaneName::Outward, &crash),
+            Err(DaemonError::TurnPanicked(_))
+        ));
+        let count = |messages: &[Message]| {
+            serde_json::to_string(messages)
+                .unwrap()
+                .matches("already read")
+                .count()
+        };
+        assert_eq!(count(&daemon.load_history("chat").unwrap()), 1);
+        // An unread record keeps the whole batch queued while the approval is open.
+        std::fs::write(queue.join("second.json"), json!({
+            "session": "chat", "delivery_id": "second", "via": "send_message",
+            "text": "new arrival", "sent_at_ms": 1_000_001, "tracks_note_id": true,
+            "guidance": "[you sent this to this chat via send_message from cli at 1970-01-01T00:16:40Z] new arrival"
+        }).to_string()).unwrap();
+        daemon.save_measured_prompt_tokens("chat", Some(1_000_000_000));
+        let mut later = TurnRequest::new("chat", "another question");
+        later.inbound_key = Some("later".into());
+        let next = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta("answer".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        assert!(daemon.run_turn(&later, &next).unwrap().trimmed_messages > 0);
+        assert!(
+            serde_json::to_string(&next.requests()[0].messages)
+                .unwrap()
+                .contains("new arrival")
+        );
+        assert_eq!(count(&daemon.load_history("chat").unwrap()), 1);
+    }
+
+    #[test]
+    fn resuming_a_newer_approval_after_overflow_preserves_the_older_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(runs.clone())));
+        let first = ask_to_ship(&daemon, "chat");
+        let original = daemon.load_history("chat").unwrap();
+        let mut later = TurnRequest::new("chat", r#"/tool deploy {"release":"v10"}"#);
+        later.trust = Trust::Family;
+        later.inbound_key = Some("second".into());
+        let card = daemon
+            .run_turn(&later, &SyntheticModel)
+            .unwrap()
+            .approval
+            .unwrap();
+        let second = ApprovalAnswer {
+            checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+            digest: card["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let overflow = ouro_mind::testing::ScriptedModel::new(Box::new(|_, n| {
+            if n == 0 {
+                return Err(ModelError::ContextOverflow("too long".into()));
+            }
+            Ok(vec![
+                ModelEvent::TextDelta("second answer".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let reply = daemon
+            .decide_approval(&second, None, LaneName::Outward, &overflow)
+            .unwrap();
+        assert_eq!(reply.overflow_retries, 1);
+        let saved = daemon.load_history("chat").unwrap();
+        assert!(saved.starts_with(&original));
+        assert_eq!(resume::turn_key(&saved[original.len()]), Some("second"));
+        let model = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        let reply = daemon
+            .decide_approval(&first, None, LaneName::Outward, &model)
+            .unwrap();
+        assert_eq!(reply.text, "done");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(
+            daemon
+                .load_history("chat")
+                .unwrap()
+                .ends_with(&saved[original.len()..])
+        );
+    }
+
+    #[test]
+    fn a_missing_successor_step_is_restored_in_the_predecessors_turn() {
+        use ouro_core::policy::{ApprovalCheckpoint, ExecutionOwner};
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let daemon = Daemon::open(make_test_bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(DeployOnceTool(runs.clone())));
+        let first = ask_to_ship(&daemon, "chat");
+        let crash = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| panic!("after tool")));
+        assert!(matches!(
+            daemon.decide_approval(&first, None, LaneName::Outward, &crash),
+            Err(DaemonError::TurnPanicked(_))
+        ));
+        let store = daemon.arc_store().unwrap();
+        let original = daemon.load_history("chat").unwrap();
+        let call = ToolCall {
+            id: "next-call".into(),
+            name: "deploy".into(),
+            input: json!({"release":"v10"}),
+        };
+        let mut successor = ApprovalCheckpoint::new(
+            &OsRng,
+            "durability",
+            "chat",
+            &call,
+            daemon.clock.now_ms(),
+            900_000,
+            0,
+            vec![],
+        );
+        successor.assistant_message = Some(
+            Message::assistant(vec![ContentBlock::tool_use(
+                &call.id,
+                &call.name,
+                call.input.clone(),
+            )])
+            .with_id("next-step"),
+        );
+        successor.assistant_message_id = Some("next-step".into());
+        successor.predecessor_id = Some(first.checkpoint_id.clone());
+        successor.predecessor_disposition = Some(ApprovalDisposition::Executed);
+        successor.asker_trust = Trust::Family;
+        successor.min_approver_trust = Trust::Family;
+        successor.pending_hold = Some(ExecutionOwner {
+            owner_pid: 0,
+            owner_host: String::new(),
+            claim_id: "old".into(),
+            lease_expires_at_ms: 0,
+            predecessor_id: successor.predecessor_id.clone(),
+        });
+        store.put(&successor).unwrap();
+        let mut later = TurnRequest::new("chat", "later question");
+        later.inbound_key = Some("later".into());
+        daemon.run_turn(&later, &SyntheticModel).unwrap();
+        let saved = daemon.load_history("chat").unwrap();
+        let answer = ApprovalAnswer {
+            checkpoint_id: successor.id,
+            digest: successor.digest,
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let model = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        let reply = daemon
+            .decide_approval(&answer, None, LaneName::Outward, &model)
+            .unwrap();
+        assert_eq!(reply.text, "done");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(
+            daemon
+                .load_history("chat")
+                .unwrap()
+                .ends_with(&saved[original.len()..])
+        );
+        assert_eq!(
+            store.approval_disposition(&first.checkpoint_id).unwrap(),
+            Some(ApprovalDisposition::Executed)
+        );
     }
 
     #[test]

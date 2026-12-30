@@ -1,0 +1,1 @@
+If a turn stops after an approved call, the chat's next turn can see what another session sent. Answering the approval later finishes the original turn without repeating the call or losing the newer conversation.

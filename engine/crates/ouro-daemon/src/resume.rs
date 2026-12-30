@@ -13,6 +13,9 @@ use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::turn::GO_ON;
 use ouro_core::{ContentBlock, Message, Role};
 use ouro_sense_host::relay;
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::path::Path;
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
 /// it ended.
@@ -252,6 +255,101 @@ fn patched(patch: &str) -> Vec<&str> {
 pub(crate) fn opened(history: &[Message]) -> usize {
     let opening = |m: &Message| turn_key(m).is_some();
     history.iter().rposition(opening).unwrap_or(history.len())
+}
+
+/// A successor can be on disk before its assistant step. The predecessor still
+/// under its hold identifies the earlier turn until both are committed together.
+pub(crate) fn approval_origin(
+    store: &ArcStore,
+    history: &[Message],
+    cp: &ApprovalCheckpoint,
+) -> ouro_arc::Result<Option<usize>> {
+    let locate = |step: &ApprovalCheckpoint| {
+        let id = step.assistant_message_id.as_deref()?;
+        history
+            .iter()
+            .rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id))
+    };
+    if let Some(at) = locate(cp) {
+        return Ok(Some(at));
+    }
+    let predecessor = cp
+        .predecessor_id
+        .as_deref()
+        .or_else(|| cp.pending_hold.as_ref()?.predecessor_id.as_deref());
+    let Some(id) = predecessor else {
+        return Ok(None);
+    };
+    Ok(store
+        .get_approval_with_generation(id)?
+        .filter(|p| p.checkpoint.session_id == cp.session_id)
+        .and_then(|p| locate(&p.checkpoint)))
+}
+
+/// Trimming a prompt must not discard a turn that can still resume. When the
+/// cut lands inside a later turn, keep its opening too: otherwise its reply
+/// would become the interrupted turn's reply.
+pub(crate) fn held_before(
+    root: &Path,
+    store: &ArcStore,
+    session: &str,
+    history: &[Message],
+    dropped: usize,
+    outputs_before: usize,
+) -> crate::Result<Vec<usize>> {
+    let mut held = Vec::new();
+    if dropped == 0 && outputs_before == 0 {
+        return Ok(held);
+    }
+    let approvals = store.list_session_approvals(session)?;
+    if approvals.is_empty() {
+        return Ok(held);
+    }
+    // A refusal covers every attempt of the key, even if only the retry has
+    // an approval and the trim cuts through an earlier partial reply.
+    let mut keys = HashSet::new();
+    let mut opening = None;
+    for message in history {
+        if let Some(key) = turn_key(message) {
+            opening = Some(key);
+        }
+        if message.role == Role::Assistant
+            && message.has_tool_use()
+            && message.id.is_some()
+            && approvals
+                .iter()
+                .any(|cp| cp.assistant_message_id == message.id)
+        {
+            keys.insert(opening);
+        }
+    }
+    let holds_receipt = crate::outbound_record::pending_receipts(root, session)?;
+    let mut start = 0;
+    while start < dropped.max(outputs_before).min(history.len()) {
+        let end = (start + 1..history.len())
+            .find(|&i| turn_key(&history[i]).is_some())
+            .unwrap_or(history.len());
+        if keys.contains(&turn_key(&history[start])) {
+            held.extend(start..dropped.max(outputs_before).min(end));
+        } else if start < dropped
+            && (holds_receipt(&history[start..end]) || (!held.is_empty() && end > dropped))
+        {
+            held.extend(start..dropped.min(end));
+        }
+        start = end;
+    }
+    Ok(held)
+}
+
+/// Rejoin the rest of the conversation before a fenced save or a delivery lookup.
+pub(crate) fn with_later_turns<'a>(
+    mut history: Cow<'a, [Message]>,
+    later: &[Message],
+) -> Cow<'a, [Message]> {
+    if !later.is_empty() {
+        history.to_mut().extend_from_slice(later);
+    }
+    history
 }
 
 /// What an earlier attempt of a turn left.

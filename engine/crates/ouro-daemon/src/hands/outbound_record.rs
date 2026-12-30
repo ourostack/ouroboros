@@ -483,7 +483,7 @@ fn holds_note(message: &Message, id: &str) -> bool {
 }
 
 /// How the id of a recorded send starts.
-const SEND_MARK: &str = "send:";
+pub(crate) const SEND_MARK: &str = "send:";
 
 fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
@@ -764,6 +764,83 @@ fn load_pending(
     Ok(pending)
 }
 
+fn queued_for_turn(
+    bundle_root: &Path,
+    session: &str,
+) -> crate::Result<impl DoubleEndedIterator<Item = PendingRecord>> {
+    let pending =
+        load_pending(bundle_root, session).map_err(|detail| crate::DaemonError::History {
+            path: pending_dir(bundle_root, session),
+            detail,
+        })?;
+    Ok(pending.into_iter().map(|(_, record)| record))
+}
+
+/// The drain cannot write while another approval is open. Show a refused
+/// turn's delivered sends before the next turn, not as new guidance in it.
+/// Only the turn's normal generation-checked save can persist this view.
+pub(crate) fn restore_held_sends(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+    history: &mut Vec<Message>,
+) -> crate::Result<Vec<usize>> {
+    let mut inserted = Vec::new();
+    let refused = |m: &Message| m.removed.as_deref() == Some(crate::resume::REFUSED);
+    if !history
+        .iter()
+        .any(|m| refused(m) && !m.read_notes.is_empty())
+        || arc.list_session_approvals(session)?.is_empty()
+    {
+        return Ok(inserted);
+    }
+    // Insert newest first: each insertion becomes the boundary for the one before it.
+    for record in queued_for_turn(bundle_root, session)?
+        .rev()
+        .filter(|r| !r.note)
+    {
+        let id = record.history_id();
+        if history.iter().any(|m| !refused(m) && holds_note(m, &id)) {
+            continue;
+        }
+        if let Some(owner) = history
+            .iter()
+            .position(|m| refused(m) && holds_note(m, &id))
+            && let Some(at) = (owner + 1..history.len()).find(|&i| {
+                history[i].proactive_outbound || crate::resume::turn_key(&history[i]).is_some()
+            })
+        {
+            history.insert(at, record.message());
+            inserted.push(at);
+        }
+    }
+    Ok(inserted)
+}
+
+/// A trim must leave a queued delivery's receipt with its own turn until the
+/// drain can settle it. Only pre-ID records can be identified by words alone.
+pub(crate) fn pending_receipts(
+    bundle_root: &Path,
+    session: &str,
+) -> crate::Result<impl Fn(&[Message]) -> bool> {
+    let mut ids = HashSet::new();
+    let mut legacy = Vec::new();
+    for record in queued_for_turn(bundle_root, session)? {
+        ids.insert(record.history_id());
+        if !record.tracks_note_id
+            && let Some(words) = record.guidance
+        {
+            legacy.push(words);
+        }
+    }
+    Ok(move |turn: &[Message]| {
+        turn.iter().any(|m| {
+            m.id.as_ref().is_some_and(|id| ids.contains(id))
+                || m.read_notes.iter().any(|id| ids.contains(id))
+        }) || legacy.iter().any(|words| holds_guidance(turn, words))
+    })
+}
+
 /// Gives a turn's first step the guidance waiting for `session` that its history doesn't hold, and
 /// later steps nothing. For a turn that goes on from an open call: the history takes no record
 /// while that call has no result. It is news, because steering would skip a call just approved.
@@ -787,8 +864,9 @@ pub(crate) fn waiting_guidance(
             }
             let id = record.history_id();
             // Left in the queue: the history keeps it once the turn is over.
-            if viewer.is_guest()
-                && note_trust(&id).is_some_and(|of| of.is_none_or(|trust| trust > viewer))
+            if (!record.tracks_note_id && cancel.defers_note(&id))
+                || (viewer.is_guest()
+                    && note_trust(&id).is_some_and(|of| of.is_none_or(|trust| trust > viewer)))
             {
                 continue;
             }

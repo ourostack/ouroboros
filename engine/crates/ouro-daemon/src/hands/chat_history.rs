@@ -70,12 +70,15 @@ impl ChatHistory {
         &self.shown
     }
 
-    /// Marks in `history`, the history about to be saved without the first `dropped` stored
-    /// items, each item this turn removed or put back. One trimmed away since needs nothing.
-    pub fn apply(&self, history: &mut [Message], dropped: usize) {
+    pub(crate) fn stored(&self) -> &[Message] {
+        &self.stored
+    }
+
+    /// An edit belongs to its own item, even if a trim kept only parts of the prefix.
+    pub fn apply(&self, history: &mut [Message], disk: &OnDisk) {
         for (&item, mark) in self.edits().iter() {
             // Where it is now: results whose output left can look the same everywhere else.
-            let Some(near) = item.checked_sub(dropped) else {
+            let Some(near) = disk.place(item) else {
                 continue;
             };
             if let Some(at) = locate(history, &self.stored[item], near) {
@@ -234,24 +237,36 @@ impl ChatHistory {
 
 /// Which of a turn's items the saved history holds. Items are counted from the start of what was
 /// stored before the turn, with the results a restart added in their place.
-#[derive(Clone, Copy)]
+#[derive(Default)]
 pub struct OnDisk {
-    /// How many of the first items a trim has taken out of it.
+    /// How many items a trim took out of the prompt.
     pub dropped: usize,
+    /// Original indices from that prefix retained in storage, in order.
+    pub held: Vec<usize>,
     /// Where the items it holds end.
     pub end: usize,
-    /// An item before `end` that no save holds yet.
-    pub unsaved: Option<usize>,
+    /// Insertions before the first successful save, in the order they were made.
+    pub unsaved: Vec<usize>,
 }
 
 impl OnDisk {
     /// Where the saved history holds `item`, if it does.
-    pub fn place(&self, item: usize) -> Option<usize> {
-        if item >= self.end || self.unsaved == Some(item) {
+    pub fn place(&self, mut item: usize) -> Option<usize> {
+        if item >= self.end {
             return None;
         }
-        let skipped = usize::from(self.unsaved.is_some_and(|unsaved| unsaved < item));
-        item.checked_sub(self.dropped + skipped)
+        // Undo the projections newest first. Two sends may have been inserted
+        // at the very same boundary, and neither has a number on disk yet.
+        for &at in self.unsaved.iter().rev() {
+            if item == at {
+                return None;
+            }
+            item -= usize::from(item > at);
+        }
+        if item < self.dropped {
+            return self.held.binary_search(&item).ok();
+        }
+        Some(item - self.dropped + self.held.len())
     }
 }
 
@@ -324,6 +339,14 @@ impl ToolExecutor for ChatHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn after_trim(dropped: usize) -> OnDisk {
+        OnDisk {
+            dropped,
+            end: usize::MAX,
+            ..OnDisk::default()
+        }
+    }
 
     fn tool(stored: Vec<Message>) -> ChatHistory {
         ChatHistory::new(stored, Arc::new(SecretRedactor::new()), Trust::Own, None)
@@ -405,7 +428,7 @@ mod tests {
             "This chat has no stored history."
         );
         let mut saved = stored();
-        t.apply(&mut saved, 0);
+        t.apply(&mut saved, &after_trim(0));
         assert_eq!(saved, stored());
     }
 
@@ -426,13 +449,13 @@ mod tests {
 
         // A trim since moved it: it is found as the same message.
         let mut saved = stored()[1..].to_vec();
-        t.apply(&mut saved, 1);
+        t.apply(&mut saved, &after_trim(1));
         assert_eq!(saved[1].removed.as_deref(), Some("refused"));
         assert_eq!(saved[1].text(), "the refused one");
 
         let said = t.run(&json!({"restore": 3})).unwrap();
         assert!(said.contains("3 user: the refused one"), "{said}");
-        t.apply(&mut saved, 1);
+        t.apply(&mut saved, &after_trim(1));
         assert_eq!(saved[1].removed, None);
         assert!(t.run(&json!({})).unwrap().contains("Around item 4:"));
     }
@@ -448,12 +471,12 @@ mod tests {
             assert_eq!(t.run(&filled).unwrap(), shown, "{filled}");
         }
         let mut saved = stored();
-        t.apply(&mut saved, 0);
+        t.apply(&mut saved, &after_trim(0));
         assert_eq!(saved, stored());
 
         let said = t.run(&json!({"around": 0, "remove": 1, "restore": 0}));
         assert!(said.unwrap().starts_with("Removed item 1."));
-        t.apply(&mut saved, 0);
+        t.apply(&mut saved, &after_trim(0));
         assert!(saved[0].removed.is_some());
         assert_eq!(saved[1..], stored()[1..]);
     }
@@ -476,7 +499,7 @@ mod tests {
             tool.run(&json!({"remove": item})).unwrap();
         }
         let mut saved = vec![step(OUTPUT_LEFT); 4];
-        tool.apply(&mut saved, 1);
+        tool.apply(&mut saved, &after_trim(1));
         let marked: Vec<_> = saved.iter().map(|m| m.removed.is_some()).collect();
         assert_eq!(marked, [false, true, false, false]);
     }
@@ -485,17 +508,30 @@ mod tests {
     fn an_item_no_save_holds_has_no_place_and_the_ones_after_it_move_up() {
         let places = |disk: OnDisk| [0, 1, 2, 3, 4].map(|item| disk.place(item));
         let loaded = OnDisk {
-            dropped: 0,
             end: 4,
-            unsaved: Some(2),
+            unsaved: vec![2],
+            ..OnDisk::default()
         };
         assert_eq!(places(loaded), [Some(0), Some(1), None, Some(2), None]);
+        let projected = OnDisk {
+            end: 5,
+            unsaved: vec![1, 1, 0],
+            ..OnDisk::default()
+        };
+        assert_eq!(places(projected), [None, Some(0), None, None, Some(1)]);
         let saved = OnDisk {
             dropped: 1,
             end: 5,
-            unsaved: None,
+            ..OnDisk::default()
         };
         assert_eq!(places(saved), [None, Some(0), Some(1), Some(2), Some(3)]);
+        let held = OnDisk {
+            dropped: 3,
+            held: vec![0, 2],
+            end: 5,
+            ..OnDisk::default()
+        };
+        assert_eq!(places(held), [Some(0), None, Some(1), Some(2), Some(3)]);
     }
 
     /// A provider can use a call's id again, so only output that has left matches any other.
