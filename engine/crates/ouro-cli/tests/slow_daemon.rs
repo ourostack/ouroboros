@@ -107,6 +107,9 @@ fn status_says_it_runs_and_does_not_wait_long() {
     assert_eq!(v["data"]["ready"], false, "{v}");
     assert_eq!(v["data"]["status"], "not_answering", "{v}");
     assert_eq!(v["data"]["can_answer"], Value::Null, "{v}");
+    assert_eq!(v["data"]["active_turns"], Value::Null, "{v}");
+    let unread = v["data"]["state"]["unread"].as_array().unwrap();
+    assert!(unread.contains(&json!("active_turns")), "{v}");
     let pid = format!(
         "(daemon running, pid {}, not answering)",
         std::process::id()

@@ -3457,7 +3457,7 @@ impl Daemon {
     /// stopped is null (`last_inbound_ms` is left out, as null says nobody wrote), and
     /// `state.unread` names it.
     pub fn status_with_host(&self, sense_host: Option<&Host>) -> Result<Value> {
-        let _budget = ouro_arc::ReadBudget::enter(ouro_arc::STATUS_READ_LIMIT, || false);
+        let _budget = ouro_arc::ReadBudget::enter(ouro_arc::DAEMON_STATUS_READ_LIMIT, || false);
         let mut unread = Unread::default();
         let attached = if sense_host.is_none() {
             self.sense_host()
@@ -3499,7 +3499,13 @@ impl Daemon {
             }
         }
         let waiting_for_home = match self.copies() {
-            Some(copies) => Some(unread.note("waiting_for_home", copies.waiting())?),
+            Some(copies) => {
+                // A habit whose due time the budget stopped is left out of the list, not an error.
+                let waiting = copies
+                    .waiting()
+                    .and_then(|waits| ouro_arc::ReadBudget::stopped().map_or(Ok(waits), Err));
+                Some(unread.note("waiting_for_home", waiting)?)
+            }
             None => None,
         };
         let recent_turn_failures =
@@ -4463,11 +4469,21 @@ impl Daemon {
         view: &str,
         sense_host: Option<&Host>,
     ) -> std::result::Result<Value, String> {
+        let status = self
+            .status_with_host(sense_host)
+            .map_err(|e| e.to_string())?;
+        self.composed_ui_view_of(view, sense_host, status)
+    }
+
+    fn composed_ui_view_of(
+        &self,
+        view: &str,
+        sense_host: Option<&Host>,
+        status: Value,
+    ) -> std::result::Result<Value, String> {
         let snap = ViewSnapshot {
             agent: self.bundle().agent.name.clone(),
-            status: self
-                .status_with_host(sense_host)
-                .map_err(|e| e.to_string())?,
+            status,
             conversations: self.list_conversations().map_err(|e| e.to_string())?,
             obligations: self.obligations_snapshot().map_err(|e| e.to_string())?,
             senses: self.senses_snapshot(sense_host),
@@ -4763,10 +4779,17 @@ impl Daemon {
                 }))
             }
             "status" | "get_status" => {
+                let _budget =
+                    ouro_arc::ReadBudget::enter(ouro_arc::DAEMON_STATUS_READ_LIMIT, || false);
                 let data = self.status_with_host(sense_host)?;
-                let view = self.composed_ui_view("status", sense_host).ok();
+                let whole = data["state"]["read_error"].is_null();
+                // The view has no words for a count that wasn't read, so there is none without them all.
+                let view = whole
+                    .then(|| self.composed_ui_view_of("status", sense_host, data.clone()))
+                    .and_then(std::result::Result::ok)
+                    .filter(|_| ouro_arc::ReadBudget::stopped().is_none());
                 Ok(json!({
-                    "ok": true,
+                    "ok": whole,
                     "action": action,
                     "status": data["status"],
                     "data": data,
@@ -4776,9 +4799,9 @@ impl Daemon {
                         "effect": "private",
                         "audience": {"only": true, "who": "only you"},
                         "target": {"kind": "agent", "id": agent},
-                        "state": "done",
-                        "summary": format!("Agent {agent} status retrieved."),
-                        "postcondition": {"checked": true, "holds": true, "how": "read live bundle and arc state"},
+                        "state": if whole { "done" } else { "uncertain" },
+                        "summary": if whole { json!(format!("Agent {agent} status retrieved.")) } else { data["message"].clone() },
+                        "postcondition": {"checked": true, "holds": whole, "how": "read live bundle and arc state"},
                         "receipt": null,
                         "next": [],
                     },

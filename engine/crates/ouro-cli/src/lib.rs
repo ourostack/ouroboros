@@ -2111,6 +2111,7 @@ pub(crate) fn live_client_for(root: &Path) -> Option<Reach> {
 /// (ourostack/ouroboros#3540), a guess: Slugger asked for an answer straight away, and a health
 /// check takes milliseconds.
 pub(crate) const SOON: Duration = Duration::from_secs(2);
+const _: () = assert!(ouro_arc::DAEMON_STATUS_READ_LIMIT.as_millis() < SOON.as_millis());
 
 /// How long a daemon that runs and doesn't answer is waited for. Lane work-stays-on-its-mac chose a
 /// minute on 2026-12-24 (ourostack/ouroboros#3529), a guess: a Mac with load averages above 100 took
@@ -2171,6 +2172,28 @@ pub(crate) fn count_or_unknown(value: &Value) -> String {
     value
         .as_u64()
         .map_or_else(|| "unknown".into(), |n| n.to_string())
+}
+
+/// Turns and sense connections are only in the daemon's memory, so what this process says about
+/// them is unknown while the daemon is silent.
+fn leave_live_state_unread(status: &mut serde_json::Map<String, Value>) {
+    status.insert("active_turns".into(), Value::Null);
+    let senses = status
+        .get_mut("senses")
+        .and_then(|senses| senses["senses"].as_array_mut());
+    for sense in senses.into_iter().flatten() {
+        if sense["enabled"] == json!(true) {
+            sense["connected"] = Value::Null;
+            sense["health"] = Value::Null;
+            sense["status"] = json!("unknown");
+        }
+    }
+    if let Some(state) = status.get_mut("state").and_then(Value::as_object_mut) {
+        let unread = state.entry("unread").or_insert_with(|| json!([]));
+        if let Some(unread) = unread.as_array_mut() {
+            unread.extend([json!("active_turns"), json!("senses")]);
+        }
+    }
 }
 
 /// What a status's work line adds about the pause.
@@ -5177,6 +5200,7 @@ fn execute_for_bundle(
                                     "daemon_silent".into(),
                                     json!({"pid": desc.pid, "why": why}),
                                 );
+                                leave_live_state_unread(obj);
                                 Some(desc)
                             }
                             Reached::Gone => None,
@@ -5281,7 +5305,7 @@ fn execute_for_bundle(
                         out.postcondition = Postcondition {
                             checked: true,
                             holds: Some(false),
-                            how: "some status reads did not finish; their errors name the missing results".into(),
+                            how: "some of the status could not be read; its errors name what is missing".into(),
                         };
                         out.next.push(next_step(
                             format!("{TOOL_NAME} status --json"),

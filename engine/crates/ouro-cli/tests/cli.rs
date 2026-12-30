@@ -590,6 +590,29 @@ fn status_that_ran_out_of_time_keeps_what_memory_knows_and_names_the_rest() {
 }
 
 #[test]
+fn a_running_agent_gives_a_partial_status_instead_of_reading_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let _writer = slow_status_store(&root);
+    let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+    let status = daemon.status().unwrap();
+    assert_eq!(status["status"], "partial", "{status}");
+    let answer = daemon
+        .execute_action(
+            "get_status",
+            &json!({}),
+            None,
+            &ouro_daemon::SyntheticModel,
+            ouro_mind::LaneName::Outward,
+        )
+        .unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["outcome"]["state"], "uncertain", "{answer}");
+    assert_eq!(answer["outcome"]["postcondition"]["holds"], false);
+    assert!(answer["structuredContent"].is_null(), "{answer}");
+}
+
+#[test]
 fn status_query_deadline_is_visible_in_text_and_json() {
     use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();
