@@ -1038,6 +1038,19 @@ fn a_tool_its_server_keeps_to_family_is_refused_below_it_and_never_sent() {
         dir.path(),
         vec![mock_entry("mock", dir.path(), "", NEEDS_FAMILY, false)],
     );
+    for (tool, needs) in [
+        ("set_trust", "Needs Family trust."),
+        ("misspelled", "Needs Family trust."),
+        (
+            "onboard",
+            "Needs Own or Family trust, and Family trust with `trustLevel`.",
+        ),
+        ("open", "Needs Own or Family trust."),
+        ("do_thing", "Needs Own or Family trust."),
+    ] {
+        let said = descriptor(&mcp, &format!("mcp__mock__{tool}")).description;
+        assert!(said.contains(needs), "{said}");
+    }
     let refused = |tool: &str, input: Value| {
         let out = call(&mcp, tool, input, true);
         assert!(out.is_error, "{}", out.content);

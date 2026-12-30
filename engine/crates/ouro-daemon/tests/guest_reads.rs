@@ -246,7 +246,7 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
     assert!(
         schedule
             .description
-            .contains("Needs Friend or Family trust")
+            .contains("Needs Friend, Own or Family trust")
     );
 
     for (name, input) in [
@@ -271,13 +271,15 @@ fn private_tools_describe_their_trust_and_refuse_a_friend_without_misnaming_them
         );
         assert!(!said.contains("guest"), "{name}: {said}");
     }
-    let (said, failed) = w.call(
-        SAM,
-        Trust::Friend,
-        "schedule_task",
-        json!({"title": "Reminder", "prompt": "Tell me.", "in_minutes": 60}),
-    );
-    assert!(!failed, "{said}");
+    for trust in [Trust::Friend, Trust::Own, Trust::Family] {
+        let (said, failed) = w.call(
+            SAM,
+            trust,
+            "schedule_task",
+            json!({"title": "Reminder", "prompt": "Tell me.", "in_minutes": 60}),
+        );
+        assert!(!failed, "{trust:?}: {said}");
+    }
 }
 
 #[test]
