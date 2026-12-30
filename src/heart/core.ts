@@ -1980,7 +1980,8 @@ async function runCountedTurn(
     recordReadiness("failed", chainIndex === 0 ? error : undefined);
     if (fallbackChain.length === 0 || !fallsBackOn(classification)) return false;
     coolDownProviderEntry(fallbackRoot(), fallbackChain[chainIndex], classification, error);
-    if (!waitsOnAPerson(classification)) providerMayRecoverSoon = true;
+    // Read again: another chat may have benched an entry for an outage since this turn began.
+    if (!waitsOnAPerson(classification) || chainMayRecoverSoon(fallbackRoot(), fallbackChain)) providerMayRecoverSoon = true;
     const from = chainIndex;
     if (!await switchToChainEntry(from, nextReadyChainIndex(fallbackRoot(), fallbackChain, from), { classification, error })) return false;
     providerRuntime.resetTurnState(messages);
