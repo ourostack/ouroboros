@@ -28,4 +28,4 @@ jobs:
           ln -s "$GITHUB_WORKSPACE/dist" "$GITHUB_WORKSPACE/node_modules" subject/
           node .github/moments/await-correction.cjs --label now
       - if: ${{ !cancelled() }}
-        run: npx vitest run src/__tests__/senses/ordinary-agent-external-event-integration.test.ts src/__tests__/senses/private-runtime.test.ts src/__tests__/repertoire/tools-awaiting*.test.ts src/__tests__/repertoire/tool-cards-awaiting-attachments.test.ts --coverage --coverage.include=src/repertoire/tools-awaiting.ts
+        run: npx vitest run src/__tests__/senses/ordinary-agent-external-event-integration.test.ts src/__tests__/senses/private-runtime.test.ts src/__tests__/repertoire/tools-awaiting*.test.ts src/__tests__/repertoire/tool-cards-awaiting-attachments.test.ts src/__tests__/repertoire/guest-tools.test.ts src/__tests__/repertoire/mcp-write-guard.test.ts --coverage --coverage.include=src/repertoire/tools-awaiting.ts
