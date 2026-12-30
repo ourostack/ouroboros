@@ -173,6 +173,11 @@ impl Daemon {
     }
 }
 
+/// Whether the scheduler runs failed turn `key` again itself.
+fn runs_again(key: &str) -> bool {
+    is_occurrence(key) || crate::heart::asks::goes_on(key)
+}
+
 impl Daemon {
     /// The unfinished turns that `keep` accepts, oldest first. Changes none of them.
     fn unfinished(arc: &ArcStore, keep: impl Fn(&ReplayTurn) -> bool) -> Result<Vec<ReplayTurn>> {
@@ -191,7 +196,7 @@ impl Daemon {
         let elsewhere = arc.elsewhere();
         Self::unfinished(arc, |turn| {
             turn.payload["sense_id"].is_null()
-                && !is_occurrence(&turn.inbound_key)
+                && !runs_again(&turn.inbound_key)
                 && !elsewhere(turn.machine_id.as_deref())
                 && turn
                     .last_error
@@ -218,7 +223,7 @@ impl Daemon {
                 && turn.payload["session"] == req.session.as_str()
                 && turn.payload["sense_id"].is_null()
                 && turn.inbound_key != key
-                && !is_occurrence(&turn.inbound_key)
+                && !runs_again(&turn.inbound_key)
                 && turn.last_error.as_ref().is_some_and(|why| {
                     let same = turn.payload["message"] == req.message.as_str();
                     (same || in_an_outage(why)) && !known(&turn.payload, why)

@@ -4022,6 +4022,25 @@ fn a_list_the_model_refused_is_not_put_to_it_again_with_what_failed_since() {
     assert!(!answered[asked].contains("TOUCHY"), "{answered:?}");
 }
 
+/// The scheduler goes on with that job itself, so the agent mustn't do it as well.
+#[test]
+fn a_job_that_goes_on_after_its_question_is_not_told_as_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = OutageWorld::new(&bundle(dir.path()));
+    let server = world.server();
+    let job = "asks_owed:cp-1:0";
+    cut_off(&world.store, "scheduled:bins", job, 1, false);
+    world.store.fail_turn(job, "no route", 3).unwrap();
+    assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
+    world.model.up.store(true, Ordering::SeqCst);
+    world.wait_and_tick();
+    let lists = world.lists();
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    assert!(lists[0].contains("`permit`: "), "{lists:?}");
+    assert!(!lists[0].contains("asks_owed"), "{lists:?}");
+    assert_eq!(world.status(job), TurnStatus::Pending);
+}
+
 #[test]
 fn more_failed_messages_than_one_list_takes_are_told_over_several_wakes() {
     let dir = tempfile::tempdir().unwrap();
