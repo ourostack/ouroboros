@@ -690,18 +690,25 @@ fn stale_news(kind: ouro_arc::MomentKind, old: bool, on_record: impl FnOnce() ->
 /// What a turn is told of an iMessage nobody can say arrived.
 const UNCONFIRMED: &str = "delivery unconfirmed";
 
+/// Whether `block`, the evidence of an earlier turn, is kept from a guest reading at `viewer`'s
+/// trust.
+fn kept_from(viewer: Trust, block: &str) -> bool {
+    viewer.is_guest() && recent_exchange::trust_of(block).is_none_or(|trust| trust > viewer)
+}
+
 /// Whether a turn in `history` was told of the iMessage tried `at`. Requests leave out what is
-/// before `out`, so a doubt told only there counts for a guest alone: for anyone else the verdict
-/// is still to be told.
-fn imessage_on_record(history: &[Message], out: usize, guest: bool, at: &str) -> bool {
+/// before `out`, so a doubt `viewer` read only there doesn't count: its verdict is still to be
+/// told.
+fn imessage_on_record(history: &[Message], out: usize, viewer: Trust, at: &str) -> bool {
     let when = format!(" at {at}: ");
     let doubt = format!("{when}{UNCONFIRMED}");
     history.iter().enumerate().any(|(i, message)| {
         turn_context_of(message).is_some_and(|text| {
+            let any = i >= out || kept_from(viewer, text);
             text.lines().any(|line| {
                 line.starts_with("[Outgoing iMessage")
                     && line.contains(&when)
-                    && (guest || i >= out || !line.contains(&doubt))
+                    && (any || !line.contains(&doubt))
             })
         })
     })
@@ -873,12 +880,11 @@ impl BundleVersion {
 /// `viewer`'s trust. A guest gets no higher trust's, a clean turn gets no history and nobody gets a
 /// removed message, so what only those said has to be said again.
 fn evidence_sent<'h>(req: &TurnRequest, viewer: Trust, history: &'h [Message]) -> Vec<&'h str> {
-    let sent = |block: &str| recent_exchange::trust_of(block).is_some_and(|trust| trust <= viewer);
     history
         .iter()
         .filter(|m| !req.clean_context && m.removed.is_none())
         .filter_map(turn_context_of)
-        .filter(|block| !viewer.is_guest() || sent(block))
+        .filter(|block| !kept_from(viewer, block))
         .collect()
 }
 
@@ -7368,7 +7374,7 @@ impl Daemon {
                         push_line(&mut evidence, &header);
                     }
                 } else if !seen(&header) {
-                    let on_record = || imessage_on_record(&history, out, req.trust.is_guest(), &at);
+                    let on_record = || imessage_on_record(&history, out, history_trust, &at);
                     let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
                     if !stale_news(send.kind, old, on_record) {
                         push_line(&mut evidence, &format!("{header} {words}"));
@@ -10489,27 +10495,37 @@ mod imessage_verdict_tests {
     #[test]
     fn a_doubt_requests_leave_out_does_not_keep_back_the_verdict() {
         let at = "2026-12-27T10:00:00Z";
-        let told = |status: &str| {
-            let line = format!("[Outgoing iMessage from cli:trip at {at}: {status}] Hi");
-            attach_turn_context(&Message::user_text("Hello"), &line)
+        let told = |trust: Trust, status: &str| {
+            let trust = format_trust(trust);
+            let line = format!("[Outgoing iMessage at {at}: {status}] Hi");
+            attach_turn_context(
+                &Message::user_text("Hello"),
+                &format!("trust: {trust}\n{line}"),
+            )
         };
-        let doubt = [told(UNCONFIRMED), Message::user_text("Later")];
-        let verdict = [told("now confirmed (message 2)")];
-        for (history, out, guest, on_record) in [
-            (&doubt[..], 0, false, true),
-            (&doubt[..], 1, false, false),
-            (&doubt[..], 1, true, true),
-            (&verdict[..], 1, false, true),
+        let family = [
+            told(Trust::Family, UNCONFIRMED),
+            Message::user_text("Later"),
+        ];
+        let friend = [
+            told(Trust::Friend, UNCONFIRMED),
+            Message::user_text("Later"),
+        ];
+        let verdict = [told(Trust::Family, "now confirmed (message 2)")];
+        for (history, out, viewer, on_record) in [
+            (&family[..], 0, Trust::Family, true),
+            (&family[..], 1, Trust::Family, false),
+            // A friend was never sent what the family turn was told.
+            (&family[..], 1, Trust::Friend, true),
+            (&friend[..], 0, Trust::Friend, true),
+            (&friend[..], 1, Trust::Friend, false),
+            (&verdict[..], 1, Trust::Family, true),
         ] {
-            let found = imessage_on_record(history, out, guest, at);
-            assert_eq!(found, on_record, "out {out}, guest {guest}");
+            let found = imessage_on_record(history, out, viewer, at);
+            assert_eq!(found, on_record, "out {out}, viewer {viewer:?}");
         }
-        assert!(!imessage_on_record(
-            &doubt,
-            0,
-            false,
-            "2026-12-27T11:00:00Z"
-        ));
+        let later = "2026-12-27T11:00:00Z";
+        assert!(!imessage_on_record(&family, 0, Trust::Family, later));
     }
 
     #[test]
