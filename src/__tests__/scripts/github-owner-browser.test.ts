@@ -717,6 +717,7 @@ describe("github owner browser, copilot-token", () => {
       } else document.body.innerHTML = "<p>Home</p>"
     }
     const send = async (method: string, params: Record<string, any> = {}) => {
+      if (method === "Target.createBrowserContext") return { browserContextId: "disposable" }
       if (method === "Target.createTarget") return { targetId: "target" }
       if (method === "Target.attachToTarget") return { sessionId: "session" }
       if (method === "WebAuthn.addVirtualAuthenticator") return { authenticatorId: "key" }
