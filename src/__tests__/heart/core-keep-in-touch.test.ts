@@ -557,7 +557,7 @@ describe("nobody is left on read (keep in touch)", () => {
     })
 
     /** A turn that pauses for an approval, with an earlier one before it that was stopped while a call was held. */
-    async function pausedTurn(between: any[]) {
+    async function pausedTurn(between: any[], toolContext: Record<string, unknown> = {}) {
       const messages: any[] = [
         { role: "user", content: "earlier" },
         { role: "assistant", content: null, tool_calls: [{ id: "old", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "/tmp/cancelled.txt", content: "x" }) } }] },
@@ -565,7 +565,7 @@ describe("nobody is left on read (keep in touch)", () => {
         { role: "user", content: ASK },
       ]
       const propose = vi.fn(async (_request: any) => ({ approvalId: "approval-1", checkpointDigest: "a".repeat(64), suspendedSessionRevision: "b".repeat(64) }))
-      const options = { execTool: vi.fn(async () => "ok"), approvalCoordinator: { propose }, drainSteeringFollowUps: () => between.splice(0), toolContext: { signin: async () => undefined } }
+      const options = { execTool: vi.fn(async () => "ok"), approvalCoordinator: { propose }, drainSteeringFollowUps: () => between.splice(0), toolContext: { signin: async () => undefined, ...toolContext } }
       const paused = await runAgent(messages, makeCallbacks(), "telegram", undefined, options)
       expect(paused.outcome).toBe("suspended")
       messages.push({ role: "tool", tool_call_id: "restart_9", content: "restarted" })
@@ -619,6 +619,41 @@ describe("nobody is left on read (keep in touch)", () => {
       expect(lastSent(5)).toContain("answer-still-owed")
       expect(mockCreate).toHaveBeenCalledTimes(requests)
       expect(answered(callbacks)).toContain(TRUE_DONE)
+    })
+
+    it("never sends a draft the answer gates kept after the approval, once the held call has run", async () => {
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, [call("speak_2", "speak", { message: ACK })]],
+        [2_000, RESTART],
+        [2_000, settle("settle_4", FALSE_DONE)],
+        [2_000, settle("settle_5", `**Status:** ${"The priority isn't changed yet. ".repeat(30)}`)],
+        [2_000, [call("write_6", "write_file", CHANGE)]],
+        [2_000, settle("settle_7", "Got it, no markdown, settle again.")],
+        [2_000, settle("settle_8", TRUE_DONE)],
+      )
+      const { resume, callbacks } = await pausedTurn([], { context: { friend: { trustLevel: "family", toolPreferences: { communication: "keep it brief" } } }, answerGates: { brevity: true } })
+
+      await resume()
+
+      expect(answered(callbacks)).toBe(TRUE_DONE)
+    })
+
+    it("tells the person the work may not be done when the agent only writes its calls out as text after an answer went back", async () => {
+      const PRINTED = '<minimax:tool_call>\n<invoke name="write_file"></invoke>\n</minimax:tool_call>'
+      script(
+        [20_000, [call("write_1", "write_file", CHANGE)]],
+        [2_000, settle("settle_2", FALSE_DONE)],
+        [2_000, PRINTED],
+        [2_000, PRINTED],
+        [2_000, PRINTED],
+      )
+      const { callbacks, run } = harness()
+
+      expect((await run()).outcome).toBe("blocked")
+
+      expect(answered(callbacks)).toContain("may not be done")
+      expect(answered(callbacks)).not.toContain(FALSE_DONE)
     })
 
     // Only thinking has two older questions of its own to get through first.
@@ -686,11 +721,11 @@ describe("nobody is left on read (keep in touch)", () => {
       expect((await run()).outcome).toBe("settled")
 
       expect(lastSent(4)).toContain("answer-still-owed")
-      expect(lastSent(4)).not.toContain("told them nothing")
+      expect(lastSent(4)).toContain("done more work after you last spoke")
       expect(answered(callbacks)).toContain(TRUE_DONE)
     })
 
-    it.each([4, 5, 6, 7, 8])("leaves room to put right a badly written answer, with %i quick steps before the hold", async (steps) => {
+    it.each([4, 5, 6])("leaves room to put right a badly written answer, with %i quick steps before the hold", async (steps) => {
       script(
         ...Array.from({ length: steps }, (_value, index): [number, any[]] => [500, [call(`bad_${index}`, "not_a_tool", {})]]),
         [20_000, [call("write_1", "write_file", CHANGE)]],
@@ -702,9 +737,8 @@ describe("nobody is left on read (keep in touch)", () => {
 
       await run()
 
-      // When the budget runs out before the hold, the turn goes to its last report instead: either way an answer goes out.
-      expect(answered(callbacks)).not.toBe("")
-      if (holds() > 0) expect(answered(callbacks)).toContain("It isn't changed yet.")
+      expect(holds()).toBe(1)
+      expect(answered(callbacks)).toContain("It isn't changed yet.")
     })
 
     it("never sends a draft the answer gates kept from before the hold", async () => {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { APPROVAL_TERMINAL_TEXT } from "../../heart/session-events"
 import { heldCallsNotRun, heldCallsReminder, neverRan } from "../../heart/held-calls"
 
 const HELD = neverRan("held: they've had nothing from you for 20s (code: speak-first)")
@@ -30,6 +31,12 @@ describe("held calls that never ran", () => {
     const held = batch(["set_priority", '{"tv":1}', HELD])
     expect(names([...held, ...batch(["set_priority", '{"tv":1}', neverRan("another call was refused")])])).toHaveLength(1)
     expect(names([...held, ...held])).toHaveLength(1)
+  })
+
+  it("drops a call the person said no to, and never shows it as something that ran", () => {
+    const held = batch(["restart", '{"name":"a"}', HELD], ["restart", '{"name":"b"}', HELD])
+    const owed = heldCallsNotRun([...held, ...batch(["restart", '{"name":"a"}', APPROVAL_TERMINAL_TEXT.denied!])])
+    expect(owed.map(({ shown, ranSince }) => [shown, ranSince])).toEqual([['restart {"name":"b"}', []]])
   })
 
   it("ignores turn tools, answers without a call, other message shapes and arguments it can't read", () => {

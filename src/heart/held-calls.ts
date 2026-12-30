@@ -12,6 +12,7 @@ export function neverRan(text: string): string {
 
 /** Results the runtime writes when it stops a call before the tool runs. Saved history holds the unmarked forms too. */
 export const NEVER_RAN_RESULT = /^(?:not run:|invalid tool arguments:|rejected: this tool was not advertised for this channel;|blocked: [\s\S]*\. No tool side effects from this assistant message were executed\.)/
+const DENIED_RESULT = "approval-denied:"
 
 /** How the answer to a call held until the agent spoke starts, as `neverRan` marks FLOW_TOOL_REFUSALS.speakFirstAck and speakFirstUpdate. */
 const HELD_UNTIL_SPOKEN = `${NEVER_RAN} held:`
@@ -74,6 +75,8 @@ export function heldCallsNotRun(messages: readonly OpenAI.ChatCompletionMessageP
     }
     if (NEVER_RAN_RESULT.test(message.content)) continue
     owed = owed.filter((entry) => entry.key !== key)
+    // The person said no to this one. The agent has read that, so it owes nothing more, but it isn't something that ran.
+    if (message.content.startsWith(DENIED_RESULT)) continue
     for (const entry of owed) if (entry.name === call.name) entry.ranSince.push(shown)
   }
   return owed
