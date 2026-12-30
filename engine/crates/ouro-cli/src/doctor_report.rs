@@ -7,8 +7,6 @@
 //! one per piece of stuck work, one for the bundle and one for the build each binary runs. Each red line says what is broken and
 //! who fixes it.
 
-pub(crate) mod moved;
-
 use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
@@ -2296,6 +2294,8 @@ fn stderr_tail(kept: &std::path::Path, file: &std::path::Path) -> Option<String>
     }
     Some(format!("…{}", &tail[cut..]))
 }
+
+pub(crate) mod moved;
 
 pub(crate) fn is_desk_server(name: &str) -> bool {
     name == "desk" || name.starts_with("desk-")
