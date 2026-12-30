@@ -52,12 +52,18 @@ pub trait Copies: Send + Sync {
     /// Whether every other copy that is up has said since `since_ms` what it is on, and none is
     /// on the work `key`.
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
-    /// Whether other copies have answered all the messages `keys`. Their notes are read first, for
+    /// Whether other copies have answered all the messages `keys` of `sense`. Their notes are read first, for
     /// a few seconds at most, when this copy has been out of touch with them. They are too when
     /// another copy may have one of the messages (it was `cut_off` here, a note tells of it, or a
-    /// copy fell silent within the hour and may have taken it in unsaid),
+    /// copy with `sense` fell silent within the hour and may have taken it in unsaid),
     /// unless this is only about showing `more` of a message the person can already see.
-    fn answered(self: Arc<Self>, _keys: &[String], _cut_off: bool, _more: bool) -> bool {
+    fn answered(
+        self: Arc<Self>,
+        _keys: &[String],
+        _sense: &str,
+        _cut_off: bool,
+        _more: bool,
+    ) -> bool {
         false
     }
     /// Whether another copy that is up, with `sense` connected, is on any of the messages `keys`,
@@ -191,19 +197,25 @@ impl Host {
         };
         let answered = Self::comes_to_one_copy(job)
             && job.is_cut_off()
-            && Arc::clone(copies).answered(std::slice::from_ref(&job.key), true, false);
+            && Arc::clone(copies).answered(
+                std::slice::from_ref(&job.key),
+                &job.sense_id,
+                true,
+                false,
+            )
+            // Unsaved, it runs, and is asked about again before it shows anything.
+            && self.settle_elsewhere(std::slice::from_ref(&job.key));
         if answered {
-            self.leave_earlier_owed(&job.key);
             let _ = self.inner.store.complete_turn(&job.key);
             self.say_answered(&job.key);
         }
         answered
     }
 
-    /// Records that the turn `key`, which another copy answered, says nothing of earlier messages
-    /// owed in its chat: only this copy may have those, so they stay owed. Whether it could.
-    pub(super) fn leave_earlier_owed(&self, key: &str) -> bool {
-        self.inner.store.mark_unanswered(key, self.now()).is_ok()
+    /// Records that another copy answered the messages `keys`, whatever became of them here.
+    /// Earlier ones stay owed: only this copy may have those. Whether it could.
+    pub(super) fn settle_elsewhere(&self, keys: &[String]) -> bool {
+        self.inner.store.settle_elsewhere(keys, self.now()).is_ok()
     }
 
     /// Whether another copy answered all that the turn of `job` answers, asked before each thing
@@ -222,7 +234,7 @@ impl Host {
             return true;
         }
         let keys = self.keys_of(job);
-        if !Arc::clone(copies).answered(&keys, job.is_cut_off(), more) {
+        if !Arc::clone(copies).answered(&keys, &job.sense_id, job.is_cut_off(), more) {
             return false;
         }
         {
@@ -247,13 +259,16 @@ impl Host {
     pub(super) fn answered_beside(&self, jobs: &[Job]) -> bool {
         let keys: Vec<String> = jobs.iter().map(|job| job.key.clone()).collect();
         self.inner.copies.get().is_some_and(|copies| {
+            let cut_off = jobs.iter().any(Job::is_cut_off);
             jobs.iter().all(Self::comes_to_one_copy)
-                && Arc::clone(copies).answered(&keys, jobs.iter().any(Job::is_cut_off), false)
+                && jobs.first().is_some_and(|job| {
+                    Arc::clone(copies).answered(&keys, &job.sense_id, cut_off, false)
+                })
         })
     }
 
     /// The messages that the running turn of `job` answers.
-    fn keys_of(&self, job: &Job) -> Vec<String> {
+    pub(super) fn keys_of(&self, job: &Job) -> Vec<String> {
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         lock(&self.inner.convs)
             .get_mut(&ck)

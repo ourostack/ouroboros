@@ -14,6 +14,7 @@
 //! This is the one definition the sense host's replay, its recovery brief and the owner's turn
 //! context all read.
 
+use crate::backoff::set_flag;
 use crate::error::Result;
 use crate::journals::RecentTurn;
 use crate::store::ArcStore;
@@ -45,13 +46,24 @@ fn outage_flag(inbound_key: &str) -> String {
 /// SQL that says whether the inbound turn whose key is `key` was answered though it may have
 /// failed: its recovery turn settled it, or an answer of its own has a receipt.
 pub fn answered_sql(key: &str) -> String {
+    let (settled, sent) = (flagged_sql("owed-settled:", key), sent_sql(key));
+    format!("({settled} OR {sent})")
+}
+
+/// SQL that says whether the flag named `prefix` and `key` is set.
+fn flagged_sql(prefix: &str, key: &str) -> String {
     format!(
-        "(EXISTS (SELECT 1 FROM control_flags f \
-           WHERE f.name = 'owed-settled:' || {key} AND f.value = 1) \
-         OR EXISTS (SELECT 1 FROM side_effect_journal j \
+        "EXISTS (SELECT 1 FROM control_flags f WHERE f.name = '{prefix}' || {key} AND f.value = 1)"
+    )
+}
+
+/// SQL that says whether an answer of the turn `key`'s own has a receipt.
+fn sent_sql(key: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM side_effect_journal j \
            WHERE j.idempotency_key > 'out:' || {key} || ':' \
            AND j.idempotency_key < 'out:' || {key} || ';' \
-           AND j.receipt IS NOT NULL))"
+           AND j.receipt IS NOT NULL)"
     )
 }
 
@@ -59,7 +71,9 @@ pub fn answered_sql(key: &str) -> String {
 /// back, was answered by a later turn of its chat, whose answer `went_out` doesn't say stayed here.
 /// It is the rule of [`OWED_SQL`], but a turn that started before `t` answered nothing of it.
 pub(crate) fn answered_later_sql(went_out: &str) -> String {
-    let answered = answered_sql("l.idempotency_key");
+    let settled = flagged_sql("owed-settled:", "l.idempotency_key");
+    let sent = sent_sql("l.idempotency_key");
+    let unanswered = flagged_sql("unanswered:", "l.idempotency_key");
     format!(
         "(i.idempotency_key LIKE '{HANDED_BACK_PREFIX}%' AND t.status NOT IN ('pending', 'running')
           AND EXISTS (SELECT 1 FROM inbound_journal l
@@ -71,10 +85,9 @@ pub(crate) fn answered_later_sql(went_out: &str) -> String {
             AND json_type(l.payload, '$.params.transport_meta.relay') IS NULL
             AND NOT EXISTS (SELECT 1 FROM control_flags f
                             WHERE f.name = 'turn-refused:' || l.idempotency_key AND f.value = 1)
-            AND ({answered}
+            AND ({sent} OR ({settled} AND NOT {unanswered})
               OR (lt.status = 'completed' AND lt.last_error IS NULL AND lt.attempts > 0
-                AND NOT EXISTS (SELECT 1 FROM control_flags f
-                                WHERE f.name = 'unanswered:' || l.idempotency_key AND f.value = 1)
+                AND NOT {unanswered}
                 AND (l.idempotency_key LIKE '{OWED_REPLAY_PREFIX}%'
                   OR EXISTS (SELECT 1 FROM json_each(l.payload, '$.params.content_blocks') b
                              WHERE json_extract(b.value, '$.kind') = 'text')
@@ -258,7 +271,8 @@ owed AS MATERIALIZED (
 answered AS MATERIALIZED (
   SELECT o.tr, o.conv, (
     SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest
-    AND (c.settled OR (NOT c.lost AND (c.replied
+    AND ((c.settled AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1))
+       OR (NOT c.lost AND (c.replied
        OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
            AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
            AND (c.words OR substr(c.k, 1, 5) = 'owed:')))))
@@ -463,6 +477,19 @@ impl ArcStore {
     /// Marks the failed turn `inbound_key` as settled by its recovery turn's answer.
     pub fn settle_owed(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&settled_flag(inbound_key), true, now_ms)
+    }
+
+    /// Records that another machine answered the messages `inbound_keys`: they are owed no more,
+    /// even if their turn here failed or its answer may not have arrived. It says nothing of
+    /// earlier messages, which only this machine may have.
+    pub fn settle_elsewhere(&self, inbound_keys: &[String], now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            for key in inbound_keys {
+                set_flag(tx, &format!("unanswered:{key}"), true, now_ms)?;
+                set_flag(tx, &settled_flag(key), true, now_ms)?;
+            }
+            Ok(())
+        })
     }
 
     /// Records whether an outage is what stops the turn `replay_key`, before its try is given up:
@@ -728,7 +755,8 @@ chat AS (
 ),
 answered AS (
   SELECT tr, conv, max(seq) AS s FROM chat
-  WHERE settled OR (NOT lost AND (replied
+  WHERE (settled AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1))
+     OR (NOT lost AND (replied
      OR (status = 'completed' AND last_error IS NULL AND attempts > 0
          AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
          AND (words OR substr(k, 1, 5) = 'owed:'))))
@@ -968,5 +996,35 @@ ORDER BY c.seq";
         assert_eq!(indexed(&store), 0);
         drop(store);
         assert_eq!(indexed(&ArcStore::open(&path).unwrap()), 1);
+    }
+
+    #[test]
+    fn what_another_machine_answered_is_not_owed_and_settles_nothing_earlier() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open(&dir.path().join("ouro.db")).unwrap();
+        heard(&store, "zero", "c", 1, Some("down"));
+        heard(&store, "one", "c", 2, Some("down"));
+        heard(&store, "two", "c", 3, None);
+        store
+            .lock_conn()
+            .execute(
+                "INSERT INTO side_effect_journal (idempotency_key, action, digest, \
+                 supports_idempotency, can_reconcile, status, attempts, attempted_at_ms, \
+                 generation) VALUES ('out:two:0', 'send', '', 1, 1, 'unknown', 1, 0, 1)",
+                [],
+            )
+            .unwrap();
+        let owed = || -> Vec<String> {
+            let chats = store.owed_inbound(0).unwrap();
+            let messages = chats.into_iter().flat_map(|chat| chat.messages);
+            messages.map(|m| m.inbound_key).collect()
+        };
+        assert_eq!(owed(), ["zero", "one", "two"]);
+        store
+            .settle_elsewhere(&["one".into(), "two".into()], 4)
+            .unwrap();
+        assert_eq!(owed(), ["zero"]);
+        store.settle_owed("zero", 5).unwrap();
+        assert!(owed().is_empty());
     }
 }

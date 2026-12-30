@@ -4786,6 +4786,79 @@ fn an_answer_is_checked_again_when_the_first_look_failed() {
 }
 
 #[test]
+fn a_question_that_failed_here_and_was_answered_there_is_not_answered_again_as_owed() {
+    let w = World::new();
+    let first = w.start("mini");
+    let teams = w.teams_on(&first);
+    w.pass(MINUTE, &[&first]);
+    w.copy_database();
+    let hangs = w.hang_next_in_chat();
+    let earlier = also_in_teams(&w, "zero");
+    let key_of = |p: &InboundParams| format!("teams:teams:{}", p.idempotency_key);
+    let event = ouro_arc::InboundEvent {
+        transport: "teams",
+        idempotency_key: &key_of(&earlier),
+        payload: &json!({"sense_id": "teams", "params": earlier}),
+    };
+    let store = first.store.clone();
+    store.record_inbound(&event, w.clock.now_ms()).unwrap();
+    store.fail_turn(&key_of(&earlier), "down", 0).unwrap();
+    let message = w.in_teams();
+    assert!(teams.sense.send_inbound(&message).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Its try fails, and it stops before it tries again.
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    drop(first);
+    store.fail_turn(&key_of(&message), "down", 5).unwrap();
+    drop(store);
+    let second = w.start("studio");
+    let there = w.teams_on(&second);
+    assert!(there.sense.send_inbound(&message).unwrap().accepted);
+    w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+    assert_eq!(sent_by(&there), 1);
+
+    let first = w.start("mini");
+    let back = w.teams_on(&first);
+    w.pass_for_chats(3 * MINUTE, &[&first, &second]);
+    assert_eq!(sent_by(&there), 1);
+    assert_eq!(sent_by(&back), 1, "only the earlier question is answered");
+    assert!(first.asked("question zero") > 0);
+    assert!(first.store.owed_inbound(0).unwrap().is_empty());
+    hangs.store(false, SeqCst);
+}
+
+#[test]
+fn a_machine_that_fell_silent_is_looked_at_once_for_an_answer_and_only_for_its_senses() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(10 * MINUTE, &[&first, &second]);
+    w.pass(5 * MINUTE, &[&first]);
+    let keys = ["bb:msg:late".to_string()];
+    let answered = |sense: &str| Arc::clone(&first.copies).answered(&keys, sense, false, false);
+    assert!(!answered("imessage"));
+    // It wakes and answers what its last note didn't tell of.
+    let event = ouro_arc::InboundEvent {
+        transport: "imessage",
+        idempotency_key: &keys[0],
+        payload: &json!({"sense_id": "imessage", "params": w.message("late")}),
+    };
+    let now = w.clock.now_ms();
+    second.store.record_inbound(&event, now).unwrap();
+    second.store.begin_turn(&keys[0], 5, now).unwrap();
+    second.store.complete_turn(&keys[0]).unwrap();
+    second.copies.beat();
+    assert!(!answered("imessage"), "it looked again for the same answer");
+    w.clock.advance(5 * SECOND);
+    assert!(!answered("teams"), "it looked at one without Teams");
+    assert!(answered("imessage"));
+}
+
+#[test]
 fn an_answer_the_old_machine_could_not_send_after_a_move_is_given_by_the_new_one() {
     let (w, first, hangs) = copied_while_answering();
     hangs.store(false, SeqCst);

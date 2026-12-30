@@ -591,7 +591,7 @@ impl Copies for SlowNotes {
     fn nobody_on(&self, _: &str, _: u64) -> bool {
         true
     }
-    fn answered(self: Arc<Self>, _: &[String], _: bool, _: bool) -> bool {
+    fn answered(self: Arc<Self>, _: &[String], _: &str, _: bool, _: bool) -> bool {
         self.0.pass();
         false
     }

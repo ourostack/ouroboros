@@ -430,12 +430,12 @@ impl State {
         turns.any(|t| (keys.iter()).any(|key| message_of(&t.key) == message_of(key)))
     }
 
-    /// Whether another copy missed its beats and is still company. Its machine may have gone to
+    /// Whether another copy with `sense` missed its beats and is still company. Its machine may have gone to
     /// sleep with a message its last note doesn't tell of, and be awake again.
-    fn any_fell_silent(&self, now: u64) -> bool {
+    fn any_fell_silent(&self, sense: &str, now: u64) -> bool {
         self.peers.values().any(|p| {
             let silent = now.saturating_sub(p.moved_ms);
-            !p.note.stopped && (FRESH_ABSENCE..GONE).contains(&silent)
+            !p.note.stopped && p.has_sense(sense) && (FRESH_ABSENCE..GONE).contains(&silent)
         })
     }
 
@@ -521,6 +521,8 @@ struct State {
     peers: BTreeMap<String, Peer>,
     /// When the other notes were last read.
     read_ms: u64,
+    /// When the last look that an answer waited for, and that reached the notes, began.
+    looked_ms: Option<u64>,
     /// How long looks held up answers, and since when that is counted.
     held_up: (Duration, u64),
     /// When this copy's own note last reached the remote.
@@ -1604,8 +1606,12 @@ impl Copies {
         std::thread::spawn(move || {
             let _ = done.send(copies.open().and_then(|()| copies.read(&[])));
         });
-        let _ = read.recv_timeout(left);
-        lock(&self.state).held_up.0 += began.elapsed();
+        let looked = matches!(read.recv_timeout(left), Ok(Ok(())));
+        let mut state = lock(&self.state);
+        state.held_up.0 += began.elapsed();
+        if looked {
+            state.looked_ms = Some(now);
+        }
     }
 
     /// Has the note go out now.
@@ -2157,7 +2163,7 @@ impl OtherCopies for Copies {
         })
     }
 
-    fn answered(self: Arc<Self>, keys: &[String], cut_off: bool, more: bool) -> bool {
+    fn answered(self: Arc<Self>, keys: &[String], sense: &str, cut_off: bool, more: bool) -> bool {
         let answered = |state: &State| {
             let mut keys = keys.iter();
             keys.all(|key| (state.peers.values()).any(|p| answered_in(&p.note.turns, key)))
@@ -2169,7 +2175,11 @@ impl OtherCopies for Copies {
             }
             let now = self.clock.now_ms();
             let away = now.saturating_sub(state.read_ms) >= OUT_OF_TOUCH;
-            let shared = cut_off || state.any_has(keys) || state.any_fell_silent(now);
+            // One answer asks this several times, so a silent copy alone is looked at once for them.
+            let looked = (state.looked_ms)
+                .is_some_and(|at| now.saturating_sub(at) < LOOK_LIMIT.as_millis() as u64);
+            let shared =
+                cut_off || state.any_has(keys) || !looked && state.any_fell_silent(sense, now);
             if !away && (more || !shared) {
                 return false;
             }
