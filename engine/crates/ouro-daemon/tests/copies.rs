@@ -67,6 +67,8 @@ struct Model {
     power: Arc<Power>,
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
+    /// Its provider refuses what this copy asks, whoever is signed in.
+    invalid: AtomicBool,
 }
 
 /// What a turn asked to do this does: it sends to each of the twelve guests it isn't shown a send
@@ -128,6 +130,9 @@ impl ModelExecutor for Model {
                 provider: None,
                 why,
             });
+        }
+        if self.invalid.load(SeqCst) {
+            return Err(ModelError::Invalid("HTTP 400".into()));
         }
         let hang = self.hang.lock().unwrap().take();
         while hang.as_ref().is_some_and(|h| h.load(SeqCst)) {
@@ -371,6 +376,7 @@ impl World {
             tool: Arc::clone(&self.tool),
             power: Arc::clone(&self.power),
             refused: AtomicBool::new(false),
+            invalid: AtomicBool::new(false),
         });
         let executor: Arc<dyn ModelExecutor> = model.clone();
         let host =
@@ -1290,7 +1296,7 @@ mod promises {
     #[test]
     fn a_late_answer_still_goes_out_when_the_copy_that_took_it_up_failed() {
         let (w, a, b, heard, _teams, hangs) = asked_in_teams();
-        b.model.refused.store(true, SeqCst);
+        b.model.invalid.store(true, SeqCst);
         for _ in 0..30 {
             w.clock.advance(MINUTE);
             b.copies.beat();
@@ -1316,7 +1322,12 @@ mod promises {
         };
         assert!(teams.send_inbound(&two).unwrap().accepted);
         let until = std::time::Instant::now() + Duration::from_secs(30);
-        while !(a.host.running_asks().values()).any(|ask| ask.joined == ["teams:chat:two"]) {
+        let joined = || {
+            let asks = a.host.running_asks();
+            let mut joined = asks.values().flat_map(|ask| &ask.joined);
+            joined.any(|key| key.ends_with("teams:chat:two"))
+        };
+        while !joined() {
             assert!(std::time::Instant::now() < until, "it never joined");
             std::thread::sleep(Duration::from_millis(20));
         }
