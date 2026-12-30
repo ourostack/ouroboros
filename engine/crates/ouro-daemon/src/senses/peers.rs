@@ -34,6 +34,7 @@
 //! The peer watch is on whenever the bundle has an A2A peers file; there is nothing to set.
 
 use crate::Daemon;
+use crate::heart::copies::PeerAnswer;
 use crate::senses::events::{TAILNET, append, remember, remembered};
 use ouro_core::exec::Trust;
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -899,11 +900,18 @@ fn check_confirming(
     let before = known.clone();
     let mut lines = Vec::new();
     let watched = peers(root);
-    let results: Vec<_> = watched.iter().map(probe).collect();
+    let results: Vec<_> = watched
+        .iter()
+        .map(|peer| {
+            let result = probe(peer);
+            (result, daemon.clock().now_ms())
+        })
+        .collect();
+    let mut answers = Vec::new();
     let affected: Vec<_> = watched
         .iter()
         .zip(&results)
-        .filter(|(peer, result)| {
+        .filter(|(peer, (result, _))| {
             tailnet_card(peer)
                 && result.is_err()
                 && !result.as_ref().is_err_and(|why| why == SENSE_ALONE)
@@ -969,7 +977,7 @@ fn check_confirming(
     {
         local_outage(daemon, &mut outage, state, &affected, &watched)?;
     }
-    for (peer, mut result) in watched.into_iter().zip(results) {
+    for (peer, (mut result, mut answer_at)) in watched.into_iter().zip(results) {
         let seen = known.entry(peer.name.clone()).or_default();
         if local_state.as_deref().is_some_and(|s| s != "Running")
             && tailnet_card(&peer)
@@ -988,8 +996,45 @@ fn check_confirming(
             };
             continue;
         }
-        if !seen.dark
-            && seen.misses.saturating_add(1) >= DARK_AFTER
+        if result.is_err()
+            && !result.as_ref().is_err_and(|why| why == SENSE_ALONE)
+            && daemon
+                .copies()
+                .is_some_and(|copies| copies.peer_answered_elsewhere(&peer.did, &peer.card_url))
+        {
+            if let Some(id) = seen.wake.take() {
+                cancel_wake(daemon, &id)?;
+            }
+            *seen = Seen {
+                machine: seen.machine.clone(),
+                agent: seen.agent.clone(),
+                doctor: seen.doctor.clone(),
+                recovery_due: seen.recovery_due || seen.dark || seen.link_broken,
+                ..Seen::default()
+            };
+            continue;
+        }
+        seen.sense_alone = result.as_ref().is_err_and(|why| why == SENSE_ALONE);
+        let on = |host: &str| match tailnet.get(host) {
+            Some(false) => Some(String::new()),
+            _ => commands(host),
+        };
+        // Only a machine its own card named: the one in its `url` can be this one, as a proxy.
+        // A record from before the agent was kept has only the name in the peers file, a guess, so
+        // only a daemon that runs by that name counts.
+        let there = seen.machine.clone().zip(seen.agent.clone());
+        let guess = seen.machine.clone().zip(plain(&peer.name));
+        let daemon_runs = || match &there {
+            Some((host, agent)) => runs(host, agent),
+            None => guess
+                .as_ref()
+                .and_then(|(host, name)| runs(host, name).filter(|up| *up)),
+        };
+        let previous = seen.clone();
+        let mut line = observe(seen, &peer, result.is_ok(), &daemon_runs, &on);
+        if !previous.dark
+            && seen.dark
+            && !seen.daemon_down
             && result.as_ref().is_err_and(|why| {
                 let why = why.to_ascii_lowercase();
                 why.contains("timeout") || why.contains("timed out")
@@ -997,8 +1042,17 @@ fn check_confirming(
             && let Ok(card) = confirm(&peer)
         {
             result = Ok(card);
+            answer_at = daemon.clock().now_ms();
+            *seen = previous;
+            seen.sense_alone = false;
+            line = observe(seen, &peer, true, &daemon_runs, &on);
         }
         if let Ok(card) = &result {
+            answers.push(PeerAnswer {
+                did: peer.did.clone(),
+                url: peer.card_url.clone(),
+                at_ms: answer_at,
+            });
             let machine = card["metadata"]["ouro"]["machine"].as_str();
             seen.machine = machine.and_then(machine_name);
             let agent = card["name"].as_str().filter(|n| plain(n).is_some());
@@ -1026,23 +1080,7 @@ fn check_confirming(
                 }
             }
         }
-        seen.sense_alone = result.as_ref().is_err_and(|why| why == SENSE_ALONE);
-        let on = |host: &str| match tailnet.get(host) {
-            Some(false) => Some(String::new()),
-            _ => commands(host),
-        };
-        // Only a machine its own card named: the one in its `url` can be this one, as a proxy.
-        // A record from before the agent was kept has only the name in the peers file, a guess, so
-        // only a daemon that runs by that name counts.
-        let there = seen.machine.clone().zip(seen.agent.clone());
-        let guess = seen.machine.clone().zip(plain(&peer.name));
-        let daemon_runs = || match &there {
-            Some((host, agent)) => runs(host, agent),
-            None => guess
-                .as_ref()
-                .and_then(|(host, name)| runs(host, name).filter(|up| *up)),
-        };
-        let Some(line) = observe(seen, &peer, result.is_ok(), &daemon_runs, &on) else {
+        let Some(line) = line else {
             continue;
         };
         if let Some(id) = seen.wake.take() {
@@ -1055,6 +1093,9 @@ fn check_confirming(
         lines.push(line);
     }
     append(root, &lines)?;
+    if let Some(copies) = daemon.copies() {
+        copies.set_peer_answers(answers);
+    }
     if known != before {
         remember(root, A2A, &known)?;
     }

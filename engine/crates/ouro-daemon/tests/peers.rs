@@ -99,6 +99,44 @@ fn a_peer_still_dark_after_confirmation_is_reported() {
 }
 
 #[test]
+fn confirmed_daemon_status_needs_no_long_timeout_retry() {
+    for runs in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = a2a_daemon(
+            dir.path(),
+            json!([{"name":"Fern", "did":"did:key:synthetic-fern", "url":"http://fern.example.invalid:9"}]),
+        );
+        check(
+            &daemon,
+            &|_| Ok(json!({"name":"fern", "metadata":{"ouro":{"machine":"fern"}}})),
+            &unasked,
+            &idle,
+            &no_kvm,
+            &no_doctor,
+        )
+        .unwrap();
+        let calls = Cell::new(0);
+        let probe = |_: &Peer| {
+            calls.set(calls.get() + 1);
+            Err("connection timed out".into())
+        };
+        for _ in 0..DARK_AFTER + 2 {
+            check(
+                &daemon,
+                &probe,
+                &|_, _| Some(runs),
+                &idle,
+                &no_kvm,
+                &no_doctor,
+            )
+            .unwrap();
+        }
+        assert_eq!(calls.get(), DARK_AFTER + 2);
+        assert_eq!(recorded_notices(&daemon).len(), 1);
+    }
+}
+
+#[test]
 fn one_local_tailscale_fault_wakes_once_without_blame_and_rearms_after_recovery() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(1_000_000));
