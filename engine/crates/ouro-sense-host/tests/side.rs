@@ -151,7 +151,7 @@ fn what_a_failed_turn_had_read_is_answered_too() {
     let chat = Chat::new(move |req, _| {
         if !req.clean_context {
             busy.pass();
-            assert_eq!(req.cancel.take_steering().len(), 1);
+            assert_eq!(req.cancel.take_steering().len(), 2);
             return broke();
         }
         hears.lock().unwrap().push(req.text.clone());
@@ -160,6 +160,9 @@ fn what_a_failed_turn_had_read_is_answered_too() {
     chat.nora("k1", "make the album");
     gate.wait_reached(1);
     chat.nora("k2", "what time's the van?");
+    let mut threaded = inbound("chat-dm", "c1", "alice-ext", "k3", "and who drives?");
+    threaded.transport_meta = json!({"message_id": "m3", "reply_to": {"message_id": "m0"}});
+    chat.client.send_inbound(&threaded).unwrap();
     gate.release();
     assert!(chat.rig.host.wait_idle(T));
     let heard = heard.lock().unwrap().clone();
@@ -171,6 +174,10 @@ fn what_a_failed_turn_had_read_is_answered_too() {
     for told in told {
         assert!(heard[0].contains(told), "{}", heard[0]);
     }
+    // Written in another place, so it is answered there.
+    let apart = "while it worked:\n[This message's reply_to is not the one this turn opened with";
+    assert_eq!(heard[0].matches(apart).count(), 1, "{}", heard[0]);
+    assert!(heard[0].contains("> and who drives?\n"), "{}", heard[0]);
     assert_eq!(chat.rec.texts().len(), 1);
     assert_eq!(chat.rig.store.owed_inbound(0).unwrap().len(), 0);
     chat.end(&gate);
