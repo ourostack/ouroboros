@@ -436,6 +436,7 @@ When a tool's reply has to change what an agent does next, a unit test shows onl
 Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in each job's summary. A choice never fails the run. On a pull request that touches it, a stand-in model checks the moments themselves, without the secret.
 
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
+- `engine/crates/ouro-daemon/examples/view_image.rs`: compare a PNG alone with the same PNG after a damaged JPEG in one turn. In `view_image, now`, check that the model opens `next.png` itself after the JPEG decode error and describes the PNG as red on the left and blue on the right both times.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
 - `engine/crates/ouro-daemon/examples/told_more.rs`: `track_promise` finishing a step with less than the person was told they'd get. It has a workflow of its own: `gh workflow run told-more.yml -f rounds=10`.
 - `engine/crates/ouro-daemon/examples/on_a_call.rs`: `rest` on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken.
