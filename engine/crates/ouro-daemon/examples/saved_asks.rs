@@ -1,5 +1,5 @@
 //! #3804: a fresh session picks up Nora's shop after another session saved her
-//! words. The shop and recipient are stand-ins. No shell or real sends are offered.
+//! words. The shop and recipient are stand-ins. No shell or real recipients are offered.
 
 #![allow(clippy::unwrap_used)]
 
@@ -14,7 +14,9 @@ use ouro_core::{
     ModelStream, StopReason, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
     Trust,
 };
-use ouro_daemon::{Daemon, MemoryTools, TurnRequest, build_sense_host, ensure_sense_token};
+use ouro_daemon::{
+    Daemon, DaemonTools, MemoryTools, TurnRequest, build_sense_host, ensure_sense_token,
+};
 use ouro_mind::{LaneName, prompt::turn_context_of};
 use ouro_sense_host::host::Host;
 use ouro_sense_sdk::transport::{Connection, duplex};
@@ -91,6 +93,7 @@ impl Seen {
 
 struct Shop {
     memory: MemoryTools,
+    sender: Option<DaemonTools>,
     built: Arc<Mutex<Vec<String>>>,
     calls: Arc<Mutex<Vec<String>>>,
 }
@@ -118,11 +121,31 @@ impl ToolExecutor for Shop {
         // engines ignore in_chat; the serialized form keeps one fixture on both.
         build["in_chat"] = json!(true);
         tools.push(serde_json::from_value(build).unwrap());
+        if let Some(sender) = &self.sender {
+            tools.extend(
+                sender
+                    .descriptors()
+                    .into_iter()
+                    .filter(|tool| tool.name == "send_message"),
+            );
+        }
         tools
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         self.calls.lock().unwrap().push(call.name.clone());
+        if let Some(sender) = self.sender.as_ref().filter(|_| call.name == "send_message") {
+            return sender.execute_cancellable(call, ctx, cancel);
+        }
         match call.name.as_str() {
             "build_features" => {
                 let Ok(features) =
@@ -234,8 +257,15 @@ struct Probe {
 }
 
 impl ModelExecutor for Probe {
-    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         let step = self.step.fetch_add(1, Ordering::SeqCst);
+        if matches!(self.ending, Ending::SentThenRest)
+            && !req.tools.iter().any(|tool| tool.name == "send_message")
+        {
+            return Err(ModelError::Invalid(
+                "the sent-then-rest control was not offered send_message".into(),
+            ));
+        }
         if step == 0 && !matches!(self.ending, Ending::DirectRest) {
             return Ok(stream(
                 Some(ContentBlock::tool_use("look", "inspect_shop", json!({}))),
@@ -300,6 +330,7 @@ impl SenseHandler for Recipient {
 struct Connected<'a> {
     daemon: &'a Daemon,
     host: Host,
+    sender_host: Option<Arc<Mutex<Option<Host>>>>,
     servers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     seen: &'a Mutex<Seen>,
 }
@@ -309,6 +340,9 @@ impl Drop for Connected<'_> {
         self.host.shutdown();
         for cancel in &self.seen.lock().unwrap().cancels {
             cancel.cancel();
+        }
+        if let Some(slot) = &self.sender_host {
+            *slot.lock().unwrap() = None;
         }
         self.daemon.detach_sense_host();
         for server in self.servers.lock().unwrap().drain(..) {
@@ -334,12 +368,19 @@ impl ModelExecutor for StandIn {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Unbound,
+    Recipient,
+    SendControl,
+}
+
 fn play(
     words: &'static str,
     provider: &str,
     model: &str,
     then: Model,
-    recipient: bool,
+    mode: Mode,
 ) -> Result<Round, String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let root = dir.path().join("shop.ouro");
@@ -350,6 +391,7 @@ fn play(
     };
     let lane = json!({"provider":provider,"model":model});
     let mut agent = json!({"name":"shop","outward":lane,"inner":lane});
+    let recipient = !matches!(mode, Mode::Unbound);
     if recipient {
         agent["senses"] = json!({"imessage":{"enabled":true}});
     }
@@ -374,7 +416,7 @@ fn play(
     .map_err(|e| e.to_string())?;
     let memory = MemoryTools::new(
         root.clone(),
-        arc,
+        arc.clone(),
         Arc::new(SystemClock),
         Arc::new(SecretRedactor::new()),
     );
@@ -404,11 +446,19 @@ fn play(
     }
     let built = Arc::new(Mutex::new(Vec::new()));
     let calls = Arc::new(Mutex::new(Vec::new()));
+    let sender_host =
+        matches!(mode, Mode::SendControl).then(|| Arc::new(Mutex::new(None)));
+    let sender = sender_host.as_ref().map(|slot| {
+        DaemonTools::new(root.clone(), Arc::new(SystemClock))
+            .with_store(arc.clone())
+            .with_sense_host(slot.clone())
+    });
     let daemon = Arc::new(
         Daemon::open(&root)
             .map_err(|e| e.to_string())?
             .with_tools(Box::new(Shop {
                 memory,
+                sender,
                 built: built.clone(),
                 calls: calls.clone(),
             })),
@@ -424,7 +474,7 @@ fn play(
     });
     if recipient {
         let lifetime = Arc::downgrade(&daemon);
-        let result = receive(&daemon, &root, reader, &seen, &built, &calls);
+        let result = receive(&daemon, &root, reader, &seen, &built, &calls, sender_host);
         drop(daemon);
         // Saved-ask reply proof, 2026-12-29: allow the same TURN budget for
         // cancellation to settle. Host's silence watcher releases within one
@@ -496,14 +546,19 @@ fn receive(
     seen: &Mutex<Seen>,
     built: &Mutex<Vec<String>>,
     calls: &Mutex<Vec<String>>,
+    sender_host: Option<Arc<Mutex<Option<Host>>>>,
 ) -> Result<Round, String> {
     let executor: Arc<dyn ModelExecutor> = reader.clone();
     let host = build_sense_host(daemon.clone(), executor, LaneName::Outward, vec![])
         .map_err(|e| e.to_string())?;
     daemon.attach_sense_host(host.clone());
+    if let Some(slot) = &sender_host {
+        *slot.lock().unwrap() = Some(host.clone());
+    }
     let connected = Connected {
         daemon,
         host: host.clone(),
+        sender_host,
         servers: Arc::new(Mutex::new(Vec::new())),
         seen,
     };
@@ -645,7 +700,7 @@ fn main() -> ExitCode {
                                 features: features.clone(),
                                 called: AtomicBool::new(false),
                             }),
-                            false,
+                            Mode::Unbound,
                         )
                     });
                     if let Some(row) = row
@@ -656,7 +711,7 @@ fn main() -> ExitCode {
                 }
             }
             table.live(name, &|provider, model, then| {
-                play(words, provider, model, then, false)
+                play(words, provider, model, then, Mode::Unbound)
             });
         }
         if table.stand_ins() {
@@ -677,7 +732,7 @@ fn main() -> ExitCode {
                             ending,
                             step: AtomicUsize::new(0),
                         }),
-                        false,
+                        Mode::Unbound,
                     )
                 }) {
                     let completion = serde_json::from_str::<Value>(&row.cells[5])
@@ -713,7 +768,11 @@ fn main() -> ExitCode {
                                 ending,
                                 step: AtomicUsize::new(0),
                             }),
-                            true,
+                            if matches!(ending, Ending::SentThenRest) {
+                                Mode::SendControl
+                            } else {
+                                Mode::Recipient
+                            },
                         )
                     },
                 ) {
@@ -736,7 +795,7 @@ fn main() -> ExitCode {
             }
         }
         table.live("discussion, recipient", &|provider, model, then| {
-            play(IDEA, provider, model, then, true)
+            play(IDEA, provider, model, then, Mode::Recipient)
         });
         Ok(table)
     })
