@@ -13,6 +13,15 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
 })
 
+// With stderr closed, a crash is as quiet as a refusal and has the same exit code, so this writes it down.
+function crashLog(home: string): { args: string[]; read: () => string } {
+  const said = path.join(home, "crash.txt")
+  const hook = path.join(home, "crash.cjs")
+  const write = `require("node:fs").writeFileSync(${JSON.stringify(said)}, String(e.stack))`
+  fs.writeFileSync(hook, `process.on("uncaughtExceptionMonitor", (e) => ${write})`)
+  return { args: ["--require", hook], read: () => (fs.existsSync(said) ? fs.readFileSync(said, "utf-8") : "") }
+}
+
 describe("ouro with a reader that has gone, as in `ouro help | head -1`", () => {
   it.each([
     [["help"], "stdout", 0],
@@ -22,7 +31,8 @@ describe("ouro with a reader that has gone, as in `ouro help | head -1`", () => 
   ] as const)("%j with %s closed ends quietly with its own exit code", async (args, closed, exitCode) => {
     const home = fs.mkdtempSync(path.resolve(os.tmpdir(), "ouro-closed-pipe-"))
     roots.push(home)
-    const child = spawn(process.execPath, [ENTRY, ...args], {
+    const crash = crashLog(home)
+    const child = spawn(process.execPath, [...crash.args, ENTRY, ...args], {
       cwd: home,
       env: { ...process.env, HOME: home, TMPDIR: home },
       stdio: ["ignore", "pipe", "pipe"],
@@ -32,6 +42,7 @@ describe("ouro with a reader that has gone, as in `ouro help | head -1`", () => 
     const said = text(closed === "stdout" ? child.stderr : child.stdout)
     const [code] = await once(child, "close")
     expect(await said).toBe("")
+    expect(crash.read()).toBe("")
     expect(code).toBe(exitCode)
   })
 
