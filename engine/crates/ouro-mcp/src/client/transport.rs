@@ -17,6 +17,20 @@ pub trait Transport: Send + Sync {
     fn reset_session(&self) {}
     /// Called after the handshake; HTTP opens its server-initiated message stream here.
     fn start_listener(&self) {}
+    /// Whether the server has said that it forgot the session.
+    fn session_ended(&self) -> bool {
+        false
+    }
+    /// How often the server may have changed something while nobody heard of it: once each time its
+    /// message stream opens, or turns out not to be offered.
+    fn unheard(&self) -> u64 {
+        0
+    }
+    /// Whether the server offers a message stream, or may offer one, that is not open now, so an
+    /// announcement would not be heard.
+    fn deaf(&self) -> bool {
+        false
+    }
     /// Why the server can no longer be reached, or `None` while it may still be. A stdio
     /// server says its process exited, and how; asking reaps the process.
     fn gone(&self) -> Option<String> {
@@ -46,6 +60,18 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
 
     fn start_listener(&self) {
         (**self).start_listener();
+    }
+
+    fn session_ended(&self) -> bool {
+        (**self).session_ended()
+    }
+
+    fn unheard(&self) -> u64 {
+        (**self).unheard()
+    }
+
+    fn deaf(&self) -> bool {
+        (**self).deaf()
     }
 
     fn gone(&self) -> Option<String> {

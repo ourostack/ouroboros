@@ -10,14 +10,13 @@ use crate::util::lock;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{BufReader, ErrorKind, Read};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const ACCEPT_POST: &str = "application/json, text/event-stream";
 const MAX_JSON_BODY: u64 = 16 * 1024 * 1024;
-const MAX_LISTENER_FAILURES: u32 = 5;
 const LISTENER_RETRY_MS: u64 = 500;
 
 struct Shared {
@@ -29,6 +28,14 @@ struct Shared {
     auth: Option<Arc<dyn BearerSource>>,
     tx: Sender<Value>,
     closed: AtomicBool,
+    session_ended: AtomicBool,
+    /// Whether a thread reads the GET stream, or tries to.
+    listening: AtomicBool,
+    /// How often the GET stream opened, or turned out not to be offered: what changed before that
+    /// went unheard.
+    opened: AtomicU64,
+    /// The GET stream isn't open, and the server hasn't said that it offers none.
+    deaf: AtomicBool,
     /// The last event id of the GET stream.
     last_event_id: Mutex<Option<String>>,
     /// The ids of the messages being sent and the replies being read; a cancelled one is taken out.
@@ -50,7 +57,6 @@ pub struct HttpTransport {
     shared: Arc<Shared>,
     rx: Mutex<Option<Receiver<Value>>>,
     listen: bool,
-    listener_started: AtomicBool,
     startup_deadline: Mutex<Option<Instant>>,
     message_timeout: Duration,
 }
@@ -95,12 +101,15 @@ impl HttpTransport {
                 auth: options.auth,
                 tx,
                 closed: AtomicBool::new(false),
+                session_ended: AtomicBool::new(false),
+                listening: AtomicBool::new(false),
+                opened: AtomicU64::new(0),
+                deaf: AtomicBool::new(false),
                 last_event_id: Mutex::new(None),
                 reading: Mutex::default(),
             }),
             rx: Mutex::new(Some(rx)),
             listen: options.listen,
-            listener_started: AtomicBool::new(false),
             startup_deadline: Mutex::new(None),
             message_timeout: options.message_timeout,
         }
@@ -138,6 +147,13 @@ impl Shared {
             req = req.set("Authorization", &format!("Bearer {t}"));
         }
         req
+    }
+
+    /// Records that the server forgot `session`, unless another one has replaced it.
+    fn end_session(&self, session: Option<&str>) {
+        if lock(&self.session_id).as_deref() == session {
+            self.session_ended.store(true, Ordering::SeqCst);
+        }
     }
 
     fn token(&self) -> Result<Option<String>> {
@@ -282,6 +298,7 @@ impl HttpTransport {
         };
         let mut token = shared.token()?;
         let mut refreshed = false;
+        let session = lock(&shared.session_id).clone();
         let resp = loop {
             let mut req = shared
                 .request("POST", ACCEPT_POST, token.as_deref())
@@ -307,7 +324,8 @@ impl HttpTransport {
                 Err(ureq::Error::Status(404, _))
                     if !is_initialize && lock(&shared.session_id).is_some() =>
                 {
-                    lock(&shared.session_id).take();
+                    // The id stays, so that nothing else goes out without a session.
+                    shared.end_session(session.as_deref());
                     return Err(McpError::SessionExpired);
                 }
                 Err(ureq::Error::Status(code, resp)) => return Err(status_error(code, resp)),
@@ -383,17 +401,34 @@ impl Transport for HttpTransport {
         lock(&self.shared.session_id).take();
         lock(&self.shared.protocol_version).take();
         lock(&self.shared.last_event_id).take();
+        self.shared.session_ended.store(false, Ordering::SeqCst);
+    }
+
+    fn session_ended(&self) -> bool {
+        self.shared.session_ended.load(Ordering::SeqCst)
+    }
+
+    fn unheard(&self) -> u64 {
+        self.shared.opened.load(Ordering::SeqCst)
+    }
+
+    fn deaf(&self) -> bool {
+        self.shared.deaf.load(Ordering::SeqCst)
     }
 
     fn start_listener(&self) {
         if !self.listen
             || lock(&self.startup_deadline).is_some()
-            || self.listener_started.swap(true, Ordering::SeqCst)
+            || self.shared.listening.swap(true, Ordering::SeqCst)
         {
             return;
         }
+        self.shared.deaf.store(true, Ordering::SeqCst);
         let shared = Arc::clone(&self.shared);
-        std::thread::spawn(move || run_listener(&shared));
+        std::thread::spawn(move || {
+            run_listener(&shared);
+            shared.listening.store(false, Ordering::SeqCst);
+        });
     }
 
     fn close(&self) {
@@ -401,7 +436,7 @@ impl Transport for HttpTransport {
             return;
         }
         let session = lock(&self.shared.session_id).take();
-        if session.is_some() {
+        if session.is_some() && !self.session_ended() {
             let token = self.shared.token().ok().flatten();
             let req = self.shared.agent.delete(&self.shared.url);
             let mut req = req.timeout(Duration::from_secs(2));
@@ -437,33 +472,66 @@ fn sleep_unless_closed(shared: &Shared, total: Duration) {
     }
 }
 
+/// Reads the GET stream for as long as the server offers one, through outages.
 fn run_listener(shared: &Shared) {
+    let mut offered = false;
     let mut failures = 0u32;
     let mut retry_ms = LISTENER_RETRY_MS;
     while !shared.closed.load(Ordering::SeqCst) {
+        if shared.session_ended.load(Ordering::SeqCst) {
+            // Until a new session starts, or the client closes.
+            sleep_unless_closed(shared, Duration::from_millis(retry_ms.clamp(10, 1_000)));
+            continue;
+        }
         let token = shared.token().ok().flatten();
+        let session = lock(&shared.session_id).clone();
         let mut req = shared.request("GET", "text/event-stream", token.as_deref());
         if let Some(id) = lock(&shared.last_event_id).as_deref() {
             req = req.set("Last-Event-ID", id);
         }
         match req.call() {
             Ok(resp) if is_sse(&resp) && resp.status() == 200 => {
+                offered = true;
                 failures = 0;
+                // Counted first: whoever sees that it is open also sees that something was missed.
+                shared.opened.fetch_add(1, Ordering::SeqCst);
+                shared.deaf.store(false, Ordering::SeqCst);
                 let ended = shared.pump_sse(resp, None);
+                shared.deaf.store(true, Ordering::SeqCst);
                 retry_ms = ended.retry_ms.unwrap_or(retry_ms);
                 if ended.last_id.is_some() {
                     *lock(&shared.last_event_id) = ended.last_id;
                 }
             }
-            // 405 and friends: the server offers no server-initiated stream.
-            Ok(_) | Err(ureq::Error::Status(_, _)) => return,
-            Err(_) => {
-                failures += 1;
-                if failures >= MAX_LISTENER_FAILURES {
-                    return;
+            Err(ureq::Error::Status(404, _)) if offered && session.is_some() => {
+                shared.end_session(session.as_deref());
+            }
+            // Once offered, a stream is missed whatever the answer: a proxy may give any in an outage.
+            // Before that, a passing error leaves open whether there is one, and every other answer
+            // says that there isn't. A 404 or a page may be a proxy's too, so it is asked again.
+            reply => {
+                let passing = match reply {
+                    Err(ureq::Error::Status(code, _)) => {
+                        matches!(code, 408 | 425 | 429 | 500 | 502..=599)
+                    }
+                    Err(ureq::Error::Transport(_)) => true,
+                    Ok(_) => false,
+                };
+                if offered || passing {
+                    shared.deaf.store(true, Ordering::SeqCst);
+                } else {
+                    if shared.deaf.load(Ordering::SeqCst) {
+                        shared.opened.fetch_add(1, Ordering::SeqCst);
+                        shared.deaf.store(false, Ordering::SeqCst);
+                    }
+                    if !matches!(reply, Ok(_) | Err(ureq::Error::Status(404, _))) {
+                        return;
+                    }
                 }
+                failures = failures.saturating_add(1);
             }
         }
-        sleep_unless_closed(shared, Duration::from_millis(retry_ms.clamp(10, 30_000)));
+        let wait = retry_ms.saturating_mul(1 << failures.min(6));
+        sleep_unless_closed(shared, Duration::from_millis(wait.clamp(10, 30_000)));
     }
 }
