@@ -1887,6 +1887,9 @@ impl Copies {
             let Some(due) = due.filter(|_| task.enabled && task.status == "active") else {
                 continue;
             };
+            if task.id.starts_with(ouro_arc::UNANSWERED_WAKE) {
+                continue;
+            }
             let key = task_run(&task.id, due);
             let chat = format!("scheduled:{}", task.id);
             if alone || crate::heart::hand_off::stays(&self.store, &task.id) {

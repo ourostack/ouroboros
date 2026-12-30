@@ -1140,9 +1140,11 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     HttpResp::json(200, "OK", &payload)
                 }
                 Err(e) => {
-                    if gone {
-                        let _ = state.daemon.unheard_turn_failed(&turn_req, &e);
-                    }
+                    let _ = if gone {
+                        state.daemon.unheard_turn_failed(&turn_req, &e)
+                    } else {
+                        state.daemon.heard_turn_failed(&turn_req, &e)
+                    };
                     let status = match e {
                         DaemonError::BundleNotReady(_) | DaemonError::LaneIncomplete(_) => 409,
                         _ => 500,
@@ -2020,10 +2022,14 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
         });
         (writer.join().unwrap_or(false) && !gone, ran)
     });
+    if let Err(e) = &ran {
+        let _ = if delivered {
+            state.daemon.heard_turn_failed(&turn_req, e)
+        } else {
+            state.daemon.unheard_turn_failed(&turn_req, e)
+        };
+    }
     if !delivered {
-        if let Err(e) = &ran {
-            let _ = state.daemon.unheard_turn_failed(&turn_req, e);
-        }
         state.daemon.telemetry_sink().emit(
             TelemetryEvent::new(
                 "control_api",
