@@ -4655,6 +4655,89 @@ fn the_send_tool_and_the_control_api_reach_a_sense_on_another_machine() {
     );
 }
 
+#[test]
+fn sent_message_status_follows_the_original_receipt_to_the_copy_that_sent_it() {
+    use crate::sent_message_status::{Unavailable, call, sending_chat, start, value};
+    use ouro_daemon::hands::tools::DaemonTools;
+    let w = World::new();
+    let a = w.start("mini");
+    let b = w.start("studio");
+    let up = [&a, &b];
+    let temp = tempfile::tempdir().unwrap();
+    let sender = A2AIdentity::generate().unwrap();
+    let receiver = A2AIdentity::generate().unwrap();
+    let model = Arc::new(Unavailable::default());
+    let (_, receiver_host, receiver_sense, receiver_url) = start(
+        temp.path(),
+        &receiver,
+        &sender,
+        model.clone(),
+        Arc::new(ManualClock::new(T0)),
+    );
+    let (_, token) = ensure_sense_token(&w.root(b.machine), "a2a").unwrap();
+    let sense = A2ASense::start(
+        A2AConfig::new("studio", "127.0.0.1:0", ""),
+        &token,
+        sender,
+        Arc::new(MemorySeenLedger::default()),
+        None,
+        Arc::new(Wire(b.host.clone(), None)),
+        Arc::new(ouro_sense_sdk::NullSink),
+    )
+    .unwrap();
+    assert!(sense.client().wait_connected(Duration::from_secs(30)));
+    sense.handler().register_peer(PeerEndpoint {
+        peer_did: receiver.did.clone(),
+        direct_url: Some(receiver_url),
+        name: None,
+    });
+    w.pass(MINUTE, &up);
+    let tools = Arc::new(
+        DaemonTools::new(w.root(a.machine), w.clock.clone())
+            .with_store(Arc::new(a.store.clone()))
+            .with_sense_host(Arc::new(Mutex::new(Some(a.host.clone()))))
+            .with_copies(Arc::new(std::sync::OnceLock::from(a.copies.clone()))),
+    );
+    let ctx = sending_chat("cli:receipt-owner");
+    let sent = {
+        let tools = tools.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            call(
+                &tools,
+                &ctx,
+                "send_message",
+                json!({
+                    "sense": "a2a", "conversation_id": receiver.did, "text": "From the other copy",
+                }),
+            )
+        })
+    };
+    let receipt = value(until_sent(&w, &up, sent));
+    assert_eq!(receipt["via"], "studio");
+    assert_eq!(receipt["submission"], "receiver_accepted");
+    assert!(receiver_host.wait_idle(Duration::from_secs(30)));
+    let input = json!({"message_id": receipt["message_id"]});
+    let denied = call(
+        &tools,
+        &sending_chat("cli:receipt-owner:elsewhere"),
+        "sent_message_status",
+        input.clone(),
+    );
+    assert!(denied.is_error);
+    let result = value(until_sent(
+        &w,
+        &up,
+        std::thread::spawn(move || call(&tools, &ctx, "sent_message_status", input)),
+    ));
+    assert_eq!(result["state"], "waiting");
+    assert_eq!(result["attempts"], 1);
+    assert_eq!(model.0.load(SeqCst), 1);
+    sense.stop();
+    receiver_sense.stop();
+    receiver_host.shutdown();
+}
+
 /// Has the remote refuse what is left under `refs/ouro/<what>/` until the file returned is gone.
 fn refusing(w: &World, what: &str) -> PathBuf {
     let hook = w.dir.path().join("remote.git/hooks/update");

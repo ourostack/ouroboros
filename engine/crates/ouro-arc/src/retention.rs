@@ -609,7 +609,14 @@ fn shorten(raw: &str, turns: &BTreeSet<String>) -> Result<Option<String>> {
                     if name == "send_message"
                         && serde_json::from_str::<Value>(content)
                             .ok()
-                            .is_none_or(|result| result["delivered"] != true)
+                            .is_none_or(|result| {
+                                result["delivered"] != true
+                                    && !(result["sense"] == "a2a"
+                                        && matches!(
+                                            result["submission"].as_str(),
+                                            Some("receiver_accepted" | "relay_queued")
+                                        ))
+                            })
                     {
                         return Ok(None);
                     }

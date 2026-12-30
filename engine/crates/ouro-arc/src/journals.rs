@@ -1026,6 +1026,38 @@ impl ArcStore {
         self.transaction(|tx| load_turn(tx, inbound_key))
     }
 
+    /// A single A2A sender's turn snapshot, without reading its text, error or other chats.
+    pub fn a2a_turn_status(
+        &self,
+        key: &str,
+        sender: &str,
+    ) -> Result<Option<(TurnStatus, u32, u64)>> {
+        self.read_transaction(|tx| {
+            let row = tx
+                .conn()
+                .query_row(
+                    "SELECT t.status, t.attempts, i.received_at_ms
+                 FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+                 WHERE i.idempotency_key = ?1 AND i.transport = 'a2a'
+                   AND json_extract(i.payload, '$.sense_id') = 'a2a'
+                   AND json_extract(i.payload, '$.params.sender_external_id') = ?2",
+                    params![key, sender],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, u32>(1)?,
+                            r.get::<_, u64>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            row.map(|(status, attempts, received)| {
+                Ok((TurnStatus::parse(&status, key)?, attempts, received))
+            })
+            .transpose()
+        })
+    }
+
     /// Starts an attempt, enforcing the bound: after `max_attempts` in a row that finished no step,
     /// the turn is abandoned instead.
     pub fn begin_turn(
@@ -1625,6 +1657,30 @@ impl ArcStore {
             let record = load_side_effect(tx, key)?;
             let payload = load_side_effect_payload_with_approval(tx, key)?;
             Ok((record, payload))
+        })
+    }
+
+    /// The copy that sent this exact receipt for this session, without reading its payload.
+    pub fn a2a_sent_elsewhere(&self, session: &str, id: &str) -> Result<Option<Value>> {
+        let lower = format!("tool:send_message:{session}:");
+        let upper = format!("tool:send_message:{session};");
+        self.read_transaction(|tx| {
+            let receipt: Option<String> = tx
+                .conn()
+                .query_row(
+                    "SELECT receipt FROM side_effect_journal
+                 WHERE idempotency_key >= ?1 AND idempotency_key < ?2
+                 AND action = ?3 AND status = 'receipt'
+                 AND length(substr(idempotency_key, length(?1) + 1))
+                     - length(replace(substr(idempotency_key, length(?1) + 1), ':', '')) = 1
+                 AND json_extract(receipt, '$.sense') = 'a2a'
+                 AND json_extract(receipt, '$.external_message_id') = ?4
+                 ORDER BY idempotency_key LIMIT 1",
+                    params![lower, upper, SENT_ELSEWHERE, id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(receipt.as_deref().map(serde_json::from_str).transpose()?)
         })
     }
 

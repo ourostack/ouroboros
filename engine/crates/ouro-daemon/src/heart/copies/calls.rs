@@ -90,6 +90,7 @@ pub enum For {
     Whereabouts,
     ReadChat,
     ListScheduledTasks,
+    SentMessageStatus,
     /// No tool: [`texts`] answers it.
     TakeText,
 }
@@ -105,6 +106,7 @@ impl For {
             Self::Whereabouts => "whereabouts",
             Self::ReadChat => "read_chat",
             Self::ListScheduledTasks => "list_scheduled_tasks",
+            Self::SentMessageStatus => "sent_message_status",
             Self::TakeText => "take_text",
         }
     }
@@ -281,7 +283,7 @@ fn wants_files(tool: For, input: &Value) -> bool {
 }
 
 /// `session` as another machine knows it, never taken for one of its own.
-fn abroad(session: &str) -> String {
+pub(crate) fn abroad(session: &str) -> String {
     format!("{session} on another machine")
 }
 
@@ -351,6 +353,56 @@ impl Calls {
 }
 
 impl Copies {
+    /// Ask only the copy named by a recorded send, never broadcast the receipt.
+    pub(crate) fn sent_message_status(
+        &self,
+        receipt: &Value,
+        session: &str,
+        trust: Trust,
+        input: &Value,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let mut machines = self.session_machines().into_iter().filter(|machine| {
+            receipt["via_machine"].as_str().map_or_else(
+                || receipt["via"] == machine.name,
+                |id| id == machine.machine,
+            )
+        });
+        let machine = machines
+            .next()
+            .filter(|_| machines.next().is_none())
+            .ok_or("The copy that sent this message cannot be identified or reached.")?;
+        let state = lock(&self.state);
+        let peer = state
+            .peers
+            .get(&machine.machine)
+            .ok_or("The copy that sent this message is not reachable.")?;
+        if let Some(why) = peer.quiet(self.clock.now_ms()) {
+            return Err(format!("{} cannot be reached: {why}", machine.name));
+        }
+        if !peer.note.answers.as_ref().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool == For::SentMessageStatus.tool())
+        }) {
+            return Err(format!(
+                "{} does not support this status lookup. Update that copy to check the message.",
+                machine.name
+            ));
+        }
+        drop(state);
+        self.ask_there(
+            For::SentMessageStatus,
+            (&machine.machine, &machine.name),
+            "",
+            session,
+            trust,
+            input,
+            cancel,
+        )
+        .map_err(|why| why.why)
+    }
+
     /// Ends the waits for other machines' answers, and making their calls.
     pub(crate) fn stop_calls(&self) {
         self.calls.stop.store(true, Ordering::SeqCst);
@@ -1157,6 +1209,9 @@ impl Copies {
         let mut kept = receipt.clone();
         // As a sense's own receipt names it.
         kept["external_message_id"] = receipt["message_id"].clone();
+        if receipt["sense"] == "a2a" {
+            kept["via_machine"] = json!(call.to);
+        }
         let now = self.clock.now_ms();
         let keep = |key: &str| self.store.record_sent_elsewhere(key, &kept, now).is_ok();
         if keep(key) && keep(&call.key) {

@@ -589,7 +589,7 @@ pub enum BindingOutcome {
     Rejected(BindingRejection),
 }
 
-fn is_valid_binding_id(id: &str) -> bool {
+pub(crate) fn is_valid_binding_id(id: &str) -> bool {
     id.len() == 22
         && id
             .bytes()

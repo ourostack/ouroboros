@@ -74,7 +74,7 @@ use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
 use ouro_sense_sdk::protocol::HealthReport;
-use ouro_sense_sdk::{ActionName, ActionStatus, code};
+use ouro_sense_sdk::{A2aMessageState, A2aSubmission, ActionName, ActionStatus, code};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -1462,7 +1462,79 @@ impl DaemonTools {
                 .map(|m| json!({"name": m.name, "mime": m.mime, "bytes": m.bytes, "sha256": m.sha256}))
                 .collect();
         }
+        report_a2a_submission(&mut receipt);
         Ok(receipt.to_string())
+    }
+
+    pub(crate) fn sent_message_status(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> crate::Result<Value> {
+        let missing = "Use the `message_id` from an A2A `send_message` receipt in the chat that sent it. A message handed to a turn does not yet have a send receipt.";
+        let invalid = || crate::DaemonError::InvalidActionInput(missing.into());
+        let id = input["message_id"].as_str().ok_or_else(invalid)?;
+        let (submission, key) = A2aSubmission::from_receipt(id).ok_or_else(invalid)?;
+        let original_session = key
+            .strip_prefix("tool:send_message:")
+            .and_then(|k| k.rsplit_once(':')?.0.rsplit_once(':'))
+            .map(|(session, _)| session)
+            .ok_or_else(invalid)?;
+        let sessions = [ctx.session_id.as_str(), ctx.starting_session()];
+        let unknown = |why: String| {
+            crate::DaemonError::MessageStatusUnknown(format!(
+                "Receiver status unknown (submission: {}). {why}",
+                submission.as_str()
+            ))
+        };
+        if !sessions.contains(&original_session) {
+            let session = sessions
+                .into_iter()
+                .find(|session| crate::heart::copies::abroad(session) == original_session)
+                .ok_or_else(invalid)?;
+            let recorded = self
+                .store
+                .as_ref()
+                .ok_or_else(invalid)?
+                .a2a_sent_elsewhere(session, id)?
+                .ok_or_else(invalid)?;
+            let copies = self.copies.get().ok_or_else(|| {
+                unknown("The copy that sent this message cannot be reached.".into())
+            })?;
+            let answer = copies
+                .sent_message_status(&recorded, session, ctx.trust, input, cancel)
+                .map_err(unknown)?;
+            return serde_json::from_str(&answer)
+                .map_err(|e| unknown(format!("The sending copy returned unreadable status: {e}")));
+        }
+        let host = self.host().ok_or_else(|| {
+            unknown(
+                "This machine's A2A sense is disconnected. Check again when it reconnects.".into(),
+            )
+        })?;
+        let status = host.a2a_sent_status(id).map_err(unknown)?;
+        let Some(status) = status else {
+            return Err(unknown("The receiver has no matching record for this sender at this address. It may not have received the message yet, or its record may no longer be here. Check again later; don't resend on this evidence.".into()));
+        };
+        let note = match status.state {
+            A2aMessageState::Waiting => {
+                "The receiver has the message and is waiting to try it again or start its first attempt."
+            }
+            A2aMessageState::Running => "The receiver records an attempt in progress.",
+            A2aMessageState::Completed => {
+                "The receiver finished handling the message. This does not confirm a reply or the requested work."
+            }
+            A2aMessageState::Abandoned => "The receiver stopped trying to handle the message.",
+        };
+        Ok(json!({
+            "message_id": id,
+            "submission": submission.as_str(),
+            "state": status.state,
+            "attempts": status.attempts,
+            "elapsed_since_received_ms": status.elapsed_since_received_ms,
+            "note": note,
+        }))
     }
 
     /// The idempotency key of one `send_message` call, from what it sends: each file by content
@@ -2230,7 +2302,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
+                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`). An A2A `submission` is receiver acceptance or relay queueing, not completion. Keep `message_id` for `sent_message_status`.",
                 json!({
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
@@ -2258,6 +2330,19 @@ impl ToolExecutor for DaemonTools {
             )
             .with_effect(Effect::Write, false)
             .in_chat(),
+            ToolDescriptor::new(
+                "sent_message_status",
+                "Ask the receiving agent about one A2A message you sent from this chat. Read its waiting, running, completed or abandoned state, attempt count, and milliseconds since the receiver took it, not time to completion. The lookup sends no message and starts no turn. A relay acceptance or an unavailable answer doesn't tell you what the receiver did.",
+                json!({
+                    "type": "object",
+                    "required": ["message_id"],
+                    "properties": {
+                        "message_id": {"type": "string", "description": "Copy this from the `send_message` A2A receipt."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Read, false)
+            .refusing_guests(),
             ToolDescriptor::new(
                 "voice_call",
                 "Phone someone through the voice sense, in your own voice, from your own number. Waits up to about a minute and returns `outcome`: `answered` (voicemail counts), `no-answer`, `busy`, `failed`, `canceled`, `hung-up`, or `ringing` if it still was; calling a number again while it rings reuses that call. When they answer, the call is its own session (named in the receipt): its first turn says who you called and why, and you speak first, so say who you are. If only another of your machines can phone, it does (`via` names it, and the session is there), in up to 4 minutes. Family trust.",
@@ -2396,6 +2481,11 @@ impl ToolExecutor for DaemonTools {
             "report_friction" => self.report_friction(&call.input, ctx),
             "resolve_friction" => self.resolve_friction(&call.input, ctx),
             "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
+            "sent_message_status" => ctx.needs_friend("sent_message_status").and_then(|()| {
+                self.sent_message_status(&call.input, ctx, cancel)
+                    .map(|status| status.to_string())
+                    .map_err(|e| e.to_string())
+            }),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
@@ -2737,7 +2827,11 @@ pub(crate) fn sent_receipt(
 
 /// The receipt another copy gave, as said when it is found again.
 pub(crate) fn replayed_elsewhere(mut receipt: Value) -> String {
-    if receipt["delivered"] == true {
+    if let Some(fields) = receipt.as_object_mut() {
+        fields.remove("via_machine");
+    }
+    report_a2a_submission(&mut receipt);
+    if receipt["delivered"] == true || receipt["submission"].is_string() {
         receipt["replayed"] = json!(true);
     }
     receipt.to_string()
@@ -2815,6 +2909,26 @@ fn report_text_only(receipt: &mut Value) -> bool {
     true
 }
 
+fn report_a2a_submission(receipt: &mut Value) {
+    if receipt["sense"].as_str().map(str::trim) != Some(receipts::PEERS)
+        || receipt["delivered"] != true
+    {
+        return;
+    }
+    if let Some((submission, _)) = receipt["message_id"]
+        .as_str()
+        .and_then(A2aSubmission::from_receipt)
+    {
+        if let Some(fields) = receipt.as_object_mut() {
+            fields.remove("delivered");
+            if let Some(at) = fields.remove("delivered_at") {
+                fields.insert("submitted_at".into(), at);
+            }
+        }
+        receipt["submission"] = json!(submission.as_str());
+    }
+}
+
 /// What a `send_message` with `input` says when it went out before, with `receipt`.
 pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
     // Another machine gave it to a turn there to say, so it may not have been sent.
@@ -2834,6 +2948,7 @@ pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
         say_unconfirmed(&mut result);
     }
     report_text_only(&mut result);
+    report_a2a_submission(&mut result);
     result.to_string()
 }
 

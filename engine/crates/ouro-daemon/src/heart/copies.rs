@@ -53,6 +53,7 @@ use zeroize::Zeroizing;
 
 mod calls;
 pub(crate) use calls::FOR_ANOTHER;
+pub(crate) use calls::abroad;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) mod cancels;
 pub(crate) mod loss;
@@ -241,7 +242,10 @@ pub struct Here {
 
 impl Here {
     pub fn of(daemon: &Daemon, host: Option<&Host>) -> Self {
-        let mut answers = vec![For::ListScheduledTasks.tool().into()];
+        let mut answers = vec![
+            For::ListScheduledTasks.tool().into(),
+            For::SentMessageStatus.tool().into(),
+        ];
         if host.is_some_and(crate::hands::tools::finds_people) {
             answers.push(For::Whereabouts.tool().into());
         }

@@ -45,10 +45,11 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
-    ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
-    ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
-    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams,
-    RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, code, method,
+    A2aInboundStatusParams, A2aMessageState, A2aMessageStatus, A2aSubmission, ActionAuthorize,
+    ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn, ComposedUi,
+    ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult, HealthReport,
+    InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams, RpcError,
+    SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -2438,6 +2439,17 @@ impl Host {
                 };
                 link.respond(&reply);
             }
+            Frame::Request {
+                id,
+                method: m,
+                params,
+            } if m == method::A2A_INBOUND_STATUS => {
+                let reply = match self.a2a_inbound_status(link, params) {
+                    Ok(status) => Frame::ok(id, &status),
+                    Err(e) => Frame::err(id, e),
+                };
+                link.respond(&reply);
+            }
             Frame::Request { id, .. } => {
                 link.respond(&Frame::err(
                     id,
@@ -2479,6 +2491,59 @@ impl Host {
     }
 
     // ---- inbound -------------------------------------------------------------------------
+
+    fn a2a_inbound_status(
+        &self,
+        link: &SenseLink,
+        params: Value,
+    ) -> Result<Option<A2aMessageStatus>, RpcError> {
+        if link.sense_id != "a2a" {
+            return Err(RpcError::new(
+                code::FORBIDDEN,
+                "only the A2A sense can read A2A status",
+            ));
+        }
+        let p: A2aInboundStatusParams = serde_json::from_value(params)
+            .map_err(|e| RpcError::new(code::INVALID_PARAMS, e.to_string()))?;
+        // The sense authenticates the current key. Only our saved handoffs can authorize
+        // reading a row under an old key; the old key itself is no longer a sender.
+        let friends = &self.inner.friends;
+        if friends.current_did(&p.sender_did).is_some() {
+            return Ok(None);
+        }
+        let aliases = friends.past_dids(&p.sender_did);
+        for sender in std::iter::once(&p.sender_did).chain(&aliases) {
+            let key = format!("a2a:a2a:a2a:mid:{sender}:{}", p.message_id);
+            let status = self
+                .inner
+                .store
+                .a2a_turn_status(&key, sender)
+                .map_err(|e| {
+                    self.emit(
+                        "a2a_status_unreadable",
+                        Level::Warn,
+                        &[("detail", json!(e.to_string()))],
+                    );
+                    RpcError::new(
+                        code::INTERNAL_ERROR,
+                        "the receiver could not read its message journal",
+                    )
+                })?;
+            if let Some((state, attempts, received)) = status {
+                return Ok(Some(A2aMessageStatus {
+                    state: match state {
+                        TurnStatus::Pending => A2aMessageState::Waiting,
+                        TurnStatus::Running => A2aMessageState::Running,
+                        TurnStatus::Completed => A2aMessageState::Completed,
+                        TurnStatus::Abandoned => A2aMessageState::Abandoned,
+                    },
+                    attempts,
+                    elapsed_since_received_ms: self.now().saturating_sub(received),
+                }));
+            }
+        }
+        Ok(None)
+    }
 
     fn handle_inbound(&self, link: &Arc<SenseLink>, params: Value) -> Result<InboundAck, RpcError> {
         let p: InboundParams = serde_json::from_value(params)
@@ -7568,6 +7633,41 @@ impl Host {
             }
             Err(LinkError::Rejected(e)) => Err(e.message),
             Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Resolves one saved receipt locally, then asks the A2A sense without sending it again.
+    pub fn a2a_sent_status(&self, id: &str) -> Result<Option<A2aMessageStatus>, String> {
+        let missing = "No matching A2A send receipt here. Use the `message_id` from the original `send_message` on its sending machine.";
+        let (_, key) = A2aSubmission::from_receipt(id).ok_or(missing)?;
+        let (record, payload) = self.inner.store.get_side_effect_and_payload(key)
+            .map_err(|e| format!("Could not read the A2A send receipt: {e}. Check the sending daemon with `ouro-v2 doctor`."))?;
+        let record = record
+            .filter(|r| r.action == method::OUTBOUND)
+            .ok_or(missing)?;
+        if !record
+            .receipt
+            .is_some_and(|r| r["external_message_id"] == id)
+        {
+            return Err(missing.into());
+        }
+        let params: OutboundParams = serde_json::from_value(payload.ok_or(missing)?.payload)
+            .map_err(|_| "The saved A2A receipt is unreadable. Check the sending daemon with `ouro-v2 doctor`.")?;
+        if params.transport != "a2a" || params.idempotency_key != key {
+            return Err(missing.into());
+        }
+        let link = self.link_for("a2a").map_err(|_| {
+            "The sending A2A sense is disconnected. Check it with `ouro-v2 doctor`, then run `sent_message_status` again."
+        })?;
+        match link.request(method::A2A_SENT_STATUS, &params, SEND_TIMEOUT) {
+            Ok(v) => serde_json::from_value(v).map_err(|_| {
+                "The sending A2A sense returned an invalid status. Check it with `ouro-v2 doctor`.".into()
+            }),
+            Err(LinkError::Rejected(e)) if e.code == code::METHOD_NOT_FOUND => Err(
+                "The sending A2A sense is too old for this lookup. Use a sending sense that supports `sent_message_status`.".into(),
+            ),
+            Err(LinkError::Rejected(e)) => Err(e.message),
+            Err(e) => Err(format!("The sending A2A sense could not finish the lookup: {e}. Run `sent_message_status` again when it is reachable.")),
         }
     }
 

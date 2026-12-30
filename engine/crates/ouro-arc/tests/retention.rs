@@ -104,11 +104,11 @@ fn seed(store: &ArcStore, root: &Path, watch: Option<&str>, id: &str, receipt: &
         Message::assistant(vec![ContentBlock::tool_use(
             "b",
             "send_message",
-            json!({"text":"sent"}),
+            json!({"sense":"a2a","conversation_id":"peer","text":"sent"}),
         )]),
         Message::user(vec![ContentBlock::tool_result(
             "b",
-            r#"{"delivered":true,"message_id":"ok"}"#,
+            r#"{"sense":"a2a","submission":"receiver_accepted","message_id":"direct:accepted"}"#,
             false,
         )]),
         Message::assistant_text("complete reply"),
