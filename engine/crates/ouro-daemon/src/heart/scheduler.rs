@@ -916,6 +916,8 @@ impl BackgroundScheduler {
         self.sweep_state();
         let now_ms = self.daemon.clock().now_ms();
         let monitors = crate::heart::monitors::scan(&self.daemon, now_ms);
+        // Let existing watch resolvers wake first; retry carry scans held while copies settle.
+        self.daemon.carry_promises();
         let mut report = TickReport {
             monitors_fired: monitors.fired,
             errors: monitors.errors,
@@ -1406,6 +1408,31 @@ impl BackgroundScheduler {
         now_ms: u64,
         report: &mut TickReport,
     ) -> bool {
+        match super::obligations::carry::ready(
+            &self.daemon,
+            &claimed.task,
+            self.daemon.clock().now_ms(),
+        ) {
+            Ok(true) => {}
+            ready => {
+                if let Err(e) = ready {
+                    self.emit(
+                        TelemetryEvent::new("scheduler", "run_not_started", Level::Warn, now_ms)
+                            .attr("task_id", claimed.task.id.as_str())
+                            .attr("error", e.to_string()),
+                    );
+                    report.errors.push(e.to_string());
+                }
+                if let Err(e) = arc.release_scheduled_task_claim(&claimed) {
+                    report.errors.push(e.to_string());
+                }
+                self.emit(
+                    TelemetryEvent::new("scheduler", "promise_carry_held", Level::Debug, now_ms)
+                        .attr("task_id", claimed.task.id.as_str()),
+                );
+                return false;
+            }
+        }
         // A peer that changed its key since the task was made is reached at its DID now.
         let root = self.daemon.bundle().root();
         let address = |conv: &str| BundleFriends::new(root).current_did(conv);
@@ -1780,10 +1807,12 @@ impl BackgroundScheduler {
             None | Some(ReminderVerdict::Delivered | ReminderVerdict::Rested(_)) => {
                 // A task that runs once and tells no one gets the retries a reminder gets, and
                 // waits out a model that can't answer: its line reaches no one else.
-                let again = (task_outcome == "failed" && claimed.task.one_shot)
-                    .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
-                    .flatten()
-                    .copied();
+                let again = (task_outcome == "failed"
+                    && claimed.task.one_shot
+                    && !super::obligations::carry::is_carry(&claimed.task.id))
+                .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
+                .flatten()
+                .copied();
                 let again = out_wait_ms
                     .or(again)
                     .map(|wait_ms| finished_ms.saturating_add(wait_ms));
@@ -1849,6 +1878,7 @@ impl BackgroundScheduler {
             finished_ms,
         );
         report.tasks_ran.push(claimed.task.id);
+        self.daemon.carry_promises();
         true
     }
 

@@ -6630,6 +6630,7 @@ impl Daemon {
             Ok(r) if r.status == "refused" => Ok(r),
             Ok(r) => {
                 arc.complete_turn(&key)?;
+                self.carry_promises();
                 self.after_turn();
                 Ok(r)
             }
@@ -6638,6 +6639,7 @@ impl Daemon {
                 let once = heart::scheduler::is_occurrence(&key);
                 let attempts = if once { 0 } else { MAX_TURN_ATTEMPTS };
                 arc.fail_turn(&key, &e.to_string(), attempts)?;
+                self.carry_promises();
                 Err(e)
             }
         }
