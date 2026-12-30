@@ -20,23 +20,126 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Job {
     pub label: String,
-    /// Program arguments of the loaded job; `None` when the label is not loaded.
+    /// Program arguments of the loaded job; `None` when not loaded or unreadable.
     pub loaded: Option<Vec<String>>,
     /// `ProgramArguments` of the plist on disk; `None` when there is no readable file.
     pub on_disk: Option<Vec<String>>,
+}
+
+/// What doctor could establish about the agent's own LaunchAgent. `submit_update` uses
+/// its plist, not v1's label or the arguments launchd remembers from an earlier load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateJob {
+    Unsupported,
+    Missing,
+    Unloaded,
+    Inactive,
+    Drift,
+    Mismatch,
+    Unreadable,
+    Loaded,
 }
 
 /// The program arguments in `launchctl print` output.
 pub(crate) fn printed_arguments(print: &str) -> Option<Vec<String>> {
     let mut lines = print.lines().skip_while(|l| l.trim() != "arguments = {");
     lines.next()?;
-    Some(
-        lines
-            .take_while(|l| l.trim() != "}")
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect(),
-    )
+    let mut args = Vec::new();
+    for line in lines.map(str::trim) {
+        match line {
+            "}" => return Some(args),
+            "" => {}
+            arg => args.push(arg.to_string()),
+        }
+    }
+    None
+}
+
+fn matches_install(args: &[String], agent: &str, bundle: &Path, exe: &Path, print: &str) -> bool {
+    let Some((program, args)) = args.split_first() else {
+        return false;
+    };
+    let Ok(command) = crate::parse(args) else {
+        return false;
+    };
+    let same = |a: &Path, b: &Path| {
+        a == b
+            || a.canonicalize()
+                .is_ok_and(|a| b.canonicalize().is_ok_and(|b| a == b))
+    };
+    // With an explicit Program, launchd need not execute argv[0]. The updater uses argv[0].
+    let launched = print
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("program = "));
+    command.command == "up"
+        && crate::has(&command, "foreground")
+        && !crate::has(&command, "check")
+        && crate::flag(&command, "bundle").is_none_or(|b| same(Path::new(b), bundle))
+        && crate::flag(&command, "agent").is_none_or(|a| a == agent)
+        // The Mac updater replaces ouro-v2, not a renamed copy beside it.
+        && exe.ends_with(crate::TOOL_NAME)
+        && Path::new(program).symlink_metadata().is_ok_and(|file| file.is_file())
+        && same(Path::new(program), exe)
+        && launched.is_none_or(|p| same(Path::new(p), exe))
+}
+
+fn daemon_jobs(
+    agent: &str,
+    bundle: &Path,
+    exe: Option<&Path>,
+    uid: &str,
+    agents_dir: &Path,
+    run: launchd::Runner<'_>,
+) -> ([Job; 2], UpdateJob) {
+    let own = label_for(agent);
+    let mut update = UpdateJob::Unreadable;
+    let jobs = [own.clone(), V1_LABEL.to_string()].map(|label| {
+        let plist = agents_dir.join(format!("{label}.plist"));
+        let print = run("launchctl", &["print", &format!("gui/{uid}/{label}")]);
+        let file = run(
+            "plutil",
+            &["-convert", "json", "-o", "-", &plist.to_string_lossy()],
+        );
+        let loaded = print.as_deref().ok().and_then(printed_arguments);
+        let on_disk = file.as_deref().ok().and_then(launchd::plist_arguments);
+        if label == own {
+            update = match (print.as_deref(), &loaded, &on_disk, exe) {
+                (_, _, None, _) if file.is_err() && matches!(plist.try_exists(), Ok(false)) => {
+                    UpdateJob::Missing
+                }
+                (Err(e), _, _, _) if e.contains("Could not find service") => UpdateJob::Unloaded,
+                (Ok(print), Some(live), Some(disk), Some(exe))
+                    if !live.is_empty() && !disk.is_empty() =>
+                {
+                    if live != disk {
+                        UpdateJob::Drift
+                    } else if !disk.iter().any(|arg| arg == "--bundle") {
+                        // A name alone can select a different copy in the job's environment.
+                        UpdateJob::Unreadable
+                    } else if !runs_this_agent(disk, bundle)
+                        || !matches_install(disk, agent, bundle, exe, print)
+                    {
+                        UpdateJob::Mismatch
+                    } else if print
+                        .lines()
+                        .find_map(|l| l.trim().strip_prefix("state = "))
+                        .is_some_and(|s| s != "running")
+                    {
+                        UpdateJob::Inactive
+                    } else {
+                        UpdateJob::Loaded
+                    }
+                }
+                _ => UpdateJob::Unreadable,
+            };
+        }
+        Job {
+            label,
+            loaded,
+            on_disk,
+        }
+    });
+    (jobs, update)
 }
 
 /// What `launchctl print` calls the way it runs a job, such as `daemon` or `interactive`.
@@ -269,31 +372,36 @@ pub(crate) fn merge(report: &mut Value, ran: bool, found: &[Diagnostic]) {
 
 /// Reads this Mac's launchd jobs for `agent` and adds what is wrong to `report`.
 #[cfg(target_os = "macos")]
-pub(crate) fn extend_doctor(agent: &str, bundle: &Path, report: &mut Value) {
-    check_jobs(agent, bundle, report, &launchd::system);
+pub(crate) fn extend_doctor(
+    agent: &str,
+    bundle: &Path,
+    home: Option<&Path>,
+    report: &mut Value,
+) -> UpdateJob {
+    check_jobs(agent, bundle, home, report, &launchd::system)
 }
 
-fn check_jobs(agent: &str, bundle: &Path, report: &mut Value, runner: launchd::Runner<'_>) {
+fn check_jobs(
+    agent: &str,
+    bundle: &Path,
+    home: Option<&Path>,
+    report: &mut Value,
+    runner: launchd::Runner<'_>,
+) -> UpdateJob {
     let run = |program: &str, args: &[&str]| runner(program, args).ok();
-    let Some(uid) = run("id", &["-u"]) else {
-        return;
+    let (Some(home), Some(uid)) = (home, run("id", &["-u"])) else {
+        return UpdateJob::Unreadable;
     };
     let uid = uid.trim();
-    let agents_dir = launchd::agents_dir();
-    let jobs: Vec<Job> = [label_for(agent), V1_LABEL.to_string()]
-        .into_iter()
-        .map(|label| {
-            let plist = agents_dir.join(format!("{label}.plist"));
-            let plist = plist.to_string_lossy();
-            Job {
-                loaded: run("launchctl", &["print", &format!("gui/{uid}/{label}")])
-                    .and_then(|p| printed_arguments(&p)),
-                on_disk: run("plutil", &["-convert", "json", "-o", "-", &plist])
-                    .and_then(|j| launchd::plist_arguments(&j)),
-                label,
-            }
-        })
-        .collect();
+    let agents_dir = home.join("Library/LaunchAgents");
+    let (jobs, update) = daemon_jobs(
+        agent,
+        bundle,
+        std::env::current_exe().ok().as_deref(),
+        uid,
+        &agents_dir,
+        runner,
+    );
     let ran = jobs.iter().any(|j| {
         j.loaded
             .as_ref()
@@ -348,7 +456,7 @@ fn check_jobs(agent: &str, bundle: &Path, report: &mut Value, runner: launchd::R
     let mut labels = vec![label_for(agent)];
     labels.extend(running.iter().map(|(_, label, _)| label.clone()));
     let booted = run("/usr/sbin/sysctl", &["-n", "kern.boottime"]).and_then(|b| booted(&b));
-    if let (Some(booted), Some(home)) = (booted, crate::user_home_dir()) {
+    if let Some(booted) = booted {
         let reports = home.join(CRASH_REPORTS);
         let dirs = [reports.join("Retired"), reports];
         report[MACOS_KILLS] = json!(killed_by_macos(bundle, &labels, &dirs, booted));
@@ -362,11 +470,19 @@ fn check_jobs(agent: &str, bundle: &Path, report: &mut Value, runner: launchd::R
     if let Some(behind) = behind_builds(bundle, &running) {
         crate::doctor_fix::add_findings(report, &[behind]);
     }
+    update
 }
 
 /// launchd is macOS only.
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn extend_doctor(_agent: &str, _bundle: &Path, _report: &mut Value) {}
+pub(crate) fn extend_doctor(
+    _agent: &str,
+    _bundle: &Path,
+    _home: Option<&Path>,
+    _report: &mut Value,
+) -> UpdateJob {
+    UpdateJob::Unsupported
+}
 
 #[cfg(test)]
 mod tests {
@@ -436,6 +552,126 @@ mod tests {
     }
 
     #[test]
+    fn doctor_only_confirms_the_loaded_job_for_this_copy_and_install() {
+        use crate::{auto_update, doctor_report};
+
+        let print = |args: &[String]| format!("arguments = {{\n{}\n}}\n", args.join("\n"));
+        let plist = |args: &[String]| json!({"ProgramArguments":args}).to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("ouro-v2");
+        std::fs::write(&exe, "").unwrap();
+        let mut matching = v2_args();
+        matching[0] = exe.to_string_lossy().into_owned();
+        let live = format!(
+            "state = running\nprogram = {}\n{}",
+            matching[0],
+            print(&matching)
+        );
+        let disk = plist(&matching);
+        let check = |loaded: Result<&str, &str>, file: Result<&str, &str>| {
+            let run = |program: &str, args: &[&str]| {
+                // A working job under the shared v1 label cannot start this agent's update.
+                let shared = args.last().unwrap().contains(V1_LABEL);
+                let result = match (program, args[0]) {
+                    ("launchctl", "print") if shared => Ok(live.as_str()),
+                    ("plutil", "-convert") if shared => Ok(disk.as_str()),
+                    ("launchctl", "print") => loaded,
+                    ("plutil", "-convert") => file,
+                    _ => panic!("unexpected job action: {program} {args:?}"),
+                };
+                result.map(str::to_owned).map_err(str::to_owned)
+            };
+            let (_, job) = daemon_jobs(
+                "slugger",
+                Path::new(BUNDLE),
+                Some(&exe),
+                "501",
+                dir.path(),
+                &run,
+            );
+            let update = auto_update::line(true, job, None, &auto_update::State::default(), None);
+            let lines = doctor_report::lines(&json!({"auto_update":update.to_json()}));
+            let row = lines.iter().find(|l| l.area == "update").unwrap();
+            let text = doctor_report::row(row, 6);
+            println!("{text}");
+            assert!(!text.contains("installs a newer release"), "{text}");
+            assert!(row.ok, "{text}");
+            text
+        };
+        let manual = check(Err("Could not find service"), Err("no such file"));
+        assert!(
+            manual.starts_with("update  unproven") && manual.contains("no LaunchAgent"),
+            "{manual}"
+        );
+        assert!(manual.contains("`ouro-v2 update`"), "{manual}");
+        let unloaded = check(Err("Could not find service"), Ok(&disk));
+        assert!(unloaded.contains("not loaded"), "{unloaded}");
+        let waiting = check(Ok(&live.replace("running", "waiting")), Ok(&disk));
+        assert!(
+            waiting.contains("unproven") && waiting.contains("not running"),
+            "{waiting}"
+        );
+        let mut other = matching.clone();
+        other[0] = "/elsewhere/ouro-v2".into();
+        let drift = check(Ok(&live), Ok(&plist(&other)));
+        assert!(
+            drift.contains("unproven") && drift.contains("doesn't match"),
+            "{drift}"
+        );
+        let mismatch = check(Ok(&print(&other)), Ok(&plist(&other)));
+        assert!(
+            mismatch.contains("unproven") && mismatch.contains("doesn't start this copy"),
+            "{mismatch}"
+        );
+        let mut renamed = matching.clone();
+        renamed[0].push_str("-local");
+        std::fs::write(&renamed[0], "").unwrap();
+        assert!(!matches_install(
+            &renamed,
+            "slugger",
+            Path::new(BUNDLE),
+            Path::new(&renamed[0]),
+            &print(&renamed),
+        ));
+        assert_eq!(
+            check(Ok(&live.replacen(&matching[0], &other[0], 1)), Ok(&disk)),
+            mismatch
+        );
+        other = matching.clone();
+        other[4] = "/elsewhere/slugger.ouro".into();
+        assert_eq!(check(Ok(&print(&other)), Ok(&plist(&other))), mismatch);
+        let unreadable = check(Err("permission denied"), Ok(&disk));
+        assert!(
+            unreadable.contains("unproven") && unreadable.contains("couldn't verify"),
+            "{unreadable}"
+        );
+        assert_eq!(check(Ok(&live), Ok("not JSON")), unreadable);
+        let mut named = matching.clone();
+        named[3] = "--agent".into();
+        named[4] = "slugger".into();
+        assert_eq!(check(Ok(&print(&named)), Ok(&plist(&named))), unreadable);
+        #[cfg(unix)]
+        {
+            let bin = dir.path().join("elsewhere");
+            std::fs::create_dir(&bin).unwrap();
+            let link = bin.join("ouro-v2");
+            std::os::unix::fs::symlink(&exe, &link).unwrap();
+            let mut linked = matching.clone();
+            linked[0] = link.to_string_lossy().into_owned();
+            assert_eq!(check(Ok(&print(&linked)), Ok(&plist(&linked))), mismatch);
+        }
+        assert_eq!(
+            check(Ok(live.trim_end_matches("}\n")), Ok(&disk)),
+            unreadable
+        );
+        let ready = check(Ok(&live), Ok(&disk));
+        assert!(
+            ready.starts_with("update  green") && ready.contains("loaded"),
+            "{ready}"
+        );
+    }
+
+    #[test]
     fn reads_program_arguments_from_plist_json() {
         assert_eq!(
             launchd::plist_arguments(r#"{"Label":"x","ProgramArguments":["/x/ouro-v2","up"]}"#),
@@ -492,9 +728,10 @@ mod tests {
 
     #[test]
     fn names_what_macos_killed_as_it_started_since_the_mac_started() {
-        let dir = tempfile::tempdir().unwrap();
-        let retired = dir.path().join("Retired");
-        std::fs::create_dir(&retired).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(CRASH_REPORTS);
+        let retired = dir.join("Retired");
+        std::fs::create_dir_all(&retired).unwrap();
         // The fields macOS wrote for the kills of 23 December 2026.
         let kill = |name: &str, job: &str, at: &str| {
             json!({"procName": name, "coalitionName": job, "captureTime": at,
@@ -510,7 +747,7 @@ mod tests {
         let teams = "2026-12-23 10:20:46.9947 -0800";
         let boot = "{ sec = 1798049880, usec = 0 } Wed Dec 23 10:18:00 2026\n";
         let since = booted(boot).unwrap();
-        let dirs = [retired.clone(), dir.path().to_path_buf()];
+        let dirs = [retired.clone(), dir.clone()];
         let says = || killed_by_macos(Path::new("/a/ada.ouro"), &labels, &dirs, since);
 
         let early = kill("ouro-v2", job, "2026-12-21 15:10:23.8463 -0800");
@@ -526,18 +763,18 @@ mod tests {
         damaged["termination"]["indicator"] = json!("Invalid Page");
         others.push(damaged);
         for (n, other) in others.iter().enumerate() {
-            write(dir.path().join(format!("ouro-v2-{n}.ips")), other);
+            write(dir.join(format!("ouro-v2-{n}.ips")), other);
         }
-        std::fs::write(dir.path().join("sense-ahp-1.ips"), "cut short").unwrap();
+        std::fs::write(dir.join("sense-ahp-1.ips"), "cut short").unwrap();
         assert_eq!(says(), None, "none is such a kill of this agent's");
 
         let moved = retired.join("sense-teams-1.ips");
         write(moved, &kill("sense-teams", teams_job, teams));
-        let here = dir.path().join("ouro-v2-now.ips");
+        let here = dir.join("ouro-v2-now.ips");
         write(here, &kill("ouro-v2", job, daemon));
         let job = "bot.ouro.v2.ada.restart.7";
         write(
-            dir.path().join("ouro-v2-restart.ips"),
+            dir.join("ouro-v2-restart.ips"),
             &kill("ouro-v2", job, teams),
         );
         let says = says().unwrap();
@@ -547,17 +784,41 @@ mod tests {
             "{says}"
         );
         assert!(says.contains("`ouro-v2 restart --agent ada`"), "{says}");
+
+        let run = |program: &str, args: &[&str]| match (program, args) {
+            ("id", ["-u"]) => Ok("501".into()),
+            ("/usr/sbin/sysctl", ["-n", "kern.boottime"]) => Ok(boot.into()),
+            ("launchctl", ["print", _]) => Err("Could not find service".into()),
+            ("plutil", _) => Err("no plist".into()),
+            _ => unreachable!(),
+        };
+        let mut report = json!({"ok": true});
+        let update = check_jobs(
+            "ada",
+            Path::new("/a/ada.ouro"),
+            Some(home.path()),
+            &mut report,
+            &run,
+        );
+        assert_eq!(update, UpdateJob::Missing);
+        let kills = report[MACOS_KILLS].as_str().unwrap();
+        assert!(
+            kills.contains("killed ouro-v2 since") && kills.contains("(2 times,"),
+            "{kills}"
+        );
     }
 
     #[test]
     fn doctor_explains_an_unavailable_desktop_only_for_a_configured_launch_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let plist = home
+            .path()
+            .join("Library/LaunchAgents/bot.ouro.v2.slugger.plist");
         let report = |configured: bool, desktop: Result<String, String>| {
             let mut report = json!({"ok": true, "diagnostics": []});
             let run = |program: &str, args: &[&str]| match (program, args) {
                 ("id", ["-u"]) => Ok("501\n".into()),
-                ("plutil", [.., path])
-                    if configured && path.ends_with("bot.ouro.v2.slugger.plist") =>
-                {
+                ("plutil", [.., path]) if configured && Path::new(path) == plist => {
                     Ok(json!({"ProgramArguments": v2_args()}).to_string())
                 }
                 ("plutil", _) => Err("no plist".into()),
@@ -565,11 +826,20 @@ mod tests {
                     assert!(configured, "do not require a desktop for a headless daemon");
                     desktop.clone()
                 }
-                ("launchctl", ["print", _]) => Err("service not loaded".into()),
+                ("launchctl", ["print", _]) => Err("Could not find service".into()),
                 ("/usr/sbin/sysctl", _) => Err("no start time".into()),
                 _ => unreachable!(),
             };
-            check_jobs("slugger", Path::new(BUNDLE), &mut report, &run);
+            let update = check_jobs(
+                "slugger",
+                Path::new(BUNDLE),
+                Some(home.path()),
+                &mut report,
+                &run,
+            );
+            if configured {
+                assert_eq!(update, UpdateJob::Unloaded);
+            }
             report
         };
         let missing = report(true, Err("Could not find domain for user gui: 501".into()));

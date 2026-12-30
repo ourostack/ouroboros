@@ -540,7 +540,13 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
         return match ouro_daemon::Daemon::open(&root) {
             Ok(daemon) => {
                 let daemon = daemon.with_desk(home.map(Path::to_path_buf));
-                let mut data = doctor_report::report_in(home, &daemon, &m.agent, mode.probe);
+                // The scheduler looks up the bundle's own LaunchAgent, not its fleet alias.
+                let mut data = doctor_report::report_in(
+                    home,
+                    &daemon,
+                    &daemon.bundle().agent.name,
+                    mode.probe,
+                );
                 let scan = crate::doctor_fix::Scan::of(daemon.bundle().root());
                 crate::doctor_fix::add_findings(&mut data, &scan.diagnostics);
                 lines_of_outcome(m, &json!({"data": data}))
