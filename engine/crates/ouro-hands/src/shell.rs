@@ -182,7 +182,7 @@ impl ShellTools {
         if let Some(monitor) = monitor {
             let id = self
                 .jobs
-                .start(&spec, command, &cwd, &ctx.session_id)
+                .start_as(None, true, &spec, command, &cwd, &ctx.session_id)
                 .map_err(|e| e.to_string())?;
             let cwd = cwd.to_string_lossy();
             let now_ms = self.clock.now_ms();
@@ -218,7 +218,14 @@ impl ShellTools {
             let planned = key.and_then(|key| key.strip_prefix(START_AS));
             let id = self
                 .jobs
-                .start_as(planned, &spec, command, &cwd, &ctx.session_id)
+                .start_as(
+                    planned,
+                    planned.is_some(),
+                    &spec,
+                    command,
+                    &cwd,
+                    &ctx.session_id,
+                )
                 .map_err(|e| e.to_string())?;
             return Ok(ToolOutcome::ok(
                 json!({
@@ -429,7 +436,7 @@ impl ToolExecutor for ShellTools {
             ),
             ToolDescriptor::new(
                 "job_kill",
-                "Stop a background shell job and its process group. Returns the job and its recent log tail.",
+                "Stop a background shell job and everything it started. Returns the job and its recent log tail.",
                 id,
             )
             .with_effect(Effect::Write, false)

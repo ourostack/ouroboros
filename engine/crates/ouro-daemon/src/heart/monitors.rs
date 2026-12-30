@@ -555,8 +555,14 @@ fn follow_job(
         Err(ouro_hands::JobError::Unknown(_)) => None,
         Err(_) => return false,
     };
-    // Its shell can be gone while the rest of it runs on, and then a second copy mustn't start.
-    let beside = match job.as_ref().map_or(Ok(false), |j| jobs.end_left_behind(j)) {
+    // It can be cut off while the rest of it runs on, and then a second copy mustn't start.
+    let left = job.as_ref().map_or(Ok(false), |j| jobs.end_left_behind(j));
+    let job = match left {
+        Ok(false) => job,
+        // It had left something, so now it isn't recorded as exited.
+        _ => jobs.status(&monitor.job_id).ok(),
+    };
+    let beside = match left {
         Ok(ended) => {
             if ended {
                 daemon.telemetry_sink().emit(
@@ -1389,12 +1395,7 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         }
         "expired" => "it expired, so it was stopped before its condition held".to_string(),
         "resume_failed" => "its command couldn't be started again unattended; check the command and permissions before setting a new watch".into(),
-        "left_running" => format!(
-            "its shell is gone, and something that may be its command still runs and couldn't be stopped, \
-             so no second copy was started. `job_kill` with job_id {} says which process that is; \
-             stop it before you start the command again",
-            monitor.job_id
-        ),
+        "left_running" => "it was cut off from outside".into(),
         // `crashed`: a job stopped by hand never wakes.
         _ if monitor.failed_starts > 0 => format!(
             "its process vanished, and starting it again failed {} times in a row, a minute apart; \
@@ -1445,13 +1446,20 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
     if !wake.tail.trim().is_empty() {
         text.push_str(&format!("End of its output:\n{}\n", wake.tail.trim_end()));
     }
-    text.push_str(&still_watching(
-        monitor,
-        wake,
-        task_id,
-        "The watch is finished and its job stopped.",
-    ));
-    if wake.last && wake.reason != "expired" && monitor.wakes < monitor.max_wakes {
+    let ended = monitor.ended.as_ref().map(|end| end.reason.as_str());
+    let left_running = ended == Some("left_running") || wake.reason == "left_running";
+    let finished = if left_running {
+        format!(
+            "The watch is finished, but something that may be its command still runs and couldn't \
+             be stopped, so no second copy was started. `job_kill` with job_id {} says which \
+             process that is; stop it before you start the command again.",
+            monitor.job_id
+        )
+    } else {
+        "The watch is finished and its job stopped.".into()
+    };
+    text.push_str(&still_watching(monitor, wake, task_id, &finished));
+    if wake.last && wake.reason != "expired" && !left_running && monitor.wakes < monitor.max_wakes {
         text.push_str(&format!(
             "That was with {} of {} wakes used. If you fix its script, call `tune_watch` with id \
              `{task_id}` and status `restart` in this turn and it watches on; don't set a new \

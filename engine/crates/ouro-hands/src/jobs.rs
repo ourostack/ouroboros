@@ -74,23 +74,28 @@ const RECORD_WAIT: Duration = Duration::from_secs(1);
 /// How long what an ended job left running gets to be gone after it is killed.
 // 1s: agent slugger-mini 2026-12-29, ouroboros#5188, a killed process ends in milliseconds; guess
 const END_WAIT: Duration = Duration::from_secs(1);
-/// What a shell notes for a command that SIGKILL ended.
-const KILLED: i32 = 128 + 9;
 
-/// Ends what still runs of the job process `first` started, and says whether anything did. Only for
-/// a `first` that isn't reaped yet.
+/// Whether a shell noted that HUP, INT, KILL or TERM ended its command, which then can leave what
+/// it started just as the shell can.
+fn cut_off(noted: i32) -> bool {
+    matches!(noted - 128, 1 | 2 | 9 | 15)
+}
+
+/// Ends what still runs of the job process `first` started, and says whether anything did, or may
+/// have where that can't be seen. Only for a `first` known to be the job's.
 fn end_rest(first: u32) -> bool {
     let until = Instant::now() + END_WAIT;
     let mut any = false;
-    while members(first).is_ok_and(|left| !left.is_empty()) {
-        kill_tree(first, None);
-        any = true;
-        if Instant::now() >= until {
-            break;
+    loop {
+        match members(first) {
+            Ok(left) if left.is_empty() => return any,
+            Err(_) => return true,
+            Ok(_) if Instant::now() >= until => return true,
+            Ok(_) => kill_tree(first, None),
         }
+        any = true;
         std::thread::sleep(Duration::from_millis(10));
     }
-    any
 }
 
 fn no_longer_waits(id: &str) {
@@ -286,13 +291,15 @@ impl JobManager {
         cwd: &Path,
         session: &str,
     ) -> Result<String, JobError> {
-        self.start_as(None, spec, command, cwd, session)
+        self.start_as(None, false, spec, command, cwd, session)
     }
 
     /// [`Self::start`] for a job whose id was `planned`. One already recorded isn't started again.
+    /// A `watched` one that loses its shell leaves nothing running, as its watch starts it again.
     pub(crate) fn start_as(
         &self,
         planned: Option<&str>,
+        watched: bool,
         spec: &SandboxSpec,
         command: &str,
         cwd: &Path,
@@ -345,16 +352,21 @@ impl JobManager {
                 let Ok(mut detached) = starts.recv() else {
                     return;
                 };
-                // A shell notes how its command ended, unless a signal ended the shell first. What
-                // was cut off is ended before the shell's id is free, while it is surely the job's.
+                // A shell notes how its command ended, unless a signal ended the shell first. A watch
+                // starts its command again, so what is left of this copy is ended here, before the
+                // shell's id is free. Of any other job it runs on: nothing takes its place.
                 let by_signal = ended_by_signal(&detached.child);
-                let noted = read_exit(&dir, &job_id);
-                let left = (noted == Some(KILLED) || by_signal && noted.is_none())
-                    && end_rest(detached.pid);
-                let lost = by_signal && noted.is_none() && (left || detached.container.is_some());
-                if lost && let Some(container) = &detached.container {
-                    kill_tree(detached.pid, Some(container));
-                }
+                let lost = match read_exit(&dir, &job_id) {
+                    Some(noted) => watched && cut_off(noted) && end_rest(detached.pid),
+                    None if by_signal && watched => {
+                        kill_tree(detached.pid, detached.container.as_ref());
+                        end_rest(detached.pid);
+                        true
+                    }
+                    None => {
+                        by_signal && members(detached.pid).map_or(true, |left| !left.is_empty())
+                    }
+                };
                 let status = detached.child.wait().ok();
                 let code =
                     read_exit(&dir, &job_id).or_else(|| status.and_then(ouro_sandbox::exit_code));
@@ -465,6 +477,7 @@ impl JobManager {
         let job = self.recorded(id)?;
         if job.status == JobStatus::Killed {
             self.finish_kill(&job, &inspect)?;
+            return Ok(job);
         }
         if job.status != JobStatus::Running {
             return self.kill_left_behind(job, inspect);
@@ -490,6 +503,7 @@ impl JobManager {
             .store
             .set_job_status(id, job.generation, JobStatus::Killed, None);
         kill_tree(job.pid, container_of(&job).as_ref());
+        end_rest(job.pid);
         self.status(id)
     }
 
@@ -506,8 +520,9 @@ impl JobManager {
         }
     }
 
-    /// Ends what still runs of a job that was cut off while no daemon was there to see it, and
-    /// says whether there was anything. An error means a copy of its command may still run.
+    /// Ends what still runs of a job that was killed or cut off, and says whether there was
+    /// anything; a job recorded as exited is then `dead`. An error means a copy of its command may
+    /// still run.
     pub fn end_left_behind(&self, job: &JobRecord) -> Result<bool, JobError> {
         self.end_left_with(job, inspect_process)
     }
@@ -520,12 +535,13 @@ impl JobManager {
         job: &JobRecord,
         inspect: impl Fn(u32) -> Look,
     ) -> Result<bool, JobError> {
-        let cut_off = match read_exit(&self.dir, &job.job_id) {
-            None => job.status == JobStatus::Dead,
-            // Killed itself, it can leave what it started just as its shell can.
-            noted => job.status == JobStatus::Exited && noted == Some(KILLED),
+        let ended_early = match (job.status, read_exit(&self.dir, &job.job_id)) {
+            (JobStatus::Running, _) => false,
+            (JobStatus::Killed, _) | (JobStatus::Dead, None) => true,
+            (_, noted) => noted.is_some_and(cut_off),
         };
-        if !cut_off || !self.this_boot(job) || self.store.elsewhere()(job.machine_id.as_deref()) {
+        if !ended_early || !self.this_boot(job) || self.store.elsewhere()(job.machine_id.as_deref())
+        {
             return Ok(false);
         }
         let unchecked = |e| JobError::Unchecked(job.job_id.clone(), e);
@@ -542,6 +558,10 @@ impl JobManager {
             let left = members(job.pid).map_err(unchecked)?;
             if left.is_empty() {
                 return Ok(ended);
+            }
+            if job.status == JobStatus::Exited {
+                let (id, dead) = (&job.job_id, JobStatus::Dead);
+                let _ = self.store.set_job_status(id, job.generation, dead, None);
             }
             known = known || left.iter().any(|p| holds_open(*p, job.log_path.as_ref()));
             let why = if !known {
@@ -704,117 +724,138 @@ mod tests {
     /// Whatever ended the shell, and wherever what the command started moved or writes to.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn a_job_that_loses_its_shell_leaves_nothing_running() {
+    fn only_a_watched_job_that_loses_its_shell_leaves_nothing_running() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
         let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+        let spec = SandboxSpec::unsandboxed("owner");
         // Its helper moves to a group of its own, as under `timeout`, and closes all it was given.
-        let command = "/usr/bin/perl -e 'setpgrp(0, 0) or die; mkdir \"moved\"; sleep 60' >/dev/null 2>&1 9>&- & \
-                       echo up; wait";
-        let started = || {
-            let spec = SandboxSpec::unsandboxed("owner");
-            let id = jobs.start(&spec, command, dir.path(), "s").unwrap();
-            let job = store.get_job(&id).unwrap().unwrap();
+        let command = "/usr/bin/perl -e 'setpgrp(0, 0) or die; mkdir \"moved\"; sleep 60' \
+                       >/dev/null 2>&1 9>&- & echo up; wait";
+        let started = |watched| {
+            let id = jobs.start_as(None, watched, &spec, command, dir.path(), "s");
+            let job = store.get_job(&id.unwrap()).unwrap().unwrap();
             soon(|| std::fs::remove_dir(dir.path().join("moved")).is_ok());
             job
         };
+        let ends_as = |job: &JobRecord, status| {
+            soon(|| jobs.status(&job.job_id).unwrap().status != JobStatus::Running);
+            assert_eq!(jobs.status(&job.job_id).unwrap().status, status);
+        };
+        let gone = |job: &JobRecord| members(job.pid).unwrap().is_empty();
         for name in ["-KILL", "-TERM", "-HUP"] {
-            let job = started();
+            let job = started(true);
             signal(name, job.pid);
-            soon(|| jobs.status(&job.job_id).unwrap().status == JobStatus::Dead);
-            assert!(members(job.pid).unwrap().is_empty(), "{name}");
+            ends_as(&job, JobStatus::Dead);
+            soon(|| gone(&job));
         }
-        let job = started();
-        assert_eq!(jobs.kill(&job.job_id).unwrap().status, JobStatus::Killed);
-        soon(|| members(job.pid).unwrap().is_empty());
+
+        // Nothing starts any other job again, so its work goes on until it is stopped.
+        let job = started(false);
+        signal("-KILL", job.pid);
+        ends_as(&job, JobStatus::Dead);
+        assert!(!gone(&job));
+        jobs.stop(&job.job_id).unwrap();
+        assert!(gone(&job));
+        let helper = "sleep 60 & exit 137";
+        let id = jobs.start(&spec, helper, dir.path(), "s").unwrap();
+        let job = store.get_job(&id).unwrap().unwrap();
+        ends_as(&job, JobStatus::Exited);
+        assert!(!gone(&job));
+        jobs.stop(&id).unwrap();
+        assert!(gone(&job));
+
+        let job = started(false);
+        assert_eq!(jobs.stop(&job.job_id).unwrap().status, JobStatus::Killed);
+        assert!(gone(&job));
     }
 
     /// The daemon was down as the shell ended, so only what is left can say whose it is.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn what_a_vanished_shell_left_is_ended_only_when_it_is_the_jobs() {
-        use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
-        let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+        let sandbox = Arc::new(Sandbox::detect());
+        let jobs = JobManager::new(store.clone(), sandbox.clone(), dir.path());
         let runs = |pid: u32| members(pid).unwrap().len();
-        // One whose process started another and ended, leaving that in its group.
-        let job = |id: &str, keeps_log: bool, wrong_start: bool| {
+        // One that nobody waits for, whose command was killed and left one that writes elsewhere.
+        let job = |id: &str, wrong_start: bool| {
             let folder = dir.path().join(id);
             std::fs::create_dir(&folder).unwrap();
-            std::fs::write(folder.join("exit"), "").unwrap();
-            let log = std::fs::File::create(folder.join("out.log")).unwrap();
-            let mut first = std::process::Command::new("/bin/sh");
-            first
-                .args(["-c", "sleep 60 & read -r go"])
-                .stdin(std::process::Stdio::piped())
-                .process_group(0);
-            if keeps_log {
-                first.stdout(log);
-            }
-            let first = first.spawn().unwrap();
-            soon(|| runs(first.id()) == 2);
-            let start = token(inspect_process(first.id()).unwrap().unwrap().start_token);
+            let (exit, log) = (folder.join("exit"), folder.join("out.log"));
+            std::fs::write(&exit, "").unwrap();
+            let command = "sleep 300 >/dev/null 2>&1 & exit 137";
+            let cmd = jobs
+                .shell_command("s", command, dir.path(), Some((&exit, true)))
+                .unwrap();
+            let spec = SandboxSpec::unsandboxed("owner");
+            let mut started = sandbox.spawn_detached(&spec, &cmd, &log).unwrap();
+            let first = inspect_process(started.pid).unwrap().unwrap();
             store
                 .register_job(&NewJob {
                     job_id: id.into(),
-                    pid: first.id(),
-                    pgid: Some(first.id()),
-                    start_time_ns: start ^ u64::from(wrong_start),
+                    pid: started.pid,
+                    pgid: Some(started.pid),
+                    start_time_ns: token(first.start_token) ^ u64::from(wrong_start),
                     command: "test".into(),
                     sandbox_profile: "none".into(),
-                    log_path: folder.join("out.log").to_string_lossy().into_owned(),
+                    log_path: log.to_string_lossy().into_owned(),
                 })
                 .unwrap();
-            first
-        };
-        let end = |mut first: std::process::Child| {
-            drop(first.stdin.take());
-            first.wait().unwrap();
-            assert_eq!(runs(first.id()), 1);
+            started
+                .child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"go\n")
+                .unwrap();
+            started
         };
 
-        let ours = job("job-ours", true, false);
-        let pid = ours.id();
-        end(ours);
+        let mut ours = job("job-ours", false);
+        ours.child.wait().unwrap();
+        assert_eq!(runs(ours.pid), 1);
+        let exited = jobs.status("job-ours").unwrap();
+        assert_eq!(exited.exit_code, Some(137));
+        assert!(jobs.end_left_behind(&exited).unwrap());
+        assert_eq!(runs(ours.pid), 0);
         let gone = jobs.status("job-ours").unwrap();
         assert_eq!(gone.status, JobStatus::Dead);
-        assert!(jobs.end_left_behind(&gone).unwrap());
-        assert_eq!(runs(pid), 0);
         assert!(!jobs.end_left_behind(&gone).unwrap());
 
-        // Another program has the id by now.
-        let other = job("job-other", false, true);
-        let pid = other.id();
-        let gone = jobs.status("job-other").unwrap();
-        assert_eq!(gone.status, JobStatus::Dead);
-        assert!(!jobs.end_left_behind(&gone).unwrap());
-        assert_eq!(runs(pid), 2);
-        // That program ended too, and what it left may be anyone's.
-        end(other);
-        jobs.kill("job-other").unwrap();
-        let told = jobs.stop("job-other").unwrap_err().to_string();
+        // Another program has the job's id by now, and then only what that left does.
+        let mut other = job("job-other", true);
+        other.child.wait().unwrap();
+        let pid = other.pid;
+        let mut gone = jobs.status("job-other").unwrap();
+        gone.log_path = dir.path().join("elsewhere").to_string_lossy().into_owned();
+        std::fs::write(&gone.log_path, "").unwrap();
+        let process = |start_token| {
+            move |_| {
+                Ok(Some(ProcInfo {
+                    start_token,
+                    zombie: false,
+                }))
+            }
+        };
+        gone.start_time_ns = 7;
+        assert!(!jobs.end_left_with(&gone, process(8)).unwrap());
+        let told = jobs.end_left_behind(&gone).unwrap_err().to_string();
         let left = members(pid).unwrap();
+        assert_eq!(left.len(), 1);
         assert!(told.contains(&format!("process {}", left[0])), "{told}");
         assert!(matches!(
-            jobs.kill_with("job-other", |_| Err(std::io::ErrorKind::Other.into())),
+            jobs.end_left_with(&gone, |_| Err(std::io::ErrorKind::Other.into())),
             Err(JobError::Unchecked(..))
         ));
         // From before the machine restarted, nothing is the job's, whatever it looks like.
-        let made = std::fs::File::options()
+        let exit = std::fs::File::options()
             .write(true)
             .open(dir.path().join("job-other/exit"));
         let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1);
-        made.unwrap().set_modified(long_ago).unwrap();
-        let mut same = gone;
-        same.start_time_ns = 7;
-        let first = |_| {
-            Ok(Some(ProcInfo {
-                start_token: 7,
-                zombie: false,
-            }))
-        };
-        assert!(!jobs.end_left_with(&same, first).unwrap());
+        exit.unwrap().set_modified(long_ago).unwrap();
+        assert!(!jobs.end_left_with(&gone, process(7)).unwrap());
         assert_eq!(runs(pid), 1);
         ouro_sandbox::kill_group(pid);
     }

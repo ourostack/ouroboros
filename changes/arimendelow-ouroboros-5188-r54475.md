@@ -1,2 +1,3 @@
-- On macOS and Linux, when a shell around a watch's command is killed from outside, the rest of the old copy is now ended before the command starts again. Before, the old command ran on beside the new one and nobody heard it. Stopping a job now also ends what it started under `timeout`. Windows isn't covered yet.
-- If Ouro can't tell whether what still runs is the old copy, it leaves it alone and starts no second one. It tries again each minute for an hour, then wakes the agent to look. `job_kill` then says which processes still run.
+- On macOS and Linux, when a watch's command or the shell around it is ended from outside, the rest of the old copy is now ended before the command starts again. Before, the old command ran on beside the new one and nobody heard it. Windows isn't covered yet.
+- If Ouro can't tell whether what still runs is the old copy, it leaves it alone and starts no second one. It tries again each minute for an hour, then wakes the agent to look.
+- Stopping a background job now also ends what it started under `timeout`, and what runs on after its shell was lost. If something can't be stopped, `job_kill` says which processes still run.

@@ -3150,7 +3150,8 @@ fn copies(w: &World) -> (usize, usize) {
 #[test]
 fn a_watch_that_lost_only_a_shell_runs_one_copy_and_hears_it() {
     // The shell around the command, or the one that runs it.
-    for outer in [true, false] {
+    for (outer, signal) in [(true, "-9"), (true, "-15"), (false, "-9"), (false, "-15")] {
+        let case = format!("outer: {outer}, {signal}");
         let w = world();
         let id = w
             .monitor(
@@ -3169,15 +3170,15 @@ fn a_watch_that_lost_only_a_shell_runs_one_copy_and_hears_it() {
             inner.trim().into()
         };
         let ended = std::process::Command::new("/bin/kill")
-            .args(["-9", &shell])
+            .args([signal, &shell])
             .status();
         assert!(ended.unwrap().success());
         assert!(wait_for(|| w.job(&id).status != JobStatus::Running));
-        assert_eq!(copies(&w), (1, 0), "outer: {outer}");
+        assert!(wait_for(|| copies(&w) == (1, 0)), "{case}");
         assert!(w.scheduler.tick().monitors_fired.is_empty());
         assert_ne!(w.record(&id).job_id, old.job_id);
         w.wait_output(&id, "started");
-        assert_eq!(copies(&w), (2, 1), "outer: {outer}");
+        assert_eq!(copies(&w), (2, 1), "{case}");
 
         w.touch("go");
         w.wait_output(&id, "NEWS");
@@ -3267,6 +3268,7 @@ fn a_shell_lost_while_no_daemon_ran_never_makes_two_copies() {
         // The heartbeat is due after an hour as well.
         let told = w.model.all().join("\n");
         assert!(told.contains("no second copy was started"), "{told}");
+        assert!(!told.contains("its job stopped"), "{told}");
         let starts = std::fs::read_to_string(w.root.join("starts")).unwrap();
         assert_eq!((starts.as_str(), left()), ("up\n", 1), "{case}");
         ouro_sandbox::kill_group(group);
