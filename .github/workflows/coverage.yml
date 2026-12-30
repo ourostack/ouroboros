@@ -280,6 +280,25 @@ jobs:
       - name: Run Hermetic Integration Lane
         run: npm run test:integration
 
+  integration-windows-friends:
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    steps:
+      - *checkout-full
+      - *checkout-full-again
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run Real Friend-Token Turns
+        run: npx vitest run --config vitest.integration.config.ts src/__tests__/integration/friends-turn.test.ts
+
   # The replay eval's book cases, each pass and fail script run through the real
   # two-container sandbox with a scripted provider (no model is called), and the
   # household fake's own Python tests. Pinned to ubuntu-24.04 for its Docker engine.
@@ -325,20 +344,22 @@ jobs:
           docker network ls -q --filter label=ouro.eval=1 | xargs -r docker network rm
           docker image rm --force ouro-eval-sandbox:local ouro-eval-household:local 2>/dev/null || true
 
-  # `integration` is the required check and stands for both lanes; it runs even
+  # `integration` is the required check and stands for all lanes; it runs even
   # when a lane failed or was cancelled, so it reports a failure instead of being
   # skipped (a skipped required check counts as passing).
   integration:
     needs:
       - integration-hermetic
+      - integration-windows-friends
       - integration-eval-sandbox
     if: ${{ !cancelled() && github.event_name != 'schedule' }}
     runs-on: ${{ contains(fromJSON('["merge_group", "push"]'), github.event_name) && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      - name: Require both integration lanes
+      - name: Require all integration lanes
         run: |
           test "${{ needs.integration-hermetic.result }}" = success
+          test "${{ needs.integration-windows-friends.result }}" = success
           test "${{ needs.integration-eval-sandbox.result }}" = success
 
   # The package end-to-end lane is two jobs that run side by side, because one job
