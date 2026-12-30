@@ -851,6 +851,8 @@ enum Heard {
     Unsure,
     /// It had written to the chat.
     Wrote,
+    /// A side turn had, and it may have been the answer or only how it stood.
+    Beside,
 }
 
 /// The message a recovery turn starts from: what failed, where in the request the provider
@@ -862,7 +864,7 @@ fn recovery_brief(
     earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
-    heard: Heard,
+    (heard, beside): (Heard, &str),
 ) -> String {
     let mut brief = if heard == Heard::Unsure {
         format!(
@@ -875,6 +877,12 @@ fn recovery_brief(
              written to this chat, so they may have their answer already: what you sent is listed \
              below. This turn leaves the chat's stored history out, in case something in it caused \
              the failure; what you say now is added back to it.\n\n",
+        )
+    } else if heard == Heard::Beside {
+        String::from(
+            "[harness: recovery] Your turn answering the message below failed. Your side turn had \
+             written to them about it meanwhile. This turn leaves the chat's stored history out, \
+             in case something in it caused the failure; what you say now is added back to it.\n\n",
         )
     } else {
         String::from(
@@ -926,7 +934,7 @@ fn recovery_brief(
             brief.push_str(&format!("- {ago}: {}\n", clip(text, RECOVERY_SEND_CHARS)));
         }
     }
-    if heard != Heard::Nothing {
+    if matches!(heard, Heard::Unsure | Heard::Wrote) {
         brief.push_str("Reply NO_REPLY unless you know a question still needs an answer. Do not quote this error in the chat.");
         return brief;
     }
@@ -934,13 +942,24 @@ fn recovery_brief(
         "\nIf an item of the stored history is what fails, `chat_history` shows it and removes \
          it; once it is out, this chat's next message goes through normally.\n",
     );
+    if heard == Heard::Beside {
+        brief.push_str(&format!(
+            "\nYour side turn: {beside}\nIf that gives them all they asked for, reply NO_REPLY. \
+             Otherwise answer them now in your own voice, with whatever they were told comes next. \
+             Your reply is sent to this chat, so never mention the failure or quote the error \
+             there."
+        ));
+    } else {
+        brief.push_str(
+            "\nNow answer them in your own voice: answering is the default, in a group too, and if \
+             you repaired something, the person still needs their answer. Your reply is sent to \
+             this chat, so never mention the failure or quote the error there. Reply NO_REPLY only \
+             when the moment has truly passed or a reply would be out of place.",
+        );
+    }
     brief.push_str(
-        "\nNow answer them in your own voice: answering is the default, in a group too, and if \
-         you repaired something, the person still needs their answer. Your reply is sent to this \
-         chat, so never mention the failure or quote the error there. Reply NO_REPLY only when \
-         the moment has truly passed or a reply would be out of place. If your tools allow, \
-         tell your owner privately with send_message, and record a real bug with \
-         report_friction.",
+        " If your tools allow, tell your owner privately with send_message, and record a real bug \
+         with report_friction.",
     );
     brief
 }
@@ -3836,11 +3855,17 @@ impl Host {
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
+        // The brief quotes only the first of the messages the turn took in, so side words about that
+        // one say nothing of the rest.
+        let joined = self.inner.store.joined_to(&ctx.job.key).unwrap_or_default();
+        let beside = self.told_beside(&ck, ctx.job).filter(|_| joined.is_empty());
         let heard = match (check_first, ctx.wrote) {
             (true, _) => Heard::Unsure,
             (false, true) => Heard::Wrote,
+            (false, false) if beside.is_some() => Heard::Beside,
             (false, false) => Heard::Nothing,
         };
+        let said = beside.map(|(_, said)| said).unwrap_or_default();
         let brief = recovery_brief(
             detail,
             streak,
@@ -3848,7 +3873,7 @@ impl Host {
             earlier.as_deref(),
             &recent,
             self.now(),
-            heard,
+            (heard, said.as_str()),
         );
         self.emit(
             "recovery_turn",
@@ -4010,7 +4035,8 @@ impl Host {
     /// recovery turn could not run or failed too. Repeats for the same chat collapse on the
     /// notice ladder, a pause holds it like any unprompted note, and with no owner chat known
     /// nothing is sent. No other chat ever hears of a failure. Nor does the owner when the turn had
-    /// written to its chat before it failed: it isn't unanswered.
+    /// written to its chat before it failed: it isn't unanswered. A side turn's words may have been
+    /// the answer or only a promise, so then the notice goes out, says so, and settles nothing.
     fn tell_owner_of_failure(
         &self,
         ctx: &mut Ctx<'_>,
@@ -4029,6 +4055,7 @@ impl Host {
         let failing = conv_key(&p.transport, &p.conversation_id);
         let reason = short_reason(detail, outage);
         let (recovering, key) = (ctx.recovering, ctx.job.key.clone());
+        let beside = self.told_beside(&failing, ctx.job);
         self.tell_owner(ctx, owner, detail, |own_chat, label| {
             // In the owner's own chat the notice speaks of "my answer"; elsewhere it names the chat.
             let (what, there) = if own_chat {
@@ -4036,28 +4063,41 @@ impl Host {
             } else {
                 (format!("A turn in {label}"), " there")
             };
+            let yet = match (&beside, own_chat) {
+                (None, _) if will_retry => format!(", so I haven't answered{there} yet"),
+                (None, _) if outage && !recovering => {
+                    format!(", so I've stopped trying and didn't answer{there}")
+                }
+                (None, _) => format!(", so I didn't answer{there}"),
+                (Some((true, _)), true) => {
+                    ". I'd written to you about it before that, so you may have your answer".into()
+                }
+                (Some((true, _)), false) => {
+                    ". I'd written there about it before that, so they may have their answer".into()
+                }
+                (Some((false, _)), _) => {
+                    ". I'd written something about it before that, but can't tell if it arrived"
+                        .into()
+                }
+            };
             // One outage notice covers every chat it holds up; giving up is told once per turn;
             // a failed recovery once per chat while the ladder holds.
             if will_retry {
                 (
                     "provider-outage".to_string(),
                     format!(
-                        "{what} couldn't reach my model ({reason}), so I haven't answered{there} yet; I'll retry when it's back."
+                        "{what} couldn't reach my model ({reason}){yet}; I'll retry when it's back."
                     ),
                 )
             } else if outage && !recovering {
                 (
                     format!("turn-abandoned:{key}"),
-                    format!(
-                        "{what} still couldn't reach my model ({reason}), so I've stopped trying and didn't answer{there}."
-                    ),
+                    format!("{what} still couldn't reach my model ({reason}){yet}."),
                 )
             } else {
                 (
                     format!("away-failure:{failing}"),
-                    format!(
-                        "{what} failed ({reason}) and I couldn't recover, so I didn't answer{there}."
-                    ),
+                    format!("{what} failed ({reason}) and I couldn't recover{yet}."),
                 )
             }
         });

@@ -278,6 +278,20 @@ impl ArcStore {
         self.set_flag(&beside_flag(side_turn, inbound_key), true, now_ms)
     }
 
+    /// The side turns that answered `inbound_key`, by key, as [`Self::answer_beside`] recorded.
+    pub fn answered_beside(&self, inbound_key: &str) -> Result<Vec<String>> {
+        let prefix = beside_flag("", inbound_key);
+        let end = prefix.replace('\n', "\u{b}");
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT substr(name, length(?1) + 1) FROM control_flags \
+                 WHERE name >= ?1 AND name < ?2 AND value = 1 ORDER BY name",
+            )?;
+            let sides = stmt.query_map([&prefix, &end], |r| r.get(0))?;
+            Ok(sides.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
     /// Takes back [`Self::join_turn`]: the turn ended without an answer for it.
     pub fn leave_turn(&self, turn_key: &str, inbound_key: &str) -> Result<()> {
         self.transaction(|tx| {

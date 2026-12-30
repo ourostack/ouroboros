@@ -856,6 +856,123 @@ fn a_side_turns_words_do_not_settle_a_line_the_busy_turn_was_handed() {
     client.shutdown();
 }
 
+/// The key of Nora's first message.
+const FIRST: &str = "chat:chat-dm:k1";
+
+/// A chat whose own turns wait at `gate` and then fail, unless a message says "fine". The turn
+/// that recovers is told what `briefs` keeps, and says `recovered`.
+fn failing(gate: &Arc<Gate>, briefs: &Arc<Mutex<Vec<String>>>, recovered: TurnReply) -> Chat {
+    let (gate, briefs) = (gate.clone(), briefs.clone());
+    Chat::new(typing(), false, move |req, _| {
+        if req.clean_context {
+            briefs.lock().unwrap().push(req.text.clone());
+            return recovered.clone();
+        }
+        gate.pass();
+        match req.text.contains("fine") {
+            true => TurnReply::Silent,
+            false => broke(),
+        }
+    })
+}
+
+fn broke() -> TurnReply {
+    TurnReply::Failed {
+        retryable: false,
+        outage: false,
+        detail: "HTTP 400: The requested model is not supported".into(),
+    }
+}
+
+/// Somebody who had an answer was then told there was none (ouroboros#5304). It may have been only
+/// a promise, so they still hear how the turn ended.
+#[test]
+fn a_turn_that_fails_after_a_side_answer_does_not_say_nothing_was_answered() {
+    let (gate, briefs) = (Arc::new(Gate::default()), Arc::default());
+    let chat = failing(&gate, &briefs, broke());
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(30);
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
+    gate.release();
+    assert!(chat.rig.host.wait_idle(T));
+    assert_eq!(
+        chat.rec.texts(),
+        [
+            "side: 1",
+            "My answer failed (HTTP 400 from the model) and I couldn't recover. I'd written to you \
+             about it before that, so you may have your answer."
+        ]
+    );
+    // Only a turn that reads those words can tell, so a later one still gets to.
+    assert!(!chat.rig.store.owed_settled(FIRST).unwrap());
+    chat.end(&gate);
+}
+
+/// The turn that recovers knows what they were told, so it can leave it at that.
+#[test]
+fn a_recovery_turn_reads_the_side_answer_and_may_leave_it_there() {
+    let (gate, briefs) = (Arc::new(Gate::default()), Arc::default());
+    let chat = failing(&gate, &briefs, TurnReply::Silent);
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(30);
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
+    gate.release();
+    assert!(chat.rig.host.wait_idle(T));
+    let briefs = briefs.lock().unwrap().join("\n");
+    assert!(briefs.contains("It told them \"side: 1\"."), "{briefs}");
+    assert!(!briefs.contains("nothing was sent"), "{briefs}");
+    assert_eq!(chat.rec.texts(), ["side: 1"]);
+    chat.end(&gate);
+}
+
+#[test]
+fn a_side_answer_that_may_not_have_arrived_is_not_called_an_answer() {
+    let (gate, briefs) = (Arc::new(Gate::default()), Arc::default());
+    let chat = failing(&gate, &briefs, broke());
+    let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
+    *chat.rec.refusal.lock().unwrap() = Some(lost);
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(30);
+    wait_for("the side turn's end", || {
+        ended(&chat.rig) == ["not delivered"]
+    });
+    *chat.rec.refusal.lock().unwrap() = None;
+    gate.release();
+    assert!(chat.rig.host.wait_idle(T));
+    let told = chat.rec.texts().pop().unwrap();
+    assert!(told.contains("can't tell if it arrived"), "{told}");
+    assert!(!chat.rig.store.owed_settled(FIRST).unwrap());
+    chat.end(&gate);
+}
+
+#[test]
+fn a_side_answer_to_an_earlier_message_says_nothing_of_a_newer_one() {
+    let (gate, briefs) = (Arc::new(Gate::default()), Arc::default());
+    let chat = failing(&gate, &briefs, broke());
+    chat.nora("k1", "is the van fine?");
+    gate.wait_reached(1);
+    chat.pass(30);
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
+    gate.release();
+    assert!(chat.rig.host.wait_idle(T));
+    chat.nora("k2", "what time's the van?");
+    gate.wait_reached(2);
+    gate.release();
+    assert!(chat.rig.host.wait_idle(T));
+    assert_eq!(
+        chat.rec.texts(),
+        [
+            "side: 1",
+            "My answer failed (HTTP 400 from the model) and I couldn't recover, so I didn't answer."
+        ]
+    );
+    assert!(!chat.rig.store.owed_settled("chat:chat-dm:k2").unwrap());
+    chat.end(&gate);
+}
+
 /// Nobody knows whether the side turn's words arrived, so the busy turn hears what they were, and
 /// not that nothing was said.
 #[test]
