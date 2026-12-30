@@ -771,7 +771,7 @@ fn matching_lines(
     };
     let redactor = daemon.redactor();
     let mut lines = Vec::new();
-    for line in String::from_utf8_lossy(&buf[..whole]).lines() {
+    for line in ouro_core::console::read_lossy(&buf[..whole]).lines() {
         // An event the relay got before the monitor was set, or after it expired, is no news to
         // it, however late it reaches this machine. (A log line's time has whole seconds.)
         let (said, news) = match event_monitor_set_ms {
