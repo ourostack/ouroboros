@@ -421,9 +421,14 @@ fn short_dir() -> tempfile::TempDir {
 
 /// `ouro-v2 clone` run on a computer whose home folder is `home`: its exit code and its answer.
 fn clone_to(home: &Path, args: &[&str]) -> (Option<i32>, Value) {
+    clone_with(home, args, &[])
+}
+
+fn clone_with(home: &Path, args: &[&str], env: &[(&str, &Path)]) -> (Option<i32>, Value) {
     let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
         .args(["clone", "--json"])
         .args(args)
+        .envs(env.iter().copied())
         .env("HOME", home)
         .env("OURO_VAULT_UNLOCK_STORE", "plaintext-file")
         .output()
@@ -561,9 +566,18 @@ fn a_clone_says_when_it_compared_nothing_and_a_running_daemon_takes_up_sync() {
         assert!(ran.status.success(), "{words:?}: {ran:?}");
     };
 
-    // Without a vault, this computer makes a key of its own.
+    // Without a vault, the key comes by hand, before the agent starts.
     let (_, said) = clone_to(&home, &[&remote, "--agent", "twin"]);
-    assert_eq!(said["data"]["fetched"], true, "{said}");
+    assert_eq!(said["error"]["code"], "key_missing", "{said}");
+    let fix = said["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains("twin.ouro/state/copies.key"), "{fix}");
+    assert!(fix.contains("--agent twin --stopped-there`"), "{fix}");
+    assert!(bundle.join("state").is_dir());
+    assert!(!bundle.join("state/ouro.db").exists(), "it didn't start");
+
+    // When somebody says the old computer is gone, this one makes a key of its own.
+    let (_, said) = clone_to(&home, &[&remote, "--agent", "twin", "--stopped-there"]);
+    assert_eq!(said["data"]["fetched"], false, "{said}");
     assert_eq!(said["data"]["compared"], false, "{said}");
     let next = said["next"][0].to_string();
     assert!(
@@ -645,6 +659,90 @@ fn a_clone_that_cannot_be_an_agent_here_keeps_nothing_and_changes_nothing() {
     assert!(!said.to_string().contains("s3cret"), "{said}");
     let mine = std::fs::read_to_string(taken.join("agent.json")).unwrap();
     assert_eq!(mine, r#"{"mine": true}"#);
+}
+
+#[test]
+fn a_clone_never_makes_two_that_answer_and_takes_a_new_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path();
+    let home = world.join("home");
+    let kept = home.join("AgentBundles");
+    std::fs::create_dir_all(&home).unwrap();
+    let source = world.join("ada.ouro");
+    std::fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "-q", "-b", "main"]);
+    // Its locked vault stops every clone before the agent starts.
+    let publish = |sync: bool| {
+        let agent = json!({"sync": {"enabled": sync}, "vault": {"email": "ada@example.com", "serverUrl": "http://127.0.0.1:1"}});
+        std::fs::write(source.join("agent.json"), agent.to_string()).unwrap();
+        std::fs::write(source.join("bundle-meta.json"), r#"{"engine": "rust-v2"}"#).unwrap();
+        git(&source, &["add", "-A"]);
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        git(
+            &source,
+            &[&who[..], &["commit", "-q", "-m", "all"]].concat(),
+        );
+    };
+    let code = |said: &Value| said["error"]["code"].as_str().unwrap().to_string();
+    let remote = source.to_str().unwrap();
+
+    // The computer that runs it doesn't sync, so it couldn't hear of this one.
+    publish(false);
+    let (_, said) = clone_to(&home, &[remote]);
+    assert_eq!(code(&said), "sync_off_there", "{said}");
+    let fix = said["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains(" --stopped-there`"), "{fix}");
+    assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 0);
+
+    // A vault never opens for an agent kept elsewhere.
+    let other = world.join("agents");
+    std::fs::create_dir_all(&other).unwrap();
+    let elsewhere = [("OURO_AGENT_HOME", other.as_path())];
+    let (_, said) = clone_with(&home, &[remote, "--stopped-there"], &elsewhere);
+    assert_eq!(code(&said), "vault_unusable", "{said}");
+    assert!(said.to_string().contains("unset OURO_AGENT_HOME"), "{said}");
+    assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+
+    let (_, said) = clone_to(&home, &[remote, "--stopped-there"]);
+    assert_eq!(code(&said), "vault_locked", "{said}");
+    let fix = said["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains(" --stopped-there`"), "{fix}");
+
+    // One that is here isn't fetched again, by another name or another spelling.
+    let spelled = format!("file://{remote}/");
+    let (_, said) = clone_to(&home, &[&spelled, "--agent", "eve"]);
+    assert_eq!(code(&said), "already_here", "{said}");
+    let fix = said["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains("--agent ada`"), "{fix}");
+    let (_, said) = clone_with(&home, &[remote], &elsewhere);
+    assert_eq!(code(&said), "already_here", "{said}");
+    assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1);
+
+    // It goes on once the old computer has turned its sync on.
+    let (_, said) = clone_to(&home, &[remote]);
+    assert_eq!(code(&said), "sync_off_there", "{said}");
+    publish(true);
+    let (_, said) = clone_to(&home, &[remote]);
+    assert_eq!(code(&said), "vault_locked", "{said}");
+
+    // A sign-in that no longer works is replaced by the one given now, and neither is shown.
+    let bundle = kept.join("ada.ouro");
+    let old = "https://me:0ld@127.0.0.1:1/ada.git";
+    git(&bundle, &["remote", "set-url", "origin", old]);
+    let (_, said) = clone_to(
+        &home,
+        &["https://me:n'3w@127.0.0.1:1/ada.git", "--agent", "ada"],
+    );
+    assert_eq!(code(&said), "remote_unreachable", "{said}");
+    assert!(!said.to_string().contains("0ld"), "{said}");
+    assert!(!said.to_string().contains("3w"), "{said}");
+    let new = "https://me:g00d@127.0.0.1:1/ada.git";
+    let works = format!("[url \"{remote}\"]\n\tinsteadOf = {new}\n");
+    std::fs::write(home.join(".gitconfig"), works).unwrap();
+    let (_, said) = clone_to(&home, &[new, "--agent", "ada"]);
+    assert_eq!(code(&said), "vault_locked", "{said}");
+    let config = std::fs::read_to_string(bundle.join(".git/config")).unwrap();
+    assert!(config.contains(new) && !config.contains(old), "{config}");
 }
 
 /// It takes about 13 minutes, so it only runs when asked for:

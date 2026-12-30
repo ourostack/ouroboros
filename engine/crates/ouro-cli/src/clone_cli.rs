@@ -11,7 +11,8 @@ use crate::backup_cli::reply;
 use crate::memory_cli::shell_word;
 use crate::{
     AgentResolveError, ExecResult, Parsed, Usage, absolute, agent_folders, arg, env_agent_home,
-    execute, failure, flag, ouro_update, parse, resolve_agent_bundle, shortest_name, user_home_dir,
+    execute, failure, flag, has, ouro_update, parse, resolve_agent_bundle, shortest_name,
+    user_home_dir,
 };
 use ouro_daemon::control_api::{ControlClient, read_descriptor};
 use ouro_daemon::heart::copies;
@@ -62,31 +63,97 @@ fn without_secret(text: &str) -> String {
         rest = address;
         let ends = |c: char| c == '/' || c.is_whitespace() || "'\"`".contains(c);
         let host = address.find(ends).unwrap_or(address.len());
-        if let Some(at) = address[..host].rfind('@') {
-            // A token can stand where the user does on the web; over ssh the user is part of the
-            // address.
-            let web = scheme.ends_with("http://") || scheme.ends_with("https://");
-            let user = address[..at].split(':').next().unwrap_or_default();
-            if !web && !user.is_empty() {
-                out += user;
-                out.push('@');
-            }
-            rest = &address[at + 1..];
-        }
+        out += &bare(scheme, &address[..host]);
+        rest = &address[host..];
     }
     out + rest
 }
 
-/// `remote` as two spellings of the same one agree on it.
-fn plain(remote: &str) -> String {
-    let remote = without_secret(remote);
-    if is_local(&remote)
-        && let Ok(real) = Path::new(&remote).canonicalize()
+/// `host`, as it stands after `scheme` in an address, without a password or token.
+fn bare(scheme: &str, host: &str) -> String {
+    let Some((who, host)) = host.rsplit_once('@') else {
+        return host.to_string();
+    };
+    // A token can stand where the user does on the web; over ssh the user is part of the address.
+    let web = scheme.ends_with("http://") || scheme.ends_with("https://");
+    match who
+        .split(':')
+        .next()
+        .filter(|user| !web && !user.is_empty())
     {
-        return real.display().to_string();
+        Some(user) => format!("{user}@{host}"),
+        None => host.to_string(),
     }
-    let end = remote.trim_end_matches('/');
-    end.strip_suffix(".git").unwrap_or(end).to_string()
+}
+
+/// The address `remote` without its password or token, which can hold a quote or a space that
+/// would end an address inside a sentence.
+fn without_sign_in(remote: &str) -> String {
+    let Some(at) = remote.find("://") else {
+        return remote.to_string();
+    };
+    let (scheme, address) = remote.split_at(at + 3);
+    let host = address.find('/').unwrap_or(address.len());
+    format!(
+        "{scheme}{}{}",
+        bare(scheme, &address[..host]),
+        &address[host..]
+    )
+}
+
+/// `remote` as two spellings of the same one agree on it: over https, ssh or `git@host:path`.
+fn plain(remote: &str) -> String {
+    let remote = without_sign_in(remote);
+    let short = |path: &str| {
+        let path = path.trim_end_matches('/');
+        let path = path.strip_suffix(".git").unwrap_or(path);
+        path.trim_end_matches('/').to_string()
+    };
+    let path = remote.strip_prefix("file://").unwrap_or(&remote);
+    if is_local(path) {
+        let real = Path::new(path).canonicalize();
+        return short(&real.map_or(path.to_string(), |real| real.display().to_string()));
+    }
+    let (host, path) = match remote.split_once("://") {
+        Some((_, address)) => address.split_once('/').unwrap_or((address, "")),
+        None => remote.split_once(':').unwrap_or((&remote, "")),
+    };
+    let host = host.rsplit('@').next().unwrap_or(host).to_lowercase();
+    let host = [":443", ":80", ":22"]
+        .iter()
+        .find_map(|port| host.strip_suffix(port))
+        .unwrap_or(&host);
+    let path = short(path.trim_start_matches('/'));
+    // GitHub also answers ssh at `ssh.github.com`, and reads a path in either case.
+    match host {
+        "github.com" | "ssh.github.com" => format!("github.com/{}", path.to_lowercase()),
+        _ => format!("{host}/{path}"),
+    }
+}
+
+/// The remote the folder at `bundle` was cloned from.
+fn origin_of(bundle: &Path) -> Option<String> {
+    let config = bundle.join(".git/config").display().to_string();
+    let ask = ["config", "--file", &config, "--get", "remote.origin.url"];
+    let url = git(bundle.parent().unwrap_or(bundle), &ask, REMOTE_ANSWERS).ok()?;
+    Some(url.trim().to_string())
+}
+
+/// Every agent on this computer, wherever a command looks for one.
+fn all_here() -> Vec<PathBuf> {
+    let (agent_home, user_home) = (env_agent_home(), user_home_dir());
+    let mut folders = agent_folders(None, user_home.as_deref());
+    folders.extend(agent_folders(agent_home.as_deref(), None));
+    let inside = folders.iter().filter_map(|folder| folder.read_dir().ok());
+    let inside = inside.flatten().flatten().map(|entry| entry.path());
+    let mut all: Vec<PathBuf> = agent_home.into_iter().chain(inside).collect();
+    all.retain(|bundle| bundle.join("agent.json").is_file());
+    all.sort();
+    all
+}
+
+fn syncs(agent: Option<&Value>) -> bool {
+    agent.is_some_and(|agent| agent["sync"]["enabled"] == true)
 }
 
 /// The agent's name by its remote, as `ouro clone` reads it (`inferAgentNameFromRemote`).
@@ -121,6 +188,8 @@ struct Coming {
     bundle: PathBuf,
     /// This command, to run again.
     again: String,
+    /// Whether somebody said that no other computer runs the agent any more.
+    stopped_there: bool,
 }
 
 /// What the remote holds, from one look at it.
@@ -193,10 +262,14 @@ pub(crate) fn run(p: &Parsed) -> Result<ExecResult, Usage> {
             "set HOME and run it again".into(),
         ))));
     };
-    let shown = without_secret(&remote);
+    let shown = without_sign_in(&remote);
     let mut again = format!("{TOOL_NAME} clone {}", shell_word(&shown));
     if named.is_some() {
         again += &format!(" --agent {}", shell_word(&name));
+    }
+    let stopped_there = has(p, "stopped-there");
+    if stopped_there {
+        again += " --stopped-there";
     }
     let bundle = folder.join(format!("{name}.ouro"));
     let coming = Coming {
@@ -205,6 +278,7 @@ pub(crate) fn run(p: &Parsed) -> Result<ExecResult, Usage> {
         name,
         bundle,
         again,
+        stopped_there,
     };
     // What a refusal says to run next is about this agent, wherever the command was typed.
     let _ = p.bundle.set(coming.bundle.clone());
@@ -236,7 +310,12 @@ impl Coming {
             );
         }
         let here = self.bundle.symlink_metadata().is_ok();
-        if here && !self.came_from_here() {
+        let came = here.then(|| origin_of(&self.bundle)).flatten();
+        let came = came.filter(|url| plain(url) == plain(&self.remote));
+        if came.is_none() {
+            self.not_already_here()?;
+        }
+        if here && came.is_none() {
             return refuse(
                 "folder_taken",
                 format!(
@@ -250,16 +329,23 @@ impl Coming {
                 )),
             );
         }
-        let remote = self.look(folder, here)?;
+        let remote = self.look(folder, came.as_deref())?;
         if !here {
             self.fetch(folder, &remote)?;
         } else if !self.is_v2(&self.bundle, &remote) {
             return self.runs_on_v1(false);
-        } else if let Err(problem) = self.mark(&self.bundle) {
-            let fix = format!("correct that file, then {}", self.once_more());
-            return refuse("folder_unwritable", problem, fix);
+        } else {
+            self.its_vault_opens_there(&self.bundle)?;
+            if !syncs(agent_json(&self.bundle).as_ref()) {
+                self.hears_of_this_one(self.pushed().as_ref())?;
+            }
+            if let Err(problem) = self.mark(&self.bundle) {
+                let fix = format!("correct that file, then {}", self.once_more());
+                return refuse("folder_unwritable", problem, fix);
+            }
         }
         self.open_vault()?;
+        self.has_the_key(&remote)?;
         // Last, so that a run that stopped at the vault still finds it to do.
         let changed = self.turn_sync_on()?;
         Ok(Here {
@@ -267,6 +353,140 @@ impl Coming {
             changed,
             others: remote.others,
         })
+    }
+
+    /// Two copies on one computer would both answer, and share its one note on the remote.
+    fn not_already_here(&self) -> Result<(), Refused> {
+        let ours = plain(&self.remote);
+        let same = |bundle: &PathBuf| {
+            *bundle != self.bundle && origin_of(bundle).is_some_and(|url| plain(&url) == ours)
+        };
+        let Some(there) = all_here().into_iter().find(same) else {
+            return Ok(());
+        };
+        let name = there.file_name().unwrap_or_default().to_string_lossy();
+        let name = name.strip_suffix(".ouro").unwrap_or(&name);
+        let fix = if there.parent() == self.bundle.parent() {
+            self.with_sign_in(format!(
+                "to go on with that one, run `{TOOL_NAME} clone {} --agent {}`",
+                shell_word(&self.shown),
+                shell_word(name)
+            ))
+        } else {
+            format!(
+                "to start that one, run `{TOOL_NAME} up --bundle {}`",
+                shell_word(&there.display().to_string())
+            )
+        };
+        refuse(
+            "already_here",
+            format!(
+                "this computer already has the agent from {}, in {}, and a second copy here would answer everyone twice",
+                self.shown,
+                there.display()
+            ),
+            fix,
+        )
+    }
+
+    /// `agent.json` as the remote has it now, for an agent that is already here.
+    fn pushed(&self) -> Option<Value> {
+        let ask = ["symbolic-ref", "--short", "HEAD"];
+        let branch = git(&self.bundle, &ask, REMOTE_ANSWERS).ok()?;
+        let ask = ["fetch", "--quiet", "origin", branch.trim()];
+        git(&self.bundle, &ask, FETCHED_WITHIN).ok()?;
+        let text = git(
+            &self.bundle,
+            &["show", "FETCH_HEAD:agent.json"],
+            REMOTE_ANSWERS,
+        );
+        serde_json::from_str(text.ok()?.trim_start_matches('\u{feff}')).ok()
+    }
+
+    /// A computer whose `sync` is off never reads the remote, so it can't learn that the agent
+    /// now runs here too, and both would answer.
+    fn hears_of_this_one(&self, pushed: Option<&Value>) -> Result<(), Refused> {
+        if self.stopped_there || syncs(pushed) {
+            return Ok(());
+        }
+        refuse(
+            "sync_off_there",
+            format!(
+                "`{}` has its `sync` off in {}, so a computer that still runs it wouldn't know it runs here too, and both would answer the same people",
+                self.name, self.shown
+            ),
+            format!(
+                "on the computer that runs it, set `sync.enabled` to true in its agent.json and restart it, and a few minutes later {}. If no other computer runs it any more, {}",
+                self.once_more(),
+                self.vouched()
+            ),
+        )
+    }
+
+    /// Without a vault, the key to the other computers' notes comes only by hand. With a key of
+    /// its own this computer couldn't read them, nor they its, and both would answer.
+    fn has_the_key(&self, remote: &Remote) -> Result<(), Refused> {
+        let state = self.bundle.join("state");
+        let key = state.join("copies.key");
+        if self.stopped_there
+            || remote.others == 0
+            || key.exists()
+            || AgentVault::of(&self.bundle).is_some()
+        {
+            return Ok(());
+        }
+        // So that the key can be copied to where the fix says.
+        let _ = std::fs::create_dir_all(&state);
+        refuse(
+            "key_missing",
+            format!(
+                "`{}` is in {}, but without a vault it can't get the key its computers share, and without that key both would answer the same people",
+                self.name,
+                self.bundle.display()
+            ),
+            format!(
+                "copy `state/copies.key` from the agent's folder on its other computer to {}, then {}. If no other computer runs it any more, {}",
+                key.display(),
+                self.once_more(),
+                self.vouched()
+            ),
+        )
+    }
+
+    /// How to run this command again, saying that no other computer runs the agent.
+    fn vouched(&self) -> String {
+        let run = format!("run `{} --stopped-there`", self.again);
+        if self.bundle.exists() {
+            return run;
+        }
+        self.with_sign_in(run)
+    }
+
+    /// A vault opens only for an agent in this account's own `AgentBundles`.
+    fn its_vault_opens_there(&self, bundle: &Path) -> Result<(), Refused> {
+        let agent = agent_json(bundle).unwrap_or_default();
+        if agent["vault"]["email"].as_str().is_none() {
+            return Ok(());
+        }
+        let ours = std::env::home_dir().map(|home| home.join("AgentBundles"));
+        let real = |folder: &Path| folder.canonicalize().ok();
+        let into = self.bundle.parent().and_then(real);
+        if into.is_some() && into == ours.as_deref().and_then(real) {
+            return Ok(());
+        }
+        let first = match self.bundle.exists() {
+            true => format!("move {} to `~/AgentBundles`, then ", self.bundle.display()),
+            false => String::new(),
+        };
+        refuse(
+            "vault_unusable",
+            format!(
+                "`{}` has a vault, which opens only for an agent in `~/AgentBundles`, and OURO_AGENT_HOME puts it in {}",
+                self.name,
+                self.bundle.parent().unwrap_or(&self.bundle).display()
+            ),
+            format!("{first}unset OURO_AGENT_HOME and {}", self.once_more()),
+        )
     }
 
     /// How to run this command again.
@@ -304,28 +524,48 @@ impl Coming {
             .map_err(|e| format!("could not mark `{}` as ouro-v2's: {e}", self.name))
     }
 
-    /// Whether the folder that is already there is a clone of the same remote.
-    fn came_from_here(&self) -> bool {
-        let config = self.bundle.join(".git/config").display().to_string();
-        let ask = ["config", "--file", &config, "--get", "remote.origin.url"];
-        let folder = self.bundle.parent().unwrap_or(&self.bundle);
-        git(folder, &ask, REMOTE_ANSWERS).is_ok_and(|url| plain(url.trim()) == plain(&self.remote))
+    /// What git said, without a password or token of the remote given or the one saved here.
+    fn clean(&self, said: &str, saved: Option<&str>) -> String {
+        let mut said = said.to_string();
+        for address in std::iter::once(self.remote.as_str()).chain(saved) {
+            let address = address.trim_end_matches('/');
+            if !address.is_empty() {
+                said = said.replace(address, &without_sign_in(address));
+            }
+        }
+        without_secret(&said)
     }
 
-    fn look(&self, folder: &Path, here: bool) -> Result<Remote, Refused> {
-        // The one that is here knows its remote with whatever signs in to it.
-        let (dir, remote) = match here {
-            true => (self.bundle.as_path(), "origin"),
-            false => (folder, self.remote.as_str()),
+    /// Reads the remote. `saved` is the address an agent that is already here was cloned from.
+    fn look(&self, folder: &Path, saved: Option<&str>) -> Result<Remote, Refused> {
+        let ask = |dir: &Path, remote: &str| git(dir, &["ls-remote", "--", remote], REMOTE_ANSWERS);
+        let said = match saved {
+            None => ask(folder, &self.remote),
+            Some(saved) if saved == self.remote => ask(&self.bundle, "origin"),
+            // A sign-in in the address is newer than the one that was saved. Without one, the
+            // saved address is likelier to sign in.
+            Some(_) => {
+                let first = match self.shown == self.remote {
+                    true => ask(&self.bundle, "origin"),
+                    false => Err(String::new()),
+                };
+                first.or_else(|why| {
+                    let said = ask(&self.bundle, &self.remote);
+                    let said = said.map_err(|e| if why.is_empty() { e } else { why })?;
+                    let set = ["remote", "set-url", "origin", &self.remote];
+                    git(&self.bundle, &set, REMOTE_ANSWERS)?;
+                    Ok(said)
+                })
+            }
         };
-        let said = match git(dir, &["ls-remote", "--", remote], REMOTE_ANSWERS) {
+        let said = match said {
             Ok(said) => said,
             Err(why) => {
-                let why = without_secret(&why);
+                let why = self.clean(&why, saved);
                 return refuse(
                     "remote_unreachable",
                     format!("could not read {}: {why}", self.shown),
-                    self.reach(&why),
+                    self.reach(&why, saved),
                 );
             }
         };
@@ -339,7 +579,7 @@ impl Coming {
     }
 
     /// What to do about a remote git couldn't read.
-    fn reach(&self, why: &str) -> String {
+    fn reach(&self, why: &str, saved: Option<&str>) -> String {
         let says = |words: &[&str]| words.iter().any(|word| why.contains(word));
         let sign_in = [
             "Authentication failed",
@@ -354,6 +594,17 @@ impl Coming {
             "connect to that host once with `ssh` and accept its key"
         } else if says(&["Permission denied (publickey"]) {
             "add this computer's SSH key to an account that can read it"
+        } else if says(&sign_in) && self.shown != self.remote {
+            return format!(
+                "the sign-in in the address was refused: run `{}` with one that works in the address",
+                self.again
+            );
+        } else if says(&sign_in) && saved.is_some_and(|url| without_sign_in(url) != url) {
+            return format!(
+                "the sign-in saved in {} was refused: run `{}` with one that works in the address, as in `https://<user>:<token>@<host>/...`",
+                self.bundle.join(".git/config").display(),
+                self.again
+            );
         } else if says(&sign_in) && self.remote.contains("github.com") {
             "sign git in with an account that can read it (`gh auth login`, then `gh auth setup-git`)"
         } else if says(&sign_in) {
@@ -402,9 +653,9 @@ impl Coming {
         eprintln!("{TOOL_NAME}: fetching `{}` from {}", self.name, self.shown);
         let ask = ["clone", "--quiet", "--", &self.remote, "agent"];
         if let Err(why) = git(coming.path(), &ask, FETCHED_WITHIN) {
-            let why = without_secret(&why);
+            let why = self.clean(&why, None);
             let problem = format!("could not clone {}: {why}", self.shown);
-            return refuse("clone_failed", problem, self.reach(&why));
+            return refuse("clone_failed", problem, self.reach(&why, None));
         }
         let bundle = coming.path().join("agent");
         let Some(agent) = agent_json(&bundle) else {
@@ -440,6 +691,8 @@ impl Coming {
         if !self.is_v2(&bundle, remote) {
             return self.runs_on_v1(true);
         }
+        self.its_vault_opens_there(&bundle)?;
+        self.hears_of_this_one(Some(&agent))?;
         let put = self.mark(&bundle).and_then(|()| {
             std::fs::rename(&bundle, &self.bundle).map_err(|e| {
                 let to = self.bundle.display();
@@ -708,6 +961,10 @@ mod tests {
         ] {
             assert_eq!(without_secret(remote), shown);
         }
+        for quoted in ["p'w", "p`w", "p\"w", "p w"] {
+            let shown = without_sign_in(&format!("https://me:{quoted}@example.com/a.git"));
+            assert_eq!(shown, "https://example.com/a.git");
+        }
     }
 
     #[test]
@@ -715,6 +972,19 @@ mod tests {
         let one = plain("https://me:tok@example.com/a.ouro.git");
         assert_eq!(one, plain("https://example.com/a.ouro/"));
         assert_ne!(one, plain("https://example.com/b.ouro.git"));
+        for same in [
+            "git@Example.com:a.ouro.git",
+            "ssh://git@example.com:22/a.ouro",
+            "https://example.com:443/a.ouro.git/",
+        ] {
+            assert_eq!(one, plain(same), "{same}");
+        }
+        assert_ne!(one, plain("ssh://git@example.com:2222/a.ouro"));
+        assert_ne!(one, plain("https://example.com/A.ouro"));
+        let hub = plain("https://github.com/You/Ada.ouro.git");
+        assert_eq!(hub, plain("git@github.com:you/ada.ouro.git"));
+        assert_eq!(hub, plain("ssh://git@ssh.github.com:443/you/ada.ouro.git"));
+        assert_eq!(plain("file:///srv/ada.git"), plain("/srv/ada/"));
         assert!(is_local("../ada.git") && !is_local("example.com:ada.git"));
     }
 }
