@@ -643,21 +643,6 @@ fn a_reminder_and_a_watch_set_in_a_chat_say_so_privately() {
     }
 }
 
-#[test]
-fn copies_started_together_run_each_habit_and_task_once() {
-    let w = World::new();
-    let (a, b) = (w.start("mini"), w.start("studio"));
-    a.remind("bins", T0 + 3 * MINUTE);
-    b.remind("post", T0 + 3 * MINUTE);
-    w.pass(6 * MINUTE, &[&a, &b]);
-    for once in ["Take the pulse", "remember bins", "remember post"] {
-        assert_eq!(total(&[&a, &b], once), 1, "{once}");
-    }
-
-    w.pass(74 * MINUTE, &[&a, &b]);
-    assert_eq!(total(&[&a, &b], "Take the pulse"), 2);
-}
-
 #[cfg(unix)]
 #[test]
 fn pausing_a_habit_on_one_copy_pauses_all_live_copies_before_their_next_run() {
@@ -874,6 +859,20 @@ fn concurrent_habit_status_changes_converge_on_both_copies() {
         first_habit.body["frontmatter"]["_ouro_status_revision"],
         second_habit.body["frontmatter"]["_ouro_status_revision"]
     );
+}
+
+#[test]
+fn copies_started_together_run_each_habit_and_task_once() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    a.remind("bins", T0 + 3 * MINUTE);
+    b.remind("post", T0 + 3 * MINUTE);
+    w.pass(6 * MINUTE, &[&a, &b]);
+    for once in ["Take the pulse", "remember bins", "remember post"] {
+        assert_eq!(total(&[&a, &b], once), 1, "{once}");
+    }
+    w.pass(74 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "Take the pulse"), 2);
 }
 
 #[test]

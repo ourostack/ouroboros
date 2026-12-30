@@ -1457,9 +1457,6 @@ impl ToolExecutor for ScheduleTools {
     }
 }
 
-/// `text` with each `key: value` in `changes` set in its leading `---` frontmatter: replaced
-/// where the key is, added where it isn't, removed when the value is empty. `None` without
-/// frontmatter.
 const HABIT_STATUS_REVISION: &str = "_ouro_status_revision";
 
 fn habit_status_revision(text: &str) -> Option<&str> {
@@ -1508,6 +1505,9 @@ fn next_status_revision(current: Option<&str>, now_ms: u64) -> Result<String, St
     ))
 }
 
+/// `text` with each `key: value` in `changes` set in its leading `---` frontmatter: replaced
+/// where the key is, added where it isn't, removed when the value is empty. `None` without
+/// frontmatter.
 fn set_frontmatter(text: &str, changes: &[(&str, String)]) -> Option<String> {
     let rest = text.strip_prefix("---\n")?;
     let end = rest.find("\n---")?;

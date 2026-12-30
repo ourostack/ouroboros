@@ -6,7 +6,7 @@ Authoritative architecture reference: [`docs/rfc/0001-ouroboros-v2-rust-engine.m
 
 ## One-command migration: checked inventory and open work
 
-The command catalogs for [#3238](https://github.com/ourostack/ouroboros/issues/3238) were checked against main `7e992d60c95a82d37dd7a5c9d77aabc47c5ec448` on 2026-12-29. Caller sites and cancellation behavior below were checked on branch commit `a6db057`; differences from main are stated explicitly. **Exhaustive caller coverage and end-to-end command/flag/output compatibility remain unchecked**. This is not a removal list or a proposal to rewrite every operation in Rust. No command, installed setup, or cutover is changed here.
+The command catalogs for [#3238](https://github.com/ourostack/ouroboros/issues/3238) were checked against main `7e992d60c95a82d37dd7a5c9d77aabc47c5ec448` on 2026-12-29, not re-verified against subsequent main revisions. Caller sites below were checked on branch commit `a6db057`; cancellation and concurrency were independently read through `8645a51c` on 2026-12-30. Differences from the catalog's main snapshot are stated explicitly. **Exhaustive caller coverage and end-to-end command/flag/output compatibility remain unchecked**. This is not a removal list or a proposal to rewrite every operation in Rust. No command, installed setup, or cutover is changed here.
 
 ### Complete declared command-name catalogs
 
