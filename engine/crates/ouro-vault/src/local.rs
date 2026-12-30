@@ -58,10 +58,29 @@ impl LocalStore {
     pub fn read(&self, slot: &Slot) -> Result<Option<Secret>, VaultError> {
         match self.kind {
             StoreKind::MacosKeychain => {
-                let mut c = Command::new("security");
-                c.args(["find-generic-password", "-s", slot.service]);
-                c.args(["-a", &slot.account, "-w"]);
-                keychain_read(c, self.kind, slot)
+                let out = mac::read_secret(
+                    &[
+                        "find-generic-password",
+                        "-s",
+                        slot.service,
+                        "-a",
+                        &slot.account,
+                        "-w",
+                    ],
+                    Instant::now() + TOOL_WAIT,
+                )
+                .map_err(|e| {
+                    VaultError::failed(format!(
+                        "failed to read {} from macOS Keychain: {e}",
+                        slot.noun
+                    ))
+                })?;
+                let ran = Ran {
+                    status: out.code,
+                    said: Zeroizing::new(String::from_utf8_lossy(&out.stdout).trim().to_owned()),
+                    detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+                };
+                keychain_read_reply(ran, self.kind, slot)
             }
             StoreKind::LinuxSecretService => {
                 let mut c = Command::new("secret-tool");
@@ -342,6 +361,14 @@ pub(crate) fn keychain_failed(doing: &str, kind: StoreKind, ran: &Ran) -> VaultE
 
 fn keychain_read(cmd: Command, kind: StoreKind, slot: &Slot) -> Result<Option<Secret>, VaultError> {
     let ran = run(cmd, None, TOOL_WAIT);
+    keychain_read_reply(ran, kind, slot)
+}
+
+fn keychain_read_reply(
+    ran: Ran,
+    kind: StoreKind,
+    slot: &Slot,
+) -> Result<Option<Secret>, VaultError> {
     if ran.status == Some(0) {
         return Ok(Some(ran.said).filter(|s| !s.is_empty()));
     }
