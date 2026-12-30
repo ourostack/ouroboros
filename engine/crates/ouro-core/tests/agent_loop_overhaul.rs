@@ -683,6 +683,10 @@ fn a_turn_that_has_begun_its_first_step_takes_nothing_more_to_open_with() {
     assert!(format!("{opening:?}").contains("and from where?"));
     assert!(!turn.steer_before_first_step(2, || panic!("nobody would read it")));
     assert_eq!(turn.steering_len(), 0);
+    // One that ended before its first step takes nothing either.
+    let over = CancelToken::new();
+    over.take_unread();
+    assert!(!over.steer_before_first_step(1, || panic!("nobody would read it")));
 }
 
 #[test]

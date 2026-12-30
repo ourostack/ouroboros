@@ -195,7 +195,8 @@ struct Guidance {
 struct Steering {
     queued: Vec<Guidance>,
     read: Vec<String>,
-    /// Whether the turn has begun its first step, or whoever runs it has read its guidance.
+    /// Whether the turn has begun its first step or is over, or whoever runs it has read its
+    /// guidance.
     begun: bool,
 }
 
@@ -539,7 +540,7 @@ impl CancelToken {
     }
 
     /// Queues what `words` gives, sent at `sent_ms`, for the turn to read with its first step.
-    /// False when it has begun that step or `words` gives nothing. The turn can't begin while
+    /// False when it has begun that step, is over, or `words` gives nothing. The turn can't begin while
     /// `words` runs, and `words` isn't run once it has.
     pub fn steer_before_first_step(
         &self,
@@ -734,7 +735,13 @@ impl CancelToken {
 
     /// Closes a mailbox without treating its remaining guidance as read.
     pub fn take_unread(&self) -> (usize, SteerNotes) {
-        let Steering { queued: left, read } = std::mem::take(&mut *self.steering());
+        let closed = Steering {
+            begun: true,
+            ..Steering::default()
+        };
+        let Steering {
+            queued: left, read, ..
+        } = std::mem::replace(&mut *self.steering(), closed);
         (
             left.len(),
             SteerNotes {
