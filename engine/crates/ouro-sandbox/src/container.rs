@@ -114,6 +114,8 @@ pub fn prepare(
     command.args(argv);
     Ok(Launch {
         command,
+        #[cfg(windows)]
+        windows_shell_source: None,
         backend: BackendKind::Container {
             runtime: config.runtime,
         },

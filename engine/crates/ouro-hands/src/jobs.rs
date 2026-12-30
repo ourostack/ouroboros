@@ -186,14 +186,16 @@ impl JobManager {
         limit_ms: Option<u64>,
         command: &str,
         cwd: &Path,
-        exit: Option<&Path>,
+        _exit: Option<&Path>,
     ) -> Result<CommandSpec, JobError> {
         // Only the agent's command gets normal checkout modes. The job's outer shell
         // keeps the daemon's mask when it writes the exit file.
+        #[cfg(not(windows))]
         const RUN: &str = r#"umask 022 && exec /bin/sh -c "$1""#;
-        let mut cmd = if cfg!(windows) {
-            CommandSpec::new("cmd", &["/C", command], cwd)
-        } else if let Some(exit) = exit {
+        #[cfg(windows)]
+        let mut cmd = CommandSpec::windows_shell(command, cwd);
+        #[cfg(not(windows))]
+        let mut cmd = if let Some(exit) = _exit {
             CommandSpec::new(
                 "/bin/sh",
                 &[
