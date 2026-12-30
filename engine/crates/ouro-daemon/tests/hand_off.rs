@@ -737,7 +737,10 @@ fn a_chats_turn_holds_looks_records_talk_and_hand_off() {
         assert_eq!(requests.len(), 1);
         let prompt = newest_prompt(&requests[0]);
         assert!(!prompt.contains("start it with hand_off"), "{prompt}");
-        assert!(!prompt.contains("hand off the edit to your psyche"), "{prompt}");
+        assert!(
+            !prompt.contains("hand off the edit to your psyche"),
+            "{prompt}"
+        );
     }
     // Nobody's next message waits there, or the turn couldn't hand anything off.
     for (sense, trust) in [
