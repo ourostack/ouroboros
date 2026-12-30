@@ -1,20 +1,33 @@
 //! Which desk cards a text names, by `track/slug`. The board and the note to the agent's other
 //! copies both ask here, so a watch counts for the same card on every machine.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// The agent's desks, read once for all the texts of a turn or a note.
 pub(crate) struct CardDesks {
     roots: Vec<PathBuf>,
+    /// What each folder has in it, so that many texts naming cards cost one look at each.
+    listed: RefCell<HashMap<PathBuf, Rc<Vec<String>>>>,
 }
 
 impl CardDesks {
     pub(crate) fn read(bundle_root: &Path) -> Self {
         let roots = ouro_mind::bundle::desk_roots(bundle_root);
         let roots = roots.into_iter().map(|(_, root)| root).collect();
-        Self { roots }
+        Self {
+            roots,
+            listed: RefCell::default(),
+        }
+    }
+
+    fn folders(&self, dir: &Path) -> Rc<Vec<String>> {
+        let mut listed = self.listed.borrow_mut();
+        let found = listed.entry(dir.to_path_buf());
+        Rc::clone(found.or_insert_with(|| Rc::new(folders(dir))))
     }
 
     /// The cards that exist and that `text` names, whatever their state and archived or not.
@@ -36,14 +49,17 @@ impl CardDesks {
         if text.contains('/') {
             for root in &self.roots {
                 for desk in [root.join("_archive"), root.clone()] {
-                    for track in folders(&desk) {
+                    for track in self.folders(&desk).iter() {
                         if !text.contains(&format!("{}/", track.to_lowercase())) {
                             continue;
                         }
-                        let track_dir = desk.join(&track);
+                        let track_dir = desk.join(track);
                         for dir in [track_dir.join("_archive"), track_dir] {
-                            for slug in folders(&dir) {
+                            for slug in self.folders(&dir).iter() {
                                 let id = format!("{track}/{slug}");
+                                if found.iter().any(|(_, read)| *read == id) {
+                                    continue;
+                                }
                                 let places = found_at(&id);
                                 if !places.is_empty() && dir.join(slug).join("task.md").exists() {
                                     found.extend(places);
@@ -188,5 +204,13 @@ mod tests {
             let found: Vec<_> = desks.named(text, []).into_iter().collect();
             assert_eq!(found, cards, "{text}");
         }
+        // Every folder was listed once, and a card already read needs no second look.
+        fs::remove_dir_all(root.join("desk")).unwrap();
+        assert!(desks.named("trips/boat", []).is_empty());
+        let read = ["trips/boat".to_string()];
+        assert_eq!(desks.named("trips/boat", &read), read.into());
+        fs::create_dir_all(root.join("desk/trips/new")).unwrap();
+        fs::write(root.join("desk/trips/new/task.md"), "").unwrap();
+        assert!(desks.named("trips/new", []).is_empty());
     }
 }

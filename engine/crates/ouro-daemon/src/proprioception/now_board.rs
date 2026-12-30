@@ -473,7 +473,7 @@ impl View<'_> {
                 }
             }
             // Its machine may lack the card, or be on a build that misses some names.
-            let named = desks.named(&watch.words(), open.updated.keys());
+            let named = desks.named(&watch.words(), &open.known);
             let live = named.iter().filter(|id| open.updated.contains_key(*id));
             watch.cards.extend(live.cloned());
             if watch.standing && watch.cards.is_empty() {
@@ -482,7 +482,7 @@ impl View<'_> {
         }
         let named: Vec<_> = live
             .iter()
-            .map(|(_, words)| desks.named(words, open.updated.keys()))
+            .map(|(_, words)| desks.named(words, &open.known))
             .collect();
         let mut assigned = HashSet::new();
         for ((task, _), cards) in live.iter().zip(&named) {
@@ -1435,6 +1435,12 @@ mod tests {
             )
             .unwrap();
         }
+        for (card, status) in [("held", "paused"), ("over", "done")] {
+            let dir = root.path().join("desk/site").join(card);
+            std::fs::create_dir_all(&dir).unwrap();
+            let page = format!("---\nstatus: {status}\n---\n");
+            std::fs::write(dir.join("task.md"), page).unwrap();
+        }
         let desk = Desk::seen_by(&view, now).unwrap();
         // A second scan would lose every card. Reading every old lane would hit bad history.
         std::fs::rename(root.path().join("desk"), root.path().join("gone")).unwrap();
@@ -1457,7 +1463,23 @@ mod tests {
             "created_by_session": "artist"});
         arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "later", &task)
             .unwrap();
-        let text = view.board(now, Some(&desk)).render().unwrap();
+        for (id, prompt) in [
+            ("held", "Call Sam about site/held"),
+            ("over", "Call Sam about site/over"),
+            ("any", "Call Sam"),
+        ] {
+            let task = json!({"id": id, "title": id, "prompt": prompt, "schedule": "once",
+                "status": "active", "enabled": true, "one_shot": false});
+            arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, id, &task)
+                .unwrap();
+            let watch = json!({"job_id": id, "command": "sleep 600", "cwd": "/", "wake_on": "line",
+                "pattern": "ACT", "max_wakes": 100, "expires_at_ms": now + 3_600_000});
+            arc.put_record(ouro_arc::KIND_JOB_MONITORS, id, &watch)
+                .unwrap();
+        }
+        let board = view.board(now, Some(&desk));
+        assert_eq!(board.unnamed, ["Call Sam"]);
+        let text = board.render().unwrap();
         assert!(text.contains("site/page-0 (updated 44h ago)"), "{text}");
         assert!(text.ends_with("; 122 more"), "{text}");
         assert!(!text.contains("unknown"), "{text}");
