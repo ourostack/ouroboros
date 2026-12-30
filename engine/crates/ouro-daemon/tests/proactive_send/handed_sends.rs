@@ -1168,7 +1168,8 @@ fn a_turn_an_approval_paused_goes_on_after_other_turns_trimmed_the_chat() {
             _ => Err(ModelError::Unavailable("down".into())),
         })));
     let trim = || {
-        let long = ScriptedModel::new(Box::new(|_, _| Ok(reply(400_000))));
+        // Large enough that requests leave out this turn's message too.
+        let long = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_500_000))));
         turn(&world, "Anything new?", Trust::Family, &long);
         let later = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
         let trimmed = turn(&world, "And now?", Trust::Family, &later);
