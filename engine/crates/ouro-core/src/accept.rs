@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::polled;
+
 /// The pause before trying again when the system refuses a connection, on either side.
 const RETRY: Duration = Duration::from_millis(10);
 
@@ -35,7 +37,8 @@ fn finish_refusal_within(mut stream: &TcpStream, patience: Duration) {
         if stream.set_read_timeout(Some(left)).is_err() {
             return;
         }
-        match stream.read(&mut dropped) {
+        // Waits before it reads, because on Windows a read that times out isn't safe.
+        match polled::wait(stream).and_then(|_| stream.read(&mut dropped)) {
             Ok(1..) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Ok(0) | Err(_) => return,

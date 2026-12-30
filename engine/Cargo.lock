@@ -1187,6 +1187,7 @@ dependencies = [
  "jiff",
  "regex",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1347,7 +1348,6 @@ name = "ouro-sense-sdk"
 version = "0.1.0"
 dependencies = [
  "ouro-core",
- "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
