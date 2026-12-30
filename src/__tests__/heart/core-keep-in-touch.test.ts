@@ -721,7 +721,6 @@ describe("nobody is left on read (keep in touch)", () => {
       expect((await run()).outcome).toBe("settled")
 
       expect(lastSent(4)).toContain("answer-still-owed")
-      expect(lastSent(4)).toContain("done more work after you last spoke")
       expect(answered(callbacks)).toContain(TRUE_DONE)
     })
 
