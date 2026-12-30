@@ -752,7 +752,7 @@ impl WireCapture {
             Arc::default(),
             usize::MAX,
             drop,
-            move |stream| serve_wire_request(stream, &seen),
+            move |stream| serve_wire_request(&stream, &seen),
         )?;
         Ok(Self { accept, bodies })
     }
@@ -783,9 +783,9 @@ fn anthropic_sse_reply(text: &str) -> String {
     .collect()
 }
 
-fn serve_wire_request(mut stream: Arc<TcpStream>, bodies: &Mutex<Vec<Vec<u8>>>) {
+fn serve_wire_request(mut stream: &TcpStream, bodies: &Mutex<Vec<Vec<u8>>>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut reader = BufReader::new(Arc::clone(&stream));
+    let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).is_err() {
         return;

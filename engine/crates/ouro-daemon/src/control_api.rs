@@ -544,9 +544,9 @@ impl ControlServer {
             listener,
             stop,
             MAX_CONNECTIONS,
-            |mut stream| {
+            |stream| {
                 let _ = write_http(
-                    &mut stream,
+                    &stream,
                     &HttpResp::json(
                         503,
                         "Service Unavailable",
@@ -643,7 +643,7 @@ impl HttpResp {
     }
 }
 
-fn write_http(stream: &mut Arc<TcpStream>, resp: &HttpResp) -> std::io::Result<()> {
+fn write_http(mut stream: &TcpStream, resp: &HttpResp) -> std::io::Result<()> {
     let mut head = format!("HTTP/1.1 {} {}\r\n", resp.code, resp.reason);
     for (k, v) in &resp.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
@@ -863,20 +863,20 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn handle_connection(state: &Arc<ServerState>, mut stream: Arc<TcpStream>) {
+fn handle_connection(state: &Arc<ServerState>, stream: Arc<TcpStream>) {
     let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
     let mut reader = BufReader::new(PolledStream::new(Arc::clone(&stream)));
     let req = match read_http_request(&mut reader) {
         Ok(r) => r,
         Err(resp) => {
-            let _ = write_http(&mut stream, &resp);
+            let _ = write_http(&stream, &resp);
             return;
         }
     };
     if !loopback_headers_ok(&req) {
         let _ = write_http(
-            &mut stream,
+            &stream,
             &HttpResp::err(
                 403,
                 "Forbidden",
@@ -900,7 +900,7 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: Arc<TcpStream>) {
                 "Authorization: Bearer <token> header is required for WS /v1/events",
             );
             r.headers.push(("WWW-Authenticate", "Bearer".into()));
-            let _ = write_http(&mut stream, &r);
+            let _ = write_http(&stream, &r);
             return;
         }
         handle_websocket(state, &req, reader, stream);
@@ -914,7 +914,7 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: Arc<TcpStream>) {
             "Authorization: Bearer <token> header is required",
         );
         r.headers.push(("WWW-Authenticate", "Bearer".into()));
-        let _ = write_http(&mut stream, &r);
+        let _ = write_http(&stream, &r);
         return;
     }
     if req.method == "POST" && req.path.trim_end_matches('/') == "/v1/turns/stream" {
@@ -922,7 +922,7 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: Arc<TcpStream>) {
         return;
     }
     let resp = dispatch_http(state, &req, &stream);
-    let _ = write_http(&mut stream, &resp);
+    let _ = write_http(&stream, &resp);
 }
 
 fn parse_json_body(body: &[u8]) -> std::result::Result<Value, HttpResp> {
@@ -1939,7 +1939,7 @@ fn turn_error(e: &DaemonError) -> Value {
 /// reply is saved to the session as always; `POST /v1/turns/{session}/cancel` stops it. A client
 /// that waits with nobody watching sends `"unattended": true`, so a turn that stands still is
 /// stopped as if the client had gone.
-fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: Arc<TcpStream>) {
+fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, stream: Arc<TcpStream>) {
     let asked = parse_json_body(&req.body).and_then(|body| {
         let Some(session) = body
             .get("session")
@@ -1962,7 +1962,7 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: Arc<TcpStrea
     let (turn_req, unattended) = match asked {
         Ok(r) => r,
         Err(resp) => {
-            let _ = write_http(&mut stream, &resp);
+            let _ = write_http(&stream, &resp);
             return;
         }
     };
@@ -1977,9 +1977,9 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: Arc<TcpStrea
                 Connection: close\r\n\r\n";
     // Each event goes out as it is written, not held back to share a packet with the next.
     let _ = stream.set_nodelay(true);
-    if stream
+    if (&*stream)
         .write_all(head.as_bytes())
-        .and_then(|()| stream.flush())
+        .and_then(|()| (&*stream).flush())
         .is_err()
     {
         return;
@@ -1997,7 +1997,7 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: Arc<TcpStrea
     };
     let model = turn_model(&turn, state.lanes.executor(lane), Some(Arc::new(narration)));
     let (delivered, ran) = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || write_frames(stream, &unsent));
+        let writer = scope.spawn(move || write_frames(&stream, &unsent));
         let last = LastFrame(Some(frames.clone()));
         let mut on_delta = |text: &str| {
             let _ = frames.send(Frame::event("delta", &json!({"text": text})));
@@ -2074,7 +2074,7 @@ impl Drop for LastFrame {
 /// Writes a streamed turn's frames as they come, and a comment when there has been nothing to
 /// say for [`STREAM_HEARTBEAT`], until the last frame. `false` when the client did not get them
 /// all.
-fn write_frames(mut stream: Arc<TcpStream>, frames: &Receiver<Frame>) -> bool {
+fn write_frames(mut stream: &TcpStream, frames: &Receiver<Frame>) -> bool {
     loop {
         let (text, last) = match frames.recv_timeout(STREAM_HEARTBEAT) {
             Ok(Frame::Event(text)) => (text, false),
@@ -2415,11 +2415,11 @@ fn handle_websocket(
     state: &Arc<ServerState>,
     req: &HttpReq,
     mut reader: BufReader<PolledStream>,
-    mut stream: Arc<TcpStream>,
+    stream: Arc<TcpStream>,
 ) {
     let Some(key) = req.header("sec-websocket-key") else {
         let _ = write_http(
-            &mut stream,
+            &stream,
             &HttpResp::err(
                 400,
                 "Bad Request",
@@ -2436,11 +2436,13 @@ fn handle_websocket(
          Connection: Upgrade\r\n\
          Sec-WebSocket-Accept: {accept}\r\n\r\n"
     );
+    let mut stream = PolledStream::new(stream);
     if stream.write_all(handshake.as_bytes()).is_err() || stream.flush().is_err() {
         return;
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream
+        .get_ref()
+        .set_write_timeout(Some(Duration::from_secs(10)));
     let _ = reader
         .get_ref()
         .get_ref()

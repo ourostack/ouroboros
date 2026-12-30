@@ -49,17 +49,17 @@ fn until_ready(stream: &TcpStream) -> Result<()> {
 impl Read for PolledStream {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         wait(&self.0)?;
-        self.0.read(buf)
+        (&*self.0).read(buf)
     }
 }
 
 impl Write for PolledStream {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        self.0.write(buf)
+        (&*self.0).write(buf)
     }
 
     fn flush(&mut self) -> Result<()> {
-        self.0.flush()
+        (&*self.0).flush()
     }
 }
 

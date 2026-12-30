@@ -133,10 +133,10 @@ mod tests {
             bind_loopback("127.0.0.1:0").unwrap(),
             Arc::default(),
             max,
-            |mut stream| stream.write_all(b"busy").unwrap(),
-            |mut stream| {
-                stream.write_all(b"hello").unwrap();
-                let _ = stream.read(&mut [0]);
+            |stream| (&*stream).write_all(b"busy").unwrap(),
+            |stream| {
+                (&*stream).write_all(b"hello").unwrap();
+                let _ = (&*stream).read(&mut [0]);
             },
         )
         .unwrap()
@@ -214,9 +214,9 @@ mod tests {
             Arc::default(),
             1,
             drop,
-            move |mut stream| {
+            move |stream| {
                 *started.lock().unwrap() = Some(program());
-                stream.write_all(b"hello").unwrap();
+                (&*stream).write_all(b"hello").unwrap();
                 panic!("a handler that fails, as this test needs");
             },
         )
@@ -234,9 +234,9 @@ mod tests {
             let copies = Arc::new(Mutex::new(Vec::new()));
             let answer = |text: &'static str| {
                 let copies = Arc::clone(&copies);
-                move |mut stream: Arc<TcpStream>| {
+                move |stream: Arc<TcpStream>| {
                     copies.lock().unwrap().push(stream.try_clone().unwrap());
-                    stream.write_all(text.as_bytes()).unwrap();
+                    (&*stream).write_all(text.as_bytes()).unwrap();
                 }
             };
             let accept = AcceptLoop::start(
