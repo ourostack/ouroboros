@@ -642,6 +642,78 @@ fn a_reminder_and_a_watch_set_in_a_chat_say_so_privately() {
 }
 
 #[test]
+fn another_machine_answers_a_peer_only_while_its_direct_observation_is_fresh() {
+    use ouro_daemon::senses::peers::{DARK_AFTER, Peer, check};
+
+    let w = World::new();
+    for machine in ["mini", "studio"] {
+        let dir = w.root(machine).join("state/senses/a2a");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("peers.json"),
+            json!([{"name":"Fern", "did":"did:key:synthetic-fern", "url":"http://fern.example.invalid:9"}]).to_string(),
+        )
+        .unwrap();
+    }
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    a.copies.beat();
+    b.copies.beat();
+    a.copies.beat();
+    let look = |copy: &Copy, probe: &dyn Fn(&Peer) -> Result<Value, String>| {
+        check(
+            &copy.daemon,
+            probe,
+            &|_, _| None,
+            &|_| Some(String::new()),
+            &|_| false,
+            &|_, _| Err("unavailable".into()),
+            &|| Ok(json!({"BackendState":"Running"})),
+        )
+        .unwrap()
+    };
+    look(&b, &|_| Ok(json!({})));
+    w.clock.advance(1);
+    b.copies.beat();
+    a.copies.beat();
+    for _ in 0..DARK_AFTER {
+        assert!(look(&a, &|_| Err("connection timed out".into())).is_empty());
+    }
+    assert!(
+        a.store
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .all(|task| !task.title.contains("Fern"))
+    );
+    w.clock.advance(2 * MINUTE);
+    let mut lines = Vec::new();
+    for _ in 0..DARK_AFTER {
+        lines.extend(look(&a, &|_| Err("connection timed out".into())));
+    }
+    assert_eq!(lines, ["a2a Fern dark fern"]);
+    assert!(
+        a.store
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .any(|task| task.title.contains("Fern") && task.status == "active")
+    );
+    look(&b, &|_| Ok(json!({})));
+    w.clock.advance(1);
+    b.copies.beat();
+    a.copies.beat();
+    assert!(look(&a, &|_| Err("connection timed out".into())).is_empty());
+    assert!(
+        a.store
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .all(|task| !task.title.contains("Fern") || task.status != "active")
+    );
+    assert_eq!(look(&a, &|_| Ok(json!({}))), ["a2a Fern back fern"]);
+}
+
+#[test]
 fn copies_started_together_run_each_habit_and_task_once() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));

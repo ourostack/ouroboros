@@ -34,6 +34,7 @@
 //! The peer watch is on whenever the bundle has an A2A peers file; there is nothing to set.
 
 use crate::Daemon;
+use crate::heart::copies::PeerAnswer;
 use crate::senses::events::{TAILNET, append, remember, remembered};
 use ouro_core::exec::Trust;
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -53,6 +54,9 @@ pub const DARK_AFTER: u32 = 3;
 /// What this watch remembers, beside the tailnet watch's.
 const A2A: &str = "a2a-peers";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Chosen for #5248 on 2026-12-30 as a tentative bound above a normal probe, only before an
+/// unconfirmed dark verdict. It reduces transient false alarms without delaying every check.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often each peer's doctor is read. Slugger and Ouroboros chose 30 minutes for the scripts
 /// this replaces (2026-12-22): soon enough to help, rare enough not to load the peer.
 pub const READ_EVERY: Duration = Duration::from_secs(30 * 60);
@@ -870,6 +874,20 @@ pub fn check(
     doctor: ReadDoctor<'_>,
     local: LocalTailscale<'_>,
 ) -> std::io::Result<Vec<String>> {
+    check_confirming(daemon, probe, probe, runs, commands, kvm, doctor, local)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_confirming(
+    daemon: &Daemon,
+    probe: &dyn Fn(&Peer) -> Result<Value, String>,
+    confirm: &dyn Fn(&Peer) -> Result<Value, String>,
+    runs: &dyn Fn(&str, &str) -> Option<bool>,
+    commands: &dyn Fn(&str) -> Option<String>,
+    kvm: &dyn Fn(&str) -> bool,
+    doctor: ReadDoctor<'_>,
+    local: LocalTailscale<'_>,
+) -> std::io::Result<Vec<String>> {
     let lock = daemon.session_lock("sense:a2a-peer-watch");
     let _guard = lock
         .lock()
@@ -882,11 +900,18 @@ pub fn check(
     let before = known.clone();
     let mut lines = Vec::new();
     let watched = peers(root);
-    let results: Vec<_> = watched.iter().map(probe).collect();
+    let results: Vec<_> = watched
+        .iter()
+        .map(|peer| {
+            let result = probe(peer);
+            (result, daemon.clock().now_ms())
+        })
+        .collect();
+    let mut answers = Vec::new();
     let affected: Vec<_> = watched
         .iter()
         .zip(&results)
-        .filter(|(peer, result)| {
+        .filter(|(peer, (result, _))| {
             tailnet_card(peer)
                 && result.is_err()
                 && !result.as_ref().is_err_and(|why| why == SENSE_ALONE)
@@ -952,7 +977,7 @@ pub fn check(
     {
         local_outage(daemon, &mut outage, state, &affected, &watched)?;
     }
-    for (peer, result) in watched.into_iter().zip(results) {
+    for (peer, (mut result, mut answer_at)) in watched.into_iter().zip(results) {
         let seen = known.entry(peer.name.clone()).or_default();
         if local_state.as_deref().is_some_and(|s| s != "Running")
             && tailnet_card(&peer)
@@ -971,7 +996,63 @@ pub fn check(
             };
             continue;
         }
+        if result.is_err()
+            && !result.as_ref().is_err_and(|why| why == SENSE_ALONE)
+            && daemon
+                .copies()
+                .is_some_and(|copies| copies.peer_answered_elsewhere(&peer.did, &peer.card_url))
+        {
+            if let Some(id) = seen.wake.take() {
+                cancel_wake(daemon, &id)?;
+            }
+            *seen = Seen {
+                machine: seen.machine.clone(),
+                agent: seen.agent.clone(),
+                doctor: seen.doctor.clone(),
+                recovery_due: seen.recovery_due || seen.dark || seen.link_broken,
+                ..Seen::default()
+            };
+            continue;
+        }
+        seen.sense_alone = result.as_ref().is_err_and(|why| why == SENSE_ALONE);
+        let on = |host: &str| match tailnet.get(host) {
+            Some(false) => Some(String::new()),
+            _ => commands(host),
+        };
+        // Only a machine its own card named: the one in its `url` can be this one, as a proxy.
+        // A record from before the agent was kept has only the name in the peers file, a guess, so
+        // only a daemon that runs by that name counts.
+        let there = seen.machine.clone().zip(seen.agent.clone());
+        let guess = seen.machine.clone().zip(plain(&peer.name));
+        let daemon_runs = || match &there {
+            Some((host, agent)) => runs(host, agent),
+            None => guess
+                .as_ref()
+                .and_then(|(host, name)| runs(host, name).filter(|up| *up)),
+        };
+        let previous = seen.clone();
+        let mut line = observe(seen, &peer, result.is_ok(), &daemon_runs, &on);
+        if !previous.dark
+            && seen.dark
+            && !seen.daemon_down
+            && result.as_ref().is_err_and(|why| {
+                let why = why.to_ascii_lowercase();
+                why.contains("timeout") || why.contains("timed out")
+            })
+            && let Ok(card) = confirm(&peer)
+        {
+            result = Ok(card);
+            answer_at = daemon.clock().now_ms();
+            *seen = previous;
+            seen.sense_alone = false;
+            line = observe(seen, &peer, true, &daemon_runs, &on);
+        }
         if let Ok(card) = &result {
+            answers.push(PeerAnswer {
+                did: peer.did.clone(),
+                url: peer.card_url.clone(),
+                at_ms: answer_at,
+            });
             let machine = card["metadata"]["ouro"]["machine"].as_str();
             seen.machine = machine.and_then(machine_name);
             let agent = card["name"].as_str().filter(|n| plain(n).is_some());
@@ -999,23 +1080,7 @@ pub fn check(
                 }
             }
         }
-        seen.sense_alone = result.as_ref().is_err_and(|why| why == SENSE_ALONE);
-        let on = |host: &str| match tailnet.get(host) {
-            Some(false) => Some(String::new()),
-            _ => commands(host),
-        };
-        // Only a machine its own card named: the one in its `url` can be this one, as a proxy.
-        // A record from before the agent was kept has only the name in the peers file, a guess, so
-        // only a daemon that runs by that name counts.
-        let there = seen.machine.clone().zip(seen.agent.clone());
-        let guess = seen.machine.clone().zip(plain(&peer.name));
-        let daemon_runs = || match &there {
-            Some((host, agent)) => runs(host, agent),
-            None => guess
-                .as_ref()
-                .and_then(|(host, name)| runs(host, name).filter(|up| *up)),
-        };
-        let Some(line) = observe(seen, &peer, result.is_ok(), &daemon_runs, &on) else {
+        let Some(line) = line else {
             continue;
         };
         if let Some(id) = seen.wake.take() {
@@ -1028,6 +1093,9 @@ pub fn check(
         lines.push(line);
     }
     append(root, &lines)?;
+    if let Some(copies) = daemon.copies() {
+        copies.set_peer_answers(answers);
+    }
     if known != before {
         remember(root, A2A, &known)?;
     }
@@ -1182,7 +1250,11 @@ fn wake(
 /// Fetches a peer's agent card. A card that names another agent's DID is not this peer's answer,
 /// and neither is one whose sense says its daemon is gone.
 pub fn probe_card(peer: &Peer) -> Result<Value, String> {
-    let answer = ureq::get(&peer.card_url).timeout(PROBE_TIMEOUT).call();
+    probe_card_with_timeout(peer, PROBE_TIMEOUT)
+}
+
+fn probe_card_with_timeout(peer: &Peer, timeout: Duration) -> Result<Value, String> {
+    let answer = ureq::get(&peer.card_url).timeout(timeout).call();
     let text = answer.map_err(|e| e.to_string())?.into_string();
     let card: Value = serde_json::from_str(&text.map_err(|e| e.to_string())?)
         .map_err(|e| format!("its agent card is not JSON: {e}"))?;
@@ -1215,9 +1287,10 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
         .name("ouro-peer-watch".into())
         .spawn(move || {
             while !crate::senses::events::wait_stopped(&stop, CHECK_EVERY) {
-                if let Err(error) = check(
+                if let Err(error) = check_confirming(
                     &daemon,
                     &probe_card,
+                    &|peer| probe_card_with_timeout(peer, CONFIRM_TIMEOUT),
                     &daemon_there,
                     &commands_on,
                     &kvm_here,
@@ -1287,6 +1360,72 @@ pub fn report(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_confirmation_is_separate_and_only_for_an_unknown_timeout() {
+        for (error, confirmed, expected_confirmations) in [
+            ("connection timed out", true, 1),
+            ("connection timed out", false, 1),
+            ("connection refused", true, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::create_dir_all(root.join("psyche")).unwrap();
+            std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+            std::fs::write(
+                root.join("agent.json"),
+                json!({
+                    "name":"watcher",
+                    "outward":{"provider":"synthetic","model":"synthetic"},
+                    "inner":{"provider":"synthetic","model":"synthetic"},
+                    "senses":{"a2a":{"enabled":true}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let peers = root.join("state/senses/a2a");
+            std::fs::create_dir_all(&peers).unwrap();
+            std::fs::write(
+                peers.join("peers.json"),
+                json!([{"name":"Fern","did":"did:key:fern","url":"http://fern.example.invalid:9"}])
+                    .to_string(),
+            )
+            .unwrap();
+            let daemon = Daemon::open(root).unwrap();
+            let confirmations = std::cell::Cell::new(0);
+            let confirm = |_: &Peer| {
+                confirmations.set(confirmations.get() + 1);
+                if confirmed {
+                    Ok(json!({}))
+                } else {
+                    Err("still unavailable".into())
+                }
+            };
+            for _ in 0..DARK_AFTER {
+                check_confirming(
+                    &daemon,
+                    &|_| Err(error.into()),
+                    &confirm,
+                    &|_, _| None,
+                    &|_| Some(String::new()),
+                    &|_| false,
+                    &|_, _| Err("unavailable".into()),
+                    &|| Err("unavailable".into()),
+                )
+                .unwrap();
+            }
+            assert_eq!(confirmations.get(), expected_confirmations);
+            assert_eq!(
+                daemon
+                    .arc_store()
+                    .unwrap()
+                    .list_scheduled_tasks()
+                    .unwrap()
+                    .len(),
+                usize::from(!confirmed || expected_confirmations == 0)
+            );
+        }
+    }
 
     #[test]
     fn peer_reminders_keep_the_first_notice_but_skip_fixes_that_need_a_person()
