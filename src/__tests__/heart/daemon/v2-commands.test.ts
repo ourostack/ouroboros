@@ -64,7 +64,10 @@ afterEach(() => {
 describe("commands ouro-v2 does", () => {
   it.each([
     [["sessions", "--show", "s1", "--message", "m1", "--limit", "5", "--json"], "sessions"],
+    [["sessions", "s1"], "sessions"],
+    [["sessions", "--session", "s1"], "sessions"],
     [["obligations", "--status", "all", "--friend", "Ari"], "obligations"],
+    [["obligations", "--all", "--to", "Ari"], "obligations"],
     [["memory", "search", "coffee", "order", "--kind", "note"], "memory search"],
     [["ax", "usage", "--days=7"], "ax usage"],
     [["flight", "XY123", "2027-03-04", "--from", "JFK", "--watch", "trip"], "flight"],

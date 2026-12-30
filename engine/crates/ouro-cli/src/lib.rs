@@ -934,7 +934,7 @@ const COMMANDS: &[Command] = &[
             Flag::number(
                 "limit",
                 1,
-                ouro_arc::MAX_MEMORY_LIMIT as u64,
+                memory_cli::MEMORY_SEARCH_MAX_LIMIT as u64,
                 "Most memories to show, 1 to 30 (default: 10)",
             ),
         ],
@@ -966,13 +966,13 @@ const COMMANDS: &[Command] = &[
                 "friend",
                 "Only promises to this friend: a friend id, or a name only one friend has",
             ),
-            Flag::str_opt("to", "Alias for --friend"),
+            Flag::str_opt("to", "Alias for --friend").shown_as("friend"),
             Flag::bool_opt("all", "Include closed promises, like --status all"),
             Flag::number(
                 "limit",
                 1,
-                ouro_arc::MAX_MEMORY_LIMIT as u64,
-                "Most promises to show, 1 to 30 (default: 30)",
+                memory_cli::OBLIGATIONS_MAX_LIMIT as u64,
+                "Most promises to show, 1 to 200 (default: 30)",
             ),
         ],
         refusals: &[
@@ -1278,7 +1278,13 @@ const COMMANDS: &[Command] = &[
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
-        args: &[],
+        args: &[Arg {
+            name: "command",
+            description: "Command to show help for",
+            required: false,
+            rest: true,
+            listed_by: None,
+        }],
         flags: &[],
         refusals: &[],
         example: "ouro-v2 help --json",
@@ -1648,9 +1654,7 @@ fn parse_command(
             return Err(Usage {
                 thing: typed.clone(),
                 problem: format!("unknown command `{typed}`"),
-                fix: format!(
-                    "run `{TOOL_NAME} {s}` (or `{TOOL_NAME} help --json` to list all commands)"
-                ),
+                fix: format!("run `{TOOL_NAME} {s}`"),
                 valid: COMMANDS.iter().map(|c| c.name.to_string()).collect(),
             });
         }
@@ -1696,10 +1700,7 @@ fn parse_command(
                     command.example
                 ),
                 (None, None) if !valid.is_empty() => {
-                    format!(
-                        "use one of {} (see `{TOOL_NAME} help --json`)",
-                        valid.join(", ")
-                    )
+                    format!("use one of {}", valid.join(", "))
                 }
                 (None, None) => format!("remove `--{name}`; `{}` takes no flags", command.name),
             };
@@ -1793,17 +1794,13 @@ fn parse_command(
         if usize::from(positional.is_some())
             + usize::from(alias.is_some())
             + usize::from(flags.contains_key("show"))
-            + usize::from(flags.contains_key("message"))
             > 1
         {
             return Err(Usage {
                 thing: "sessions".into(),
                 problem: "more than one session selector was given".into(),
-                fix: "pass one session id, --session, --show or --message".into(),
-                valid: vec![
-                    "--show <session-id>".into(),
-                    "--message <message-id>".into(),
-                ],
+                fix: "pass one session id, --session or --show".into(),
+                valid: vec!["--show <session-id>".into()],
             });
         }
         if let Some(session) = positional.or(alias) {
@@ -4704,7 +4701,8 @@ fn execute(
 ) -> std::result::Result<ExecResult, Usage> {
     if p.command == "help" {
         if let Some(command) = arg(p, "command")
-            && let Some((c, _)) = lookup(&command.split_whitespace().collect::<Vec<_>>())
+            && let Some((c, consumed)) = lookup(&command.split_whitespace().collect::<Vec<_>>())
+            && consumed == command.split_whitespace().count()
         {
             let mut lines = vec![command_usage(c), String::new(), c.summary.to_string()];
             if !c.aliases.is_empty() {
@@ -4735,11 +4733,19 @@ fn execute(
                 json: command_manifest(c),
             });
         }
-        if let Some(group) = arg(p, "group") {
+        if let Some(group) = arg(p, "group").or_else(|| arg(p, "command")) {
             let commands: Vec<&Command> = COMMANDS
                 .iter()
                 .filter(|c| c.name.starts_with(&format!("{group} ")))
                 .collect();
+            if commands.is_empty() {
+                return Err(Usage {
+                    thing: group.into(),
+                    problem: format!("unknown command `{group}`"),
+                    fix: format!("run `{TOOL_NAME} --help` to list valid commands"),
+                    valid: COMMANDS.iter().map(|c| c.name.to_string()).collect(),
+                });
+            }
             let text = commands
                 .iter()
                 .map(|c| {
@@ -7100,7 +7106,15 @@ fn render_outcome(outcome: &OutcomeBuilder, text: String, json_mode: bool) -> Ou
     }
 }
 
-fn usage_output(u: Usage, json_mode: bool) -> Output {
+fn usage_output(mut u: Usage, json_mode: bool, command: &str) -> Output {
+    let help = if COMMANDS.iter().any(|c| c.name == command) && command != "help" {
+        format!("{TOOL_NAME} {command} --help")
+    } else {
+        format!("{TOOL_NAME} --help")
+    };
+    if command != UNKNOWN_COMMAND && command != "help" {
+        u.fix.push_str(&format!("; see `{help}` for usage"));
+    }
     // A usage error repeats what was typed, so a secret typed in the wrong place is redacted.
     let redactor = ouro_core::redact::SecretRedactor::new();
     let shape = AxErrorShape {
@@ -7116,7 +7130,7 @@ fn usage_output(u: Usage, json_mode: bool) -> Output {
     let text = error_line(TOOL_NAME, &shape);
     let mut outcome = OutcomeBuilder::failed("usage", shape);
     outcome.next = vec![NextStep {
-        command: format!("{TOOL_NAME} help --json"),
+        command: help,
         why: "inspect valid commands and flags".into(),
     }];
     render_outcome(&outcome, text, json_mode)
@@ -7163,7 +7177,7 @@ pub fn run_printing(
             if let Some(who) = agent_for_follow_ups(&refused) {
                 u.fix = name_agent_in_commands(&u.fix, &who);
             }
-            let out = usage_output(u, json_mode);
+            let out = usage_output(u, json_mode, command);
             print(&out);
             // It never got as far as looking for its agent.
             if about_default_agent(command, args) {
@@ -7208,7 +7222,7 @@ pub fn run_printing(
             if let Some(who) = agent_for_follow_ups(&parsed) {
                 u.fix = name_agent_in_commands(&u.fix, &who);
             }
-            usage_output(u, parsed.json)
+            usage_output(u, parsed.json, &parsed.command)
         }
     };
     print(&out);

@@ -281,7 +281,7 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
     let obligations = command("obligations");
     assert_eq!(
         obligations["usage"],
-        "ouro-v2 obligations [--bundle <bundle>] [--agent <agent>] [--show <promise-id>] [--status pending|closed|all] [--friend <friend>] [--to <to>] [--all] [--limit <N>]"
+        "ouro-v2 obligations [--bundle <bundle>] [--agent <agent>] [--show <promise-id>] [--status pending|closed|all] [--friend <friend>] [--to <friend>] [--all] [--limit <N>]"
     );
     assert_eq!(obligations["aliases"], json!(["promises"]));
     assert_eq!(obligations["readOnly"], true);
@@ -368,15 +368,6 @@ fn first_guess_session_and_obligation_selectors_work_and_reject_conflicts() {
     for args in [
         &["sessions", "texts-sam", "--show", "other"][..],
         &["sessions", "--session", "texts-sam", "--show", "other"],
-        &["sessions", "texts-sam", "--message", "message-id"],
-        &[
-            "sessions",
-            "--session",
-            "texts-sam",
-            "--message",
-            "message-id",
-        ],
-        &["sessions", "--show", "texts-sam", "--message", "message-id"],
         &["obligations", "--all", "--status", "pending"],
         &["obligations", "--all=false"],
         &["obligations", "--all=garbage"],
@@ -572,12 +563,12 @@ fn memory_search_refuses_missing_words_and_bad_limits_as_usage() {
     );
     assert_eq!(
         v["error"]["fix"],
-        "pass a whole number from 1 to 30, e.g. `--limit 30`"
+        "pass a whole number from 1 to 30, e.g. `--limit 30`; see `ouro-v2 memory search --help` for usage"
     );
     let (_, v) = call_json(&["memory", "search", "coffee", "--limit", "0", "--bundle", b]);
     assert_eq!(
         v["error"]["fix"],
-        "pass a whole number from 1 to 30, e.g. `--limit 1`"
+        "pass a whole number from 1 to 30, e.g. `--limit 1`; see `ouro-v2 memory search --help` for usage"
     );
 
     // The query is words, not a flag.
@@ -743,9 +734,61 @@ fn obligations_lists_open_promises_by_default_and_filters_by_status_and_friend()
     assert_eq!(v["data"]["more"], true);
     let next = v["next"][0]["command"].as_str().unwrap();
     assert!(
-        next.starts_with("ouro-v2 obligations --status all --limit 30 --bundle "),
+        next.starts_with("ouro-v2 obligations --status all --limit 200 --bundle "),
         "{next}"
     );
+}
+
+#[test]
+fn obligations_large_limits_return_requested_filtered_promises_and_report_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    for i in 0..205 {
+        store
+            .put_record(
+                "obligations",
+                &format!("promise-{i:03}"),
+                &json!({
+                    "id": format!("promise-{i:03}"),
+                    "origin": {"friendId": "sam"},
+                    "content": format!("Promise {i}"),
+                    "status": "pending",
+                    "createdAt": "2026-12-01T10:00:00Z",
+                }),
+            )
+            .unwrap();
+    }
+    drop(store);
+    let b = root.to_str().unwrap();
+    for n in [100, 200] {
+        let value = n.to_string();
+        let args = [
+            "obligations",
+            "--friend",
+            "Sam",
+            "--status",
+            "all",
+            "--limit",
+            &value,
+            "--bundle",
+            b,
+        ];
+        let (out, v) = call_json(&args);
+        assert_eq!(out.exit, EXIT_DONE, "{v}");
+        assert_eq!(v["data"]["limit"], n);
+        assert_eq!(v["data"]["count"], n);
+        assert_eq!(v["data"]["more"], true);
+        assert_eq!(v["data"]["obligations"].as_array().unwrap().len(), n);
+        assert!(call(&args).stdout.contains("and more"));
+        assert!(!v["next"].as_array().unwrap().is_empty());
+    }
+    for value in ["0", "-1", "many", "201"] {
+        assert_eq!(
+            call(&["obligations", "--limit", value, "--bundle", b]).exit,
+            EXIT_USAGE
+        );
+    }
 }
 
 #[test]
@@ -1802,6 +1845,16 @@ fn a_long_message_is_passed_on_exactly_as_it_was_sent() {
     let (_, v) = call_json(&["sessions", "--message", "m1", "--bundle", b]);
     assert_eq!(v["data"]["text"], sent);
     assert_eq!(v["data"]["session"], "sam-chat");
+    let (_, shown) = call_json(&[
+        "sessions",
+        "--show",
+        "other",
+        "--message",
+        "m1",
+        "--bundle",
+        b,
+    ]);
+    assert_eq!(shown["data"], v["data"]);
 
     // Two messages can share an id: the refusal gives the exact ones.
     deliver("m1", "pat-chat", json!([text("Hi"), text("there\n")]));
@@ -1884,7 +1937,7 @@ fn a_command_missing_its_word_says_how_to_give_it() {
     assert_eq!(
         v["error"]["fix"],
         format!(
-            "run `ouro-v2 backup list --bundle {0}` to list them, then `ouro-v2 backup verify --bundle {0} <path>`",
+            "run `ouro-v2 backup list --bundle {0}` to list them, then `ouro-v2 backup verify --bundle {0} <path>`; see `ouro-v2 backup verify --help` for usage",
             shown(&root)
         )
     );
@@ -1893,7 +1946,7 @@ fn a_command_missing_its_word_says_how_to_give_it() {
     assert!(
         fix.starts_with(
             "give it as a word, not as --query: `ouro-v2 memory search coffee --bundle "
-        ) && fix.ends_with(" --json`"),
+        ) && fix.ends_with(" --json`; see `ouro-v2 memory search --help` for usage"),
         "{fix}"
     );
     let (_, v) = call_json(&["backup", "verify", "x.db", "extra", "--bundle", b]);

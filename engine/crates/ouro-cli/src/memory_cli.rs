@@ -41,6 +41,12 @@ use std::sync::Arc;
 pub(crate) const SESSIONS_DEFAULT_LIMIT: usize = 20;
 /// The most `--limit` may ask `sessions` for.
 pub(crate) const SESSIONS_MAX_LIMIT: usize = 200;
+// The existing 2026-12-27 memory-search cap kept replies to the first 30 hits; its size was not measured.
+pub(crate) const MEMORY_SEARCH_MAX_LIMIT: usize = 30;
+// The 2026-12-30 CLI review asked for 100 and 200; cap output at 200 until pagination exists.
+pub(crate) const OBLIGATIONS_MAX_LIMIT: usize = 200;
+// Preserve the 30-promise default that preceded the 2026-12-30 review.
+const OBLIGATIONS_DEFAULT_LIMIT: usize = 30;
 /// Characters of one message `sessions --show` gives before cutting it.
 const MESSAGE_CHARS: usize = 2_000;
 /// Characters of one title, snippet or message on a line of text.
@@ -671,7 +677,7 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
     let redactor = daemon.redactor();
     let status = flag(p, "status").unwrap_or("pending");
     let friend = flag(p, "friend").map(str::trim);
-    let limit = limit(p, MAX_MEMORY_LIMIT);
+    let limit = limit(p, OBLIGATIONS_DEFAULT_LIMIT);
     let scope = bundle_scope(p, daemon);
     let adjective = match status {
         "pending" => "open ",
@@ -733,14 +739,7 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         }
     };
     let mut promises = reply["hits"].as_array().cloned().unwrap_or_default();
-    // At the cap one recall cannot tell whether more are left.
-    let more = if promises.len() > limit {
-        Some(true)
-    } else if promises.len() == MAX_MEMORY_LIMIT {
-        None
-    } else {
-        Some(false)
-    };
+    let more = promises.len() > limit;
     promises.truncate(limit);
     for promise in &mut promises {
         let lane = if promise["kind"] == KIND_OBLIGATIONS_INNER {
@@ -773,14 +772,16 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         for promise in &promises {
             lines.extend(hit_lines(promise, false));
         }
-        match more {
-            Some(true) => lines.push(format!(
-                "  … and more; `--limit {MAX_MEMORY_LIMIT}` shows up to {MAX_MEMORY_LIMIT}"
-            )),
-            None => lines.push(format!(
-                "  … {MAX_MEMORY_LIMIT} is the most one list shows and there may be more; --friend or --status narrows it"
-            )),
-            Some(false) => {}
+        if more {
+            if limit < OBLIGATIONS_MAX_LIMIT {
+                lines.push(format!(
+                    "  … and more; `--limit {OBLIGATIONS_MAX_LIMIT}` shows up to {OBLIGATIONS_MAX_LIMIT}"
+                ));
+            } else {
+                lines.push(format!(
+                    "  … and more; showing {n}, the most one list shows; --friend or --status narrows it"
+                ));
+            }
         }
     }
 
@@ -811,16 +812,28 @@ fn list_promises(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResult {
         "obligations": &promises,
     }));
     out.next = Vec::new();
-    match more {
-        Some(true) => out.next.push(next_step(
-            format!("{TOOL_NAME} obligations{repeat} --limit {MAX_MEMORY_LIMIT}{scope} --json"),
-            format!("see up to {MAX_MEMORY_LIMIT} of them"),
-        )),
-        None if friend.is_none() => out.next.push(next_step(
+    if more && limit < OBLIGATIONS_MAX_LIMIT {
+        out.next.push(next_step(
+            format!(
+                "{TOOL_NAME} obligations{repeat} --limit {OBLIGATIONS_MAX_LIMIT}{scope} --json"
+            ),
+            format!("see up to {OBLIGATIONS_MAX_LIMIT} of them"),
+        ));
+    } else if more && friend.is_none() {
+        out.next.push(next_step(
             format!("{TOOL_NAME} obligations{repeat} --friend <friend-id>{scope} --json"),
             "narrow the list to one friend's promises",
-        )),
-        _ => {}
+        ));
+    } else if more && status == "all" {
+        out.next.push(next_step(
+            format!(
+                "{TOOL_NAME} obligations --status pending{} --limit {limit}{scope} --json",
+                friend
+                    .map(|f| format!(" --friend {}", shell_word(f)))
+                    .unwrap_or_default()
+            ),
+            "narrow the list to open promises",
+        ));
     }
     if let Some(id) = promises.first().and_then(|promise| promise["id"].as_str()) {
         out.next.push(next_step(

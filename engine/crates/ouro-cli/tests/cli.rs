@@ -105,6 +105,9 @@ fn each_command_has_focused_help_from_its_catalog() {
         words.push("--help");
         let out = call(&words);
         assert_eq!(out.exit, EXIT_DONE, "{name}");
+        let mut help_words = vec!["help"];
+        help_words.extend(name.split_whitespace());
+        assert_eq!(call(&help_words), out, "{name}");
         assert!(
             out.stdout.contains(command["usage"].as_str().unwrap()),
             "{name}: {}",
@@ -135,6 +138,29 @@ fn each_command_has_focused_help_from_its_catalog() {
         json_of(&call(&["promises", "-h", "--json"]))["name"],
         "obligations"
     );
+}
+
+#[test]
+fn refusals_offer_help_for_the_command() {
+    for (args, name) in [
+        (&["friction", "add"][..], "friction add"),
+        (&["sessions", "--unknown"], "sessions"),
+        (&["sessions", "one", "two"], "sessions"),
+    ] {
+        let mut json_args = args.to_vec();
+        json_args.push("--json");
+        let result = json_of(&call(&json_args));
+        let command = format!("ouro-v2 {name} --help");
+        assert!(result["error"]["fix"].as_str().unwrap().contains(&command));
+        assert!(
+            !result["error"]["fix"]
+                .as_str()
+                .unwrap()
+                .contains("help --json")
+        );
+        assert_eq!(result["next"][0]["command"], command);
+        assert!(call(&args).stderr.contains(&command));
+    }
 }
 
 #[test]

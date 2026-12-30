@@ -36,9 +36,9 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 10;
-/// 30 hits: slugger 12-27, the first thirty are what ourostack/ouroboros#4118 counts; guess, the reply's
-/// length was not measured.
-pub const MAX_MEMORY_LIMIT: usize = 30;
+/// The 2026-12-30 CLI review requested lists of 200 promises. One extra lets the CLI
+/// establish whether more exist; this bound limits recall output, not the underlying records.
+pub const MAX_MEMORY_LIMIT: usize = 201;
 
 pub const KIND_DIARY: &str = "diary";
 pub const KIND_NOTES: &str = "notes";

@@ -741,10 +741,10 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
     let refused = [
         &["sessions", "some-id", "extra", "--bundle", b][..],
         &["obligations", "--all", "--status", "pending"],
-        &["obligations", "--limit", "100"],
+        &["obligations", "--limit", "201"],
         &["cofee", "--bundle", b],
         &["memory", "teapot"],
-        &["help", "sessions"],
+        &["help", "--bogus"],
         // About another agent, or every agent, so not counted here.
         &["senses", "--agnt", "bob"],
         &["doctor", "--all", "--bogus"],
