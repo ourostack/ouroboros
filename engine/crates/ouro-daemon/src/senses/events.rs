@@ -409,18 +409,20 @@ pub(crate) fn coverage(
     let url = format!("{}/v1/hooks/{}/{source}", relay.url, relay.agent);
     let started = std::time::Instant::now();
     let asked = ureq::post(&url).timeout(TIMEOUT).send_string("{}");
-    let Err(ureq::Error::Status(status, reply)) = asked else {
-        return Err(UNSETTLED);
-    };
-    let reply: Value = reply
-        .into_string()
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .ok_or(UNSETTLED)?;
+    let (status, reply) = refused(asked).ok_or(UNSETTLED)?;
     settle(source, repository, status, &reply, |name| {
         let remaining = TIMEOUT.checked_sub(started.elapsed())?;
         listed(relay, &token, name, remaining)
     })
+}
+
+/// The status and body of an answer that refuses the request, as every telling one does.
+fn refused(asked: Result<ureq::Response, ureq::Error>) -> Option<(u16, Value)> {
+    let Err(ureq::Error::Status(status, reply)) = asked else {
+        return None;
+    };
+    let text = reply.into_string().ok()?;
+    Some((status, serde_json::from_str(&text).ok()?))
 }
 
 /// What the relay's answer about `source` means, asking `listed` only when a repository matters.
@@ -946,6 +948,28 @@ mod source_reply_tests {
             settle("desk", None, 401, &desk, unasked),
             Ok(Coverage::Ready)
         );
+    }
+
+    /// The checks through a stand-in relay accept an unknown answer, since a slow one gives it.
+    /// So this shows that the relay's own responses do settle the question.
+    #[test]
+    fn the_relays_own_responses_settle_whether_it_takes_a_source() {
+        let answer = |status: u16, body: &str| ureq::Response::new(status, "", body).unwrap();
+        let read = |status: u16, body: &str| {
+            let asked = Err(ureq::Error::Status(status, answer(status, body)));
+            let (status, reply) = refused(asked).ok_or(UNSETTLED)?;
+            settle("desk", None, status, &reply, |_| None)
+        };
+        assert_eq!(
+            read(401, r#"{"error":"missing desk signature"}"#),
+            Ok(Coverage::Ready)
+        );
+        assert_eq!(
+            read(404, r#"{"error":"this agent takes no desk webhooks"}"#),
+            Ok(Coverage::MissingSource)
+        );
+        assert_eq!(read(404, "not found"), Err(UNSETTLED));
+        assert_eq!(refused(Ok(answer(202, "{}"))), None);
     }
 
     #[test]
