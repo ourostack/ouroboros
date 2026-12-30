@@ -75,6 +75,23 @@ fn add_updates(
     }
 }
 
+/// Whether BlueBubbles, at `app`, still has our fixes, for an agent that texts through this Mac.
+fn add_bluebubbles_fixes(
+    home: Option<&Path>,
+    app: &Path,
+    redact: impl Fn(&str) -> String,
+    data: &mut Value,
+) {
+    use crate::doctor_bluebubbles::{line, texts_here};
+    let home = home.filter(|_| texts_here(data));
+    if let Some(fixes) = home.and_then(|home| line(home, app, redact)) {
+        if !fixes.ok {
+            data["ok"] = json!(false);
+        }
+        data["bluebubbles_fixes"] = fixes.to_json();
+    }
+}
+
 pub(super) fn report_with(
     home: Option<&Path>,
     daemon: &Daemon,
@@ -250,6 +267,11 @@ pub(super) fn report_with(
         for tool in one_mac {
             data[tool.line.area.as_str()] = tool.line.to_json();
         }
+    }
+    if cfg!(target_os = "macos") {
+        let redactor = daemon.redactor();
+        let app = Path::new(crate::doctor_bluebubbles::APP);
+        add_bluebubbles_fixes(home, app, |log| redactor.redact(log), &mut data);
     }
     let waiting = status.as_ref().map(|s| s["waiting_for_home"].clone());
     if let Some(waiting) = waiting.filter(|w| waiting_line(w).is_some()) {
@@ -2825,6 +2847,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         ("tools", "tools"),
         ("whereabouts", "whereabouts"),
         ("read_chat", "read_chat"),
+        (crate::doctor_bluebubbles::AREA, "bluebubbles_fixes"),
         ("events", "events"),
         ("update", "auto_update"),
         (crate::ouro_update::AREA, "auto_update_ouro"),
@@ -2948,6 +2971,38 @@ mod tests {
         };
         assert_eq!(read(failed.path()), (json!(false), json!(false)));
         assert_eq!(read(fine.path()), (json!(true), json!(true)));
+    }
+
+    #[test]
+    fn an_update_that_drops_our_bluebubbles_fixes_is_one_red_line_until_they_are_back() {
+        let home = tempfile::tempdir().unwrap();
+        let app = home.path().join("BlueBubbles.app");
+        let helper = app.join("Contents/Resources/appResources/private-api/macos11");
+        std::fs::create_dir_all(&helper).unwrap();
+        let read = |bytes: &str, sense: &str| {
+            std::fs::write(helper.join("BlueBubblesHelper.dylib"), bytes).unwrap();
+            let mut data = json!({"ok": true, "senses": [{"sense": sense, "ok": true}]});
+            add_bluebubbles_fixes(Some(home.path()), &app, str::to_string, &mut data);
+            let mut found = lines(&data);
+            found.retain(|l| l.area == "bluebubbles fixes");
+            assert!(found.len() < 2);
+            (data["ok"] == true, found.pop())
+        };
+        assert!(matches!(read("stock", "imessage"), (true, None)));
+
+        let folder = home
+            .path()
+            .join("Library/Application Support/ouro-bluebubbles");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("install.log"), "macOS refused the change\n").unwrap();
+        let (ok, line) = read("stock", "imessage");
+        let line = line.unwrap();
+        assert!(!ok && !line.ok && line.problem.is_some());
+        assert!(line.says.ends_with("macOS refused the change"));
+        assert!(line.fix.is_some() && line.actor.as_deref() == Some("agent-runnable"));
+        let (ok, line) = read("ouro-helper: made up", "imessage");
+        assert!(ok && line.unwrap().ok);
+        assert!(matches!(read("stock", "mail"), (true, None)));
     }
 
     #[test]

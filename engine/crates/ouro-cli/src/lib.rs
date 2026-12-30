@@ -16,6 +16,7 @@ mod backup_cli;
 mod can_answer;
 mod cancel_cli;
 pub mod chat;
+mod doctor_bluebubbles;
 mod doctor_build;
 mod doctor_custody;
 mod doctor_fix;
