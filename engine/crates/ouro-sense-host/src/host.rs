@@ -7142,8 +7142,8 @@ impl Host {
     }
 
     /// [`Host::send_proactive`] with files [`Host::prepare_attachments`] staged. The sense
-    /// sends them before the text, or after it on Telegram, and the text may be empty when there
-    /// is at least one. The journal keeps the staged copies' paths, never their bytes.
+    /// sends them before the text, or after it on Teams and Telegram, and the text may be empty
+    /// when there is at least one. The journal keeps the staged copies' paths, never their bytes.
     pub fn send_proactive_with_attachments(
         &self,
         sense_id: &str,

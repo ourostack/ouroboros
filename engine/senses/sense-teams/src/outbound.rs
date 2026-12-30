@@ -6,6 +6,7 @@ use crate::health::SendHealth;
 use crate::hub::{Hub, emit, lock};
 use crate::ledger::{Delivery, Ledger};
 use crate::markdown::{DEFAULT_TEAMS_MAX_BYTES, chunk_teams_markdown};
+use crate::picture;
 use ouro_chat_sense::typing::TypingKeepalive;
 use ouro_sense_sdk::telemetry::{Level, TelemetrySink};
 use ouro_sense_sdk::{
@@ -264,13 +265,34 @@ impl TeamsHandler {
         // attachments that could not be sent.
         let ui = p.composed_ui.as_ref();
         let body = if ui.is_some() { "" } else { p.text.as_str() };
-        self.report_undelivered(p.attachments.len());
-        let text = with_attachment_note(body, &p.attachments);
+        let mut pictures = Vec::new();
+        let mut left_out = Vec::new();
+        for a in &p.attachments {
+            match picture::inline(a) {
+                Ok(picture) if ui.is_none() => pictures.push((a, picture)),
+                Ok(_) => left_out.push((a, "a card goes out alone".to_string())),
+                Err(why) => left_out.push((a, why)),
+            }
+        }
+        let undelivered: Vec<_> = left_out.iter().map(|(a, _)| (*a).clone()).collect();
+        self.report_undelivered(undelivered.len());
+        let text = with_attachment_note(body, &undelivered);
         let parts = self.render(&text);
-        if ui.is_none() && parts.iter().all(|t| t.trim().is_empty()) {
+        let words = ui.is_some() || parts.iter().any(|t| !t.trim().is_empty());
+        if !words && pictures.is_empty() {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
-        let receipt = self.post_parts(p, conv, &parts, ui)?;
+        let mut ids = match self.cached(&p.idempotency_key) {
+            // An earlier try got the words there.
+            Some(r) => [vec![r.external_message_id], r.other_message_ids].concat(),
+            None if !words => vec![],
+            None => {
+                let r = self.post_parts(p, conv, &parts, ui)?;
+                [vec![r.external_message_id], r.other_message_ids].concat()
+            }
+        };
+        ids.extend(self.post_pictures(p, conv, &pictures, left_out, words)?);
+        let receipt = Self::receipt(&ids);
         self.stop_typing(&p.conversation_id);
         if let Some(ui) = &p.composed_ui {
             let options = choices(ui);
@@ -279,6 +301,91 @@ impl TeamsHandler {
             }
         }
         Ok(receipt)
+    }
+
+    /// Posts each of `pictures` as a message of its own, once the words are there. What Teams
+    /// won't have, with what was `left_out` before, comes back as an error saying what did go, so
+    /// the agent neither thinks it was seen nor sends the words again.
+    fn post_pictures<'a>(
+        &self,
+        p: &OutboundParams,
+        conv: &ConversationRef,
+        pictures: &[(&'a AttachmentRef, Value)],
+        mut left_out: Vec<(&'a AttachmentRef, String)>,
+        words: bool,
+    ) -> Result<Vec<String>, RpcError> {
+        if p.attachments.is_empty() {
+            return Ok(vec![]);
+        }
+        let reply_to = reply_target(p);
+        let key = pictures_key(p);
+        // One entry for each picture tried, empty for one Teams refused.
+        let mut ids = self.posted(&key);
+        if matches!(
+            lock(&self.ledger).delivery(&key),
+            Some(Delivery::Sending(_))
+        ) {
+            return Err(unconfirmed());
+        }
+        let mut lost = None;
+        for (a, picture) in pictures.iter().skip(ids.len()) {
+            let mut activity = BotApi::message_activity(
+                &p.conversation_id,
+                conv,
+                "",
+                reply_to.as_deref(),
+                vec![picture.clone()],
+            );
+            // Named for a client that lists or announces the message without drawing it.
+            activity["summary"] = picture["name"].clone();
+            self.store(&key, Delivery::Sending(ids.clone()));
+            let sent = self
+                .api
+                .send(&p.conversation_id, conv, reply_to.as_deref(), &activity);
+            match sent {
+                Ok(id) => ids.push(id),
+                Err(e) if e.code == code::TERMINAL => {
+                    ids.push(String::new());
+                    left_out.push((a, e.message));
+                }
+                Err(e) => {
+                    let unsure = e.code == code::UNCONFIRMED;
+                    lost = Some((a, e));
+                    if unsure {
+                        break;
+                    }
+                }
+            }
+            self.store(&key, Delivery::Partial(ids.clone()));
+            if lost.is_some() {
+                break;
+            }
+        }
+        let went: Vec<String> = ids.iter().filter(|id| !id.is_empty()).cloned().collect();
+        if left_out.is_empty() && lost.is_none() {
+            self.done(&key, &went);
+            return Ok(went);
+        }
+        let name = |a: &AttachmentRef| {
+            one_line(a.name.as_deref().unwrap_or_default()).unwrap_or_else(|| "a file".into())
+        };
+        let mut said = format!(
+            "{} and {} of {} files arrived; don't send those again.",
+            if words { "The text" } else { "No text" },
+            went.len(),
+            p.attachments.len(),
+        );
+        for (a, why) in &left_out {
+            said.push_str(&format!(" `{}` didn't: {why}.", name(a)));
+        }
+        let mut err = RpcError::new(code::TERMINAL, "");
+        if let Some((a, e)) = lost {
+            said.push_str(&format!(" `{}`: {}.", name(a), e.message));
+            err = e;
+        }
+        err.message = said;
+        err.data = Some(json!({"partial": true}));
+        Err(err)
     }
 
     /// A lost answer leaves the same `Sending` record as a restart mid-post. Only a card goes
@@ -691,7 +798,7 @@ fn with_card(mut activity: Value, ui: Option<&ComposedUi>) -> Value {
     activity
 }
 
-/// `text` with the note for attachments Teams cannot receive from this sense under it.
+/// `text` with a note under it naming the attachments that aren't coming.
 fn with_attachment_note(text: &str, attachments: &[AttachmentRef]) -> String {
     match attachment_note(attachments) {
         None => text.to_string(),
@@ -709,7 +816,7 @@ fn attachment_note(attachments: &[AttachmentRef]) -> Option<String> {
     }
     let plural = if count == 1 { "" } else { "s" };
     let mut note = format!(
-        "({count} attachment{plural} not delivered: this Teams connection cannot upload files)"
+        "({count} attachment{plural} not delivered: Teams takes only pictures from an agent)"
     );
     for (i, a) in attachments.iter().take(MAX_LISTED_ATTACHMENTS).enumerate() {
         let name = one_line(a.name.as_deref().unwrap_or_default())
@@ -792,7 +899,11 @@ impl SenseHandler for TeamsHandler {
     }
 
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        if let Some(r) = self.cached(&p.idempotency_key) {
+        let whole = match p.kind {
+            OutboundKind::Message if !p.attachments.is_empty() => pictures_key(&p),
+            _ => p.idempotency_key.clone(),
+        };
+        if let Some(r) = self.cached(&whole) {
             return Ok(r);
         }
         let conv = self.hub.conversation(&p.conversation_id).ok_or_else(|| {
@@ -847,6 +958,11 @@ impl SenseHandler for TeamsHandler {
         self.flush_all();
         self.shutdown.trigger();
     }
+}
+
+/// What the pictures of `p` are kept under, apart from its words, which arrive first.
+fn pictures_key(p: &OutboundParams) -> String {
+    format!("{}:pictures", p.idempotency_key)
 }
 
 /// The activity a post answers. A channel post goes in its thread, under the thread's root; a
