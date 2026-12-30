@@ -40,31 +40,41 @@ fn a_daemon_started_with_256_files_reports_its_own_raised_limit() {
     }
 }
 
+#[test]
+fn a_finite_inherited_hard_limit_is_respected() {
+    let home = tempfile::tempdir().unwrap();
+    let output = isolated("python3", home.path())
+        .args([
+            "-c",
+            "import os,resource,sys; hard=resource.getrlimit(resource.RLIMIT_NOFILE)[1]; hard=4096 if hard==resource.RLIM_INFINITY else min(4096,hard); resource.setrlimit(resource.RLIMIT_NOFILE,(min(256,hard),hard)); os.execv(sys.argv[1],sys.argv[1:])",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "process_files::a_daemon_started_with_256_files_reports_its_own_raised_limit",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    println!("{}", String::from_utf8_lossy(&output.stdout));
+}
+
 fn daemon_limits(soft: u64, hard: Option<u64>, expected: u64) {
     let home = tempfile::tempdir().unwrap();
     let inherited = isolated("python3", home.path())
         .args([
             "-c",
-            "import resource; print(resource.getrlimit(resource.RLIMIT_NOFILE)[1])",
+            "import json,resource; hard=resource.getrlimit(resource.RLIMIT_NOFILE)[1]; print(json.dumps(None if hard==resource.RLIM_INFINITY else hard))",
         ])
         .output()
         .unwrap();
     assert!(inherited.status.success(), "{inherited:?}");
-    let inherited: i64 = String::from_utf8(inherited.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let hard_value = hard.map_or_else(
-        || {
-            if inherited < 0 {
-                Value::Null
-            } else {
-                json!(inherited)
-            }
-        },
-        |hard| json!(hard),
-    );
+    let inherited: Value = serde_json::from_slice(&inherited.stdout).unwrap();
+    let hard = hard.map(|hard| inherited.as_u64().map_or(hard, |maximum| hard.min(maximum)));
+    let hard_value = hard.map_or(inherited, |hard| json!(hard));
+    let soft = hard_value.as_u64().map_or(soft, |hard| soft.min(hard));
     let expected = hard_value
         .as_u64()
         .map_or(expected, |hard| expected.min(hard));
