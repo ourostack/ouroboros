@@ -1520,7 +1520,15 @@ mod tests {
         assert_eq!(left(&book), []);
         book.leave_open(&two);
         drop((one, two));
-        assert_eq!(left(&book), open);
+        let still = left(&book);
+        // Nothing but the time of its last try or answer changed.
+        let last_ms = still[0].last_ms;
+        assert!(last_ms > open[0].last_ms);
+        let same = Unanswered {
+            last_ms,
+            ..open[0].clone()
+        };
+        assert_eq!(still, [same]);
         book.settle(&book.again(&open[0], "a").unwrap(), None);
         assert_eq!(left(&book), []);
     }
