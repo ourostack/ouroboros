@@ -250,6 +250,39 @@ fn paused_and_carried_on(command: &str) {
     assert_eq!((&v["exit_code"], ticks()), (&json!(0), 6), "{v}");
 }
 
+/// `OURO_TURN` says when the command's time is up, and a pause moves that on.
+#[test]
+fn a_command_carried_on_past_its_first_limit_keeps_its_turns_trust_until_it_ends() {
+    let Some((shell, work, _state)) = sandboxed() else {
+        return;
+    };
+    let out = work.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let command = "printf %s \"$OURO_TURN\" > out/new && mv out/new out/turn; \
+                   while [ ! -e out/seen ]; do sleep 0.1; done";
+    let turn_of = || std::fs::read_to_string(out.join("turn")).unwrap_or_default();
+    let trust = |later_ms| Trust::of_shell(&turn_of(), SystemClock.now_ms() + later_ms);
+    let input = json!({"command": command, "timeout_ms": 3_000});
+    let mut carried_on = None;
+    let v = with_a_hand_on(&shell, input, |turn| {
+        let started = Instant::now();
+        while turn_of().is_empty() && started.elapsed() < STOPPED_WITHIN {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        turn.pause();
+        std::thread::sleep(Duration::from_secs(4));
+        turn.carry_on();
+        // Long enough for the command to be let go.
+        std::thread::sleep(Duration::from_millis(500));
+        carried_on = Some((trust(0), trust(3_000)));
+        std::fs::write(out.join("seen"), "").unwrap();
+    });
+    assert_eq!(v["exit_code"], 0, "{v}");
+    let lost = Err(Trust::Friend);
+    assert_eq!(carried_on, Some((Ok(Trust::Own), lost)), "{}", turn_of());
+    assert_eq!(trust(0), lost, "what it left running kept its turn's trust");
+}
+
 #[test]
 fn a_paused_command_they_stop_ends_without_its_turn() {
     let Some((shell, _work, _state)) = sandboxed() else {
