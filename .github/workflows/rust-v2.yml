@@ -99,6 +99,7 @@ jobs:
           }
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            BASE="refs/heads/main"
             emit "true" "workflow_dispatch always runs"
           fi
 
@@ -472,13 +473,14 @@ jobs:
 
       - name: Audit engine/Cargo.lock
         env:
-          # A pass in the merge queue also merges the entries ahead, so there it's compared with main (#3074).
-          BASE: ${{ github.event.merge_group.base_ref || needs.changes.outputs.base }}
+          BASE: ${{ needs.changes.outputs.base }}
+          # A pass in the merge queue can also merge the entries ahead (#3074), so there it's compared with main too.
+          QUEUE_BASE: ${{ github.event.merge_group.base_ref }}
           GH_TOKEN: ${{ github.token }}
           # cargo-audit runs `cargo --version` to read the crates.io index for yanked crates. In
           # engine/ that would first install the toolchain engine/rust-toolchain.toml pins.
           RUSTUP_TOOLCHAIN: stable
-        run: python3 engine/tools/audit_lock.py --base "$BASE"
+        run: python3 engine/tools/audit_lock.py --base "$BASE" --base "$QUEUE_BASE"
 
   # The required check for pull requests and the merge queue. Passes when `changes` reports nothing to test; otherwise
   # requires the cross-OS `rust` matrix, `install` and `audit` to succeed.
