@@ -16,93 +16,37 @@ jobs:
           workspaces: engine
       - name: Build sandbox tests
         working-directory: engine
-        run: cargo test --locked -p ouro-sandbox --lib --no-run
-      - name: Diagnose the original fixture under bounded contention
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import concurrent.futures, json, os, pathlib, signal, subprocess, tempfile, time
-
-          # Copilot, 2026-12-30: four contenders on one disposable runner CPU for at most
-          # 180 seconds makes the fork/exec window frequent without unbounded load.
-          cpu = min(os.sched_getaffinity(0))
-          os.sched_setaffinity(0, {cpu})
-          loads = [subprocess.Popen(["timeout", "180s", "sha256sum", "/dev/zero"],
-                                   stdout=subprocess.DEVNULL) for _ in range(4)]
-          failures = []
-          try:
-              with tempfile.TemporaryDirectory() as root:
-                  for attempt in range(300):
-                      marker = pathlib.Path(root) / str(attempt)
-                      script = r'''
-                          ( /bin/sh -c 'trap "wait; echo wrote > \"$1\"; echo cleaned >&2; exit 0" TERM; sleep 8 & echo $$; wait' sh "$1" & ) |
-                              { read pid; echo "$pid"; }
-                          exit 3
-                      '''
-                      p = subprocess.Popen(["/bin/sh", "-c", script, "sh", str(marker)],
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                           start_new_session=True)
-                      with concurrent.futures.ThreadPoolExecutor(2) as pool:
-                          stdout = pool.submit(p.stdout.read)
-                          stderr = pool.submit(p.stderr.read)
-                          os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)
-                          os.killpg(p.pid, signal.SIGTERM)
-                          deadline = time.monotonic() + 2
-                          while not (stdout.done() and stderr.done()) and time.monotonic() < deadline:
-                              time.sleep(.005)
-                          states = []
-                          if not stderr.done():
-                              for proc in pathlib.Path("/proc").glob("[0-9]*/stat"):
-                                  try:
-                                      text = proc.read_text()
-                                      fields = text[text.rfind(")") + 2:].split()
-                                      if int(fields[2]) == p.pid:
-                                          states.append(text)
-                                  except (FileNotFoundError, ProcessLookupError):
-                                      pass
-                          os.killpg(p.pid, signal.SIGSTOP)
-                          os.killpg(p.pid, signal.SIGKILL)
-                          status = p.wait()
-                          out, err = stdout.result().decode(), stderr.result().decode()
-                      if status != 3 or "cleaned" not in err:
-                          result = dict(attempt=attempt, status=status, stdout=out, stderr=err,
-                                        wrote=marker.exists(), states=states)
-                          failures.append(result)
-                          print(json.dumps(result), flush=True)
-                      if len(failures) >= 3:
-                          break
-              print(json.dumps(dict(attempts=attempt + 1, failures=len(failures))), flush=True)
-          finally:
-              for load in loads:
-                  load.terminate()
-              for load in loads:
-                  load.wait()
-          PY
+        run: cargo test --locked -p ouro-sandbox --lib --no-run --message-format=json > "$RUNNER_TEMP/sandbox-artifacts.jsonl"
       - name: Repeat the real fixed launcher and cancellation tests under contention
         shell: bash
         run: |
           python3 - <<'PY'
           import json, os, pathlib, subprocess, time
+          artifacts = pathlib.Path(os.environ["RUNNER_TEMP"]) / "sandbox-artifacts.jsonl"
+          built = [json.loads(line) for line in artifacts.read_text().splitlines()]
+          test, = [a["executable"] for a in built if a.get("reason") == "compiler-artifact"
+                   and a["target"]["name"] == "ouro_sandbox"
+                   and a["profile"]["test"] and a["executable"]]
           cpu = min(os.sched_getaffinity(0))
           os.sched_setaffinity(0, {cpu})
+          # Copilot, 2026-12-30: four contenders on one disposable runner CPU for at most
+          # 180 seconds exercises the readiness race without unbounded load.
           loads = [subprocess.Popen(["timeout", "180s", "sha256sum", "/dev/zero"],
                                    stdout=subprocess.DEVNULL) for _ in range(4)]
-          test = next(p for p in pathlib.Path("engine/target/debug/deps").glob("ouro_sandbox-*")
-                      if p.is_file() and os.access(p, os.X_OK) and p.suffix != ".so")
           started = time.monotonic()
           try:
-              for attempt in range(500):
-                  result = subprocess.run(
-                      [str(test), "exec::tests::a_launcher_can_exit_first_without_stranding_its_worker_or_losing_its_status",
-                       "--exact"], capture_output=True, text=True, timeout=20)
-                  assert result.returncode == 0, (attempt, result.stdout, result.stderr)
-              print(json.dumps(dict(launcher_passes=500, seconds=time.monotonic() - started)), flush=True)
-              for attempt in range(30):
-                  result = subprocess.run(
-                      [str(test), "exec::tests::cancelling_a_session_lets_its_worker_clean_up_and_leaves_a_sibling_alone",
-                       "--exact"], capture_output=True, text=True, timeout=20)
-                  assert result.returncode == 0, (attempt, result.stdout, result.stderr)
-              print(json.dumps(dict(cancellation_passes=30)), flush=True)
+              for name, count in [
+                  ("a_launcher_can_exit_first_without_stranding_its_worker_or_losing_its_status", 500),
+                  ("cancelling_a_session_lets_its_worker_clean_up_and_leaves_a_sibling_alone", 30),
+              ]:
+                  for attempt in range(count):
+                      result = subprocess.run(
+                          [test, "exec::tests::" + name, "--exact"],
+                          capture_output=True, text=True, timeout=20)
+                      assert result.returncode == 0 and "1 passed;" in result.stdout, (
+                          name, attempt, result.stdout, result.stderr)
+                  print(json.dumps(dict(test=name, passes=count,
+                                        seconds=time.monotonic() - started)), flush=True)
           finally:
               for load in loads:
                   load.terminate()
