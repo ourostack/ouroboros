@@ -283,6 +283,8 @@ jobs:
   integration-windows-friends:
     if: github.event_name != 'schedule'
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - *checkout-full
       - *checkout-full-again
