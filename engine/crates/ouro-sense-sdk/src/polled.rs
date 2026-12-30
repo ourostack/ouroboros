@@ -1,5 +1,7 @@
 //! A TCP stream that is safe to read with a short timeout, over and over.
 
+#![deny(clippy::disallowed_methods)]
+
 use std::io::{Read, Result, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
