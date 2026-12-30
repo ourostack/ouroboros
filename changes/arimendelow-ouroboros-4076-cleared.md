@@ -1,0 +1,1 @@
+When a red line clears, doctor says which check it was, when the agent was first told, and whether the check is green now, isn't proven green, is no longer listed, or is still red for something else. What the line said earlier is marked with when it was said, so an old age or count no longer reads as a new failure.
