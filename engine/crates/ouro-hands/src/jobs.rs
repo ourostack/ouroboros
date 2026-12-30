@@ -415,15 +415,30 @@ impl JobManager {
         {
             return Ok((self.status(id)?, false));
         }
-        match self
-            .store
-            .set_job_status(id, job.generation, JobStatus::Killed, None)
-        {
-            Ok(_) => {}
-            Err(ouro_arc::ArcError::Conflict { .. }) => return Ok((self.status(id)?, false)),
-            Err(error) => return Err(error.into()),
+        let mut generation = job.generation;
+        loop {
+            match self
+                .store
+                .set_job_status(id, generation, JobStatus::Killed, None)
+            {
+                Ok(_) => return Ok((self.recorded(id)?, true)),
+                Err(ArcError::Conflict { .. }) => {
+                    let current = self.recorded(id)?;
+                    // A concurrent scan only knew the process was gone. Refine that one
+                    // observation, never a recorded exit or another caller's stop.
+                    if generation != job.generation
+                        || current.generation != job.generation + 1
+                        || current.status != JobStatus::Dead
+                        || current.pid != job.pid
+                        || current.start_time_ns != job.start_time_ns
+                    {
+                        return Ok((current, false));
+                    }
+                    generation = current.generation;
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-        Ok((self.status(id)?, true))
     }
 
     /// The last `max_bytes` of the job's log without loading the full file into memory.
@@ -655,6 +670,26 @@ mod tests {
             assert_eq!(job.status, JobStatus::Dead);
             assert!(!killed);
         }
+
+        // After restart there is no local waiter. A scan can see the exit before the
+        // successful stop returns, but it cannot tell what ended the process.
+        register("job-reconciled", 42);
+        let (job, killed) = jobs
+            .kill_with(
+                "job-reconciled",
+                |_| process(42, false),
+                |_, _| {
+                    assert_eq!(
+                        jobs.reconcile_with(|_| Ok(None)).unwrap(),
+                        ["job-reconciled"]
+                    );
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert_eq!((job.status, killed), (JobStatus::Killed, true));
+        let (_, repeated) = jobs.kill_with("job-reconciled", failed, no_signal).unwrap();
+        assert!(!repeated);
 
         for (id, saved, current) in [
             ("no-start", 0, 42),
