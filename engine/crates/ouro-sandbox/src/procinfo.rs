@@ -394,15 +394,15 @@ pub(crate) fn exited(child: &mut std::process::Child) -> std::io::Result<bool> {
 /// another group. Having nothing left to signal is fine.
 #[cfg(unix)]
 pub(crate) fn signal_group(pid: u32, signal: i32) -> std::io::Result<()> {
-    signal_group_by(pid, signal, send)
+    signal_group_by(pid, signal, send).map(|_| ())
 }
 
 #[cfg(unix)]
 fn signal_group_by(
     pid: u32,
     signal: i32,
-    send: impl Fn(i32, i32) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+    send: impl Fn(i32, i32) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
     let Ok(pid @ 2..) = i32::try_from(pid) else {
         return Err(std::io::ErrorKind::InvalidInput.into());
     };
@@ -419,26 +419,27 @@ fn signal_group_by(
     let itself = if moved || signal == libc::SIGKILL {
         send(pid, signal)
     } else {
-        Ok(())
+        Ok(false)
     };
-    group.and(itself)
+    let group = group?;
+    Ok(itself? || group)
 }
 
 /// Signals the process `to`, or the group `-to` when it is negative.
 #[cfg(unix)]
-fn send(to: i32, signal: i32) -> std::io::Result<()> {
+fn send(to: i32, signal: i32) -> std::io::Result<bool> {
     // SAFETY: `kill` takes plain integers and no pointers, and the one caller passes neither 0,
     // 1 nor -1, so this can never signal every process.
     #[allow(unsafe_code)]
     if unsafe { libc::kill(to, signal) } == 0 {
-        return Ok(());
+        return Ok(true);
     }
     let e = std::io::Error::last_os_error();
     match e.raw_os_error() {
-        Some(libc::ESRCH) => Ok(()),
+        Some(libc::ESRCH) => Ok(false),
         // macOS also says this of a group whose processes have all ended but aren't reaped.
         #[cfg(target_os = "macos")]
-        Some(libc::EPERM) if to < 0 && !group_runs(-to) => Ok(()),
+        Some(libc::EPERM) if to < 0 && !group_runs(-to) => Ok(false),
         _ => Err(e),
     }
 }
@@ -467,17 +468,26 @@ fn group_runs(group: i32) -> bool {
 }
 
 #[cfg(unix)]
-pub fn kill_group(pid: u32) {
-    let _ = signal_group(pid, libc::SIGKILL);
+pub(crate) fn try_kill_group(pid: u32) -> std::io::Result<bool> {
+    signal_group_by(pid, libc::SIGKILL, send)
 }
 
 #[cfg(windows)]
-pub fn kill_group(pid: u32) {
-    let _ = std::process::Command::new("taskkill")
+pub(crate) fn try_kill_group(pid: u32) -> std::io::Result<bool> {
+    let status = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()?;
+    if status.success() {
+        Ok(true)
+    } else {
+        Err(std::io::Error::other(format!("taskkill returned {status}")))
+    }
+}
+
+pub fn kill_group(pid: u32) {
+    let _ = try_kill_group(pid);
 }
 
 #[cfg(test)]
@@ -529,7 +539,7 @@ mod tests {
                         std::thread::sleep(Duration::from_millis(200));
                     }
                 }
-                Ok(())
+                Ok(true)
             })
             .unwrap();
             shell.wait().unwrap();
@@ -547,7 +557,7 @@ mod tests {
         // No process has this id, so it isn't in its own group and is asked by itself too.
         let ended = signal_group_by(i32::MAX as u32, libc::SIGTERM, |to, signal| {
             sent.borrow_mut().push((to, signal));
-            Ok(())
+            Ok(true)
         });
         assert!(ended.is_ok());
         let asked = [-i32::MAX, i32::MAX].map(|to| (to, libc::SIGTERM));

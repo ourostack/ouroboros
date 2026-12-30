@@ -62,6 +62,19 @@ fn if_blocked(guest: bool) -> Value {
     told
 }
 
+pub(crate) fn watch_failure(
+    id: &str,
+    why: &str,
+    stop: Result<(JobRecord, bool), JobError>,
+) -> String {
+    let outcome = match stop {
+        Ok((_, true)) => "it was stopped".to_string(),
+        Ok((job, false)) => format!("its status is `{}`", job.status.as_str()),
+        Err(error) => format!("it may still be running: {error}"),
+    };
+    format!("Could not watch job `{id}`: {why}; {outcome}")
+}
+
 pub struct ShellTools {
     place: Place,
     spec: SandboxSpec,
@@ -202,12 +215,7 @@ impl ShellTools {
                     body["sandbox"] = json!(self.sandbox_now(&id));
                     Ok(ToolOutcome::ok(body.to_string()))
                 }
-                Err(e) => {
-                    let _ = self.jobs.kill(&id);
-                    Err(format!(
-                        "the job could not be watched, so it was stopped: {e}"
-                    ))
-                }
+                Err(e) => Err(watch_failure(&id, &e, self.jobs.kill_if_running(&id))),
             };
         }
         if a.get("background")
