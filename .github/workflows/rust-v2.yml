@@ -30,8 +30,10 @@ jobs:
           esac
       - name: the test
         continue-on-error: true
-        run: cargo test -p ouro-daemon --locked --test ouro-daemon -- one_being:: && echo "RESULT ${{ matrix.source }} passed" || echo "RESULT ${{ matrix.source }} FAILED"
+        run: |
+          cargo test -p ouro-daemon --locked --test ouro-daemon -- one_being:: && echo "RESULT ${{ matrix.source }} passed" || echo "RESULT ${{ matrix.source }} FAILED"
       - name: lint
         if: matrix.source == 'pr5149'
         continue-on-error: true
-        run: cargo clippy -p ouro-daemon --all-targets --locked -- -D warnings && echo "RESULT lint passed" || echo "RESULT lint FAILED"
+        run: |
+          cargo clippy -p ouro-daemon --all-targets --locked -- -D warnings && echo "RESULT lint passed" || echo "RESULT lint FAILED"
