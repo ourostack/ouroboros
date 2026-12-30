@@ -350,6 +350,30 @@ impl Calls {
     }
 }
 
+/// A call's `input` without whose ask it passes on.
+fn but_asker(input: &Value) -> Value {
+    let mut input = input.clone();
+    if let Some(fields) = input.as_object_mut() {
+        fields.remove("asked_by");
+        fields.remove("asked_in");
+    }
+    input
+}
+
+/// A call's `input` without the message that brought it on: asked again, it is the same call. Each
+/// machine has its own reference for a person who asked, so where they asked stands for it.
+fn but_message(input: &Value) -> Value {
+    let mut input = input.clone();
+    let placed = input["asked_in"].is_object();
+    if let Some(asked) = input.get_mut("asked_by").and_then(Value::as_object_mut) {
+        asked.remove("message");
+        if placed {
+            asked.remove("who");
+        }
+    }
+    input
+}
+
 impl Copies {
     /// Ends the waits for other machines' answers, and making their calls.
     pub(crate) fn stop_calls(&self) {
@@ -1189,7 +1213,8 @@ impl Copies {
         let now = self.clock.now_ms();
         let mut found = Vec::new();
         for record in self.store.list(KIND_CALLS).map_err(|e| e.to_string())? {
-            let ours = record.body["key"] == key || record.body["input"] == *input;
+            let ours = record.body["key"] == key
+                || but_message(&record.body["input"]) == but_message(input);
             let call: Call = match serde_json::from_value(record.body) {
                 Ok(call) => call,
                 Err(e) if ours => return Err(e.to_string()),
@@ -1203,7 +1228,13 @@ impl Copies {
             {
                 continue;
             }
-            let same = call.session == session && call.input == *input;
+            // Made again after a restart or an update, a call may name its asker differently.
+            let same = call.session == session
+                && if call.key == key {
+                    but_asker(&call.input) == but_asker(input)
+                } else {
+                    but_message(&call.input) == but_message(input)
+                };
             match (call.key == key, same) {
                 (true, true) => return Ok(Some(call)),
                 (true, false) => {

@@ -10,6 +10,7 @@ use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::obligations::is_card;
 use crate::heart::scheduler::{resolve_habit_trust, resolve_task_trust, will_run_as_guest};
 use crate::heart::{asks, monitors};
+use crate::proprioception::steering;
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
@@ -260,7 +261,9 @@ impl ScheduleTools {
             .and_then(|root| std::fs::metadata(ouro_arc::events_log_path(root)).ok())
             .map_or(0, |m| m.len());
         let now_ms = self.clock.now_ms();
-        let payload = watch.register_event(&self.store, ctx, &self.names(), now_ms, offset)?;
+        let made_for = steering::runs_for(&ctx.session_id);
+        let names = self.names();
+        let payload = watch.register_event(&self.store, ctx, &names, now_ms, offset, made_for)?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -271,10 +274,14 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
-    /// Whether `ctx`'s turn may see `task`: a guest's turn, only what its own chat scheduled.
+    /// Whether `ctx`'s turn may see `task`: a guest's turn, only what its own chat scheduled, and
+    /// where another agent asks for several people, only what was scheduled for the same one.
     fn is_shown(&self, task: &ScheduledTask, ctx: &ToolContext) -> bool {
-        alarms::visible_chat(&self.store, ctx)
-            .is_none_or(|chat| task.created_by_session.as_ref() == Some(&chat))
+        let chat = alarms::visible_chat(&self.store, ctx);
+        let watch = task.made_for.is_none() && monitors::of(&self.store, &task.id).is_some();
+        let mine = steering::runs_for(&ctx.session_id);
+        alarms::trusted_with(task, ctx.trust)
+            && alarms::is_shown(chat.as_deref(), mine.as_ref(), task, watch)
     }
 
     /// The machines the agent runs on, by id and name.
@@ -405,6 +412,7 @@ impl ScheduleTools {
             created_at_ms: Some(now_ms),
             trust: Some(ctx.trust.as_str().into()),
             machine_id: self.store.machine(),
+            made_for: steering::runs_for(&ctx.session_id),
         };
 
         let source = self
@@ -441,7 +449,14 @@ impl ScheduleTools {
 
     fn hand_off(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let now_ms = self.clock.now_ms();
-        let done = hand_off::call(&self.store, &self.redactor, now_ms, input, ctx)?;
+        let done = hand_off::call(
+            &self.store,
+            &self.redactor,
+            now_ms,
+            input,
+            ctx,
+            steering::runs_for(&ctx.session_id),
+        )?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -467,7 +482,6 @@ impl ScheduleTools {
             .list_scheduled_tasks()
             .map_err(|e| e.to_string())?;
         all_tasks.retain(|task| self.is_shown(task, ctx));
-        all_tasks.retain(|task| hand_off::is_shown(task, ctx.trust));
         let machines = self.machines();
         // One no copy goes by is shown as it was given.
         let machine = |home: &str| home_name(home, &machines).unwrap_or(home).to_string();
@@ -769,7 +783,6 @@ impl ScheduleTools {
             .get_scheduled_task(id)
             .map_err(|e| e.to_string())?
             .filter(|t| self.is_shown(&t.body, ctx))
-            .filter(|t| hand_off::is_shown(&t.body, ctx.trust))
         else {
             if !ctx.trust.is_guest()
                 && let Some(copies) = self.copies.get()
@@ -873,8 +886,7 @@ impl ScheduleTools {
             .store
             .get_scheduled_task(id)
             .map_err(|e| e.to_string())?
-            .filter(|task| self.is_shown(&task.body, ctx))
-            .filter(|task| hand_off::is_shown(&task.body, ctx.trust));
+            .filter(|task| self.is_shown(&task.body, ctx));
         // A call made for another machine goes no further.
         let copies = self.copies.get().filter(|_| !made_for_another);
         let Some(task) = task else {

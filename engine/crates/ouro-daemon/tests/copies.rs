@@ -4580,6 +4580,12 @@ fn a_call_to_a_copy_that_goes_quiet_is_taken_back_and_not_made_hours_later() {
         !said.never_sent && said.why.contains("may have"),
         "{said:?}"
     );
+    // Made again by a newer version, which also says who asked, it is still that call.
+    let input = json!({
+        "sense": "teams", "conversation_id": "chat-ari", "text": "dinner?",
+        "asked_by": {"trust": "family"},
+    });
+    assert!(second.copies.carries(true, "cli:here", "call-1", &input));
     w.pass(60 * MINUTE, &[&second]);
     w.pass(MINUTE, &[&first, &second]);
     first.copies.make_calls();
@@ -4592,6 +4598,46 @@ fn a_call_to_a_copy_that_goes_quiet_is_taken_back_and_not_made_hours_later() {
     );
     assert!(said.is_ok(), "{said:?}");
     assert_eq!(sent_by(&teams), 1);
+}
+
+#[test]
+fn an_ask_made_again_is_the_call_already_left_and_another_persons_is_not() {
+    let (w, _first, second, _teams) = teams_on_the_first();
+    let input = |who: &str, session: &str, message: &str| {
+        json!({
+            "sense": "teams", "conversation_id": "chat-ari", "text": "dinner?",
+            "asked_by": {"trust": "friend", "who": who, "message": message},
+            "asked_in": {"session": session, "whose": "kit", "reply": null},
+        })
+    };
+    let (copies, left) = (
+        Arc::clone(&second.copies),
+        input("a1", "imessage:kit", "m-1"),
+    );
+    let sending = std::thread::spawn(move || {
+        let cancel = CancelToken::new();
+        let what = For::SendMessage;
+        copies.send_through_another(
+            what,
+            "cli:here",
+            Trust::Friend,
+            "call-1",
+            &left,
+            &[],
+            &cancel,
+        )
+    });
+    let said = until_sent(&w, &[&second], sending).unwrap_err();
+    assert!(said.why.contains("may have"), "{said:?}");
+    let known = |input: &Value| second.copies.carries(true, "cli:here", "call-2", input);
+    // Another message of Kit's, and a machine that has its own reference for him.
+    assert!(known(&input("a1", "imessage:kit", "m-2")));
+    assert!(known(&input("b2", "imessage:kit", "m-2")));
+    assert!(!known(&input("b2", "imessage:nora", "m-3")));
+    // With no place to tell by, the reference does.
+    let mut bare = input("b2", "", "m-2");
+    bare.as_object_mut().unwrap().remove("asked_in");
+    assert!(!known(&bare));
 }
 
 #[test]

@@ -1599,6 +1599,7 @@ fn friends_hears_what_a_side_turn_delivered_before_it_stopped_or_failed() {
             session_id: "imessage:sam#side".into(),
             text: "note it".into(),
             sender: BoundSender {
+                asked_by: None,
                 transport: "imessage".into(),
                 external_id: SAM.into(),
                 friend_id: Some("sam".into()),

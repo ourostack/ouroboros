@@ -21,7 +21,7 @@
 //! like it is running forever, and no live one looks interrupted.
 
 use super::SUBAGENT_ARC_KIND;
-use ouro_arc::{ArcStore, Record};
+use ouro_arc::{ArcStore, MadeFor, Record};
 use ouro_core::{
     CancelToken, OsRng, SubagentResult, SubagentState, SubagentStatus, Usage, random_hex,
 };
@@ -258,6 +258,14 @@ impl ChildRegistry {
             child.saved = saved;
         }
         self.reported.notify_all();
+    }
+
+    /// Who child `id` was started for, when its turn knew.
+    pub(crate) fn made_for(&self, id: &str) -> Option<MadeFor> {
+        let held = self.lock().get(id).map(|child| child.record.clone());
+        let saved = || Some(self.store.get_record(SUBAGENT_ARC_KIND, id).ok()??.body);
+        let record = held.or_else(saved)?;
+        serde_json::from_value(record["made_for"].clone()).ok()
     }
 
     /// Where child `id` stands for a caller in `session`. Another conversation's child is

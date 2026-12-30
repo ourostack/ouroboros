@@ -564,6 +564,7 @@ fn mail_sense_rejects_embedded_smtp_config_and_enforces_outbound_autonomy_gate()
     assert!(sense.client().wait_connected(Duration::from_secs(3)));
 
     let blocked = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "m-out-blocked".into(),
         transport: "mail".into(),
@@ -586,6 +587,7 @@ fn mail_sense_rejects_embedded_smtp_config_and_enforces_outbound_autonomy_gate()
     ));
 
     let allowed = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "m-out-ok".into(),
         transport: "mail".into(),
@@ -1000,6 +1002,7 @@ fn mail_sense_outbound_end_to_end_matches_mail_worker_contract() {
     assert!(sense.client().wait_connected(Duration::from_secs(3)));
 
     let outbound = OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: "m-e2e-1".into(),
         transport: "mail".into(),

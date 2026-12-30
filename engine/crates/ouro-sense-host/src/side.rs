@@ -288,6 +288,7 @@ impl Conv {
         let same = |job: &Job| {
             job.sense_id == first.sense_id
                 && job.params.sender_external_id == first.params.sender_external_id
+                && identity::same_asker(&job.params, &first.params)
                 && session_of(ck, &job.params) == theirs
         };
         let (jobs, others) = std::mem::take(&mut self.unheard.waiting)
@@ -319,7 +320,9 @@ impl Conv {
         }
         let busy = self.snapshot(now_ms);
         let opening = &self.turn.opening;
-        let asked = (jobs.iter().all(|job| job.key != opening.key))
+        // What somebody else had an agent ask is not for this one to read.
+        let theirs = |job: &Job| identity::same_asker(&job.params, &opening.params);
+        let asked = (jobs.iter().all(|job| job.key != opening.key && theirs(job)))
             .then(|| opening.said())
             .flatten();
         Some(Errand {
@@ -436,7 +439,7 @@ impl Host {
         );
         let transport = self.unprompted_transport(sense);
         // With no turn there, the chat's history has it for the next one.
-        let _ = self.steer_active_note(&transport, conversation_id, &words, None, false);
+        let _ = self.steer_active_send(&transport, conversation_id, &words, None);
     }
 
     /// Whether anything reached the chat of `p` since `since_ms`, and when it last did.
@@ -501,6 +504,7 @@ impl Host {
         let ck = errand.chat_key();
         let last = errand.jobs.last().unwrap_or(first);
         let to = self.reply_to(last, &session_of(&ck, p));
+        let asked_by = sender.asked_by.clone();
         let request = TurnRequest {
             session_id: side.to_string(),
             text: self.side_brief(errand),
@@ -533,6 +537,7 @@ impl Host {
             text: &text,
             in_reply_to: to.as_ref().and_then(|to| to.in_reply_to.as_deref()),
             key: &errand.key,
+            asked_by: asked_by.as_ref(),
         };
         let runner = &self.inner.runner;
         let sent = runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed);

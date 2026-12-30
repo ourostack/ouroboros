@@ -190,7 +190,7 @@ Every inbound turn and tool call is governed by a host-owned trust lattice for p
 |---|---|---|
 | `Family` (the owner and their family) | Runs unsandboxed, like the owner's own terminal: every file, the keychain, the network | Any file; paths may start with `~/` |
 | `Own` (the agent's own work) | OS sandbox: the workspace and `<bundle>/state/tmp` (`TMPDIR`), less writes to what is the owner's, no network | The workspace, less writes to what is the owner's |
-| `Friend` | OS sandbox: what the file tools reach, no network, and no making links or named pipes | In the bundle, read `skills` and the files sent in that chat, and write the chat's own `TMPDIR` (`<bundle>/state/tmp/<chat>`); outside it, the workspace |
+| `Friend` | OS sandbox: what the file tools reach, no network, and no making links or named pipes | In the bundle, read `skills` and the files sent in that chat (less any that another agent sent on for somebody else), and write the chat's own `TMPDIR` (`<bundle>/state/tmp/<chat>`); outside it, the workspace |
 
 What is the owner's is whatever in the bundle decides trust, runs as code, or is loaded as instructions into a Family turn: `.git`, `a2a`, `agent.json`, `arc`, `friends`, `habits`, `hooks.json`, `plugins`, `psyche`, `senses`, `skills`, `state` (except `state/tmp`), `tools` and `vault`. Below Family it can't be written, or a friend could write a habit or a hook that then runs as the owner.
 

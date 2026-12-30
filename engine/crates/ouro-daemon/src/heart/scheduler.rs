@@ -28,7 +28,8 @@ use crate::heart::copies::turn_of;
 use crate::heart::hand_off::{self, InTurn, Went};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
-use crate::recent_exchange::recent_exchange;
+use crate::outbound_record::ForAsker;
+use crate::recent_exchange::recent_exchange_for;
 use crate::{
     Daemon, DaemonError, Result, SYNTHETIC_PROVIDER, SessionMediaExecutor, SyntheticModel,
     TurnReport, TurnRequest, append_volatile_block, format_trust, format_utc_iso8601,
@@ -52,6 +53,7 @@ use ouro_core::{
 use ouro_mind::{ContextBudget, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::model_context_window;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_sense_sdk::AskedBy;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1438,13 +1440,20 @@ impl BackgroundScheduler {
         // A guest's task reads only the chat it was made in.
         let shown = task_target_session(&claimed.task).filter(|chat| {
             !resolve_task_trust(&claimed.task).is_guest()
-                || claimed.task.created_by_session.as_ref() == Some(chat)
+                || ouro_hands::made_in(&claimed.task) == Some(chat.as_str())
         });
+        // One made for somebody another agent asked for reads only their part of that chat.
+        let made_for = claimed.task.made_for.as_ref();
+        let asked_by = made_for
+            .filter(|by| by.agent.is_some())
+            .and_then(|by| AskedBy::read(&by.asked));
         let recent = shown.map(|chat| {
-            let mut recent = recent_exchange(
+            let asker = asked_by.as_ref();
+            let mut recent = recent_exchange_for(
                 &self.daemon,
                 &chat,
                 resolve_task_trust(&claimed.task),
+                asker.map(|asked| ForAsker::of(Some(arc), asked, None)),
                 now_ms,
             );
             let sense = claimed.task.target_sense.as_deref().unwrap_or_default();
@@ -1486,6 +1495,7 @@ impl BackgroundScheduler {
         req.lane = scheduler_lane(&self.daemon);
         req.trust = resolve_task_trust(&claimed.task);
         req.transport = Some("scheduler".into());
+        req.asked_by = asked_by;
         req.clean_context = claimed.task.id.starts_with("refusal-");
         let key = occurrence_key(arc, &run_session, occurrence_ms);
         req.inbound_key = Some(key.clone());
@@ -2281,6 +2291,8 @@ impl HabitRunner for LiveHabitRunner {
             Some(files) => writing_for(Some(ouro_arc::HabitOrigin::SelfMade), files, tools),
             None => tools,
         };
+        // A habit runs for nobody, also when somebody's turn has it run.
+        let tools = crate::proprioception::steering::made_for(None, tools);
         let rest = crate::rest::Rest::local(
             self.store.clone(),
             self.clock.clone(),
@@ -2460,7 +2472,7 @@ impl HabitRunner for LiveHabitRunner {
                 );
             }
         };
-        let handed_off = InTurn::begin(&self.store, &self.redactor, &session, trust);
+        let handed_off = InTurn::begin(&self.store, &self.redactor, &session, trust, None);
         let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());

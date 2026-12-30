@@ -12,7 +12,7 @@
 use crate::heart::monitors::{self, Scan, turn_key};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
-    ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, Record, ScheduledTask,
+    ArcStore, HabitOrigin, KIND_HAND_OFFS, KIND_SCHEDULED_TASKS, MadeFor, Record, ScheduledTask,
     TASK_WATCHING,
 };
 use ouro_core::redact::SecretRedactor;
@@ -21,6 +21,7 @@ use ouro_core::{
     ToolOutcome, Trust, random_hex,
 };
 use ouro_hands::CompositeTools;
+use ouro_hands::alarms::HANDED_OFF;
 use ouro_mind::now::{NEWS_PREFIX, gist};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -194,9 +195,6 @@ impl HandOff {
     }
 }
 
-/// How the id of every handed-off job begins.
-const PREFIX: &str = "handoff-";
-
 /// The job kept for scheduled task `id`, if it is one that was handed off.
 pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<HandOff> {
     let rec = arc.get_record(KIND_HAND_OFFS, id).ok()??;
@@ -204,22 +202,16 @@ pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<HandOff> {
 }
 
 /// Whether task `id` is a handed-off job or the wake that tells of one.
-///
-/// The id says so, because another machine has the wake without the record of its job.
 pub(crate) fn is_of_one(id: &str) -> bool {
-    id.strip_prefix("wake-").unwrap_or(id).starts_with(PREFIX)
+    id.strip_prefix("wake-")
+        .unwrap_or(id)
+        .starts_with(HANDED_OFF)
 }
 
 /// Whether task `id` is a handed-off job itself. From its start to its end, questions included, it
 /// has the work.
 pub(crate) fn is_job(id: &str) -> bool {
-    id.starts_with(PREFIX)
-}
-
-/// Whether a turn with `trust` may see `task`: a handed-off job and its wake, only with the trust
-/// it was handed off with.
-pub(crate) fn is_shown(task: &ScheduledTask, trust: Trust) -> bool {
-    resolve_task_trust(task) <= trust || !is_of_one(&task.id)
+    id.starts_with(HANDED_OFF)
 }
 
 /// Whether scheduled task `id` stays with the machine it was made on: a watch, whose job runs
@@ -304,19 +296,21 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
     input[key].as_str().filter(|s| !s.trim().is_empty())
 }
 
-/// The `hand_off` tool: hands a job off, says something to one, or asks from inside one.
+/// The `hand_off` tool: hands a job off, says something to one, or asks from inside one. `by` is
+/// whose ask, passed on by another agent, the turn runs for.
 pub(crate) fn call(
     store: &ArcStore,
     redactor: &SecretRedactor,
     now_ms: u64,
     input: &Value,
     ctx: &ToolContext,
+    by: Option<MadeFor>,
 ) -> Result<Value, String> {
     ctx.needs_friend("hand_off")?;
     let given = |key: &str| text(input, key).is_some();
     match (given("job"), given("say") || given("id"), given("ask")) {
-        (true, false, false) => start(store, now_ms, input, ctx),
-        (false, true, false) => say(store, input, ctx),
+        (true, false, false) => start(store, now_ms, input, ctx, by),
+        (false, true, false) => say(store, input, ctx, by),
         (false, false, true) => ask(store, redactor, input, ctx),
         _ => Err(
             "pass one of these: `job` with `done_when` to hand a job off, `id` with `say` to tell \
@@ -326,7 +320,13 @@ pub(crate) fn call(
     }
 }
 
-fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Result<Value, String> {
+fn start(
+    store: &ArcStore,
+    now_ms: u64,
+    input: &Value,
+    ctx: &ToolContext,
+    made_for: Option<MadeFor>,
+) -> Result<Value, String> {
     if job_in(&ctx.session_id).is_some_and(|id| of(store, id).is_some()) {
         return Err(
             "you are in a job that was handed off, and nothing would come back to it from another; \
@@ -361,7 +361,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
             .ok_or("`tries` is how many copies of the job run side by side, from 1")?,
     };
     let asker = ouro_hands::chat_of(Some(store), ctx);
-    let made = format!("{PREFIX}{now_ms}-{}", random_hex(&OsRng, 4));
+    let made = format!("{HANDED_OFF}{now_ms}-{}", random_hex(&OsRng, 4));
     let mut ids = Vec::new();
     let mut rows = Vec::new();
     for nth in 1..=tries {
@@ -394,6 +394,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
         let trust = ctx.trust.as_str();
         let mut task = store.wake_task(id.clone(), gist(job), prompt, trust, now_ms);
         task.created_by_session = Some(asker.clone());
+        task.made_for = made_for.clone();
         // The scan starts it. A build that doesn't know this kind of job leaves it alone.
         task.status = TASK_WATCHING.into();
         let record = HandOff {
@@ -430,14 +431,20 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
     }))
 }
 
-fn say(store: &ArcStore, input: &Value, ctx: &ToolContext) -> Result<Value, String> {
+fn say(
+    store: &ArcStore,
+    input: &Value,
+    ctx: &ToolContext,
+    by: Option<MadeFor>,
+) -> Result<Value, String> {
     let (Some(id), Some(words)) = (text(input, "id"), text(input, "say")) else {
         return Err("`id` and `say` go together: which job, and what to tell it".into());
     };
     let elsewhere = store.elsewhere();
     let chat = ouro_hands::chat_of(Some(store), ctx);
     let (next, result) = update(store, id, |job, task| {
-        if ctx.trust.is_guest() && job.asker != chat {
+        let same = job.asker == chat && MadeFor::same(task.made_for.as_ref(), by.as_ref());
+        if ctx.trust.is_guest() && !same {
             return Err(format!("no job `{id}` was handed off in this chat"));
         }
         if resolve_task_trust(task) > ctx.trust {
@@ -853,7 +860,7 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
         return Ok(());
     };
     let trust = resolve_task_trust(&task.body);
-    if turn_that_may_hear(arc, &row.job.asker, trust) {
+    if turn_that_may_hear(arc, &row.job.asker, trust, task.body.made_for.as_ref()) {
         return Ok(());
     }
     let what = match news.kind {
@@ -872,6 +879,7 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
         now_ms,
     );
     wake.created_by_session = Some(row.job.asker.clone());
+    wake.made_for = task.body.made_for.clone();
     if let Some(to) = &row.job.answer_to {
         wake.target_sense = text(to, "sense").map(Into::into);
         wake.target_conversation_id = text(to, "conversation_id").map(Into::into);
@@ -908,19 +916,35 @@ fn heard(history: &[Message], id: &str, n: u32) -> Option<bool> {
     answered_since(history, |text| text.contains(&mark))
 }
 
-type Running = HashMap<(PathBuf, String), Trust>;
+type Running = HashMap<(PathBuf, String), Hearer>;
 
-/// The trust of the turns running in this process, by their bundle's database and session.
+/// How far a running turn is trusted, and whose ask it runs for.
+#[derive(Clone)]
+struct Hearer {
+    trust: Trust,
+    by: Option<MadeFor>,
+}
+
+impl Hearer {
+    /// Whether it is told what a job with `trust`, handed off for `by`, says. Not even the owner's
+    /// turn takes what somebody else waits for: they would never hear it.
+    fn hears(&self, trust: Trust, by: Option<&MadeFor>) -> bool {
+        self.trust >= trust && MadeFor::same(self.by.as_ref(), by)
+    }
+}
+
+/// The turns running in this process, by their bundle's database and session.
 fn running_turns() -> MutexGuard<'static, Running> {
     static RUNNING: OnceLock<Mutex<Running>> = OnceLock::new();
     let running = RUNNING.get_or_init(Mutex::default);
     running.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether a turn runs in `session` that may hear what a job with `trust` says.
-fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
-    let turn = running_turns().get(&turn_key(arc, session)).copied();
-    turn.is_some_and(|turn| turn >= trust)
+/// Whether a turn runs in `session` that may hear what a job with `trust`, handed off for `by`,
+/// says.
+fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust, by: Option<&MadeFor>) -> bool {
+    let turn = running_turns().get(&turn_key(arc, session)).cloned();
+    turn.is_some_and(|turn| turn.hears(trust, by))
 }
 
 /// A running turn's hold on the news of the jobs its chat handed off, and on what its own job is
@@ -929,7 +953,7 @@ pub(crate) struct InTurn<'a> {
     arc: &'a ArcStore,
     redactor: &'a SecretRedactor,
     key: (PathBuf, String),
-    trust: Trust,
+    hearer: Hearer,
 }
 
 impl<'a> InTurn<'a> {
@@ -938,20 +962,22 @@ impl<'a> InTurn<'a> {
         redactor: &'a SecretRedactor,
         session: &str,
         trust: Trust,
+        by: Option<MadeFor>,
     ) -> Self {
         let key = turn_key(arc, session);
-        running_turns().insert(key.clone(), trust);
+        let hearer = Hearer { trust, by };
+        running_turns().insert(key.clone(), hearer.clone());
         Self {
             arc,
             redactor,
             key,
-            trust,
+            hearer,
         }
     }
 
     /// The news held for this turn that `history` doesn't show yet, to call at each step.
     pub(crate) fn news(&self, history: &[Message]) -> Vec<String> {
-        let news = news(self.arc, &self.key.1, self.trust, history);
+        let news = news(self.arc, &self.key.1, &self.hearer, history);
         news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
@@ -959,7 +985,7 @@ impl<'a> InTurn<'a> {
     /// the rest is told by the next scan.
     pub(crate) fn end(self, history: &[Message], finished: bool) {
         if finished {
-            settle(self.arc, &self.key.1, self.trust, history);
+            settle(self.arc, &self.key.1, &self.hearer, history);
         }
     }
 }
@@ -972,7 +998,7 @@ impl Drop for InTurn<'_> {
 
 /// What a running turn in `session` hasn't read yet: the news of the jobs its chat handed off,
 /// the questions that wait for an answer from there, and what its own job has been told.
-fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec<String> {
+fn news(arc: &ArcStore, session: &str, hearer: &Hearer, history: &[Message]) -> Vec<String> {
     let mut news = Vec::new();
     if let Some(id) = session.strip_prefix("scheduled:")
         && let Some(job) = of(arc, id)
@@ -993,16 +1019,16 @@ fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec
             }
         }
     }
-    for (id, job) in asked_here(arc, session, trust) {
+    for (id, job) in asked_here(arc, session, hearer) {
         let head = job.head(&id);
         if answered(history, &head).is_some() {
             continue;
         }
         let said = match (&job.news, &job.question) {
-            (Some(news), _) => job.body(&id, trust, news.kind, &news.text),
+            (Some(news), _) => job.body(&id, hearer.trust, news.kind, &news.text),
             (None, Some(question)) => {
                 let text = format!("It asked, and still waits for the answer: {question}");
-                job.body(&id, trust, Kind::Asks, &text)
+                job.body(&id, hearer.trust, Kind::Asks, &text)
             }
             (None, None) => continue,
         };
@@ -1012,7 +1038,7 @@ fn news(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) -> Vec
 }
 
 /// Marks what the model of a turn that finished in `session` answered after as told.
-fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
+fn settle(arc: &ArcStore, session: &str, hearer: &Hearer, history: &[Message]) {
     // Unsaved, it is told again: twice rather than never.
     if let Some(id) = session.strip_prefix("scheduled:")
         && of(arc, id).is_some_and(|job| !job.said.is_empty())
@@ -1022,7 +1048,7 @@ fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
             Ok(())
         });
     }
-    for (id, job) in asked_here(arc, session, trust) {
+    for (id, job) in asked_here(arc, session, hearer) {
         let head = job.head(&id);
         if job.news.is_some() && answered(history, &head) == Some(true) {
             let _ = update(arc, &id, |job, _| {
@@ -1035,8 +1061,8 @@ fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Message]) {
     }
 }
 
-/// The unfinished jobs handed off in `session` that a turn with `trust` may hear of.
-fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandOff)> {
+/// The unfinished jobs handed off in `session` that its turn may hear of.
+fn asked_here(arc: &ArcStore, session: &str, hearer: &Hearer) -> Vec<(String, HandOff)> {
     let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
     let jobs = jobs.filter_map(|rec| {
         let job: HandOff = serde_json::from_value(rec.body).ok()?;
@@ -1045,7 +1071,7 @@ fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandO
         }
         let task = arc.get_scheduled_task(&rec.id).ok()??.body;
         let may = task.status != "cancelled"
-            && resolve_task_trust(&task) <= trust
+            && hearer.hears(resolve_task_trust(&task), task.made_for.as_ref())
             && !arc.elsewhere()(task.machine_id.as_deref());
         may.then_some((rec.id, job))
     });

@@ -45,6 +45,7 @@ use crate::hands::tools::{
 use crate::heart::refused_sign_in::{SignIns, Waiter, WaitsForSignIn};
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
+use crate::proprioception::askers;
 use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
 use crate::proprioception::related::{Desk, Shelf, Topic};
@@ -95,7 +96,8 @@ pub use ouro_sense_host::runner::REFUSAL_REPLY;
 use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_host::runner::refusal_notice;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
-use proprioception::steering::Steering;
+use ouro_sense_sdk::InboundParams;
+use proprioception::steering::{Asker, Steering};
 use resume::Found;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -386,16 +388,22 @@ pub enum TrustSource {
 }
 
 impl TrustSource {
-    fn describe(source: Option<Self>) -> String {
+    fn describe(source: Option<Self>, req: &TurnRequest) -> String {
         match source {
             Some(Self::Default) => "default".into(),
             Some(Self::Caller) => "caller set --trust".into(),
             Some(Self::KnownSender) => "known sender".into(),
             Some(Self::TransportCapped(level)) => {
-                format!(
-                    "known sender: {}; limited by transport",
-                    format_trust(level)
-                )
+                let asker = req
+                    .asked_by
+                    .as_ref()
+                    .map(ouro_sense_host::identity::trust_of);
+                let limit = if asker == Some(req.trust) {
+                    "whose ask it passes on"
+                } else {
+                    "transport"
+                };
+                format!("known sender: {}; limited by {limit}", format_trust(level))
             }
             None => "source unknown".into(),
         }
@@ -445,6 +453,10 @@ pub struct TurnRequest {
     /// read, and never one that needs an approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<bool>,
+    /// Whose ask the message passes on, when another agent sent it and says so. `trust` is
+    /// already no more than theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<ouro_sense_sdk::AskedBy>,
 }
 
 impl TurnRequest {
@@ -472,6 +484,7 @@ impl TurnRequest {
             habit_origin: None,
             clean_context: false,
             beside: None,
+            asked_by: None,
         }
     }
 }
@@ -2890,11 +2903,8 @@ impl Daemon {
             },
             Arc::clone(&self.clock),
         ));
-        let files = ouro_hands::Place::new(
-            &self.workspace_root,
-            self.bundle().root(),
-            Some(Arc::clone(&arc)),
-        );
+        let files =
+            hands::tools::place(&self.workspace_root, self.bundle().root(), Arc::clone(&arc));
         let dirty_exporter = Arc::clone(&exporter);
         let on_write: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             dirty_exporter.mark_dirty();
@@ -3103,6 +3113,7 @@ impl Daemon {
         session: &str,
         trust: Trust,
         call: &ouro_core::ToolCall,
+        action_key: Option<String>,
     ) -> Result<ouro_core::ToolOutcome> {
         if let Some(why) = self.refuses_unattended(trust, call)? {
             return Ok(ouro_core::ToolOutcome::error(why));
@@ -3114,7 +3125,7 @@ impl Daemon {
             trust,
             approved: false,
             subagent_depth: 0,
-            action_key: None,
+            action_key,
         };
         Ok(tools.execute(call, &ctx))
     }
@@ -5005,6 +5016,7 @@ impl Daemon {
             rng: Arc::new(OsRng),
             telemetry: self.telemetry_sink(),
             store: Arc::clone(&shared.arc),
+            made_for: None,
             bundle_root: self.bundle().root().to_path_buf(),
             base: cfg,
             max_depth: 2,
@@ -5921,8 +5933,23 @@ impl Daemon {
                 lines.push(format!("participants: {}", who.join(", ")));
             }
         }
+        if let Some(asked) = &req.asked_by {
+            let key = ouro_sense_host::identity::asker_key(asked);
+            lines.push(format!(
+                "{}{}",
+                recent_exchange::ASKER,
+                neutralize_turn_context_tags(&key)
+            ));
+            let place = arc.and_then(|arc| askers::place(arc, asked, &req.session));
+            if let Some(reply) = place.and_then(|place| place.reply) {
+                lines.push(format!(
+                    "asked_in: {} (where they asked you; what you send there reaches them)",
+                    neutralize_turn_context_tags(&reply.to_string())
+                ));
+            }
+        }
         let source = if req.waited_context.is_empty() {
-            TrustSource::describe(req.trust_source)
+            TrustSource::describe(req.trust_source, req)
         } else {
             "source per message".into()
         };
@@ -5931,6 +5958,21 @@ impl Daemon {
             lines.push("When asked to check a charge, purchase or account, first call `shared_login` with no arguments, even if you can't see transactions. Check before answering or asking for access. Keep the list private: don't name or describe any items unless asked which ones are shared. Say what you could verify and what's missing. A login isn't proof of a charge.".into());
         }
         lines.join("\n")
+    }
+
+    /// Whose ask, passed on by another agent, the turn `req` runs for.
+    /// It answers the message `turn` is the key of.
+    fn for_asker(
+        &self,
+        req: &TurnRequest,
+        turn: Option<&str>,
+    ) -> Option<outbound_record::ForAsker> {
+        let asked = req.asked_by.as_ref()?;
+        let arc = self.state.get().map(|s| s.arc.as_ref());
+        let mut asker = outbound_record::ForAsker::of(arc, asked, turn);
+        // A task's session has no one else's turns in it.
+        asker.known |= req.session.starts_with("scheduled:");
+        Some(asker)
     }
 
     /// Keep the claims separate from the bound sender and scrub them before journaling.
@@ -5948,7 +5990,7 @@ impl Daemon {
                 let mut row = format!(
                     "message {}: {}",
                     index + 1,
-                    TrustSource::describe(item.trust_source)
+                    TrustSource::describe(item.trust_source, req)
                 );
                 self.append_claims(
                     &mut row,
@@ -7091,6 +7133,7 @@ impl Daemon {
             Arc::clone(&self.redactor),
             history_trust,
             req.reply_to.as_ref(),
+            self.for_asker(req, req.inbound_key.as_deref()),
         ));
         // A clean turn runs on nothing stored and is saved after it.
         let kept = if req.clean_context {
@@ -7109,6 +7152,8 @@ impl Daemon {
         };
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| req.beside.is_none() && !hands_off(req));
+        let asker = Asker::of_task(&shared.arc, &req.session);
+        let asker = Arc::new(asker.unwrap_or_else(|| Asker::of(req)));
         let mut cfg = self.conversation_turn_config(req, model_name);
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
@@ -7126,6 +7171,7 @@ impl Daemon {
                                 req,
                                 cfg.waiting.as_ref().map(|w| w.wait.since_ms),
                             ),
+                            Some(Arc::clone(&asker)),
                             shared,
                             &hooks,
                             self.subagent_turn_config(req, model_name, &evidence),
@@ -7278,7 +7324,8 @@ impl Daemon {
             (
                 history_trust,
                 answers.as_ref(),
-                outbound_record::TakenSends::of(&history),
+                outbound_record::TakenSends::of(&history)
+                    .read_for(self.for_asker(req, req.inbound_key.as_deref())),
             ),
         );
         // A retry adds a new opening, and the steps of its earlier attempts are still its own.
@@ -7346,7 +7393,13 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
-        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
+        let handed_off = InTurn::begin(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            req.trust,
+            asker.runs_for(&req.session),
+        );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -7357,7 +7410,7 @@ impl Daemon {
             self.bundle().root(),
             &shared.arc,
             &req.session,
-            req.trust,
+            (req.trust, req.asked_by.is_some()),
             &cancel,
         );
         let mut news = |history: &[Message]| {
@@ -7591,6 +7644,7 @@ impl Daemon {
     fn tools_with_subagents(
         &self,
         origin: Option<ouro_arc::HabitOrigin>,
+        asker: Option<Arc<Asker>>,
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
         cfg_preview: TurnConfig,
@@ -7602,6 +7656,9 @@ impl Daemon {
         let base = self.live_tools(shared);
         let base = heart::hand_off::asked_by(origin.clone(), &shared.arc, base);
         let base = heart::scheduler::writing_for(origin, &shared.files, base);
+        let made_for = asker.as_ref();
+        let made_for = made_for.and_then(|asker| asker.runs_for(&cfg_preview.session_id));
+        let base = proprioception::steering::made_for(asker, base);
         let Some(model) = child_model else {
             return base;
         };
@@ -7617,6 +7674,7 @@ impl Daemon {
             rng: Arc::new(OsRng),
             telemetry: self.telemetry_sink(),
             store: Arc::clone(&shared.arc),
+            made_for,
             bundle_root: self.bundle().root().to_path_buf(),
             base: cfg_preview,
             max_depth: 2,
@@ -7830,6 +7888,33 @@ impl Daemon {
             });
         let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
         let asked = history.get(opened).and_then(resume::turn_key);
+        // `req` names who approved. Who asked is in the message that began the turn; when that
+        // can't be read, a message this sends says only how far they are trusted.
+        let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
+        let began = asked.and_then(|key| {
+            let key = ouro_arc::answers(key);
+            let row = shared.arc.find_payload(sql, &[key]).ok()??;
+            let params = serde_json::from_value::<InboundParams>(row["params"].clone()).ok()?;
+            let sense = row["sense_id"].as_str()?.to_string();
+            Some((sense, params, key))
+        });
+        let asked_by =
+            (began.as_ref()).and_then(|(_, p, _)| ouro_sense_host::identity::asked_by(p));
+        let asker = began.map(|(sense, params, key)| {
+            Asker::of_message(self.bundle().root(), &req.session, (&sense, &params, key))
+        });
+        let (asker, asked_by) = match Asker::of_task(&shared.arc, &req.session) {
+            Some(asker) => {
+                let asked = asker.passed_on().cloned();
+                (Some(asker), asked)
+            }
+            None => (asker, asked_by),
+        };
+        let asker = asker.map(Arc::new);
+        let req = &TurnRequest {
+            asked_by,
+            ..req.clone()
+        };
         let habit_origin = match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
             Ok(origin) => origin,
             Err(err) => return early_err(err.into()),
@@ -7877,6 +7962,7 @@ impl Daemon {
         let in_chat = HANDS_OFF_IN.contains(&sense) && req.trust >= Trust::Friend;
         let mut tools = self.tools_with_subagents(
             habit_origin,
+            asker.clone(),
             shared,
             &hooks,
             self.subagent_turn_config(req, &model_name, &evidence),
@@ -7928,7 +8014,8 @@ impl Daemon {
             (
                 history_trust,
                 answers.as_ref(),
-                outbound_record::TakenSends::of(&history),
+                outbound_record::TakenSends::of(&history)
+                    .read_for(self.for_asker(req, original_key.as_deref())),
             ),
         );
         looped.keep_from = original_key
@@ -8023,7 +8110,13 @@ impl Daemon {
             }
         };
         let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
-        let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
+        let handed_off = InTurn::begin(
+            &shared.arc,
+            &self.redactor,
+            &req.session,
+            req.trust,
+            asker.and_then(|asker| asker.runs_for(&req.session)),
+        );
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
             &self.redactor,
@@ -8034,7 +8127,7 @@ impl Daemon {
             self.bundle().root(),
             &shared.arc,
             &req.session,
-            req.trust,
+            (req.trust, req.asked_by.is_some()),
             &cancel,
         );
         let mut news = |history: &[Message]| {
@@ -8473,7 +8566,7 @@ mod approval_durability_tests {
                     input: json!({"session": session, "guidance": "LIVE_BEFORE_APPROVAL"}),
                 };
                 let result = helper
-                    .run_tool_unattended("helper", Trust::Family, &steer)
+                    .run_tool_unattended("helper", Trust::Family, &steer, None)
                     .unwrap();
                 assert!(!result.is_error, "{}", result.content);
                 let receipt: Value = serde_json::from_str(&result.content).unwrap();
@@ -8550,6 +8643,7 @@ mod approval_durability_tests {
                     name: "peek_session".into(),
                     input: json!({"session":session}),
                 },
+                None,
             )
             .unwrap();
         assert!(
@@ -10205,7 +10299,7 @@ mod skill_usage_tests {
                 input: json!({}),
             };
             let out = daemon
-                .run_tool_unattended("s1", Trust::Family, &call)
+                .run_tool_unattended("s1", Trust::Family, &call, None)
                 .unwrap();
             let answer: Value = serde_json::from_str(&out.content).unwrap();
             let why = answer
@@ -10217,7 +10311,7 @@ mod skill_usage_tests {
                 "{answer}"
             );
             let told = daemon
-                .run_tool_unattended("s1", Trust::Friend, &call)
+                .run_tool_unattended("s1", Trust::Friend, &call, None)
                 .unwrap();
             assert!(!told.is_error, "{}", told.content);
             assert!(!told.content.contains("No Such"), "{}", told.content);

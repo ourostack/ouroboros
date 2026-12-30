@@ -47,10 +47,11 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
-    ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
-    ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
-    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, ReactionParams,
-    RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle, code, method,
+    ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AskedBy, AttachmentRef,
+    BargeIn, ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams,
+    HandshakeResult, HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams,
+    ReactionParams, RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle,
+    code, method,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -498,11 +499,14 @@ impl Turn {
     }
 
     /// Whether `job` comes from the person this turn answers, through the same sense, in the
-    /// same session. A handed message the turn may not read is no one's: it holds nothing up.
+    /// same session, and from another agent, for the same person. A handed message is the agent's
+    /// own, so it joins no turn whose answer goes back as somebody else's ask; one the turn may
+    /// not read is no one's: it holds nothing up.
     fn same_voice(&self, job: &Job, ck: &str) -> bool {
         (job.steer.is_some() || !job.is_handed())
             && job.sense_id == self.sense_id
             && job.params.sender_external_id == self.sender
+            && identity::same_asker(&job.params, &self.opening.params)
             && session_of(ck, &job.params) == self.session_id
     }
 
@@ -1369,6 +1373,39 @@ impl Host {
         note_id: Option<&str>,
         urgent: bool,
     ) -> Result<SteerReceipt, SteerError> {
+        self.steer_open(
+            transport,
+            conversation_id,
+            message,
+            (note_id, urgent),
+            |_| true,
+        )
+    }
+
+    /// [`Self::steer_active_note`] for a line about a message sent to the chat. A turn that runs
+    /// for somebody another agent passes on an ask for isn't told: the message may be for someone
+    /// else. The chat's history has it afterwards.
+    pub fn steer_active_send(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        message: &str,
+        note_id: Option<&str>,
+    ) -> Result<SteerReceipt, SteerError> {
+        self.steer_open(transport, conversation_id, message, (note_id, false), |p| {
+            identity::asked_by(p).is_none()
+        })
+    }
+
+    /// Steers the turn running in the chat with a note, when `may` allows what opened it.
+    fn steer_open(
+        &self,
+        transport: &str,
+        conversation_id: &str,
+        message: &str,
+        (note_id, urgent): (Option<&str>, bool),
+        may: impl Fn(&InboundParams) -> bool,
+    ) -> Result<SteerReceipt, SteerError> {
         if message.trim().is_empty() {
             return Err(SteerError::Blank);
         }
@@ -1376,6 +1413,7 @@ impl Host {
         let (session_id, added) = {
             let mut convs = lock(&self.inner.convs);
             convs.get_mut(&ck).and_then(|conv| {
+                may(&conv.turn.opening.params).then_some(())?;
                 let mailbox = conv.turn.open_mailbox()?;
                 let added = mailbox.token.steer_note(message, note_id, urgent);
                 if added {
@@ -1441,12 +1479,16 @@ impl Host {
         {
             return Ok(Relayed::NoRunningTurn);
         }
-        let (Some(binding), Some(person)) = (
+        let (Some(binding), Some(mut person)) = (
             self.inner.config.binding(sense_id),
             self.chat_person(&transport, conversation_id),
         ) else {
             return Ok(Relayed::NoRunningTurn);
         };
+        // The turn it may join passes on nobody's ask (see below), though the newest message may.
+        if let Some(meta) = person.transport_meta.as_object_mut() {
+            meta.remove("asked_by");
+        }
         let vouched = || self.sense_vouches(sense_id, &person).unwrap_or(false);
         let friends = self.inner.friends.as_ref();
         let Ok(bound) = identity::bind_inbound(binding, friends, &person, vouched) else {
@@ -1535,6 +1577,7 @@ impl Host {
             .get_mut(&ck)
             .filter(|conv| handed.from != ck && handed.from != conv.turn.session_id)
             .filter(|_| handed.from != side::session(&ck))
+            .filter(|conv| identity::asked_by(&conv.turn.opening.params).is_none())
         else {
             return Ok(Relayed::NoRunningTurn);
         };
@@ -1714,6 +1757,7 @@ impl Host {
                 handed.in_reply_to,
                 handed.text,
                 handed.key,
+                None,
             ))
             .is_some(),
         };
@@ -2021,11 +2065,15 @@ impl Host {
         let video = m.mime.starts_with("video/");
         let what = if video { "video" } else { "voice note" };
         let mut key = format!("heard:{}", att.handle);
-        if job.params.transport == "ahp" && spoken(&m.mime).is_some() {
+        let of_message = || format!("heard:{}:{}", job.params.idempotency_key, att.handle);
+        if identity::asked_by(&job.params).is_some() {
+            // One file sent on for two people has one handle, and neither sees the other's.
+            key = of_message();
+        } else if job.params.transport == "ahp" && spoken(&m.mime).is_some() {
             // AHP reuses the same handle for identical bytes in different messages.
             match self.legacy_ahp_follow_up(job, att) {
                 Ok(true) => {}
-                Ok(false) => key = format!("heard:{}:{}", job.params.idempotency_key, att.handle),
+                Ok(false) => key = of_message(),
                 Err(e) => {
                     self.emit(
                         "media_follow_up_failed",
@@ -2521,9 +2569,10 @@ impl Host {
     fn admit(
         &self,
         sense_id: &str,
-        p: InboundParams,
+        mut p: InboundParams,
         bound_approval: Option<InboundApprovalBinding>,
     ) -> Result<Option<u64>, String> {
+        identity::settle_asker(&mut p);
         let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
         // Read once, as it comes in, and journaled with it: a replay answers what was open then.
         let mut ask = self.read_ask(sense_id, &p, bound_approval.as_ref());
@@ -4187,6 +4236,7 @@ impl Host {
             text,
             composed_ui: None,
             attachments: Vec::new(),
+            asked_by: None,
         };
         let delivered = self.deliver_params(ctx.link, &params, None, !answering);
         self.emit(
@@ -5341,6 +5391,8 @@ impl Host {
             text: text.into(),
             composed_ui: composed,
             attachments: Vec::new(),
+            // Or a guest's ask would come back to the agent that passed it on as this one's own.
+            asked_by: ctx.sender.asked_by.clone(),
         }
     }
 
@@ -6117,6 +6169,24 @@ impl Host {
         attachments: &[OutboundMedia],
         idempotency_key: &str,
     ) -> Result<(String, bool), String> {
+        let to = Address {
+            sense_id,
+            conversation_id,
+            in_reply_to,
+            asked_by: None,
+        };
+        self.send_proactive_to(&to, text, attachments, idempotency_key)
+    }
+
+    /// [`Self::send_proactive_with_receipt`] to `to`, saying whose ask it passes on.
+    pub fn send_proactive_to(
+        &self,
+        to: &Address<'_>,
+        text: &str,
+        attachments: &[OutboundMedia],
+        idempotency_key: &str,
+    ) -> Result<(String, bool), String> {
+        let (sense_id, conversation_id) = (to.sense_id, to.conversation_id);
         if sense_id.trim().is_empty() {
             return Err("sense_id must not be empty".into());
         }
@@ -6159,7 +6229,7 @@ impl Host {
             transport,
             conversation_id,
             thread_id: None,
-            in_reply_to: in_reply_to.map(str::to_string),
+            in_reply_to: to.in_reply_to.map(str::to_string),
             kind: OutboundKind::Message,
             stream_id: None,
             text: text.into(),
@@ -6168,13 +6238,14 @@ impl Host {
                 .iter()
                 .map(OutboundMedia::attachment_ref)
                 .collect(),
+            asked_by: to.asked_by.cloned(),
         };
         self.send_unprompted(&link, &params)
     }
 
     /// The message id of the same text delivered to the same chat, answering the same message
-    /// (or none), within [`REPEAT_WINDOW_MS`] under another key, by any of the agent's turns or
-    /// sends, and how long ago it went.
+    /// (or none) and passing on the same person's ask (or nobody's), within [`REPEAT_WINDOW_MS`]
+    /// under another key, by any of the agent's turns or sends, and how long ago it went.
     pub fn sent_already(
         &self,
         sense_id: &str,
@@ -6182,6 +6253,7 @@ impl Host {
         in_reply_to: Option<&str>,
         text: &str,
         idempotency_key: &str,
+        asked_by: Option<&AskedBy>,
     ) -> Option<(String, u64)> {
         let transport = self.unprompted_transport(sense_id);
         self.sent_since(
@@ -6191,10 +6263,12 @@ impl Host {
             in_reply_to,
             text,
             idempotency_key,
+            asked_by,
         )
     }
 
     /// As [`Self::sent_already`], from the time the SQL expression `since` gives.
+    #[allow(clippy::too_many_arguments)]
     fn sent_since(
         &self,
         since: &str,
@@ -6203,13 +6277,20 @@ impl Host {
         in_reply_to: Option<&str>,
         text: &str,
         idempotency_key: &str,
+        asked_by: Option<&AskedBy>,
     ) -> Option<(String, u64)> {
         let text = text.split(RAN_MARK).next().unwrap_or_default().trim();
         let answers = in_reply_to.unwrap_or_default();
-        if [transport, conversation_id, answers, text, idempotency_key]
-            .iter()
-            .any(|v| v.contains('\0'))
-        {
+        let who = |said: fn(&AskedBy) -> &Option<String>| {
+            asked_by
+                .and_then(|a| said(a).as_deref())
+                .unwrap_or_default()
+        };
+        let (name, trust, chat) = (who(|a| &a.name), who(|a| &a.trust), who(|a| &a.chat));
+        // Each of the agent's machines has its own reference for a person, so a name comes first.
+        let asker = who(|a| &a.who);
+        let given = [transport, conversation_id, answers, text, idempotency_key];
+        if (given.iter().chain(&[name, trust, chat, asker])).any(|v| v.contains('\0')) {
             return None;
         }
         let now = self.now();
@@ -6228,6 +6309,11 @@ impl Host {
              AND json_extract(p.payload, '$.transport') = {transport} \
              AND json_extract(p.payload, '$.conversation_id') IN ({conversations}) \
              AND coalesce(json_extract(p.payload, '$.in_reply_to'), '') = {answers} \
+             AND (json_type(p.payload, '$.asked_by') IS NOT NULL) = {asked} \
+             AND coalesce(json_extract(p.payload, '$.asked_by.name'), '') = {name} \
+             AND coalesce(json_extract(p.payload, '$.asked_by.trust'), '') = {trust} \
+             AND coalesce(json_extract(p.payload, '$.asked_by.chat'), '') = {chat} \
+             AND ({name} <> '' OR coalesce(json_extract(p.payload, '$.asked_by.who'), '') = {asker}) \
              AND (trim(json_extract(p.payload, '$.text'), ' ' || char(9, 10, 13)) = {text} \
              OR instr(json_extract(p.payload, '$.text'), {marked}) = 1) \
              ORDER BY j.attempted_at_ms DESC LIMIT 1",
@@ -6236,6 +6322,11 @@ impl Host {
             transport = sql_text(transport),
             conversations = conversations.join(", "),
             answers = sql_text(answers),
+            asked = u8::from(asked_by.is_some()),
+            name = sql_text(name),
+            trust = sql_text(trust),
+            chat = sql_text(chat),
+            asker = sql_text(asker),
             text = sql_text(text),
             marked = sql_text(&format!("{text}{RAN_MARK}")),
         );
@@ -7790,6 +7881,17 @@ fn unless_cancelled(cancel: &CancelToken, reply: TurnReply) -> TurnReply {
     }
 }
 
+/// Where a message the agent sends on its own goes.
+#[derive(Debug, Clone, Copy)]
+pub struct Address<'a> {
+    pub sense_id: &'a str,
+    pub conversation_id: &'a str,
+    /// The message it answers inline.
+    pub in_reply_to: Option<&'a str>,
+    /// Whose ask it passes on to another agent.
+    pub asked_by: Option<&'a AskedBy>,
+}
+
 struct Ctx<'a> {
     origin: ApprovalOrigin,
     refusal_settled: bool,
@@ -8175,7 +8277,7 @@ fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> Strin
 }
 
 /// The tenant a plugin reported in `transport_meta`; evidence only, used to narrow identity matches.
-pub(crate) fn tenant_of(p: &InboundParams) -> Option<&str> {
+pub fn tenant_of(p: &InboundParams) -> Option<&str> {
     p.transport_meta
         .get("tenant_id")
         .or_else(|| p.transport_meta.get("tenantId"))

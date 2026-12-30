@@ -11,7 +11,7 @@
 
 use crate::alarms::Names;
 use ouro_arc::{
-    ArcStore, JobMonitor, KIND_JOB_MONITORS, ScheduledTask, TASK_WATCHING, WakeOn,
+    ArcStore, JobMonitor, KIND_JOB_MONITORS, MadeFor, ScheduledTask, TASK_WATCHING, WakeOn,
     format_iso8601_utc,
 };
 use ouro_core::{OsRng, ToolContext, random_hex};
@@ -123,7 +123,8 @@ impl Request {
     }
 
     /// Keeps the wake for job `job_id` (running `command` in `cwd`) as a watching scheduled task
-    /// and its monitor, together or not at all, and returns what the agent is told.
+    /// and its monitor, together or not at all, and returns what the agent is told. `made_for` is
+    /// who the turn runs for.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn register(
         self,
@@ -134,11 +135,13 @@ impl Request {
         job_id: &str,
         command: &str,
         cwd: &str,
+        made_for: Option<MadeFor>,
     ) -> Result<Value, String> {
-        self.keep(store, ctx, names, now_ms, job_id, command, cwd, 0)
+        self.keep(store, ctx, names, now_ms, job_id, command, cwd, 0, made_for)
     }
 
-    /// Keeps an event monitor that reads the events log on from `offset`, its end now.
+    /// Keeps an event monitor that reads the events log on from `offset`, its end now, for the
+    /// person `made_for`.
     pub fn register_event(
         self,
         store: &ArcStore,
@@ -146,8 +149,9 @@ impl Request {
         names: &Names<'_>,
         now_ms: u64,
         offset: u64,
+        made_for: Option<MadeFor>,
     ) -> Result<Value, String> {
-        self.keep(store, ctx, names, now_ms, "", "", "", offset)
+        self.keep(store, ctx, names, now_ms, "", "", "", offset, made_for)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -161,6 +165,7 @@ impl Request {
         command: &str,
         cwd: &str,
         offset: u64,
+        made_for: Option<MadeFor>,
     ) -> Result<Value, String> {
         let id = format!("watch-{now_ms}-{}", random_hex(&OsRng, 4));
         let expires_at_ms = now_ms.saturating_add(self.expires_ms);
@@ -194,6 +199,7 @@ impl Request {
             created_at_ms: Some(now_ms),
             trust: Some(ctx.trust.as_str().into()),
             machine_id: store.machine(),
+            made_for,
         };
         let monitor = JobMonitor {
             job_id: job_id.to_string(),

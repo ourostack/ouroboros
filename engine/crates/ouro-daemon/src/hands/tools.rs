@@ -31,18 +31,20 @@ use crate::hands::self_facts::{self, LanesNow};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
+use crate::proprioception::askers;
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
+use crate::proprioception::peer_board;
 use crate::proprioception::receipts;
-use crate::proprioception::steering::Steering;
+use crate::proprioception::steering::{self, PassesOn, Steering};
 use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
     ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark,
-    Moment, MomentKind, QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, Span, TABLES_IN_WORDS,
-    TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc, inspect_db_stats,
-    query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
+    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, MadeFor,
+    Mark, Moment, MomentKind, QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, Span,
+    TABLES_IN_WORDS, TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc,
+    inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::outside::mark as mark_outside;
@@ -70,13 +72,13 @@ use ouro_providers::{
 };
 use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
-use ouro_sense_host::host::Host;
+use ouro_sense_host::host::{Address, Host};
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::outside;
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
 use ouro_sense_sdk::protocol::HealthReport;
-use ouro_sense_sdk::{ActionName, ActionStatus, code};
+use ouro_sense_sdk::{ActionName, ActionStatus, AskedBy, code};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -1305,6 +1307,21 @@ impl DaemonTools {
             let here = host.is_some_and(|h| h.is_connected(sense));
             // The files by what they hold, since their paths mean nothing there.
             let mut input = deed("send_message", input).into_owned();
+            if let Some(input) = input.as_object_mut() {
+                input.remove("asked_by");
+                input.remove("asked_in");
+                // Null when it passes on nobody's: a copy that says nothing is an older one (see
+                // `carried_asker`).
+                if sense == receipts::PEERS {
+                    let asked = self.passes_on(sense, conversation_id, ctx);
+                    // That machine may be the one that gets the answer.
+                    let who = asked.as_ref().and_then(|asked| asked.who.as_deref());
+                    if let Some(place) = who.and_then(|who| self.asked_in(who)) {
+                        input.insert("asked_in".into(), place);
+                    }
+                    input.insert("asked_by".into(), json!(asked));
+                }
+            }
             if !attachments.is_empty() {
                 input["attachments"] = attachments
                     .iter()
@@ -1343,6 +1360,21 @@ impl DaemonTools {
         let earlier = host.store().get_side_effect_and_payload(&idempotency_key);
         let earlier = earlier.ok().and_then(|(_, sent)| sent);
         let tried = earlier.is_some();
+        let asked_by = match &earlier {
+            Some(sent) => AskedBy::read(&sent.payload["asked_by"]),
+            None if made_here => self.passes_on(sense, conversation_id, ctx),
+            None => {
+                let asked = carried_asker(sense, input, ctx.trust);
+                let who = asked.as_ref().and_then(|asked| asked.who.as_deref());
+                if let Some(who) = who
+                    && let Ok(place) = serde_json::from_value(input["asked_in"].clone())
+                {
+                    // As when this machine gives one out, the message goes without it too.
+                    let _ = askers::learn(host.store(), who, &place);
+                }
+                asked
+            }
+        };
         let goes = earlier
             .and_then(|sent| sent.payload["text"].as_str().map(str::to_string))
             .or_else(|| ran.as_ref().map(|ran| receipts::with(text, ran)));
@@ -1358,6 +1390,7 @@ impl DaemonTools {
                 to.in_reply_to,
                 goes,
                 &idempotency_key,
+                asked_by.as_ref(),
             )
         {
             let call = (ctx.session_id.clone(), sent_content(&to, text));
@@ -1374,8 +1407,9 @@ impl DaemonTools {
             }
         }
         // One voice per chat: a message from any other session goes out through the turn running
-        // there (see `Host::relay`). Files can't be handed over, so those are sent directly.
-        if attachments.is_empty() {
+        // there (see `Host::relay`). Files can't be handed over, so those are sent directly, and
+        // so is what somebody asked for that another agent gets (see `Handed::asked_by`).
+        if attachments.is_empty() && asked_by.is_none() {
             // The turn there would say it, and nothing checks a turn's own words against this.
             if sense == IMESSAGE_SENSE
                 && !tried
@@ -1388,6 +1422,7 @@ impl DaemonTools {
                 text: goes,
                 in_reply_to: to.in_reply_to,
                 key: &idempotency_key,
+                asked_by: None,
             };
             let note = match host.relay(sense, conversation_id, &handed, ctx.trust)? {
                 Relayed::NoRunningTurn => None,
@@ -1416,14 +1451,14 @@ impl DaemonTools {
                             format!("could not save the iMessage turn before sending: {e}")
                         })?;
                 }
-                let (message_id, replayed) = host.send_proactive_with_receipt(
-                    sense,
+                let to = Address {
+                    sense_id: sense,
                     conversation_id,
-                    to.in_reply_to,
-                    goes,
-                    &attachments,
-                    &idempotency_key,
-                )?;
+                    in_reply_to: to.in_reply_to,
+                    asked_by: asked_by.as_ref(),
+                };
+                let (message_id, replayed) =
+                    host.send_proactive_to(&to, goes, &attachments, &idempotency_key)?;
                 Ok(Sent {
                     said: sent_text(
                         text,
@@ -1472,6 +1507,43 @@ impl DaemonTools {
                 .collect();
         }
         Ok(receipt.to_string())
+    }
+
+    /// Whose ask a message from this turn passes on, when it goes to another agent. Someone the
+    /// owner keeps off the board goes unnamed.
+    fn passes_on(&self, sense: &str, to: &str, ctx: &ToolContext) -> Option<AskedBy> {
+        if sense != receipts::PEERS || self.steering.is_none() {
+            return None;
+        }
+        // A peer that changed its key is reached at its earlier ones too.
+        let is = |agent: &str, to: &str| {
+            let past = crate::past_sessions(&self.bundle_root, &format!("{sense}:{agent}"));
+            past.contains(&format!("{sense}:{to}"))
+        };
+        let goes_to = |agent: &str| agent == to || is(agent, to) || is(to, agent);
+        let (mut asked, place) = match steering::asked_by(&ctx.session_id, ctx.trust, goes_to)? {
+            PassesOn::Back(asked) => return Some(asked),
+            PassesOn::On(asked, place) => (asked, place),
+        };
+        let named = asked.name.as_deref();
+        if !named.is_none_or(|name| peer_board::may_hear(&self.bundle_root, name)) {
+            asked = AskedBy {
+                trust: asked.trust,
+                ..AskedBy::default()
+            };
+        }
+        // Without it the answer still arrives, and only the way back to them goes missing.
+        asked.who = (self.store.as_ref()).and_then(|store| askers::who(store, &place).ok());
+        Some(asked)
+    }
+
+    /// Who the reference `who` this machine gave out stands for.
+    fn asked_in(&self, who: &str) -> Option<Value> {
+        let asked = AskedBy {
+            who: Some(who.into()),
+            ..AskedBy::default()
+        };
+        askers::place(self.store.as_ref()?, &asked, "").map(|place| json!(place))
     }
 
     /// The idempotency key of one `send_message` call, from what it sends: each file by content
@@ -2575,6 +2647,19 @@ fn retry_key(tool: &str, session_id: &str, call_id: &str, content: &str) -> Stri
     format!("tool:{tool}:{session_id}:{call_id}:{short}")
 }
 
+/// Whose ask a send another of the agent's machines left here passes on. A version that doesn't
+/// say yet still says how far its turn was trusted.
+fn carried_asker(sense: &str, input: &Value, trust: Trust) -> Option<AskedBy> {
+    let below = || AskedBy {
+        trust: Some(trust.as_str().into()),
+        ..AskedBy::default()
+    };
+    match input.get("asked_by") {
+        Some(asked) => AskedBy::read(asked),
+        None => (sense == receipts::PEERS && trust.is_guest()).then(below),
+    }
+}
+
 /// What a `send_message` sends besides its files, as its idempotency key digests it.
 fn sent_content(to: &Destination<'_>, text: &str) -> String {
     let reply = to
@@ -3076,6 +3161,16 @@ impl HostedSearch for DaemonCopilotSearch {
     }
 }
 
+/// Where a turn's file tools and commands work, which knows who the turn runs for: all of them go
+/// by the same one, or a file one of them makes is out of another's reach.
+pub(crate) fn place(workspace: &Path, bundle: &Path, store: Arc<ArcStore>) -> Place {
+    Place::new(workspace, bundle, Some(Arc::clone(&store)))
+        .with_runs_for(Arc::new(move |ctx| {
+            crate::heart::monitors::runs_for(&store, ctx)
+        }))
+        .with_in_own_name(Arc::new(crate::heart::monitors::in_own_name))
+}
+
 /// Builds the full base toolset for a bundle workspace: durable memory + FTS5 BM25 recall +
 /// read-only SQLite introspection + runtime status + friction reporting + progressive-disclosure
 /// skills + fs + multi-file patch + shell with persistent `ouro-arc` background
@@ -3129,7 +3224,7 @@ pub fn build_base_tools_with_credentials(
     );
     let skill_tools = SkillTools::new(spec.skills);
     let cards = cards_of(Arc::clone(&spec.store), spec.bundle_root.to_path_buf());
-    let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
+    let place = place(spec.workspace_root, spec.bundle_root, spec.store);
     let fs = FsTools::new(place.clone());
     let patch = PatchTools::new(place.clone());
     let shell = ShellTools::new(
@@ -3210,6 +3305,8 @@ pub struct DaemonSubagentRuntime {
     pub rng: Arc<dyn Rng>,
     pub telemetry: Arc<dyn TelemetrySink>,
     pub store: Arc<ArcStore>,
+    /// Who the turn that starts them runs for.
+    pub made_for: Option<MadeFor>,
     pub bundle_root: PathBuf,
     pub base: TurnConfig,
     pub max_depth: u32,
@@ -3217,7 +3314,8 @@ pub struct DaemonSubagentRuntime {
 
 /// Starts a turn's sub-agents in the bundle's shared [`ChildRegistry`], so a later turn of the
 /// same conversation can check on, wait for or cancel them; another conversation's children
-/// stay out of reach. A child keeps running when the turn that started it ends.
+/// stay out of reach, and so do, below Family, those started for somebody else another agent asks
+/// for there. A child keeps running when the turn that started it ends.
 pub struct DaemonSubagentSpawner {
     rt: Arc<DaemonSubagentRuntime>,
     children: Arc<ChildRegistry>,
@@ -3241,6 +3339,9 @@ impl DaemonSubagentSpawner {
     /// Blocks until the sub-agent finishes and returns its result; `None` for an id that names
     /// no child of this spawner's conversation.
     pub fn wait(&self, handle: &SubagentHandle) -> Option<SubagentResult> {
+        if !self.reaches(handle) {
+            return None;
+        }
         match self.children.wait(&handle.id, self.conversation(), None) {
             SubagentState::Finished(result) => Some(result),
             SubagentState::Running | SubagentState::Unknown => None,
@@ -3250,6 +3351,14 @@ impl DaemonSubagentSpawner {
     /// The conversation whose turn this spawner serves: the one whose children it reaches.
     fn conversation(&self) -> &str {
         &self.rt.base.session_id
+    }
+
+    /// Whether this turn may see the child. One that doesn't say whose it is belongs to the whole
+    /// conversation.
+    fn reaches(&self, handle: &SubagentHandle) -> bool {
+        !self.rt.base.trust.is_guest()
+            || (self.children.made_for(&handle.id))
+                .is_none_or(|by| MadeFor::same(Some(&by), self.rt.made_for.as_ref()))
     }
 }
 
@@ -3409,6 +3518,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
                 "tools": spec.allowed_tools,
                 "sandbox_profile": spec.sandbox_profile,
                 "started_at_ms": now,
+                "made_for": self.rt.made_for,
             }),
         );
 
@@ -3462,7 +3572,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
     }
 
     fn cancel(&self, handle: &SubagentHandle) -> bool {
-        self.children.cancel(&handle.id, self.conversation())
+        self.reaches(handle) && self.children.cancel(&handle.id, self.conversation())
     }
 
     fn beats(&self, handle: &SubagentHandle) -> u64 {
@@ -3470,12 +3580,18 @@ impl SubagentSpawner for DaemonSubagentSpawner {
     }
 
     fn state(&self, handle: &SubagentHandle) -> SubagentState {
+        if !self.reaches(handle) {
+            return SubagentState::Unknown;
+        }
         self.children.state(&handle.id, self.conversation())
     }
 
     /// Sleeps until the child reports or `timeout` passes, woken by the report itself rather
     /// than by polling, so `subagent_wait` answers the moment the child is done.
     fn wait_timeout(&self, handle: &SubagentHandle, timeout: Duration) -> SubagentState {
+        if !self.reaches(handle) {
+            return SubagentState::Unknown;
+        }
         self.children
             .wait(&handle.id, self.conversation(), Some(timeout))
     }
@@ -3673,5 +3789,29 @@ mod web_search_wiring_tests {
                 .redact("gho_test_copilot_token")
                 .contains("gho_test")
         );
+    }
+}
+
+#[cfg(test)]
+mod carried_asker_tests {
+    use super::*;
+
+    #[test]
+    fn a_send_an_older_copy_left_keeps_its_turns_trust() {
+        let friend = Some(AskedBy {
+            trust: Some("friend".into()),
+            ..AskedBy::default()
+        });
+        let left = json!({"text": "What is the code?"});
+        let carried = |sense, trust| carried_asker(sense, &left, trust);
+        assert_eq!(carried(receipts::PEERS, Trust::Friend), friend);
+        assert_eq!(carried(receipts::PEERS, Trust::Family), None);
+        assert_eq!(carried("teams", Trust::Friend), None);
+        // One that says it passes on nobody's ask, such as an answer to that peer, stays so.
+        let own = json!({"asked_by": null});
+        assert_eq!(carried_asker(receipts::PEERS, &own, Trust::Friend), None);
+        let kit = json!({"asked_by": {"name": "Kit", "trust": "friend"}});
+        let named = carried_asker(receipts::PEERS, &kit, Trust::Friend).unwrap();
+        assert_eq!(named.name.as_deref(), Some("Kit"));
     }
 }

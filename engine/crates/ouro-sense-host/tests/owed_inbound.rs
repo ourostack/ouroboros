@@ -14,7 +14,7 @@ use crate::common::*;
 use ouro_arc::ArcStore;
 use ouro_core::exec::{Clock, ManualClock, Trust};
 use ouro_core::telemetry::MemorySink;
-use ouro_sense_host::config::HostConfig;
+use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding};
 use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Host, HostParts, OWED_WINDOW_MS, owed_orientation};
 use ouro_sense_host::runner::{TurnReply, TurnRequest, TurnRunner};
@@ -773,4 +773,168 @@ fn resting_on_a_reply_that_may_have_arrived_settles_it_for_every_build() {
         assert!(owed(&d).is_empty(), "on {build}");
         dir = stop(d, client);
     }
+}
+
+/// Another agent's own ask and the one it passes on for a friend each get a turn at their own
+/// trust, whether the host catches up after a restart or a later message comes first.
+#[test]
+fn asks_a_peer_passes_on_for_different_people_are_owed_apart() {
+    const PEER: &str = "did:key:butler";
+    let peers = |c: &mut HostConfig| {
+        c.senses.push(SenseBinding::new(
+            "a2a",
+            "tok-a2a",
+            vec![TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Family,
+            }],
+            true,
+        ));
+    };
+    let ask = |key: &str, text: &str, asked: serde_json::Value| {
+        let mut p = inbound("a2a", PEER, PEER, key, text);
+        p.transport_meta = json!({"peer": true, "asked_by": asked});
+        p
+    };
+    let kit = json!({"name": "Kit", "trust": "friend"});
+    let (broken, seen) = model(|req| {
+        if req.text.contains("the weather") {
+            return TurnReply::Text("Sunny.".into());
+        }
+        TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        }
+    });
+    let d = start_with(None, "v1", broken, T15, peers);
+    let (client, _) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    send(&d, &client, &ask("k1", "Open the safe.", kit));
+    send(&d, &client, &ask("p1", "And the weather?", json!(null)));
+    assert!(
+        owed_turns(&seen).is_empty(),
+        "Kit's ask is not the peer's to have answered"
+    );
+    assert_eq!(owed(&d), [(PEER.to_string(), 1)], "and it is still owed");
+    send(&d, &client, &ask("p2", "Paint the boat.", json!(null)));
+    assert_eq!(owed(&d), [(PEER.to_string(), 2)]);
+
+    let dir = stop(d, client);
+    let (fixed, seen) = model(|_| TurnReply::Text("Done.".into()));
+    let d = start_with(Some(dir), "v2", fixed, T15 + HOUR, peers);
+    let (client, rec) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("both answered", || sent_to(&rec, PEER).len() == 2);
+    assert!(d.rig.host.wait_idle(T));
+    let turns = seen.lock().unwrap().clone();
+    let told: Vec<_> = turns
+        .iter()
+        .map(|r| {
+            let about = ["safe", "boat"].map(|word| r.text.contains(word));
+            (about, r.sender.effective)
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ([true, false], Trust::Friend),
+            ([false, true], Trust::Family)
+        ]
+    );
+    assert!(owed(&d).is_empty());
+    stop(d, client);
+}
+
+/// What tells one asker from another when messages join a turn also tells them apart when the
+/// journal says what is still owed.
+#[test]
+fn the_journal_and_the_host_agree_on_who_asked() {
+    let kit = json!({"trust": "friend", "name": "Kit", "chat": "imessage", "who": "a1"});
+    let pairs = [
+        (kit.clone(), kit.clone(), true),
+        // The message differs each time, and a reference outweighs a name.
+        (
+            kit.clone(),
+            json!({"trust": "friend", "message": "m-2", "who": "a1"}),
+            true,
+        ),
+        (
+            kit.clone(),
+            json!({"trust": "friend", "name": "Kit", "chat": "imessage"}),
+            false,
+        ),
+        (kit.clone(), json!({"trust": "friend", "who": "b2"}), false),
+        (kit.clone(), json!({"trust": "family", "who": "a1"}), false),
+        // Two people it says nothing of may be anyone.
+        (
+            json!({"trust": "friend"}),
+            json!({"trust": "friend"}),
+            false,
+        ),
+        // No trust, one that names no level, and something unreadable are all a friend's.
+        (
+            json!({"trust": " Friend ", "name": " Kit "}),
+            json!({"name": "Kit"}),
+            true,
+        ),
+        (
+            json!({"trust": "emperor", "name": "Kit"}),
+            json!({"name": "Kit"}),
+            true,
+        ),
+        (
+            json!({"trust": "emperor", "name": " "}),
+            json!("Nora"),
+            false,
+        ),
+        (
+            json!({"trust": "friend", "name": "Kit"}),
+            json!({"trust": "friend", "name": "kit"}),
+            false,
+        ),
+        (json!(null), json!({"trust": "friend"}), false),
+        (json!(null), json!(null), true),
+    ];
+    let (runner, _) = model(|req| match req.text.contains("the weather") {
+        true => TurnReply::Text("Sunny.".into()),
+        false => TurnReply::Failed {
+            retryable: false,
+            outage: false,
+            detail: POISONED.into(),
+        },
+    });
+    let d = start_with(None, "v1", runner, T15, |c| {
+        c.senses.push(SenseBinding::new(
+            "a2a",
+            "tok-a2a",
+            vec![TransportBinding {
+                transport: "a2a".into(),
+                trust_ceiling: Trust::Family,
+            }],
+            true,
+        ));
+    });
+    let (client, _) = connect(&d.rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    for (i, (first, second, same)) in pairs.into_iter().enumerate() {
+        // As the host keeps it: somebody it says nothing of is known by the message.
+        let key = |asked, n: &str| {
+            AskedBy::read(asked)
+                .map(|a| ouro_sense_host::identity::asker_key(&a.known_by(&format!("{n}-{i}"))))
+        };
+        let agree = key(&first, "lost") == key(&second, "told");
+        assert_eq!(agree, same, "{first} {second}");
+        let peer = format!("did:key:peer-{i}");
+        let ask = |n: &str, text: &str, asked: &serde_json::Value| {
+            let mut p = inbound("a2a", &peer, &peer, &format!("{n}-{i}"), text);
+            p.transport_meta = json!({"peer": true, "asked_by": asked});
+            send(&d, &client, &p);
+        };
+        ask("lost", "Open the safe.", &first);
+        ask("told", "And the weather?", &second);
+        let left = owed(&d).into_iter().any(|(chat, _)| chat == peer);
+        assert_eq!(left, !same, "{first} {second}");
+    }
+    stop(d, client);
 }

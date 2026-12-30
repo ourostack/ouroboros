@@ -3,7 +3,7 @@
 //! that keeps its structured body, and cancelling the turn stops the command it is running.
 //! Each test returns early on a host that cannot enforce the sandbox profile.
 
-use ouro_arc::ArcStore;
+use ouro_arc::{ArcStore, MadeFor};
 use ouro_core::exec::*;
 use ouro_core::hooks::Hooks;
 use ouro_core::message::*;
@@ -308,4 +308,63 @@ fn a_background_job_is_recorded_with_the_access_it_had() {
             );
         }
     }
+}
+
+/// A guest's turn sees the jobs of the person it runs for, and of a chat whose jobs don't say whose
+/// they are, as those saved by an older build.
+#[test]
+fn a_guests_job_is_kept_for_the_person_it_was_started_for() {
+    let Some((_, work, state)) = sandboxed() else {
+        return;
+    };
+    let sandbox = Arc::new(Sandbox::detect());
+    let store = Arc::new(ArcStore::open(&state.path().join("state/ouro.db")).unwrap());
+    let jobs = Arc::new(JobManager::new(
+        store,
+        sandbox.clone(),
+        state.path().join("jobs"),
+    ));
+    let made_for = |agent: Option<&str>, whose: &str| MadeFor {
+        asked: json!({}),
+        agent: agent.map(Into::into),
+        whose: whose.into(),
+        chat: "s".into(),
+        reply: None,
+    };
+    let place = Place::from(work.path()).with_runs_for(Arc::new(move |ctx| {
+        Some(match ctx.action_key.as_deref()? {
+            "sam" => made_for(None, "sam"),
+            who => made_for(Some("biscuit"), who),
+        })
+    }));
+    let shell = ShellTools::new(place, spec(), sandbox, jobs);
+    let guest = |who: Option<&str>| ToolContext {
+        trust: Trust::Friend,
+        action_key: who.map(Into::into),
+        ..ctx()
+    };
+    let started = [None, Some("sam"), Some("kit"), Some("zoe")].map(|who| {
+        let call = shell_call(json!({"command": "exit 0", "background": true}));
+        let job = body(&shell.execute(&call, &guest(who)));
+        (who, job["job_id"].clone())
+    });
+    for (whose, job) in &started {
+        for who in [None, Some("sam"), Some("kit"), Some("zoe")] {
+            // Nobody in the chat is told apart from the rest of it, only those an agent asks for.
+            let own = |who: Option<&str>| matches!(who, None | Some("sam"));
+            let sees = whose.is_none() || *whose == who || own(*whose) && own(who);
+            for name in ["job_status", "job_kill"] {
+                let call = ToolCall {
+                    name: name.into(),
+                    ..shell_call(json!({"job_id": job}))
+                };
+                let said = shell.execute(&call, &guest(who));
+                assert_eq!(!said.is_error, sees, "{who:?}, {whose:?}: {}", said.content);
+            }
+        }
+    }
+    let temp = |who| shell.effective_spec(&guest(who)).temp_dir;
+    assert_eq!(temp(None), temp(Some("sam")));
+    assert_ne!(temp(None), temp(Some("kit")));
+    assert_ne!(temp(Some("zoe")), temp(Some("kit")));
 }

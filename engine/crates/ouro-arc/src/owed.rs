@@ -6,7 +6,8 @@
 //! nothing answered it since: no answer of its own landed, no recovery turn settled it, and no
 //! later turn in the same chat finished with an answer. A message that joined a running turn
 //! ([`ArcStore::join_turn`]) shares that turn's answer. A later speaking turn counts as answering what came before,
-//! because the sense host shows a chat's owed messages to every turn it runs there. Only turns
+//! because the sense host shows a chat's owed messages to every turn it runs there; when another
+//! agent passes on asks, that holds for each person's asks apart. Only turns
 //! received since a cut-off are read, so an old failure never haunts a chat forever. A message
 //! that another machine took in is owed there ([`ArcStore::elsewhere`]), unless every copy hears
 //! it ([`HEARD_BY_EVERY_COPY`]) or its sense has moved here ([`ArcStore::owed_anywhere`]).
@@ -168,7 +169,14 @@ chat AS NOT MATERIALIZED (
                  AND (j.receipt IS NOT NULL OR j.status = 'attempted')) AS replied,
          (EXISTS (SELECT 1 FROM json_each(i.payload, '$.params.content_blocks') b
                   WHERE json_extract(b.value, '$.kind') = 'text')
-          OR coalesce(json_array_length(i.payload, '$.params.attachments'), 0) > 0) AS words
+          OR coalesce(json_array_length(i.payload, '$.params.attachments'), 0) > 0) AS words,
+         -- Whose ask another agent passed on: an answer to one person's leaves another's owed.
+         CASE WHEN i.transport = 'a2a'
+              AND json_type(i.payload, '$.params.transport_meta.asked_by') <> 'null'
+         THEN coalesce(json_extract(i.payload, '$.params.transport_meta.asked_by.trust'), 'friend')
+           || coalesce(char(34) || json_extract(i.payload, '$.params.transport_meta.asked_by.who') || char(34),
+             json_array(json_extract(i.payload, '$.params.transport_meta.asked_by.name'),
+               json_extract(i.payload, '$.params.transport_meta.asked_by.chat'))) END AS asker
   FROM inbound_journal i JOIN sent t ON t.inbound_key = i.idempotency_key
   WHERE i.received_at_ms >= ?1
   AND NOT EXISTS (SELECT 1 FROM control_flags f
@@ -181,25 +189,26 @@ chat AS NOT MATERIALIZED (
   AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL
 ),
 owed AS MATERIALIZED (
-  SELECT c.seq, c.k, c.tr, c.conv, c.at, c.lost, c.last_error, c.machine_id
+  SELECT c.seq, c.k, c.tr, c.conv, c.asker, c.at, c.lost, c.last_error, c.machine_id
   FROM failed CROSS JOIN chat c ON c.seq = failed.seq
   WHERE c.words AND c.conv IS NOT NULL AND NOT c.settled AND (c.lost OR NOT c.replied)
 ),
--- The newest answer in each chat that has one of those. One before all of them settles none, so
+-- The newest answer to each person in each chat that has one of those. One before all of them settles none, so
 -- the search ends there: the chat may be long.
 answered AS MATERIALIZED (
-  SELECT o.tr, o.conv, (
+  SELECT o.tr, o.conv, o.asker, (
     SELECT c.seq FROM chat c WHERE c.tr = o.tr AND c.conv = o.conv AND c.seq > o.oldest
+    AND c.asker IS o.asker
     AND (c.settled OR (NOT c.lost AND (c.replied
        OR (c.status = 'completed' AND c.last_error IS NULL AND c.attempts > 0
            AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || c.k AND f.value = 1)
            AND (c.words OR substr(c.k, 1, 5) = 'owed:')))))
     ORDER BY c.seq DESC LIMIT 1) AS s
-  FROM (SELECT tr, conv, min(seq) AS oldest FROM owed GROUP BY tr, conv) o
+  FROM (SELECT tr, conv, asker, min(seq) AS oldest FROM owed GROUP BY tr, conv, asker) o
 )
 SELECT o.k, o.tr, o.conv, i.payload, o.at, CASE WHEN o.lost THEN ?2 ELSE o.last_error END, o.machine_id
 FROM owed o JOIN inbound_journal i ON i.seq = o.seq
-JOIN answered a ON a.tr = o.tr AND a.conv = o.conv
+JOIN answered a ON a.tr = o.tr AND a.conv = o.conv AND a.asker IS o.asker
 WHERE o.seq > coalesce(a.s, 0)
 ORDER BY o.seq";
 

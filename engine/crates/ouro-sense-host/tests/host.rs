@@ -3,6 +3,7 @@ use ouro_arc::{SideEffectStatus, TurnStatus};
 use ouro_core::exec::{CancelToken, ModelError, Trust};
 use ouro_mind::testing::{RecordingTools, ScriptedModel};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
+use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, CoreTurnRunner, ReplyTo, TurnReply, TurnRequest, TurnRunner,
 };
@@ -246,6 +247,220 @@ fn an_a2a_sender_passes_friend_only_as_a_peer_the_sense_vouches_for() {
     client.send_inbound(&unlisted).unwrap();
     wait_for("unlisted reply", || rec.texts().len() == 2);
     assert_eq!(rec.texts()[1], "Friend");
+    client.shutdown();
+}
+
+/// Whose ask a peer passes on lowers how far its message is trusted and never raises it, is told
+/// in the mark, and keeps the message out of a turn that runs for somebody else.
+#[test]
+fn a_peers_message_counts_at_the_trust_of_whoever_asked() {
+    let gate = Arc::new(Gate::default());
+    let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (g, h) = (gate.clone(), heard.clone());
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            if req.text.contains("Hold on") {
+                g.pass();
+            }
+            let mut said = vec![req.text.clone()];
+            said.extend(req.cancel.take_steering());
+            h.lock().unwrap().push(said.join("\n"));
+            TurnReply::Text(format!("{:?}", req.sender.effective))
+        }),
+        |c| {
+            c.senses.push(SenseBinding::new(
+                "a2a",
+                "tok-a2a",
+                vec![TransportBinding {
+                    transport: "a2a".into(),
+                    trust_ceiling: Trust::Family,
+                }],
+                true,
+            ))
+        },
+    );
+    let (client, rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    let peer = "did:key:butler";
+    let send = |id: &str, text: &str, peers: bool, asked: serde_json::Value| {
+        let mut msg = inbound("a2a", peer, peer, id, text);
+        msg.transport_meta = json!({"peer": peers, "asked_by": asked});
+        client.send_inbound(&msg).unwrap();
+    };
+    let kit = json!({"name": "Kit", "trust": "friend", "chat": "imessage", "message": "m-12"});
+    let whole =
+        "who says Kit asked for this in imessage (message m-12) and trusts them as a friend";
+    let cases = [
+        (true, json!(null), "Family", "agent, did:key:butler\">"),
+        (true, kit.clone(), "Friend", whole),
+        (
+            true,
+            json!({"name": "Nora", "trust": "family"}),
+            "Family",
+            "Nora asked for this and trusts them as family",
+        ),
+        (
+            false,
+            json!({"trust": "family"}),
+            "Friend",
+            "someone asked for this and trusts them as family",
+        ),
+        (
+            true,
+            json!({"trust": "Acquaintance", "name": " "}),
+            "Acquaintance",
+            "someone asked for this and trusts them as an acquaintance",
+        ),
+        (
+            true,
+            json!({"trust": "emperor"}),
+            "Friend",
+            "someone asked for this and not how far it trusts them",
+        ),
+        (
+            true,
+            json!("Nora"),
+            "Friend",
+            "someone asked for this and not how far it trusts them",
+        ),
+    ];
+    for (i, (peers, asked, trust, mark)) in cases.into_iter().enumerate() {
+        let (sent, turns) = (rec.texts().len(), heard.lock().unwrap().len());
+        send(&format!("case-{i}"), "Pay the baker.", peers, asked.clone());
+        wait_for("the turn", || heard.lock().unwrap().len() > turns);
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(rec.texts()[sent], trust, "{asked}");
+        assert_eq!(
+            rec.outbound.lock().unwrap()[sent].asked_by,
+            AskedBy::read(&asked).map(|said| AskedBy {
+                trust: (said.trust.clone().map(|t| t.to_lowercase())).filter(|t| t != "emperor"),
+                // Somebody it says nothing of is known by the message.
+                ..said.known_by(&format!("case-{i}"))
+            }),
+            "the answer goes back as an answer to the same person"
+        );
+        let told = heard.lock().unwrap()[turns].clone();
+        assert!(told.contains(mark), "{asked}: {told}");
+    }
+
+    heard.lock().unwrap().clear();
+    send("h1", "Hold on for Kit.", true, kit.clone());
+    gate.wait_reached(1);
+    send("h2", "And the flour, for Kit.", true, kit);
+    send("h3", "The agent's own question.", true, json!(null));
+    gate.release();
+    wait_for("both turns", || heard.lock().unwrap().len() == 2);
+    assert!(rig.host.wait_idle(T));
+    let turns = heard.lock().unwrap().clone();
+    assert!(
+        turns[0].contains("flour") && !turns[0].contains("own question"),
+        "{turns:?}"
+    );
+    assert!(turns[1].contains("own question"), "{turns:?}");
+
+    // Two people it says nothing of may be anyone, so neither joins the other's turn.
+    heard.lock().unwrap().clear();
+    send(
+        "u1",
+        "Hold on for somebody.",
+        true,
+        json!({"trust": "friend"}),
+    );
+    gate.wait_reached(2);
+    send(
+        "u2",
+        "Remind me about the boat.",
+        true,
+        json!({"trust": "friend"}),
+    );
+    gate.release();
+    wait_for("a turn each", || heard.lock().unwrap().len() == 2);
+    assert!(rig.host.wait_idle(T));
+    let turns = heard.lock().unwrap().clone();
+    assert!(!turns[0].contains("boat"), "{turns:?}");
+    assert!(turns[1].contains("boat"), "{turns:?}");
+    client.shutdown();
+}
+
+/// The agent's own message, handed over by another of its sessions, joins no turn that answers
+/// somebody else's ask, and joins the peer's own only when its sender is trusted as much as that
+/// turn, whoever asked for the peer's newest message.
+#[test]
+fn a_hand_off_to_a_peer_goes_by_the_turn_that_is_running() {
+    let gate = Arc::new(Gate::default());
+    let heard = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (g, h) = (gate.clone(), heard.clone());
+    let rig = rig_with(
+        FnRunner::new(move |req, _| {
+            if req.text.contains("Hold on") {
+                g.pass();
+            }
+            let mut said = vec![req.text.clone()];
+            said.extend(req.cancel.take_steering());
+            h.lock().unwrap().push(said.join("\n"));
+            TurnReply::Text("ok".into())
+        }),
+        |c| {
+            c.senses.push(SenseBinding::new(
+                "a2a",
+                "tok-a2a",
+                vec![TransportBinding {
+                    transport: "a2a".into(),
+                    trust_ceiling: Trust::Family,
+                }],
+                true,
+            ))
+        },
+    );
+    let (client, _rec) = connect(&rig.host, "a2a", "tok-a2a", text_caps());
+    assert!(client.wait_connected(T));
+    let peer = "did:key:butler";
+    let send = |id: &str, text: &str, asked: serde_json::Value| {
+        let mut msg = inbound("a2a", peer, peer, id, text);
+        msg.transport_meta = json!({"peer": true, "asked_by": asked});
+        assert!(client.send_inbound(&msg).unwrap().accepted);
+    };
+    let kit = json!({"name": "Kit", "trust": "friend"});
+    let relay = |text: &str, trust: Trust| {
+        let handed = Handed {
+            from: "habit:tides",
+            text,
+            in_reply_to: None,
+            key: text,
+            asked_by: None,
+        };
+        rig.host.relay("a2a", peer, &handed, trust).unwrap()
+    };
+
+    send("k1", "Hold on for Kit.", kit.clone());
+    gate.wait_reached(1);
+    assert_eq!(
+        relay("For Kit's turn.", Trust::Family),
+        Relayed::NoRunningTurn
+    );
+    // Nor is that turn told what was sent to the chat meanwhile, maybe for somebody else.
+    let sent = |text: &str| rig.host.steer_active_send("a2a", peer, text, None);
+    assert!(sent("Sent for Nora.").is_err());
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+
+    send("p1", "Hold on for the peer.", json!(null));
+    gate.wait_reached(2);
+    assert!(sent("Sent for the peer.").is_ok());
+    send("k2", "And the flour, for Kit.", kit);
+    assert_eq!(relay("The tide is high.", Trust::Own), Relayed::Handed);
+    assert_eq!(relay("The gate is shut.", Trust::Family), Relayed::Handed);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    let turns = heard.lock().unwrap().clone();
+    let held = turns.iter().find(|t| t.contains("Hold on for the peer"));
+    let held = held.unwrap();
+    assert!(
+        held.contains("gate is shut") && !held.contains("tide is high") && !held.contains("flour"),
+        "{turns:?}"
+    );
+    assert!(held.contains("Sent for the peer."), "{turns:?}");
+    assert!(!turns.iter().any(|t| t.contains("Nora")), "{turns:?}");
     client.shutdown();
 }
 
@@ -851,6 +1066,7 @@ fn a_sentinel_followed_by_words_or_punctuation_sends_nothing_while_streaming() {
 
 fn seed_attempted(rig: &Rig, key: &str, transport: &str, supports: bool) {
     let params = OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: String::new(),
@@ -1909,6 +2125,7 @@ fn recovery_stops_resending_a_send_that_failed_every_attempt() {
     let rig = rig_with(echo_runner(), |_| {});
     let key = "out:chat-dm:stuck:1";
     let payload = serde_json::to_value(OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: "n".into(),

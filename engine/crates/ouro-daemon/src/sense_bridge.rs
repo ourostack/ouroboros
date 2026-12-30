@@ -15,7 +15,7 @@
 use crate::friends_living::{self, ToldSoFar};
 use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
-use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
+use crate::recent_exchange::{calls_of, last_tool, recent_exchange_for};
 use crate::{Daemon, TurnRequest};
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
@@ -330,6 +330,7 @@ impl DaemonTurnRunner {
         turn.reply_to = req.reply_to.clone();
         turn.clean_context = req.clean_context;
         turn.inbound_key = req.inbound_key.clone();
+        turn.asked_by = req.sender.asked_by.clone();
         turn
     }
 
@@ -531,8 +532,9 @@ impl TurnRunner for DaemonTurnRunner {
         let mut turn = self.turn(req);
         let chat = self.daemon.canonical_session(&beside.chat);
         let now = self.daemon.clock().now_ms();
-        let so_far = recent_exchange(&self.daemon, &chat, turn.trust, now);
-        let tool = last_tool(&self.daemon, &chat, turn.trust)
+        let asker = self.daemon.for_asker(&turn, None);
+        let so_far = recent_exchange_for(&self.daemon, &chat, turn.trust, asker.clone(), now);
+        let tool = last_tool(&self.daemon, &chat, turn.trust, asker)
             .map(|tool| format!("That turn's last tool call: {tool}.\n"));
         turn.message = format!("{}\n{}{so_far}", req.text, tool.unwrap_or_default());
         turn.beside = Some(beside.takes);
@@ -668,14 +670,9 @@ impl TurnRunner for DaemonTurnRunner {
     ) -> Result<(), String> {
         let recorder = self.daemon.outbound_recorder("send_message");
         let sent = recorder.send_through(host, handed.key, Some(handed.from), |host| {
-            let (message_id, replayed) = host.send_proactive_with_receipt(
-                sense,
-                conversation_id,
-                handed.in_reply_to,
-                handed.text,
-                &[],
-                handed.key,
-            )?;
+            let to = handed.to(sense, conversation_id);
+            let (message_id, replayed) =
+                host.send_proactive_to(&to, handed.text, &[], handed.key)?;
             Ok(Sent {
                 message_id,
                 replayed,

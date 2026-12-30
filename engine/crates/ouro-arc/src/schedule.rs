@@ -948,6 +948,38 @@ pub struct ScheduledTask {
     /// The machine it was made on ([`ArcStore::machine`]), whose files it may need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
+    /// Who the turn that made it ran for, when it knew.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_for: Option<MadeFor>,
+}
+
+/// Who a turn runs for, kept with the tasks it makes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MadeFor {
+    /// What is known of who asked, as a message to another agent says it (`AskedBy`).
+    pub asked: serde_json::Value,
+    /// The conversation of the agent that passed it on; `None` when they asked here themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// What tells them from others who ask in the same chat.
+    pub whose: String,
+    /// The session they asked in.
+    pub chat: String,
+    /// The `send_message` arguments that reach them there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<serde_json::Value>,
+}
+
+impl MadeFor {
+    /// Whether another agent passed both on for the same person, or passed on neither. The people
+    /// in a chat of their own see what is made there together.
+    pub fn same(a: Option<&Self>, b: Option<&Self>) -> bool {
+        let whose = |of: Option<&Self>| {
+            let of = of.filter(|of| of.agent.is_some())?;
+            Some(of.whose.clone())
+        };
+        whose(a) == whose(b)
+    }
 }
 
 /// How a task's trust is saved. An older build runs a one-shot task as Family when it doesn't know
@@ -1094,6 +1126,7 @@ impl ArcStore {
             created_at_ms: Some(now_ms),
             trust: Some(trust.into()),
             machine_id: self.machine(),
+            made_for: None,
         }
     }
 
@@ -1152,11 +1185,7 @@ impl ArcStore {
 
     /// Other alarms still kept here. Between wakes a recurring monitor can outlive its
     /// completed one-shot task. A paused one wakes nobody. A copied watch's state is authoritative only on its keeper.
-    pub fn local_alarms(
-        &self,
-        except: &str,
-        chat: Option<&str>,
-    ) -> Result<Vec<(ScheduledTask, Option<JobMonitor>)>> {
+    pub fn local_alarms(&self, except: &str) -> Result<Vec<(ScheduledTask, Option<JobMonitor>)>> {
         let elsewhere = self.elsewhere();
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
@@ -1164,12 +1193,11 @@ impl ArcStore {
                  LEFT JOIN arc_records m ON m.kind = ?1 AND m.id = t.id
                  LEFT JOIN jobs j ON j.job_id = json_extract(m.body, '$.job_id')
                  WHERE t.id != ?2
-                   AND (?3 IS NULL OR json_extract(t.body, '$.created_by_session') = ?3)
                    AND json_extract(t.body, '$.status') NOT IN ('cancelled', 'paused')
                    AND (json_extract(t.body, '$.enabled') OR json_extract(m.body, '$.wake.last') = 0)
                  ORDER BY t.id",
             )?;
-            let mut rows = stmt.query(rusqlite::params![KIND_JOB_MONITORS, except, chat])?;
+            let mut rows = stmt.query(rusqlite::params![KIND_JOB_MONITORS, except])?;
             let mut alarms = Vec::new();
             while let Some(row) = rows.next()? {
                 // One that can't be read is left out, as `list_scheduled_tasks` leaves it out.
@@ -1934,6 +1962,7 @@ mod tests {
             created_at_ms: Some(t0 - 60_000),
             trust: Some("family".into()),
             machine_id: None,
+            made_for: None,
         };
         store.create_scheduled_task(&one_shot).unwrap();
 
@@ -1955,6 +1984,7 @@ mod tests {
             created_at_ms: Some(t0 - 60_000),
             trust: Some("friend".into()),
             machine_id: None,
+            made_for: None,
         };
         store.create_scheduled_task(&recurring).unwrap();
 
@@ -2068,6 +2098,7 @@ mod tests {
             created_at_ms: Some(t0),
             trust: None,
             machine_id: None,
+            made_for: None,
         };
         store.create_scheduled_task(&task("rem-1", true)).unwrap();
 
