@@ -259,6 +259,7 @@ fn on_this<T>(
             Some((id, name.unwrap_or_default()))
         },
         standing: &|machine, since| copies::standing(daemon, machine, since),
+        may_have: &|sense| copies::may_have(daemon, sense),
         senses: &|| {
             let (_, client) = live_client_for(bundle).ok_or("the daemon does not answer")?;
             client.senses()
@@ -305,6 +306,8 @@ struct Connect<'a> {
     machine: &'a dyn Fn() -> Option<(String, String)>,
     /// What [`copies::standing`] says of the machine with this id.
     standing: &'a dyn Fn(&str, u64) -> Standing,
+    /// The other machines, by id and name, that [`copies::may_have`] says may have a sense.
+    may_have: &'a dyn Fn(&str) -> Vec<(String, String)>,
     senses: &'a dyn Fn() -> Result<Value, String>,
     pause: Duration,
     /// Whether the daemon has read lately what its copies on other machines are doing.
@@ -1092,6 +1095,12 @@ impl Connect<'_> {
         let lately = || -> Vec<Value> {
             let mut all = (self.copies)().as_array().cloned().unwrap_or_default();
             all.retain(|c| c["seen_s_ago"].as_u64().is_some_and(|s| s < LATELY_S));
+            // One its person declared lost holds nothing back, however lately it spoke before.
+            let lost = |c: &Value| {
+                let id = c["machine"].as_str().filter(|_| c["here"] != true);
+                id.is_some_and(|id| (self.standing)(id, 0) == Standing::Lost)
+            };
+            all.retain(|c| !lost(c));
             all
         };
         let other = || holder(&lately(), self.channel.id);
@@ -1933,8 +1942,21 @@ mod tests {
                 machine: &|| Some((self.id.into(), format!("{} Mac", self.id))),
                 standing: &|machine, since| {
                     assert_eq!(machine, "old");
-                    assert!(since > 0 && since < u64::MAX);
+                    assert!(since < u64::MAX);
                     self.old
+                },
+                may_have: &|sense| {
+                    let all = self.copies.as_array().into_iter().flatten();
+                    let has = all.filter(|c| {
+                        let lost = c["machine"] == "old" && self.old == Standing::Lost;
+                        let senses = c["senses"].as_array();
+                        c["here"] != true
+                            && c["stopped"] != true
+                            && !lost
+                            && senses.is_some_and(|all| all.iter().any(|s| s == sense))
+                    });
+                    let text = |c: &Value, key: &str| c[key].as_str().unwrap_or_default().into();
+                    has.map(|c| (text(c, "machine"), text(c, "name"))).collect()
                 },
                 senses: &|| {
                     let mut says = self.says.borrow_mut();

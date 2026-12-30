@@ -15,7 +15,7 @@ use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
     AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Standing, Turn, health,
-    report, report_at, say_stopped_from, standing, standing_at, turn_of,
+    may_have_at, report, report_at, say_stopped_from, standing, standing_at, turn_of,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -2069,6 +2069,26 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
     // One that never said anything can only be declared lost.
     assert_eq!(place_says("nobody", None, T0), Standing::NeverHeard);
     assert_eq!(place_says("nobody", Some(now), T0), Standing::Lost);
+
+    // To the one that stopped, the other still has its channel after weeks of silence.
+    let place = w.place("studio", "studio", "host-studio");
+    b.copies.beat();
+    w.clock.advance(30 * 24 * 60 * MINUTE);
+    let has = |lost: Option<u64>, sense| {
+        let losses = lost
+            .map(|at| ("mini".to_string(), at))
+            .into_iter()
+            .collect();
+        may_have_at(&place, &losses, sense)
+    };
+    let mini = vec![("mini".to_string(), "mini".to_string())];
+    assert_eq!(has(None, "imessage"), mini);
+    assert_eq!(has(Some(T0), "imessage"), mini, "it spoke since");
+    assert_eq!(has(Some(w.clock.now_ms()), "imessage"), []);
+    assert_eq!(has(None, "telegram"), []);
+    let place = w.place("mini", "mini", "host-mini");
+    let none = std::collections::BTreeMap::new();
+    assert_eq!(may_have_at(&place, &none, "imessage"), [], "it stopped");
 }
 
 /// A daemon that a signal ended sent no last note, so `down` leaves it from what is on disk.

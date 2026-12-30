@@ -2267,6 +2267,33 @@ fn stands(notes: Option<Vec<Note>>, lost: Option<u64>, machine: &str, since: u64
     }
 }
 
+/// The other machines, by id and name, that had `sense` connected when they last said anything,
+/// and neither said since that the agent stopped there nor were declared lost. However long ago
+/// that was: one that sleeps may still have it. The one heard from last comes first.
+pub fn may_have(daemon: &Daemon, sense: &str) -> Vec<(String, String)> {
+    let store = daemon.report_store().ok().flatten();
+    let losses = store.and_then(|store| store.machine_losses().ok());
+    let place = Place::find(daemon.bundle().root()).ok();
+    place.map_or_else(Vec::new, |place| {
+        may_have_at(&place, &losses.unwrap_or_default(), sense)
+    })
+}
+
+/// [`may_have`] for a place given by hand, as [`report_at`]. `losses` is when each was declared so.
+pub fn may_have_at(
+    place: &Place,
+    losses: &BTreeMap<String, u64>,
+    sense: &str,
+) -> Vec<(String, String)> {
+    let (mut notes, _) = read_notes(place).unwrap_or_default();
+    notes.retain(|n| {
+        let lost = losses.get(&n.machine).is_some_and(|lost| n.at_ms <= *lost);
+        n.machine != place.machine && !n.stopped && !lost && n.senses.iter().any(|s| s == sense)
+    });
+    notes.sort_by_key(|n| std::cmp::Reverse(n.at_ms));
+    notes.into_iter().map(|n| (n.machine, n.name)).collect()
+}
+
 /// The machines the agent in `bundle` is known to run on, by id and name, this one first.
 pub fn machines(bundle: &Path) -> Vec<(String, String)> {
     let Some(here) = ouro_core::turn::read_local_machine_id() else {

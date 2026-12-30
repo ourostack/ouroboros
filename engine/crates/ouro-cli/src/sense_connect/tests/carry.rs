@@ -150,17 +150,24 @@ fn a_clone_takes_a_channel_only_from_a_computer_that_said_it_stopped() {
 
     let mut new = Mac::new().alone();
     let down = "`ouro update` and then `ouro-v2 down --agent ada` there";
-    let lost = "declare the machine `old Mac` lost";
+    let lost = "declare the machine `old Mac` lost (its id is `old`)";
+    let unload =
+        "paste this in Terminal there: `launchctl bootout gui/$UID/bot.ouro.v2.ada.telegram;";
     // Nobody can declare a computer lost that was never heard from, so a person vouches.
-    let vouch = "is stopped there, then run `ouro connect telegram --agent ada`";
+    let vouch = "Then run `ouro connect telegram --agent ada` here";
     for (record, stands, on, then) in [
         (&kept, Standing::MayRun, "old Mac", vec![down, lost]),
-        (&kept, Standing::NeverHeard, "old Mac", vec![vouch]),
+        (
+            &kept,
+            Standing::NeverHeard,
+            "old Mac",
+            vec![down, unload, vouch],
+        ),
         (
             &before,
             Standing::NeverHeard,
             "the computer it came from",
-            vec!["run `ouro update` there"],
+            vec!["run `ouro update` there", unload, vouch],
         ),
     ] {
         new.old = stands;
@@ -173,8 +180,9 @@ fn a_clone_takes_a_channel_only_from_a_computer_that_said_it_stopped() {
         new.untouched();
     }
 
-    // Its own record needs nobody's word, and one declared lost has nothing left to delete.
-    let file = "On old Mac, delete the file ~/Library/LaunchAgents/bot.ouro.v2.ada.telegram.plist";
+    // Its own record needs nobody's word, and one declared lost has nothing left to end.
+    let line = "launchctl bootout gui/$UID/bot.ouro.v2.ada.telegram; rm -f ~/Library/LaunchAgents/bot.ouro.v2.ada.telegram.plist";
+    let file = format!("On old Mac, paste this in Terminal: `{line}`");
     for (id, stands, warns) in [
         ("new", Standing::Stopped, true),
         ("new", Standing::Lost, false),
@@ -185,9 +193,26 @@ fn a_clone_takes_a_channel_only_from_a_computer_that_said_it_stopped() {
         mac.needs_a_restart(2);
         let (said, states) = mac.bring(&[&TELEGRAM_BOT], std::slice::from_ref(&kept));
         assert_eq!(states, ["telegram here"], "{said}");
-        assert_eq!(said.contains(file), warns, "{said}");
-        assert_eq!(said.contains("delete the file"), warns, "{said}");
+        assert_eq!(said.contains(&file), warns, "{said}");
+        assert_eq!(said.contains("paste this in Terminal"), warns, "{said}");
     }
+}
+
+/// The next run finds the channel here already and has nothing more to say.
+#[test]
+fn a_channel_set_up_before_an_error_still_warns_of_its_old_computer() {
+    let old = Mac::new();
+    old.connect(TOKEN);
+    let mut new = Mac::new().alone();
+    new.says.replace(vec![json!({})]);
+    new.comes_back = false;
+    let (said, states) = new.bring(&[&TELEGRAM_BOT], &[old.record(&TELEGRAM_BOT)]);
+    assert_eq!(states, ["telegram needs_you"], "{said}");
+    assert_eq!(new.restarts.borrow().len(), 1);
+    assert!(
+        said.contains("On old Mac, paste this in Terminal"),
+        "{said}"
+    );
 }
 
 #[test]
@@ -199,7 +224,10 @@ fn a_busy_agent_is_restarted_once_and_says_so() {
     new.turns.set(Some(1));
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &[old.record(&TELEGRAM_BOT)]);
     assert_eq!(states, ["telegram restarting"], "{said}");
-    assert!(said.contains("On old Mac, delete the file"), "{said}");
+    assert!(
+        said.contains("On old Mac, paste this in Terminal"),
+        "{said}"
+    );
     assert_eq!(*new.restarts.borrow(), [(false, true)]);
 }
 
@@ -409,11 +437,6 @@ fn a_machine_gone_quiet_says_since_when_and_how_long_to_wait() {
     ]);
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
     assert_eq!(states, ["telegram elsewhere"], "{said}");
-    assert!(
-        said.contains("Old Mac had it and may still: it was last heard from 7 minutes ago"),
-        "{said}"
-    );
-    assert!(said.contains("again in 14 minutes."), "{said}");
     assert!(!said.contains("has it now"), "{said}");
     new.untouched();
 
@@ -432,10 +455,30 @@ fn a_machine_gone_quiet_says_since_when_and_how_long_to_wait() {
         "{said}"
     );
 
-    // Long enough: it comes here.
+    // No silence is long enough to say that it stopped, even for a channel this computer saved.
+    for id in ["new", "old"] {
+        let mut new = Mac::new().alone();
+        new.id = id;
+        new.says.replace(vec![json!({})]);
+        new.copies = json!([
+            quiet("Older Mac", 90_000),
+            quiet("Old Mac", 1200),
+            new.copies[0]
+        ]);
+        let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
+        assert_eq!(states, ["telegram elsewhere"], "{said}");
+        assert!(said.contains("ouro-v2 down --agent ada` there"), "{said}");
+        assert!(said.contains("The same goes for Old Mac"), "{said}");
+        new.untouched();
+    }
+
+    // One declared lost holds nothing back, even one that spoke minutes ago.
     let mut new = Mac::new().alone();
+    new.old = Standing::Lost;
     new.needs_a_restart(2);
-    new.copies = json!([quiet("Old Mac", 1200), new.copies[0]]);
+    let mut lost = quiet("old Mac", 390);
+    lost["machine"] = json!("old");
+    new.copies = json!([lost, new.copies[0]]);
     let (said, states) = new.bring(&[&TELEGRAM_BOT], &kept);
     assert_eq!(states, ["telegram here"], "{said}");
 }

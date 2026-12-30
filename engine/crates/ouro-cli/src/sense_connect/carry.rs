@@ -287,7 +287,7 @@ pub(super) fn bring_to(
     began.set(Instant::now());
     for (channel, waits) in set_up {
         with(channel, &mut |here| {
-            all.push(match &restarted {
+            let mut now = match &restarted {
                 Ok(true) => waits.clone(),
                 Ok(false) => match here.listens() {
                     Ok(()) => {
@@ -297,7 +297,10 @@ pub(super) fn bring_to(
                     Err(stop) => Brought::stopped(channel, stop),
                 },
                 Err(problem) => Brought::stopped(channel, (problem.clone(), here.again())),
-            });
+            };
+            // It is set up here whatever came after, and the next run finds it here already.
+            now.warning = now.warning.or_else(|| waits.warning.clone());
+            all.push(now);
         });
     }
     Ok(all)
@@ -476,29 +479,34 @@ impl Connect<'_> {
             Err(stop) => return Brought::stopped(channel, stop),
             Ok(holder) => holder,
         };
-        let (agent, again) = (self.agent, command(self.bundle));
-        if let Some(Holder { machine, seen_s }) = holder.as_ref().filter(|h| !h.silent()) {
+        let again = command(self.bundle);
+        if let Some(Holder { machine, seen_s }) = holder.filter(|h| !h.silent()) {
             // Within a minute is what a machine that runs always is.
-            let heard = if *seen_s > 60 {
-                format!(" (last heard from {} ago)", minutes(*seen_s))
+            let heard = if seen_s > 60 {
+                format!(" (last heard from {} ago)", minutes(seen_s))
             } else {
                 String::new()
             };
             let text = format!(
-                "it stays on {machine}, which has it now{heard}. Once `{agent}` no longer runs there, run `{again}` again."
+                "it stays on {machine}, which has it now{heard}. To move it here, run {} there, then run `{again}` here.",
+                self.down()
             );
+            return Brought::new(channel, "elsewhere", text);
+        }
+        // Whatever the vault says it came from, so also when that is this computer.
+        let mut others = (self.may_have)(channel.id).into_iter();
+        if let Some((id, name)) = others.next() {
+            let mut text = self.may_run(&id, &name);
+            let too: Vec<_> = others
+                .map(|(id, name)| format!("{name} (`{id}`)"))
+                .collect();
+            if !too.is_empty() {
+                text = format!("{text} The same goes for {}.", too.join(" and "));
+            }
             return Brought::new(channel, "elsewhere", text);
         }
         if let Some(stays) = record.and_then(|record| self.stays(record)) {
             return Brought::new(channel, "elsewhere", stays);
-        }
-        if let Some(Holder { machine, seen_s }) = holder {
-            let text = format!(
-                "{machine} had it and may still: it was last heard from {} ago and never said it stopped. If `{agent}` no longer runs there, run `{again}` again in {}.",
-                minutes(seen_s),
-                minutes_left(seen_s)
-            );
-            return Brought::new(channel, "elsewhere", text);
         }
         let Some(record) = record else {
             return Brought::stopped(
@@ -524,24 +532,47 @@ impl Connect<'_> {
         let told = |key: &str| machine[key].as_str().filter(|s| !s.is_empty());
         let Some(id) = told("id") else {
             return Some(format!(
-                "it stays on the computer it came from, because the vault doesn't say which one that is, and both could answer the same person. If `{agent}` still runs there, run `ouro update` there, wait two minutes and run `{again}` here. If it doesn't, run `{by_hand}`."
+                "it stays on the computer it came from, because the vault doesn't say which one that is, and both could answer the same person. If `{agent}` still runs there, run `ouro update` there, wait two minutes and run `{again}` here. If it doesn't, but that computer still works, paste this in Terminal there: `{}`. Then run `{by_hand}` here.",
+                self.unload()
             ));
         };
         let name = told("name").unwrap_or(id);
         match self.stands(record)? {
             Standing::Stopped | Standing::Lost => None,
-            Standing::MayRun => Some(format!(
-                "it stays on {name}, because nothing here says that `{agent}` stopped there, and both could answer the same person. Run `ouro update` and then `ouro-v2 down --agent {}` there; or, if that computer is gone for good, tell `{agent}` in a chat to declare the machine `{name}` lost. Then run `{again}` here.",
-                agent_word(self.bundle)
-            )),
+            Standing::MayRun => Some(self.may_run(id, name)),
             Standing::NeverHeard => Some(format!(
-                "it stays on {name}, because `{agent}` never heard from that computer here, so nothing can say whether it still runs there, and both could answer the same person. Make sure that `{agent}` is stopped there, then run `{by_hand}`."
+                "it stays on {name}, because `{agent}` never heard from that computer here, so nothing can say whether it still runs there, and both could answer the same person. If that computer still works, run {} there and paste this in Terminal there: `{}`. Then run `{by_hand}` here.",
+                self.down(),
+                self.unload()
             )),
         }
     }
 
+    /// Why the channel stays with a machine that never said the agent stopped there.
+    fn may_run(&self, id: &str, name: &str) -> String {
+        let agent = self.agent;
+        format!(
+            "it stays on {name}, because nothing here says that `{agent}` stopped there, and both could answer the same person. Run {} there; or, if that computer is gone for good, tell `{agent}` in a chat to declare the machine `{name}` lost (its id is `{id}`). Then run `{}` here.",
+            self.down(),
+            command(self.bundle)
+        )
+    }
+
+    /// What stops the agent on another computer and says so here. An older build may not say so.
+    fn down(&self) -> String {
+        let word = agent_word(self.bundle);
+        format!("`ouro update` and then `ouro-v2 down --agent {word}`")
+    }
+
+    /// What ends this channel's job on another computer for good. launchd keeps a loaded job
+    /// running without its file, and loads the file again at the next login.
+    fn unload(&self) -> String {
+        let label = self.label();
+        format!("launchctl bootout gui/$UID/{label}; rm -f ~/Library/LaunchAgents/{label}.plist")
+    }
+
     /// Sets this channel up from `record`, and warns of the computer it came from: `down` there
-    /// lasts only until somebody logs in.
+    /// stops the agent, and leaves this channel's job to take it up again.
     fn brought(&self, record: &Value) -> Brought {
         let did = self.from(record);
         // Teams counts as needing a person even when it is set up.
@@ -550,9 +581,9 @@ impl Connect<'_> {
         let mut brought = Brought::of(self.channel, did);
         if set_up && self.stands(record).is_some_and(|s| s != Standing::Lost) {
             brought.warning = Some(format!(
-                "On {}, delete the file ~/Library/LaunchAgents/{}.plist: `{}` starts again there at the next login, and with that file both could answer the same person.",
+                "On {}, paste this in Terminal: `{}`. Without it, both could answer the same person once `{}` runs there again, such as after a login.",
                 came_from(record),
-                self.label(),
+                self.unload(),
                 self.agent
             ));
         }
