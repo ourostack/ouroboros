@@ -101,7 +101,7 @@ jobs:
           }
 
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            # Where the branch left main: main may have settled an advisory since, and the branch didn't add it.
+            # Main as it is now and as it was where the branch left it: neither's advisories are the branch's to fix.
             BASE="main...$COMMIT_SHA"
             emit "true" "workflow_dispatch always runs"
           fi

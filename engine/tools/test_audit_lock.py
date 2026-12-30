@@ -33,10 +33,12 @@ class AuditLock(unittest.TestCase):
     """
 
     def audit(self, head, base=None, ignored=(), base_ignored=(), commit="abc", warnings=None, main=None, **fails):
-        """The exit code and the output. With `main`, that is a second base, as in the merge queue.
+        """The exit code and the output. With `main`, that is a second base, as in the merge queue. For a run by hand
+        `commit` is main...abc, `base` where the branch left main and `main` what main has now.
 
         `fails` holds what goes wrong: `tries`, what each audit says instead of reporting; `base_audit`, the same for
-        the base's; `parted`, what gh says when asked where a branch left main; `yanked`, what the check for yanked crates says; and `gh`, what gh says. SLOW runs out of time.
+        the base's; `parted`, what gh says when asked where the branch left main; `yanked`, what the check for yanked
+        crates says; and `gh`, what gh says. SLOW runs out of time.
         """
         with tempfile.TemporaryDirectory() as folder:
             engine = Path(folder)
@@ -87,16 +89,16 @@ class AuditLock(unittest.TestCase):
                         return stops(command, fails["parted"])
                     self.assertIn("/compare/main...abc?", command[2])
                     return subprocess.CompletedProcess(command, 0, "fork\n", "")
-                if commit == "main...abc":
-                    self.assertTrue(command[2].endswith("?ref=fork"), command[2])
-                lock = main if command[2].endswith("?ref=refs/heads/main") else base
+                at = command[2].split("?ref=")[1]
+                self.assertIn(at, ("main", "fork") if commit == "main...abc" else (commit, "refs/heads/main"))
+                lock = main if at in ("main", "refs/heads/main") else base
                 lines = lock if "Cargo.lock" in command[2] else base_ignored
                 return subprocess.CompletedProcess(command, 0, "\n".join(lines), "")
 
             out = io.StringIO()
             with mock.patch.object(audit_lock, "ENGINE", engine), mock.patch.object(audit_lock.subprocess, "run", run):
                 with contextlib.redirect_stdout(out):
-                    second = "" if main is None else "refs/heads/main"
+                    second = "" if main is None or commit == "main...abc" else "refs/heads/main"
                     return audit_lock.main(["--base", commit, "--base", second]), out.getvalue()
 
     def test_an_advisory_the_base_has_passes_and_is_named(self):
@@ -151,21 +153,33 @@ class AuditLock(unittest.TestCase):
                 self.assertEqual(found, code)
                 self.assertEqual("Already on the base" in said, build == [HTTP] and not code)
 
-    def test_a_branch_run_by_hand_is_compared_with_where_it_left_main(self):
-        # Only the commit where it left main is asked for, so what main did since can't fail it.
-        by_hand = {"commit": "main...abc"}
-        code, said = self.audit([HTTP], base=[HTTP], **by_hand)
-        self.assertEqual(code, 0)
-        self.assertIn("http 0.12.0: About RUSTSEC-1", said)
-        code, said = self.audit([HTTP, ZIP], base=[HTTP], **by_hand)
+    def test_a_run_by_hand_fails_only_for_what_neither_main_nor_where_the_branch_left_it_has(self):
+        for left, main, branch, blamed in (
+            ([CLEAN], [HTTP], [HTTP], None),
+            ([HTTP], [CLEAN], [HTTP], None),
+            ([HTTP], [HTTP], [HTTP], None),
+            ([HTTP], [CLEAN], [HTTP, ZIP], "zip"),
+            ([HTTP], [HTTP], [HTTP, ZIP], "zip"),
+            ([OLDER_HTTP], [HTTP], [OLDER_HTTP, HTTP], None),
+            ([CLEAN], [CLEAN], [HTTP], "http"),
+        ):
+            with self.subTest(left=left, main=main, branch=branch):
+                code, said = self.audit(branch, commit="main...abc", base=left, main=main)
+                self.assertEqual(code, 1 if blamed else 0)
+                known, _, error = said.partition("::error::")
+                named = [crate for crate in ("http", "zip") if f"- {crate} " in error]
+                self.assertEqual(named, [blamed] if blamed else [])
+                self.assertEqual("- http " in known, blamed != "http")
+
+    def test_a_run_by_hand_fails_for_a_warning_its_branch_stops_ignoring(self):
+        code, _ = self.audit([HTTP], commit="main...abc", base=[HTTP], main=[HTTP], base_ignored=["RUSTSEC-1"])
         self.assertEqual(code, 1)
-        self.assertIn("zip 1.0.0", said.split("::error::")[1])
-        self.assertNotIn("http 0", said.split("::error::")[1])
-        self.assertEqual(self.audit([HTTP], base=[HTTP], base_ignored=["RUSTSEC-1"], **by_hand)[0], 1)
+
+    def test_every_advisory_fails_a_run_by_hand_when_where_it_left_main_is_unknown(self):
         for refusal in ("gh: Not Found (HTTP 404)", "gh: Bad Gateway (HTTP 502)", SLOW):
-            code, said = self.audit([HTTP], base=[HTTP], parted=refusal, **by_hand)
+            code, said = self.audit([HTTP], commit="main...abc", base=[HTTP], main=[HTTP], parted=refusal)
             self.assertEqual(code, 1)
-            self.assertIn("Couldn't read the base's lockfile, so every advisory counts", said)
+            self.assertIn("Couldn't find where the branch left main", said)
 
     def test_every_advisory_fails_without_a_base(self):
         self.assertEqual(self.audit([HTTP], commit="")[0], 1)
