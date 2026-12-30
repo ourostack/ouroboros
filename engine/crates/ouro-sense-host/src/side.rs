@@ -491,7 +491,7 @@ impl Host {
             return "no sense";
         };
         let vouched = || self.sense_vouches(&first.sense_id, p).unwrap_or(false);
-        let friends = self.inner.friends.as_ref();
+        let friends = &self.inner.friends;
         let sender = match identity::bind_inbound(binding, friends, p, vouched) {
             Ok(sender) if sender.friend_trust > Trust::Stranger => sender,
             _ => return "stranger",

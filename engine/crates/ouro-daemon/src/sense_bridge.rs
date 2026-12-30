@@ -13,6 +13,7 @@
 //! the turn never saw is the host's to requeue or report, so the daemon leaves it on the token.
 
 use crate::friends_living::{self, ToldSoFar};
+use crate::hands::contacts::{PATIENCE, SavedPeople};
 use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
 use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
@@ -1329,15 +1330,18 @@ pub fn build_sense_host(
         EchoSink::stderr(daemon.telemetry_sink(), Level::Warn),
         daemon.redactor(),
     ));
+    let people = Arc::new(SavedPeople(Arc::downgrade(&daemon)));
     let runner = Arc::new(DaemonTurnRunner::new(daemon, model, lane));
-    Ok(Host::new(HostParts {
+    let host = Host::new(HostParts {
         config,
         store,
         friends,
         runner,
         clock,
         telemetry,
-    }))
+    });
+    host.set_contacts(people, PATIENCE);
+    Ok(host)
 }
 
 /// Renders the unified senses status payload combining `agent.json` declarations, live

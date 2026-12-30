@@ -18,6 +18,7 @@
 use crate::auth::Authenticator;
 use crate::compose;
 use crate::config::HostConfig;
+use crate::contacts::{Contacts, SavedContacts};
 use crate::control::{self, CONTROL_MIN_TRUST, ControlIntent};
 use crate::friends::{FriendDirectory, FriendRecord};
 use crate::identity::{self, BoundSender};
@@ -746,7 +747,7 @@ struct Inner {
     config: HostConfig,
     auth: Authenticator,
     store: ArcStore,
-    friends: Arc<dyn FriendDirectory>,
+    friends: SavedContacts,
     runner: Arc<dyn TurnRunner>,
     clock: Arc<dyn Clock>,
     telemetry: Arc<dyn TelemetrySink>,
@@ -1029,7 +1030,7 @@ impl Host {
                 auth: Authenticator::from_config(&parts.config),
                 config: parts.config,
                 store: parts.store,
-                friends: parts.friends,
+                friends: SavedContacts::new(parts.friends),
                 runner: parts.runner,
                 clock: parts.clock,
                 telemetry: parts.telemetry,
@@ -1428,7 +1429,7 @@ impl Host {
             return Ok(Relayed::NoRunningTurn);
         };
         let vouched = || self.sense_vouches(sense_id, &person).unwrap_or(false);
-        let friends = self.inner.friends.as_ref();
+        let friends = &self.inner.friends;
         let Ok(bound) = identity::bind_inbound(binding, friends, &person, vouched) else {
             return Ok(Relayed::NoRunningTurn);
         };
@@ -2474,7 +2475,7 @@ impl Host {
         // The transport must be one the host bound to this plugin; nothing else is honoured.
         // A sense that checks its senders is asked once the turn starts, so here it may know them.
         let may_vouch = || self.offers(sense_id, ActionName::PersonVouch);
-        let sender = identity::bind_inbound(binding, self.inner.friends.as_ref(), &p, may_vouch)
+        let sender = identity::bind_inbound(binding, &self.inner.friends, &p, may_vouch)
             .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
         if self.inner.queued.load(Ordering::SeqCst) >= self.inner.config.max_queued_turns {
             return Err(RpcError::new(code::BACKPRESSURE, "too many turns queued"));
@@ -2932,7 +2933,14 @@ impl Host {
                 false
             }
         };
-        let friends = self.inner.friends.as_ref();
+        let friends = &self.inner.friends;
+        if p.transport == "imessage" && !job.is_handed() {
+            // Between two people the other participant is the agent itself.
+            let group = identity::is_group(&p.transport, &p.transport_meta);
+            let others = group.then(|| identity::handles(&p.transport_meta));
+            let others = others.unwrap_or_default();
+            friends.look_up(&p.sender_external_id, &others, self.now());
+        }
         let Ok(sender) = identity::bind_inbound(binding, friends, p, vouched) else {
             return self.inner.store.complete_turn(&job.key).is_ok();
         };
@@ -2996,10 +3004,24 @@ impl Host {
                 })
             },
         );
-        ctx.refusal_settled
+        let completed = ctx.refusal_settled
             || (finished && store.complete_turn(&job.key).is_ok())
             || (job.sense_id == "voice"
-                && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed))
+                && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed));
+        if p.transport == "imessage" && !job.is_handed() {
+            let mut people = vec![p.sender_external_id.clone()];
+            if identity::is_group(&p.transport, &p.transport_meta) {
+                people.extend(identity::handles(&p.transport_meta));
+            }
+            self.inner.friends.save_later(people, self.now());
+        }
+        completed
+    }
+
+    /// Reads who people in iMessage chats are from `contacts`. A message nobody can be found for
+    /// waits up to `patience` for them.
+    pub fn set_contacts(&self, contacts: Arc<dyn Contacts>, patience: Duration) {
+        self.inner.friends.read_from(contacts, patience);
     }
 
     /// Asks a sense that can check its senders whether it knows this one. `Err` says why it
@@ -3029,6 +3051,10 @@ impl Host {
         let p = &job.params;
         let screened = p.transport_meta["screened_sender"].as_str();
         let who = screened.unwrap_or(&p.sender_external_id);
+        let saved = self
+            .inner
+            .friends
+            .saved_as(&p.transport, &p.sender_external_id);
         let let_in = match screened {
             Some(who) if who.ends_with("(unverified)") => {
                 "nothing proves that address wrote it, so it can't be let in"
@@ -3042,6 +3068,14 @@ impl Host {
                  failed ({why}). They may be one"
             ),
             None => format!("a stranger, {who}, wrote, and strangers don't start a turn"),
+        };
+        let told = match saved {
+            // Whoever saved the name could have put anything in it.
+            Some(saved) if saved.name.is_empty() => {
+                format!("{told}. {}", saved.to_string().replace('\n', " "))
+            }
+            Some(saved) => format!("{told}. They are {}", saved.to_string().replace('\n', " ")),
+            None => told,
         };
         let note = json!({
             "session": session_of(ck, p),
@@ -3259,7 +3293,7 @@ impl Host {
 
     fn group_in(&self, p: &InboundParams) -> Option<identity::GroupChat> {
         identity::group_chat(
-            self.inner.friends.as_ref(),
+            &self.inner.friends,
             &p.transport,
             tenant_of(p),
             &p.transport_meta,
@@ -4227,14 +4261,9 @@ impl Host {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|t| !t.is_empty());
-            let bound = identity::bind_in_tenant(
-                binding,
-                self.inner.friends.as_ref(),
-                transport,
-                sender,
-                tenant,
-            )
-            .ok()?;
+            let bound =
+                identity::bind_in_tenant(binding, &self.inner.friends, transport, sender, tenant)
+                    .ok()?;
             (bound.friend_id.as_deref() == Some(owner_id)).then_some(conversation)
         })
     }

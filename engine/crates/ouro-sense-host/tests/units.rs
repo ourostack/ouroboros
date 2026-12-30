@@ -836,10 +836,12 @@ fn group_chat_resolves_participants_through_bundle_friends() {
             name: Some("Trip".into()),
             participants: vec![
                 Participant {
+                    saved: None,
                     handle: "+15550100289".into(),
                     friend: Some(("Ari".into(), "ari".into())),
                 },
                 Participant {
+                    saved: None,
                     handle: "+15550102204".into(),
                     friend: None,
                 },
