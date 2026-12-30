@@ -3112,9 +3112,10 @@ impl Daemon {
         trust: Trust,
         call: &ouro_core::ToolCall,
     ) -> Result<ouro_core::ToolOutcome> {
-        if let Some(why) = self.refuses_unattended(trust, call)? {
-            return Ok(ouro_core::ToolOutcome::error(why));
-        }
+        let granted = match self.clears_unattended(trust, call)? {
+            Ok(granted) => granted,
+            Err(why) => return Ok(ouro_core::ToolOutcome::error(why)),
+        };
         let tools = self.live_tools(self.ensure_state()?);
         let ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
@@ -3124,15 +3125,17 @@ impl Daemon {
             subagent_depth: 0,
             action_key: None,
         };
-        Ok(tools.execute(call, &ctx))
+        let handle = CancelToken::new().for_call(granted);
+        Ok(tools.execute_cancellable(call, &ctx, &handle))
     }
 
-    /// Why the policy won't let `call` run with no one here, if it won't.
-    pub(crate) fn refuses_unattended(
+    /// Whether the policy lets `call` run with no one here: `Ok(granted)` when it does, `granted`
+    /// when that took a standing grant ([`CancelToken::is_granted`]), else why it won't.
+    pub(crate) fn clears_unattended(
         &self,
         trust: Trust,
         call: &ouro_core::ToolCall,
-    ) -> Result<Option<String>> {
+    ) -> Result<std::result::Result<bool, String>> {
         let desc = self
             .live_tools(self.ensure_state()?)
             .descriptors()
@@ -3141,12 +3144,12 @@ impl Daemon {
         let now_ms = self.clock.now_ms();
         Ok(
             match self.policy.evaluate(desc.as_ref(), call, trust, now_ms) {
-                ouro_core::policy::PolicyDecision::Allow => None,
-                ouro_core::policy::PolicyDecision::RequireApproval => Some(format!(
+                ouro_core::policy::PolicyDecision::Allow => Ok(desc.is_some_and(|d| d.confirm)),
+                ouro_core::policy::PolicyDecision::RequireApproval => Err(format!(
                     "`{}` needs approval, and no one is here to give it",
                     call.name
                 )),
-                ouro_core::policy::PolicyDecision::Deny(why) => Some(why),
+                ouro_core::policy::PolicyDecision::Deny(why) => Err(why),
             },
         )
     }
