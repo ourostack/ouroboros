@@ -895,7 +895,7 @@ pub fn check(
     )
 }
 
-/// [`check`], asking a peer that timed out once more with `confirm` before the agent is told, and
+/// [`check`], asking a peer that nothing came back from once more with `confirm` before the agent is told, and
 /// telling nobody while this machine is `offline` ([`provider_offline`]).
 #[allow(clippy::too_many_arguments)]
 fn check_confirming(
@@ -1060,7 +1060,20 @@ fn check_confirming(
                 held.push(peer.name);
                 continue;
             }
-            if timed_out(why) {
+            // Another machine got through to it before this one lost it. What it finds next tells
+            // a broken link from a dark peer, and is a check away.
+            if seen.dark
+                && !sense_alone
+                && ssh.get() == Some(&None)
+                && daemon
+                    .copies()
+                    .is_some_and(|copies| copies.peer_answer_due(&peer.did))
+            {
+                *seen = previous;
+                continue;
+            }
+            // The network may have come back since, as well as this machine have been slow.
+            if no_connection(why) {
                 result = confirm(&peer);
                 answer_at = daemon.clock().now_ms();
                 let sense_alone = result.as_ref().is_err_and(|why| why == SENSE_ALONE);
@@ -1329,6 +1342,7 @@ fn no_connection(why: &str) -> bool {
         || [
             "dns failed",
             "unreachable",
+            "network is down",
             "no route to host",
             "host is down",
             "can't assign requested address",
@@ -1337,18 +1351,27 @@ fn no_connection(why: &str) -> bool {
         .any(|said| lower.contains(said))
 }
 
-/// The host of the model provider that a wake runs on.
-fn provider_host(daemon: &Daemon) -> Option<&'static str> {
+/// The hosts of the model providers that a wake can run on: its lane's, and those it falls back
+/// to. Empty when one of them isn't known here, since a wake may still reach that one.
+fn provider_hosts(daemon: &Daemon) -> Vec<(&'static str, u16)> {
     let lane = crate::heart::scheduler::scheduler_lane(daemon);
-    Some(
-        match daemon.bundle().agent.lane(lane).provider.as_deref()? {
+    let agent = &daemon.bundle().agent;
+    let fallbacks = crate::providers::parse_lane_fallbacks(agent, lane);
+    let first = agent.lane(lane).provider.as_deref();
+    let all = first
+        .into_iter()
+        .chain(fallbacks.iter().map(|to| to.provider.as_str()));
+    let host = |provider: &str| {
+        let host = match provider {
             "anthropic" => "api.anthropic.com",
             "openai" | "openai-compat" | "openai-codex" => "api.openai.com",
             "minimax" => "api.minimax.io",
             "github-copilot" | "copilot" => "api.githubcopilot.com",
             _ => return None,
-        },
-    )
+        };
+        Some((host, 443))
+    };
+    all.map(host).collect::<Option<_>>().unwrap_or_default()
 }
 
 /// Whether `host` takes a connection within `limit`, shared between its addresses.
@@ -1363,18 +1386,28 @@ fn connects(host: &str, port: u16, limit: Duration) -> bool {
         .any(|at| TcpStream::connect_timeout(at, share).is_ok())
 }
 
-/// Whether this machine can't connect to the model provider's host, which it could before. One it
+/// Whether this machine can connect to none of `hosts`, each of which it could before. One it
 /// never reached, as behind a proxy, says nothing about its network.
-fn provider_offline(daemon: &Daemon, limit: Duration) -> bool {
-    let Some(host) = provider_host(daemon) else {
-        return false;
-    };
+fn provider_offline(daemon: &Daemon, hosts: &[(&str, u16)], limit: Duration) -> bool {
+    let reached: BTreeSet<String> = remembered(daemon.bundle().root(), REACHED);
+    !hosts.is_empty()
+        && hosts.iter().all(|(host, _)| reached.contains(*host))
+        && !hosts
+            .iter()
+            .any(|(host, port)| connects(host, *port, limit))
+}
+
+/// Notes which of `hosts` this machine connects to, so that failing to later means something.
+fn learn_reached(daemon: &Daemon, hosts: &[(&str, u16)], limit: Duration) {
     let root = daemon.bundle().root();
     let mut reached: BTreeSet<String> = remembered(root, REACHED);
-    if !connects(host, 443, limit) {
-        return reached.contains(host);
+    let known = reached.len();
+    for (host, port) in hosts {
+        if !reached.contains(*host) && connects(host, *port, limit) {
+            reached.insert((*host).to_string());
+        }
     }
-    if reached.insert(host.to_string())
+    if reached.len() > known
         && let Err(error) = remember(root, REACHED, &reached)
     {
         let now_ms = daemon.clock().now_ms();
@@ -1383,7 +1416,6 @@ fn provider_offline(daemon: &Daemon, limit: Duration) -> bool {
                 .attr("error", error.to_string()),
         );
     }
-    false
 }
 
 /// Checks the peers every [`CHECK_EVERY`], and the agent's own doctor ([`watch_own`]), each on a
@@ -1407,14 +1439,14 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
     let _ = std::thread::Builder::new()
         .name("ouro-peer-watch".into())
         .spawn(move || {
-            // So that a later failure to reach it means something.
-            provider_offline(&daemon, PROBE_TIMEOUT);
             while !crate::senses::events::wait_stopped(&stop, CHECK_EVERY) {
+                let hosts = provider_hosts(&daemon);
+                learn_reached(&daemon, &hosts, PROBE_TIMEOUT);
                 if let Err(error) = check_confirming(
                     &daemon,
                     &probe_card,
                     &|peer| probe_card_with_timeout(peer, CONFIRM_TIMEOUT),
-                    &|| provider_offline(&daemon, CONFIRM_TIMEOUT),
+                    &|| provider_offline(&daemon, &hosts, CONFIRM_TIMEOUT),
                     &daemon_there,
                     &commands_on,
                     &kvm_here,
@@ -1632,12 +1664,48 @@ mod tests {
     }
 
     #[test]
-    fn a_host_connects_only_while_something_listens_there() {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(connects("127.0.0.1", port, PROBE_TIMEOUT));
-        drop(listener);
-        assert!(!connects("127.0.0.1", port, PROBE_TIMEOUT));
+    fn a_machine_is_offline_when_no_provider_it_reached_before_connects() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = watcher(dir.path());
+        let listen = || std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+        let (first, second) = (listen(), listen());
+        let hosts = [("127.0.0.1", port(&first)), ("localhost", port(&second))];
+        let offline = |hosts: &[(&str, u16)]| provider_offline(&daemon, hosts, PROBE_TIMEOUT);
+        learn_reached(&daemon, &hosts[..1], PROBE_TIMEOUT);
+        assert!(!offline(&hosts[..1]) && !offline(&[]));
+        drop(first);
+        assert!(offline(&hosts[..1]));
+        // The other one was never reached.
+        assert!(!offline(&hosts));
+        learn_reached(&daemon, &hosts, PROBE_TIMEOUT);
+        assert!(!offline(&hosts));
+        drop(second);
+        assert!(offline(&hosts));
+    }
+
+    #[test]
+    fn a_wake_can_run_on_its_lane_s_provider_or_one_it_falls_back_to() {
+        for (fallback, hosts) in [
+            (json!([]), vec!["api.anthropic.com"]),
+            (
+                json!([{"provider":"minimax", "model":"m"}]),
+                vec!["api.anthropic.com", "api.minimax.io"],
+            ),
+            (json!([{"provider":"synthetic", "model":"m"}]), vec![]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            drop(watcher(dir.path()));
+            let lane = json!({"provider":"anthropic", "model":"m"});
+            let agent = json!({
+                "name":"watcher", "outward":lane, "inner":lane,
+                "providerFallback":{"enabled":true, "inner":fallback}
+            });
+            std::fs::write(dir.path().join("agent.json"), agent.to_string()).unwrap();
+            let found = provider_hosts(&Daemon::open(dir.path()).unwrap());
+            let found: Vec<_> = found.into_iter().map(|(host, _)| host).collect();
+            assert_eq!(found, hosts);
+        }
     }
 
     #[test]

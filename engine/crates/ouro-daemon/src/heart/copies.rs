@@ -70,6 +70,10 @@ const FRESH_ABSENCE: u64 = 2 * BEAT;
 /// Two peer-watch intervals, chosen for #5248 on 2026-12-30 as a tentative window allowing a
 /// note to arrive without letting an old answer hide an outage for long.
 const FRESH_PEER_ANSWER: u64 = 2 * peers::CHECK_EVERY.as_millis() as u64;
+/// How long the last such answer can put off calling a peer dark while the next is on its way: a
+/// check there, its note's beat and this copy's own, with a check to spare. Worked out from those
+/// intervals for #5248 on 2026-12-30, not measured.
+const LAST_PEER_ANSWER: u64 = 4 * peers::CHECK_EVERY.as_millis() as u64;
 /// How often a copy on its own looks for company.
 const LONE_LOOK: u64 = MINUTE;
 /// How often a copy on its own publishes, so a new one finds it.
@@ -1511,20 +1515,32 @@ impl Copies {
 
     /// Whether the peer `did` answered a copy on another machine lately, and after `since_ms`.
     pub(crate) fn peer_answered_elsewhere(&self, did: &str, since_ms: u64) -> bool {
+        self.answer_elsewhere(did, FRESH_PEER_ANSWER)
+            .is_some_and(|at| at > since_ms)
+    }
+
+    /// Whether word of the peer `did` is on its way: a copy on another machine had an answer from
+    /// it, and hasn't said since that it stopped answering there too.
+    pub(crate) fn peer_answer_due(&self, did: &str) -> bool {
+        self.answer_elsewhere(did, LAST_PEER_ANSWER).is_some()
+    }
+
+    /// When the peer `did` last answered a copy on another machine, if less than `within` ago.
+    fn answer_elsewhere(&self, did: &str, within: u64) -> Option<u64> {
         let now = self.clock.now_ms();
         let state = lock(&self.state);
-        state.peers.values().any(|peer| {
+        let there = state.peers.values().filter(|peer| {
             peer.alive(now)
                 && !self.place.host.is_empty()
                 && !peer.note.host.is_empty()
                 && peer.note.host != self.place.host
-                && peer.note.peer_answers.iter().any(|answer| {
-                    answer.did == did
-                        && answer.at_ms > since_ms
-                        && answer.at_ms <= now
-                        && now - answer.at_ms < FRESH_PEER_ANSWER
-                })
-        })
+        });
+        there
+            .flat_map(|peer| &peer.note.peer_answers)
+            .filter(|answer| answer.did == did)
+            .map(|answer| answer.at_ms)
+            .filter(|at| *at <= now && now - at < within)
+            .max()
     }
 
     /// What the watches the other copies keep are for, each with its machine's name.
@@ -2346,7 +2362,10 @@ fn peer_answers_require_a_fresh_direct_observation_from_another_host() {
     assert!(!answered());
     note.peer_answers[0].at_ms = now - FRESH_PEER_ANSWER;
     hear(note.clone());
-    assert!(!answered());
+    assert!(!answered() && copies.peer_answer_due(&answer.did));
+    note.peer_answers[0].at_ms = now - LAST_PEER_ANSWER;
+    hear(note.clone());
+    assert!(!copies.peer_answer_due(&answer.did));
     note.peer_answers.clear();
     hear(note);
     assert!(!answered());
