@@ -3422,6 +3422,65 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             waits_at("merge --quiet", NOTHING, true);
         }
 
+        /// Commits held.md after git's merge has read the branch and before it reads the index, so
+        /// that the merge writes its files over that commit's index. `after` runs when it has ended.
+        fn commits_inside_the_merge(after: &str) -> Option<World> {
+            // Git opens this file for the branch's commit, and waits there until the pipe closes.
+            // The step after the merge keeps the index it left.
+            let action = format!(
+                r#"case " $* " in
+*" merge --quiet "*) test -e state/index || {{
+ cp .git/index .git/next-index
+ echo held > held.md
+ GIT_INDEX_FILE="$PWD/.git/next-index" git add held.md
+ tree=$(GIT_INDEX_FILE="$PWD/.git/next-index" git write-tree)
+ held=$(git -c user.name=h -c user.email=h@x commit-tree "$tree" -p HEAD -m held)
+ mkdir -p .git/info; mkfifo .git/info/grafts
+ (exec 3> .git/info/grafts
+  mv .git/info/grafts state/pipe
+  git update-ref refs/heads/main "$held"
+  mv .git/next-index .git/index) >/dev/null 2>&1 &
+ }} ;;
+*) test ! -e state/pipe || test -e state/index || {{ cp .git/index state/index
+ {after}
+ }} ;;
+esac"#
+            );
+            if !with_git(r#"-C /"*"/twin.ouro"#, &action) {
+                return None;
+            }
+            let w = World::new();
+            w.diverge();
+            let synced = w.sync();
+            // Without both in the index, the commit didn't land where this test means it to.
+            let left = "cd twin.ouro && GIT_INDEX_FILE=state/index git show :held.md :b.md";
+            assert_eq!(w.sh(left), "held\nremote");
+            assert!(synced, "{:?}", w.line());
+            assert_eq!(w.sh("git -C remote.git show main:held.md"), "held");
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "local");
+            assert_eq!(w.sh("git -C remote.git show main:b.md"), "remote");
+            assert!(!w.bundle().join(INTERRUPTED).exists());
+            Some(w)
+        }
+
+        #[test]
+        fn a_commit_between_the_merges_looks_at_the_branch_and_the_index_reaches_the_remote_too() {
+            if let Some(w) = commits_inside_the_merge("") {
+                assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+            }
+        }
+
+        #[test]
+        fn files_written_after_such_a_merge_are_kept_and_sync_in_the_next_pass() {
+            let edits = "echo edit >> z.md; echo note > note.md";
+            if let Some(w) = commits_inside_the_merge(edits) {
+                assert!(w.sync(), "{:?}", w.line());
+                assert_eq!(w.sh("git -C remote.git show main:z.md"), "base\nedit");
+                assert_eq!(w.sh("git -C remote.git show main:note.md"), "note");
+                assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "");
+            }
+        }
+
         #[test]
         fn a_held_index_does_not_stop_sync_after_a_refused_merge() {
             waits_at("reset --quiet", REFUSED, false);
