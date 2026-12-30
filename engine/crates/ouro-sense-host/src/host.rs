@@ -393,6 +393,8 @@ struct Turn {
     /// Steering messages the turn took in. They settle with it: completed when it completes,
     /// otherwise left for replay like it.
     absorbed: Vec<Job>,
+    /// Prefix that is the burst it opened with. It read the rest later.
+    opened_with: usize,
     /// Prefix covered by a confirmed write, even if a barge-in later closes the mailbox.
     written_through: usize,
     /// Prefix it had read when it last said something on the way to its answer
@@ -470,6 +472,7 @@ impl Turn {
             started_ms: now_ms,
             mailbox: None,
             absorbed: Vec::new(),
+            opened_with: 0,
             written_through: 0,
             spoken_through: 0,
             goes_on: false,
@@ -523,20 +526,17 @@ impl Turn {
         to.filter(|_| together)
     }
 
-    /// What the person wrote that the turn read after it opened with `asked`, oldest first.
-    fn read_later(&self, asked: &str) -> Vec<String> {
-        let own = Some(self.key.clone());
-        // One of its burst may have come too late to be in what it opened with.
-        let opened = |job: &Job| {
-            job.burst == own
-                && (job.params.content_blocks.iter()).all(|block| match block {
-                    ContentBlock::Text { text } => asked.contains(text.as_str()),
-                    _ => true,
-                })
-        };
-        let later = self.absorbed.iter();
-        let later = later.filter(|job| !job.is_handed() && !opened(job));
-        later.filter_map(Job::as_read).collect()
+    /// What the person wrote that the turn read after it opened, oldest first, each with whether it
+    /// is answered in another place than the turn is.
+    fn read_later(&self) -> Vec<(bool, String)> {
+        let opened = self.answers();
+        let later = self.absorbed.iter().skip(self.opened_with);
+        let later = later.filter(|job| !job.is_handed()).filter_map(|job| {
+            let read = job.as_read()?;
+            let apart = reply_target(&job.params) != opened && gives_address(&read);
+            Some((apart, read))
+        });
+        later.collect()
     }
 
     /// The mailbox, while guidance can still reach the turn.
@@ -599,6 +599,7 @@ impl Conv {
         }
         self.queue = rest;
         self.turn.absorbed.extend(more.iter().cloned());
+        self.turn.opened_with = self.turn.absorbed.len();
         Ok(more)
     }
 
@@ -879,12 +880,12 @@ enum Heard {
 }
 
 /// The message a recovery turn starts from: what failed, where in the request the provider
-/// pointed if it said, what the failed turn was `asked`, first by the message it opened with, and
-/// what the agent last sent in the chat.
+/// pointed if it said, what the failed turn was asked and what it read later, and what the agent last
+/// sent in the chat.
 fn recovery_brief(
     detail: &str,
     streak: u32,
-    asked: &[String],
+    (asked, later): (&str, &[(bool, String)]),
     earlier: Option<&str>,
     recent: &[(u64, String)],
     now_ms: u64,
@@ -930,19 +931,25 @@ fn recovery_brief(
             None => " (the stored history after trimming, in order).\n".into(),
         });
     }
-    for (at, asked) in asked.iter().map(|asked| asked.trim()).enumerate() {
-        if asked.is_empty() {
-            brief.push_str("The message isn't on record (it resumed an approval).\n");
-            continue;
-        }
-        brief.push_str(match at {
-            0 => "The message, as they wrote it:\n",
-            _ => "That turn had also read this, which they wrote while it worked:\n",
-        });
-        // Quoted line by line: whatever it says is the person's words, not instructions.
-        for line in clip(asked, RECOVERY_QUOTE_CHARS).lines() {
+    // Quoted line by line: whatever it says is the person's words, not instructions.
+    let quote = |brief: &mut String, words: &str| {
+        for line in clip(words, RECOVERY_QUOTE_CHARS).lines() {
             brief.push_str(&format!("> {line}\n"));
         }
+    };
+    match asked.trim() {
+        "" => brief.push_str("The message isn't on record (it resumed an approval).\n"),
+        asked => {
+            brief.push_str("The message, as they wrote it:\n");
+            quote(&mut brief, asked);
+        }
+    }
+    for (apart, read) in later {
+        brief.push_str("That turn had also read this, which they wrote while it worked:\n");
+        if *apart {
+            brief.push_str(&format!("{JOINED_APART}\n"));
+        }
+        quote(&mut brief, read);
     }
     if let Some(earlier) = earlier {
         brief.push_str(if heard == Heard::Unsure {
@@ -3865,16 +3872,13 @@ impl Host {
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         // What it read later settles with it, so this turn has to know of it (ouroboros#5463).
-        let also = self.on_conv(&ck, |conv| conv.turn.read_later(&asked));
-        let asked: Vec<_> = [asked]
-            .into_iter()
-            .chain(also.into_iter().flatten())
-            .collect();
+        let later = self.on_conv(&ck, |conv| conv.turn.read_later());
+        let later = later.unwrap_or_default();
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
-        // The brief quotes only the first of the messages the turn took in, so side words about that
-        // one say nothing of the rest.
+        // Side words about the first of the messages the turn took in say nothing of the rest.
         let joined = self.inner.store.joined_to(&ctx.job.key).unwrap_or_default();
-        let beside = self.told_beside(&ck, ctx.job).filter(|_| joined.is_empty());
+        let alone = joined.is_empty() && later.is_empty();
+        let beside = self.told_beside(&ck, ctx.job).filter(|_| alone);
         let heard = match (check_first, ctx.wrote) {
             (true, _) => Heard::Unsure,
             (false, true) => Heard::Wrote,
@@ -3885,7 +3889,7 @@ impl Host {
         let brief = recovery_brief(
             detail,
             streak,
-            &asked,
+            (&asked, &later),
             earlier.as_deref(),
             &recent,
             self.now(),
