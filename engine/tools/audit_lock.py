@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fails for a RustSec advisory that a change adds to engine/Cargo.lock, and names the ones main already has.
 
-    python3 engine/tools/audit_lock.py [--base <commit>]
+    python3 engine/tools/audit_lock.py [--base <commit or branch>]
 
 A new advisory for a crate main already uses is main's to fix: ourostack/.github's hourly cargo advisories job opens
 that pull request. Failing every open pull request and queue build for it stopped all merges (#4937). Without a base
@@ -156,7 +156,7 @@ def engine_at(commit, scratch):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base", default="", help="the commit this change is on top of")
+    parser.add_argument("--base", default="", help="the commit or branch to compare with")
     commit = parser.parse_args(argv).base
     with tempfile.TemporaryDirectory() as scratch:
         try:
@@ -185,12 +185,12 @@ def main(argv=None):
     if swapped:
         print(f"In place of another vulnerable version on the base branch, so let through:\n{describe(swapped)}")
     if new:
-        what = "This change adds these RustSec advisories, or stops ignoring them."
+        what = f"Compared with {commit}, engine/Cargo.lock has these new RustSec advisories, or stops ignoring them."
         if not base_engine:
             what = "engine/Cargo.lock has RustSec advisories."
         print(f"::error::{what}\n{describe(new)}")
         return 1
-    print(f"RustSec audit passed: {'this change adds no advisory' if head else 'no advisories'}.")
+    print(f"RustSec audit passed: {'no new advisory' if head else 'no advisories'}.")
     return 0
 
 

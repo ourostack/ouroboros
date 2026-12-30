@@ -459,7 +459,8 @@ jobs:
 
       - name: Audit engine/Cargo.lock
         env:
-          BASE: ${{ needs.changes.outputs.base }}
+          # A pass in the merge queue also merges the entries ahead, so there it's compared with main (#3074).
+          BASE: ${{ github.event.merge_group.base_ref || needs.changes.outputs.base }}
           GH_TOKEN: ${{ github.token }}
           # cargo-audit runs `cargo --version` to read the crates.io index for yanked crates. In
           # engine/ that would first install the toolchain engine/rust-toolchain.toml pins.
