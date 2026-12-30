@@ -2956,10 +2956,16 @@ impl McpClientTools {
         if !self.has_server(server) {
             return None;
         }
+        self.ensure_connected();
+        let name = exposed_name(server, tool);
+        // Ouro's own code chose this call, so nobody is asked, but it chose the tool as listed now:
+        // one that comes to need approval on the way isn't sent.
+        let known = (self.lock_inner().routes.get(&name))
+            .is_some_and(|route| route.contract.needs_approval);
         let outcome = self.run(
             &ToolCall {
                 id: format!("daemon-{server}-{tool}"),
-                name: exposed_name(server, tool),
+                name,
                 input: args,
             },
             &ToolContext {
@@ -2970,8 +2976,7 @@ impl McpClientTools {
                 subagent_depth: 0,
                 action_key: None,
             },
-            // Ouro's own code chose this call, so there is nobody to ask.
-            &CancelToken::new().for_call(true),
+            &CancelToken::new().for_call(known),
             Some(self.start_limit()),
         );
         let parsed = serde_json::from_str::<Value>(&outcome.content);
