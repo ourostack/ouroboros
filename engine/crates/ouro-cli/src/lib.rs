@@ -6561,7 +6561,7 @@ fn execute_for_bundle(
             let backend = match live {
                 Some((desc, client)) => chat::ChatBackend::Live {
                     daemon: &daemon,
-                    client,
+                    client: Box::new(client),
                     addr: desc.addr,
                 },
                 None => {
