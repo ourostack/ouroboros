@@ -58,8 +58,8 @@ export function localSecretPlatform(deps: LocalSecretDeps): NodeJS.Platform {
   return deps.platform ?? process.platform
 }
 
-function run(deps: LocalSecretDeps, command: string, args: string[], input?: string, timeout?: number) {
-  const result = (deps.spawnSync ?? defaultSpawnSync)(command, args, { encoding: "utf8", ...(input === undefined ? {} : { input }), ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }) })
+function run(deps: LocalSecretDeps, command: string, args: string[], input?: string, timeout?: number, maxBuffer?: number) {
+  const result = (deps.spawnSync ?? defaultSpawnSync)(command, args, { encoding: "utf8", ...(input === undefined ? {} : { input }), ...(timeout === undefined ? {} : { timeout, killSignal: "SIGKILL" }), ...(maxBuffer === undefined ? {} : { maxBuffer }) })
   const stderr = typeof result.stderr === "string" ? result.stderr.trim() : ""
   return {
     status: result.status,
@@ -84,17 +84,25 @@ export function localSecretFile(kind: keyof typeof FILE_STORES, slot: LocalSecre
   return path.join(deps.homeDir ?? os.homedir(), ".ouro-cli", dir, file)
 }
 
-type Ran = ReturnType<typeof run>
+/** `unapproved` says the item's keychain is open, so what is missing is somebody's approval of this item. */
+type Ran = ReturnType<typeof run> & { unapproved?: boolean }
 
 const LOCKED = "the keychain is locked"
 const LOCK_STATUS_UNKNOWN = "the keychain's lock status could not be checked"
 const CANCELED = "somebody pressed Cancel or Deny when macOS asked about the keychain"
 const NOT_AUTHORIZED = "macOS refused access to the keychain"
+const NOT_APPROVED = "nobody has approved this item since macOS last asked"
+
+/** Always Allow is what a later read can see and use: after Allow, Deny or no answer the item asks again (measured in run 52790633177). */
+function approvalFix(slot: LocalSecretSlot): string {
+  const quoted = (value: string) => `'${value.replace(/'/g, "'\\''")}'`
+  return `Blocked by macOS: the keychain is open, but somebody has to approve this item, and Ouro won't put the same dialog up again. Fix: on this Mac, run \`security find-generic-password -s ${quoted(slot.service)} -a ${quoted(slot.account)} -w >/dev/null\` in a terminal, type the keychain's password and choose Always Allow, then try again. If an older dialog is still up, close it with Deny: it no longer counts.`
+}
 
 /** What stands between a command and the keychain, in Ouro AX's `Blocked by <by>: <why>. Fix: <fix>.` words. */
 const KEYCHAIN_REFUSALS = [
   { says: /operation not permitted|unable to obtain authorization|SecKeychainSearchCreateFromAttributes: One or more parameters/i, because: "Blocked by the sandbox this command runs in: it closes the keychain. Fix: run it in a terminal, or from the owner's own chat with the agent." },
-  { says: new RegExp(`^${LOCKED}$`), because: "Blocked by macOS: it needs its password first. Fix: unlock it in Keychain Access, then try again." },
+  { says: new RegExp(`^${LOCKED}`), because: "Blocked by macOS: it needs its password first. Fix: unlock it in Keychain Access, then try again." },
   { says: /^the keychain's lock status could not be checked/, because: "Blocked by macOS: reading it could leave a password dialog behind. Fix: unlock the login keychain in Keychain Access, then try again." },
   { says: new RegExp(`^${CANCELED}$`), because: "Blocked by the person at this Mac. Fix: if the login keychain is locked, unlock it in Keychain Access, then try again and choose Allow if macOS asks." },
   { says: new RegExp(`^${NOT_AUTHORIZED}`), because: "Blocked by macOS: the password was wrong, or this item doesn't allow it. Fix: if the login keychain is locked, unlock it in Keychain Access. If it is open, allow `security` under the item's Access Control there. Then try again." },
@@ -110,7 +118,8 @@ function keychainStore(name: string, missing: (ran: Ran) => boolean, commands: {
   const refusalOf = (ran: Ran) => KEYCHAIN_REFUSALS.find(({ says }) => says.test(ran.detail))
   // A sandboxed read says "could not be found" too, after its refusal, so the refusal is looked for first.
   const absent = (ran: Ran) => !ran.timedOut && !refusalOf(ran) && missing(ran)
-  const failed = (doing: string, ran: Ran) => {
+  const failed = (doing: string, slot: LocalSecretSlot, ran: Ran) => {
+    if (ran.unapproved) return Object.assign(new Error(`failed to ${doing} ${name}: ${ran.timedOut ? "the keychain did not respond" : ran.detail.replace(/\.$/, "")}. ${approvalFix(slot)}`), { code: "keychain-refused" })
     if (ran.timedOut) return Object.assign(new Error(`failed to ${doing} ${name}: the keychain did not respond; it may be locked or waiting for approval. Fix: unlock the login keychain and try again. If macOS still shows its password dialog, the password typed there unlocks it too, and Cancel closes it.`), { code: "keychain-refused" })
     const refusal = refusalOf(ran)
     const said = `failed to ${doing} ${name}: ${ran.detail || (ran.status === null ? "the tool was stopped" : `exit ${ran.status}`)}`
@@ -121,17 +130,17 @@ function keychainStore(name: string, missing: (ran: Ran) => boolean, commands: {
       const ran = commands.read(slot, haveCopy)
       if (ran.status === 0) return ran.stdout || null
       if (absent(ran)) return null
-      throw failed(`read ${slot.noun} from`, ran)
+      throw failed(`read ${slot.noun} from`, slot, ran)
     },
     write(slot, secret, { replace = true, haveCopy = false } = {}) {
       const ran = commands.write(slot, secret, replace, haveCopy)
-      if (ran.status !== 0) throw failed(`store ${slot.noun} in`, ran)
+      if (ran.status !== 0) throw failed(`store ${slot.noun} in`, slot, ran)
     },
     remove(slot) {
       const ran = commands.remove(slot)
       if (ran.status === 0) return true
       if (absent(ran)) return false
-      throw failed(`clear ${slot.noun} from`, ran)
+      throw failed(`clear ${slot.noun} from`, slot, ran)
     },
   }
 }
@@ -145,43 +154,88 @@ function quoteSecurityArg(value: string): string {
 const SECURITY_ITEM_NOT_FOUND = 44
 // How long the keychain gets to answer, with macOS's password dialog up: v2's SAVE_WAIT (macos_keychain.rs, Ari's agents, 2026-12-23). Under the identity file lock's 45 s, so a second command outlasts it.
 const KEYCHAIN_WAIT_MS = 30_000
-// How long it gets with another copy, or after an unanswered request: #4759's author, 2026-12-29; a guess, since an unlocked keychain answers in well under a second.
+// How long it gets with another copy, and for a question that opens no dialog: #4759's author, 2026-12-29; a guess, since an unlocked keychain answers in well under a second.
 const KEYCHAIN_SHORT_WAIT_MS = 5_000
-// The daemon retries a vault it can't open, and each read blocks it, so once nobody answered, or somebody pressed Cancel, it isn't asked again until the keychain is open.
-let keychainRefused = false
+// Room for a whole keychain's access lists, about 1 KB an item: #5274's author, 2026-12-30; Node's own 1 MB would cut a large one short.
+const KEYCHAIN_DUMP_BYTES = 64 * 1024 * 1024
+/**
+ * The items nobody opened when macOS asked, with the access list each had if its keychain was open. The daemon retries a
+ * vault it can't open, and each request blocks it and can leave another dialog, so an item in here is asked for again only
+ * once something has changed: its keychain has opened, or its access list differs. An item that answers leaves the list.
+ */
+const refusals = new Map<string, { access: string | null } | null>()
 // What `security` exits with after Cancel or Deny, and when authorization fails (errSecAuthFailed), as after a wrong password.
 const SECURITY_CANCELED = 128
 const SECURITY_AUTH_FAILED = 51
 
 // Asking this opens no dialog, and neither the `security` tool nor Node can ask it: every `security` command that says so asks for the password.
 const KEYCHAIN_STATUS_SCRIPT = `ObjC.import("Security")
-const keychain = Ref(), status = Ref()
-const asked = $.SecKeychainCopyDefault(keychain) === 0 && $.SecKeychainGetStatus(keychain[0], status) === 0
-asked ? (status[0] & 1 ? "open" : "locked") : "unknown"`
+function run(argv) {
+  const keychain = Ref(), status = Ref()
+  const found = argv.length ? $.SecKeychainOpen(argv[0], keychain) : $.SecKeychainCopyDefault(keychain)
+  return found === 0 && $.SecKeychainGetStatus(keychain[0], status) === 0 ? (status[0] & 1 ? "open" : "locked") : "unknown"
+}`
 
-/** Only a confirmed open keychain can be read without risking an unlock dialog. */
-function keychainClosed(deps: LocalSecretDeps): Ran | null {
-  const asked = run(deps, "osascript", ["-l", "JavaScript", "-e", KEYCHAIN_STATUS_SCRIPT], undefined, KEYCHAIN_SHORT_WAIT_MS)
+/** Only a confirmed open keychain can be read without risking an unlock dialog. Without a file, the default one is asked. */
+function keychainClosed(deps: LocalSecretDeps, file: string | null): Ran | null {
+  const asked = run(deps, "osascript", ["-l", "JavaScript", "-e", KEYCHAIN_STATUS_SCRIPT, ...(file ? [file] : [])], undefined, KEYCHAIN_SHORT_WAIT_MS)
   if (asked.timedOut) return asked
   if (asked.status === 0 && asked.stdout === "open") return null
   const detail = asked.status === 0 && asked.stdout === "locked"
-    ? LOCKED
+    ? `${LOCKED}${file ? ` (${file})` : ""}`
     : `${LOCK_STATUS_UNKNOWN}${asked.detail ? `: ${asked.detail}` : ""}`
   return { status: null, stdout: "", detail, timedOut: false }
 }
 
-function security(deps: LocalSecretDeps, args: string[], haveCopy: boolean, input?: string): Ran {
+const keychainItem = (slot: LocalSecretSlot) => ["-s", slot.service, "-a", slot.account]
+
+/** Which keychain file holds the item, and how `security` describes it. Without `-w` this opens no dialog, even on a locked keychain. */
+function locate(deps: LocalSecretDeps, slot: LocalSecretSlot): { file: string | null; described: string } {
+  const found = run(deps, "security", ["find-generic-password", ...keychainItem(slot)], undefined, KEYCHAIN_SHORT_WAIT_MS)
+  return { file: (found.status === 0 && /^keychain: "(.+)"$/m.exec(found.stdout)?.[1]) || null, described: found.stdout }
+}
+
+/** A fingerprint of who may read the item. Only for an open keychain: on a locked one this opens the password dialog. */
+function accessList(deps: LocalSecretDeps, file: string, described: string): string | null {
+  const { status, stdout } = run(deps, "security", ["dump-keychain", "-a", file], undefined, KEYCHAIN_SHORT_WAIT_MS, KEYCHAIN_DUMP_BYTES)
+  const at = status === 0 ? stdout.indexOf(described) : -1
+  if (at < 0) return null
+  const [access] = stdout.slice(at + described.length).split(/^keychain: "/m)
+  return crypto.createHash("sha256").update(access!).digest("hex")
+}
+
+/** Why asking now could only repeat a dialog, or null when it is worth asking. */
+function notWorthAsking(deps: LocalSecretDeps, slot: LocalSecretSlot, key: string): Ran | null {
+  const { file, described } = locate(deps, slot)
+  const closed = keychainClosed(deps, file)
+  if (closed) return closed
+  const refused = refusals.get(key)
+  if (!refused || !file) return null
+  const access = accessList(deps, file, described)
+  if (access !== null && refused.access !== null && access !== refused.access) return null
+  // A list that couldn't be read at the time is taken from here, so that an approval after this one shows.
+  if (refused.access === null) refusals.set(key, { access })
+  return { status: null, stdout: "", detail: NOT_APPROVED, timedOut: false, unapproved: true }
+}
+
+function security(deps: LocalSecretDeps, slot: LocalSecretSlot, args: string[], haveCopy: boolean, input?: string): Ran {
   // The password dialog belongs to macOS. On macOS 26 it stayed up after the command that raised it had ended, however it
   // ended (measured in run 52607709302). We cannot cancel that system-owned dialog, so only a first request without a copy may raise it.
-  const closed = haveCopy || keychainRefused ? keychainClosed(deps) : null
-  if (closed) return closed
-  const ran = run(deps, "security", args, input, haveCopy || keychainRefused ? KEYCHAIN_SHORT_WAIT_MS : KEYCHAIN_WAIT_MS)
-  if (ran.timedOut || ran.status === SECURITY_CANCELED || ran.status === SECURITY_AUTH_FAILED) keychainRefused = true
-  // Only success shows it is open: a locked keychain still says that an item isn't there.
-  else if (ran.status === 0) keychainRefused = false
-  if (ran.status === SECURITY_CANCELED) return { ...ran, detail: CANCELED }
-  if (ran.status === SECURITY_AUTH_FAILED) return { ...ran, detail: `${NOT_AUTHORIZED}: ${ran.detail || "exit 51"}` }
-  return ran
+  const key = `${slot.service}\0${slot.account}`
+  const blocked = haveCopy || refusals.size > 0 ? notWorthAsking(deps, slot, key) : null
+  if (blocked) return blocked
+  const ran = run(deps, "security", args, input, haveCopy ? KEYCHAIN_SHORT_WAIT_MS : KEYCHAIN_WAIT_MS)
+  if (!ran.timedOut && ran.status !== SECURITY_CANCELED && ran.status !== SECURITY_AUTH_FAILED) {
+    // Only success shows that it answers: a locked keychain still says that an item isn't there.
+    if (ran.status === 0) refusals.delete(key)
+    return ran
+  }
+  const { file, described } = locate(deps, slot)
+  const unapproved = file !== null && keychainClosed(deps, file) === null
+  refusals.set(key, unapproved ? { access: accessList(deps, file, described) } : null)
+  if (ran.status === SECURITY_CANCELED) return { ...ran, detail: CANCELED, unapproved }
+  if (ran.status === SECURITY_AUTH_FAILED) return { ...ran, detail: `${NOT_AUTHORIZED}: ${ran.detail || "exit 51"}`, unapproved }
+  return { ...ran, unapproved }
 }
 
 /**
@@ -202,12 +256,11 @@ function lacksDefaultKeychain(ran: Ran): boolean {
 }
 
 function macosKeychain(deps: LocalSecretDeps): LocalSecretStore {
-  const item = (slot: LocalSecretSlot) => ["-s", slot.service, "-a", slot.account]
   return keychainStore(
     "macOS Keychain",
     (ran) => ran.status === SECURITY_ITEM_NOT_FOUND || /could not be found in the keychain/i.test(ran.detail),
     {
-      read: (slot, haveCopy) => security(deps, ["find-generic-password", ...item(slot), "-w"], haveCopy),
+      read: (slot, haveCopy) => security(deps, slot, ["find-generic-password", ...keychainItem(slot), "-w"], haveCopy),
       // The secret goes in on standard input: any process can see another's command line.
       write: (slot, secret, replace, haveCopy) => {
         // Not through `security()`: a locked keychain answers this too.
@@ -216,9 +269,9 @@ function macosKeychain(deps: LocalSecretDeps): LocalSecretStore {
         if (lacksDefaultKeychain(asked)) {
           throw new Error(`failed to store ${slot.noun} in macOS Keychain: this account has no default keychain. Fix: choose one in Keychain Access, then try again.`)
         }
-        return security(deps, ["-i"], haveCopy, `${["add-generic-password", ...(replace ? ["-U"] : []), ...[...item(slot), "-w", secret].map(quoteSecurityArg)].join(" ")}\n`)
+        return security(deps, slot, ["-i"], haveCopy, `${["add-generic-password", ...(replace ? ["-U"] : []), ...[...keychainItem(slot), "-w", secret].map(quoteSecurityArg)].join(" ")}\n`)
       },
-      remove: (slot) => security(deps, ["delete-generic-password", ...item(slot)], false),
+      remove: (slot) => security(deps, slot, ["delete-generic-password", ...keychainItem(slot)], false),
     },
   )
 }
