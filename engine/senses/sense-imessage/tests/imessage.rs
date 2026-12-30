@@ -504,7 +504,10 @@ fn a_reply_whose_lookups_all_fail_says_so_and_goes_out_once_when_asked_again() {
     let p = garden_reply("stalled", None);
     let unsent = |error: ouro_sense_sdk::RpcError| {
         assert_eq!(error.code, code::RETRYABLE);
-        assert_eq!(error.data, Some(json!({"nothing_sent": true})));
+        assert_eq!(
+            error.data,
+            Some(json!({"nothing_sent": true, "target_not_looked_up": true}))
+        );
         assert!(error.message.contains("Nothing was sent"));
         assert!(!error.message.contains("conversation_id"), "{error:?}");
     };
