@@ -7,6 +7,8 @@ import type { ToolContext } from "../../repertoire/tools-base"
 import * as awaitFiles from "../../heart/awaiting/await-files"
 import { replayIdentitiesPath } from "../../a2a/replay-harness"
 
+vi.mock("fs", async (original) => ({ ...await original<typeof fs>() }))
+
 const mockEmitNervesEvent = vi.fn()
 vi.mock("../../nerves/runtime", () => ({
   emitNervesEvent: (...args: any[]) => mockEmitNervesEvent(...args),
@@ -738,6 +740,37 @@ describe("tools-awaiting", () => {
       } finally {
         read.mockRestore()
       }
+    })
+
+    it("does not unlink a new watch filed while the old one is being archived", async () => {
+      await fileAwaitDef.handler({ name, condition: "ready", cadence: "5m" }, chat())
+      const active = path.join(agentRoot, "awaiting", `${name}.md`)
+      const replacement = fs.readFileSync(active, "utf8").replace("filed_for_friend_id: peer", "filed_for_friend_id: another")
+      const write = fs.writeFileSync
+      const duringArchive = vi.spyOn(fs, "writeFileSync").mockImplementation((target, data, options) => {
+        write(target, data, options)
+        if (target === path.join(agentRoot, "awaiting", ".done", `${name}.md`)) write(active, replacement)
+      })
+      try {
+        expect(parse(cancelAwaitDef.handler({ name }, chat()) as string).canceled).toBe(name)
+        expect(readAwaitDefinition(agentRoot, name)?.filed_for_friend_id).toBe("another")
+      } finally {
+        duringArchive.mockRestore()
+      }
+    })
+
+    it("does not accept a correction once the owner question is being sent", async () => {
+      await file("self")
+      const started = Promise.withResolvers<void>()
+      const sent = Promise.withResolvers<void>()
+      setAwaitToolDeps({ notifyOwner: () => async () => { started.resolve(); await sent.promise } })
+      const asking = resolveAwaitDef.handler({ name, verdict: "ask_owner", observation: "Waiting", question: "Reset?", choices: ["yes", "no"] }, undefined)
+      await started.promise
+      const late = correct(chat())
+      sent.resolve()
+      expect(parse(await asking as string).asked).toBe(true)
+      expect(await late).toMatchObject({ code: "await-not-found" })
+      expect(readDoneFile(agentRoot, name)).not.toContain("Nobody was notified")
     })
 
     it("checks for a correction while preparing an owner question, then lets a fresh decision go through", async () => {
