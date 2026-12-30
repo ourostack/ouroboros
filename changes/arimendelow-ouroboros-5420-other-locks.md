@@ -1,0 +1,1 @@
+An agent is less likely to be told that something is still busy when it has just finished. A program started at the wrong moment could keep a finished lock held. History cleanup, the first backup, agent setup, the minder, waiting undos, daemon startup and status checks, friction reports and A2A keys now free their locks as soon as they finish.

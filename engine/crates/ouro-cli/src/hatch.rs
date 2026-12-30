@@ -730,7 +730,16 @@ fn needs_account(agent: &str, person: &str, provider: Option<&str>, again: &str)
     }
 }
 
-fn take_turn(bundles: &Path) -> std::io::Result<std::fs::File> {
+struct HatchTurn(std::fs::File);
+
+impl Drop for HatchTurn {
+    fn drop(&mut self) {
+        // A fork can retain a copy of the description after setup finishes.
+        let _ = self.0.unlock();
+    }
+}
+
+fn take_turn(bundles: &Path) -> std::io::Result<HatchTurn> {
     std::fs::create_dir_all(bundles)?;
     let turn = std::fs::File::options()
         .write(true)
@@ -738,7 +747,7 @@ fn take_turn(bundles: &Path) -> std::io::Result<std::fs::File> {
         .truncate(false)
         .open(bundles.join(".hatching.lock"))?;
     turn.lock()?;
-    Ok(turn)
+    Ok(HatchTurn(turn))
 }
 
 fn not_made(agent: &str, e: std::io::Error) -> Stop {

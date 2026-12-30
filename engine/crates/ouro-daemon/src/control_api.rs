@@ -187,22 +187,44 @@ pub fn read_descriptor(bundle_root: &Path) -> Option<DaemonDescriptor> {
 /// A lock alone could belong to another program. Its owner's identity lives beside it because
 /// Windows doesn't allow a second process to read an exclusively locked file.
 pub struct Startup {
-    lock: std::fs::File,
+    _lock: StartupLock,
     owner: PathBuf,
+}
+
+struct StartupLock(std::fs::File);
+
+impl StartupLock {
+    fn held(file: std::fs::File) -> bool {
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _probe = Self(file);
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(std::fs::TryLockError::Error(_)) => false,
+        }
+    }
+}
+
+impl Drop for StartupLock {
+    fn drop(&mut self) {
+        // A fork can retain a copy during setup, including before the owner is written.
+        let _ = self.0.unlock();
+    }
 }
 
 impl Startup {
     const LOCK: &str = "state/daemon.starting";
     const OWNER: &str = "state/daemon.starting.owner";
 
-    fn lock(root: &Path) -> std::io::Result<std::fs::File> {
+    fn lock(root: &Path) -> std::io::Result<StartupLock> {
         let lock = std::fs::File::options()
             .write(true)
             .create(true)
             .truncate(false)
             .open(root.join(Self::LOCK))?;
         lock.try_lock()?;
-        Ok(lock)
+        Ok(StartupLock(lock))
     }
 
     pub fn begin(root: &Path) -> std::io::Result<Self> {
@@ -210,13 +232,23 @@ impl Startup {
         std::fs::create_dir_all(&state)?;
         let lock = Self::lock(root)?;
         let pid = std::process::id();
-        let info = ouro_sandbox::inspect_process(pid)?
+        let identity =
+            ouro_sandbox::inspect_process(pid).map(|info| info.map(|info| (pid, info.start_token)));
+        Self::begin_identified(root, lock, identity)
+    }
+
+    fn begin_identified(
+        root: &Path,
+        lock: StartupLock,
+        identity: std::io::Result<Option<(u32, u64)>>,
+    ) -> std::io::Result<Self> {
+        let (pid, start_token) = identity?
             .ok_or_else(|| std::io::Error::other("cannot identify the starting process"))?;
         let owner = root.join(Self::OWNER);
-        let mut stamp = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(&mut stamp, &(pid, info.start_token))?;
+        let mut stamp = tempfile::NamedTempFile::new_in(root.join("state"))?;
+        serde_json::to_writer(&mut stamp, &(pid, start_token))?;
         stamp.persist(&owner)?;
-        Ok(Self { lock, owner })
+        Ok(Self { _lock: lock, owner })
     }
 
     pub fn in_progress(root: &Path) -> bool {
@@ -234,20 +266,13 @@ impl Startup {
 
     /// Whether any program holds the lock.
     pub fn held(root: &Path) -> bool {
-        std::fs::File::open(root.join(Self::LOCK)).is_ok_and(|file| {
-            matches!(
-                file.try_lock_shared(),
-                Err(std::fs::TryLockError::WouldBlock)
-            )
-        })
+        std::fs::File::open(root.join(Self::LOCK)).is_ok_and(StartupLock::held)
     }
 }
 
 impl Drop for Startup {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.owner);
-        // Closing isn't enough: a program being started holds a copy until it runs.
-        let _ = self.lock.unlock();
     }
 }
 
@@ -3516,10 +3541,74 @@ mod tests {
     #[test]
     fn a_start_that_is_over_frees_the_lock_a_new_program_still_holds() {
         let dir = tempfile::tempdir().unwrap();
-        let starting = Startup::begin(dir.path()).unwrap();
-        let _copied = starting.lock.try_clone().unwrap();
+        fs::create_dir(dir.path().join("state")).unwrap();
+        let lock = Startup::lock(dir.path()).unwrap();
+        let copy = lock.0.try_clone().unwrap();
+        let starting = Startup::begin_identified(dir.path(), lock, Ok(Some((7, 11)))).unwrap();
+        let owner = dir.path().join(Startup::OWNER);
+        assert_eq!(
+            serde_json::from_slice::<(u32, u64)>(&fs::read(&owner).unwrap()).unwrap(),
+            (7, 11)
+        );
+        assert!(Startup::lock(dir.path()).is_err());
+        assert!(Startup::held(dir.path()));
+        assert!(owner.exists());
         drop(starting);
-        assert!(Startup::begin(dir.path()).is_ok());
+        assert!(!owner.exists());
+        let successor = Startup::lock(dir.path()).unwrap();
+        drop(copy);
+        assert!(Startup::lock(dir.path()).is_err());
+        drop(successor);
+        assert!(Startup::lock(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn startup_setup_errors_release_copied_locks_without_removing_an_owner() {
+        for failure in ["inspection", "missing", "persist"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("state")).unwrap();
+            let owner = dir.path().join(Startup::OWNER);
+            if failure == "persist" {
+                fs::create_dir(&owner).unwrap();
+            } else {
+                fs::write(&owner, "previous owner").unwrap();
+            }
+            let lock = Startup::lock(dir.path()).unwrap();
+            let copy = lock.0.try_clone().unwrap();
+            let identity = match failure {
+                "inspection" => Err(std::io::Error::other("synthetic inspection failure")),
+                "missing" => Ok(None),
+                _ => Ok(Some((7, 11))),
+            };
+            assert!(Startup::begin_identified(dir.path(), lock, identity).is_err());
+            if failure == "persist" {
+                assert!(owner.is_dir());
+            } else {
+                assert_eq!(fs::read_to_string(&owner).unwrap(), "previous owner");
+            }
+            let successor = Startup::lock(dir.path()).unwrap();
+            drop(copy);
+            assert!(Startup::lock(dir.path()).is_err());
+            drop(successor);
+            assert!(Startup::lock(dir.path()).is_ok());
+        }
+    }
+
+    #[test]
+    fn startup_shared_probe_releases_with_a_copied_file_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("state")).unwrap();
+        drop(Startup::lock(dir.path()).unwrap());
+        let probe = fs::File::open(dir.path().join(Startup::LOCK)).unwrap();
+        let copy = probe.try_clone().unwrap();
+        assert!(!StartupLock::held(probe));
+        let successor = Startup::lock(dir.path()).unwrap();
+        drop(copy);
+        assert!(Startup::held(dir.path()));
+        assert!(Startup::lock(dir.path()).is_err());
+        drop(successor);
+        assert!(!Startup::held(dir.path()));
+        assert!(Startup::lock(dir.path()).is_ok());
     }
 
     #[test]
