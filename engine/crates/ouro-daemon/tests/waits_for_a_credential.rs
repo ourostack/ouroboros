@@ -12,7 +12,7 @@ use ouro_daemon::{
     KeychainBackend, MemoryKeychain, TurnRequest, VaultSecretBackend,
 };
 use ouro_mind::LaneName;
-use ouro_sense_host::runner::TurnRunner;
+use ouro_sense_host::runner::{ApprovalDecision, TurnReply, TurnRunner};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -231,6 +231,33 @@ fn turns_wait_for_an_unreadable_credential_and_run_once_it_opens() {
     });
     let status = daemon.status().unwrap();
     assert_eq!(status["credential_waits"], json!([]), "nothing waits now");
+}
+
+#[test]
+fn an_answer_that_waited_for_a_credential_as_the_daemon_stopped_is_left_for_the_next_one() {
+    let w = world();
+    let server = serve(&w);
+    let runner = DaemonTurnRunner::new(
+        Arc::clone(&w.daemon),
+        Arc::clone(&w.model),
+        LaneName::Outward,
+    );
+    let decision = ApprovalDecision {
+        checkpoint_id: "asked".into(),
+        digest: "digest".into(),
+        approved: true,
+        actor_trust: Trust::Family,
+        sender: None,
+        group: None,
+        reply_to: None,
+    };
+    std::thread::scope(|s| {
+        let answer = s.spawn(|| runner.resume("desk", &decision, &CancelToken::new()));
+        // The habit and the reminder wait too.
+        waiting(&w.daemon, 3);
+        server.client().shutdown().unwrap();
+        assert_eq!(answer.join().unwrap(), TurnReply::Deferred);
+    });
 }
 
 /// `ouro-v2 auth` runs in another process, so it stores the credential and then tells the daemon.

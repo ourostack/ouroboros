@@ -1,11 +1,11 @@
-use super::{FAMILY_PHONE, HOLD, SeeingModel, WAIT, World, sent_by};
+use super::{FAMILY_PHONE, GUEST_PHONE, HOLD, SeeingModel, WAIT, World, sent_by};
 use ouro_arc::QueryOptions;
 use ouro_core::message::sendable_messages;
-use ouro_core::policy::ApprovalAnswer;
+use ouro_core::policy::{ApprovalAnswer, ApprovalDisposition};
 use ouro_core::telemetry::{TelemetryEvent, TelemetrySink};
 use ouro_core::{
-    CancelToken, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, StopReason, Trust, Usage,
+    CancelToken, Clock, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, StopReason, Trust, Usage,
 };
 use ouro_daemon::hands::outbound_record::SessionRecord;
 use ouro_daemon::recent_exchange::recent_exchange;
@@ -15,6 +15,7 @@ use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts};
 use ouro_sense_host::runner::TurnRunner;
+use ouro_sense_sdk::AttachmentRef;
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -99,6 +100,16 @@ fn overflow_after_a_retry_masks_the_first_attempt_too() {
 }
 
 #[test]
+fn a_turn_too_long_for_the_model_leaves_out_its_own_steps_and_stays_masked() {
+    check_refused_approval(Refusal::OwnSteps);
+}
+
+#[test]
+fn a_turn_too_long_behind_older_chat_leaves_out_both() {
+    check_refused_approval(Refusal::OwnStepsToo);
+}
+
+#[test]
 fn a_send_between_approval_retirement_and_host_settlement_cannot_erase_another() {
     check_refused_approval(Refusal::HostWindow);
 }
@@ -113,17 +124,27 @@ enum Refusal {
     Direct,
     Overflow,
     Retry,
+    OwnSteps,
+    /// Its own steps are still too long once the older chat is left out.
+    OwnStepsToo,
     HostWindow,
     LiveWindow,
 }
 
 fn check_refused_approval(case: Refusal) {
     let (world, clock) = World::at_send_time();
-    let overflow = matches!(case, Refusal::Overflow | Refusal::Retry);
+    let own_steps = matches!(case, Refusal::OwnSteps | Refusal::OwnStepsToo);
+    let overflow = own_steps || matches!(case, Refusal::Overflow | Refusal::Retry);
+    let overflows = 1 + usize::from(case == Refusal::OwnStepsToo);
     if overflow {
         // In the retry case the overflow cut lands just after the first opening.
         let earlier = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
-        for _ in 0..if case == Refusal::Retry { 5 } else { 1 } {
+        let turns = match case {
+            Refusal::Retry => 5,
+            Refusal::OwnSteps => 0,
+            _ => 1,
+        };
+        for _ in 0..turns {
             turn(&world, "Earlier", Trust::Family, &earlier);
         }
     }
@@ -179,14 +200,16 @@ fn check_refused_approval(case: Refusal) {
     let refusing = ScriptedModel::new(Box::new(move |request, step| {
         if overflow {
             match step {
-                0 => return Err(ModelError::ContextOverflow("too long".into())),
-                1 => {
+                n if n < overflows => {
+                    return Err(ModelError::ContextOverflow("too long".into()));
+                }
+                n if n == overflows => {
                     return Ok(vec![
                         ModelEvent::TextDelta("PRIVATE checkpoint".into()),
                         ModelEvent::Stop(StopReason::MaxTokens),
                     ]);
                 }
-                2 => assert!(
+                n if n == overflows + 1 => assert!(
                     request
                         .messages
                         .last()
@@ -295,7 +318,10 @@ fn check_refused_approval(case: Refusal) {
             .unwrap()
     };
     assert_eq!(report.status, "refused");
-    assert_eq!(refusing.call_count(), if overflow { 3 } else { 1 });
+    assert_eq!(
+        refusing.call_count(),
+        if overflow { overflows + 2 } else { 1 }
+    );
     assert!(store.turn_refused(&original.inbound_key).unwrap());
     let calls = refusing.requests();
     assert!(
@@ -313,7 +339,20 @@ fn check_refused_approval(case: Refusal) {
             calls[0].messages.len(),
             calls[1].messages.len()
         );
-        assert!(calls[1].messages.len() < calls[0].messages.len());
+        for pair in calls[..=overflows].windows(2) {
+            assert!(pair[1].messages.len() < pair[0].messages.len());
+        }
+        // Whatever was cut, the model still has the question and the call it goes on from.
+        let retried = &calls[overflows].messages;
+        let partial = |m: &ouro_core::Message| m.text().contains("PRIVATE partial reply");
+        assert_eq!(retried.iter().any(partial), !own_steps);
+        let told = |m: &ouro_core::Message| m.text().contains("This turn's oldest steps");
+        assert_eq!(retried.iter().any(told), own_steps);
+        assert!(retried.iter().any(|m| m.text().contains("PRIVATE booking")));
+        assert!(retried.iter().any(|m| {
+            let mut blocks = m.content.iter();
+            blocks.any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if id == "reserve"))
+        }));
         let snapshot = store
             .session_history_blob_with_generation(CHAT)
             .unwrap()
@@ -324,6 +363,12 @@ fn check_refused_approval(case: Refusal) {
             .iter()
             .filter(|m| m.id.as_ref() == Some(&key))
             .count();
+        // A request can leave the turn's own steps out, but they stay on record.
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.text().contains("PRIVATE partial reply"))
+        );
         let checkpoint = messages
             .iter()
             .any(|m| m.text().contains("PRIVATE checkpoint"));
@@ -431,7 +476,10 @@ impl TelemetrySink for BeforeCleanStart {
 /// `drain` has somebody else put the chat's waiting sends into its history: the turn can still be
 /// refused, so this one keeps waiting.
 fn standing_still(drain: fn(&Arc<Daemon>)) -> World {
-    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    standing_still_until(Arc::new(ManualClock::new(1_700_000_000_000)), drain)
+}
+
+fn standing_still_until(clock: Arc<ManualClock>, drain: fn(&Arc<Daemon>)) -> World {
     let dir = tempfile::tempdir().unwrap();
     World::hosted(dir, clock, |daemon, model| {
         let mut config = host_config_from_daemon(&daemon, vec![]);
@@ -651,6 +699,137 @@ fn check_refused_send(world: &World) {
 }
 
 #[test]
+fn a_refused_replay_of_an_owed_message_keeps_the_send_its_first_turn_took() {
+    // Every attempt and its clean start break, so the person is still owed an answer.
+    let world = after_live_send(ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ModelEvent::TextDelta("PRIVATE repeating".into()),
+            ModelEvent::Stop(StopReason::MaxTokens),
+        ])
+    })));
+    let store = world.daemon.arc_store().unwrap();
+    let owed = store.owed_inbound(0).unwrap().remove(0).messages.remove(0);
+    let now = world.daemon.clock().now_ms();
+    let exchange = recent_exchange(&world.daemon, CHAT, Trust::Family, now);
+    assert_eq!(exchange.matches(LINE).count(), 1, "{exchange}");
+    a_note(&world.daemon);
+    // Its turn is over, so nothing is left to put the send back but the history.
+    assert_eq!(waiting(&world), 0);
+
+    // The next build answers for it under a key of its own, and that is refused.
+    let replay = format!("{}next:{}", ouro_arc::OWED_REPLAY_PREFIX, owed.inbound_key);
+    let event = ouro_arc::InboundEvent {
+        transport: "imessage",
+        idempotency_key: &replay,
+        payload: &owed.payload,
+    };
+    store.record_inbound(&event, now).unwrap();
+    store.begin_turn(&replay, 3, now).unwrap();
+    let notes = CancelToken::new().steer_notes();
+    let refused = store.refuse_turn(&replay, "safety", None, &[], &notes, now);
+    refused.unwrap();
+    DaemonTurnRunner::new(world.daemon.clone(), world.model.clone(), LaneName::Outward)
+        .refusal_settled(CHAT);
+    assert_eq!(waiting(&world), 0);
+    check_refused_send(&world);
+}
+
+#[test]
+fn a_refused_turn_stays_hidden_after_another_turn_trimmed_its_opening() {
+    check_cut_turn(1, 175_000, false);
+}
+
+#[test]
+fn a_send_stays_in_its_place_when_another_turn_trims_the_line_that_told_of_it() {
+    // Three takes the line and leaves the turn's last step. Five takes the whole turn.
+    check_cut_turn(3, 250_000, false);
+    check_cut_turn(5, 400_000, false);
+}
+
+#[test]
+fn a_turn_whose_request_overflowed_still_knows_the_send_it_cut() {
+    check_cut_turn(5, 0, true);
+}
+
+/// A turn that took in a send loses its first `cut` messages to a later one, of a chat that has
+/// grown to `tokens` or whose request is refused as too long, while nobody knows how it will end. Then it is refused.
+fn check_cut_turn(cut: usize, tokens: u64, overflow: bool) {
+    let (world, clock) = World::at_send_time();
+    // It reads the send, writes on, and waits for its provider to come back.
+    let world = after_live_send_in(
+        world,
+        ScriptedModel::new(Box::new(|_, step| match step {
+            0 => Ok(vec![
+                ModelEvent::TextDelta("PRIVATE so far".into()),
+                ModelEvent::Block(ContentBlock::tool_use("look", "sense_status", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]),
+            _ => Err(ModelError::Unavailable("down".into())),
+        })),
+    );
+    clock.advance(60_000);
+    let store = world.daemon.arc_store().unwrap();
+    let options = QueryOptions {
+        max_rows: 1,
+        max_bytes: 1_000,
+    };
+    let sql = "SELECT inbound_key AS k FROM turn_attempts WHERE status = 'pending'";
+    let found = store.query_readonly(sql, options).unwrap();
+    let key = found.rows[0]["k"].as_str().unwrap();
+
+    let long = ScriptedModel::new(Box::new(move |_, _| Ok(reply(tokens))));
+    turn(&world, "Anything new?", Trust::Family, &long);
+    let quiet = ScriptedModel::new(Box::new(move |_, step| {
+        if overflow && step == 0 {
+            return Err(ModelError::ContextOverflow("too long".into()));
+        }
+        Ok(vec![
+            ModelEvent::TextDelta(ouro_core::SILENT_REPLY.into()),
+            // The chat is short again, so the turn after this one cuts nothing more.
+            ModelEvent::Usage(Usage {
+                input_tokens: 1_000,
+                ..Usage::default()
+            }),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    let trimmed = turn(&world, "And now?", Trust::Family, &quiet);
+    // The saved chat keeps the undecided turn whole, so the send still waits for it.
+    let waits = 1;
+    assert_eq!(trimmed.trimmed_messages, cut);
+    let request = quiet.requests().pop().unwrap();
+    let shown: Vec<_> = (request.messages.iter()).map(|m| m.text()).collect();
+    assert_eq!(shown.join("\n").matches(LINE).count(), 1, "{shown:?}");
+    assert_eq!(waiting(&world), waits);
+    let copies = || {
+        let history = world.history(CHAT);
+        let next = history
+            .iter()
+            .position(|(_, text)| text.contains("Anything new?"));
+        let holds = |part: &[(String, String)]| part.iter().any(|(_, text)| text.contains(LINE));
+        let (before, after) = history.split_at(next.unwrap());
+        (holds(before), holds(after))
+    };
+    assert_eq!(copies(), (true, false));
+
+    let (notes, now) = (
+        CancelToken::new().steer_notes(),
+        world.daemon.clock().now_ms(),
+    );
+    let refused = store.refuse_turn(key, "safety", None, &[], &notes, now);
+    refused.unwrap();
+    DaemonTurnRunner::new(world.daemon.clone(), world.model.clone(), LaneName::Outward)
+        .refusal_settled(CHAT);
+    assert_eq!(waiting(&world), 0);
+    assert_eq!(copies(), (true, false));
+    // A list of chats counts what the chat itself shows.
+    let chats = world.daemon.conversation_summaries(100).unwrap().sessions;
+    let chat = chats.iter().find(|chat| chat.id == CHAT).unwrap();
+    assert_eq!(chat.message_count, world.history(CHAT).len());
+    check_refused_send(&world);
+}
+
+#[test]
 fn interrupted_approval_recovery_keeps_the_delivered_send() {
     let (world, clock) = World::at_send_time();
     let host = world.daemon.sense_host().unwrap();
@@ -695,6 +874,61 @@ fn interrupted_approval_recovery_keeps_the_delivered_send() {
     assert!(store.list_session_approvals(CHAT).unwrap().is_empty());
     check_refused_send(&world);
     assert_eq!(waiting(&world), 0);
+}
+
+#[test]
+fn an_approval_that_stands_still_and_is_refused_lets_its_chat_record_sends_again() {
+    check_approval_that_stands_still(true);
+}
+
+#[test]
+fn an_approval_that_stands_still_and_is_answered_lets_its_chat_record_sends_again() {
+    check_approval_that_stands_still(false);
+}
+
+fn check_approval_that_stands_still(refused: bool) {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let world = standing_still_until(clock.clone(), a_note);
+    let host = world.daemon.sense_host().unwrap();
+    let script = ScriptedModel::new(Box::new(move |_, step| match step {
+        0 => Ok(vec![
+            ModelEvent::Block(ContentBlock::tool_use("reserve", "book", json!({}))),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]),
+        _ if refused => Err(ModelError::Refused("safety".into())),
+        _ => Ok(reply(0)),
+    }));
+    *world.model.after_hold.lock().unwrap() = Some(script);
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "PRIVATE reserve a seat"));
+    assert!(host.wait_idle(WAIT));
+    let store = world.daemon.arc_store().unwrap();
+    let card = store.list_session_approvals(CHAT).unwrap().remove(0).id;
+    assert!(!send(&world.daemon));
+    clock.advance(60_000);
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "1"));
+    assert!(host.wait_idle(WAIT));
+    let said = world.outbox.sent().last().unwrap().1.clone();
+    let asked = world.model.requests.lock().unwrap().clone();
+    assert_eq!(asked.last().unwrap().messages.len(), 1, "a clean start");
+    assert!(store.list_session_approvals(CHAT).unwrap().is_empty());
+    let came_of_it = store.approval_disposition(&card).unwrap();
+    assert_eq!(came_of_it, Some(ApprovalDisposition::Executed));
+    if refused {
+        assert_eq!(said, ouro_sense_host::runner::REFUSAL_REPLY);
+        check_refused_send(&world);
+    } else {
+        assert_eq!(said, "Noted.");
+    }
+    let sends = world.daemon.outbound_recorder("send_message");
+    let later = "The ferry is running.";
+    let sent = sends.send(&host, "imessage", "bridge", later, "ferry-1", Some("cli:w"));
+    assert_eq!(sent.unwrap().record, SessionRecord::Recorded);
+    assert_eq!(waiting(&world), 0);
+    let now = clock.now_ms();
+    let exchange = recent_exchange(&world.daemon, CHAT, Trust::Friend, now);
+    for line in [LINE, later] {
+        assert_eq!(exchange.matches(line).count(), 1, "{line}: {exchange}");
+    }
 }
 
 #[test]
@@ -870,4 +1104,429 @@ fn check_trim(overflow: bool) {
         turn(&world, "When?", Trust::Friend, &next);
         check_send(&world, &next.requests()[step]);
     }
+}
+
+#[test]
+fn a_turn_waiting_for_its_provider_goes_on_after_another_turn_trimmed_the_chat() {
+    // All of it, then its opening and the message it sent, then its opening.
+    for (cut, tokens) in [(5, 400_000), (3, 250_000), (1, 175_000)] {
+        check_trimmed_retry(FAMILY_PHONE, cut, tokens, false);
+        check_trimmed_retry(GUEST_PHONE, cut, tokens, false);
+    }
+    check_trimmed_retry(FAMILY_PHONE, 5, 0, true);
+}
+
+#[test]
+fn a_turn_an_approval_paused_goes_on_after_other_turns_trimmed_the_chat() {
+    const ASK: &str = "Tell the harbour, then get us a table";
+    const NEWS: &str = "The gate is shut.";
+    let (world, clock) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    let step = |id: &str| {
+        let block = if id == "tell" {
+            let to = json!({"sense": "imessage", "conversation_id": "harbour", "text": NEWS});
+            ContentBlock::tool_use(id, "send_message", to)
+        } else {
+            ContentBlock::tool_use(id, "book", json!({}))
+        };
+        Ok(vec![
+            ModelEvent::Block(block),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    };
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(move |_, n| match n {
+            0 => step("tell"),
+            1 => step("book"),
+            _ => Err(ModelError::Unavailable("down".into())),
+        })));
+    let trim = || {
+        let long = ScriptedModel::new(Box::new(|_, _| Ok(reply(400_000))));
+        turn(&world, "Anything new?", Trust::Family, &long);
+        let later = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+        let trimmed = turn(&world, "And now?", Trust::Family, &later);
+        assert!(trimmed.trimmed_messages > 0);
+        let request = later.requests().pop().unwrap();
+        assert!(!request.messages.iter().any(|m| m.text().contains(ASK)));
+    };
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", ASK));
+    assert!(host.wait_idle(WAIT));
+    // The approval, whose own first try then loses the provider.
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "1"));
+    assert!(host.wait_idle(WAIT));
+    trim();
+    // The chat is over its limit when the answer is tried again, too.
+    let long = ScriptedModel::new(Box::new(|_, _| Ok(reply(400_000))));
+    turn(&world, "And later?", Trust::Family, &long);
+
+    let calls = |request: &ModelRequest, id: &str| {
+        let calls = request.messages.iter().flat_map(|m| m.tool_uses());
+        calls.filter(|call| call.0 == id).count()
+    };
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(move |request, _| {
+            if calls(request, "tell") == 0 {
+                return step("tell");
+            }
+            Ok(vec![
+                ModelEvent::TextDelta("All done.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        })));
+    let before = world.model.requests.lock().unwrap().len();
+    clock.advance(3_600_000);
+    host.poll_outage_replays();
+    assert!(host.wait_idle(WAIT));
+    let sent = world.outbox.sent();
+    assert_eq!(sent.last().unwrap().1, "All done.");
+    assert_eq!(sent.iter().filter(|(_, text)| text == NEWS).count(), 1);
+    let requests = world.model.requests.lock().unwrap();
+    assert_eq!(requests.len(), before + 1);
+    let retried = &requests[before];
+    assert!(retried.messages[0].text().contains(ASK));
+    assert_eq!((calls(retried, "tell"), calls(retried, "book")), (1, 1));
+    let booked = |block: &ContentBlock| {
+        matches!(block, ContentBlock::ToolResult { tool_use_id, content, .. }
+            if tool_use_id == "book" && content == "booked")
+    };
+    let mut blocks = retried.messages.iter().flat_map(|m| &m.content);
+    assert!(blocks.any(booked));
+}
+
+fn look_step(tokens: u64) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::Block(ContentBlock::tool_use("look", "sense_status", json!({}))),
+        ModelEvent::Usage(Usage {
+            input_tokens: tokens,
+            ..Usage::default()
+        }),
+        ModelEvent::Stop(StopReason::ToolUse),
+    ]
+}
+
+/// Only what a turn's own request held makes it large, or a cut it saved before it failed.
+#[test]
+fn a_cut_is_made_once_whatever_becomes_of_the_turns_around_it() {
+    let (world, clock) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(|_, step| match step {
+            0 => Ok(look_step(0)),
+            _ => Err(ModelError::Unavailable("down".into())),
+        })));
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "Is the gate shut?"));
+    assert!(host.wait_idle(WAIT));
+    // About 200,000 tokens.
+    let long = format!("Read this: {}", "harbour ".repeat(100_000));
+    let model = ScriptedModel::new(Box::new(|_, _| Ok(reply(400_000))));
+    turn(&world, &long, Trust::Family, &model);
+
+    // This one trims the chat, takes a step and fails.
+    let mut request = TurnRequest::new(CHAT, "What was that?");
+    request.inbound_key = Some(world.next_key("turn"));
+    request.trust = Trust::Family;
+    let failing = ScriptedModel::new(Box::new(|_, step| match step {
+        0 => Ok(look_step(1_000)),
+        _ => Err(ModelError::Unavailable("down".into())),
+    }));
+    world.daemon.run_turn(&request, &failing).unwrap_err();
+    let untrimmed = |text: &str| {
+        let model = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+        assert_eq!(
+            turn(&world, text, Trust::Family, &model).trimmed_messages,
+            0,
+            "{text}"
+        );
+        let request = model.requests().pop().unwrap();
+        let texts: Vec<_> = request.messages.iter().map(|m| m.text()).collect();
+        assert!(!texts.iter().any(|t| t.contains("Read this: harbour")));
+        texts
+    };
+    untrimmed("And now?");
+
+    // The waiting turn has all of the chat back for its own request, which is a large one.
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(|_, _| Ok(reply(250_000)))));
+    let before = world.model.requests.lock().unwrap().len();
+    clock.advance(3_600_000);
+    host.poll_outage_replays();
+    assert!(host.wait_idle(WAIT));
+    let retried = world.model.requests.lock().unwrap()[before..].to_vec();
+    assert_eq!(retried.len(), 1);
+    let holds = |m: &ouro_core::Message| m.text().contains("Read this: harbour");
+    assert!(retried[0].messages.iter().any(holds));
+    let texts = untrimmed("Thanks");
+    assert!(!texts.last().unwrap().contains("Older messages left"));
+    assert!(texts.iter().any(|t| t.contains("And now?")));
+}
+
+/// What a refused turn read is hidden from later turns, so it doesn't count.
+#[test]
+fn a_refused_turn_leaves_the_chat_as_small_as_it_was() {
+    let (world, _) = World::at_send_time();
+    // The refused turn cuts the chat the second time, and its own message is long the third.
+    for (tokens, long) in [(1_000, 0), (400_000, 0), (1_000, 100_000)] {
+        let ask = format!("Read this: {}", "harbour ".repeat(long));
+        let model = ScriptedModel::new(Box::new(move |_, _| Ok(reply(tokens))));
+        turn(&world, "Anything new?", Trust::Family, &model);
+        let mut request = TurnRequest::new(CHAT, &ask);
+        request.inbound_key = Some(world.next_key("turn"));
+        request.trust = Trust::Family;
+        let refusing = ScriptedModel::new(Box::new(|_, step| match step {
+            0 => Ok(look_step(300_000)),
+            _ => Err(ModelError::Refused("safety".into())),
+        }));
+        let refused = world.daemon.run_turn(&request, &refusing).unwrap();
+        assert_eq!(refused.status, "refused");
+        let model = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+        let next = turn(&world, "And now?", Trust::Family, &model);
+        assert_eq!(next.trimmed_messages, 0, "{tokens} {long}");
+    }
+}
+
+#[test]
+fn a_turn_refused_after_its_approval_leaves_the_chat_as_small_as_it_was() {
+    let (world, _) = World::at_send_time();
+    let model = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+    turn(&world, "Anything new?", Trust::Family, &model);
+    let mut request = TurnRequest::new(CHAT, "Get us a table");
+    request.inbound_key = Some(world.next_key("table"));
+    request.trust = Trust::Family;
+    let asking = ScriptedModel::new(Box::new(|_, _| {
+        let mut step = reply(300_000);
+        step[0] = ModelEvent::Block(ContentBlock::tool_use("book", "book", json!({})));
+        step[2] = ModelEvent::Stop(StopReason::ToolUse);
+        Ok(step)
+    }));
+    let card = world.daemon.run_turn(&request, &asking).unwrap();
+    let card = card.approval.unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let refusing = ScriptedModel::new(Box::new(|_, _| Err(ModelError::Refused("safety".into()))));
+    let refused = world
+        .daemon
+        .decide_approval(&answer, None, LaneName::Outward, &refusing)
+        .unwrap();
+    assert_eq!(refused.status, "refused");
+    let next = turn(&world, "And now?", Trust::Family, &model);
+    assert_eq!(next.trimmed_messages, 0);
+}
+
+#[test]
+fn a_turn_too_long_for_the_model_keeps_its_question_and_steps_in_the_chat() {
+    let (world, _) = World::at_send_time();
+    let mut request = TurnRequest::new(CHAT, "Which gate is it?");
+    request.inbound_key = Some(world.next_key("gate"));
+    request.trust = Trust::Family;
+    let interrupted = ScriptedModel::new(Box::new(|_, step| match step {
+        0 => Ok(vec![
+            ModelEvent::TextDelta("The first half".into()),
+            ModelEvent::Stop(StopReason::MaxTokens),
+        ]),
+        1 => Ok(look_step(1_000)),
+        _ => Err(ModelError::InvalidRequest("interrupted".into())),
+    }));
+    world.daemon.run_turn(&request, &interrupted).unwrap_err();
+    let long = ScriptedModel::new(Box::new(|_, step| match step {
+        0 => Err(ModelError::ContextOverflow("too long".into())),
+        _ => Ok(reply(1_000)),
+    }));
+    world.daemon.run_turn(&request, &long).unwrap();
+    let half = |m: &ouro_core::Message| m.text().contains("The first half");
+    assert!(!long.requests()[1].messages.iter().any(half));
+
+    let next = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+    turn(&world, "Thanks", Trust::Family, &next);
+    assert!(next.requests()[0].messages.iter().any(half));
+    let history = world.history(CHAT);
+    for text in ["Which gate is it?", "The first half"] {
+        assert!(
+            history.iter().any(|(_, said)| said.contains(text)),
+            "{text}"
+        );
+    }
+}
+
+/// A turn takes two steps and loses its provider. Then the chat has grown to `tokens`, or a
+/// request there is refused as too long, so a later turn is sent it without its first `cut`
+/// messages. The first turn's retry still knows its message and what it did.
+fn check_trimmed_retry(phone: &str, cut: usize, tokens: u64, overflow: bool) {
+    const ASK: &str = "Tell the harbour that the gate is shut";
+    const NEWS: &str = "The gate is shut.";
+    let (world, clock) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    // A guest's turn can't write to other chats, so it only looks.
+    let tell = move || {
+        if phone == FAMILY_PHONE {
+            let to = json!({"sense": "imessage", "conversation_id": "harbour", "text": NEWS});
+            ContentBlock::tool_use("tell", "send_message", to)
+        } else {
+            ContentBlock::tool_use("tell", "sense_status", json!({}))
+        }
+    };
+    let first = tell();
+    let step = |block: ContentBlock| {
+        Ok(vec![
+            ModelEvent::Block(block),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    };
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(move |_, n| match n {
+            0 => step(first.clone()),
+            1 => step(ContentBlock::tool_use("look", "sense_status", json!({}))),
+            _ => Err(ModelError::Unavailable("down".into())),
+        })));
+    let staging = world.dir.path().join("companion.ouro/state/senses/staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let path = staging.join("gate.png");
+    let png = b"\x89PNG\r\n\x1a\npixels";
+    std::fs::write(&path, png).unwrap();
+    let picture = AttachmentRef {
+        handle: "attachment:imessage:gate".into(),
+        mime: "image/png".into(),
+        bytes: png.len() as u64,
+        name: Some("gate.png".into()),
+        path: Some(path.to_string_lossy().into()),
+    };
+    assert!(world.deliver_with(phone, "bridge", ASK, vec![picture]));
+    assert!(host.wait_idle(WAIT));
+    let told = || {
+        let sent = world.outbox.sent();
+        sent.iter().filter(|(_, text)| text == NEWS).count()
+    };
+    let sends = usize::from(phone == FAMILY_PHONE);
+    assert_eq!(told(), sends);
+
+    let long = ScriptedModel::new(Box::new(move |_, _| Ok(reply(tokens))));
+    turn(&world, "Anything new?", Trust::Family, &long);
+    let later = ScriptedModel::new(Box::new(move |request, _| {
+        // The picture goes first, and the request is still too long without it.
+        if overflow && request.messages.iter().any(|m| m.text().contains(ASK)) {
+            return Err(ModelError::ContextOverflow("too long".into()));
+        }
+        Ok(reply(1_000))
+    }));
+    let trimmed = turn(&world, "And now?", Trust::Family, &later);
+    assert_eq!(trimmed.trimmed_messages, cut);
+    let request = later.requests().pop().unwrap();
+    let shown = |request: &ModelRequest, id: &str| {
+        let calls = request.messages.iter().flat_map(|m| m.tool_uses());
+        calls.filter(|call| call.0 == id).count()
+    };
+    assert!(!request.messages.iter().any(|m| m.text().contains(ASK)));
+    assert_eq!(shown(&request, "tell"), usize::from(cut < 3));
+    assert_eq!(shown(&request, "look"), usize::from(cut < 5));
+
+    // The cut stays where it is while the turn waits.
+    let still = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+    let next = turn(&world, "And now?", Trust::Family, &still);
+    assert_eq!(next.trimmed_messages, 0);
+    let next = still.requests().pop().unwrap();
+    assert_eq!(next.messages[0].text(), request.messages[0].text());
+    assert!(
+        !next
+            .messages
+            .last()
+            .unwrap()
+            .text()
+            .contains("Older messages left")
+    );
+
+    // The provider is back. A turn that doesn't see what it did does it again.
+    let again = tell();
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(move |request, _| {
+            let calls = request.messages.iter().flat_map(|m| m.tool_uses());
+            if calls.filter(|call| call.0 == "tell").count() == 0 {
+                return step(again.clone());
+            }
+            Ok(vec![
+                ModelEvent::TextDelta("All done.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        })));
+    let before = world.model.requests.lock().unwrap().len();
+    clock.advance(3_600_000);
+    host.poll_outage_replays();
+    assert!(host.wait_idle(WAIT));
+    assert_eq!(world.outbox.sent().last().unwrap().1, "All done.");
+    assert_eq!(told(), sends);
+    let requests = world.model.requests.lock().unwrap();
+    assert_eq!(requests.len(), before + 1);
+    let retried = &requests[before];
+    assert!(retried.messages[0].text().contains(ASK));
+    let pictures = retried.messages[0].content.iter().filter(|block| {
+        matches!(block, ContentBlock::Media { handle, .. } if handle.starts_with("data:image/png;base64,"))
+    });
+    assert_eq!(pictures.count(), 1);
+    assert_eq!((shown(retried, "tell"), shown(retried, "look")), (1, 1));
+    drop(requests);
+
+    // It is over, so the next turn takes what was left out from the saved chat. The question is
+    // left where the retry repeated it.
+    let last = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+    let next = turn(&world, "Thanks", Trust::Family, &last);
+    assert_eq!(next.trimmed_messages, 0);
+    let history = world.history(CHAT);
+    let mut asked = history.iter().filter(|(_, text)| text.contains(ASK));
+    assert!(asked.all(|(_, text)| text.contains("The message you were answering:")));
+}
+
+/// The store can't save the refusal when it comes, and they write again before it can.
+#[test]
+fn a_refusal_after_an_approval_is_told_once_it_can_be_saved_and_never_read_before() {
+    const ASK: &str = "Get us a table by the harbour";
+    let (world, clock) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(|_, step| match step {
+            0 => Ok(vec![
+                ModelEvent::Block(ContentBlock::tool_use("book", "book", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]),
+            _ => Err(ModelError::Refused("safety".into())),
+        })));
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", ASK));
+    assert!(host.wait_idle(WAIT));
+    let path = world.daemon.arc_store().unwrap().path().to_owned();
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER unsaved BEFORE INSERT ON control_flags \
+         WHEN NEW.name LIKE 'refusal-member:%' \
+         BEGIN SELECT RAISE(ABORT, 'busy'); END",
+    )
+    .unwrap();
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "1"));
+    assert!(host.wait_idle(WAIT));
+    let told = || {
+        let sent = world.outbox.sent();
+        let notices = sent
+            .iter()
+            .filter(|(_, text)| text == ouro_sense_host::runner::REFUSAL_REPLY);
+        notices.count()
+    };
+    assert_eq!(told(), 0);
+    let asked = world.model.requests.lock().unwrap().len();
+
+    let later = ScriptedModel::new(Box::new(|_, _| Ok(reply(1_000))));
+    turn(&world, "Are you there?", Trust::Family, &later);
+    let request = later.requests().pop().unwrap();
+    let shown = sendable_messages(&request.messages);
+    assert!(!shown.iter().any(|m| m.text().contains(ASK)), "{shown:?}");
+    assert!(!shown.iter().any(|m| !m.tool_uses().is_empty()));
+
+    db.execute_batch("DROP TRIGGER unsaved").unwrap();
+    for _ in 0..2 {
+        clock.advance(3_600_000);
+        host.poll_outage_replays();
+        assert!(host.wait_idle(WAIT));
+        assert_eq!(told(), 1);
+    }
+    // The step isn't taken again, nor the model asked.
+    assert_eq!(world.model.requests.lock().unwrap().len(), asked);
 }
