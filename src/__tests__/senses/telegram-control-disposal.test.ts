@@ -89,7 +89,7 @@ describe("D-007 real one-shot disposal caller", () => {
       if (outcome === "failed") await expect(delivery).rejects.toThrow("isolated transport failure")
       else await expect(delivery).resolves.toEqual({
         status: "sent",
-        ...(kind === "external event" ? { effectKey: 'external-event:["fixture","owned",1]' } : {}),
+        ...(kind === "external event" ? { effectKey: 'external-event:["fixture","owned",1]' } : { reached: "owner" }),
         detail: "Sent to the owner; the owner may not have seen it yet.",
       })
       expect(mocks.request).toHaveBeenCalledTimes(1)
