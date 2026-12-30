@@ -7,19 +7,24 @@ on:
       - .github/scripts/verify-release-5336.cjs
       - .github/scripts/verify-credentials-5336.cjs
       - .github/scripts/verify-guide-5336.cjs
+      - .github/scripts/verify-habits-5336.cjs
 permissions:
   contents: read
 jobs:
   compare:
     runs-on: ${{ matrix.runner || 'ubuntu-latest' }}
+    # Verification lane, 2026-12-30: two original seven-minute observations plus setup; not a runtime limit.
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {suite: credentials, version: 0.1.0-alpha.3466}
-          - {suite: credentials, version: 0.1.0-alpha.3530}
-          - {suite: guide, version: 0.1.0-alpha.3474}
-          - {suite: guide, version: 0.1.0-alpha.3530}
+          - {suite: minimax, version: 0.1.0-alpha.3466}
+          - {suite: minimax, version: 0.1.0-alpha.3530}
+          - {suite: habits, version: 0.1.0-alpha.3486}
+          - {suite: habits, version: 0.1.0-alpha.3530}
+          - {suite: daemon, version: 0.1.0-alpha.3501}
+          - {suite: daemon, version: 0.1.0-alpha.3530}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6

@@ -85,20 +85,47 @@ async function daemon() {
   source = source.replace('await look("after the cold start", 75)', 'await look("after the cold start", 18)');
   source = source.replace('await look("after the restart", 45)', 'await look("after the restart", 18)');
   source = source.replace('await look("after it came back", 30)', 'await look("after it came back", 5)');
+  source = source.replace("const all = {", `const all = {
+  "verify: checks, restart and recovery": { main: "limit", fallback: true, restart: true, comesBack: true },
+  "verify: midrun main then backup fail": { main: "ok", fallback: true, midRun: "credit", backupThenOut: true, comesBack: true },
+  "verify: midrun failure without backup": { main: "ok", midRun: "credit" },`);
+  source = source.replace('  await say("are you there?")', `  await say("are you there?")
+  if (opts.midRun) {
+    state.anthropic = opts.midRun;
+    await say("after the main stops answering");
+    const r = await cli(["status", "--agent", AGENT]);
+    console.log("STATUS_AFTER_MIDRUN", r.out, r.err);
+  }
+  if (opts.backupThenOut) {
+    state.copilot = "quota";
+    await say("after both providers stop answering");
+    const r = await cli(["status", "--agent", AGENT]);
+    console.log("STATUS_AFTER_BOTH_FAIL", r.out, r.err);
+  }`);
+  source = source.replace('    await say("and now?")', `    state.copilot = "ok";
+    const refreshed = await cli(["provider", "refresh", "--agent", AGENT]);
+    console.log("RECOVERY_REFRESH", refreshed.code, refreshed.out, refreshed.err);
+    for (const lane of ["outward", "inner"]) {
+      const checked = await cli(["check", "--agent", AGENT, "--lane", lane]);
+      console.log("RECOVERY_CHECK", lane, checked.code, checked.out, checked.err);
+    }
+    await say("and now?");
+    const recovered = await cli(["status", "--agent", AGENT]);
+    console.log("STATUS_AFTER_RECOVERY", recovered.out, recovered.err);`);
   source = source.replace('const s = await cli(["status"], null, 60_000)', 'const s = await cli(["status", "--agent", AGENT], null, 60_000)');
   source = source.replace('  await say("are you there?")', `  await say("are you there?")
   if (await connects(socket)) {
     for (const lane of ["outward", "inner"]) {
       const checked = await cli(["check", "--agent", AGENT, "--lane", lane], null, 60000)
       const status = await cli(["status", "--agent", AGENT], null, 60000)
-      const json = await cli(["status", "--agent", AGENT, "--json"], null, 60000)
+      const json = await cli(["status", "--json"], null, 60000)
       console.log("CHECK", lane, checked.code, checked.out, checked.err)
       console.log("STATUS_AFTER_CHECK", lane, status.out, status.err)
       console.log("JSON_AFTER_CHECK", lane, json.out, json.err)
     }
   }`);
   fs.writeFileSync(file, source);
-  const result = await run(process.execPath, [file, pkg, version], isolation());
+  const result = await run(process.execPath, [file, pkg, version, "verify:"], isolation());
   console.log(scrub(result.stdout));
   if (result.stderr) console.log(scrub(result.stderr));
   if (result.code !== 0 || result.stdout.includes("SCENARIO FAILED TO RUN")) process.exitCode = 1;
@@ -253,5 +280,26 @@ docker rm -f vw >/dev/null
   if (result.code !== 0) process.exitCode = 1;
 }
 
-({ minimax, daemon, mcp, vault, credentials, invalid, guide }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
+async function habits() {
+  const sha = "ce9d89a4a091709fab918d4944bebec2ddbaacc0";
+  const setup = await fixture(sha, "probe/setup.sh");
+  let source = fs.readFileSync(setup, "utf8");
+  source = source.replace('V=$(npm view @ouro.bot/cli@latest version)', `V=${version}`);
+  source = source.replace('SPEC=@ouro.bot/cli@$V', `SPEC=${path.join(process.env.RUNNER_TEMP, "release", `ouro.bot-cli-${version}.tgz`)}`);
+  fs.writeFileSync(setup, source);
+  const model = await fixture("8e40d1a14f7bce2a295285cd502eb32cfe0a12f9", "model.cjs");
+  fs.writeFileSync(model, fs.readFileSync(model, "utf8").replaceAll("/tmp/out", work));
+  fs.writeFileSync(path.join(work, "habits.sh"), `
+set -e
+. ./setup.sh published
+node "${path.join(__dirname, "verify-habits-5336.cjs")}" "$P" "${work}"
+docker rm -f vw >/dev/null
+`);
+  const result = await run("bash", ["habits.sh"], isolation());
+  console.log(scrub(result.stdout));
+  if (result.stderr) console.log(scrub(result.stderr));
+  if (result.code !== 0) process.exitCode = 1;
+}
+
+({ minimax, daemon, mcp, vault, credentials, invalid, guide, habits }[suite] || (() => { throw new Error("Unknown comparison suite"); }))()
   .catch((error) => { console.error(scrub(String(error))); process.exitCode = 1; });
