@@ -1294,6 +1294,7 @@ pub(crate) fn live_on_board(
 /// Only the prompt of a task that can still do the work can speak for a step.
 pub(crate) fn assigned_steps(task: &ScheduledTask) -> impl Iterator<Item = &str> {
     let live = !crate::heart::scheduler::will_run_as_guest(task)
+        && !super::hand_off::is_news_of_one(&task.id)
         && (task.status != "active" || task.next_run_ms.is_some());
     obligations::step_refs(&task.prompt).filter(move |_| live)
 }

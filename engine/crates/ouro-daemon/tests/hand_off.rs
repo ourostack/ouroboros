@@ -1194,6 +1194,50 @@ fn a_promise_can_rest_on_a_job_until_it_is_over() {
 }
 
 #[test]
+fn a_job_that_opens_with_a_promise_step_is_shown_doing_it_until_it_is_over() {
+    let w = world(model(|_, _| Ok(say("Looked."))));
+    let ask = json!({"status": "asked", "words": "Compare the trams and book one",
+        "steps": [{"step": "compare fares", "done": null}, {"step": "book seats", "done": null},
+            {"step": "check times", "done": null}],
+        "createdAt": "2026-12-27T16:59:00Z", "origin": {"friendId": "friend-nora"}});
+    w.arc().put_record(KIND_OBLIGATIONS, "trams", &ask).unwrap();
+    let board = |session: &str| {
+        let mut req = TurnRequest::new(session, "What is open?");
+        req.trust = Trust::Family;
+        let model = Arc::clone(&w.model) as Arc<dyn ModelExecutor>;
+        w.daemon.run_turn_arc(&req, model).unwrap();
+        let request = w.model.requests().pop().unwrap();
+        let texts: Vec<String> = request.messages.iter().map(|m| m.text()).collect();
+        texts.join("\n")
+    };
+    let mut job = comparison();
+    job["job"] =
+        json!("Promise-Step: trams#1\nPromise-Step: trams#3\nLeave Promise-Step: trams#2 alone.");
+    let id = w.hand_off(&job).remove(0);
+    let seen = board("cli:during");
+    let doing = format!("job {id}: #1 compare fares; #3 check times");
+    assert!(seen.contains(&doing), "{seen}");
+    assert!(seen.contains("nobody linked: #2 book seats"), "{seen}");
+    // The reminder that tells the chat its news quotes the job, and does no step of it.
+    let wake = format!("wake-{id}-1");
+    let told = (0..6).any(|_| {
+        w.clock.advance(1_000);
+        let fired = scan(&w.daemon, w.clock.now_ms()).fired.contains(&wake);
+        if !fired {
+            w.scheduler.tick();
+        }
+        fired
+    });
+    assert!(told, "no reminder was waiting to run");
+    let nobody = "nobody linked: #1 compare fares; #2 book seats; #3 check times";
+    let seen = board("cli:news");
+    assert!(seen.contains(nobody), "{seen}");
+    w.settle();
+    let seen = board("cli:after");
+    assert!(seen.contains(nobody), "{seen}");
+}
+
+#[test]
 fn an_ask_that_rests_on_a_job_waiting_for_an_answer_is_not_called_idle() {
     let w = world(model(|prompt, request| {
         Ok(if has_result(request) || prompt.contains("What is open?") {
