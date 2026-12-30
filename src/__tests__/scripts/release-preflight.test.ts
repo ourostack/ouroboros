@@ -53,10 +53,12 @@ type ReadResponse = {
   notes?: Record<string, string>
 }
 
-function makeExecSyncImpl(response: ExecResponse = {}) {
-  return (command: string): string => {
+// Git gets its arguments as a list, so no shell can read them its own way: Windows' keeps single quotes (#5375).
+function makeGitImpl(response: ExecResponse = {}) {
+  return (file: string, args: string[]): string => {
+    const command = [file, ...args].join(" ")
     // --no-renames: a renamed file is its old path and its new one, so a moved note or README is seen leaving.
-    if (command.startsWith('git diff --name-only --no-renames "') && command.includes("...HEAD")) {
+    if (command === "git diff --name-only --no-renames origin/main...HEAD") {
       return (response.changedFiles ?? []).join("\n")
     }
 
@@ -68,57 +70,64 @@ function makeExecSyncImpl(response: ExecResponse = {}) {
       return (response.untrackedFiles ?? []).join("\n")
     }
 
-    if (command.startsWith("git merge-base ")) {
+    if (command === "git merge-base origin/main HEAD") {
       return "base-sha\n"
     }
 
-    if (command === "git log -G '^  \"version\": ' --format=%H%x1f%s 'origin/main..HEAD' -- package.json") {
+    if (command === "git log -G ^  \"version\":  --format=%H%x1f%s origin/main..HEAD -- package.json") {
       return (response.versionCommits ?? []).map((commit) => `${commit.sha}\x1f${commit.subject}`).join("\n")
     }
 
-    const versionCommit = (response.versionCommits ?? []).find((commit) => command === `git show '${commit.sha}:package.json'` || command === `git show '${commit.sha}^1:package.json'`)
+    const versionCommit = (response.versionCommits ?? []).find((commit) => command === `git show ${commit.sha}:package.json` || command === `git show ${commit.sha}^1:package.json`)
     if (versionCommit) {
       return JSON.stringify({ version: command.includes("^1:") ? versionCommit.from : versionCommit.to })
     }
 
-    if (command === "git show 'base-sha:package.json'") {
+    if (command === "git show base-sha:package.json") {
       return JSON.stringify({ version: response.baseCliVersion ?? "0.1.0-alpha.407" })
     }
 
-    if (command === "git show 'base-sha:changelog.json'") {
+    if (command === "git show base-sha:changelog.json") {
       if (response.baseChangelogVersions === null) throw new Error("no changelog at base")
       return JSON.stringify({
         versions: (response.baseChangelogVersions ?? ["0.1.0-alpha.407"]).map((version) => ({ version, changes: ["x"] })),
       })
     }
 
-    if (command === "git show 'base-sha:docs/intentional-debt.json'" && response.baseDebt) {
+    if (command === "git show base-sha:docs/intentional-debt.json" && response.baseDebt) {
       return typeof response.baseDebt === "string" ? response.baseDebt : JSON.stringify(response.baseDebt)
     }
 
-    const baseNote = Object.entries(response.baseNotes ?? {}).find(([file]) => command === `git show 'base-sha:${file}'`)
+    const baseNote = Object.entries(response.baseNotes ?? {}).find(([file]) => command === `git show base-sha:${file}`)
     if (baseNote) return baseNote[1]
 
-    if (command === "git ls-tree -r --name-only 'base-sha' -- changes/") {
+    if (command === "git ls-tree -r --name-only base-sha -- changes/") {
       return (response.existingNotes ?? []).join("\n")
     }
 
-    if (command === "git ls-tree -r --name-only 'origin/main' -- changes/") {
+    if (command === "git ls-tree -r --name-only origin/main -- changes/") {
       return (response.tipNotes ?? response.existingNotes ?? []).join("\n")
     }
 
-    if (command === "git show 'base-sha:npm-shrinkwrap.json'" && response.baseLock) return JSON.stringify(response.baseLock)
+    if (command === "git show base-sha:npm-shrinkwrap.json" && response.baseLock) return JSON.stringify(response.baseLock)
 
-    if (command.includes("npm audit --audit-level=moderate")) {
+    throw new Error(`unexpected command: ${command}`)
+  }
+}
+
+function makeExecStubs(response: ExecResponse = {}) {
+  return {
+    execFileSyncImpl: makeGitImpl(response),
+    execSyncImpl: (command: string): string => {
+      if (!command.includes("npm audit --audit-level=moderate")) throw new Error(`unexpected command: ${command}`)
+
       if (response.auditFailureOutput) {
         const error = new Error("audit failed") as Error & { stdout: Buffer }
         error.stdout = Buffer.from(response.auditFailureOutput)
         throw error
       }
       return response.auditOutput ?? "found 0 vulnerabilities\n"
-    }
-
-    throw new Error(`unexpected command: ${command}`)
+    },
   }
 }
 
@@ -215,7 +224,7 @@ describe("release-preflight", () => {
     const debt = { schemaVersion: 1, items: [{ id: "slow-start", status: "open", owner: "Shepherd", due: "2026-12-06", removalCriteria: "Start faster." }] }
     fs.writeFileSync(intentionalDebtPath, JSON.stringify(debt))
     const preflight = (baseDebt: unknown) => runReleasePreflight({}, {
-      execSyncImpl: makeExecSyncImpl({ changedFiles: ["docs/auth-and-providers.md"], baseDebt }),
+      ...makeExecStubs({ changedFiles: ["docs/auth-and-providers.md"], baseDebt }),
       readFileSyncImpl: makeReadFileSyncImpl(),
       packageRoot,
       intentionalDebtPath,
@@ -243,7 +252,7 @@ describe("release-preflight", () => {
     fs.writeFileSync(source, "export {}")
     try {
       const result = runReleasePreflight({}, {
-        execSyncImpl: makeExecSyncImpl(),
+        ...makeExecStubs(),
         readFileSyncImpl: makeReadFileSyncImpl(),
         packageRoot,
       })
@@ -355,7 +364,7 @@ describe("release-preflight", () => {
   })
 
   it("collects committed, working-tree, and untracked changes for local preflight runs", () => {
-    const changedFiles = collectChangedFiles("origin/main", makeExecSyncImpl({
+    const changedFiles = collectChangedFiles("origin/main", makeGitImpl({
       changedFiles: ["docs/agent-mail-setup.md", "src/heart/daemon/daemon-cli.ts"],
       workingTreeChangedFiles: ["src/heart/daemon/daemon-cli.ts", "src/mailroom/core.ts"],
       untrackedFiles: ["skills/mail/SKILL.md"],
@@ -374,7 +383,7 @@ describe("release-preflight", () => {
     const result = runReleasePreflight(
       {},
       {
-        execSyncImpl: makeExecSyncImpl({
+        ...makeExecStubs({
           changedFiles: ["docs/auth-and-providers.md"],
         }),
         readFileSyncImpl: makeReadFileSyncImpl(),
@@ -396,7 +405,7 @@ describe("release-preflight", () => {
     const result = runReleasePreflight(
       {},
       {
-        execSyncImpl: makeExecSyncImpl({
+        ...makeExecStubs({
           changedFiles: ["docs/auth-and-providers.md"],
         }),
       },
@@ -412,7 +421,7 @@ describe("release-preflight", () => {
     const result = runReleasePreflight(
       {},
       {
-        execSyncImpl: makeExecSyncImpl({
+        ...makeExecStubs({
           changedFiles: [
             "src/rsvp/snapshot.ts",
             "src/__fixtures__/rsvp/july-9-context/manifest.json",
@@ -439,7 +448,7 @@ describe("release-preflight", () => {
     const result = runReleasePreflight(
       {},
       {
-        execSyncImpl: makeExecSyncImpl({
+        ...makeExecStubs({
           changedFiles: ["docs/auth-and-providers.md"],
           auditFailureOutput: [
             "# npm audit report",
@@ -609,7 +618,7 @@ describe("release-preflight", () => {
     it("lets a pull request that leaves them alone pass, and names them", () => {
       const packageRoot = makePackageRootWithRequiredAssets()
       const result = runReleasePreflight({}, {
-        execSyncImpl: makeExecSyncImpl({ changedFiles: ["docs/auth-and-providers.md"], auditFailureOutput: report(forge), baseLock: base }),
+        ...makeExecStubs({ changedFiles: ["docs/auth-and-providers.md"], auditFailureOutput: report(forge), baseLock: base }),
         readFileSyncImpl: makeReadFileSyncImpl({ packages: { "node_modules/node-forge": { version: "1.4.5" } } }),
         packageRoot,
       })
@@ -668,7 +677,7 @@ describe("release-preflight", () => {
     const result = runReleasePreflight(
       {},
       {
-        execSyncImpl: makeExecSyncImpl({
+        ...makeExecStubs({
           changedFiles: ["docs/auth-and-providers.md"],
         }),
         readFileSyncImpl: makeReadFileSyncImpl(),
@@ -686,7 +695,7 @@ describe("release-preflight", () => {
     const result = runReleasePreflight(
       {},
       {
-        execSyncImpl: makeExecSyncImpl({
+        ...makeExecStubs({
           changedFiles: ["docs/auth-and-providers.md"],
         }),
         readFileSyncImpl: (filePath: string) => {
@@ -709,7 +718,7 @@ describe("release-preflight", () => {
     const packageRoot = makePackageRootWithRequiredAssets()
     try {
       return runReleasePreflight({}, {
-        execSyncImpl: makeExecSyncImpl(exec),
+        ...makeExecStubs(exec),
         readFileSyncImpl: makeReadFileSyncImpl(read),
         packageRoot,
       })
@@ -910,7 +919,7 @@ describe("release-preflight", () => {
   })
 
   it("reads the base from the merge base", () => {
-    expect(readBaseState("origin/main", makeExecSyncImpl({ existingNotes: ["changes/old.md"], baseCliVersion: "0.1.0-alpha.9" }))).toEqual({
+    expect(readBaseState("origin/main", makeGitImpl({ existingNotes: ["changes/old.md"], baseCliVersion: "0.1.0-alpha.9" }))).toEqual({
       mergeBase: "base-sha",
       debt: null,
       version: "0.1.0-alpha.9",
@@ -920,8 +929,8 @@ describe("release-preflight", () => {
       versionCommits: [],
     })
     const bump = { sha: "a".repeat(40), subject: "Release 0.1.0-alpha.408", from: "0.1.0-alpha.407", to: "0.1.0-alpha.408" }
-    expect(readBaseState("origin/main", makeExecSyncImpl({ versionCommits: [bump] })).versionCommits).toEqual([bump])
-    expect(readBaseState("origin/main", makeExecSyncImpl({ baseChangelogVersions: null })).changelogVersions).toBeUndefined()
+    expect(readBaseState("origin/main", makeGitImpl({ versionCommits: [bump] })).versionCommits).toEqual([bump])
+    expect(readBaseState("origin/main", makeGitImpl({ baseChangelogVersions: null })).changelogVersions).toBeUndefined()
   })
 
   it("lets a branch start a new release line, but never move within one or go back", () => {
