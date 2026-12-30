@@ -12,7 +12,7 @@
 //! Teams and Voice deliver to one address, which already picks the computer, so nothing is turned
 //! away for them; their record only settles which of two computers sets them up.
 
-use super::{Copies, MINUTE, Note, Place, REFS, SILENT, lock, read_notes};
+use super::{Copies, MINUTE, Note, Place, SILENT, lock, read_notes};
 use ouro_sense_host::host::Refusal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
