@@ -2,17 +2,12 @@
 //! copies both ask here, so a watch counts for the same card on every machine.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// The agent's desks, read once for all the texts of a turn or a note.
 pub(crate) struct CardDesks {
     roots: Vec<PathBuf>,
-}
-
-/// A text, in the form its cards are looked for in.
-pub(crate) struct CardWords<'a> {
-    desks: &'a CardDesks,
-    text: String,
 }
 
 impl CardDesks {
@@ -22,56 +17,56 @@ impl CardDesks {
         Self { roots }
     }
 
-    pub(crate) fn words(&self, text: &str) -> CardWords<'_> {
+    /// The cards that exist and that `text` names, whatever their state and archived or not.
+    pub(crate) fn named(&self, text: &str) -> BTreeSet<String> {
         // An archived card's path has a folder that its id leaves out.
         let text = text.replace('\\', "/").to_lowercase();
-        CardWords {
-            desks: self,
-            text: text.replace("/_archive/", "/"),
-        }
-    }
-}
-
-impl CardWords<'_> {
-    /// Whether the text names the card `id`, not a longer name or a file such as `boat.sh`.
-    pub(crate) fn name(&self, id: &str) -> bool {
-        let id = id.to_lowercase();
-        self.text.match_indices(&id).any(|(at, _)| {
-            let (before, after) = (&self.text[..at], &self.text[at + id.len()..]);
-            let file = after
-                .strip_prefix('.')
-                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric()));
-            !file && !before.ends_with(joins) && !after.starts_with(joins)
-        })
-    }
-
-    /// The cards that exist and that the text names, whatever their state and archived or not.
-    /// Only the tracks it mentions are listed, since most text names no card.
-    pub(crate) fn cards(&self) -> BTreeSet<String> {
-        let mut found = BTreeSet::new();
-        if !self.text.contains('/') {
-            return found;
-        }
-        for root in &self.desks.roots {
-            for desk in [root.join("_archive"), root.clone()] {
-                for track in folders(&desk) {
-                    if !self.text.contains(&format!("{}/", track.to_lowercase())) {
-                        continue;
-                    }
-                    let track_dir = desk.join(&track);
-                    for dir in [track_dir.join("_archive"), track_dir] {
-                        for slug in folders(&dir) {
-                            let id = format!("{track}/{slug}");
-                            if self.name(&id) && dir.join(slug).join("task.md").exists() {
-                                found.insert(id);
+        let text = text.replace("/_archive/", "/");
+        let mut found = Vec::new();
+        // Most text names no card, so only the tracks it mentions are listed.
+        if text.contains('/') {
+            for root in &self.roots {
+                for desk in [root.join("_archive"), root.clone()] {
+                    for track in folders(&desk) {
+                        if !text.contains(&format!("{}/", track.to_lowercase())) {
+                            continue;
+                        }
+                        let track_dir = desk.join(&track);
+                        for dir in [track_dir.join("_archive"), track_dir] {
+                            for slug in folders(&dir) {
+                                let id = format!("{track}/{slug}");
+                                let places = places(&text, &id);
+                                if !places.is_empty() && dir.join(slug).join("task.md").exists() {
+                                    found.extend(places.into_iter().map(|at| (at, id.clone())));
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        found
+        // `trips/京都駅` also has `trips/京都` in it, and names only the longer card.
+        let within = |at: &Range<usize>, other: &Range<usize>| {
+            other.len() > at.len() && other.start <= at.start && at.end <= other.end
+        };
+        let shorter = |at| found.iter().any(|(other, _)| within(at, other));
+        let named = found.iter().filter(|(at, _)| !shorter(at));
+        named.map(|(_, id)| id.clone()).collect()
     }
+}
+
+/// Where `text` has the card `id`, and not a longer word or a file such as `boat.sh`.
+fn places(text: &str, id: &str) -> Vec<Range<usize>> {
+    let id = id.to_lowercase();
+    let all = text.match_indices(&id).map(|(at, _)| at..at + id.len());
+    all.filter(|at| {
+        let (before, after) = (&text[..at.start], &text[at.end..]);
+        let file = after
+            .strip_prefix('.')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_alphanumeric()));
+        !file && !before.ends_with(joins) && !after.starts_with(joins)
+    })
+    .collect()
 }
 
 /// Whether `c`, beside a name, makes it a longer one. Text in Thai, Lao, Burmese, Khmer, Chinese,
@@ -114,6 +109,10 @@ mod tests {
             "desk/trips/bi",
             "desk/trips/biển",
             "desk/trips/船",
+            "desk/trips/京都",
+            "desk/trips/京都駅",
+            "desk/旅/船",
+            "desk/船旅/船",
             "desk/trips/_archive/ferry",
             "desk/_archive/old/train",
             "desk/_archive/old/_archive/tram",
@@ -147,6 +146,12 @@ mod tests {
             ("trips/boat...", &["trips/boat"]),
             ("读trips/boat的记录", &["trips/boat"]),
             ("看trips/船的记录", &["trips/船"]),
+            ("看trips/京都駅的记录", &["trips/京都駅"]),
+            (
+                "trips/京都 and trips/京都駅",
+                &["trips/京都", "trips/京都駅"],
+            ),
+            ("船旅/船", &["船旅/船"]),
             ("trips/biển", &["trips/biển"]),
             ("trips/bi", &["trips/bi"]),
             ("Trips/Boat", &["trips/boat"]),
@@ -170,7 +175,7 @@ mod tests {
             ("ls src/main.rs /tmp", &[]),
             ("Call Sam about the boat", &[]),
         ] {
-            let found: Vec<_> = desks.words(text).cards().into_iter().collect();
+            let found: Vec<_> = desks.named(text).into_iter().collect();
             assert_eq!(found, cards, "{text}");
         }
     }

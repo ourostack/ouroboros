@@ -473,17 +473,16 @@ impl View<'_> {
                 }
             }
             // Its machine may lack the card, or be on a build that misses some names.
-            let words = watch.words();
-            let words = desks.words(&words);
-            let named = open.updated.keys().filter(|id| words.name(id));
-            watch.cards.extend(named.cloned());
+            let named = desks.named(&watch.words());
+            let live = named.iter().filter(|id| open.updated.contains_key(*id));
+            watch.cards.extend(live.cloned());
             if watch.standing && watch.cards.is_empty() {
-                watch.cards.extend(words.cards());
+                watch.cards.extend(named);
             }
         }
-        let card_words: Vec<_> = live.iter().map(|(_, words)| desks.words(words)).collect();
+        let named: Vec<_> = live.iter().map(|(_, words)| desks.named(words)).collect();
         let mut assigned = HashSet::new();
-        for ((task, _), words) in live.iter().zip(&card_words) {
+        for ((task, _), cards) in live.iter().zip(&named) {
             let watch = watches.get(&task.id);
             let who = match (watch, task.status.as_str()) {
                 _ if crate::heart::hand_off::is_job(&task.id) => "job",
@@ -499,11 +498,7 @@ impl View<'_> {
                     named_card |= id.contains('/');
                 }
             }
-            if !named_card
-                && watch.is_some_and(|m| m.max_wakes > 1)
-                && !open.updated.keys().any(|id| words.name(id))
-                && words.cards().is_empty()
-            {
+            if !named_card && watch.is_some_and(|m| m.max_wakes > 1) && cards.is_empty() {
                 board.unnamed.push(task.prompt.clone());
             }
         }
@@ -526,9 +521,9 @@ impl View<'_> {
                         .and_then(|at| now_ms.checked_sub(at)),
                     ..Work::default()
                 };
-                for ((task, words), cards) in live.iter().zip(&card_words) {
+                for ((task, words), cards) in live.iter().zip(&named) {
                     let named = if id.contains('/') {
-                        cards.name(id)
+                        cards.contains(id)
                     } else {
                         names(words, id)
                     };
