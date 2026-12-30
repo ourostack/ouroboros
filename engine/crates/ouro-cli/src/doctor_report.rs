@@ -10,6 +10,7 @@
 use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
+use ouro_daemon::hands::desk::BROWSER;
 use ouro_daemon::heart::launchd;
 use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
 use ouro_daemon::providers::{LaneProbe, Silence, lane_probe_diagnostics};
@@ -2107,7 +2108,8 @@ fn desk_line(desk: &Value) -> Option<Line> {
         .iter()
         .filter(|s| name(s) == "desk" || name(s).starts_with("desk-"))
         .collect();
-    if desks.is_empty() {
+    // Desk's browser is served whether or not the agent has a desk.
+    if desks.iter().all(|s| name(s) == BROWSER) {
         let says = format!("{has}, but the running daemon started without it");
         return Some(red(says, "run `ouro-v2 restart`"));
     }
@@ -3796,6 +3798,8 @@ for line in sys.stdin:
             says.ends_with("the running daemon started without it"),
             "{says}"
         );
+        let browser = json!([{"name": "desk-web", "connected": true}]);
+        assert!(!line(desk(browser)).unwrap().0, "a browser is no desk");
         let broken = json!([{"name": "desk", "connected": false, "last_error": "no node"}]);
         let (ok, says, _) = line(desk(broken)).unwrap();
         assert_eq!(
