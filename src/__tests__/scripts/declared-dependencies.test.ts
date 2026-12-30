@@ -30,7 +30,8 @@ describe("declared dependencies", () => {
       const runtimeImports = [
         ...text.matchAll(/^\s*import\s+(?!type\b)[^;]*?\bfrom\s+"([^"]+)"/gm),
         ...text.matchAll(/^\s*import\s+"([^"]+)"/gm),
-        ...text.matchAll(/\b(?:require|import)\("([^"]+)"\)/g),
+        // Not after a dot: in a macOS script, `ObjC.import("Security")` loads a macOS framework, not a package.
+        ...text.matchAll(/(?<![\w.])(?:require|import)\("([^"]+)"\)/g),
       ].map((match) => match[1]!)
       for (const specifier of runtimeImports) {
         if (specifier.startsWith(".") || specifier.startsWith("node:")) continue

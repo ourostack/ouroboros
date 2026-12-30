@@ -166,7 +166,7 @@ describe("a2aKeySlot", () => {
 
   it.each([
     ["nobody answers", { status: null, error: Object.assign(new Error("spawnSync security ETIMEDOUT"), { code: "ETIMEDOUT" }) }, "did not respond"],
-    ["somebody presses Cancel", { status: 128, stderr: "security: SecKeychainItemCopyContent: User canceled the operation." }, "User canceled the operation"],
+    ["somebody presses Cancel", { status: 128, stderr: "security: SecKeychainItemCopyContent: User canceled the operation." }, "somebody pressed Cancel when macOS asked for the keychain password. Blocked by the person at this Mac. Fix: unlock the login keychain"],
   ] as [string, Ran, string][])("doesn't ask anyone to unlock a keychain when there is a copy, and asks only once when there is none and %s", (_how, unanswered, says) => {
     let locked = true
     const { calls, spawnSync } = tool((args) => {
@@ -185,7 +185,7 @@ describe("a2aKeySlot", () => {
     expect(ran(() => slot.read({ haveCopy: true }))).toEqual(refused)
     expect(ran(() => slot.add(SEED, { haveCopy: true }))).toEqual(refused)
     // Nothing else has the key, so somebody gets the chance to unlock it, once.
-    expect(ran(() => slot.read())).toMatchObject({ asked: true, said: { message: expect.stringContaining(says) as string } })
+    expect(ran(() => slot.read())).toMatchObject({ asked: true, said: { code: "keychain-refused", message: expect.stringContaining(says) as string } })
     expect(ran(() => slot.read())).toEqual(refused)
     expect(ran(() => slot.add(SEED))).toEqual(refused)
     locked = false

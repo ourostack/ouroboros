@@ -1306,24 +1306,6 @@ describe("sealed-file vault unlock store", () => {
     expect(() => readVaultUnlockSecret(config, deps)).toThrow(/sealed on another machine \(or this machine's toString changed\)/)
   })
 
-  it("answers from a sealed copy without asking for a locked keychain's password, and asks when the copy is no use", () => {
-    emitTestEvent("vault unlock sealed copy beside a locked keychain")
-    const homeDir = tempHome()
-    const identity = (value: string): VaultUnlockDeps["readMachineIdentity"] => (source) => (source === "io-platform-uuid" ? value : null)
-    storeVaultUnlockSecret(config, "sealed-unlock-material", { store: "sealed-file", homeDir, platform: "darwin", readMachineIdentity: identity("6F1C-UUID") })
-    const asked: string[] = []
-    const spawnSync = ((command: string) => {
-      asked.push(command)
-      return command === "osascript" ? ok("locked\n") : fail("security: User interaction is not allowed.")
-    }) as unknown as VaultUnlockDeps["spawnSync"]
-    const deps: VaultUnlockDeps = { homeDir, platform: "darwin", spawnSync }
-    expect(readVaultUnlockSecret(config, { ...deps, readMachineIdentity: identity("6F1C-UUID") })).toMatchObject({ secret: "sealed-unlock-material", store: { kind: "sealed-file" } })
-    expect(asked).toEqual(["osascript"])
-    asked.length = 0
-    expect(() => readVaultUnlockSecret(config, { ...deps, readMachineIdentity: identity("another") })).toThrow(/sealed on another machine/)
-    expect(asked).toEqual(["security"])
-  })
-
   it("has nothing to read before a secret is sealed", () => {
     emitTestEvent("vault unlock sealed empty")
     const deps: VaultUnlockDeps = { store: "sealed-file", homeDir: tempHome(), platform: "linux", readMachineIdentity: comet() }

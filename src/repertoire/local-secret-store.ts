@@ -99,12 +99,14 @@ type Ran = ReturnType<typeof run>
 
 const LOCKED = "the keychain is locked"
 const LOCK_STATUS_UNKNOWN = "the keychain's lock status could not be checked"
+const CANCELED = "somebody pressed Cancel when macOS asked for the keychain password"
 
 /** What stands between a command and the keychain, in Ouro AX's `Blocked by <by>: <why>. Fix: <fix>.` words. */
 const KEYCHAIN_REFUSALS = [
   { says: /operation not permitted|unable to obtain authorization|SecKeychainSearchCreateFromAttributes: One or more parameters/i, because: "Blocked by the sandbox this command runs in: it closes the keychain. Fix: run it in a terminal, or from the owner's own chat with the agent." },
   { says: new RegExp(`^${LOCKED}$`), because: "Blocked by macOS: it needs its password first. Fix: unlock it in Keychain Access, then try again." },
   { says: /^the keychain's lock status could not be checked/, because: "Blocked by macOS: reading it could leave a password dialog behind. Fix: unlock the login keychain in Keychain Access, then try again." },
+  { says: new RegExp(`^${CANCELED}$`), because: "Blocked by the person at this Mac. Fix: unlock the login keychain in Keychain Access, then try again." },
   { says: /user interaction is not allowed/i, because: "Blocked by macOS: the login keychain is locked, or this process is outside the person's login session (as over ssh). Fix: run it in a terminal on this Mac while its owner is logged in." },
 ]
 
@@ -118,7 +120,7 @@ function keychainStore(name: string, missing: (ran: Ran) => boolean, commands: {
   // A sandboxed read says "could not be found" too, after its refusal, so the refusal is looked for first.
   const absent = (ran: Ran) => !ran.timedOut && !refusalOf(ran) && missing(ran)
   const failed = (doing: string, ran: Ran) => {
-    if (ran.timedOut) return Object.assign(new Error(`failed to ${doing} ${name}: the keychain did not respond; it may be locked or waiting for approval. Fix: unlock the login keychain and try again.`), { code: "keychain-refused" })
+    if (ran.timedOut) return Object.assign(new Error(`failed to ${doing} ${name}: the keychain did not respond; it may be locked or waiting for approval. Fix: unlock the login keychain and try again. If macOS still shows its password dialog, the password typed there unlocks it too, and Cancel closes it.`), { code: "keychain-refused" })
     const refusal = refusalOf(ran)
     const said = `failed to ${doing} ${name}: ${ran.detail || (ran.status === null ? "the tool was stopped" : `exit ${ran.status}`)}`
     return refusal ? Object.assign(new Error(`${said.replace(/\.$/, "")}. ${refusal.because}`), { code: "keychain-refused" }) : new Error(said)
@@ -156,7 +158,7 @@ const KEYCHAIN_WAIT_MS = 30_000
 const KEYCHAIN_SHORT_WAIT_MS = 5_000
 // The daemon retries a vault it can't open, and each read blocks it, so once nobody answered, or somebody pressed Cancel, it isn't asked again until the keychain is open.
 let keychainRefused = false
-const CANCELED = 128
+const SECURITY_CANCELED = 128
 
 // Asking this opens no dialog, and neither the `security` tool nor Node can ask it: every `security` command that says so asks for the password.
 const KEYCHAIN_STATUS_SCRIPT = `ObjC.import("Security")
@@ -181,10 +183,11 @@ function security(deps: LocalSecretDeps, args: string[], haveCopy: boolean, inpu
   const closed = haveCopy || keychainRefused ? keychainClosed(deps) : null
   if (closed) return closed
   const ran = run(deps, "security", args, input, haveCopy || keychainRefused ? KEYCHAIN_SHORT_WAIT_MS : KEYCHAIN_WAIT_MS)
+  const canceled = ran.status === SECURITY_CANCELED
+  if (ran.timedOut || canceled) keychainRefused = true
   // Only success shows it is open: a locked keychain still says that an item isn't there.
-  if (ran.timedOut || ran.status === CANCELED) keychainRefused = true
   else if (ran.status === 0) keychainRefused = false
-  return ran
+  return canceled ? { ...ran, detail: CANCELED } : ran
 }
 
 /**
