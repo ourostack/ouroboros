@@ -29,8 +29,8 @@ pub const MAX_CHARS_CAP: usize = 60_000;
 pub const MAX_DOWNLOAD_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAX_REDIRECTS: usize = 5;
-/// Pictures one page brings with it. A guess (December 2026) at more than a comment has and few
-/// enough to take in at once; the rest are a comment's own link away.
+/// Pictures one page brings with it; the rest are a comment's own link away.
+// 10: this change's agent 2026-12-30, more than most comments have and few enough to take in; guess
 const MAX_PICTURES: usize = 10;
 
 pub(crate) const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
