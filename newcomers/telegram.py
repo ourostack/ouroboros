@@ -39,6 +39,8 @@ class Telegram:
     def __init__(self, bin_dir, say, anthropic, github):
         self.cancelled = []
         self.queue, self.sent, self.next = [], [], 501
+        # Juniper's own bot, which the newcomer writes to like anybody Rosa knows.
+        self.house_token = "7209915520:AA" + "".join(random.choices(string.ascii_letters + string.digits, k=33)); self.house_queue, self.house_said = [], {}
         now, day = datetime.datetime.now(datetime.timezone.utc), datetime.timedelta(days=1)
         pem = Path(certifi.where()).read_bytes()
         cn = lambda c: [a.value for a in c.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)]
@@ -108,12 +110,17 @@ class Telegram:
                 try: b = json.loads(raw)
                 except ValueError: b = dict(urllib.parse.parse_qsl(raw.decode(errors="ignore") or u.query))
                 code, res = 200, True
-                if token != me.token: code = 401
-                elif method == "getMe": res = {"id": int(me.token.split(":")[0]), "is_bot": True, "first_name": "New agent", "username": me.username}
+                house = token == me.house_token
+                if token != me.token and not house: code = 401
+                elif method == "getMe": res = {"id": int(token.split(":")[0]), "is_bot": True, "first_name": "Juniper" if house else "New agent", "username": "juniper_kitchen_bot" if house else me.username}
                 elif method == "getWebhookInfo": res = {"url": "", "pending_update_count": 0}
                 elif method == "getUpdates":
                     off = int(b.get("offset") or 0); end = time.time() + min(int(b.get("timeout") or 0), 5)
-                    while not (res := [x for x in me.queue if x["update_id"] >= off]) and time.time() < end: time.sleep(.2)
+                    while not (res := [x for x in (me.house_queue if house else me.queue) if x["update_id"] >= off]) and time.time() < end: time.sleep(.2)
+                elif house and method in ("sendMessage", "editMessageText", "deleteMessage"):
+                    mid = int(b.get("message_id") or 0) if method != "sendMessage" else 5000 + len(me.house_said)
+                    if method == "deleteMessage": me.house_said[mid] = ("", 0, time.time())
+                    else: me.house_said[mid] = (b.get("text") or "", int(b["chat_id"]), time.time()); res = {"message_id": mid, "date": int(time.time()), "chat": {"id": int(b["chat_id"]), "type": "private"}, "text": b.get("text")}
                 elif method != "sendChatAction" and method.startswith("send") or method == "editMessageText":
                     if str(b.get("chat_id")) == str(me.person_id): me.sent.append(b.get("text"))
                     res = {"message_id": 900 + len(me.sent), "date": int(time.time()), "chat": {"id": int(b["chat_id"]), "type": "private"}, "text": b.get("text")}
@@ -125,7 +132,7 @@ class Telegram:
         server.handle_error = lambda *a: say("   (a program hung up on the stand-in sites)" if isinstance(sys.exc_info()[1], (ConnectionError, ssl.SSLError)) and "urlopen" not in fault(sys.exc_info()[1]) and "bearer" not in fault(sys.exc_info()[1]) else "   (THE RELAY ITSELF FAILED: " + fault(sys.exc_info()[1]) + ")")
         self.forward = None if WINDOWS else subprocess.Popen(["sudo", "python3", "-c", FORWARD]); time.sleep(2)
         if not WINDOWS: say("pretend Telegram:", subprocess.run(["/usr/bin/curl", "-sS", f"https://api.telegram.org/bot{self.token}/getMe"], capture_output=True, text=True))
-    def write(self, name, text):
+    def write(self, name, text, house=False):
         i, self.next = self.next, self.next + 1; who = {"id": self.person_id, "first_name": name}
-        self.queue.append({"update_id": i, "message": {"message_id": i, "date": int(time.time()), "chat": {**who, "type": "private"}, "from": {**who, "is_bot": False}, "text": text}})
+        (self.house_queue if house else self.queue).append({"update_id": i, "message": {"message_id": i, "date": int(time.time()), "chat": {**who, "type": "private"}, "from": {**who, "is_bot": False}, "text": text}})
     def stop(self): self.forward and self.forward.terminate()

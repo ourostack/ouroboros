@@ -11,7 +11,10 @@ use crate::chat::{self, ChatOptions, MaxTokensField};
 use crate::media::has_media;
 use crate::responses;
 use crate::transport::{HttpRequest, HttpTransport};
-use crate::wire::{anthropic_effort, effort_for, join_url, openai_effort, send_checked};
+use crate::wire::{
+    anthropic_effort, checked, effort_for, exchange_error, join_url, map_transport_error,
+    openai_effort, send_checked,
+};
 use ouro_core::exec::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream};
 use serde_json::Value;
 use std::fmt;
@@ -414,7 +417,8 @@ impl CopilotProvider {
 
     /// Resolves `(bearer_token, api_base_url)`, exchanging and caching the short-lived Copilot
     /// API token in memory when configured with a GitHub OAuth/PAT token. Falls back to direct
-    /// bearer auth against `base_url` if `/copilot_internal/v2/token` rejects the token (401/403).
+    /// bearer auth against `base_url` if `/copilot_internal/v2/token` won't exchange the token: 401,
+    /// 403, or the 404 GitHub answers a fine-grained personal access token.
     pub fn resolve_session(&self, force_refresh: bool) -> Result<(String, String), ModelError> {
         match self.resolve_session_internal(force_refresh)? {
             ResolvedSession::Direct { bearer, base_url }
@@ -471,7 +475,7 @@ impl CopilotProvider {
                     }
                 }
                 match self.exchange_github_token(github_token, exchange_url, now) {
-                    Ok(exchanged) => {
+                    Ok(Some(exchanged)) => {
                         let base = if self.config.custom_base_url {
                             self.config.base_url.clone()
                         } else {
@@ -492,7 +496,7 @@ impl CopilotProvider {
                             base_url: base,
                         })
                     }
-                    Err(err) if is_exchange_auth_rejected(&err) => {
+                    Ok(None) => {
                         let base = self.config.base_url.clone();
                         self.catalog.update_discovery(DiscoveryConfig {
                             url: join_url(&base, "/models", &[]),
@@ -503,18 +507,19 @@ impl CopilotProvider {
                             base_url: base,
                         })
                     }
-                    Err(err) => Err(err),
+                    Err(err) => Err(exchange_error(err)),
                 }
             }
         }
     }
 
+    /// `None` when GitHub won't exchange this token, which Copilot may still take as it is.
     fn exchange_github_token(
         &self,
         github_token: &str,
         exchange_url: &str,
         now_ms: u64,
-    ) -> Result<ExchangedToken, ModelError> {
+    ) -> Result<Option<ExchangedToken>, ModelError> {
         let headers = vec![
             ("authorization".into(), format!("token {github_token}")),
             ("accept".into(), "application/json".into()),
@@ -525,21 +530,25 @@ impl CopilotProvider {
             ),
             ("user-agent".into(), self.config.user_agent.clone()),
         ];
-        let resp = send_checked(
-            self.transport.as_ref(),
-            HttpRequest::get(exchange_url, headers),
-        )?;
+        let resp = (self.transport)
+            .send(HttpRequest::get(exchange_url, headers))
+            .map_err(map_transport_error)?;
+        let status = resp.status;
+        let resp = match checked(resp) {
+            Err(_) if status == 404 => return Ok(None),
+            // A 403 may also be a rate limit or a policy's refusal, which are neither of these.
+            Err(ModelError::SignInRefused { .. }) => return Ok(None),
+            Err(ModelError::Invalid(_)) if status == 403 => return Ok(None),
+            answer => answer?,
+        };
         let body_text = resp.read_body_capped(EXCHANGE_BODY_LIMIT);
-        let parsed: Value = serde_json::from_str(&body_text).map_err(|e| {
-            ModelError::Invalid(format!("copilot token exchange returned invalid JSON: {e}"))
-        })?;
+        let parsed: Value = serde_json::from_str(&body_text)
+            .map_err(|e| ModelError::Invalid(format!("the answer is not valid JSON: {e}")))?;
         let bearer = parsed
             .get("token")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                ModelError::Invalid("copilot token exchange response missing `token`".into())
-            })?
+            .ok_or_else(|| ModelError::Invalid("the answer has no `token`".into()))?
             .to_string();
         let reported_expiry_ms = parsed
             .get("expires_at")
@@ -557,12 +566,12 @@ impl CopilotProvider {
             .pointer("/endpoints/api")
             .and_then(Value::as_str)
             .and_then(|s| validate_copilot_base_url(s).ok());
-        Ok(ExchangedToken {
+        Ok(Some(ExchangedToken {
             bearer,
             expires_at_ms,
             reported_expiry_ms,
             api_base_url,
-        })
+        }))
     }
 
     /// Best-effort metadata for inspection, including defaults when discovery fails.
@@ -715,14 +724,21 @@ impl CopilotProvider {
             );
             send_checked(self.transport.as_ref(), req)
         };
-        let (bearer, base) = self.resolve_session(false)?;
-        let resp = match send(&bearer, &base) {
+        let ask = |session: ResolvedSession| match session {
+            ResolvedSession::Direct { bearer, base_url }
+            | ResolvedSession::Exchanged { bearer, base_url } => send(&bearer, &base_url),
+            ResolvedSession::DirectFallback { bearer, base_url } => {
+                let resp = send(&bearer, &base_url)?;
+                self.cache_direct(&bearer, &base_url);
+                Ok(resp)
+            }
+        };
+        let resp = match ask(self.resolve_session_internal(false)?) {
             Err(err)
                 if is_auth_rejected(&err)
                     && matches!(self.config.auth, CopilotAuth::GitHubToken { .. }) =>
             {
-                let (bearer, base) = self.resolve_session(true)?;
-                send(&bearer, &base)?
+                ask(self.resolve_session_internal(true)?)?
             }
             other => other?,
         };
@@ -876,10 +892,6 @@ pub fn is_sign_in_turned_away(err: &ModelError) -> bool {
 
 fn is_auth_rejected(err: &ModelError) -> bool {
     matches!(err, ModelError::SignInRefused { .. })
-}
-
-fn is_exchange_auth_rejected(err: &ModelError) -> bool {
-    is_auth_rejected(err) || matches!(err, ModelError::Invalid(msg) if msg.contains("HTTP 403"))
 }
 
 impl ModelExecutor for CopilotProvider {

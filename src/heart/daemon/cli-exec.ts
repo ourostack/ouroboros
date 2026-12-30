@@ -54,6 +54,7 @@ import {
 } from "../auth/auth-flow"
 import { writeAgentConfigFile } from "../lane-keys"
 import {
+  parseVaultJson,
   providerCredentialMachineHomeDir,
   refreshProviderCredentialPool,
   splitProviderCredentialFields,
@@ -4625,7 +4626,7 @@ async function executeDnsWorkflow(
   const reader = {
     readSecretField: async (item: string, field: string): Promise<string> => {
       const raw = await store.getRawSecret(item, "password")
-      const payload = JSON.parse(raw) as { secretFields?: Record<string, unknown> } & Record<string, unknown>
+      const payload = parseVaultJson(raw, item) as { secretFields?: Record<string, unknown> } & Record<string, unknown>
       const value = [payload.secretFields?.[field], payload[field]]
         .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim() !== "")
       if (!value) {

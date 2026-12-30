@@ -14,6 +14,7 @@ import {
   type ProviderCredentialRecord,
 } from "../provider-credentials"
 import { emitNervesEvent } from "../../nerves/runtime"
+import { V2_PROVIDERS } from "./v2-daemon"
 
 export interface DiscoverWorkingProviderDeps {
   agentName: string
@@ -24,6 +25,13 @@ export interface DiscoverWorkingProviderResult {
   provider: AgentProvider
   credentials: Record<string, string>
   providerConfig: Record<string, string>
+}
+
+/** Whether the hatch guide can hand a found credential to ouro-v2, which gets the key alone and sends it to the provider's own address. */
+export function guideCanOfferOnV2({ provider, credentials, providerConfig }: DiscoveredCredential): boolean {
+  if (!V2_PROVIDERS.includes(provider)) return false
+  if (provider === "github-copilot") return true
+  return typeof credentials.apiKey === "string" && !credentials.apiKey.startsWith("sk-ant-oat") && !providerConfig.baseUrl
 }
 
 /**

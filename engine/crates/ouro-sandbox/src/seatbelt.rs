@@ -29,6 +29,13 @@ const BASH_HEREDOCS: &str = "(allow file-write-data (literal \"/private/var/tmp\
      (allow file-read-data file-write-create file-write-data file-write-unlink \
       (require-all (vnode-type REGULAR-FILE) (regex #\"^/private/var/tmp/sh-thd-[0-9]+$\")))\n";
 
+/// What macOS needs to read and write a HEIC, the iPhone's photo format: its video coders, which
+/// run outside the command, and the memory it shares pictures with them in. Without the decoder
+/// `sips` writes a broken JPEG and exits 0; without the encoder it hangs on writing a HEIC.
+const PICTURES: &str = "(allow mach-lookup (global-name \"com.apple.coremedia.videodecoder\") \
+     (global-name \"com.apple.coremedia.videoencoder\"))\n\
+     (allow iokit-open (iokit-user-client-class \"IOSurfaceRootUserClient\"))\n";
+
 /// All that a guest's command may start on macOS: the system's everyday programs, which run no
 /// code but the shell's own.
 pub const GUEST_PROGRAMS: &[&str] = &[
@@ -118,6 +125,7 @@ pub fn prepare(spec: &SandboxSpec, cmd: &CommandSpec) -> Result<Launch, SandboxE
         // Guests can run the system's timeout, but not the Perl wrapper.
         SYSTEM_PATH.into()
     } else {
+        profile.push_str(PICTURES);
         crate::timeout::on_path(SYSTEM_PATH.into())
     };
     let mut command = Command::new(SANDBOX_EXEC);

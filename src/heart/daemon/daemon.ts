@@ -68,7 +68,7 @@ import type { LettersCommand, LettersWriter } from "../letters/writer"
 import { FrontendSessionService, lazyFrontendAuthority } from "../frontend-session-service"
 import { frontendSocketPathForDaemon, startFrontendSocketServer, type FrontendSocketServer } from "../frontend-socket"
 import { FrontendJournalStore } from "../frontend-journal"
-import { cadenceDueSinceMs, cadenceRetrySuffix, evaluateCadenceDue } from "./cadence"
+import { cadenceDueSinceMs, cadenceRetrySuffix, cadenceOccurrenceStartMs, evaluateCadenceDue, parseCadenceToMs } from "./cadence"
 import { PrivateRuntimeDispatchTimeoutError } from "./process-manager"
 
 /** The habit wakes that come from a clock rather than from someone asking. */
@@ -1973,15 +1973,20 @@ export class OuroDaemon {
     if (habit.cadence === null) {
       return { kind: "skipped", habit, skipReason: "habit has no cadence" }
     }
-    if (habit.lastRun === null) {
-      return { kind: "ready", habit, occurrenceId: `${options.trigger}:first-run:${habit.cadence}` }
-    }
     const nowMs = Date.now()
     // The idempotency key carries the trigger, so a launchd fire minutes after the overdue sweep ran the habit
-    // would get a fresh key and run it twice in one interval. Only a due habit runs from a timer.
-    const dueState = evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs)
+    // would get a fresh key and run it twice in one interval. Only a due habit runs from a timer. launchd can also wake
+    // a habit on days its cron leaves out, such as a weekday range.
+    const dueState = evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs, habit.created)
     if (dueState !== null && !dueState.due) {
-      return { kind: "skipped", habit, skipReason: `habit not due yet: last ran ${habit.lastRun}, cadence ${habit.cadence}` }
+      return { kind: "skipped", habit, skipReason: `habit not due yet: last ran ${habit.lastRun ?? "never"}, cadence ${habit.cadence}` }
+    }
+    // A cron's occurrence is its own time. `lastRun` stays put when runs are lost, so an id made from it would refuse every later time.
+    if (dueState?.occurrenceId && parseCadenceToMs(habit.cadence) === null) {
+      return { kind: "ready", habit, occurrenceId: `${options.trigger}:${dueState.occurrenceId}` }
+    }
+    if (habit.lastRun === null) {
+      return { kind: "ready", habit, occurrenceId: `${options.trigger}:first-run:${habit.cadence}${cadenceRetrySuffix(habit.cadence, null, nowMs, habit.created)}` }
     }
     return {
       kind: "ready",
@@ -2064,6 +2069,18 @@ export class OuroDaemon {
       })
       return this.skippedHabitDispatchResponse({ agent: command.agent, habitName: habit.name, skipReason: "an earlier run of it is still going" })
     }
+    // launchd's wake and the overdue check's have different keys, so neither is refused as the other's duplicate.
+    if (TIMER_HABIT_SOURCES.includes(String(command.triggerSource))
+      && this.timerRunsSince(command.agent, habit.name, cadenceOccurrenceStartMs(habit.cadence, habit.lastRun, Date.now(), habit.created)) >= 2) {
+      emitNervesEvent({
+        level: "warn",
+        component: "daemon",
+        event: "daemon.habit_wake_tried_twice",
+        message: "habit wake skipped because two runs of it were already tried this time",
+        meta: { agent: command.agent, habitName: habit.name, triggerSource: command.triggerSource },
+      })
+      return this.skippedHabitDispatchResponse({ agent: command.agent, habitName: habit.name, skipReason: "a duplicate, already tried twice this time" })
+    }
     const response = await this.startHabitRun(command, habit)
     const refused = (response.data as { decision?: PrivateTurnDecision } | undefined)?.decision
     if (!refused?.duplicateOf || !this.onlyRunWasLost(command.agent, habit, refused.duplicateOf)) return response
@@ -2102,14 +2119,17 @@ export class OuroDaemon {
   private onlyRunWasLost(agent: string, habit: HabitFile, receiptId: string): boolean {
     if (this.habitRuns.get(receiptId)?.ended) return false
     const nowMs = Date.now()
-    if (!evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs)?.due) return false
-    const sinceMs = cadenceDueSinceMs(habit.cadence, habit.lastRun, nowMs)
+    if (!evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs, habit.created)?.due) return false
+    return this.timerRunsSince(agent, habit.name, cadenceDueSinceMs(habit.cadence, habit.lastRun, nowMs)) === 1
+  }
+
+  /** How many runs of the habit a timer started since `sinceMs`. */
+  private timerRunsSince(agent: string, habitName: string, sinceMs: number): number {
     const ledgerPath = privateTurnLedgerPath(agent, { bundlesRoot: this.bundlesRoot, ...this.privateRuntimePolicyDeps })
-    const tried = readPrivateTurnLedger(ledgerPath).filter((row) => row.executable
+    return readPrivateTurnLedger(ledgerPath).filter((row) => row.executable
       && TIMER_HABIT_SOURCES.includes(row.triggerSource)
-      && row.originRefs.some((ref) => ref.kind === "habit" && ref.id === habit.name)
-      && Date.parse(row.decidedAt) >= sinceMs)
-    return tried.length === 1
+      && row.originRefs.some((ref) => ref.kind === "habit" && ref.id === habitName)
+      && Date.parse(row.decidedAt) >= sinceMs).length
   }
 
   private async runNativeRsvpHabit(

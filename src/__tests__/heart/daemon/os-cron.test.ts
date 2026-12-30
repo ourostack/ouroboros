@@ -81,6 +81,12 @@ describe("os-cron helpers", () => {
     })
   })
 
+  it("scheduleToCalendarInterval keeps a single weekday, and leaves out what launchd can't hold", () => {
+    expect(scheduleToCalendarInterval("0 9 * * 1")).toEqual({ Minute: 0, Hour: 9, Weekday: 1 })
+    expect(scheduleToCalendarInterval("0 9 * * 1-5")).toEqual({ Minute: 0, Hour: 9 })
+    expect(scheduleToCalendarInterval("0 9 15 * 1")).toEqual({ Minute: 0, Hour: 9, Day: 15 })
+  })
+
   it("scheduleToCalendarInterval returns null for all-wildcard", () => {
     expect(scheduleToCalendarInterval("* * * * *")).toBeNull()
   })

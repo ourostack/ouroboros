@@ -20,7 +20,7 @@ vi.mock("../../../nerves/runtime", () => ({
   emitNervesEvent: (...args: unknown[]) => mockEmitNervesEvent(...args),
 }))
 
-import { completeEnvDiscoveredCredentials, describeDiscoveredCredentialSource, discoverInstalledAgentCredentials, discoverWorkingProvider, scanEnvVarCredentials } from "../../../heart/daemon/provider-discovery"
+import { completeEnvDiscoveredCredentials, describeDiscoveredCredentialSource, discoverInstalledAgentCredentials, discoverWorkingProvider, guideCanOfferOnV2, scanEnvVarCredentials } from "../../../heart/daemon/provider-discovery"
 
 function emitTestEvent(testName: string): void {
   mockEmitNervesEvent({
@@ -293,6 +293,22 @@ describe("discoverInstalledAgentCredentials", () => {
     }))
 
     await expect(discoverInstalledAgentCredentials(["slugger"])).resolves.toEqual([])
+  })
+})
+
+describe("guideCanOfferOnV2", () => {
+  it.each<[string, AgentProvider, Record<string, string>, Record<string, string>, boolean]>([
+    ["an Anthropic key", "anthropic", { apiKey: "sk-made-up" }, {}, true],
+    ["an Anthropic key for a proxy", "anthropic", { apiKey: "sk-made-up" }, { baseUrl: "https://proxy.example.test" }, false],
+    ["a Claude sign-in token", "anthropic", { apiKey: "sk-ant-oat-made-up" }, {}, false],
+    ["an Anthropic record without an API key", "anthropic", { setupToken: "made-up" }, {}, false],
+    ["a MiniMax key", "minimax", { apiKey: "made-up" }, {}, true],
+    ["an OpenAI API key", "openai-codex", { apiKey: "sk-made-up" }, {}, true],
+    ["a Copilot token with its own address", "github-copilot", { githubToken: "made-up" }, { baseUrl: "https://copilot.example.test" }, true],
+    ["a provider ouro-v2 can't use here", "azure", { apiKey: "made-up" }, {}, false],
+  ])("%s", (_name, provider, credentials, providerConfig, offered) => {
+    emitTestEvent("guide offers on ouro-v2")
+    expect(guideCanOfferOnV2({ agentName: "slugger", provider, credentials, providerConfig })).toBe(offered)
   })
 })
 

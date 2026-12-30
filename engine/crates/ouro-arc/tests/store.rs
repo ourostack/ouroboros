@@ -516,39 +516,76 @@ fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
         let b = bundle();
         let db = bundle_db_path(b.path());
         let barrier = Arc::new(Barrier::new(THREADS));
+        let epoch = Instant::now();
         let mut handles = Vec::with_capacity(THREADS);
         for idx in 0..THREADS {
             let db = db.clone();
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
+                let open_start = epoch.elapsed().as_micros();
                 let (store, context) = ArcStore::open_with_setup_report(&db);
-                let store = store.unwrap_or_else(|e| {
-                    panic!("round {round} thread {idx} failed to open fresh db: {e} ({context})")
-                });
-                let version = store.schema_version().unwrap_or_else(|e| {
-                    panic!(
-                        "round {round} thread {idx} failed to read schema version: {e} ({context})"
+                let open_end = epoch.elapsed().as_micros();
+                let mut failed_at = open_end;
+                let mut phase = "open";
+                let mut schema_end = None;
+                let mut write_start = None;
+                let mut acquired = None;
+                let mut body_end = None;
+                let mut body_ok = false;
+                let mut write_end = None;
+                let result = (|| -> ouro_arc::Result<()> {
+                    let store = store?;
+                    phase = "schema_version";
+                    let version = store.schema_version();
+                    failed_at = epoch.elapsed().as_micros();
+                    schema_end = Some(failed_at);
+                    let version = version?;
+                    if version != ouro_arc::SCHEMA_VERSION {
+                        return Err(ArcError::Invalid {
+                            what: "schema version",
+                            detail: format!("expected {}, got {version}", ouro_arc::SCHEMA_VERSION),
+                        });
+                    }
+                    let id = format!("care-{idx}");
+                    let body = json!({"idx": idx});
+                    write_start = Some(epoch.elapsed().as_micros());
+                    // Same transaction and record operation as put_record; only timestamps
+                    // are taken while the write lock is held.
+                    let write = store.transaction(|tx| {
+                        acquired = Some(epoch.elapsed().as_micros());
+                        let result = tx.put_record("cares", &id, &body);
+                        body_end = Some(epoch.elapsed().as_micros());
+                        body_ok = result.is_ok();
+                        result
+                    });
+                    failed_at = epoch.elapsed().as_micros();
+                    write_end = Some(failed_at);
+                    phase = first_write_phase(acquired.is_some(), body_ok);
+                    write?;
+                    Ok(())
+                })();
+                let failure = result.err().map(|err| {
+                    let code = match &err {
+                        ArcError::Sqlite(err) => err.sqlite_error().map(|code| code.extended_code),
+                        _ => None,
+                    };
+                    (
+                        failed_at,
+                        format!("phase={phase}, error={err}, sqlite_code={code:?}"),
                     )
                 });
-                assert_eq!(
-                    version,
-                    ouro_arc::SCHEMA_VERSION,
-                    "round {round} thread {idx} schema version mismatch ({context})"
-                );
-                let id = format!("care-{idx}");
-                let body = json!({"idx": idx});
-                // This call includes SQLite's own busy wait, not just time holding the lock.
-                let started = Instant::now();
-                let write = store.put_record("cares", &id, &body);
-                let context = format!(
-                    "first_write_us={}, {context}",
-                    started.elapsed().as_micros()
-                );
-                write.unwrap_or_else(|e| {
-                    panic!("round {round} thread {idx} failed to write after open: {e} ({context})")
-                });
-                format!("round {round} thread {idx} opened fresh db: {context}")
+                let first_write_us = write_start.zip(write_end).map(|(start, end)| end - start);
+                OpenRoundReport {
+                    worker: idx,
+                    failure,
+                    context: format!(
+                        "round {round} thread {idx}: open_us=[{open_start},{open_end}], \
+                         schema_end_us={schema_end:?}, first_write_start_us={write_start:?}, \
+                         begin_return_us={acquired:?}, body_end_us={body_end:?}, \
+                         first_write_end_us={write_end:?}, first_write_us={first_write_us:?}, {context}"
+                    ),
+                }
             }));
         }
         // A waiter can fail before the writer commits. Join everyone before
@@ -558,15 +595,132 @@ fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
         for handle in handles {
             match handle.join() {
                 Ok(report) => reports.push(report),
-                Err(err) => failure = Some(err),
+                Err(err) if failure.is_none() => failure = Some(err),
+                Err(_) => {}
             }
         }
+        let lines = reports
+            .iter()
+            .map(OpenRoundReport::line)
+            .collect::<Vec<_>>();
         if let Some(failure) = failure {
-            eprintln!("{}", reports.join("\n"));
+            eprintln!(
+                "unexpected panic occurrence order is unknown\n{}",
+                lines.join("\n")
+            );
+            eprintln!("preserved disposable database: {}", b.keep().display());
             std::panic::resume_unwind(failure);
         }
-        verify_open_round(&db, THREADS, &reports);
+        if let Some(failure) = open_round_failure(&reports) {
+            eprintln!("{failure}");
+            eprintln!("preserved disposable database: {}", b.keep().display());
+            eprintln!(
+                "rerun: cargo test -p ouro-arc --locked \
+                 concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --nocapture"
+            );
+            panic!("fresh database round {round} failed");
+        }
+        if let Err(failure) = std::panic::catch_unwind(|| verify_open_round(&db, THREADS, &lines)) {
+            eprintln!("preserved disposable database: {}", b.keep().display());
+            std::panic::resume_unwind(failure);
+        }
     }
+}
+
+struct OpenRoundReport {
+    worker: usize,
+    failure: Option<(u128, String)>,
+    context: String,
+}
+
+impl OpenRoundReport {
+    fn line(&self) -> String {
+        match &self.failure {
+            Some((at, failure)) => format!("{}; returned_error_us={at}, {failure}", self.context),
+            None => format!("{}; outcome=ok", self.context),
+        }
+    }
+}
+
+fn earliest_open_failure(reports: &[OpenRoundReport]) -> Option<&OpenRoundReport> {
+    reports
+        .iter()
+        .filter_map(|report| {
+            report
+                .failure
+                .as_ref()
+                .map(|(at, _)| ((*at, report.worker), report))
+        })
+        .min_by_key(|(order, _)| *order)
+        .map(|(_, report)| report)
+}
+
+fn open_round_failure(reports: &[OpenRoundReport]) -> Option<String> {
+    earliest_open_failure(reports).map(|first| {
+        format!(
+            "earliest observed operation-return error: {}\n\
+             Common-epoch intervals show operation overlap, not the lock holder or cause. \
+             Migration lock timestamps are unavailable; setup durations are not a timeline. \
+             Write endpoints include transaction-wrapper overhead, not an SQLite-internal trace.\n{}",
+            first.line(),
+            reports.iter().map(OpenRoundReport::line).collect::<Vec<_>>().join("\n")
+        )
+    })
+}
+
+fn first_write_phase(acquired: bool, body_ok: bool) -> &'static str {
+    if !acquired {
+        "first_write_begin"
+    } else if !body_ok {
+        "first_write_body_or_rollback"
+    } else {
+        "first_write_commit"
+    }
+}
+
+#[test]
+fn fresh_open_failure_order_is_not_worker_join_order() {
+    let reports = [
+        OpenRoundReport {
+            worker: 0,
+            failure: Some((30, "late".into())),
+            context: "worker 0: open_us=[0,20]".into(),
+        },
+        OpenRoundReport {
+            worker: 2,
+            failure: Some((10, "early".into())),
+            context: "worker 2: open_us=[0,10]".into(),
+        },
+        OpenRoundReport {
+            worker: 1,
+            failure: Some((10, "tie".into())),
+            context: "worker 1: open_us=[0,10]".into(),
+        },
+        OpenRoundReport {
+            worker: 3,
+            failure: None,
+            context: "worker 3: open_us=[0,40]".into(),
+        },
+    ];
+    assert_eq!(earliest_open_failure(&reports).unwrap().worker, 1);
+    assert!(earliest_open_failure(&reports[3..]).is_none());
+    let failure = open_round_failure(&reports).unwrap();
+    assert!(
+        failure.starts_with(
+            "earliest observed operation-return error: worker 1: open_us=[0,10]; returned_error_us=10"
+        ),
+        "{failure}"
+    );
+    for report in &reports {
+        assert!(failure.contains(&report.line()), "{failure}");
+    }
+    assert!(open_round_failure(&reports[3..]).is_none());
+    assert_eq!(first_write_phase(false, false), "first_write_begin");
+    assert_eq!(
+        first_write_phase(true, false),
+        "first_write_body_or_rollback"
+    );
+    assert_eq!(first_write_phase(true, true), "first_write_commit");
 }
 
 fn verify_open_round(db: &std::path::Path, threads: usize, reports: &[String]) {

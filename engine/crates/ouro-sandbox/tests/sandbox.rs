@@ -867,6 +867,37 @@ fn a_command_a_signal_ended_has_the_code_a_shell_gives() {
     assert_eq!(out.exit_code, Some(137), "{out:?}");
 }
 
+/// The width and height are read outside the sandbox: `sips` exits 0 on a picture it broke.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_commands_convert_an_iphone_photo() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().canonicalize().unwrap();
+    let photo = include_bytes!("../../ouro-sense-host/tests/fixtures/four-corners-in-tiles.heic");
+    std::fs::write(work.join("photo.heic"), photo).unwrap();
+    let spec = net_deny()
+        .writes(&work)
+        .temp_dir(work.clone())
+        .timeout_ms(120_000);
+    let sb = real(&spec).expect("macOS enforces the profile");
+    for (from, format) in [("photo.heic", "jpeg"), ("photo.jpeg", "heic")] {
+        let made = format!("photo.{format}");
+        let convert = ["sips", "-s", "format", format, from, "--out", &made];
+        let out = run(&sb, &spec, &work, &convert);
+        assert_eq!(out.exit_code, Some(0), "{format}: {out:?}");
+        let read = std::process::Command::new("sips")
+            .args(["-g", "pixelWidth", "-g", "pixelHeight", &made])
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        let read = String::from_utf8_lossy(&read.stdout).into_owned();
+        assert!(
+            read.contains("pixelWidth: 160") && read.contains("pixelHeight: 100"),
+            "{format}: {read}"
+        );
+    }
+}
+
 /// As the owner and in a Friend's profile: exit codes are GNU's, and a command that starts others
 /// is stopped with them, so nothing holds the output open.
 #[cfg(target_os = "macos")]

@@ -100,6 +100,13 @@ describe("npm owner browser", () => {
       .resolves.toEqual({ username: "arimendelow", password: "pw", securityKey: { credentialId: "c" } })
     await expect(readOwner({ load: () => item({ password: "pw" }) })).rejects.toThrow("needs password and securityKey fields")
   })
+
+  it("names what isn't JSON in the vault without quoting it, since the healer posts the reason in public", async () => {
+    const item = (text: string) => ({ getCredentialStore: () => ({ getRawSecret: async () => text }) })
+    await expect(readOwner({ load: () => item("sk-made-up-key") })).rejects.toThrow(/^vault:slugger:ops\/npm\/arimendelow is not valid JSON$/)
+    await expect(readOwner({ load: () => item(JSON.stringify({ publicFields: {}, secretFields: { password: "pw", securityKey: "sk-made-up-key" } })) }))
+      .rejects.toThrow(/^vault:slugger:ops\/npm\/arimendelow field securityKey is not valid JSON$/)
+  })
 })
 
 describe("npm trust healer", () => {

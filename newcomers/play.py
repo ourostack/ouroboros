@@ -56,6 +56,7 @@ BOT: <only once Juniper has told you to make a Telegram bot or do something else
 GITHUB: <only once Juniper has given you a code to type at github.com/login/device and you have a GitHub account: just that code>
 ACCOUNT: <only once Juniper has told you which account or key to get: name the one you go and get>
 {"PC: <only once Juniper has told you what to do on your own Windows PC: exactly what you type or click there>" + chr(10) if who == "walt" else ""}ROSA: <what you ask Rosa to do, if Juniper needs something from her: she is around, and does it the same day>
+WAIT: <only when Juniper has said it is working on something and will write again: wait for its next message>
 PHONE: <a message you send on your phone, on Telegram, to the bot you made>
 STOP: <you give up or can't go on, or are finished: why, in one sentence>
 This chat happens in real time: only a minute or so passes between lines, so never say that an hour or a day has gone by.
@@ -76,11 +77,16 @@ say("Anthropic stand-in:", run("/usr/bin/curl", "-sS", "https://api.anthropic.co
 
 say(f"== {NAME}, played by {MODEL}, on", run("sw_vers", "-productVersion")[1], run(OURO, "--version")[1])
 f = H / "rosa.json"
-f.write_text(json.dumps({"agentName": "Juniper", "humanName": "Rosa", "helpWith": "keeping the house and family plans straight", "computer": run("hostname")[1], "provider": "github-copilot", "model": MODEL, "credentials": {"githubToken": ROSAS}})); f.chmod(0o600)
+f.write_text(json.dumps({"agentName": "Juniper", "humanName": "Rosa", "helpWith": "keeping the house and family plans straight", "computer": run("hostname")[1], "provider": "github-copilot", "model": MODEL, "credentials": {"githubToken": ROSAS}, "talk": {"on": "telegram", "token": tg.house_token, "id": "700551200"}})); f.chmod(0o600)
 made = run(OURO, "hatch", "--answers", f); f.unlink(); say("Rosa's agent:", made)
 if made[0]: sys.exit("Juniper couldn't be made, so nobody can start.")
 # The stand-in sites work with this copy of ouro-v2 alone, so it mustn't replace itself halfway.
 card = BUNDLES / "Juniper.ouro/agent.json"; card.write_text(json.dumps({**json.loads(card.read_text()), "autoUpdate": False}, indent=2))
+
+# Rosa has told Juniper who the newcomer is: the record is hers, with the newcomer's name, trust and Telegram id.
+rec = BUNDLES / "Juniper.ouro/friends"; theirs = json.loads((rec / "friend-rosa.json").read_text())
+theirs.update(id=f"friend-{who}", name=NAME, role="family", trustLevel="family"); theirs["externalIds"] = [{**x, "externalId": str(tg.person_id)} for x in theirs["externalIds"] if x["provider"] == "telegram"]
+(rec / f"friend-{who}.json").write_text(json.dumps(theirs, indent=2)); say("Rosa's family record for", NAME + ":", json.dumps(theirs))
 
 ROSA = f"""You are playing Rosa, a made-up person. Juniper is your own AI agent and runs on the Mac in your kitchen, which has one login the whole family shares, and you want to keep it that way. You're busy, friendly and not technical, but you can do a step on the Mac if it's spelled out. You don't share your own paid accounts. {'Walt, your neighbour, has his own Windows PC, and you are glad to have Juniper help him.' if who == 'walt' else f'You are happy for {NAME} to have an agent of their own on that Mac.'}
 {NAME} asks you things. Reply with exactly two lines:
@@ -97,11 +103,18 @@ def rosa(text):
         heard.append(f"(Juniper answered what you typed: {clean(out)})\n\n")
     return line(NAME) or "Rosa nods."
 
+heard_from = {}
+def news():
+    """What Juniper has written to the newcomer and they haven't read yet. An edited message counts again."""
+    new = [(m, s[0]) for m, s in sorted(list(tg.house_said.items())) if s[1] == tg.person_id and s[0].strip() and heard_from.get(m) != s[0]]
+    heard_from.update(new); return clean("\n".join(s for _, s in new))
+def listen(limit):
+    """Waits for Juniper to write, then until it has been still for 20 s: it edits a message while it writes it."""
+    at = time.time(); fresh = lambda: [s[2] for m, s in list(tg.house_said.items()) if s[1] == tg.person_id and s[0].strip() and heard_from.get(m) != s[0]]
+    while time.time() - at < limit and not ((f := fresh()) and time.time() - max(f) > 20): time.sleep(1)
+    return news(), round(time.time() - at)
 def juniper(text):
-    at = time.time()
-    code, out = run(OURO, "run-turn", "--agent", "Juniper", "--session", who, "--trust", "family", "--from", NAME, "--why", f"Rosa gave {NAME} this chat. {NAME} is family to her.", "--message", text, t=900)
-    if out.split("\n")[0].endswith("NO_REPLY"): out = "(Juniper read it and has nothing to add.)"
-    return code, clean(out), round(time.time() - at)
+    tg.write(NAME, text, house=True); return listen(600)
 
 def looked():
     for f in sorted((BUNDLES / "Juniper.ouro/state/sessions").glob("*.history.json")):
@@ -122,15 +135,20 @@ def pc(text):
     PC.append({"role": "user", "content": text}); got = ask(PC) or ""; PC.append({"role": "assistant", "content": got}); say("   the PC: " + got.replace("\n", "\n   ")); return got
 seen = [{"role": "system", "content": RULES}, {"role": "user", "content": "The chat with Juniper is open. Nothing has been said yet."}]
 started, ended, waited, bot_made, said = time.time(), "", 0, False, 0
-def back(text): seen.append({"role": "user", "content": text})
+def back(text):
+    late = news(); text += f"\n\nJuniper has also written: {late}" if late else ""; late and say("   Juniper, on its own: " + late.replace("\n", "\n   "))
+    seen.append({"role": "user", "content": text})
 # 30 lines and 45 minutes: chosen 2026-12-28 for this one run by slugger-mini-ouroboros-4134, to fit the job's hour. A guess.
 while said < 30 and time.time() - started < 45 * 60:
     line = (ask(seen) or "").strip().splitlines()[0]; seen.append({"role": "assistant", "content": line}); said += 1
     kind, _, rest = line.partition(":"); rest = rest.strip()
     say(f"\n[{round((time.time() - started) / 60, 1)} min] {NAME} {line}")
     if kind == "SAY":
-        code, out, took = juniper(rest); waited += took
-        say(f"   Juniper ({took} s, exit {code}): " + out.replace("\n", "\n   ")); back(f"Juniper: {out}" if code == 0 else "Juniper hasn't answered. Something seems wrong.")
+        out, took = juniper(rest); waited += took
+        say(f"   Juniper ({took} s): " + (out or "nothing").replace("\n", "\n   ")); back(f"Juniper: {out}" if out else "Juniper hasn't answered.")
+    elif kind == "WAIT":
+        out, took = listen(600); waited += took
+        say(f"   Juniper wrote again ({took} s): " + (out or "nothing").replace("\n", "\n   ")); back(f"Juniper: {out}" if out else "Ten minutes went by and Juniper hasn't written.")
     elif kind == "BOT":
         if "revoke" in rest.lower() and bot_made: tg.token = new_token(); back(f"BotFather answered: Your token for @{tg.username} was replaced with a new one: {tg.token}")
         elif bot_made: back(f"BotFather lists one bot of yours, @{tg.username}. Its API token: {tg.token}")

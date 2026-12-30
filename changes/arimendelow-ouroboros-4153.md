@@ -1,0 +1,4 @@
+- A habit set for certain days or several times a day, such as `0 9 * * 1` for Mondays at 9, is now caught up when its time was missed or a restart cut its run off. Within minutes of coming back, Ouro runs it once. Before this only daily and interval habits were caught up, so a missed weekly habit waited a week. This includes a habit's first run.
+- A weekly habit no longer runs every day on a Mac.
+- A new habit on an interval, such as `1d`, runs again when its next interval comes round if its first runs were all cut off. Before this it never ran again.
+- When both of a habit's runs at one time were cut off, launchd starts it again at its next time on a Mac. Before this launchd's wake was refused every time after that.

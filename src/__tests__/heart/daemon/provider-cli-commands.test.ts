@@ -6535,6 +6535,15 @@ describe("provider CLI command execution", () => {
       }),
     )).rejects.toThrow("missing required secret field secretApiKey")
 
+    mockVaultDeps.rawSecrets.set("Slugger:ops/registrars/porkbun/accounts/owner@example.test", "sk-made-up-key")
+    await expect(runOuroCli(
+      ["dns", "plan", "--agent", "Slugger", "--binding", "infra/dns/ouro.bot.binding.json"],
+      makeCliDeps(homeDir, bundlesRoot, {
+        fetchImpl: fetchMock as unknown as typeof fetch,
+        getRepoCwd: () => repoRoot,
+      }),
+    )).rejects.toThrow(/^vault item ops\/registrars\/porkbun\/accounts\/owner@example\.test is not valid JSON$/)
+
     mockVaultDeps.rawSecrets.set("Slugger:ops/registrars/porkbun/accounts/owner@example.test", JSON.stringify({
       schemaVersion: 1,
       kind: "ops-credential/porkbun",

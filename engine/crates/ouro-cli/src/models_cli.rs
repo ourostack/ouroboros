@@ -120,7 +120,7 @@ fn second_tested(agent: &AgentConfig, word: &str, tested: Value, noted: bool) ->
     let all = !asked.is_empty() && asked.iter().all(|one| one["answered_ms"].is_u64());
     if !all {
         let fix = format!(
-            "if GitHub refuses the sign-in, store another: {store}. Otherwise run this again"
+            "if GitHub refuses the sign-in, store another: {store}. If GitHub is down or limiting requests, wait and run this again"
         );
         let mut out = failure(
             "models",

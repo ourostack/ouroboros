@@ -242,6 +242,16 @@ function validateProviderCredentialPayload(value: unknown, expectedProvider?: Ag
   return value as unknown as ProviderCredentialVaultPayload
 }
 
+/** A vault item's text, parsed. `JSON.parse` quotes what it can't read, so its own error could give the start of a secret away. */
+export function parseVaultJson(raw: string, item: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown
+  } catch {
+    emitNervesEvent({ level: "error", component: "config/identity", event: "config.vault_item_not_json", message: "a vault item is not valid JSON", meta: { item } })
+    throw new Error(`vault item ${item} is not valid JSON`)
+  }
+}
+
 function recordFromPayload(payload: ProviderCredentialVaultPayload): ProviderCredentialRecord {
   return {
     provider: payload.provider,
@@ -254,7 +264,7 @@ function recordFromPayload(payload: ProviderCredentialVaultPayload): ProviderCre
 }
 
 export function parseProviderCredentialRecord(raw: string, provider: AgentProvider): ProviderCredentialRecord {
-  return recordFromPayload(validateProviderCredentialPayload(JSON.parse(raw) as unknown, provider))
+  return recordFromPayload(validateProviderCredentialPayload(parseVaultJson(raw, providerCredentialItemName(provider)), provider))
 }
 
 function missingPool(agentName: string, error = PROVIDER_CREDENTIAL_POOL_NOT_LOADED_ERROR): ProviderCredentialPoolReadResult {

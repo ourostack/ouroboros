@@ -6,6 +6,7 @@
 const os = require("os")
 const path = require("path")
 const edge = require("./edge-devtools.cjs")
+const { parseVaultJson } = require("./vault-json.cjs")
 
 const VAULT_AGENT = "slugger"
 const VAULT_ITEM = "ops/npm/arimendelow"
@@ -13,10 +14,10 @@ const CREDENTIAL_ACCESS = path.join(os.homedir(), ".ouro-cli/CurrentVersion/node
 
 /** The owner's npm sign-in from the vault: { username, password, securityKey }. */
 async function readOwner({ load = () => require(CREDENTIAL_ACCESS) } = {}) {
-  const item = JSON.parse(await load().getCredentialStore(VAULT_AGENT).getRawSecret(VAULT_ITEM, "password"))
+  const item = parseVaultJson(await load().getCredentialStore(VAULT_AGENT).getRawSecret(VAULT_ITEM, "password"), `vault:${VAULT_AGENT}:${VAULT_ITEM}`)
   const { password, securityKey } = item.secretFields
   if (!password || !securityKey) throw new Error(`vault:${VAULT_AGENT}:${VAULT_ITEM} needs password and securityKey fields`)
-  return { username: item.publicFields.username, password, securityKey: JSON.parse(securityKey) }
+  return { username: item.publicFields.username, password, securityKey: parseVaultJson(securityKey, `vault:${VAULT_AGENT}:${VAULT_ITEM} field securityKey`) }
 }
 
 // One profile kept between runs, so npm's bot-check clearance carries over: a fresh profile met the check every time once

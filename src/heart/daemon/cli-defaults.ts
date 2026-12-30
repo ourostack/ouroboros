@@ -53,7 +53,7 @@ import {
 } from "../auth/auth-flow"
 import { DEFAULT_PROVIDER_MODELS } from "../provider-models"
 import type { OuroCliDeps, DiscoveredCredential, GuideForV2 } from "./cli-types"
-import { completeEnvDiscoveredCredentials, describeDiscoveredCredentialSource, discoverInstalledAgentCredentials, scanEnvVarCredentials } from "./provider-discovery"
+import { completeEnvDiscoveredCredentials, describeDiscoveredCredentialSource, discoverInstalledAgentCredentials, guideCanOfferOnV2, scanEnvVarCredentials } from "./provider-discovery"
 import {
   cacheProviderCredentialRecords,
   createProviderCredentialRecord,
@@ -668,8 +668,7 @@ export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string
   }
 
   const offered: AgentProvider[] = forV2 ? V2_PROVIDERS : ["anthropic", "azure", "minimax", "openai-codex", "github-copilot"]
-  const canUse = (cred: DiscoveredCredential): boolean => !forV2
-    || (offered.includes(cred.provider) && (cred.provider === "github-copilot" || (typeof cred.credentials.apiKey === "string" && !cred.credentials.apiKey.startsWith("sk-ant-oat"))))
+  const canUse = (cred: DiscoveredCredential): boolean => !forV2 || guideCanOfferOnV2(cred)
   const say = (text: string): void => { process.stdout.write(`${text}\n`) }
   const collectCredentials = async (provider: AgentProvider): Promise<HatchCredentialsInput | null> => {
     if (forV2 && provider !== "github-copilot") {

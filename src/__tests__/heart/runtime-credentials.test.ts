@@ -1129,6 +1129,22 @@ describe("runtime credentials vault config", () => {
     expect(nonObjectConfig.error).toContain("config must be an object")
   })
 
+  it("names an item that isn't JSON without quoting its text", async () => {
+    emitTestEvent("runtime credentials not JSON")
+    mockCredentialStore.items.set(RUNTIME_CONFIG_ITEM_NAME, {
+      username: "runtime/config",
+      password: "sk-made-up-key",
+      createdAt: "2026-04-14T00:00:00.000Z",
+    })
+
+    expect(await refreshRuntimeCredentialConfig("slugger")).toEqual({
+      ok: false,
+      reason: "unavailable",
+      itemPath: "vault:slugger:runtime/config",
+      error: "vault item runtime/config is not valid JSON",
+    })
+  })
+
   it("can preserve a cached runtime/config snapshot when the vault is temporarily unavailable", async () => {
     emitTestEvent("runtime credentials preserve cached")
 

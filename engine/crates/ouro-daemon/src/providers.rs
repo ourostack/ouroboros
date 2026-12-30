@@ -36,7 +36,7 @@ pub struct FallbackTarget {
 
 /// Maps a lane's provider name and a credential to adapter settings.
 /// GitHub Copilot accepts either a plain token string (auto token exchange with direct bearer
-/// fallback on 401/403) or a JSON credential payload `{"token"|"githubToken", "base_url"|"baseUrl",
+/// fallback on 401/403/404) or a JSON credential payload `{"token"|"githubToken", "base_url"|"baseUrl",
 /// "integration_id"?}` for direct GHE/enterprise/CLI bearer auth.
 pub fn provider_settings(provider: &str, credential: &str) -> Result<ProviderSettings> {
     match provider {

@@ -25,6 +25,8 @@ const SECOND: &str = "github_pat_second_0123456789";
 const NEWER: &str = "github_pat_newer_0123456789";
 const NOT_LICENSED: (u16, &str) = (403, "unauthorized: not licensed to use Copilot\n");
 const REVOKED: (u16, &str) = (401, "Bad credentials");
+/// What GitHub answers a fine-grained token at the swap (ourostack/ouroboros#3851).
+const NOT_SWAPPED: (u16, &str) = (404, r#"{"message":"Not Found"}"#);
 const OUT_OF_QUOTA: (u16, &str) = (402, "you have no quota left");
 
 /// What GitHub answers one token at the swap, the model listing and the model call. `None` is what
@@ -435,6 +437,40 @@ fn the_spare_is_checked_without_asking_a_model() {
         agent.sign_in("github-copilot")["refused"]["of_listings"],
         false
     );
+}
+
+#[test]
+fn a_fine_grained_spare_answers_as_it_is_and_says_when_it_ends() {
+    let agent = two();
+    let swap = |refusal| Takes {
+        swap: Some(refusal),
+        ..Takes::default()
+    };
+    agent.github.set(SECOND, swap(NOT_SWAPPED));
+    *agent.github.end.lock().unwrap() = Some(Ok("1970-02-01 00:00:00 UTC"));
+    let test = || {
+        let redactor = SecretRedactor::new();
+        test_second_sign_in(&config(), &agent.creds, &context(&agent), &redactor)["asked"].clone()
+    };
+    let asked = test();
+    for one in asked.as_array().unwrap() {
+        assert!(one["answered_ms"].is_number(), "{asked}");
+    }
+    let told = checked(&agent);
+    assert_eq!(told.ends[0]["ends_ms"], 31 * 86_400_000u64);
+    assert_eq!(agent.sign_in(SECOND_COPILOT)["refused"], Value::Null);
+
+    agent.github.set(FIRST, Takes::all(REVOKED));
+    assert_eq!(agent.ask().unwrap(), "Here.");
+
+    // A swap that fails says that it was the swap.
+    agent.github.set(SECOND, swap((503, "down")));
+    let asked = test();
+    for one in asked.as_array().unwrap() {
+        let error = one["error"].as_str().unwrap();
+        let says = "Copilot token exchange failed: HTTP 503";
+        assert!(error.contains(says), "{asked}");
+    }
 }
 
 #[test]

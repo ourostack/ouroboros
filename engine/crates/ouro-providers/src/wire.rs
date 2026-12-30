@@ -276,6 +276,33 @@ pub fn retry_after_hint_ms(err: &ModelError) -> Option<u64> {
     }
 }
 
+/// `err` from the exchange of a sign-in for a provider's token, before any model was asked. It
+/// names the exchange, and keeps what decides a retry or a move to another provider. A refusal, or
+/// a request found wrong, is about the exchange: not a model's answer, nor a turn to repair.
+pub(crate) fn exchange_error(err: ModelError) -> ModelError {
+    const EXCHANGE: &str = "Copilot token exchange failed";
+    match err {
+        ModelError::RateLimited { retry_after_ms } => {
+            let wait = retry_after_ms.map(|ms| format!("{RETRY_MARKER}{ms}]"));
+            ModelError::Unavailable(format!(
+                "{EXCHANGE}: GitHub is limiting requests{}",
+                wait.unwrap_or_default()
+            ))
+        }
+        ModelError::Unavailable(why) => ModelError::Unavailable(format!("{EXCHANGE}: {why}")),
+        ModelError::Unreachable(why) => ModelError::Unreachable(format!("{EXCHANGE}: {why}")),
+        ModelError::QuotaExhausted(why) => ModelError::QuotaExhausted(format!("{EXCHANGE}: {why}")),
+        ModelError::Refused(_) => ModelError::Invalid(format!("{EXCHANGE}: refused by a policy")),
+        ModelError::Invalid(why)
+        | ModelError::InvalidRequest(why)
+        | ModelError::ContextOverflow(why)
+        | ModelError::UnsupportedModel(why) => ModelError::Invalid(format!("{EXCHANGE}: {why}")),
+        ModelError::SignInRefused { .. }
+        | ModelError::SignInMissing { .. }
+        | ModelError::Cancelled => err,
+    }
+}
+
 /// Update only the wait on a cached error, preserving the provider's cause and its type.
 pub(crate) fn with_remaining_wait(err: &ModelError, remaining_ms: u64) -> ModelError {
     let mut cached = err.clone();
@@ -432,7 +459,11 @@ pub fn send_checked(
     transport: &dyn HttpTransport,
     req: HttpRequest,
 ) -> Result<HttpResponse, ModelError> {
-    let resp = transport.send(req).map_err(map_transport_error)?;
+    checked(transport.send(req).map_err(map_transport_error)?)
+}
+
+/// `resp` as it came (unread) for 2xx, or the error it stands for.
+pub(crate) fn checked(resp: HttpResponse) -> Result<HttpResponse, ModelError> {
     if (200..300).contains(&resp.status) {
         return Ok(resp);
     }

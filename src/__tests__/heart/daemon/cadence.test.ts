@@ -5,6 +5,8 @@ import {
   parseCadenceToMs,
   cadenceFallbackDelayMs,
   DEFAULT_CADENCE_MS,
+  cadenceDueSinceMs,
+  cadenceOccurrenceStartMs,
   cadenceRetrySuffix,
   evaluateCadenceDue,
   nextCadenceRunAt,
@@ -165,17 +167,18 @@ describe("fixed-time cadence helpers", () => {
     // 14 hours after the lost 07:20 run, as on 2026-11-25.
     expect(cadenceRetrySuffix("30m", lastRun, lastRunMs + 14 * 60 * minute)).toBe(":retry:27")
     expect(cadenceRetrySuffix("30m", null, lastRunMs)).toBe("")
+    expect(cadenceRetrySuffix("30m", null, lastRunMs + 29 * minute, lastRun)).toBe("")
+    expect(cadenceRetrySuffix("30m", null, lastRunMs + 60 * minute, lastRun)).toBe(":retry:2")
+    expect(cadenceRetrySuffix("30m", null, lastRunMs, "someday")).toBe("")
     expect(cadenceRetrySuffix("30m", "not-a-date", lastRunMs)).toBe("")
     expect(cadenceRetrySuffix("0 10 * * *", lastRun, lastRunMs + 3 * 24 * 60 * minute)).toBe("")
   })
 
-  it("rejects invalid fixed daily cron shapes in timing helpers", () => {
+  it("rejects invalid cron shapes in timing helpers", () => {
     const now = new Date(2026, 6, 9, 9, 30, 0, 0)
 
     expect(nextCadenceRunAt(null as never, now)).toBeNull()
     expect(nextCadenceRunAt("nonsense", now.toISOString())).toBeNull()
-    expect(nextCadenceRunAt("0 10 1 * *", now.getTime())).toBeNull()
-    expect(nextCadenceRunAt("*/10 10 * * *", now.getTime())).toBeNull()
     expect(nextCadenceRunAt("0 x * * *", now.getTime())).toBeNull()
     expect(nextCadenceRunAt("60 10 * * *", now.getTime())).toBeNull()
     expect(nextCadenceRunAt("0 24 * * *", now.getTime())).toBeNull()
@@ -198,6 +201,67 @@ describe("fixed-time cadence helpers", () => {
       elapsedMs: Infinity,
       occurrenceId: null,
     })
+  })
+})
+
+describe("cron cadences that aren't daily", () => {
+  // Thursday 9 July 2026, 09:30 local time.
+  const now = new Date(2026, 6, 9, 9, 30).getTime()
+  const local = (month: number, day: number, hour: number, minute = 0, year = 2026): string => new Date(year, month - 1, day, hour, minute).toISOString()
+  const id = (occurrence: string, raw: string): string => `cron:${occurrence}:cadence:${raw}`
+
+  it.each([
+    ["weekly", "0 9 * * 1", local(7, 6, 9), local(7, 13, 9)],
+    ["weekly, by name", "0 9 * * mon", local(7, 6, 9), local(7, 13, 9)],
+    ["Sunday as 7", "0 9 * * 7", local(7, 5, 9), local(7, 12, 9)],
+    ["a range ending on Sunday", "0 9 * * 6-7", local(7, 5, 9), local(7, 11, 9)],
+    ["weekdays", "0 17 * * 1-5", local(7, 8, 17), local(7, 9, 17)],
+    ["monthly", "0 10 1 * *", local(7, 1, 10), local(8, 1, 10)],
+    ["quarterly, by name", "0 10 1 JAN,APR,JUL,OCT *", local(7, 1, 10), local(10, 1, 10)],
+    ["twice a day", "0 9,17 * * *", local(7, 9, 9), local(7, 9, 17)],
+    ["every ten minutes in one hour", "*/10 10 * * *", local(7, 8, 10, 50), local(7, 9, 10)],
+    ["every other hour from 1", "15 1/2 * * *", local(7, 9, 9, 15), local(7, 9, 11, 15)],
+    ["a stepped range", "0 8-12/2 * * *", local(7, 9, 8), local(7, 9, 10)],
+    ["either day when both are set", "0 9 8 * 1", local(7, 8, 9), local(7, 13, 9)],
+    ["a leap day", "0 0 29 2 *", local(2, 29, 0, 0, 2024), local(2, 29, 0, 0, 2028)],
+  ])("finds the last and next time: %s", (_name, raw, previous, next) => {
+    expect(nextCadenceRunAt(raw, now)).toBe(next)
+    expect(cadenceFallbackDelayMs(raw, now)).toBe(Date.parse(next) - now)
+    expect(cadenceDueSinceMs(raw, null, now)).toBe(Date.parse(previous))
+    expect(evaluateCadenceDue(raw, new Date(Date.parse(previous) - 1).toISOString(), now)).toEqual({
+      due: true, elapsedMs: now - Date.parse(previous), occurrenceId: id(previous, raw),
+    })
+    expect(evaluateCadenceDue(raw, new Date(Date.parse(previous) + 1).toISOString(), now)).toMatchObject({ due: false, occurrenceId: null })
+  })
+
+  it.each([
+    "0 10 0 * *", "0 10 32 * *", "0 10 * 13 *", "0 10 * * 8", "0 10 * * noday", "0 10 5-1 * *", "0 10 1- * *", "0 10 1-2-3 * *",
+    "*/0 10 * * *", "*/ 10 * * *", "1/2/3 10 * * *", "1, 10 * * *", "*-5 10 * * *", "0 10 30 2 *",
+  ])("has no time for a cron that is invalid or never comes: %s", (raw) => {
+    expect(nextCadenceRunAt(raw, now)).toBeNull()
+    expect(evaluateCadenceDue(raw, null, now)).toBeNull()
+  })
+
+  it("runs a habit that has never run once a time has come since it was made", () => {
+    const weekly = (created: string | null, at = now): boolean => evaluateCadenceDue("0 9 * * 1", null, at, created)!.due
+    expect(weekly("2026-07-01")).toBe(true)
+    expect(weekly("2026-07-06")).toBe(true)
+    expect(weekly("2026-07-07")).toBe(false)
+    expect(weekly(local(7, 6, 10))).toBe(false)
+    expect(weekly(null)).toBe(false)
+    expect(weekly("someday")).toBe(false)
+    expect(weekly(null, new Date(2026, 6, 13, 9, 1).getTime())).toBe(true)
+    expect(evaluateCadenceDue("0 9 * * 1", "not-a-date", now)!.due).toBe(false)
+  })
+})
+
+describe("cadenceOccurrenceStartMs", () => {
+  it("starts an interval habit's occurrence where its id changes", () => {
+    const from = "2026-07-09T12:00:00.000Z"
+    const at = (minutes: number): number => Date.parse(from) + minutes * 60_000
+    expect(cadenceOccurrenceStartMs("30m", from, at(59), null)).toBe(at(30))
+    expect(cadenceOccurrenceStartMs("30m", null, at(60), from)).toBe(at(60))
+    expect(cadenceOccurrenceStartMs("30m", null, at(60), null)).toBe(0)
   })
 })
 

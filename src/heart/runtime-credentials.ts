@@ -4,6 +4,7 @@ import { getCredentialStore } from "../repertoire/credential-access"
 import { getAgentName, PROVIDER_CREDENTIALS, type AgentProvider } from "./identity"
 import {
   cacheProviderCredentialRecords,
+  parseVaultJson,
   refreshProviderCredentialPool,
   splitProviderCredentialFields,
   upsertProviderCredential,
@@ -563,7 +564,7 @@ async function refreshRuntimeCredentialConfigItem(
   try {
     const store = getCredentialStore(agentName)
     const raw = await store.getRawSecret(itemName, "password")
-    const payload = validateRuntimeCredentialPayload(JSON.parse(raw) as unknown)
+    const payload = validateRuntimeCredentialPayload(parseVaultJson(raw, itemName))
     const result = resultFromPayloadForItem(agentName, itemName, payload)
     emitNervesEvent({
       component: "config/identity",

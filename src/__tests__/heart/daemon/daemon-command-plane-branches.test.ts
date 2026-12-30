@@ -4585,12 +4585,13 @@ describe("daemon command plane branches", () => {
     const { daemon, processManager } = make(socketPath, bundlesRoot, { privateRuntimePolicyDeps: policyDeps })
     processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot()])
 
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 6, 9, 10, 1) })
     const poke = await daemon.handleCommand({
       kind: "habit.poke",
       agent: "slugger",
       habitName: "rsvp-wedding",
       trigger: "launchd",
-    })
+    }).finally(() => vi.useRealTimers())
 
     expect(poke).toMatchObject({
       ok: false,
@@ -4715,12 +4716,13 @@ describe("daemon command plane branches", () => {
     const { daemon, processManager } = make(socketPath, bundlesRoot, { privateRuntimePolicyDeps: policyDeps, rsvpHabitRunner })
     processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot()])
 
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 6, 9, 10, 1) })
     const poke = await daemon.handleCommand({
       kind: "habit.poke",
       agent: "slugger",
       habitName: "rsvp-wedding",
       trigger: "launchd",
-    })
+    }).finally(() => vi.useRealTimers())
 
     expect(poke).toMatchObject({
       ok: true,
@@ -4734,7 +4736,7 @@ describe("daemon command plane branches", () => {
       bundlesRoot,
       habitName: "rsvp-wedding",
       trigger: "launchd",
-      occurrenceId: "launchd:first-run:0 10 * * *",
+      occurrenceId: `launchd:fixed-daily:${new Date(2026, 6, 9, 10).toISOString()}:cadence:0 10 * * *`,
     }))
     expect(policyDeps.evaluatePolicy).not.toHaveBeenCalled()
     expect(fs.existsSync(ledgerPath)).toBe(false)

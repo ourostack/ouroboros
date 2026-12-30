@@ -1,0 +1,1 @@
+- `ouro-v2 down` says it stopped the daemon even when the daemon's last reply was lost on the way. It could call that daemon's record stale instead.

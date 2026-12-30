@@ -67,13 +67,15 @@ function scheduleToCalendarInterval(schedule: string): Record<string, number> | 
   const parts = schedule.trim().split(/\s+/)
   if (parts.length !== 5) return null
 
-  const [minute, hour, day, month] = parts
+  const [minute, hour, day, month, weekday] = parts
   const result: Record<string, number> = {}
 
   if (minute !== "*" && !/^\*\//.test(minute!)) result.Minute = parseInt(minute!, 10)
   if (hour !== "*" && !/^\*\//.test(hour!)) result.Hour = parseInt(hour!, 10)
   if (day !== "*") result.Day = parseInt(day!, 10)
   if (month !== "*") result.Month = parseInt(month!, 10)
+  // One launchd entry can't hold a weekday range or "either day"; a habit's own due check settles those.
+  if (day === "*" && /^\d$/.test(weekday!)) result.Weekday = parseInt(weekday!, 10)
 
   return Object.keys(result).length > 0 ? result : null
 }
