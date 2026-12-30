@@ -636,6 +636,18 @@ struct State {
     /// When this copy's own note last reached the remote.
     noted_ms: u64,
     notes: u32,
+    /// When each thing last worked here, for [`Note::worked`].
+    worked: BTreeMap<String, u64>,
+    /// What the last note that went out said worked here.
+    told_worked: HashSet<String>,
+    /// For [`Note::before`].
+    before: Option<Before>,
+    /// What this machine's last note said worked has been taken over from it.
+    recalled: bool,
+    /// For [`Note::older`].
+    older: bool,
+    /// For [`Note::lost`].
+    lost: bool,
     settle_until: u64,
     /// Since when each sense every copy hears has not been connected here.
     without_since: HashMap<String, u64>,
@@ -659,18 +671,6 @@ struct State {
     asked: HashMap<String, (u64, u64, u64)>,
     /// The texts timed here lately.
     shown: Vec<texts::ShownText>,
-    /// When each thing last worked here, for [`Note::worked`].
-    worked: BTreeMap<String, u64>,
-    /// What the last note that went out said worked here.
-    told_worked: HashSet<String>,
-    /// For [`Note::before`].
-    before: Option<Before>,
-    /// What this machine's last note said worked has been taken over from it.
-    recalled: bool,
-    /// For [`Note::older`].
-    older: bool,
-    /// For [`Note::lost`].
-    lost: bool,
 }
 
 /// Where the notes go.
@@ -1123,8 +1123,29 @@ impl Copies {
     /// This copy's note as things stand. The caller holds the repository.
     fn note(&self, now: u64, stopped: bool) -> Result<Note, String> {
         // It replaces the last one, so it says what that one did.
-        if !lock(&self.state).recalled {
-            self.recall_working(false);
+        let (recalled, read_ms) = {
+            let state = lock(&self.state);
+            (state.recalled, state.read_ms)
+        };
+        if !recalled {
+            // It may be written before the first beat has read the last one, as when a machine is
+            // declared lost while the vault is asked for the key.
+            if read_ms == 0 {
+                key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
+                let refs = format!("+{REFS}*:{REFS}*");
+                self.git(
+                    &[
+                        "fetch",
+                        "-q",
+                        "--no-tags",
+                        "--no-filter",
+                        &self.place.remote,
+                        &refs,
+                    ],
+                    None,
+                )?;
+            }
+            self.recall_working(true);
         }
         // Taken before the store is read: work that ends in between still reads as going on.
         let mut acting = lock(&self.state).acting.clone();
@@ -1356,13 +1377,6 @@ impl Copies {
     /// Publishes this copy's note.
     fn publish(&self, stopped: bool) -> Result<(), String> {
         let _git = lock(&self.git);
-        // The first note may go out before the first beat has read the last one, as when a machine
-        // is declared lost while the vault is asked for the key.
-        if !lock(&self.state).recalled {
-            key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
-            self.fetch_notes()?;
-            self.recall_working(true);
-        }
         let now = self.clock.now_ms();
         let note = self.note(now, stopped)?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
@@ -1401,24 +1415,6 @@ impl Copies {
         Ok(())
     }
 
-    /// Brings every copy's note from the remote. The caller holds the repository.
-    fn fetch_notes(&self) -> Result<String, String> {
-        let refs = format!("+{REFS}*:{REFS}*");
-        self.git(
-            &[
-                "fetch",
-                "-q",
-                "--prune",
-                "--no-tags",
-                // Else a bundle that is a partial clone has git keep every note for good.
-                "--no-filter",
-                &self.place.remote,
-                &refs,
-            ],
-            None,
-        )
-    }
-
     /// Drops the notes that newer ones replaced. The caller holds the repository.
     fn tidy(&self) {
         // Git never drops what a pack with this mark holds. Reads made while the bundle is a
@@ -1436,7 +1432,20 @@ impl Copies {
     fn read(&self, connected: &[String]) -> Result<(), String> {
         let _git = lock(&self.git);
         let from = self.clock.now_ms();
-        let fetched = self.fetch_notes();
+        let refs = format!("+{REFS}*:{REFS}*");
+        let fetched = self.git(
+            &[
+                "fetch",
+                "-q",
+                "--prune",
+                "--no-tags",
+                // Else a bundle that is a partial clone has git keep every note for good.
+                "--no-filter",
+                &self.place.remote,
+                &refs,
+            ],
+            None,
+        );
         // Offline, what was last read still says who is around.
         let read = read_notes(&self.place);
         let fetched = fetched.and_then(|_| match read {
@@ -2604,6 +2613,8 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
         hours: 3,
     };
     let board = |at| view.board(at, None).render().unwrap();
+    // Its bundle has no remote to read its last note from.
+    lock(&peer.state).recalled = true;
     let mut note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
     hear(note.clone());
     let seen = board(now);

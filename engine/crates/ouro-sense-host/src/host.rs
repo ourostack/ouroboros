@@ -47,7 +47,7 @@ use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
 use ouro_sense_sdk::{
     ActionAuthorize, ActionCancel, ActionName, ActionRequest, ActionResult, AttachmentRef, BargeIn,
     ComposedUi, ContentBlock, Decision, DeliveryReceipt, Frame, HandshakeParams, HandshakeResult,
-    HealthReport, InboundAck, InboundParams, NO_PROBE, OutboundKind, OutboundParams, PauseParams,
+    HealthReport, InboundAck, InboundParams, OutboundKind, OutboundParams, PauseParams,
     ReactionParams, RpcError, SILENT_BEATS, TypingParams, TypingState, UiAction, UiFact, UiStyle,
     code, method,
 };
@@ -7530,7 +7530,7 @@ impl Host {
             Ok(v) => Ok((v["says"].as_str().map(str::to_string), false)),
             // One that has a test but can't run it yet says something else.
             Err(LinkError::Rejected(e)) if e.code == code::UNSUPPORTED => {
-                Ok((None, e.message == NO_PROBE))
+                Ok((None, e.message == ouro_sense_sdk::NO_PROBE))
             }
             // A sense built before the method existed doesn't know it.
             Err(LinkError::Rejected(e)) if e.code == code::METHOD_NOT_FOUND => Ok((None, false)),
