@@ -197,7 +197,8 @@ impl Rest {
         let (Some(chat), Ok(to)) = (&self.reply, tools::destination(input)) else {
             return;
         };
-        if to.sense != chat.sense || to.conversation_id != chat.conversation_id {
+        let (conversation, thread) = ouro_arc::split_thread(&chat.sense, &chat.conversation_id);
+        if to.sense != chat.sense || to.conversation_id != conversation || to.thread_id != thread {
             return;
         }
         let confirmed = if error {
@@ -308,13 +309,17 @@ impl Rest {
         let questions = owed.len();
         if let Some(to) = &req.reply_to {
             let transport = req.transport.as_deref().unwrap_or(&to.sense);
-            if let Ok(messages) = store.owed_in_chat(
-                transport,
-                &to.conversation_id,
-                now.saturating_sub(OWED_WINDOW_MS),
-            ) {
+            let (chat, thread) = ouro_arc::split_thread(transport, &to.conversation_id);
+            if let Ok(messages) =
+                store.owed_in_chat(transport, chat, now.saturating_sub(OWED_WINDOW_MS))
+            {
                 for m in messages {
                     let p = &m.payload["params"];
+                    if !ouro_arc::UNIFIED_THREAD_TRANSPORTS.contains(&transport)
+                        && p["thread_id"].as_str() != thread
+                    {
+                        continue;
+                    }
                     let text = p["content_blocks"]
                         .as_array()
                         .into_iter()

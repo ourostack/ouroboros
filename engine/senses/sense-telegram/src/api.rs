@@ -102,7 +102,11 @@ impl TelegramApi {
             "text": text,
         });
         if let Some(obj) = payload.as_object_mut() {
-            if let Some(topic) = thread.and_then(|s| s.parse::<i64>().ok()) {
+            if let Some(id) = thread {
+                let topic = id.parse::<i64>().ok()
+                    .filter(|topic| *topic > 0 && topic.to_string() == id)
+                    .ok_or_else(|| RpcError::new(code::TERMINAL,
+                        "invalid Telegram topic: copy the session id from `peek_session` or use the chat id alone for the main chat"))?;
                 obj.insert("message_thread_id".into(), json!(topic));
             }
             if let Some(reply) = reply_to.and_then(|s| s.parse::<i64>().ok()) {
