@@ -1017,6 +1017,7 @@ fn an_already_visible_or_pending_original_answer_is_not_sent_twice() {
             "pending",
             "refused",
             "unknown",
+            "unknown-final",
             "correction",
             "newer",
         ] {
@@ -1098,6 +1099,12 @@ fn an_already_visible_or_pending_original_answer_is_not_sent_twice() {
                         entering.recv_timeout(T).unwrap();
                     }
                     let question = if mode == "newer" { "k2" } else { "k1" };
+                    if mode == "unknown-final" {
+                        *chat.rec.next_refusal.lock().unwrap() = Some(RpcError::new(
+                            code::RETRYABLE,
+                            "synthetic lost final acknowledgment",
+                        ));
+                    }
                     let answer = Handed {
                         from: "cli:dispatch",
                         text: "The van comes at noon.",
@@ -1130,19 +1137,21 @@ fn an_already_visible_or_pending_original_answer_is_not_sent_twice() {
                             ack.send(()).unwrap();
                         }
                         let result = sender.join().unwrap();
-                        if mode == "unknown" {
-                            assert!(result.unwrap_err().contains("unconfirmed"));
+                        if mode == "unknown-final" {
+                            assert!(result.unwrap_err().contains("failed to deliver"));
                             assert!(
                                 chat.rig
                                     .store
                                     .get_side_effect("dispatch")
                                     .unwrap()
+                                    .unwrap()
+                                    .receipt
                                     .is_none()
                             );
                         } else {
                             let (id, replayed) = result.unwrap();
                             assert_eq!(id, "ext-1");
-                            assert_eq!(replayed, !matches!(mode, "refused" | "newer"));
+                            assert!(!replayed);
                             assert!(
                                 chat.rig
                                     .store

@@ -143,10 +143,7 @@ pub struct Alert {
 }
 
 impl Host {
-    fn visible_direct_answer(
-        &self,
-        params: &OutboundParams,
-    ) -> Result<Option<KnownDelivery>, String> {
+    fn matching_original_stream(&self, params: &OutboundParams) -> Result<Option<String>, String> {
         if params.composed_ui.is_some() || !params.attachments.is_empty() {
             return Ok(None);
         }
@@ -173,18 +170,13 @@ impl Host {
         let mut booking = lock(&self.inner.idle.0);
         loop {
             let shown = lock(&stream);
-            if let Some(shown) = shown.seen.as_ref().filter(|shown| matches(&shown.answer)) {
-                return Ok(Some(shown.delivery.clone()));
-            }
             let pending = shown.pending.as_ref().is_some_and(matches);
-            let uncertain = shown.uncertain.iter().any(matches);
+            let acknowledged = shown.seen.as_ref().filter(|shown| matches(shown));
+            let uncertain = shown.uncertain.iter().find(|shown| matches(shown));
+            let stream_id = acknowledged.or(uncertain).map(|shown| shown.key.clone());
             drop(shown);
             if !pending {
-                return if uncertain {
-                    Err("The matching original stream is unconfirmed; not sent again. Check the original message before retrying.".into())
-                } else {
-                    Ok(None)
-                };
+                return Ok(stream_id);
             }
             self.emit(
                 "answer_waiting_beside",
@@ -3782,16 +3774,12 @@ impl Host {
             let mut shown = lock(&stream.seen);
             shown.pending = None;
             match sent {
-                Ok((_, receipt, source_key)) => {
-                    shown.seen = Some(VisibleStream {
-                        answer,
-                        delivery: KnownDelivery {
-                            source_key,
-                            receipt,
-                            at_ms: self.now(),
-                        },
-                    });
-                    self.note_writing(ctx.job, true, true);
+                Ok((receipt, _, _)) => {
+                    // A stream RPC can acknowledge buffered words; only its final confirms them.
+                    shown.seen = Some(answer);
+                    if !receipt.external_message_id.trim().is_empty() {
+                        self.note_writing(ctx.job, true, true);
+                    }
                 }
                 Err(error) => {
                     stream.failed = true;
@@ -6601,7 +6589,7 @@ impl Host {
         } else {
             thread_id
         };
-        let params = OutboundParams {
+        let mut params = OutboundParams {
             meta: SenseLink::blank_meta(),
             idempotency_key: idempotency_key.into(),
             transport,
@@ -6617,6 +6605,19 @@ impl Host {
                 .map(OutboundMedia::attachment_ref)
                 .collect(),
         };
+        if attachments.is_empty() {
+            if let Some(sent) = kept.as_ref() {
+                let saved: OutboundParams =
+                    serde_json::from_value(sent.payload.clone()).map_err(|error| {
+                        format!("could not read the saved send's envelope: {error}")
+                    })?;
+                params.kind = saved.kind;
+                params.stream_id = saved.stream_id;
+            } else if let Some(stream_id) = self.matching_original_stream(&params)? {
+                params.kind = OutboundKind::StreamFinal;
+                params.stream_id = Some(stream_id);
+            }
+        }
         self.send_unprompted(&link, &params)
     }
 
@@ -6862,10 +6863,7 @@ impl Host {
             return Ok((receipt_message_id(&receipt, idempotency_key), true));
         }
         let imessage = sense_id == "imessage" && params.transport == "imessage";
-        let (mut delivery, uncertain) = match self.visible_direct_answer(params) {
-            Ok(delivery) => (delivery, None),
-            Err(error) => (None, Some(error)),
-        };
+        let mut delivery = None;
         // A reconnect must not start crash recovery while this caller can still settle the send.
         let _claim = if imessage {
             Some(
@@ -6928,11 +6926,6 @@ impl Host {
                     None => break,
                 }
             }
-        }
-        if delivery.is_none()
-            && let Some(error) = uncertain
-        {
-            return Err(error);
         }
         if delivery.is_none()
             && imessage
@@ -7018,11 +7011,11 @@ impl Host {
             let mut receipt = delivery.receipt;
             receipt
                 .as_object_mut()
-                .ok_or("the visible stream has an invalid receipt")?
+                .ok_or("the completed reply has an invalid receipt")?
                 .insert("_ouro_delivered_at_ms".into(), json!(delivery.at_ms));
             store
                 .record_receipt(idempotency_key, &receipt, self.now())
-                .map_err(|e| format!("could not save the existing stream's receipt: {e}"))?;
+                .map_err(|e| format!("could not save the completed reply's receipt: {e}"))?;
             return Ok((receipt_message_id(&receipt, &delivery.source_key), true));
         }
         self.recheck_unprompted(sense_id, idempotency_key)?;
@@ -7046,6 +7039,17 @@ impl Host {
         match result {
             Ok(v) => {
                 let v = fresh_receipt(v);
+                if params.kind == OutboundKind::StreamFinal
+                    && v["external_message_id"]
+                        .as_str()
+                        .is_none_or(|id| id.trim().is_empty())
+                {
+                    let detail = "The sense did not confirm the completed stream; check the original message before retrying.";
+                    store
+                        .unconfirmed_send(idempotency_key, detail, false, self.now())
+                        .map_err(|error| format!("{detail} Could not save the outcome: {error}"))?;
+                    return Err(detail.into());
+                }
                 if let Err(error) = store.record_receipt(idempotency_key, &v, self.now()) {
                     self.alert(
                         "outbound_receipt_not_saved",
@@ -8947,15 +8951,9 @@ type VisibleStreamSlot = Arc<Mutex<StreamDisplay>>;
 
 #[derive(Default)]
 struct StreamDisplay {
-    seen: Option<VisibleStream>,
+    seen: Option<DirectAnswer>,
     pending: Option<DirectAnswer>,
     uncertain: Vec<DirectAnswer>,
-}
-
-#[derive(Clone)]
-struct VisibleStream {
-    answer: DirectAnswer,
-    delivery: KnownDelivery,
 }
 
 #[derive(Clone)]
