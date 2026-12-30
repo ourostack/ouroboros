@@ -50,6 +50,7 @@
 //! of time, so a hung hook costs at most its timeout.
 
 use crate::Trust;
+use crate::exec::{Alive, CancelToken};
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent};
 use regex::Regex;
@@ -627,11 +628,11 @@ impl Hooks {
     /// Runs the hooks for `event` whose matcher takes `subject`, in order. A block on an event
     /// that can block stops the rest; argument changes chain from one hook to the next.
     pub fn run(&self, event: HookEvent, subject: &str, input: &Value) -> HookOutcome {
-        self.dispatch(event, None, subject, input)
+        self.dispatch(event, None, subject, input, &CancelToken::new())
     }
 
     /// [`Hooks::run`] for a turn: hooks receive its session as `session_id` and whose it is as
-    /// `trust`.
+    /// `trust`. While one runs, `turn` has a command alive in it.
     pub fn run_in_session(
         &self,
         session_id: &str,
@@ -639,8 +640,9 @@ impl Hooks {
         event: HookEvent,
         subject: &str,
         input: &Value,
+        turn: &CancelToken,
     ) -> HookOutcome {
-        self.dispatch(event, Some((session_id, trust)), subject, input)
+        self.dispatch(event, Some((session_id, trust)), subject, input, turn)
     }
 
     fn dispatch(
@@ -649,6 +651,7 @@ impl Hooks {
         session: Option<(&str, Trust)>,
         subject: &str,
         input: &Value,
+        turn: &CancelToken,
     ) -> HookOutcome {
         let mut outcome = HookOutcome::default();
         let mut current = input.clone();
@@ -667,6 +670,7 @@ impl Hooks {
                         .timeout_ms
                         .unwrap_or(DEFAULT_HOOK_TIMEOUT_MS)
                         .min(MAX_HOOK_TIMEOUT_MS);
+                    let _alive = turn.within(Duration::from_millis(timeout_ms), Alive::Command);
                     run_command(entry, command, args, &envelope, timeout_ms)
                         .and_then(|done| done.verdict(event))
                 }

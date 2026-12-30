@@ -236,6 +236,8 @@ struct TurnSignals {
     abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
     steering: Mutex<Steering>,
+    /// Whether what its next model request needs has been gathered.
+    ready: AtomicBool,
     beats: AtomicU64,
     beat_at: BeatAt,
     /// Each tool call under way that can say nothing for long.
@@ -426,8 +428,23 @@ impl CancelToken {
         self.0.root().abandoned.load(Ordering::SeqCst)
     }
 
-    /// Marks progress: the turn loop beats as each tool call starts and ends, and whatever sees
-    /// a long call get on (a shell's output, a sub-agent's steps, the model's stream) beats too.
+    /// Marks progress, and says whether the turn is now ready to ask its model or call a tool. It
+    /// isn't when it begins, nor while it gathers what the next request needs.
+    pub fn set_ready(&self, ready: bool) {
+        let root = self.0.root();
+        // The beat first: whoever sees the turn ready also sees that it has only just become so.
+        root.beat();
+        root.ready.store(ready, Ordering::SeqCst);
+    }
+
+    /// Whether the turn is getting ready, step by step, to ask its model.
+    pub fn getting_ready(&self) -> bool {
+        !self.0.root().ready.load(Ordering::SeqCst)
+    }
+
+    /// Marks progress: the turn beats as each step of getting ready ends, the turn loop as each
+    /// tool call starts and ends, and whatever sees a long call get on (a shell's output, a
+    /// sub-agent's steps, the model's stream) beats too.
     pub fn beat(&self) {
         self.0.root().beat();
     }

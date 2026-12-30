@@ -958,6 +958,14 @@ impl TurnMailbox {
         }
     }
 
+    /// Marks that a step of getting the caller's turn ready has ended. Nobody watches the daemon's
+    /// own.
+    fn beat(&self) {
+        if let Self::Caller(cancel) = self {
+            cancel.beat();
+        }
+    }
+
     #[cfg(windows)]
     fn cancel_token(&self) -> &CancelToken {
         match self {
@@ -6442,6 +6450,7 @@ impl Daemon {
         if let Some(ref m) = child_model {
             self.adopt_turn_executor(req.lane, m);
         }
+        cancel.beat();
         let waits = cancel.alive_while(Alive::WaitingFor("the chat's other turn"));
         let mut session_lock = self.session_lock(&req.session);
         let _guard = loop {
@@ -6906,6 +6915,7 @@ impl Daemon {
         let loaded = self.load_history_with_generation(&req.session)?;
         let mut history = loaded.messages;
         let history_gen = Cell::new(loaded.generation);
+        mailbox.beat();
         // All callers (including scheduled and sense turns) have claimed this turn
         // before reaching here. Do not save an invented unknown result while the
         // actual attempt is still being reconciled.
@@ -6974,6 +6984,7 @@ impl Daemon {
         } else {
             self.turn_evidence(req)
         };
+        mailbox.beat();
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
         if req.session.starts_with("imessage:") {
@@ -7054,6 +7065,7 @@ impl Daemon {
         let desk = (!private_notice && req.transport.as_deref() != Some("subagent"))
             .then(|| Desk::seen_by(&view, now_ms, &self.shelf))
             .flatten();
+        mailbox.beat();
         let view = view.for_board(req);
         // List the turn before it reads the board, so a named lane sees the
         // steps it has taken on its very first call.
@@ -7071,6 +7083,7 @@ impl Daemon {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }
         }
+        cancel.beat();
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -7155,6 +7168,7 @@ impl Daemon {
             &cancel,
             &rng,
         );
+        cancel.beat();
         let injected = ouro_core::turn::session_start(&opening, &cfg);
         if !private_notice {
             push_line(&mut evidence, &injected.join("\n"));
@@ -7179,6 +7193,7 @@ impl Daemon {
             .as_ref()
             .and_then(|desk| desk.changed(history.iter().chain([&user_message]), &self.redactor));
         push_line(&mut evidence, &changed.unwrap_or_default());
+        cancel.beat();
         let mut user_message = resume::mark(user_message, key);
         user_message.group_all_family = req.group.as_ref().map(|_| view.whole);
         let started = ouro_core::turn::turn_start(&opening, &cfg, sense, &user_message);
@@ -7801,6 +7816,7 @@ impl Daemon {
         if history.is_empty() {
             return early_err(DaemonError::NoPendingApproval(req.session.clone()));
         }
+        mailbox.beat();
         let hooks = match self.hooks() {
             Ok(hooks) => Arc::new(hooks),
             Err(err) => return early_err(err),
@@ -8017,7 +8033,9 @@ impl Daemon {
                 }
             }
         };
+        cancel.beat();
         let desk = Desk::seen_by(&view, self.clock.now_ms(), &self.shelf);
+        cancel.beat();
         let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,

@@ -13,7 +13,7 @@ use crate::memory_cli::{CLI_SESSION, agent_ref, count, finish, shell_word};
 use crate::{ExecResult, Parsed, arg, failure, flag};
 use ouro_core::hooks::{HookEvent, Hooks};
 use ouro_core::turn::with_hook_context;
-use ouro_core::{ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust};
+use ouro_core::{CancelToken, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust};
 use ouro_daemon::Daemon;
 use ouro_daemon::hands::mcp_client::{ListedTool, McpClientTools};
 use serde_json::{Value, json};
@@ -274,7 +274,9 @@ fn run_hooked(
     execute: impl Fn(&ToolCall) -> ToolOutcome,
 ) -> Result<String, String> {
     let name = request.name.clone();
-    let run = |event, input: &Value| hooks.run_in_session(CLI_SESSION, trust, event, &name, input);
+    let run = |event, input: &Value| {
+        hooks.run_in_session(CLI_SESSION, trust, event, &name, input, &CancelToken::new())
+    };
     let before = run(HookEvent::PreToolUse, &request.input);
     if let Some(reason) = before.blocked {
         return Err(format!("`{tool}` did not run, blocked by hook: {reason}"));

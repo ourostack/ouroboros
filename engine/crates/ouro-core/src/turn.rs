@@ -718,6 +718,7 @@ fn begin_turn_trace(deps: &TurnDeps, cfg: &TurnConfig) -> i64 {
     let id = i64::from_ne_bytes(bytes);
     deps.telemetry
         .emit(event(deps, cfg, "turn_start", Level::Info).attr("turn_id", id));
+    deps.cancel.set_ready(true);
     id
 }
 
@@ -749,9 +750,14 @@ fn run_hooks(
     if !deps.hooks.handles(event) {
         return HookOutcome::default();
     }
-    let out = deps
-        .hooks
-        .run_in_session(&cfg.session_id, cfg.trust, event, subject, input);
+    let out = deps.hooks.run_in_session(
+        &cfg.session_id,
+        cfg.trust,
+        event,
+        subject,
+        input,
+        deps.cancel,
+    );
     record_hooks(deps, cfg, &out);
     out
 }
@@ -5927,7 +5933,9 @@ fn drive(
         }
         breaker.begin_step();
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
+        deps.cancel.set_ready(false);
         deliver_steering(deps, cfg, history, dctx, &mut wait)?;
+        deps.cancel.beat();
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
         let continuing = so_far.is_some();
@@ -5964,6 +5972,7 @@ fn drive(
         }
         // A request the provider refuses outright fails the same way every time, so a stored
         // block it no longer accepts would sink every later turn: send it repaired, once.
+        deps.cancel.set_ready(true);
         let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
         let sent = match deps.model.complete(&request, deps.cancel) {
             Err(ModelError::InvalidRequest(why)) => {

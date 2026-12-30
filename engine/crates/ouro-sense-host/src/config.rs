@@ -97,6 +97,9 @@ pub struct HostConfig {
     /// How long a turn may stand still with nothing alive in it before it goes on from its last
     /// saved step in a new attempt.
     pub stall_ms: u64,
+    /// The same for one step of getting ready to ask the model, such as reading the desk. Such a
+    /// step names nothing alive in it, and on an overloaded machine it can be slow and still end.
+    pub ready_stall_ms: u64,
     /// How long someone typing must have been quiet before their message starts a turn, so a
     /// quick burst runs as one. Mid-turn messages don't wait.
     pub settle_ms: u64,
@@ -126,6 +129,9 @@ impl HostConfig {
             // 3 min: Slugger 12-26, ouroboros#3801, longer than any wait in a turn that isn't
             // named; a starting guess, to be measured from `turn_stalled`.
             stall_ms: 180_000,
+            // 10 min: Slugger 12-30, ouroboros#5315. On an overloaded Mac, turns given up at 3 min
+            // were ready at 3 to 5.5 min in all, measured; nearly twice that for one step.
+            ready_stall_ms: 600_000,
             // 3 s: this lane 12-22, Ari's "**4" fix came 2.6 s after its typo; one sample measured,
             // the margin a guess.
             settle_ms: 3_000,
