@@ -19,7 +19,9 @@ use ouro_arc::{
     Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{
+    Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -1224,6 +1226,7 @@ impl ToolExecutor for MemoryTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Own)
             .in_chat(),
         ]
     }

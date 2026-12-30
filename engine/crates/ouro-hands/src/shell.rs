@@ -46,8 +46,8 @@ fn size(bytes: usize) -> String {
 fn if_blocked(guest: bool) -> Value {
     let mut told = json!({
         "by": "the shell sandbox",
-        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills` and the files sent in that chat), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), can't remove or rename a folder it was given, only change what is in it, and has no network or keychain; a guest's makes no symbolic links or named pipes",
-        "fix": "write to $TMPDIR (in the agent's bundle, a guest's only place to write) or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
+        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (with Friend trust, of the agent's bundle only `skills` and the files sent in that chat), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), can't remove or rename a folder it was given, only change what is in it, and has no network or keychain; one with Friend trust makes no symbolic links or named pipes",
+        "fix": "write to $TMPDIR (in the agent's bundle, the only place to write with Friend trust) or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
     });
     if guest && cfg!(target_os = "macos") {
         // Not every macOS ships all of them.
@@ -399,7 +399,7 @@ impl ToolExecutor for ShellTools {
             " in sh"
         };
         let shell_description = format!(
-            "Run a shell command{}. Unsandboxed in a Family turn (owner and family); otherwise a sandbox keeps it to the workspace and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, runs only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id that outlives a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
+            "Run a shell command{}. Unsandboxed in a Family turn (owner and family); otherwise a sandbox keeps it to the workspace and $TMPDIR, with no network. With Friend trust it reads only `skills` and their chat's files in the bundle and, on a Mac, runs only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is saved in the file `full_output` names, except with Friend trust. background true returns a job_id that outlives a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
             in_shell,
             size(self.spec.limits.max_capture_bytes)
         );

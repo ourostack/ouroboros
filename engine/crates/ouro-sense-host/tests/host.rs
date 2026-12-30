@@ -1,6 +1,8 @@
 use crate::common::*;
 use ouro_arc::{SideEffectStatus, TurnStatus};
 use ouro_core::exec::{CancelToken, ModelError, Trust};
+use ouro_core::policy::{ApprovalCheckpoint, ApprovalStore};
+use ouro_core::{SeqRng, ToolCall};
 use ouro_mind::testing::{RecordingTools, ScriptedModel};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::runner::{
@@ -621,6 +623,17 @@ fn who_asked_can_take_back_a_call_only_someone_else_can_approve() {
         })
     });
     let rig = rig_with(runner, |_| {});
+    let call = ToolCall {
+        id: "call1".into(),
+        name: "deploy".into(),
+        input: json!({}),
+    };
+    let mut asked =
+        ApprovalCheckpoint::new(&SeqRng::default(), "b", "s", &call, 0, u64::MAX, 0, vec![]);
+    asked.id = "cp1".into();
+    asked.digest = "dig1".into();
+    asked.min_approver_trust = Trust::Own;
+    rig.store.put(&asked).unwrap();
     let (client, rec) = connected(&rig, text_caps());
     let from = |who: &str, id: &str, text: &str| inbound("chat-dm", "c1", who, id, text);
     client
@@ -628,7 +641,7 @@ fn who_asked_can_take_back_a_call_only_someone_else_can_approve() {
         .unwrap();
     wait_for("card", || rec.texts().len() == 1);
     assert!(
-        rec.texts()[0].contains("Own or Family trust"),
+        rec.texts()[0].contains("Needs: Family trust"),
         "{:?}",
         rec.texts()
     );

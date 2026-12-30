@@ -959,7 +959,11 @@ fn resolve_friction_closes_records_and_sense_status_reports_the_backlog() {
         r#"/tool resolve_friction {"fingerprints":["audio-mime"],"status":"resolved","resolution":"x"}"#,
         Trust::Stranger,
     );
-    assert!(out.text.contains("needs friend trust"), "{}", out.text);
+    assert!(
+        out.text.contains("needs Friend trust or higher"),
+        "{}",
+        out.text
+    );
     // The tool refuses on its own too, for a caller that skips the turn's policy.
     let direct = DaemonTools::new(root.clone(), clock.clone()).execute(
         &ToolCall {

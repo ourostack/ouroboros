@@ -634,7 +634,7 @@ impl ToolExecutor for WebSearchTools {
         vec![
             ToolDescriptor::new(
                 "web_search",
-                "Search the public web. Returns JSON hits (title, url, snippet), the backend that answered and notes on any that failed. It tries GitHub Copilot search, then Brave and Tavily when their keys are saved with `ouro connect search`, then Wikipedia. With site amazon.com it searches Amazon's products, not its help pages, and gives each one's /dp/ link, price and rating. Optional max_results (default 5, at most 10) and site.",
+                "Search the public web. Returns JSON hits (title, url, snippet), the backend that answered and notes on any that failed. It tries GitHub Copilot search, then Brave and Tavily when their keys are saved with `ouro connect search`, then Wikipedia. With site amazon.com it searches Amazon's products, not its help pages, and gives each one's /dp/ link, price and rating. Optional max_results (default 5, at most 10) and site. Needs Friend trust or higher.",
                 json!({
                     "type": "object",
                     "required": ["query"],

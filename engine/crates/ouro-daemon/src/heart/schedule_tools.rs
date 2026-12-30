@@ -565,7 +565,7 @@ impl ScheduleTools {
                 continue;
             }
             let runs_as = (is_active && !ctx.trust.is_guest() && will_run_as_guest(&task)).then_some(
-                "a guest's turn, which can't open your private folders; if you made this for yourself (`id` shows the session it came from), schedule it again here, then cancel this one",
+                "a turn with Friend trust or lower, which can't open your private folders; if you made this for yourself (`id` shows the session it came from), schedule it again here, then cancel this one",
             );
             if asked.is_none() {
                 let (machine, watch) = (machine.as_deref(), monitor.as_ref());
@@ -1272,6 +1272,8 @@ impl ToolExecutor for ScheduleTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Friend)
+            .needing_with("/on_event", Trust::Own)
             .in_chat(),
             ToolDescriptor::new(
                 "hand_off",
@@ -1339,10 +1341,11 @@ impl ToolExecutor for ScheduleTools {
                     "machine":{"type":"string","description":"Machine id or name from doctor, or `machine unknown` for a backup with no origin."}
                 }}),
             )
-            .with_effect(Effect::Write, false),
+            .with_effect(Effect::Write, false)
+            .needing(Trust::Family),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause, resume or end it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause, resume or end it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`. Needs Family trust.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -1356,6 +1359,7 @@ impl ToolExecutor for ScheduleTools {
                 }),
             )
             .with_effect(Effect::Write, false)
+            .needing(Trust::Family)
             .in_chat(),
             ToolDescriptor::new(
                 "run_habit_now",

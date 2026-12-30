@@ -137,7 +137,7 @@ pub(crate) fn who_can_reach(policy: &PolicyEngine) -> Value {
             },
             "tools_marked_for_approval": match allows(Effect::Consequential, true) {
                 PolicyDecision::Deny(_) => "no",
-                _ => "only once someone of at least that trust approves the exact call",
+                _ => "only once someone with at least that trust, and as much as the call needs, approves the exact call",
             },
         });
         (trust.as_str().to_string(), entry)

@@ -417,7 +417,7 @@ pub(crate) fn reach(
             && (access == Access::Write || !is_sent_here(place, ctx, &at)) =>
         {
             Err(format!(
-                "`{requested}` is private: this turn began with a guest ({trust:?} trust), who can open only `{SHARED}` and the files sent in this chat, by the path they came with. Fix: write in this chat's own folder, `{}`; the owner can ask in their own chat for anything else.",
+                "`{requested}` is private, so opening it needs Own or Family trust; this turn has {trust:?} trust, which opens only `{SHARED}` and the files sent in this chat, by the path they came with. Fix: write in this chat's own folder, `{}`; the owner can ask in their own chat for anything else.",
                 place.temp(ctx).display()
             ))
         }
@@ -1038,7 +1038,7 @@ impl ToolExecutor for FsTools {
         vec![
             ToolDescriptor::new(
                 "read_file",
-                "Read a UTF-8 text file in the workspace as numbered lines: by default the first 2000 lines or 64 KiB, with a footer giving the range shown, the total line count and the next start_line. start_line and end_line are inclusive, and negative values count back from the end. Lines over 2000 characters are cut.",
+                "Read a UTF-8 text file in the workspace as numbered lines: by default the first 2000 lines or 64 KiB, with a footer giving the range shown, the total line count and the next start_line. start_line and end_line are inclusive, and negative values count back from the end. Lines over 2000 characters are cut. With Friend trust or lower, the agent's own folder opens only `skills` and files sent in this chat.",
                 schema(
                     &["path"],
                     json!({

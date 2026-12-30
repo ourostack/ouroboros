@@ -40,7 +40,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
-use ouro_core::policy::ApprovalStage;
+use ouro_core::policy::{ApprovalStage, ApprovalStore};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
@@ -4412,7 +4412,10 @@ impl Host {
         if !id_matches || !digest_matches {
             return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_NOT_CURRENT, None);
         }
-        if ctx.sender.effective < pending.prompt.min_trust {
+        let approved = decision == Decision::Granted;
+        let asked = self.inner.store.get(&pending.prompt.checkpoint_id);
+        let needed = asked.ok().flatten().map(|cp| cp.answer_needs(approved));
+        if ctx.sender.effective < needed.unwrap_or(pending.prompt.min_trust) {
             return self.deliver(ctx, OutboundKind::Message, None, APPROVAL_ABOVE_THEM, None);
         }
         let approved = Approved {
@@ -4427,7 +4430,7 @@ impl Host {
             session_id: pending.session_id,
             checkpoint_id: pending.prompt.checkpoint_id,
             digest: digest.into(),
-            approved: decision == Decision::Granted,
+            approved,
             actor_trust: ctx.sender.effective,
             summary: pending.prompt.summary,
         };
@@ -8099,7 +8102,11 @@ fn approval_card(p: &ApprovalPrompt, arguments: &str) -> ComposedUi {
         body: format!("{}\n\n{arguments}", p.summary),
         facts: vec![UiFact {
             label: "Needs".into(),
-            value: format!("{:?} trust or higher", p.min_trust),
+            value: match p.min_trust {
+                // No person has the agent's own level.
+                Trust::Own => Trust::Family.at_least(),
+                trust => trust.at_least(),
+            },
         }],
         actions: vec![
             UiAction {
