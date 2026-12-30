@@ -399,8 +399,8 @@ impl MemoryTools {
         match required_str(input, "action", "`open`, `step`, `link` or `close`")? {
             "open" => self.open_promise(input, ctx),
             "step" => self.finish_step(input, ctx),
-            "link" => self.link_promise(input),
-            "close" => self.close_promise(input),
+            "link" => self.link_promise(input, ctx),
+            "close" => self.close_promise(input, ctx),
             old @ ("done" | "cancel") => Err(format!(
                 "`{old}` is now `close` with an `outcome`: {}",
                 OUTCOMES.join(", ")
@@ -675,7 +675,7 @@ impl MemoryTools {
     }
 
     /// Names the work keeping a promise or one of its steps.
-    fn link_promise(&self, input: &Value) -> Result<String, String> {
+    fn link_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let kept_by = required_str(input, "kept_by", "the desk card or scheduled task doing it")?;
         let (kind, record) = self.find_promise(input)?;
         let id = record.id;
@@ -718,9 +718,12 @@ impl MemoryTools {
             if !unfinished_ask(&body)
                 && let Keeper::Told(evidence) = keeper(&self.store, &self.bundle_root, kept_by)
             {
-                return self.close_promise(&json!({
-                    "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
-                }));
+                return self.close_promise(
+                    &json!({
+                        "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
+                    }),
+                    ctx,
+                );
             }
             body["keptBy"] = json!(kept_by);
             reply["next"] = json!(unkept(&self.store, &self.bundle_root, &body));
@@ -797,7 +800,7 @@ impl MemoryTools {
     }
 
     /// Closes a promise with its outcome. Closing a closed one corrects its outcome.
-    fn close_promise(&self, input: &Value) -> Result<String, String> {
+    fn close_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let what = "how it ended: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown`";
         let outcome = required_str(input, "outcome", what)?;
         if !OUTCOMES.contains(&outcome) {
@@ -827,6 +830,19 @@ impl MemoryTools {
                 .to_string()
         });
         let mut body = record.body.clone();
+        let publication =
+            crate::heart::obligations::carry::publication_lock().map_err(|e| e.to_string())?;
+        let reporting = if kind == KIND_OBLIGATIONS {
+            crate::heart::obligations::carry::inherit_report_revision(
+                &self.store,
+                &id,
+                &ctx.session_id,
+                &mut body,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
         let Some(obj) = body.as_object_mut() else {
             return Err(format!(
                 "promise `{id}` is not a JSON object; inspect it with arc_query"
@@ -843,11 +859,23 @@ impl MemoryTools {
             ))
         });
         close_obligation(obj, &now, outcome, note.as_deref());
+        if reporting.is_some() {
+            // A stale copy may still hold the receipt for an earlier result.
+            body["told"] = json!(false);
+        }
         let told = if outcome == "kept" {
             self.told(&mut body, input)?
         } else {
             Value::Null
         };
+        if reporting.is_some()
+            && outcome == "kept"
+            && (!body["told"].is_string()
+                || (body["told"] != NOT_NEEDED && body["told"] == record.body["told"]))
+        {
+            return Err("The current result still needs its own receipt. Check the chat, then close with the message ID that delivered this result. Do not resend a message that already went.".into());
+        }
+        crate::heart::obligations::carry::acknowledge_report(&mut body, reporting);
         let title = current
             .first()
             .map(|hit| hit.title.clone())
@@ -860,6 +888,7 @@ impl MemoryTools {
                 }
                 other => other.to_string(),
             })?;
+        drop(publication);
         self.after_write();
 
         let mut payload = json!({
