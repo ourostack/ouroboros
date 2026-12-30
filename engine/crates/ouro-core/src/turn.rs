@@ -194,7 +194,15 @@ pub const STEP_END: &str = "\u{1e}";
 
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
-type News<'a> = &'a mut dyn FnMut(&[Message]) -> Result<Vec<String>, String>;
+type News<'a> = &'a mut dyn FnMut(&[Message], &mut NewsStep) -> Result<Vec<String>, String>;
+
+/// What is arriving with this step, not what is still queued for the next one.
+pub struct NewsStep {
+    pub guided: bool,
+    pub tool_result: bool,
+    /// Advance only when showing a reading. It is committed with the news.
+    pub clock: Option<crate::TurnClock>,
+}
 
 /// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
@@ -897,11 +905,13 @@ pub fn run_turn_observed(
 ) -> Result<TurnOutcome, TurnError> {
     let trace = begin_turn_trace(deps, cfg);
     let turn_start = history.len();
+    let turn_clock = user.turn_clock.clone();
     history.push(user);
     let mut usage = Usage::default();
     let mut no_commit: Option<OnHistoryCommit<'_>> = None;
     let mut dctx = DriveContext {
         turn_start,
+        turn_clock,
         prior_tool_effect: false,
         observer: &mut observer,
         commit_history: &mut no_commit,
@@ -1614,6 +1624,7 @@ pub fn resume_turn_durable_with_liveness(
                         start: checkpoint.call_index,
                         results: checkpoint.completed.clone(),
                         forced: Some((checkpoint.tool_call.clone(), answer.approved)),
+                        turn_clock: checkpoint.turn_clock.as_ref(),
                         assistant_message: history.last(),
                         assistant_message_id,
                         assistant_message_index,
@@ -3315,6 +3326,14 @@ fn run_fenced_executed_turn(
         caller_cancel: deps.cancel,
     };
     with_checkpoint_heartbeat(hcfg, |fence| {
+        // A retry can restore the call after its result: overflow may have cut
+        // the original call and the opening. Match the saved step by approval.
+        let prepared = history
+            .iter()
+            .rev()
+            .filter_map(|m| m.turn_clock.as_ref())
+            .find(|clock| clock.approval_id.as_deref() == Some(checkpoint.id.as_str()))
+            .cloned();
         if let Some(init) = initial_commit {
             fence.verify_still_owner()?;
             if init.needs_restore {
@@ -3328,7 +3347,10 @@ fn run_fenced_executed_turn(
             {
                 last.id = checkpoint.assistant_message_id.clone();
             }
-            history.push(Message::user(init.results));
+            history.push(Message {
+                turn_clock: prepared.clone(),
+                ..Message::user(init.results)
+            });
             commit_step(history, observer, commit_history, Some(fence))?;
             // Re-verify ownership right AFTER initial `commit_history` returns so a stalled
             // commit that lost its lease to a remote takeover NEVER enters `drive()`.
@@ -3357,6 +3379,7 @@ fn run_fenced_executed_turn(
         };
         let mut dctx = DriveContext {
             turn_start: current_turn_start(history),
+            turn_clock: prepared.or_else(|| checkpoint.turn_clock.clone()),
             prior_tool_effect: true,
             observer,
             commit_history,
@@ -5816,6 +5839,7 @@ fn deliver_steering(
     history: &mut Vec<Message>,
     dctx: &mut DriveContext<'_, '_, '_>,
     wait: &mut Option<Wait>,
+    tool_result: bool,
 ) -> Result<(), TurnError> {
     let (count, read_before, blocks) = deps.cancel.preview_guidance();
     let mut waits = *wait;
@@ -5833,11 +5857,17 @@ fn deliver_steering(
     let before = history.len();
     let tail = history.last().map_or(0, |m| m.content.len());
     let waited = history.last().and_then(|m| m.wait);
+    let prior_clock = history.last().and_then(|m| m.turn_clock.clone());
+    let mut step = NewsStep {
+        guided: !blocks.is_empty(),
+        tool_result,
+        clock: dctx.turn_clock.clone(),
+    };
     push_user_blocks(history, blocks);
     let mut prior_ids = None;
     let result = (|| {
         let news = match dctx.observer.news.as_deref_mut() {
-            Some(news) => news(history).map_err(TurnError::HistoryPersist)?,
+            Some(news) => news(history, &mut step).map_err(TurnError::HistoryPersist)?,
             None => Vec::new(),
         };
         if count == 0 && news.is_empty() {
@@ -5852,8 +5882,12 @@ fn deliver_steering(
         }
         if let Some(last) = history.last_mut() {
             last.wait = waits;
+            if step.clock != dctx.turn_clock {
+                last.turn_clock = step.clock.clone();
+            }
         }
         persist_step(history, dctx.commit_history, dctx.ownership_fence)?;
+        dctx.turn_clock = step.clock;
         // The host records which messages this checkpoint contains by counting
         // what remains in the mailbox. Later arrivals must still be there.
         deps.cancel.finish_guidance(count, read_before, true);
@@ -5869,6 +5903,7 @@ fn deliver_steering(
         if let Some(last) = history.last_mut() {
             last.content.truncate(tail);
             last.wait = waited;
+            last.turn_clock = prior_clock;
         }
         return Err(error);
     }
@@ -5883,6 +5918,7 @@ fn deliver_steering(
 struct DriveContext<'a, 'b, 'c> {
     /// Where this turn began in the history: requests leave out the thinking before it.
     turn_start: usize,
+    turn_clock: Option<crate::TurnClock>,
     prior_tool_effect: bool,
     observer: &'a mut TurnObserver<'b>,
     commit_history: &'a mut Option<OnHistoryCommit<'c>>,
@@ -5906,6 +5942,7 @@ fn drive(
     // Once the model is blocked, who answers the rest of the turn, and where its readers were told.
     let mut fallback: Option<(crate::exec::ModelFallback, String)> = None;
     let mut labelled_step = false;
+    let mut sent_len = 0;
     // How long the person this turn answers (`cfg.waiting`) has waited.
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
@@ -5946,7 +5983,11 @@ fn drive(
         breaker.begin_step();
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
         deps.cancel.set_ready(false);
-        deliver_steering(deps, cfg, history, dctx, &mut wait)?;
+        // A blank reply can resend a result already prepared.
+        let tool_result =
+            history.len() > sent_len && history.last().is_some_and(is_tool_result_message);
+        deliver_steering(deps, cfg, history, dctx, &mut wait, tool_result)?;
+        sent_len = history.len();
         deps.cancel.beat();
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
@@ -5956,6 +5997,7 @@ fn drive(
             message.read_notes.clear();
             message.group_all_family = None;
             message.pending_trim = None;
+            message.turn_clock = None;
             message.wait = None;
         }
         // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
@@ -6308,6 +6350,7 @@ fn drive(
             start: 0,
             results: Vec::new(),
             forced: None,
+            turn_clock: dctx.turn_clock.as_ref(),
             assistant_message: history.last(),
             assistant_message_id,
             assistant_message_index: Some(assistant_message_index),
@@ -6848,6 +6891,7 @@ struct CallBatch<'a> {
     start: usize,
     results: Vec<ContentBlock>,
     forced: Option<(ToolCall, bool)>,
+    turn_clock: Option<&'a crate::TurnClock>,
     assistant_message: Option<&'a Message>,
     assistant_message_id: Option<&'a str>,
     assistant_message_index: Option<usize>,
@@ -6882,6 +6926,7 @@ fn process_calls(
         start,
         mut results,
         mut forced,
+        turn_clock,
         assistant_message,
         assistant_message_id,
         assistant_message_index,
@@ -7108,6 +7153,10 @@ fn process_calls(
         cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust).max(tool_needs);
         cp.assistant_message = assistant_message.cloned();
         cp.read_notes = deps.cancel.steer_notes().read;
+        cp.turn_clock = turn_clock.cloned();
+        if let Some(clock) = &mut cp.turn_clock {
+            clock.approval_id = Some(cp.id.clone());
+        }
         cp.assistant_message_id = assistant_message_id
             .map(str::to_string)
             .or_else(|| assistant_message.and_then(|m| m.id.clone()));

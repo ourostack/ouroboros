@@ -1028,6 +1028,191 @@ fn resolve_habit_trust_defaults_to_family_takes_the_lower_level_and_refuses_unkn
     assert!(not_text.contains("must be a string"), "{not_text}");
 }
 
+/// A daemon at half past eleven at night in Tokyo, where its owner Sam is. Pat is in London.
+fn late_in_tokyo(dir: &Path) -> (Daemon, Arc<ManualClock>) {
+    let root = make_bundle(dir, "habit-clock", json!({}));
+    write_file(
+        &root,
+        "habits/brief.md",
+        "---\ntitle: Brief\ncadence: daily\nstatus: active\n---\nCheck the train.\n",
+    );
+    write_file(
+        &root,
+        "friends/sam.json",
+        r#"{"id":"sam","name":"Sam","kind":"human","trustLevel":"family","externalIds":[{"provider":"local","externalId":"sam"}]}"#,
+    );
+    write_file(
+        &root,
+        "friends/_rhythms/sam.json",
+        r#"{"friendId":"sam","timeZone":"Asia/Tokyo","timeZoneBasis":"stated"}"#,
+    );
+    write_file(
+        &root,
+        "friends/pat.json",
+        r#"{"id":"pat","name":"Pat","kind":"human","trustLevel":"friend","externalIds":[{"provider":"local","externalId":"pat"}]}"#,
+    );
+    write_file(
+        &root,
+        "friends/_rhythms/pat.json",
+        r#"{"friendId":"pat","timeZone":"Europe/London","timeZoneBasis":"stated"}"#,
+    );
+    let clock = Arc::new(ManualClock::new(
+        parse_iso8601_utc_ms("2026-12-20T14:30:00Z").unwrap(),
+    ));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    (daemon, clock)
+}
+
+/// Runs work whose first tool result comes back 1 ms past an hour, when midnight has passed for
+/// the owner. Returns the two requests that work made.
+fn work_past_midnight(
+    start: impl FnOnce(&Daemon, Arc<ouro_mind::testing::ScriptedModel>),
+) -> [ModelRequest; 2] {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, clock) = late_in_tokyo(dir.path());
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        move |request, _| {
+            let last = request.messages.last().unwrap();
+            let call = |name: &str, input: Value| {
+                Ok(vec![
+                    ModelEvent::Block(ContentBlock::tool_use("call", name, input)),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ])
+            };
+            if !matches!(last.content[0], ContentBlock::ToolResult { .. }) {
+                if last.text().contains("Check the train.") {
+                    clock.advance(3_600_001);
+                    return call("list_scheduled_tasks", json!({}));
+                }
+                return call("run_habit_now", json!({"id": "brief"}));
+            }
+            Ok(vec![
+                ModelEvent::TextDelta("OK".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        },
+    )));
+    start(&daemon, model.clone());
+    let mut seen = model.requests();
+    seen.retain(|request| {
+        request
+            .messages
+            .iter()
+            .any(|m| m.text().contains("Check the train."))
+    });
+    seen.try_into()
+        .unwrap_or_else(|seen: Vec<ModelRequest>| panic!("{} requests", seen.len()))
+}
+
+const PAST_MIDNIGHT: &str = "local_time: Mon 21 Dec 12:30am, night (Asia/Tokyo, Sam's time)";
+
+#[test]
+fn mid_turn_clock_refreshes_the_owner_time_of_a_manually_started_habit() {
+    let [first, second] = work_past_midnight(|daemon, model| {
+        run_habit_now_on_daemon(daemon, model, "brief").unwrap();
+    });
+    let opening = turn_context_of(first.messages.last().unwrap()).unwrap();
+    assert!(opening.contains("local_time: Sun 20 Dec 11:30pm, night (Asia/Tokyo, Sam's time)"));
+    assert!(
+        second
+            .messages
+            .last()
+            .unwrap()
+            .text()
+            .contains(PAST_MIDNIGHT)
+    );
+}
+
+#[test]
+fn mid_turn_clock_reaches_a_habit_the_agent_starts_during_a_turn() {
+    let [first, second] = work_past_midnight(|daemon, model| {
+        let mut req = TurnRequest::new("cli:trip", "Run the brief.");
+        req.trust = Trust::Family;
+        daemon.run_turn_arc(&req, model).unwrap();
+    });
+    let opening = turn_context_of(first.messages.last().unwrap()).unwrap();
+    assert!(
+        opening.contains("time_utc: 2026-12-20T14:30:00Z"),
+        "{opening}"
+    );
+    let step = second.messages.last().unwrap().text();
+    assert!(step.contains(PAST_MIDNIGHT), "{step}");
+}
+
+#[test]
+fn mid_turn_clock_reaches_a_sub_agent() {
+    let [first, second] = work_past_midnight(|daemon, model| {
+        daemon
+            .delegate_subagent(
+                "cli:trip",
+                "Check the train.",
+                LaneName::Inner,
+                Trust::Family,
+                model,
+            )
+            .unwrap();
+    });
+    let evidence = &first.system.last().unwrap().text;
+    assert!(evidence.contains("Sun 20 Dec 11:30pm"), "{evidence}");
+    let step = second.messages.last().unwrap().text();
+    assert!(step.contains(PAST_MIDNIGHT), "{step}");
+}
+
+#[test]
+fn mid_turn_clock_opens_a_sub_agent_started_late_with_the_senders_time_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let (daemon, clock) = late_in_tokyo(dir.path());
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        move |request, _| {
+            let last = request.messages.last().unwrap();
+            let call = |name: &str, input: Value| {
+                Ok(vec![
+                    ModelEvent::Block(ContentBlock::tool_use(name, name, input)),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ])
+            };
+            if last.text().contains("Check the train.") {
+                return Ok(vec![
+                    ModelEvent::TextDelta("On time.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]);
+            }
+            match &last.content[0] {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } if tool_use_id == "subagent_spawn" => {
+                    let child: Value = serde_json::from_str(content).unwrap();
+                    call("subagent_wait", json!({"id": child["id"]}))
+                }
+                ContentBlock::ToolResult { .. } => Ok(vec![
+                    ModelEvent::TextDelta("It's on time.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]),
+                _ => {
+                    clock.advance(3 * 3_600_000);
+                    call("subagent_spawn", json!({"task": "Check the train."}))
+                }
+            }
+        },
+    )));
+    let mut req = TurnRequest::new("cli:trip", "Is our train on time?");
+    req.trust = Trust::Family;
+    req.friend_id = Some("pat".into());
+    daemon.run_turn_arc(&req, model.clone()).unwrap();
+    let seen = model.requests();
+    let task = seen
+        .iter()
+        .map(|request| request.messages.last().unwrap().text())
+        .find(|text| text.contains("Check the train."))
+        .unwrap();
+    assert!(
+        task.contains("local_time: Sun 20 Dec 5:30pm, evening (Europe/London, Pat's time)"),
+        "{task}"
+    );
+}
+
 #[test]
 fn habits_run_with_family_trust_by_default_and_honor_an_explicit_downgrade() {
     let dir = tempfile::tempdir().unwrap();
