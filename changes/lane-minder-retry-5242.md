@@ -1,0 +1,1 @@
+Minder restart tests now reserve a non-listening endpoint for stopped synthetic daemons, so parallel tests cannot take their address and hide a pending restart. Production restart behavior and deadlines are unchanged.
