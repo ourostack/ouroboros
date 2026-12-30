@@ -505,6 +505,8 @@ fn update(host: &dyn Host) -> Done {
             // And a permission or an app these two need.
             before.remove("whereabouts");
             before.remove("read_chat");
+            // And BlueBubbles, which updates itself.
+            before.remove(crate::doctor_bluebubbles::AREA);
             // And a turn the restart cuts off for good.
             if cut {
                 before.remove("work");
@@ -1375,6 +1377,8 @@ mod tests {
                 ("lanes".into(), !bad),
                 ("teams".into(), !senses_down),
                 ("copies".into(), false),
+                // BlueBubbles updated itself at the same moment, which is no fault of the build.
+                (crate::doctor_bluebubbles::AREA.into(), !new),
             ];
             if !new {
                 lines.push((crate::launchd_check::MACOS_KILLS.into(), true));
