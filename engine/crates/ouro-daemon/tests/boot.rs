@@ -627,6 +627,13 @@ fn check_approval_clock(cut_off: bool, overflow: bool) {
     };
     let mut req = TurnRequest::new("s3", "Check the invoice");
     req.friend_id = Some("sam".into());
+    if overflow {
+        // An overflow cuts only what came before the turn.
+        let mut earlier = req.clone();
+        earlier.message = "An older question".into();
+        earlier.inbound_key = Some("earlier".into());
+        open().run_turn(&earlier, &SyntheticModel).unwrap();
+    }
     let propose = |id: &str| {
         Ok(vec![
             ModelEvent::Block(ContentBlock::tool_use(
@@ -668,18 +675,11 @@ fn check_approval_clock(cut_off: bool, overflow: bool) {
         assert_eq!(report.overflow_retries, 1);
         let requests = retry.requests();
         assert_eq!(requests.len(), 2);
-        assert!(
-            requests[0]
-                .messages
-                .iter()
-                .any(|m| turn_context_of(m).is_some())
-        );
-        assert!(
-            !requests[1]
-                .messages
-                .iter()
-                .any(|m| turn_context_of(m).is_some())
-        );
+        let openings = |n: usize| {
+            let messages = requests[n].messages.iter();
+            messages.filter(|m| turn_context_of(m).is_some()).count()
+        };
+        assert_eq!((openings(0), openings(1)), (2, 1));
         answer = approve(report.approval.unwrap());
     }
     clock.advance(5 * 60_000 + 1);
