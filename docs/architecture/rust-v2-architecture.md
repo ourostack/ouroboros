@@ -381,7 +381,7 @@ Ouroboros Rust v2 verifies its harness invariants deterministically without live
 Unit tests prove the parts; the lived-in gate proves what a person on the other end would see. [`engine/tools/lived-in/run_lived_in.py`](../../engine/tools/lived-in/run_lived_in.py) runs the compiled `ouro-v2`, `sense-imessage`, `sense-ahp` and `sense-a2a` through a synthetic week against a fake BlueBubbles server, a fake model and a synthetic MCP server, in a throwaway bundle with invented data. Its scenarios (A–Z, without Q) cover a stalled edit, a restart with a redelivered webhook, an inline reply, a photo, a proactive text and reminder, habits, a second sense dropping mid-reply, a screenshot, a cache-stable prompt, the doctor's scorecard while work is in flight, psyche and hook edits while the agent runs, Markdown and tapbacks, a rate limit and a dropped stream, an MCP server crash, `doctor --fix` on a restored bundle, the owner's session and promise commands, a backup taken mid-turn, and `sense-a2a`'s health.
 
 ```bash
-cargo build --manifest-path engine/Cargo.toml --bin ouro-v2 --bin sense-imessage --bin sense-ahp --bin sense-a2a
+cargo build --config engine/.cargo/config.toml --manifest-path engine/Cargo.toml --bin ouro-v2 --bin sense-imessage --bin sense-ahp --bin sense-a2a
 python3 engine/tools/lived-in/run_lived_in.py               # strict: exit 1 on any failure
 python3 engine/tools/lived-in/run_lived_in.py --mode audit  # always exit 0, scorecard only
 ```
