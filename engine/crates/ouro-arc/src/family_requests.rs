@@ -4,9 +4,10 @@
 
 use crate::store::Tx;
 use crate::util::sha256_hex;
-use crate::{ArcStore, KIND_SCHEDULED_TASKS, Result, ScheduledTask};
+use crate::{ArcError, ArcStore, KIND_SCHEDULED_TASKS, Result, ScheduledTask};
 use ouro_core::Trust;
 use ouro_core::family_review::ReviewTurn;
+use ouro_core::policy::{ApprovalCheckpoint, ApprovalDisposition};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +64,57 @@ pub fn family_review_task(id: &str) -> String {
     format!("{TASK_PREFIX}{id}")
 }
 
+/// The request that `session`, or a session it started, was made to review.
+fn reviewed_in(session: &str) -> Option<&str> {
+    let id = session
+        .strip_prefix("scheduled:")?
+        .strip_prefix(TASK_PREFIX)?;
+    let end = id.find(|c: char| !c.is_ascii_hexdigit());
+    Some(&id[..end.unwrap_or(id.len())])
+}
+
+/// Whether the review in `session` may take no further gated step: another session settled its
+/// request or gave it a reason to wait, or the request is another machine's.
+pub(crate) fn review_is_over(tx: &Tx<'_>, session: &str) -> Result<bool> {
+    let Some(id) = reviewed_in(session) else {
+        return Ok(false);
+    };
+    Ok(tx.conn().query_row(
+        "SELECT EXISTS (SELECT 1 FROM runtime_blobs WHERE key = 'family_request:' || ?1
+             AND (json_extract(body, '$.review_over') = 1 OR json_extract(body, '$.machine') <>
+                 (SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = 'machine')))",
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Retires what the reviews that are over still ask a yes for, so no answer can run it. A call
+/// that already started keeps its approval, unless this copy of the database only holds a record
+/// of it (`copied`).
+pub(crate) fn retire_reviews_over(tx: &Tx<'_>, copied: bool) -> Result<()> {
+    let mut stmt = tx.conn().prepare(
+        "SELECT id, body FROM approvals WHERE session_id GLOB 'scheduled:' || ?1 || '*'",
+    )?;
+    let rows = stmt.query_map([TASK_PREFIX], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    for (id, body) in rows.collect::<rusqlite::Result<Vec<(String, String)>>>()? {
+        let cp: ApprovalCheckpoint =
+            serde_json::from_str(&body).map_err(|e| ArcError::CorruptRow {
+                table: "approvals".into(),
+                id: id.clone(),
+                detail: e.to_string(),
+            })?;
+        let how = match cp.stage.is_pending() {
+            true => ApprovalDisposition::Cancelled,
+            false if copied => ApprovalDisposition::InterruptedUnknown,
+            false => continue,
+        };
+        if review_is_over(tx, &cp.session_id)? {
+            crate::runtime::retire_in(tx, &id, how)?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether task `id` reviews a request held in this store. Only this machine has the request, so
 /// only this machine can run the task.
 pub(crate) fn reviews_request(tx: &Tx<'_>, id: &str) -> Result<bool> {
@@ -74,6 +126,13 @@ pub(crate) fn reviews_request(tx: &Tx<'_>, id: &str) -> Result<bool> {
         [request],
         |r| r.get(0),
     )?)
+}
+
+/// Request `id` was just settled or given a reason to wait. A review that hasn't begun never
+/// does, and one that another session overtook loses the yes it waits for.
+fn end_review(tx: &Tx<'_>, id: &str) -> Result<()> {
+    cancel_unstarted_review(tx, id)?;
+    retire_reviews_over(tx, false)
 }
 
 /// Stops a review that hasn't begun. One already running ends by itself.
@@ -94,6 +153,24 @@ impl ArcStore {
             && self
                 .read_transaction(|tx| reviews_request(tx, id))
                 .unwrap_or(true)
+    }
+
+    /// Whether `session` reviews a request that needs no further turn of it: something was
+    /// recorded for it, by any session, or it is another machine's.
+    pub fn family_review_is_settled(&self, session: &str) -> Result<bool> {
+        let Some(id) = reviewed_in(session) else {
+            return Ok(false);
+        };
+        self.read_transaction(|tx| {
+            let recorded = tx.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM runtime_blobs WHERE key = 'family_request:' || ?1
+                     AND (json_type(body, '$.decision') IS NOT NULL
+                         OR json_type(body, '$.waiting') IS NOT NULL))",
+                [id],
+                |r| r.get(0),
+            )?;
+            Ok(recorded || review_is_over(tx, session)?)
+        })
     }
 
     /// Retain the original evidence and any decision even if the caller retries after a restart.
@@ -122,7 +199,8 @@ impl ArcStore {
                      json_extract(b.body, '$.request.at_ms'), json_extract(b.body, '$.waiting'),
                      json_extract(b.body, '$.review_started_at_ms'),
                      json_extract(t.body, '$.status'), json_extract(t.body, '$.machine_id'),
-                     json_extract(b.body, '$.machine'), json_extract(t.body, '$.last_run_ms')
+                     json_extract(b.body, '$.machine'), json_extract(t.body, '$.last_run_ms'),
+                     json_extract(b.body, '$.waiting_machine')
                  FROM runtime_blobs b LEFT JOIN scheduled_tasks t
                      ON t.id = ?1 || substr(b.key, length('family_request:') + 1)
                  WHERE b.key GLOB 'family_request:*' AND json_type(b.body, '$.decision') IS NULL
@@ -134,14 +212,14 @@ impl ArcStore {
                 let machine: Option<String> = r.get(5)?;
                 let left_on: Option<String> = r.get(6)?;
                 let last_run: Option<u64> = r.get(7)?;
+                let waiting: Option<String> = r.get(2)?;
+                let held_on: Option<String> = r.get(8)?;
+                let away = elsewhere(left_on.as_deref()) || elsewhere(machine.as_deref());
+                let held_here =
+                    waiting.is_some() && held_on.is_some() && !elsewhere(held_on.as_deref());
                 let turn = match status.as_deref() {
-                    _ if started.is_none() && elsewhere(left_on.as_deref()) => {
-                        ReviewTurn::Elsewhere
-                    }
+                    _ if away && !held_here => ReviewTurn::Elsewhere,
                     _ if started.is_none() => ReviewTurn::Ahead,
-                    Some("active" | "running") if elsewhere(machine.as_deref()) => {
-                        ReviewTurn::Elsewhere
-                    }
                     Some("active" | "running") => ReviewTurn::Ahead,
                     Some("cancelled") if last_run.is_none() => ReviewTurn::Cancelled,
                     _ => ReviewTurn::Ended,
@@ -149,7 +227,7 @@ impl ArcStore {
                 Ok(PendingFamilyRequest {
                     id: r.get(0)?,
                     at_ms: r.get(1)?,
-                    waiting: r.get(2)?,
+                    waiting,
                     turn,
                 })
             })?;
@@ -216,17 +294,22 @@ impl ArcStore {
         Ok(started)
     }
 
-    /// Says why an undecided request stays pending. `false` when it is already decided.
-    pub fn hold_family_request(&self, id: &str, reason: &str) -> Result<bool> {
+    /// Says in `session` why an undecided request stays pending. `false` when it is already
+    /// decided.
+    pub fn hold_family_request(&self, id: &str, reason: &str, session: &str) -> Result<bool> {
+        let overtaken = reviewed_in(session) != Some(id);
         self.transaction(|tx| {
             let held = tx.conn().execute(
-                "UPDATE runtime_blobs SET body = json_set(body, '$.waiting', ?2),
+                "UPDATE runtime_blobs SET body = json_set(body, '$.waiting', ?2,
+                     '$.waiting_machine',
+                     (SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = 'machine'),
+                     '$.review_over', ?3 OR coalesce(json_extract(body, '$.review_over'), 0)),
                      generation = generation + 1
                  WHERE key = 'family_request:' || ?1 AND json_type(body, '$.decision') IS NULL",
-                params![id, reason],
+                params![id, reason, overtaken],
             )? == 1;
             if held {
-                cancel_unstarted_review(tx, id)?;
+                end_review(tx, id)?;
             }
             Ok(held)
         })
@@ -253,15 +336,18 @@ impl ArcStore {
         at_ms: u64,
     ) -> Result<bool> {
         let decision = serde_json::to_string(decision)?;
+        let overtaken = reviewed_in(session) != Some(id);
         self.transaction(|tx| {
             let decided = tx.conn().execute(
                 "UPDATE runtime_blobs SET body = json_set(body, '$.decision', json(?2),
-                     '$.decided_by', ?3, '$.decided_at_ms', ?4), generation = generation + 1
+                     '$.decided_by', ?3, '$.decided_at_ms', ?4,
+                     '$.review_over', ?5 OR coalesce(json_extract(body, '$.review_over'), 0)),
+                     generation = generation + 1
                  WHERE key = 'family_request:' || ?1 AND json_type(body, '$.decision') IS NULL",
-                params![id, decision, session, at_ms],
+                params![id, decision, session, at_ms, overtaken],
             )? == 1;
             if decided {
-                cancel_unstarted_review(tx, id)?;
+                end_review(tx, id)?;
             }
             Ok(decided)
         })
@@ -271,6 +357,7 @@ impl ArcStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ouro_core::policy::ApprovalStore;
 
     fn leave(arc: &ArcStore, step: &str) -> String {
         arc.leave_family_request(&FamilyRequest {
@@ -295,6 +382,138 @@ mod tests {
 
     fn turn(arc: &ArcStore) -> ReviewTurn {
         arc.pending_family_requests().unwrap()[0].turn
+    }
+
+    fn copy(first: &ArcStore, to: &std::path::Path) -> ArcStore {
+        let into = to.to_str().unwrap();
+        first.lock_conn().execute("VACUUM INTO ?1", [into]).unwrap();
+        ArcStore::open(to).unwrap()
+    }
+
+    /// What the review of `id` asks for when it comes to a call that needs a yes.
+    fn question(id: &str) -> ApprovalCheckpoint {
+        let call = ouro_core::ToolCall {
+            id: "call-1".into(),
+            name: "send_money".into(),
+            input: serde_json::json!({}),
+        };
+        let session = format!("scheduled:{}", family_review_task(id));
+        let rng = ouro_core::OsRng;
+        ApprovalCheckpoint::new(&rng, "bundle", &session, &call, 2, 1000, 0, vec![])
+    }
+
+    fn asked(arc: &ArcStore) -> usize {
+        arc.list_approvals(None).unwrap().len()
+    }
+
+    #[test]
+    fn a_question_goes_once_another_session_ends_its_request_and_none_comes_after() {
+        for (by, holds) in [("cli", false), ("cli", true), ("own", false), ("own", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let arc = ArcStore::open(&dir.path().join("arc.db")).unwrap();
+            let (id, other) = (leave(&arc, "Pay the bill"), leave(&arc, "Pay the rent"));
+            start(&arc);
+            let cp = question(&id);
+            arc.put(&cp).unwrap();
+            arc.put(&question(&other)).unwrap();
+            let own = cp.session_id.as_str();
+            let session = if by == "own" { own } else { by };
+            let ended = match holds {
+                true => arc.hold_family_request(&id, "Robin has it", session),
+                false => arc.decide_family_request(&id, &FamilyDecision::Done, session, 3),
+            };
+            assert!(ended.unwrap());
+            assert!(arc.family_review_is_settled(own).unwrap());
+            let left = if by == "own" { 2 } else { 1 };
+            assert_eq!(asked(&arc), left, "{by} {holds}");
+            // The review may still be running when the other session ends its request.
+            assert_eq!(arc.put(&question(&id)).is_ok(), by == "own");
+            if by == "cli" {
+                let how = arc.approval_disposition(&cp.id).unwrap();
+                assert_eq!(how, Some(ApprovalDisposition::Cancelled));
+                // The review saying the same afterwards doesn't bring its question back.
+                arc.hold_family_request(&id, "Mine", own).unwrap();
+                assert!(arc.put(&question(&id)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_made_after_a_review_began_takes_no_part_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = ArcStore::open(&dir.path().join("first.db")).unwrap();
+        first.set_machine("first").unwrap();
+        let id = leave(&first, "Pay the bill");
+        start(&first);
+        let run = first
+            .claim_due_scheduled_task(3, "tick", false, &[])
+            .unwrap();
+        let run = run.unwrap();
+        first.put(&question(&id)).unwrap();
+        for stage in ["asking", "ended", "held"] {
+            if stage == "ended" {
+                let (task, claim) = (&run.task.id, &run.claim_token);
+                first
+                    .complete_scheduled_task(task, claim, "completed")
+                    .unwrap();
+                assert_eq!(turn(&first), ReviewTurn::Ended);
+            }
+            if stage == "held" {
+                first
+                    .hold_family_request(&id, "Robin has it", "cli")
+                    .unwrap();
+            }
+            let second = copy(&first, &dir.path().join(format!("{stage}.db")));
+            second.set_machine("second").unwrap();
+            assert_eq!(turn(&second), ReviewTurn::Elsewhere, "{stage}");
+            assert_eq!((asked(&second), start(&second)), (0, 0), "{stage}");
+            assert!(second.put(&question(&id)).is_err());
+            assert!(
+                second
+                    .family_review_is_settled(&question(&id).session_id)
+                    .unwrap()
+            );
+            second
+                .hold_family_request(&id, "Asking there", "cli")
+                .unwrap();
+            assert_ne!(turn(&second), ReviewTurn::Elsewhere, "its own reason shows");
+            let done = second.decide_family_request(&id, &FamilyDecision::Done, "cli", 4);
+            assert!(done.unwrap(), "{stage}");
+            assert_eq!(asked(&first), usize::from(stage != "held"), "{stage}");
+        }
+    }
+
+    #[test]
+    fn a_copy_that_cannot_say_where_it_came_from_reviews_nothing_it_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open(&dir.path().join("arc.db")).unwrap();
+        let id = leave(&arc, "Pay the bill");
+        start(&arc);
+        arc.put(&question(&id)).unwrap();
+        let log = dir
+            .path()
+            .join("another-home/twin.ouro/state/jobs/job-1/out.log");
+        arc.register_job(&crate::NewJob {
+            job_id: "job-1".into(),
+            pid: 1,
+            pgid: None,
+            start_time_ns: 0,
+            command: "true".into(),
+            sandbox_profile: "none".into(),
+            log_path: log.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        leave(&arc, "Pay the rent");
+        arc.set_machine("second").unwrap();
+        assert_eq!((asked(&arc), start(&arc)), (0, 0));
+        assert!(
+            arc.claim_due_scheduled_task(3, "tick", false, &[])
+                .unwrap()
+                .is_none()
+        );
+        let pending = arc.pending_family_requests().unwrap();
+        assert!(pending.iter().all(|r| r.turn == ReviewTurn::Elsewhere));
+        assert_eq!(pending.len(), 2);
     }
 
     #[test]
@@ -325,10 +544,7 @@ mod tests {
                      WHERE key GLOB 'family_request:*'";
                 first.lock_conn().execute(forget, []).unwrap();
             }
-            let copy = dir.path().join("second.db");
-            let into = copy.to_str().unwrap();
-            first.lock_conn().execute("VACUUM INTO ?1", [into]).unwrap();
-            let second = ArcStore::open(&copy).unwrap();
+            let second = copy(&first, &dir.path().join("second.db"));
             second.set_machine("second").unwrap();
             assert_eq!(start(&second), 0);
             assert_eq!(turn(&second), ReviewTurn::Elsewhere);

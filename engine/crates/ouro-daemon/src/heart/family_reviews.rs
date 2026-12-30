@@ -52,23 +52,6 @@ pub(crate) fn pending(
     Ok(pending)
 }
 
-/// Request `id` was settled, or given a reason to wait, in the session `by`. When its own turn
-/// waits for a yes elsewhere, that question goes, so a late yes can't run the step again.
-pub(crate) fn drop_question(
-    arc: &ArcStore,
-    id: &str,
-    by: &str,
-    now_ms: u64,
-) -> ouro_arc::Result<()> {
-    let own = session(id);
-    if by == own || !asks::unanswered(arc, now_ms)?.contains(&own) {
-        return Ok(());
-    }
-    let task = family_review_task(id);
-    arc.cancel_scheduled_task(&task)?;
-    asks::note_cancel(arc, &task, by)
-}
-
 impl crate::Daemon {
     /// Runs on every scheduler tick, so a request left while the engine was down, or by a build
     /// that started nothing, gets its turn too.

@@ -2624,19 +2624,49 @@ fn an_approval_nobody_answers_tells_its_job() {
     );
 }
 
-/// Books for a request left for Family, then records it done. Without a yes it only ends.
-struct Reviewer;
+/// Books for a request left for Family, then records `end`. Without a yes it only ends.
+struct Reviewer {
+    end: Value,
+    /// Breaks once it has this many results or more.
+    breaks_at: AtomicUsize,
+    /// How often it was asked to go on with the request.
+    asked: AtomicUsize,
+}
+
+impl Reviewer {
+    fn new(end: Value, breaks_at: usize) -> Arc<Self> {
+        Arc::new(Self {
+            end,
+            breaks_at: breaks_at.into(),
+            asked: 0.into(),
+        })
+    }
+}
 
 impl ModelExecutor for Reviewer {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
         let said: String = request.messages.iter().map(|m| m.text() + "\n").collect();
+        let events = |block, stop| {
+            let events = [ModelEvent::Block(block), ModelEvent::Stop(stop)];
+            Ok(Box::new(events.into_iter().map(Ok)) as ModelStream)
+        };
+        // Other work may come due while hours pass.
+        if !said.contains("started to settle it") {
+            return events(Block::text("Nothing."), StopReason::EndTurn);
+        }
+        self.asked.fetch_add(1, Ordering::SeqCst);
         let (_, id) = said.split_once(r#"{"id":""#).unwrap();
         let id = id.split('"').next().unwrap();
         let blocks = request.messages.iter().flat_map(|m| &m.content);
         let results = blocks.filter(|b| matches!(b, Block::ToolResult { .. }));
-        let settle = json!({"id": id, "status": "done"});
-        let (block, stop) = match results.count() {
+        let results = results.count();
+        if results >= self.breaks_at.load(Ordering::SeqCst) {
+            return Err(ModelError::Invalid("no answer today".into()));
+        }
+        let mut settle = self.end.clone();
+        settle["id"] = json!(id);
+        let (block, stop) = match results {
             _ if said.contains("didn't run") => {
                 (Block::text("Left it undone."), StopReason::EndTurn)
             }
@@ -2650,8 +2680,7 @@ impl ModelExecutor for Reviewer {
             ),
             _ => (Block::text("Settled."), StopReason::EndTurn),
         };
-        let events = [ModelEvent::Block(block), ModelEvent::Stop(stop)];
-        Ok(Box::new(events.into_iter().map(Ok)))
+        events(block, stop)
     }
 }
 
@@ -2679,6 +2708,18 @@ fn a_review_that_waits() -> (
     ouro_daemon::BackgroundScheduler,
     String,
 ) {
+    a_review_by(Reviewer::new(json!({"status": "done"}), usize::MAX))
+}
+
+/// [`a_review_that_waits`], whose turns are `reviewer`'s.
+fn a_review_by(
+    reviewer: Arc<Reviewer>,
+) -> (
+    World,
+    Arc<ouro_core::ManualClock>,
+    ouro_daemon::BackgroundScheduler,
+    String,
+) {
     let (world, clock) = World::at_send_time();
     let ari = json!({
         "id": "friend-ari", "name": "Ari", "trustLevel": "family", "kind": "human",
@@ -2695,7 +2736,7 @@ fn a_review_that_waits() -> (
     let left = world.family_request("imessage:guest", Trust::Friend, ask);
     let scheduler = ouro_daemon::BackgroundScheduler::new(
         Arc::clone(&world.daemon),
-        Arc::new(Reviewer),
+        reviewer,
         ouro_daemon::SchedulerConfig::default(),
     );
     scheduler.tick();
@@ -2749,4 +2790,47 @@ fn a_late_yes_does_nothing_once_another_session_settled_the_request() {
     scheduler.tick();
     assert_eq!(world.waiting(), 0);
     assert_eq!(world.job_said(&session), before);
+}
+
+#[test]
+fn a_review_that_breaks_after_its_yes_goes_on_only_when_nothing_was_recorded() {
+    for end in [
+        json!({"status": "done"}),
+        json!({"status": "declined", "reason": "Not needed"}),
+        json!({"status": "waiting", "reason": "Robin has it"}),
+    ] {
+        let reviewer = Reviewer::new(end.clone(), 2);
+        let (world, clock, scheduler, id) = a_review_by(Arc::clone(&reviewer));
+        world.ari_says("approve");
+        scheduler.tick();
+        let shown = json!({"id": id});
+        let receipt = world.family_request("imessage:guest", Trust::Friend, shown);
+        match end.get("status") {
+            Some(s) if s == "waiting" => assert_eq!(receipt["waiting"], end["reason"]),
+            status => assert_eq!(receipt.get("status"), status),
+        }
+        let before = reviewer.asked.load(Ordering::SeqCst);
+        reviewer.breaks_at.store(usize::MAX, Ordering::SeqCst);
+        for _ in 0..4 {
+            clock.advance(2 * 3_600_000);
+            scheduler.tick();
+        }
+        assert_eq!(reviewer.asked.load(Ordering::SeqCst), before, "{end}");
+        assert_eq!(world.waiting(), 0, "{end}");
+    }
+
+    let reviewer = Reviewer::new(json!({"status": "done"}), 1);
+    let (world, clock, scheduler, id) = a_review_by(Arc::clone(&reviewer));
+    world.ari_says("approve");
+    scheduler.tick();
+    reviewer.breaks_at.store(usize::MAX, Ordering::SeqCst);
+    for _ in 0..4 {
+        clock.advance(2 * 3_600_000);
+        scheduler.tick();
+    }
+    let receipt = world.family_request("imessage:guest", Trust::Friend, json!({"id": id}));
+    assert_eq!(receipt["status"], "done");
+    let asked = world.outbox.sent();
+    let asked = asked.iter().filter(|(_, t)| t.contains("Run `book`"));
+    assert_eq!(asked.count(), 1, "the call isn't made again");
 }

@@ -648,7 +648,9 @@ impl NowBoard {
             }
             out.push(format!("{line}. {then}"));
         };
-        let (held, open): (Vec<_>, Vec<_>) = all.iter().partition(|r| r.waiting.is_some());
+        let (held, open): (Vec<_>, Vec<_>) = all
+            .iter()
+            .partition(|r| r.waiting.is_some() && r.turn != ReviewTurn::Elsewhere);
         let mut on = |turn: ReviewTurn, what: &str, then: &str| {
             let these = open.iter().copied().filter(|r| r.turn == turn).collect();
             line(these, what, then);
@@ -670,8 +672,8 @@ impl NowBoard {
         );
         on(
             ReviewTurn::Elsewhere,
-            "left on another machine, whose turn it is to run",
-            "Leave it to that machine. If that machine is gone, settle it here.",
+            "left on another machine, which may have settled it since",
+            "This copy can't tell, so don't take the step from here. Look there, then record here with `family_request` what came of it. If that machine is gone, check whether the step was already done before you settle it here.",
         );
         line(
             held,

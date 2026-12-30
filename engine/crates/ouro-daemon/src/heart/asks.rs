@@ -285,6 +285,12 @@ fn cancelled(arc: &ArcStore, session: &str) -> bool {
         && dropped.is_ok_and(|all| all.iter().any(|(found, _)| *found == name))
 }
 
+/// Whether `session` reviews a request left for Family that needs no further turn.
+fn review_settled(arc: &ArcStore, session: &str) -> Result<bool, Again> {
+    let settled = arc.family_review_is_settled(session);
+    settled.map_err(|e| Again::Soon(e.to_string()))
+}
+
 /// Whether the call behind an approval that is used up never ran.
 fn never_ran(arc: &ArcStore, checkpoint_id: &str) -> Result<bool, Again> {
     let how = arc.approval_disposition(checkpoint_id);
@@ -307,7 +313,8 @@ fn step(
     };
     let answer = host.ask_answer(&cp.id)?;
     let pending = cp.stage.is_pending();
-    if cancelled(arc, &cp.session_id) {
+    // What it did is recorded, so a call cut short after its yes needs no more of it.
+    if cancelled(arc, &cp.session_id) || !pending && review_settled(arc, &cp.session_id)? {
         let how = match pending {
             true => ApprovalDisposition::Cancelled,
             false => ApprovalDisposition::InterruptedUnknown,
@@ -381,7 +388,7 @@ fn go_on(
     let Some(ask) = host.asked(checkpoint_id)? else {
         return settled(arc, checkpoint_id);
     };
-    if cancelled(arc, &ask.session) {
+    if cancelled(arc, &ask.session) || review_settled(arc, &ask.session)? {
         return settled(arc, checkpoint_id);
     }
     let what = format!("request {} ({})", ask.number, ask.summary);

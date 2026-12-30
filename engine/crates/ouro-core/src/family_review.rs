@@ -8,7 +8,7 @@ pub enum ReviewTurn {
     Ahead,
     /// Stopped at a call that needs a person's yes, or owed a turn with what came of asking.
     NeedsYes,
-    /// Another machine's to run: the request, or its turn, was made there.
+    /// Left on another machine. This copy of the store can't tell what came of it there.
     Elsewhere,
     /// Cancelled before it ever ran.
     Cancelled,
@@ -22,7 +22,7 @@ impl ReviewTurn {
         match self {
             Self::Ahead => "its own turn is due or running",
             Self::NeedsYes => "its own turn waits for a person's yes",
-            Self::Elsewhere => "left on another machine, whose turn it is to run",
+            Self::Elsewhere => "left on another machine, which may have settled it since",
             Self::Cancelled => "its own turn was cancelled before it ran",
             Self::Ended => "its own turn ended without settling it",
         }

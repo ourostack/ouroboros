@@ -112,8 +112,8 @@ impl DaemonTools {
                 .map(|r| {
                     let left = format!("{} ago", ago(now.saturating_sub(r.at_ms)));
                     let state = match r.waiting {
-                        Some(_) => "waiting",
-                        None => r.turn.state(),
+                        Some(_) if r.turn != ReviewTurn::Elsewhere => "waiting",
+                        _ => r.turn.state(),
                     };
                     let mut row = json!({"id": r.id, "left": left, "state": state});
                     if let Some(reason) = &r.waiting {
@@ -182,18 +182,12 @@ impl DaemonTools {
                         .into(),
                 ),
             };
-            let settled = |_| {
-                let (by, now) = (ctx.starting_session(), self.clock.now_ms());
-                family_reviews::drop_question(store, &id, by, now).map_err(|e| {
-                    format!("Recorded, but the question its own turn asked may still be open: {e}")
-                })
-            };
+            let by = ctx.starting_session();
             let Some(decision) = decision else {
                 let reason = clean("reason")?;
-                if !store.hold_family_request(&id, &reason).map_err(error)? {
+                if !store.hold_family_request(&id, &reason, by).map_err(error)? {
                     return Err("Already decided. Give only `id` to read the receipt.".into());
                 }
-                settled(())?;
                 return Ok(receipt_text(
                     self,
                     &json!({"id": id, "status": "pending", "waiting": reason}),
@@ -201,12 +195,11 @@ impl DaemonTools {
             };
             if review.decision.as_ref() != Some(&decision) {
                 if !store
-                    .decide_family_request(&id, &decision, &ctx.session_id, self.clock.now_ms())
+                    .decide_family_request(&id, &decision, by, self.clock.now_ms())
                     .map_err(error)?
                 {
                     return Err("Already decided. Give only `id` to read the receipt.".into());
                 }
-                settled(())?;
                 review.decision = Some(decision);
             }
         }
@@ -217,10 +210,15 @@ impl DaemonTools {
                 let pending =
                     family_reviews::pending(store, now, &self.running()).map_err(error)?;
                 let turn = pending.iter().find(|r| r.id == id).map(|r| r.turn);
-                match review.waiting {
-                    Some(reason) => json!({"status":"pending", "waiting":reason}),
-                    None => json!({"status":"pending", "note":note(turn.unwrap_or_default())}),
+                let turn = turn.unwrap_or_default();
+                let mut receipt = json!({"status": "pending"});
+                if review.waiting.is_none() || turn == ReviewTurn::Elsewhere {
+                    receipt["note"] = json!(note(turn));
                 }
+                if let Some(reason) = review.waiting {
+                    receipt["waiting"] = json!(reason);
+                }
+                receipt
             }
         };
         receipt["id"] = json!(id);
@@ -265,7 +263,7 @@ fn note(turn: ReviewTurn) -> &'static str {
             "The Family turn started for this waits for a person's yes. Nothing is authorized for you, so leave the step to it. Check back with `id`."
         }
         ReviewTurn::Elsewhere => {
-            "This was left on another machine, whose turn it is to run. It stays on the Family board. Nothing is authorized."
+            "This was left on another machine, which may have settled it since; this copy can't tell. Look there for what came of it. It stays on the Family board here until that is recorded. Nothing is authorized."
         }
         ReviewTurn::Cancelled => {
             "The Family turn started for this was cancelled before it ran. It stays on the Family board. Nothing is authorized."

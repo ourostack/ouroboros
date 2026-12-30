@@ -710,7 +710,10 @@ fn a_turn_that_breaks_after_it_settled_its_request_is_not_tried_again() {
         assert!(tick_until(&w, vec![settle], true).len() >= 2, "{end}");
         for _ in 0..4 {
             w.clock.advance(3_600_000);
-            assert!(tick(&w, vec![]).is_empty(), "{end}");
+            // Other hourly work may use the model too.
+            let again = tick(&w, vec![]);
+            let mut again = again.iter().map(|r| format!("{:?}", r.messages));
+            assert!(!again.any(|m| m.contains("started to settle it")), "{end}");
         }
     }
 
@@ -720,6 +723,72 @@ fn a_turn_that_breaks_after_it_settled_its_request_is_not_tried_again() {
     w.clock.advance(3_600_000);
     assert!(!tick(&w, vec![json!({"id": id, "status": "done"})]).is_empty());
     assert_eq!(family_requests(&w, json!({"id": id}))["status"], "done");
+}
+
+/// With no senses there is no chat to ask in, so only `ouro-v2 approvals` could answer.
+#[test]
+fn a_yes_cannot_run_a_step_another_session_ended_even_with_nobody_to_ask() {
+    for while_it_runs in [false, true] {
+        for end in [
+            json!({"status": "done"}),
+            json!({"status": "declined", "reason": "Not needed"}),
+            json!({"status": "waiting", "reason": "Robin has it"}),
+        ] {
+            let mut w = world();
+            let id = leave_for_family(&w, "Pay the bill");
+            let mut settle = end.clone();
+            settle["id"] = json!(id);
+            let daemon = Arc::clone(&w.daemon);
+            let inside = settle.clone();
+            let model = Arc::new(ScriptedModel::new(Box::new(move |_, n| {
+                if n > 0 {
+                    let said = ModelEvent::Block(ContentBlock::text("Finished."));
+                    return Ok(vec![said, ModelEvent::Stop(StopReason::EndTurn)]);
+                }
+                if while_it_runs {
+                    let ask = format!("/tool family_request {inside}");
+                    let mut turn = TurnRequest::new("cli", &ask);
+                    turn.trust = Trust::Family;
+                    daemon.run_turn(&turn, &SyntheticModel).unwrap();
+                }
+                let pay = ContentBlock::tool_use("pay-1", "send_money", json!({}));
+                Ok(vec![
+                    ModelEvent::Block(pay),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ])
+            })));
+            w.clock.advance(30_000);
+            let config = SchedulerConfig::default();
+            BackgroundScheduler::new(Arc::clone(&w.daemon), model.clone(), config).tick();
+            let arc = w.daemon.arc_store().unwrap();
+            let asked = arc.list_approvals(None).unwrap();
+            assert_eq!(asked.len(), usize::from(!while_it_runs), "{end}");
+            if !while_it_runs {
+                family_requests(&w, settle);
+            }
+            assert!(arc.list_approvals(None).unwrap().is_empty(), "{end}");
+            let listed = w.daemon.approvals_snapshot().unwrap();
+            assert_eq!(listed["approvals"], json!([]), "{end}");
+            drop(model);
+            w.daemon = Arc::new(
+                Daemon::open(&w.root)
+                    .unwrap()
+                    .with_clock(w.clock.clone())
+                    .with_extra_tools(Arc::new(SendMoney)),
+            );
+            for cp in asked {
+                let yes = ApprovalAnswer {
+                    checkpoint_id: cp.id,
+                    digest: cp.digest,
+                    approved: true,
+                    actor_trust: Trust::Family,
+                };
+                let lane = TurnRequest::new("cli", "").lane;
+                let ran = w.daemon.decide_approval(&yes, None, lane, &SyntheticModel);
+                assert!(ran.is_err(), "{end}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -757,6 +826,10 @@ fn a_request_whose_turn_never_ran_here_says_why() {
     assert!(tick(&w, vec![]).is_empty());
     let (board, state, receipt) = states(&w, &id);
     assert!(board.contains("left on another machine"), "{board}");
+    assert!(
+        board.contains("Look there") && !board.contains("its turn"),
+        "{board}"
+    );
     assert!(state.contains("left on another machine"), "{state}");
     assert!(receipt.contains("left on another machine"), "{receipt}");
     // Family can still settle it here when that machine is gone.
