@@ -39,6 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      # Both jobs hit HTTP 429 together in run 52694548487 (Dec 30). Serialize live calls only.
+      max-parallel: ${{ github.event_name == 'workflow_dispatch' && 1 || 2 }}
       matrix:
         include:
           - { version: before, ref: v0.1.0-alpha.3516 }
