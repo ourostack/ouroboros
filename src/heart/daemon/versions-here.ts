@@ -57,10 +57,10 @@ function installedOuro(deps: OuroCliDeps): string | null {
 
 /** The version `ouro rollback` alone returns `ouro` to. */
 function earlierOuro(deps: OuroCliDeps): string | null {
-  const previous = deps.getPreviousCliVersion?.() ?? null
-  if (!previous || previous === installedOuro(deps)) return null
+  const state = readUpdateState({ homeDir: deps.homeDir })
   // An update that failed its checks and was undone leaves itself as the previous version.
-  return readUpdateState({ homeDir: deps.homeDir })?.failedVersions.includes(previous) ? null : previous
+  return [deps.getPreviousCliVersion?.(), state?.removedPrevious]
+    .find((version) => version && version !== installedOuro(deps) && !state?.failedVersions.includes(version)) ?? null
 }
 
 function reason(error: unknown): string {
@@ -77,12 +77,14 @@ function stays(until: number): string {
 
 export async function showVersions(deps: OuroCliDeps): Promise<string> {
   const earlier = earlierOuro(deps)
-  const others = (deps.listCliVersions?.() ?? []).filter((version) => version !== installedOuro(deps) && version !== earlier)
+  const kept = deps.listCliVersions?.()
+  const download = earlier && kept && !kept.includes(earlier) ? ", which it downloads again: an update removed it to make room" : ""
+  const others = (kept ?? []).filter((version) => version !== installedOuro(deps) && version !== earlier)
   const until = pinHoldsUntil(deps.readVersionIntent?.() ?? null, now(deps))
   const v2 = await v2Build(deps)
   const text = [
     `ouro ${installedOuro(deps) ?? formatVersionOutput()}`,
-    `  ouro rollback returns to: ${earlier ?? "nothing, no earlier version is kept"}`,
+    `  ouro rollback returns to: ${earlier ? earlier + download : "nothing, no earlier version is kept"}`,
     ...(others.length > 0 ? [`  also kept here: ${others.join(", ")}`] : []),
     ...(until ? [`  ${stays(until)}`] : []),
     ...(v2 ? v2Lines(v2) : []),

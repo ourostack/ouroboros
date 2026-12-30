@@ -375,7 +375,12 @@ code=$(sed -nE 's/^[^ ]+ @@cargo-end ([0-9]+).*$/\1/p' <<< "$log" | tail -1)
 [ -n "$code" ] || stop "the runner stopped before cargo finished: $url"
 sed -E 's/^[^ ]+ //; s/\r$//' <<< "$log" | awk -v root="$root" '
   /^@@cargo-end / { exit }
-  on { while (i = index($0, far)) $0 = substr($0, 1, i - 1) root substr($0, i + length(far)); print }
+  on {
+    # Once through: root can hold far, on a runner whose checkout is there too.
+    line = ""
+    while (i = index($0, far)) { line = line substr($0, 1, i - 1) root; $0 = substr($0, i + length(far)) }
+    print line $0
+  }
   /^@@cargo-begin / { on = 1; far = substr($0, 15) }'
 skipped=
 [ "$os" = macos-latest ] || skipped=" macOS-only code was not compiled: cargo ${remote_only:+--remote-only }${private:+--private }on-macos $quoted_args"

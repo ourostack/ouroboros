@@ -1,0 +1,1 @@
+- Temporary branches that off-host cargo runs leave on GitHub are now deleted within about two hours, even when the Mac that started the run lost its sign-in or was stopped. A branch stays while its run is waiting or working.

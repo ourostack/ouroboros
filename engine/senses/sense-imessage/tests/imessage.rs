@@ -10,6 +10,34 @@ use std::time::{Duration, Instant};
 
 type PostEvent = (&'static str, &'static str);
 
+#[path = "../../reset-tests.rs"]
+mod reset_tests;
+
+#[test]
+fn resets_leave_imessage_answering() {
+    reset_tests::check_resets("imessage::reset_fixture");
+}
+
+#[test]
+#[ignore = "runs in a subprocess with the fatal panic hook"]
+fn reset_fixture() {
+    ouro_sense_sdk::version_asked("sense-imessage", env!("OURO_BUILD_COMMIT"));
+    let (bb_addr, _, _) = start_mock_bb().unwrap();
+    let (_host, connector) = MockHost::new("reset-test", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{bb_addr}"),
+        "password",
+        "secret",
+        staging.path().to_path_buf(),
+    );
+    let sense =
+        IMessageSense::start(cfg, "reset-test", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    reset_tests::fixture_ready(sense.local_addr().unwrap());
+    sense.stop();
+}
+
 struct Watch {
     events: mpsc::Sender<PostEvent>,
     scripted_guid: Option<String>,
