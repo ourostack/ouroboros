@@ -197,7 +197,7 @@ struct ToldChat {
 
 /// How long an answered call is kept after its chat was told of it, for work that read the chat
 /// before that, as a job that waits for an approval or is told to go on much later. One the chat
-/// wasn't told of is kept as long after it was last sent. The agent that wrote this chose a
+/// wasn't told of is kept as long after it was answered. The agent that wrote this chose a
 /// month on 2026-12-29, as a guess at the longest such wait: nobody has measured it. Longer costs a
 /// small file for each order.
 const KEPT_FOR_OLD_WORK_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
@@ -228,9 +228,9 @@ pub(super) struct Unanswered {
     /// The key sent in `_meta`.
     pub key: String,
     pub first_sent_ms: u64,
-    /// When it was sent again, if it was.
+    /// When it was last sent again or answered.
     #[serde(default)]
-    sent_again_ms: u64,
+    last_ms: u64,
     /// The conversation it was placed for.
     #[serde(default)]
     placed: String,
@@ -330,8 +330,9 @@ impl Unanswered {
         self.placed_for(session, message).then_some(self)
     }
 
-    fn last_sent_ms(&self) -> u64 {
-        self.first_sent_ms.max(self.sent_again_ms)
+    /// When it last changed. An older build didn't write that down.
+    fn last_ms(&self) -> u64 {
+        self.first_sent_ms.max(self.last_ms)
     }
 
     /// It was answered, in another conversation or before a restart.
@@ -824,11 +825,11 @@ impl Book {
             let mut told_ms = call.told.iter().find(|t| t.chat == chat).map(|t| t.at_ms);
             let news = told_ms.is_none();
             if news {
-                // Whoever knew of it and placed the same again meant both, and that one is still
+                // Whoever knew its answer and placed the same again meant both, and that one is still
                 // shown.
                 let followed = |l: &&Learned| {
                     let by = |c: &Unanswered| job_in(top(&c.sent_in)) == Some(l.job.as_str());
-                    let later = |c: &Unanswered| c.first_sent_ms >= call.last_sent_ms();
+                    let later = |c: &Unanswered| c.first_sent_ms >= call.last_ms();
                     let same = |c: &Unanswered| {
                         (&c.server, &c.tool, &c.thing) == (&call.server, &call.tool, &call.thing)
                     };
@@ -840,7 +841,7 @@ impl Book {
             }
             // One the chat still isn't told of, as nobody may ever do that, is dropped too, or they
             // would pile up. Jobs shown it meanwhile don't keep it, and sending it again does.
-            let untold_ms = (!call.learned.is_empty()).then_some(call.last_sent_ms());
+            let untold_ms = (!call.learned.is_empty()).then_some(call.last_ms());
             let since_ms = told_ms.or(untold_ms);
             let old = |at_ms| SystemClock.now_ms().saturating_sub(at_ms) > KEPT_FOR_OLD_WORK_MS;
             if since_ms.is_some_and(old) {
@@ -1078,7 +1079,7 @@ impl Book {
             ..call.clone()
         });
         now.open += 1;
-        now.sent_again_ms = SystemClock.now_ms();
+        now.last_ms = SystemClock.now_ms();
         now.unhear();
         self.heard().retain(|h| h.path != call.path);
         let had = Had {
@@ -1124,7 +1125,7 @@ impl Book {
             number: new.number.into(),
             key: new.key.into(),
             first_sent_ms: new.now_ms,
-            sent_again_ms: 0,
+            last_ms: 0,
             placed: home(new.session, new.message.map(Arc::as_ref)).into(),
             asker: new.message.and_then(|m| m.asked_by()).map(Into::into),
             asked_in: (new.message.iter())
@@ -1172,6 +1173,7 @@ impl Book {
             return;
         };
         now.open = 0;
+        now.last_ms = SystemClock.now_ms();
         now.forget_shown();
         // The conversation that placed it hasn't heard, if this is another one.
         if !now.placed.is_empty() && now.placed != home(&sent.session, turn.map(Arc::as_ref)) {
@@ -1579,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answered_call_is_kept_a_month_from_its_last_try_or_from_when_the_chat_was_told() {
+    fn an_answered_call_is_kept_a_month_from_its_answer_or_from_when_the_chat_was_told() {
         let root = tempfile::tempdir().unwrap();
         let book = Book::new(root.path());
         // First tried long ago, and never answered.
@@ -1598,11 +1600,11 @@ mod tests {
         assert!(kept());
 
         let ago = |days: u64| SystemClock.now_ms() - days * 24 * 60 * 60 * 1_000;
-        call.sent_again_ms = ago(29);
+        call.last_ms = ago(29);
         write(&call).unwrap();
         assert!(kept());
         // The chat was told long after that.
-        call.sent_again_ms = ago(60);
+        call.last_ms = ago(60);
         for (days, stays) in [(29, true), (31, false)] {
             call.told = vec![ToldChat {
                 chat: "chat".into(),
@@ -1611,9 +1613,9 @@ mod tests {
             write(&call).unwrap();
             assert_eq!(kept(), stays, "told {days} days ago");
         }
-        // It was told since the last turn that looked, though the last try is older.
+        // It was told since the last turn that looked, though the answer is older.
         call.told.clear();
-        call.sent_again_ms = ago(31);
+        call.last_ms = ago(31);
         write(&call).unwrap();
         let at = ago(2);
         book.chat_has_heard("chat", |_, _| Some(at));
@@ -1624,18 +1626,23 @@ mod tests {
     }
 
     #[test]
-    fn only_an_order_placed_after_the_last_try_passes_an_answered_one_on() {
+    fn only_an_order_placed_after_the_answer_passes_an_answered_one_on() {
         let root = tempfile::tempdir().unwrap();
         let book = Book::new(root.path());
         book.leave_open(&shop(&book, "k").unwrap());
         let open = left(&book).remove(0);
         book.show(&open, to("chat", None));
-        // The job knew of it and placed another, then sent the first one again.
+        // It is sent again, and the job places another while that waits for its answer.
         let job = "scheduled:handoff-1-a";
         let known = left_to(&book, job);
+        let again = book.again(&open, "a").unwrap();
         let other = try_it(&book, "other", job, &known).unwrap().unwrap();
         book.leave_open(&other);
-        book.settle(&book.again(&open, "a").unwrap(), None);
+        let mut other = read(&other.call.path).unwrap();
+        other.first_sent_ms = again.call.last_ms;
+        write(&other).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        book.settle(&again, None);
         let mut call = read(&open.path).unwrap();
         call.learned_by(job_in(job).unwrap(), "a");
         write(&call).unwrap();
@@ -1645,9 +1652,8 @@ mod tests {
         };
         assert!(!told());
         // One it placed after that does.
-        let mut later = read(&other.call.path).unwrap();
-        later.first_sent_ms = call.sent_again_ms;
-        write(&later).unwrap();
+        other.first_sent_ms = call.last_ms;
+        write(&other).unwrap();
         assert!(told());
     }
 
