@@ -397,8 +397,8 @@ impl ArcStore {
         self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)
     }
 
-    /// Notes that a turn wrote to its chat after reading the handed message `inbound_key`: it has
-    /// been told, whatever becomes of that turn.
+    /// Notes that a turn wrote to its chat after reading the handed message `inbound_key`, so it
+    /// may have told it. The turn's own end says whether it did.
     pub fn mark_handed_told(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&format!("handed-told:{inbound_key}"), true, now_ms)
     }

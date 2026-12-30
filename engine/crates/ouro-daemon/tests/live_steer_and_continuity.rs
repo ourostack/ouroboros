@@ -1733,8 +1733,8 @@ fn a_handed_line_the_reply_says_wakes_nobody() {
     assert!(woken.is_empty(), "{woken:?}");
 }
 
-/// The turn reads the line and loses its model. Whether or not it wrote to Sam after reading it,
-/// one turn has the line from then on: once the line's own turn tells it, the retry leaves it out.
+/// The turn reads the line and loses its model. One turn has the line from then on: the retry when
+/// it wrote to Sam after reading it, else the line's own turn, and then the retry leaves it out.
 #[test]
 fn a_line_handed_to_a_turn_that_fails_is_told_once() {
     let table = "There's a table at 8.";
@@ -1745,10 +1745,16 @@ fn a_line_handed_to_a_turn_that_fails_is_told_once() {
     ] {
         let model = ScriptedModel::new(Box::new(move |request, call| {
             let retried = asked(request).contains("You were cut off");
+            let cut_off = |m: &Message| m.text().contains("You were cut off");
             let (id, name, input) = match call {
-                // A turn that wrote with `send_message` ends with `rest`.
+                // A turn that wrote with `send_message` goes on with it, and ends with `rest`.
                 _ if retried && tool == "send_message" => {
-                    ("t3", "rest", json!({"reason": "already answered"}))
+                    let mut train = input.clone();
+                    train["text"] = json!(TRAIN);
+                    ("t3", tool, train)
+                }
+                _ if tool == "send_message" && request.messages.iter().any(cut_off) => {
+                    ("t4", "rest", json!({"reason": "already answered"}))
                 }
                 _ if retried => return Ok(says("Anything else?")),
                 _ if call > 1 && asked(request).contains(TRAIN) => {
@@ -1796,7 +1802,8 @@ fn a_line_handed_to_a_turn_that_fails_is_told_once() {
         let read = serde_json::to_string(&retry).unwrap();
         assert!(read.contains(TRAIN), "{tool}: {read}");
         let ask = asked(&retry);
-        assert!(ask.contains("Leave it out"), "{tool}: {ask}");
+        let left_out = ask.contains("Leave it out");
+        assert_eq!(left_out, tool == "book", "{tool}: {ask}");
         let mut got: Vec<String> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
         got.sort();
         assert_eq!(got, [said, TRAIN], "{tool}");

@@ -3286,21 +3286,20 @@ impl Host {
                     let done = turn
                         .as_ref()
                         .is_some_and(|t| t.status == TurnStatus::Completed);
-                    // One its turn told before an outage isn't told again: whether those words
-                    // arrived is read from that turn.
-                    if done
-                        || self.answered(&parent)
-                        || store.handed_told(&job.key).unwrap_or(false)
-                    {
+                    if done || self.answered(&parent) {
                         // An error of its own is from before the turn that dealt with it.
                         let _ = store.clear_turn_error(&job.key);
                         return store.complete_turn(&job.key).is_ok();
                     }
                     // One that was cut off goes on where it stopped, with this in what it read,
-                    // and may have its answer ready. One stuck on a card nobody confirmed may
-                    // never go on.
-                    waits |= turn.is_some_and(|t| t.attempts > 0 && t.is_in_progress())
-                        && !self.has_unresolved_approval_outbound(&parent);
+                    // and may have its answer ready. One that failed after it wrote to the chat
+                    // may have told this, and knows whether it did when it is tried again. One
+                    // stuck on a card nobody confirmed may never go on.
+                    let told = store.handed_told(&job.key).unwrap_or(false);
+                    waits |= turn.is_some_and(|t| {
+                        let again = told && t.status == TurnStatus::Pending;
+                        t.attempts > 0 && (t.is_in_progress() || again)
+                    }) && !self.has_unresolved_approval_outbound(&parent);
                     Some(parent)
                 }
                 Ok(None) => None,
