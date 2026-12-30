@@ -250,7 +250,8 @@ impl Unheard {
 }
 
 /// What a side turn is started with.
-struct Errand {
+pub(super) struct Errand {
+    turn: String,
     key: String,
     /// Whether a side turn was on them before, so it only says how they stand.
     again: bool,
@@ -368,6 +369,7 @@ impl Conv {
             .then(|| opening.said())
             .flatten();
         Some(Errand {
+            turn: self.turn.key.clone(),
             key,
             again,
             jobs,
@@ -528,16 +530,40 @@ impl Host {
             return;
         }
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
-        let errand = self.on_conv(ck, |conv| conv.errand(ck, now)).flatten();
+        let errand = self
+            .on_conv(ck, |conv| conv.errand(ck, now))
+            .flatten()
+            .map(std::sync::Arc::new);
         errand.iter().for_each(|errand| self.keep_back(errand));
+        if let Some(errand) = &errand {
+            lock(&self.inner.side_answers).insert(ck.to_string(), errand.clone());
+        }
         let (host, ck) = (self.clone(), ck.to_string());
         std::thread::spawn(move || {
             if let Some(errand) = errand {
                 let ended = ouro_core::panics::catch(|| host.run_beside(&key, &errand));
                 host.end_beside(&ck, &errand, ended.unwrap_or("panicked"));
+                lock(&host.inner.side_answers).remove(&ck);
             }
             host.release(&key);
         });
+    }
+
+    pub(super) fn side_answer(
+        &self,
+        ck: &str,
+        cancel: &CancelToken,
+    ) -> Option<(String, Vec<Job>, Option<String>)> {
+        lock(&self.inner.side_answers)
+            .get(ck)
+            .filter(|errand| errand.takes() && errand.stop.shares_mailbox(cancel))
+            .map(|errand| {
+                (
+                    errand.turn.clone(),
+                    errand.jobs.clone(),
+                    Some(errand.key.clone()),
+                )
+            })
     }
 
     /// Runs `errand` in the session `side` and sends what it says. Returns how that went.

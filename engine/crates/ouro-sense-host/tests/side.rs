@@ -92,8 +92,13 @@ impl Chat {
     }
 
     fn send(&self, from: &str, key: &str, text: &str, meta: Value) {
+        self.send_in_thread(from, key, text, meta, None);
+    }
+
+    fn send_in_thread(&self, from: &str, key: &str, text: &str, meta: Value, thread: Option<&str>) {
         let mut p: InboundParams = inbound("chat-dm", "c1", from, key, text);
         p.transport_meta = meta;
+        p.thread_id = thread.map(str::to_string);
         self.client.send_inbound(&p).unwrap();
     }
 
@@ -376,8 +381,7 @@ fn two_priority_senders_do_not_deliver_the_same_answer_twice() {
         });
         sending.release();
         assert!(original.join().unwrap().is_ok());
-        let error = racing.join().unwrap().unwrap_err();
-        assert!(error.contains("already being sent"), "{error}");
+        assert_eq!(racing.join().unwrap().unwrap(), ("ext-1".into(), true));
     });
     assert_eq!(chat.rec.texts(), [first.text]);
     chat.beside.release();
@@ -493,8 +497,7 @@ fn a_side_answer_already_on_the_wire_is_not_sent_again() {
                     .any(|event| event.name == "answer_waiting_beside")
             });
             sending.release();
-            let report = sender.join().unwrap().unwrap_err();
-            assert!(report.contains("already being sent"), "{report}");
+            sender.join().unwrap().unwrap();
             chat.rig.host.finish_direct_answer("chat", "c1", "answer");
         });
         wait_for("the side's receipt", || chat.rec.texts() == ["side: 1"]);
@@ -611,15 +614,12 @@ fn an_original_tool_and_dispatch_share_one_answer_owner() {
                 }
                 sending.release();
             }
-            assert_eq!(sender.join().unwrap().is_err(), original_first);
+            assert!(sender.join().unwrap().is_ok());
         });
         wait_for("the original tool's result", || {
             outcome.lock().unwrap().is_some()
         });
-        assert_eq!(
-            outcome.lock().unwrap().as_ref().unwrap().is_ok(),
-            original_first || newer
-        );
+        assert!(outcome.lock().unwrap().as_ref().unwrap().is_ok());
         chat.beside.release();
         wait_for("the original's end", || {
             chat.rig.host.active_turns_snapshot().is_empty()
@@ -848,7 +848,7 @@ fn an_existing_stream_closes_when_an_already_still_turn_is_answered() {
                             };
                             host.reserve_turn_answer("chat", "c1", &own, &req.cancel)
                                 .unwrap();
-                            let error = host
+                            let (_, replayed) = host
                                 .send_proactive_with_receipt(
                                     "chat",
                                     "c1",
@@ -857,8 +857,8 @@ fn an_existing_stream_closes_when_an_already_still_turn_is_answered() {
                                     &[],
                                     own.key,
                                 )
-                                .unwrap_err();
-                            assert!(error.contains("already being sent"), "{error}");
+                                .unwrap();
+                            assert!(replayed);
                             host.finish_direct_answer("chat", "c1", own.key);
                             TurnReply::Silent
                         } else if refused {
@@ -1003,6 +1003,255 @@ fn an_existing_stream_closes_when_an_already_still_turn_is_answered() {
                         "{sends:?}"
                     );
                 }
+                chat.end(&Gate::default());
+            });
+        }
+    });
+}
+
+#[test]
+fn an_already_visible_or_pending_original_answer_is_not_sent_twice() {
+    std::thread::scope(|scope| {
+        for mode in [
+            "visible",
+            "pending",
+            "refused",
+            "unknown",
+            "correction",
+            "newer",
+        ] {
+            for explicit in [false, true] {
+                scope.spawn(move || {
+                    let pending = matches!(mode, "pending" | "refused" | "unknown");
+                    let (arrived, running) = std::sync::mpsc::channel();
+                    let (frame, begin_frame) = std::sync::mpsc::channel();
+                    let begin_frame = Mutex::new(begin_frame);
+                    let (release, released) = std::sync::mpsc::channel();
+                    let released = Mutex::new(released);
+                    let chat = Chat::new(
+                        Capabilities {
+                            streaming_edits: true,
+                            typing: false,
+                            ..typing()
+                        },
+                        false,
+                        move |req, on_delta| {
+                            if pending {
+                                arrived.send(req.cancel.clone()).unwrap();
+                                begin_frame.lock().unwrap().recv_timeout(T + T).unwrap();
+                            }
+                            on_delta("The van comes at noon.");
+                            if !pending {
+                                arrived.send(req.cancel.clone()).unwrap();
+                            }
+                            released.lock().unwrap().recv_timeout(T + T).unwrap();
+                            req.cancel.take_steering();
+                            if mode == "correction" {
+                                on_delta(ouro_core::turn::STEP_END);
+                                on_delta("Correction: the van has been canceled.");
+                                TurnReply::Text("Correction: the van has been canceled.".into())
+                            } else {
+                                TurnReply::Text("The van comes at noon.".into())
+                            }
+                        },
+                    );
+                    *chat.rec.display.lock().unwrap() = Some(Display::default());
+                    let (entered, entering) = std::sync::mpsc::channel();
+                    let (ack, acknowledge) = std::sync::mpsc::channel();
+                    if pending {
+                        *chat.rec.during.lock().unwrap() = Some(Box::new(move || {
+                            entered.send(()).unwrap();
+                            acknowledge.recv_timeout(T + T).unwrap();
+                        }));
+                        if mode != "pending" {
+                            let mut error =
+                                RpcError::new(code::RETRYABLE, format!("synthetic {mode}"));
+                            if mode == "refused" {
+                                error.data = Some(json!({"nothing_sent":true}));
+                            }
+                            *chat.rec.next_refusal.lock().unwrap() = Some(error);
+                        }
+                    }
+                    chat.send_in_thread(
+                        "alice-ext",
+                        "k1",
+                        "what time's the van?",
+                        Value::Null,
+                        Some("B"),
+                    );
+                    let token = running.recv_timeout(T).unwrap();
+                    if mode == "newer" {
+                        chat.send_in_thread(
+                            "alice-ext",
+                            "k2",
+                            "say that again",
+                            Value::Null,
+                            Some("B"),
+                        );
+                        wait_for("the new question", || token.steering_len() == 1);
+                        token.take_steering();
+                    }
+                    std::thread::sleep(Duration::from_secs(31));
+                    assert!(token.still() >= Duration::from_secs(30));
+                    if pending {
+                        frame.send(()).unwrap();
+                        entering.recv_timeout(T).unwrap();
+                    }
+                    let question = if mode == "newer" { "k2" } else { "k1" };
+                    let answer = Handed {
+                        from: "cli:dispatch",
+                        text: "The van comes at noon.",
+                        in_reply_to: explicit.then_some(question),
+                        key: "dispatch",
+                    };
+                    assert_eq!(
+                        chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
+                        Ok(Relayed::NoRunningTurn)
+                    );
+                    std::thread::scope(|scope| {
+                        let sender = scope.spawn(|| {
+                            chat.rig.host.send_proactive_with_receipt(
+                                "chat",
+                                "c1",
+                                answer.in_reply_to,
+                                answer.text,
+                                &[],
+                                answer.key,
+                            )
+                        });
+                        if pending {
+                            wait_for("dispatch waiting on the original frame", || {
+                                chat.rig
+                                    .sink
+                                    .events()
+                                    .iter()
+                                    .any(|event| event.name == "answer_waiting_beside")
+                            });
+                            ack.send(()).unwrap();
+                        }
+                        let result = sender.join().unwrap();
+                        if mode == "unknown" {
+                            assert!(result.unwrap_err().contains("unconfirmed"));
+                            assert!(
+                                chat.rig
+                                    .store
+                                    .get_side_effect("dispatch")
+                                    .unwrap()
+                                    .is_none()
+                            );
+                        } else {
+                            let (id, replayed) = result.unwrap();
+                            assert_eq!(id, "ext-1");
+                            assert_eq!(replayed, !matches!(mode, "refused" | "newer"));
+                            assert!(
+                                chat.rig
+                                    .store
+                                    .get_side_effect("dispatch")
+                                    .unwrap()
+                                    .unwrap()
+                                    .receipt
+                                    .is_some()
+                            );
+                        }
+                        chat.rig.host.finish_direct_answer("chat", "c1", answer.key);
+                    });
+                    release.send(()).unwrap();
+                    assert!(chat.rig.host.wait_idle(T));
+                    let display = chat.rec.display.lock().unwrap();
+                    let messages = &display.as_ref().unwrap().messages;
+                    let mut expected = vec!["The van comes at noon."];
+                    if mode == "newer" {
+                        expected.push("The van comes at noon.");
+                    }
+                    if mode == "correction" {
+                        expected.push("Correction: the van has been canceled.");
+                    }
+                    assert_eq!(
+                        messages
+                            .iter()
+                            .map(|message| message.text.as_str())
+                            .collect::<Vec<_>>(),
+                        expected,
+                        "{mode}, explicit={explicit}"
+                    );
+                    assert!(
+                        messages
+                            .iter()
+                            .all(|message| message.thread_id.as_deref() == Some("B"))
+                    );
+                    drop(display);
+                    chat.end(&Gate::default());
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn an_explicit_historical_target_does_not_inherit_the_stuck_threads_identity() {
+    std::thread::scope(|scope| {
+        for collision in [false, true] {
+            scope.spawn(move || {
+                let (arrived, running) = std::sync::mpsc::channel();
+                let (release, released) = std::sync::mpsc::channel();
+                let released = Mutex::new(released);
+                let chat = Chat::new(typing(), false, move |req, _| {
+                    if req.text.contains("old question") {
+                        return TurnReply::Silent;
+                    }
+                    arrived.send(req.cancel.clone()).unwrap();
+                    released.lock().unwrap().recv_timeout(T + T).unwrap();
+                    TurnReply::Silent
+                });
+                chat.send_in_thread(
+                    "alice-ext",
+                    "old",
+                    "old question",
+                    json!({"message_id":"historical"}),
+                    Some("A"),
+                );
+                assert!(chat.rig.host.wait_idle(T));
+                chat.send_in_thread(
+                    "alice-ext",
+                    if collision { "historical" } else { "current" },
+                    "current question",
+                    json!({"message_id":"current-platform"}),
+                    Some("B"),
+                );
+                let token = running.recv_timeout(T).unwrap();
+                std::thread::sleep(Duration::from_secs(31));
+                assert!(token.still() >= Duration::from_secs(30));
+                let answer = Handed {
+                    from: "cli:dispatch",
+                    text: "An answer to the old question.",
+                    in_reply_to: Some("historical"),
+                    key: "historical-answer",
+                };
+                assert_eq!(
+                    chat.rig.host.relay("chat", "c1", &answer, Trust::Family),
+                    Ok(Relayed::NoRunningTurn)
+                );
+                chat.rig
+                    .host
+                    .send_proactive_with_receipt(
+                        "chat",
+                        "c1",
+                        answer.in_reply_to,
+                        answer.text,
+                        &[],
+                        answer.key,
+                    )
+                    .unwrap();
+                chat.rig.host.finish_direct_answer("chat", "c1", answer.key);
+                let sent = chat.rec.outbound.lock().unwrap().clone();
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].in_reply_to.as_deref(), Some("historical"));
+                assert_eq!(
+                    sent[0].thread_id, None,
+                    "native routing uses the historical target, not B"
+                );
+                release.send(()).unwrap();
+                assert!(chat.rig.host.wait_idle(T));
                 chat.end(&Gate::default());
             });
         }

@@ -103,6 +103,7 @@ struct Gate {
     /// Arrivals so far, and how many of them the test has let go.
     state: Mutex<(usize, usize)>,
     cv: Condvar,
+    patience: Mutex<Option<Duration>>,
 }
 
 impl Gate {
@@ -111,9 +112,10 @@ impl Gate {
         state.0 += 1;
         let me = state.0;
         self.cv.notify_all();
+        let patience = self.patience.lock().unwrap().unwrap_or(WAIT);
         let (_state, wait) = self
             .cv
-            .wait_timeout_while(state, WAIT, |s| s.1 < me)
+            .wait_timeout_while(state, patience, |s| s.1 < me)
             .unwrap();
         assert!(!wait.timed_out(), "arrival {me} was never let go");
     }
@@ -237,6 +239,7 @@ struct Outbox {
     sent: Mutex<Vec<(String, String)>>,
     params: Mutex<Vec<OutboundParams>>,
     refusal: Mutex<Option<RpcError>>,
+    lost_ack: Mutex<Option<RpcError>>,
     during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     arrived: Condvar,
 }
@@ -274,11 +277,15 @@ impl SenseHandler for Outbox {
         sent.push((params.conversation_id, params.text));
         let external_message_id = format!("imsg-{}", sent.len());
         self.arrived.notify_all();
-        Ok(DeliveryReceipt {
+        let receipt = DeliveryReceipt {
             external_message_id,
             delivered_at: 1_000,
             other_message_ids: vec![],
-        })
+        };
+        if let Some(error) = self.lost_ack.lock().unwrap().take() {
+            return Err(error);
+        }
+        Ok(receipt)
     }
 }
 
@@ -1903,6 +1910,258 @@ fn a_side_turn_that_took_a_question_does_not_repeat_its_delivered_answer() {
     }
 }
 
+#[test]
+fn a_taking_sides_tool_send_and_dispatch_share_the_actual_receipt() {
+    std::thread::scope(|scope| {
+        for (
+            name,
+            side_first,
+            side_reply,
+            dispatch_reply,
+            batch,
+            retired,
+            newer,
+            outcome,
+            copies,
+        ) in [
+            (
+                "side-first",
+                true,
+                None,
+                Some("question-2"),
+                true,
+                false,
+                false,
+                "receipt",
+                1,
+            ),
+            (
+                "direct-first",
+                false,
+                Some("question-2"),
+                None,
+                false,
+                false,
+                false,
+                "receipt",
+                1,
+            ),
+            (
+                "retired",
+                false,
+                None,
+                Some("question-2"),
+                false,
+                true,
+                false,
+                "receipt",
+                1,
+            ),
+            (
+                "refused",
+                true,
+                None,
+                Some("question-2"),
+                false,
+                false,
+                false,
+                "refused",
+                1,
+            ),
+            (
+                "unknown",
+                true,
+                Some("question-2"),
+                None,
+                false,
+                false,
+                false,
+                "unknown",
+                1,
+            ),
+            (
+                "newer",
+                true,
+                Some("question-2"),
+                Some("question-2"),
+                false,
+                false,
+                true,
+                "receipt",
+                2,
+            ),
+            (
+                "explicit-batch",
+                true,
+                Some("question-2"),
+                Some("question-3"),
+                true,
+                false,
+                false,
+                "receipt",
+                2,
+            ),
+            (
+                "direct-batch",
+                false,
+                None,
+                Some("question-2"),
+                true,
+                false,
+                false,
+                "receipt",
+                1,
+            ),
+        ] {
+            scope.spawn(move || {
+        let side_gate = Arc::new(Gate::default());
+        // Builder, 2026-12-30: actual 31-second stillness needs three usual wait windows of CI headroom.
+        *side_gate.patience.lock().unwrap() = Some(WAIT * 3);
+        let held = side_gate.clone();
+        let (tools_done, finished_tool) = std::sync::mpsc::channel();
+        let sides = Arc::new(Mutex::new(0));
+        let answers = Arc::new(Mutex::new(!retired));
+        let answering = answers.clone();
+        let model = ScriptedModel::new(Box::new(move |req, call| {
+            if serde_json::to_string(&req.messages)
+                .unwrap()
+                .contains("You are answering beside yourself")
+            {
+                let mut count = sides.lock().unwrap();
+                *count += 1;
+                let first = *count == 1;
+                drop(count);
+                if first {
+                    held.pass();
+                    return Ok(vec![
+                        ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                            "side-send-1",
+                            "send_message",
+                            json!({"sense":"imessage","conversation_id":SAM_CHAT,"text":TRAIN,"in_reply_to":side_reply}),
+                        )),
+                        ModelEvent::Stop(StopReason::ToolUse),
+                    ]);
+                }
+                tools_done
+                    .send(serde_json::to_string(&req.messages).unwrap())
+                    .unwrap();
+                return Ok(says("NO_REPLY"));
+            }
+            Ok(if call == 0 {
+                vec![
+                    ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                        "lookup-1",
+                        "lookup",
+                        json!({}),
+                    )),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+            } else {
+                says(if *answering.lock().unwrap() {
+                    TRAIN
+                } else {
+                    "NO_REPLY"
+                })
+            })
+        }));
+        let clock = Arc::new(ManualClock::new(NOW));
+        let w = SenseWorld::with(Arc::new(model), clock.clone());
+        *w.gate.patience.lock().unwrap() = Some(WAIT * 3);
+        w.sam_writes("question-1", "find a table");
+        w.gate.wait_reached(1);
+        w.host
+            .send_proactive("imessage", SAM_CHAT, "On it.", "update")
+            .unwrap();
+        clock.advance(1);
+        w.sam_writes("question-2", "what time is the train?");
+        if batch {
+            w.sam_writes("question-3", "and which platform?");
+        }
+        clock.advance(31_000);
+        side_gate.wait_reached(1);
+        if outcome == "refused" {
+            let mut error = RpcError::new(
+                ouro_sense_sdk::code::RETRYABLE,
+                "synthetic definite side refusal",
+            );
+            error.data = Some(json!({"nothing_sent":true}));
+            *w.outbox.refusal.lock().unwrap() = Some(error);
+        } else if outcome == "unknown" {
+            *w.outbox.lost_ack.lock().unwrap() = Some(RpcError::new(
+                ouro_sense_sdk::code::RETRYABLE,
+                "synthetic side acknowledgment lost",
+            ));
+        }
+        if side_first {
+            std::thread::sleep(Duration::from_secs(31));
+            side_gate.release();
+            let result = finished_tool.recv_timeout(WAIT).unwrap();
+            assert_eq!(
+                result.contains("\\\"delivered\\\":true"),
+                outcome == "receipt",
+                "{name}: {result}"
+            );
+            wait_for("the side tool's turn ending", || {
+                !events(&w.daemon, "sense_host", "side_turn").is_empty()
+            });
+        }
+        if outcome == "unknown" {
+            let call = json!({"sense":"imessage","conversation_id":SAM_CHAT,"text":TRAIN,"in_reply_to":dispatch_reply});
+            let mut req = TurnRequest::new("cli:dispatch", &format!("/tool send_message {call}"));
+            req.trust = Trust::Family;
+            req.inbound_key = Some("side-tool-racing-answer".into());
+            let result = w.daemon.run_turn_arc(&req, dispatch_model(call)).unwrap();
+            assert!(
+                !result.text.contains("\"delivered\":true"),
+                "{}",
+                result.text
+            );
+        } else {
+            let result = other_session_sends(&w, dispatch_reply, "side-tool-racing-answer");
+            assert_eq!(result["delivered"], true, "{name}: {result}");
+        }
+        if newer {
+            clock.advance(1);
+            w.sam_writes("question-4", "say that again");
+        }
+        if retired {
+            w.gate.release();
+            wait_for("the original retiring before the side's tool", || {
+                w.host.active_turns_snapshot().is_empty()
+            });
+            *answers.lock().unwrap() = true;
+        }
+        if !side_first {
+            side_gate.release();
+            let result = finished_tool.recv_timeout(WAIT).unwrap();
+            assert!(
+                result.contains("\\\"delivered\\\":true"),
+                "{name}: {result}"
+            );
+        }
+        wait_for("the side tool's turn ending", || {
+            !events(&w.daemon, "sense_host", "side_turn").is_empty()
+        });
+        if !retired {
+            w.gate.release();
+        }
+        assert!(w.host.wait_idle(WAIT), "{name}");
+        assert_eq!(
+            w.outbox
+                .sent()
+                .iter()
+                .filter(|(_, text)| text == TRAIN)
+                .count(),
+            copies,
+            "{name}: {:?}",
+            w.outbox.sent()
+        );
+        assert_eq!(w.outbox.sent().first().unwrap().1, "On it.");
+        });
+        }
+    });
+}
+
 fn train_completion_model() -> Arc<ScriptedModel> {
     Arc::new(ScriptedModel::new(Box::new(move |req, call| {
         if serde_json::to_string(&req.messages)
@@ -2051,6 +2310,18 @@ fn a_thread_answer_survives_a_new_question_and_silent_original_completion() {
             }
             side.release();
             assert!(w.host.wait_idle(WAIT));
+            let replay = w
+                .host
+                .send_proactive_with_receipt(
+                    "imessage",
+                    SAM_CHAT,
+                    answer.in_reply_to,
+                    answer.text,
+                    &[],
+                    answer.key,
+                )
+                .unwrap();
+            assert_eq!(replay, (receipt, true));
             assert_eq!(
                 w.outbox
                     .sent()
@@ -2309,8 +2580,7 @@ fn an_answer_already_on_the_wire_is_not_sent_again_by_dispatch() {
         });
         sending.release();
         let report = sender.join().unwrap();
-        assert!(report.contains("already being sent"), "{report}");
-        assert!(!report.contains("\"delivered\":true"), "{report}");
+        assert!(report.contains("\"delivered\":true"), "{report}");
     });
     assert!(w.host.wait_idle(WAIT));
     assert_eq!(w.outbox.sent(), [(SAM_CHAT.into(), TRAIN.into())]);

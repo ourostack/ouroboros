@@ -142,6 +142,111 @@ pub struct Alert {
     pub detail: String,
 }
 
+impl Host {
+    fn visible_direct_answer(
+        &self,
+        params: &OutboundParams,
+    ) -> Result<Option<KnownDelivery>, String> {
+        if params.composed_ui.is_some() || !params.attachments.is_empty() {
+            return Ok(None);
+        }
+        let ck = conv_key(&params.transport, &params.conversation_id);
+        let target = lock(&self.inner.direct_answers)
+            .iter()
+            .find(|send| send.chat == ck && send.key == params.idempotency_key && send.direct)
+            .cloned();
+        let Some(target) = target else {
+            return Ok(None);
+        };
+        let Some(stream) = target.stream else {
+            return Ok(None);
+        };
+        let matches = |shown: &DirectAnswer| {
+            shown.question == target.question
+                && shown.thread_id == params.thread_id
+                && shown.text.trim() == params.text.trim()
+                && (params.in_reply_to == shown.in_reply_to
+                    || (shown.in_reply_to.is_none()
+                        && params.in_reply_to.as_deref() == Some(&shown.message_id)))
+        };
+        let began = Instant::now();
+        let mut booking = lock(&self.inner.idle.0);
+        loop {
+            let shown = lock(&stream);
+            if let Some(shown) = shown.seen.as_ref().filter(|shown| matches(&shown.answer)) {
+                return Ok(Some(shown.delivery.clone()));
+            }
+            let pending = shown.pending.as_ref().is_some_and(matches);
+            let uncertain = shown.uncertain.iter().any(matches);
+            drop(shown);
+            if !pending {
+                return if uncertain {
+                    Err("The matching original stream is unconfirmed; not sent again. Check the original message before retrying.".into())
+                } else {
+                    Ok(None)
+                };
+            }
+            self.emit(
+                "answer_waiting_beside",
+                Level::Info,
+                &[
+                    ("key", json!(params.idempotency_key)),
+                    ("send", json!("original_stream")),
+                ],
+            );
+            let left = SEND_TIMEOUT
+                .checked_sub(began.elapsed())
+                .ok_or("the original stream is still unconfirmed")?;
+            let (next, waited) = self
+                .inner
+                .idle
+                .1
+                .wait_timeout(booking, left)
+                .unwrap_or_else(|e| e.into_inner());
+            booking = next;
+            if waited.timed_out() {
+                return Err("the original stream is still unconfirmed; not sent again".into());
+            }
+        }
+    }
+
+    fn known_delivery(&self, key: &str) -> Result<KnownDelivery, String> {
+        let receipt = self
+            .inner
+            .store
+            .get_side_effect(key)
+            .map_err(|e| e.to_string())?
+            .and_then(|record| record.receipt)
+            .ok_or("the completed reply has no receipt")?;
+        let sql = format!(
+            "SELECT coalesce(json_extract(receipt, '$._ouro_delivered_at_ms'), resolved_at_ms) AS at \
+        FROM side_effect_journal WHERE idempotency_key = {}",
+            sql_text(key)
+        );
+        let read = self
+            .inner
+            .store
+            .query_readonly(
+                &sql,
+                QueryOptions {
+                    max_rows: 1,
+                    max_bytes: DEFAULT_QUERY_MAX_BYTES,
+                },
+            )
+            .map_err(|e| format!("could not read the completed reply's delivery time: {e}"))?;
+        let at_ms = read
+            .rows
+            .first()
+            .and_then(|row| row["at"].as_u64())
+            .ok_or("the completed reply has no delivery time")?;
+        Ok(KnownDelivery {
+            source_key: key.to_string(),
+            receipt,
+            at_ms,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ActionError {
     #[error("sense `{0}` is not connected")]
@@ -349,6 +454,7 @@ impl Job {
 /// exists exactly while its worker runs, so a status read never finds one without a turn.
 struct Conv {
     turn: Turn,
+    stream: Option<VisibleStreamSlot>,
     queue: VecDeque<Job>,
     unheard: side::Unheard,
     left_out: Vec<LeftOut>,
@@ -360,23 +466,31 @@ struct DirectAnswer {
     turn: String,
     finished: bool,
     direct: bool,
+    tool: bool,
     key: String,
-    question: String,
+    question: Option<String>,
     message_id: String,
     text: String,
     in_reply_to: Option<String>,
     thread_id: Option<String>,
+    beside: Option<String>,
+    stream: Option<VisibleStreamSlot>,
 }
 
 impl DirectAnswer {
+    fn owns_answer(&self) -> bool {
+        self.direct || self.tool || side::answered_beside(&self.key).is_some()
+    }
+
     fn new(chat: &str, turn: &str, job: &Job, handed: &Handed<'_>, direct: bool) -> Self {
         Self {
             chat: chat.to_string(),
             turn: turn.to_string(),
             finished: false,
             direct,
+            tool: false,
             key: handed.key.to_string(),
-            question: side::question(&job.key).to_string(),
+            question: Some(side::question(&job.key).to_string()),
             message_id: job
                 .params
                 .transport_meta
@@ -386,6 +500,8 @@ impl DirectAnswer {
             text: handed.text.to_string(),
             in_reply_to: handed.in_reply_to.map(str::to_string),
             thread_id: job.params.thread_id.clone(),
+            beside: None,
+            stream: None,
         }
     }
 }
@@ -582,6 +698,7 @@ impl Conv {
     fn new(job: &Job, ck: &str, now_ms: u64) -> Self {
         Self {
             turn: Turn::new(job, ck, now_ms),
+            stream: None,
             queue: VecDeque::new(),
             unheard: Default::default(),
             left_out: Vec::new(),
@@ -793,6 +910,7 @@ struct Inner {
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<HashMap<String, Conv>>,
     direct_answers: Mutex<Vec<DirectAnswer>>,
+    side_answers: Mutex<HashMap<String, Arc<side::Errand>>>,
     active_keys: Mutex<HashSet<String>>,
     queued: AtomicUsize,
     /// The agent's other copies, when it may have any.
@@ -1076,6 +1194,7 @@ impl Host {
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::new(HashMap::new()),
                 direct_answers: Mutex::new(Vec::new()),
+                side_answers: Mutex::new(HashMap::new()),
                 active_keys: Mutex::new(HashSet::new()),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
@@ -1570,16 +1689,9 @@ impl Host {
                 .find(|candidate| {
                     !candidate.is_handed()
                         && candidate.params.sender_external_id == job.params.sender_external_id
-                        && handed.in_reply_to.is_none_or(|id| {
-                            candidate.params.idempotency_key == id
-                                || candidate
-                                    .params
-                                    .transport_meta
-                                    .get("message_id")
-                                    .and_then(id_text)
-                                    .as_deref()
-                                    == Some(id)
-                        })
+                        && handed
+                            .in_reply_to
+                            .is_none_or(|id| matches_reply(candidate, id))
                 })
                 .cloned();
             let opening = conv.turn.opening.clone();
@@ -1609,58 +1721,61 @@ impl Host {
                 candidates
                     .iter()
                     .rev()
-                    .find(|job| {
-                        job.params.idempotency_key == id
-                            || job
-                                .params
-                                .transport_meta
-                                .get("message_id")
-                                .and_then(id_text)
-                                .as_deref()
-                                == Some(id)
-                    })
+                    .find(|job| matches_reply(job, id))
                     .cloned()
-                    .unwrap_or(opening)
             } else if candidates.len() == 1 {
-                opening
+                Some(opening.clone())
             } else {
                 let keys = candidates
                     .iter()
                     .map(|job| job.key.clone())
                     .collect::<Vec<_>>();
                 let latest = self.newest_question(&keys)?.0;
-                candidates
-                    .iter()
-                    .rev()
-                    .find(|job| side::question(ouro_arc::answers(&job.key)) == latest)
-                    .cloned()
-                    .ok_or("the selected relay question is missing")?
+                Some(
+                    candidates
+                        .iter()
+                        .rev()
+                        .find(|job| side::question(ouro_arc::answers(&job.key)) == latest)
+                        .cloned()
+                        .ok_or("the selected relay question is missing")?,
+                )
             };
             let still = conv
                 .turn
                 .mailbox
                 .as_ref()
                 .is_some_and(|mailbox| side::Unheard::stood_still(mailbox.token.still()));
-            let waiting = conv.unheard.waiting_since(&question.key, self.now());
+            let waiting = question
+                .as_ref()
+                .and_then(|question| conv.unheard.waiting_since(&question.key, self.now()));
             let unanswered = match waiting {
                 Some(came) => self
                     .reached_chat(
                         &transport,
                         conversation_id,
-                        question.params.thread_id.as_deref(),
+                        question
+                            .as_ref()
+                            .and_then(|question| question.params.thread_id.as_deref()),
                         came,
                     )?
                     .is_none(),
                 None => false,
             };
             if still || unanswered {
-                lock(&self.inner.direct_answers).push(DirectAnswer::new(
+                let mut send = DirectAnswer::new(
                     &ck,
                     &conv.turn.key,
-                    &question,
+                    question.as_ref().unwrap_or(&opening),
                     handed,
                     true,
-                ));
+                );
+                if question.is_none() {
+                    send.question = None;
+                    send.message_id = handed.in_reply_to.unwrap_or_default().to_string();
+                    send.thread_id = None;
+                }
+                send.stream = conv.stream.clone();
+                lock(&self.inner.direct_answers).push(send);
                 return Ok(Relayed::NoRunningTurn);
             }
         }
@@ -3446,6 +3561,7 @@ impl Host {
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();
+        self.on_conv(ck, |conv| conv.stream = Some(stream.seen.clone()));
         let link = ctx.link;
         // A direct chat sees the whole turn. A group sees only the time spent writing a reply.
         let direct = req.group.is_none();
@@ -3470,7 +3586,13 @@ impl Host {
                     |d| {
                         // Once a barge-in cancels the turn, nothing more of it is shown.
                         if !cancel.is_cancelled() {
-                            self.on_delta(ctx, &mut stream, d, (!direct).then_some(&typing));
+                            self.on_delta(
+                                ctx,
+                                &mut stream,
+                                d,
+                                (!direct).then_some(&typing),
+                                &cancel,
+                            );
                         }
                     },
                 )
@@ -3563,9 +3685,10 @@ impl Host {
         stream: &mut StreamState,
         delta: &str,
         group_typing: Option<&Mutex<bool>>,
+        cancel: &CancelToken,
     ) {
         if delta == ouro_core::turn::STEP_END {
-            self.end_step(ctx, stream, group_typing);
+            self.end_step(ctx, stream, group_typing, cancel);
             return;
         }
         // A new message starts with its words, not the break before them.
@@ -3600,6 +3723,7 @@ impl Host {
         // A sense that only sends the final answer can never show pre-tool words. They
         // might be followed by rest, so they must not start typing in a group either.
         if !ctx.link.capabilities.streaming_edits
+            || stream.failed
             || (stream.id.is_none() && crate::runner::may_become_silent(&stream.buffer))
         {
             return;
@@ -3614,10 +3738,70 @@ impl Host {
         } else {
             OutboundKind::StreamUpdate
         };
+        let handed = Handed {
+            from: &ctx.session_id,
+            text: &stream.buffer,
+            in_reply_to: None,
+            key: stream.id.as_deref().unwrap_or_default(),
+        };
+        let mut answer = match self.turn_answer(
+            &ctx.link.sense_id,
+            &ctx.job.params.conversation_id,
+            &handed,
+            cancel,
+        ) {
+            Ok(Some(answer)) => answer,
+            Ok(None) => {
+                self.alert(
+                    "outbound_repeat_check_failed",
+                    &ctx.job.key,
+                    "the stream has no active answer owner",
+                );
+                return;
+            }
+            Err(error) => {
+                self.alert("outbound_repeat_check_failed", &ctx.job.key, &error);
+                return;
+            }
+        };
+        answer.thread_id.clone_from(&ctx.job.params.thread_id);
+        {
+            let _booking = lock(&self.inner.idle.0);
+            if self
+                .stream_answer(ctx.job, Some(&stream.buffer), true)
+                .is_some()
+            {
+                return;
+            }
+            lock(&stream.seen).pending = Some(answer.clone());
+        }
         // Streamed pieces are display only: the journaled final carries the whole text.
         let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
-        if sent.is_ok() {
-            self.note_writing(ctx.job, true, true);
+        {
+            let _booking = lock(&self.inner.idle.0);
+            let mut shown = lock(&stream.seen);
+            shown.pending = None;
+            match sent {
+                Ok((_, receipt, source_key)) => {
+                    shown.seen = Some(VisibleStream {
+                        answer,
+                        delivery: KnownDelivery {
+                            source_key,
+                            receipt,
+                            at_ms: self.now(),
+                        },
+                    });
+                    self.note_writing(ctx.job, true, true);
+                }
+                Err(error) => {
+                    stream.failed = true;
+                    if !error.imessage_refused() {
+                        shown.uncertain.push(answer);
+                    }
+                    self.alert("outbound_uncertain", &ctx.job.key, &error.to_string());
+                }
+            }
+            self.inner.idle.1.notify_all();
         }
     }
 
@@ -3629,6 +3813,7 @@ impl Host {
         ctx: &mut Ctx<'_>,
         stream: &mut StreamState,
         group_typing: Option<&Mutex<bool>>,
+        cancel: &CancelToken,
     ) {
         self.note_writing(ctx.job, false, false);
         let shows = &ctx.link.capabilities;
@@ -3638,7 +3823,7 @@ impl Host {
         if competing {
             match self.wait_stream_answer(ctx.job, &stream.buffer) {
                 Ok(Some(_)) => {
-                    let said = std::mem::take(stream);
+                    let said = stream.take();
                     if let Some(id) = said.id {
                         self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
                     }
@@ -3654,7 +3839,7 @@ impl Host {
         if !competing && (!shows.typing || !shows.streaming_edits) {
             return;
         }
-        let said = std::mem::take(stream);
+        let said = stream.take();
         if !said.buffer.trim().is_empty() && !ouro_core::is_silent_reply(&said.buffer) {
             let p = &ctx.job.params;
             // A prefix like "NO" only becomes a visible message at the step boundary.
@@ -3675,7 +3860,38 @@ impl Host {
                 OutboundKind::Message
             };
             // Not the turn's answer, so not one of the keys that say it was answered.
+            let key = format!("notice:{}:{}:{}", ctx.job.key, ctx.attempt, ctx.notices + 1);
+            let handed = Handed {
+                from: &ctx.session_id,
+                text: &said.buffer,
+                in_reply_to: None,
+                key: &key,
+            };
+            match self.turn_answer(
+                &ctx.link.sense_id,
+                &ctx.job.params.conversation_id,
+                &handed,
+                cancel,
+            ) {
+                Ok(Some(mut answer)) => {
+                    answer.thread_id.clone_from(&ctx.job.params.thread_id);
+                    lock(&self.inner.direct_answers).push(answer);
+                }
+                Ok(None) => {
+                    self.alert(
+                        "outbound_repeat_check_failed",
+                        &ctx.job.key,
+                        "the notice has no active answer owner",
+                    );
+                    return;
+                }
+                Err(error) => {
+                    self.alert("outbound_repeat_check_failed", &ctx.job.key, &error);
+                    return;
+                }
+            }
             self.deliver_notice(ctx, kind, id, &said.buffer);
+            self.finish_direct_answer(&ctx.link.sense_id, &ctx.job.params.conversation_id, &key);
             if buffered_group {
                 self.typing(ctx.link, p, TypingState::Stop);
             }
@@ -5494,12 +5710,14 @@ impl Host {
         kind: OutboundKind,
         stream_id: Option<String>,
         text: &str,
-    ) -> Result<DeliveryReceipt, LinkError> {
+    ) -> Result<(DeliveryReceipt, Value, String), LinkError> {
         let key = format!("stream:{}:{}", ctx.job.key, self.now());
         let params = self.outbound_params(ctx, &key, kind, stream_id, text, None);
         self.inner.runner.sending(&ctx.link.sense_id);
-        let v = ctx.link.request(method::OUTBOUND, &params, SEND_TIMEOUT)?;
-        serde_json::from_value(v).map_err(|_| LinkError::Disconnected)
+        let v = fresh_receipt(ctx.link.request(method::OUTBOUND, &params, SEND_TIMEOUT)?);
+        serde_json::from_value(v.clone())
+            .map(|receipt| (receipt, v, key))
+            .map_err(|_| LinkError::Disconnected)
     }
 
     /// Delivers the turn's answer under `out:<turn>:<n>`. A receipt on one of these keys is
@@ -6050,15 +6268,16 @@ impl Host {
         };
         let patience = receipt_timeout(&params.transport, params.attachments.len());
         link.request_with_on_ok(method, params, patience, move |v| {
+            let v = fresh_receipt(v.clone());
             if let Some(attempt) = recovery {
-                if let Err(error) = host.inner.store.record_attempt_receipt(&out_key, attempt, v, host.now()) {
+                if let Err(error) = host.inner.store.record_attempt_receipt(&out_key, attempt, &v, host.now()) {
                     host.alert("outbound_receipt_not_saved", &out_key, &error.to_string());
                     host.inner.replays.request_sweep();
                     host.start_replay_thread();
                     return;
                 }
             } else {
-                let _ = host.inner.store.record_receipt(&out_key, v, host.now());
+                let _ = host.inner.store.record_receipt(&out_key, &v, host.now());
             }
             if let Some(identity) = approval
                 && payload_digest
@@ -6342,8 +6561,16 @@ impl Host {
             .inner
             .store
             .get_side_effect_and_payload(idempotency_key);
-        let kept = kept.ok().and_then(|(_, sent)| sent);
-        let conversation_id = match kept {
+        let (_, kept) = kept.map_err(|e| format!("could not read the saved send: {e}"))?;
+        let saved_thread = kept
+            .as_ref()
+            .map(|sent| match &sent.payload["thread_id"] {
+                Value::Null => Ok(None),
+                Value::String(thread) => Ok(Some(thread.clone())),
+                _ => Err("the saved send has an invalid thread".to_string()),
+            })
+            .transpose()?;
+        let conversation_id = match &kept {
             Some(sent) if sent.payload["conversation_id"] == conversation_id => {
                 conversation_id.into()
             }
@@ -6369,6 +6596,11 @@ impl Host {
                     .and_then(|send| send.thread_id.clone())
             })
             .flatten();
+        let thread_id = if attachments.is_empty() {
+            saved_thread.unwrap_or(thread_id)
+        } else {
+            thread_id
+        };
         let params = OutboundParams {
             meta: SenseLink::blank_meta(),
             idempotency_key: idempotency_key.into(),
@@ -6621,7 +6853,19 @@ impl Host {
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let store = &self.inner.store;
+        if let Some(record) = store
+            .get_side_effect(idempotency_key)
+            .map_err(|e| format!("could not read the outbound journal: {e}"))?
+            && record.digest == digest
+            && let Some(receipt) = record.receipt
+        {
+            return Ok((receipt_message_id(&receipt, idempotency_key), true));
+        }
         let imessage = sense_id == "imessage" && params.transport == "imessage";
+        let (mut delivery, uncertain) = match self.visible_direct_answer(params) {
+            Ok(delivery) => (delivery, None),
+            Err(error) => (None, Some(error)),
+        };
         // A reconnect must not start crash recovery while this caller can still settle the send.
         let _claim = if imessage {
             Some(
@@ -6637,6 +6881,9 @@ impl Host {
         if params.composed_ui.is_none() && params.attachments.is_empty() {
             let began = Instant::now();
             loop {
+                if delivery.is_some() {
+                    break;
+                }
                 let competing = match self.direct_answer_racing_completion(params)? {
                     Some(key) => Some((
                         key.clone(),
@@ -6669,6 +6916,10 @@ impl Host {
                             ));
                         }
                     }
+                    Some((sent, status)) if status == "receipt" => {
+                        delivery = Some(self.known_delivery(&sent)?);
+                        break;
+                    }
                     Some((sent, status)) => {
                         return Err(format!(
                             "An identical reply is already being sent under `{sent}` ({status}); not sent again."
@@ -6678,8 +6929,18 @@ impl Host {
                 }
             }
         }
-        if imessage
+        if delivery.is_none()
+            && let Some(error) = uncertain
+        {
+            return Err(error);
+        }
+        if delivery.is_none()
+            && imessage
             && idempotency_key.starts_with("tool:send_message:")
+            && !lock(&self.inner.direct_answers).iter().any(|send| {
+                send.chat == conv_key(&params.transport, conversation_id)
+                    && send.key == idempotency_key
+            })
             && let Some(why) = self.imessage_repeat(
                 conversation_id,
                 params.in_reply_to.as_deref(),
@@ -6723,6 +6984,7 @@ impl Host {
                     {
                         match link.imessage_receipt(params, SEND_TIMEOUT) {
                             Ok(v) => {
+                                let v = fresh_receipt(v);
                                 store
                                     .record_receipt(idempotency_key, &v, self.now())
                                     .map_err(|e| e.to_string())?;
@@ -6752,6 +7014,17 @@ impl Host {
             }
             SideEffectWithPayloadOutcome::Started { .. } => {}
         }
+        if let Some(delivery) = delivery {
+            let mut receipt = delivery.receipt;
+            receipt
+                .as_object_mut()
+                .ok_or("the visible stream has an invalid receipt")?
+                .insert("_ouro_delivered_at_ms".into(), json!(delivery.at_ms));
+            store
+                .record_receipt(idempotency_key, &receipt, self.now())
+                .map_err(|e| format!("could not save the existing stream's receipt: {e}"))?;
+            return Ok((receipt_message_id(&receipt, &delivery.source_key), true));
+        }
         self.recheck_unprompted(sense_id, idempotency_key)?;
         self.emit(
             "outbound_attempted",
@@ -6772,6 +7045,7 @@ impl Host {
         };
         match result {
             Ok(v) => {
+                let v = fresh_receipt(v);
                 if let Err(error) = store.record_receipt(idempotency_key, &v, self.now()) {
                     self.alert(
                         "outbound_receipt_not_saved",
@@ -6925,18 +7199,37 @@ impl Host {
         handed: &Handed<'_>,
         cancel: &CancelToken,
     ) -> Result<(), String> {
-        let Some(turn) = self.mailbox_turn(cancel) else {
-            return Ok(());
-        };
+        if let Some(mut send) = self.turn_answer(sense, conversation_id, handed, cancel)? {
+            send.tool = true;
+            let mut answers = lock(&self.inner.direct_answers);
+            if !answers
+                .iter()
+                .any(|answer| answer.chat == send.chat && answer.key == send.key)
+            {
+                answers.push(send);
+            }
+        }
+        Ok(())
+    }
+
+    fn turn_answer(
+        &self,
+        sense: &str,
+        conversation_id: &str,
+        handed: &Handed<'_>,
+        cancel: &CancelToken,
+    ) -> Result<Option<DirectAnswer>, String> {
+        let turn = self.mailbox_turn(cancel);
         let transport = self.unprompted_transport(sense);
         let ck = conv_key(&transport, &self.address_now(&transport, conversation_id));
         let jobs = self
             .on_conv(&ck, |conv| {
-                if conv.turn.key != turn {
+                if Some(&conv.turn.key) != turn.as_ref() {
                     return None;
                 }
                 let opening = conv.turn.opening.clone();
-                Some(
+                Some((
+                    conv.turn.key.clone(),
                     std::iter::once(opening)
                         .chain(
                             conv.turn
@@ -6945,37 +7238,31 @@ impl Host {
                                 .map(|job| job.clone()),
                         )
                         .collect::<Vec<_>>(),
-                )
+                    None,
+                ))
             })
             .flatten();
-        let Some(jobs) = jobs else {
-            return Ok(());
+        let Some((turn, jobs, beside)) = jobs.or_else(|| self.side_answer(&ck, cancel)) else {
+            return Ok(None);
         };
         let keys = jobs.iter().map(|job| job.key.clone()).collect::<Vec<_>>();
         let latest = self.newest_question(&keys)?.0;
         let question = jobs.iter().rev().find(|job| match handed.in_reply_to {
-            Some(id) => {
-                job.params.idempotency_key == id
-                    || job
-                        .params
-                        .transport_meta
-                        .get("message_id")
-                        .and_then(id_text)
-                        .as_deref()
-                        == Some(id)
-            }
+            Some(id) => matches_reply(job, id),
             None => side::question(ouro_arc::answers(&job.key)) == latest,
         });
-        if let Some(question) = question {
-            let mut answers = lock(&self.inner.direct_answers);
-            if !answers
-                .iter()
-                .any(|send| send.chat == ck && send.key == handed.key)
-            {
-                answers.push(DirectAnswer::new(&ck, &turn, question, handed, false));
+        if let Some(fallback) = jobs.first() {
+            let mut send =
+                DirectAnswer::new(&ck, &turn, question.unwrap_or(fallback), handed, false);
+            send.beside = beside.filter(|_| handed.in_reply_to.is_none());
+            if question.is_none() {
+                send.question = None;
+                send.message_id = handed.in_reply_to.unwrap_or_default().to_string();
+                send.thread_id = None;
             }
+            return Ok(Some(send));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn reserve_side_answer(&self, ck: &str, job: &Job, _text: &str, handed: &Handed<'_>) {
@@ -6983,6 +7270,14 @@ impl Host {
             .on_conv(ck, |conv| conv.turn.key.clone())
             .unwrap_or_else(|| handed.key.to_string());
         lock(&self.inner.direct_answers).push(DirectAnswer::new(ck, &turn, job, handed, false));
+    }
+
+    pub fn has_turn_answer(&self, sense: &str, conversation_id: &str, text: &str) -> bool {
+        let transport = self.unprompted_transport(sense);
+        let ck = conv_key(&transport, &self.address_now(&transport, conversation_id));
+        lock(&self.inner.direct_answers)
+            .iter()
+            .any(|send| send.owns_answer() && send.chat == ck && send.text.trim() == text.trim())
     }
 
     pub fn finish_direct_answer(&self, sense: &str, conversation_id: &str, key: &str) {
@@ -7038,9 +7333,9 @@ impl Host {
         since: u64,
     ) -> Result<Option<u64>, String> {
         let sql = format!(
-            "SELECT max(j.resolved_at_ms) AS heard FROM side_effect_journal j \
+            "SELECT max(coalesce(json_extract(j.receipt, '$._ouro_delivered_at_ms'), j.resolved_at_ms)) AS heard FROM side_effect_journal j \
              JOIN side_effect_payloads p USING (idempotency_key) \
-             WHERE j.receipt IS NOT NULL AND j.resolved_at_ms >= {since} \
+             WHERE j.receipt IS NOT NULL AND coalesce(json_extract(j.receipt, '$._ouro_delivered_at_ms'), j.resolved_at_ms) >= {since} \
              AND json_extract(p.payload, '$.transport') = {transport} \
              AND json_extract(p.payload, '$.conversation_id') = {chat} \
              AND json_extract(p.payload, '$.thread_id') IS {thread}",
@@ -7100,10 +7395,12 @@ impl Host {
                 place.is_some_and(|place| *at < place)
                     && send.chat == target.chat
                     && (send.question == target.question
+                        || send.beside.is_some()
                         || side::answered_beside(&send.key).is_some())
                     && send.thread_id == target.thread_id
                     && send.text.trim() == target.text.trim()
                     && (side::answered_beside(&send.key).is_some()
+                        || send.beside.is_some()
                         || send.in_reply_to == target.in_reply_to
                         || (send.in_reply_to.is_none()
                             && target.in_reply_to.as_deref() == Some(&target.message_id))
@@ -7193,8 +7490,17 @@ impl Host {
     }
 
     fn completion_answers(&self, send: &DirectAnswer, key: &str) -> Result<bool, String> {
+        let Some(question) = send.question.as_deref() else {
+            return Ok(lock(&self.inner.direct_answers).iter().any(|other| {
+                other.chat == send.chat
+                    && other.key == key
+                    && other.question.is_none()
+                    && other.message_id == send.message_id
+                    && other.in_reply_to == send.in_reply_to
+            }));
+        };
         if let Some(answered) = side::answered_beside(key) {
-            if side::question(answered) == send.question {
+            if side::question(answered) == question {
                 return Ok(true);
             }
             let suffix = format!("\n{key}");
@@ -7225,7 +7531,7 @@ impl Host {
                     .strip_prefix("beside:")
                     .and_then(|name| name.strip_suffix(&suffix))
                     .ok_or("the side question binding is invalid")?;
-                if side::question(given) == send.question {
+                if side::question(given) == question {
                     return Ok(true);
                 }
             }
@@ -7236,6 +7542,9 @@ impl Host {
             .find(|other| other.chat == send.chat && other.key == key)
             .cloned()
         {
+            if let Some(side) = other.beside {
+                return self.completion_answers(send, &side);
+            }
             return Ok(send.question == other.question);
         }
         let Some((turn, answered)) = answered_by(key) else {
@@ -7267,14 +7576,14 @@ impl Host {
                 .map_err(|e| format!("could not check the original turn's questions: {e}"))?;
             questions.push(answered.to_string());
         }
-        let (question, side) = self.newest_question(&questions)?;
+        let (latest, side) = self.newest_question(&questions)?;
         let returned = questions
             .iter()
-            .any(|key| side::question(key) == question && side::question(key) != key);
+            .any(|key| side::question(key) == latest && side::question(key) != key);
         if returned && let Some(side) = side {
             return self.completion_answers(send, &side);
         }
-        Ok(question == send.question)
+        Ok(latest == question)
     }
 
     fn newest_question(&self, questions: &[String]) -> Result<(String, Option<String>), String> {
@@ -7316,7 +7625,7 @@ impl Host {
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let answers = lock(&self.inner.direct_answers)
             .iter()
-            .filter(|send| send.direct && send.chat == ck)
+            .filter(|send| send.chat == ck && send.owns_answer())
             .cloned()
             .collect::<Vec<_>>();
         let key = answer_key(&job.key, 1);
@@ -7405,7 +7714,7 @@ impl Host {
             .enumerate()
             .filter(|(at, send)| {
                 place.is_none_or(|place| *at < place)
-                    && send.direct
+                    && send.owns_answer()
                     && send.chat == ck
                     && send.key != params.idempotency_key
                     && send.thread_id == params.thread_id
@@ -8615,11 +8924,45 @@ struct Ctx<'a> {
     preface: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct StreamState {
     id: Option<String>,
     buffer: String,
     direct_answer: Option<String>,
+    seen: VisibleStreamSlot,
+    failed: bool,
+}
+
+impl StreamState {
+    fn take(&mut self) -> Self {
+        let next = Self {
+            seen: self.seen.clone(),
+            ..Self::default()
+        };
+        std::mem::replace(self, next)
+    }
+}
+
+type VisibleStreamSlot = Arc<Mutex<StreamDisplay>>;
+
+#[derive(Default)]
+struct StreamDisplay {
+    seen: Option<VisibleStream>,
+    pending: Option<DirectAnswer>,
+    uncertain: Vec<DirectAnswer>,
+}
+
+#[derive(Clone)]
+struct VisibleStream {
+    answer: DirectAnswer,
+    delivery: KnownDelivery,
+}
+
+#[derive(Clone)]
+struct KnownDelivery {
+    source_key: String,
+    receipt: Value,
+    at_ms: u64,
 }
 
 /// The stream a turn's next message is written in. Each one closed before the turn's last took a
@@ -8845,6 +9188,26 @@ fn receipt_message_id(v: &Value, fallback: &str) -> String {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(fallback)
         .to_string()
+}
+
+fn matches_reply(job: &Job, id: &str) -> bool {
+    match job
+        .params
+        .transport_meta
+        .get("message_id")
+        .and_then(id_text)
+    {
+        Some(message_id) => message_id == id,
+        None => job.params.idempotency_key == id,
+    }
+}
+
+fn fresh_receipt(mut receipt: Value) -> Value {
+    // Only an engine-created alias can preserve an earlier observed delivery time.
+    if let Some(receipt) = receipt.as_object_mut() {
+        receipt.remove("_ouro_delivered_at_ms");
+    }
+    receipt
 }
 
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {

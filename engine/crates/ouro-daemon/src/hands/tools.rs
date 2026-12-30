@@ -1332,6 +1332,7 @@ impl DaemonTools {
         let goes = goes.as_deref().unwrap_or(text);
         if attachments.is_empty()
             && !tried
+            && !host.has_turn_answer(sense, conversation_id, goes)
             && !host
                 .was_handed(sense, &idempotency_key)
                 .map_err(|e| e.to_string())?
@@ -1362,6 +1363,7 @@ impl DaemonTools {
             // The turn there would say it, and nothing checks a turn's own words against this.
             if sense == IMESSAGE_SENSE
                 && !tried
+                && !host.has_turn_answer(sense, conversation_id, goes)
                 && let Some(why) = host.unsettled_repeat(conversation_id, to.in_reply_to, goes)?
             {
                 return Err(why);
