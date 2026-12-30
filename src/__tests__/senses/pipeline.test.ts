@@ -1478,7 +1478,6 @@ describe("handleInboundTurn", () => {
 
     async function recordCheckpointWithStaleObligation(options: {
       outcome?: RunAgentOutcome
-      completion?: { answer: string; intent: "complete" | "blocked" | "direct_reply" }
       throwError?: Error
       messages: ChatCompletionMessageParam[]
       continuityIngressTexts?: string[]
@@ -1564,7 +1563,7 @@ describe("handleInboundTurn", () => {
           runAgent: vi.fn(async () => {
             diagnostics.mark("runAgent called")
             if (thrown) throw thrown
-            return { usage: usageData, outcome: options.outcome!, completion: options.completion }
+            return { usage: usageData, outcome: options.outcome! }
           }),
           postTurn,
         })
@@ -1813,18 +1812,6 @@ describe("handleInboundTurn", () => {
         || outcome === "superseded"
         || outcome === "observed"
       expect(savedState?.mustResolveBeforeHandoff).toBe(clearsContinuation ? undefined : true)
-    })
-
-    it("leaves the ask open when the turn's last word only answered a follow-up on the way", async () => {
-      const checkpoint = await recordCheckpointWithStaleObligation({
-        outcome: "settled",
-        completion: { answer: "one probe so far", intent: "direct_reply" },
-        messages: [{ role: "user", content: "handle the current synthetic request" }],
-      })
-
-      expect(checkpoint.resume.currentAsk.value).toBe("handle the current synthetic request")
-      expect(checkpoint.resume.currentAsk.handledAt).toBeUndefined()
-      expect(checkpoint.postTurn.mock.calls[0]?.[4]?.mustResolveBeforeHandoff).toBe(true)
     })
 
     it("keeps a delivered ask handled across a later habit turn instead of reviving it as current", async () => {

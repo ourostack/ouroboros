@@ -2657,8 +2657,9 @@ describe("runAgent tool loop guard", () => {
     it("still sends the message a refused rest on the last step asked for", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       const execTool = vi.fn(async (name: string) => name === "shell" ? "ACT: lane-a is back -> tell Sam" : "sent")
-      always((step) => step < MAX_PROVIDER_ITERATIONS ? rawCall("shell", JSON.stringify({ command: step % 2 ? "check-lanes" : "check-lanes --all" })) : step === MAX_PROVIDER_ITERATIONS + 1 ? messageCall() : restCall("done"))
-      const result = await runWith("inner", { tools: [shellTool, messageTool], execTool })
+      always((step) => step === 1 ? rawCall("shell", JSON.stringify({ command: "check-lanes" }))
+        : step < MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : step === MAX_PROVIDER_ITERATIONS + 1 ? messageCall() : restCall("done"))
+      const result = await runWith("inner", { tools: [probeTool, shellTool, messageTool], execTool })
       expect(result.outcome).toBe("rested")
       expect(timesRun(execTool, "send_message")).toBe(1)
       expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 2)
@@ -2809,12 +2810,46 @@ describe("runAgent tool loop guard", () => {
       expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 1)
     })
 
-    it("ends the turn on a last report that answers a follow-up directly", async () => {
+    const followedUp = { mustResolveBeforeHandoff: true, drainSteeringFollowUps: () => [{ text: "how far are you?" }] }
+    const sideAnswer = () => rawCall("settle", JSON.stringify({ answer: "one probe so far.", intent: "direct_reply" }))
+
+    it("sends a last report's answer to a follow-up, and still asks where the job stands", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
-      always((step) => step <= MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : rawCall("settle", JSON.stringify({ answer: "one probe so far", intent: "direct_reply" })))
-      const result = await runWith("cli", { mustResolveBeforeHandoff: true, drainSteeringFollowUps: vi.fn().mockReturnValue([]).mockReturnValueOnce([{ text: "how far are you?" }]) })
-      expect(result.outcome).toBe("settled")
-      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 1)
+      always((step) => step <= MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : step === MAX_PROVIDER_ITERATIONS + 1 ? sideAnswer() : settleCall("I got no further."))
+      const callbacks = makeCallbacks()
+      const result = await runWith("cli", followedUp, callbacks)
+      expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I got no further.", intent: "complete" } })
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 2)
+      expect(vi.mocked(callbacks.onTextChunk).mock.calls.flat().join("")).toBe("one probe so far.I got no further.")
+    })
+
+    it("ends a turn whose last report only ever answers the follow-up with an error the person is told", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      always((step) => step <= MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : sideAnswer())
+      const callbacks = makeCallbacks()
+      expect((await runWith("cli", followedUp, callbacks)).outcome).toBe("errored")
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 3)
+      expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/iteration limit exhausted/) }), "terminal")
+    })
+
+    it("tells the agent only what the next step can do when the last report comes in a batch", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const beside = (name: string, args: object) => makeStream([makeChunk(undefined, [
+        { index: 0, id: "a1", function: { name, arguments: JSON.stringify(args) } },
+        { index: 1, id: "p1", function: { name: "probe", arguments: JSON.stringify({ value: "more" }) } },
+      ])])
+      always((step) => {
+        const late = step - MAX_PROVIDER_ITERATIONS
+        return late < 0 ? probeCall(`call_${step}`, "same") : late === 1 ? beside("rest", { note: "done" })
+          : late > 1 && late < 5 ? surfaceHeld("held-1") : late === 5 ? beside("surface", { content: "here", delegationId: "held-1" }) : restCall("done")
+      })
+      const execTool = vi.fn(async () => "ok")
+      const result = await runWith("inner", { tools: [probeTool, surfaceTool], execTool, toolContext: { signin: async () => undefined, delegatedOrigins: [{ delegationId: "held-1" }] } })
+      expect(result.outcome).toBe("rested")
+      expect(timesRun(execTool, "surface")).toBe(3)
+      expect(JSON.stringify(mockCreate.mock.calls[MAX_PROVIDER_ITERATIONS + 1]![0].messages)).toContain("not executed: call rest without other calls beside it")
+      expect(JSON.stringify(mockCreate.mock.calls.at(-1)![0].messages)).toContain("no more of these go through this turn. call rest alone")
+      expect(toolsAsked(-1)).toEqual(["rest"])
     })
 
     it.each([

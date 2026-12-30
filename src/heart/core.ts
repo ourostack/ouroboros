@@ -2929,14 +2929,20 @@ async function runCountedTurn(
       }
       if (calledClosedTool) {
         streamCallbackBuffer?.discard()
-        rejectToolBatch(msg, result.toolCalls.map(() => "not executed: the step budget for this turn is used up, and this tool is closed until the next turn."))
+        rejectToolBatch(msg, result.toolCalls.map((call) => call.name === stepReportTool
+          ? `not executed: call ${stepReportTool} without other calls beside it.`
+          : "not executed: the step budget for this turn is used up, and this tool is closed until the next turn."))
         callbacks.onClearText?.()
         continue
       }
       if (reportNotAlone) {
         streamCallbackBuffer?.discard()
-        const alone = result.toolCalls.some((call) => call.name === "report_failure") ? "call report_failure alone" : "send the message without other calls beside it"
-        rejectToolBatch(msg, result.toolCalls.map(() => `not executed: ${alone}, then ${stepReportTool} in the next step.`))
+        // This step may have spent the last such call, so say only what the next one can still do.
+        const stillGo = result.toolCalls.map((call) => call.name).filter(goesThroughInWrapUp)
+        const next = stillGo.includes("report_failure") ? `call report_failure alone, then ${stepReportTool} in the next step`
+          : stillGo.length > 0 ? `send the message without other calls beside it, then ${stepReportTool} in the next step`
+          : `no more of these go through this turn. call ${stepReportTool} alone in the next step`
+        rejectToolBatch(msg, result.toolCalls.map(() => `not executed: ${next}.`))
         callbacks.onClearText?.()
         continue
       }
@@ -3505,13 +3511,15 @@ async function runCountedTurn(
             // Retractable owners already hold the validated answer. Final-only
             // owners receive it here, after every semantic continuation gate.
             pushGenerated(rewritten ? withSettleAnswer(msg, settleArgs, finalAnswer) : msg);
-            if (validDirectReply && stepReportIteration === null && budgetExhausted()) {
+            if (validDirectReply && (stepReportIteration !== null || budgetExhausted())) {
               const delivered = "(delivered)";
               pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: delivered });
               providerRuntime.appendToolOutput(result.toolCalls[0].id, delivered);
-              startLastReport()
+              // The person has this answer, but it doesn't say where their job stands, so the turn still owes its report.
+              if (stepReportIteration === null) startLastReport()
+              else lastReportAfterRefusal(msg)
               nextAttemptControls = [{ role: "user", content: lastReportOnly(stepReportTool, messageToolNames.filter(goesThroughInWrapUp)) }]
-            } else if (validDirectReply && stepReportIteration === null) {
+            } else if (validDirectReply) {
               pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: DIRECT_REPLY_DELIVERED });
               providerRuntime.appendToolOutput(result.toolCalls[0].id, DIRECT_REPLY_DELIVERED);
             } else {
