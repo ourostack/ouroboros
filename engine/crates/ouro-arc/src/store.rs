@@ -843,16 +843,35 @@ impl ArcStore {
     /// exact same SQLite WAL snapshot. It has a connection to itself, so however long it takes,
     /// no write and no other read waits for it.
     pub(crate) fn read_transaction<T>(&self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        self.read_transaction_with_timeout(SQLITE_BUSY_TIMEOUT, f)
+    }
+
+    fn read_transaction_with_timeout<T>(
+        &self,
+        timeout: Duration,
+        f: impl FnOnce(&Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
         let idle = self.readers().pop();
         let mut conn = idle.map_or_else(|| open_readonly_connection(&self.path), Ok)?;
+        conn.busy_timeout(timeout)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let out = f(&Tx {
             conn: &tx,
             custody: Default::default(),
         })?;
         tx.commit()?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         self.readers().push(conn);
         Ok(out)
+    }
+
+    pub(crate) fn retry_history_read<T>(
+        &self,
+        budget: Duration,
+        mut f: impl FnMut(&Tx<'_>) -> Result<T>,
+    ) -> Result<T> {
+        OpenWait::new(budget)
+            .retry(|_| self.read_transaction_with_timeout(Duration::ZERO, |tx| f(tx)))
     }
 
     fn readers(&self) -> MutexGuard<'_, Vec<Connection>> {
@@ -1109,6 +1128,36 @@ fn convert<T: DeserializeOwned>(kind: &str, r: Record) -> Result<Record<T>> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_read_retries_a_busy_database_within_its_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ouro.db");
+        let store = ArcStore::open(&path).unwrap();
+        store
+            .lock()
+            .execute_batch("PRAGMA journal_mode = DELETE")
+            .unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let read = |budget| {
+            store.retry_history_read(budget, |tx| {
+                tx.conn()
+                    .query_row("SELECT count(*) FROM runtime_blobs", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(ArcError::from)
+            })
+        };
+        assert!(read(Duration::ZERO).unwrap_err().is_busy());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            writer.execute_batch("COMMIT").unwrap();
+        });
+        assert_eq!(read(Duration::from_secs(1)).unwrap(), 0);
+        release.join().unwrap();
+    }
 
     #[test]
     fn slow_uncontended_setup_does_not_spend_the_migration_lock_wait() {
