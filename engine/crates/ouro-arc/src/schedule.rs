@@ -1703,12 +1703,30 @@ impl ArcStore {
 
     /// Persists one durable execution receipt in `habit_receipts`.
     pub fn record_habit_receipt(&self, receipt: &HabitReceipt) -> Result<u64> {
-        self.save_receipt(receipt, None)
+        self.save_receipt(receipt, None, None)
+    }
+
+    /// [`Self::record_habit_receipt`] for the run whose turn is `key`. When that turn `finished`,
+    /// saving its receipt also closes it, in case the store was too busy to close it before:
+    /// left open, a restart would give its key to the habit's next run.
+    pub fn record_habit_run(
+        &self,
+        key: &str,
+        receipt: &HabitReceipt,
+        finished: bool,
+    ) -> Result<u64> {
+        self.save_receipt(receipt, None, finished.then_some(key))
     }
 
     /// Bind the receipt to the scheduler's actual occurrence, including a resumed
     /// occurrence whose due time moved. Imported receipts do not acquire this evidence.
-    pub fn record_scheduled_receipt(&self, key: &str, receipt: &HabitReceipt) -> Result<u64> {
+    /// `finished` closes the turn, as in [`Self::record_habit_run`].
+    pub fn record_scheduled_receipt(
+        &self,
+        key: &str,
+        receipt: &HabitReceipt,
+        finished: bool,
+    ) -> Result<u64> {
         if receipt.kind != "scheduled_task"
             || !key.rsplit_once(':').is_some_and(|(session, due)| {
                 session == format!("scheduled:{}", receipt.habit_id) && due.parse::<u64>().is_ok()
@@ -1719,10 +1737,15 @@ impl ArcStore {
                 detail: "occurrence does not match task".into(),
             });
         }
-        self.save_receipt(receipt, Some(key))
+        self.save_receipt(receipt, Some(key), finished.then_some(key))
     }
 
-    fn save_receipt(&self, receipt: &HabitReceipt, key: Option<&str>) -> Result<u64> {
+    fn save_receipt(
+        &self,
+        receipt: &HabitReceipt,
+        key: Option<&str>,
+        finished: Option<&str>,
+    ) -> Result<u64> {
         validate_id("habit receipt id", &receipt.id)?;
         let mut stored = receipt.clone();
         if stored.day_utc.is_empty() {
@@ -1732,7 +1755,12 @@ impl ArcStore {
         if let Some(key) = key {
             body["scheduled_key"] = Value::String(key.to_owned());
         }
-        self.put_record(KIND_HABIT_RECEIPTS, &stored.id, &body)
+        self.transaction(|tx| {
+            if let Some(key) = finished {
+                crate::journals::complete_if_running(tx, key)?;
+            }
+            tx.put_record(KIND_HABIT_RECEIPTS, &stored.id, &body)
+        })
     }
 
     /// Reserve a paid follow-up once, including across overlapping ticks or a restart.
@@ -2535,6 +2563,54 @@ mod tests {
                 .retry_scheduled_task("rec-1", "claim-c", t0 + 60_000)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn a_finished_runs_receipt_closes_only_a_turn_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        for (id, finished, started, expected) in [
+            ("done", true, true, "completed"),
+            ("unfinished", false, true, "running"),
+            ("waiting", true, false, "pending"),
+        ] {
+            let key = format!("scheduled:{id}:1");
+            let event = crate::InboundEvent {
+                idempotency_key: &key,
+                transport: "scheduler",
+                payload: &json!({}),
+            };
+            store.record_inbound(&event, 1).unwrap();
+            if started {
+                store.begin_turn(&key, 3, 1).unwrap();
+            }
+            let receipt = HabitReceipt::new(id, id, "scheduled_task", 1, "completed", 1, "", true);
+            store
+                .record_scheduled_receipt(&key, &receipt, finished)
+                .unwrap();
+            let turn = store.turn_attempt(&key).unwrap().unwrap();
+            assert_eq!(turn.status.as_str(), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_runs_receipt_and_its_closed_turn_are_saved_together_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let key = "habit:pulse:1";
+        let event = crate::InboundEvent {
+            idempotency_key: key,
+            transport: "scheduler",
+            payload: &json!({}),
+        };
+        store.record_inbound(&event, 1).unwrap();
+        store.begin_turn(key, 3, 1).unwrap();
+        let receipt = HabitReceipt::new("rcpt", "pulse", "habit", 1, "completed", 1, "", true);
+        // A second receipt with the same id is refused after the turn was closed.
+        store.record_habit_receipt(&receipt).unwrap();
+        assert!(store.record_habit_run(key, &receipt, true).is_err());
+        let turn = store.turn_attempt(key).unwrap().unwrap();
+        assert_eq!(turn.status.as_str(), "running");
     }
 
     #[test]

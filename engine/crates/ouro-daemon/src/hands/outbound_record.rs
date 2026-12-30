@@ -1061,13 +1061,8 @@ pub(crate) fn drain_at_boundary(
         {
             return Ok(Vec::new());
         }
-        let loaded =
-            load_session_history_authoritative(arc, session, bundle_root).map_err(|e| {
-                format!(
-                    "session history at `{}` is unreadable: {e}",
-                    history_path.display()
-                )
-            })?;
+        let loaded = load_session_history_authoritative(arc, session, bundle_root)
+            .map_err(|e| crate::history_load_error(history_path.clone(), e).to_string())?;
         let mut history = loaded.messages;
         if history
             .last()

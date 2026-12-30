@@ -2249,6 +2249,25 @@ impl ArcStore {
         })
     }
 
+    /// Pending turns for a scheduler session, including attempts deferred before their first
+    /// saved step. The scheduler reuses their occurrence key instead of making a new occurrence.
+    pub fn pending_occurrences(&self, session: &str) -> Result<Vec<(String, u64)>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT t.inbound_key, i.received_at_ms FROM turn_attempts t \
+                 JOIN inbound_journal i ON i.idempotency_key = t.inbound_key \
+                 WHERE t.status = 'pending' AND t.last_error IS NULL \
+                 AND json_extract(i.payload, '$.session') = ?1 \
+                 AND substr(t.inbound_key, 1, length(?1) + 1) = ?1 || ':' \
+                 ORDER BY i.seq DESC",
+            )?;
+            let rows = stmt.query_map(params![session], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)?.unsigned_abs()))
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
     /// [`Self::recover_incomplete`] over only the turns `claim` accepts, decided before any
     /// state changes. A turn it declines (one still live, or another sense's) is left exactly
     /// as it is, so the worker running it can still settle it.
@@ -3820,6 +3839,16 @@ fn load_turn(tx: &Tx<'_>, key: &str) -> Result<Option<TurnAttempt>> {
         })
     })
     .transpose()
+}
+
+/// Closes turn `key` if it is still marked running; any other turn stays as it is.
+pub(crate) fn complete_if_running(tx: &Tx<'_>, key: &str) -> Result<()> {
+    match load_turn(tx, key)? {
+        Some(turn) if turn.status == TurnStatus::Running => {
+            set_turn(tx, key, TurnStatus::Completed, turn.attempts, None, None)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Keep the original (message, time) pairs readable by older daemons. Append the matching

@@ -143,7 +143,7 @@ fn seed_with_outcome(
     );
     if outcome == "submitted" {
         receipt.outcome = "handed".into();
-        store.record_scheduled_receipt(&key, &receipt).unwrap();
+        store.record_scheduled_receipt(&key, &receipt, true).unwrap();
         receipt.outcome = "submitted".into();
         assert!(
             store
@@ -151,7 +151,7 @@ fn seed_with_outcome(
                 .unwrap()
         );
     } else {
-        store.record_scheduled_receipt(&key, &receipt).unwrap();
+        store.record_scheduled_receipt(&key, &receipt, true).unwrap();
         store.complete_scheduled_task(id, "claim", outcome).unwrap();
     }
     let stem = ouro_arc::session_file_stem(&session);
