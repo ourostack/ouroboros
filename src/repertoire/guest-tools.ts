@@ -4,6 +4,7 @@ import type { FriendRecord } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../nerves/runtime"
 import { awaitFiler } from "../heart/awaiting/await-files"
 import { SELF_FRIEND_ID } from "./relationship-authorization"
+import type { ToolContext } from "./tools-base"
 
 /**
  * A guest is a person, or another agent, below family. A guest's turn gets the tools named here and no others, so a new
@@ -30,6 +31,15 @@ type Person = Pick<FriendRecord, "id" | "trustLevel">
 /** Whether a turn acts for someone below family. A turn that wakes for an await a guest asked for runs as that guest. */
 export function isGuest(friend: Person | undefined): boolean {
   return friend !== undefined && friend.id !== SELF_FRIEND_ID && friend.trustLevel !== "family"
+}
+
+/**
+ * Whether the agent started this turn itself, such as a heartbeat, for nobody else. An outside event, a turn that wakes for
+ * somebody's request and one asked for over the daemon's socket, whose caller names any friend it likes, aren't its own.
+ */
+export function isOwnTurn(ctx: Pick<ToolContext, "context" | "autonomousTurnKind" | "relationshipAuthorization" | "turnOrigin"> | undefined): boolean {
+  return ctx?.context?.friend.id === SELF_FRIEND_ID && ctx.autonomousTurnKind !== undefined && ctx.autonomousTurnKind !== "external-event"
+    && ctx.relationshipAuthorization === undefined && ctx.turnOrigin === undefined
 }
 
 /** The guest with this id, or null when the id is family's or my own. One whose record can't be read comes back as a stranger. */

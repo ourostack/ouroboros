@@ -1,0 +1,1 @@
+- An agent on v1 now knows its psyche is its own, and can change it unprompted in a turn it starts itself, such as its heartbeat. Before, everything but `TACIT.md` changed only when its owner asked. A guest, another agent, an outside event and a request over the daemon's socket still can't change it. The Butler's starting `LORE.md` and the hatch guide say the same.
