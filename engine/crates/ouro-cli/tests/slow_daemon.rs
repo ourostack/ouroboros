@@ -319,7 +319,10 @@ fn failed_status_is_counted_after_the_answer() {
             false,
         ),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("status usage ")
+            .tempdir()
+            .unwrap();
         let root = bundle_in(dir.path());
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         record_daemon(&root, &server.server_addr().to_string());
@@ -391,8 +394,8 @@ fn failed_status_is_counted_after_the_answer() {
             assert!(
                 out.stderr.contains(&format!(
                     "retry `ouro-v2 status --bundle {}` or run `ouro-v2 doctor --bundle {}`",
-                    root.display(),
-                    root.display()
+                    ouro_core::ouro_cli::shell_word(root.to_str().unwrap()),
+                    ouro_core::ouro_cli::shell_word(root.to_str().unwrap())
                 )),
                 "{out:?}"
             );
@@ -632,4 +635,58 @@ fn slow_daemon_counts_a_successful_local_status() {
     assert_eq!(usage["surface"], "status");
     assert_eq!(usage["ok"], true);
     daemon.join().unwrap();
+}
+
+#[test]
+fn failed_status_appears_in_real_daemon_ax_usage() {
+    use ouro_daemon::{ControlConfig, ControlServer, Daemon, SyntheticModel};
+    use std::process::Command;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle_in(dir.path());
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let _server = ControlServer::start(
+        Arc::clone(&daemon),
+        Arc::new(SyntheticModel),
+        None,
+        ControlConfig::default(),
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
+    // A damaged status table must not prevent the daemon from recording usage.
+    db.execute_batch("ALTER TABLE episodes RENAME TO saved_episodes;")
+        .unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["status", "--json", "--bundle"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(ouro_cli::EXIT_ERROR));
+    let answer: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(answer["error"]["code"], "arc_store_error", "{answer}");
+    assert!(
+        answer["error"]["problem"]
+            .as_str()
+            .unwrap()
+            .contains("HTTP 500"),
+        "{answer}"
+    );
+    db.execute_batch("ALTER TABLE saved_episodes RENAME TO episodes;")
+        .unwrap();
+    let usage = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["ax", "usage", "--json", "--bundle"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(usage.status.success(), "{usage:?}");
+    let report: Value = serde_json::from_slice(&usage.stdout).unwrap();
+    let status = report["data"]["surfaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|surface| surface["kind"] == "cli" && surface["name"] == "status")
+        .unwrap();
+    assert_eq!(status["calls"], 1, "{report}");
+    assert_eq!(status["errors"], 1, "{report}");
 }
