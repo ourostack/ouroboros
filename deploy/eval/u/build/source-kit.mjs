@@ -1,7 +1,7 @@
 // Packages a source-distributed kit (one whose components an app copies in as source) as the npm package `@kit/ui`:
 // its components' own files, with the kit's path aliases made relative, a barrel index naming every export once, an
 // ES module build and type declarations. A kit with an index of usage pages ships both: each page beside its source,
-// importing from `@kit/ui`, and the index as the package's README.md.
+// importing from `@kit/ui`, and the index as the package's README.md, which the barrel index points to.
 //
 //   node source-kit.mjs <config.json>
 //   config: { root, alias: { "@/": "<dir under root>" }, entries: [<file under root>...], index?: <file under root>,
@@ -11,7 +11,7 @@
 import fs from "node:fs"
 import path from "node:path"
 import { createRequire } from "node:module"
-import { readGuide, writeGuide } from "./usage-pages.mjs"
+import { readGuide, writeEntry, writeGuide } from "./usage-pages.mjs"
 
 const require = createRequire(path.join(process.env.NODE_PATH?.split(":")[0] ?? process.cwd(), "x.js"))
 const esbuild = require("esbuild")
@@ -158,7 +158,7 @@ for (const [index, entry] of report.entries.entries()) {
   if (values.length > 0) lines.push(`export { ${values.join(", ")} } from "${relative}"`)
   if (types.length > 0) lines.push(`export type { ${types.join(", ")} } from "${relative}"`)
 }
-fs.writeFileSync(path.join(out, "src", "index.ts"), `${lines.join("\n")}\n`)
+writeEntry(out, lines, guide)
 
 // A part is given as a page has it when the package's export of that name is the one the page's import leads to.
 if (guide) report.guide = writeGuide(guide, { out, shipped, resolve: resolvePage, gives: (from, name) => given.has(name) && exportedBy.get(from)?.get(name) === given.get(name) })

@@ -8,6 +8,7 @@ type Guide = { parts: string[] }
 type Pages = {
   readGuide: (index: string, resolve: (from: string, spec: string) => string | null) => Guide
   writeGuide: (guide: Guide, to: { out: string; shipped: (file: string) => string; resolve: (from: string, spec: string) => string | null; gives: (from: string, name: string) => boolean }) => { pages: number; cut: { page: string; words: string }[] }
+  writeEntry: (out: string, lines: string[], guide: Guide | undefined) => void
 }
 const BUILD = path.resolve(__dirname, "../../../../deploy/eval/u/build/usage-pages.mjs")
 
@@ -82,6 +83,22 @@ describe("the usage pages in an evaluation kit", () => {
     expect(readme).toContain("## Overlays\n\n- node_modules/@kit/ui/src/ui/dialog/confirm.usage.md: Asks before an action\n")
     expect(readme).toContain("- node_modules/@kit/ui/src/ui/toast/toaster.usage.md: Shows what you send with `toast()` from `@kit/ui`\n- node_modules/@kit/ui/src/lib/toast.usage.md: Sends a toast\n")
     expect(readme).not.toContain("Add a missing one")
+  })
+
+  it("opens the package's index with where the parts and their pages are, and only when the kit has a guide", async () => {
+    const { writeEntry } = await import(pathToFileURL(BUILD).href) as Pages
+    const { guide, read } = await pack(() => true)
+    const out = path.join(root, "out")
+    const exported = 'export { toast } from "./lib/toast"'
+    writeEntry(out, [exported], guide)
+    const [note, ...rest] = read("src/index.ts").split("\n")
+    expect(rest).toEqual([exported, ""])
+    const named = [...note.matchAll(/\.\.?\/[\w./-]*\w/g)].map(([file]) => path.join("src", file))
+    expect(named).toEqual(["README.md"])
+    expect(read(named[0])).toContain("src/lib/toast.usage.md")
+    expect(note).toContain(".usage.md file beside its source")
+    writeEntry(out, [exported], undefined)
+    expect(read("src/index.ts")).toBe(`${exported}\n`)
   })
 
   it("fails when a page names a part the package doesn't give, and says which", async () => {

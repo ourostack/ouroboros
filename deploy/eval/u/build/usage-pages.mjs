@@ -79,3 +79,12 @@ ${jobs.join("\n").trimEnd()}
 `)
   return { pages: written.size, cut }
 }
+
+/**
+ * Writes the package's own index, `src/index.ts`. With a guide it opens by saying where the parts are listed by job
+ * and where each part's page is, because an agent that opens this file first may never look for the README.
+ */
+export function writeEntry(out, lines, guide) {
+  const note = guide ? ["// To find the part for a job, read ../README.md. It names each part's usage page, the .usage.md file beside its source."] : []
+  fs.writeFileSync(path.join(out, "src", "index.ts"), `${[...note, ...lines].join("\n")}\n`)
+}
