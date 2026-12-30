@@ -801,6 +801,146 @@ fn cancelling_a_habit(remote_revision: Option<(&str, &str)>) {
     }
 }
 
+/// `tune_habit` on `pulse` by `copy`, while the calls of the copies that are `up` are answered.
+#[cfg(unix)]
+fn pulse_becomes(status: &'static str, copy: &Copy, up: &[&Copy]) -> Result<Value, String> {
+    let daemon = Arc::clone(&copy.daemon);
+    let tune = std::thread::spawn(move || {
+        tool_by(
+            &daemon,
+            "tune_habit",
+            &json!({"id": "pulse", "status": status}),
+        )
+    });
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while !tune.is_finished() {
+        assert!(std::time::Instant::now() < until, "it still waits");
+        for copy in up {
+            copy.copies.make_calls();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    tune.join().unwrap()
+}
+
+#[cfg(unix)]
+fn pulse_status(copy: &Copy) -> String {
+    let habit = copy.store.get_record(ouro_arc::KIND_HABITS, "pulse");
+    extract_habit_status(&habit.unwrap().unwrap().body).to_string()
+}
+
+/// #3238: a copy that was off when a habit was cancelled never ran it again only if the bundle's
+/// files reached it.
+#[cfg(unix)]
+#[test]
+fn a_habit_cancelled_while_a_copy_is_away_is_cancelled_there_before_it_runs() {
+    let w = World::new();
+    w.bundle("laptop");
+    let away = w.start("mini");
+    let (by, third) = (w.start("studio"), w.start("laptop"));
+    w.pass(MINUTE, &[&away, &by, &third]);
+    w.pass(10 * MINUTE, &[&by, &third]);
+
+    // A pause can be undone, so what a copy missed of one isn't settled by the notes.
+    let paused = pulse_becomes("paused", &by, &[&by, &third]).unwrap_err();
+    assert!(paused.contains("mini can't be reached"), "{paused}");
+    let done = pulse_becomes("cancelled", &by, &[&by, &third]).unwrap();
+    assert_eq!(done["status"], "cancelled");
+    assert_eq!(done["also_on"], json!(["laptop"]));
+    let later = done["later_on"].as_array().unwrap();
+    assert_eq!(later.len(), 1, "{done}");
+    assert!(
+        later[0]
+            .as_str()
+            .unwrap()
+            .starts_with("mini can't be reached"),
+        "{done}"
+    );
+
+    // The copy that cancelled it is gone for good; one that heard of it starts again.
+    w.pass(MINUTE, &[&by, &third]);
+    drop(by);
+    drop(third);
+    let remote = w.dir.path().join("remote.git");
+    git(&remote, &["update-ref", "-d", "refs/ouro/copies/studio"]);
+    let third = w.start("laptop");
+    w.pass(2 * 60 * MINUTE, &[&third]);
+    assert_eq!(pulse_status(&away), "active");
+    w.pass(2 * MINUTE, &[&away, &third]);
+    assert_eq!(pulse_status(&away), "cancelled");
+    let path = w.root("mini").join("habits/pulse.md");
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(file.contains("status: cancelled"), "{file}");
+    w.pass(2 * 60 * MINUTE, &[&away, &third]);
+    for copy in [&away, &third] {
+        assert!(copy.store.latest_habit_receipt("pulse").unwrap().is_none());
+    }
+
+    // A new habit under the old name isn't the one that was cancelled.
+    let text = "---\ntitle: Pulse\ninterval: 1h\nstatus: active\n---\nTake the new pulse.\n";
+    std::fs::write(&path, text).unwrap();
+    w.pass(2 * MINUTE, &[&away, &third]);
+    assert_eq!(pulse_status(&away), "active");
+    assert_eq!(pulse_status(&third), "cancelled");
+}
+
+/// A run at work when its habit is cancelled finishes, and is the last on any copy.
+#[cfg(unix)]
+#[test]
+fn a_habit_cancelled_while_another_copy_runs_it_finishes_that_run_and_no_other() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let hangs = w.hang_next();
+    w.clock.advance(60 * MINUTE);
+    second.copies.beat();
+    first.copies.beat();
+    let scheduler = Arc::clone(&first.scheduler);
+    let run = std::thread::spawn(move || scheduler.tick());
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while first.asked("Take the pulse") == 0 {
+        assert!(std::time::Instant::now() < until, "the habit did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let done = pulse_becomes("cancelled", &second, &up).unwrap();
+    assert_eq!(done["also_on"], json!(["mini"]), "{done}");
+    assert!(!run.is_finished());
+    hangs.store(false, SeqCst);
+    assert!(run.join().unwrap().errors.is_empty());
+    w.pass(3 * 60 * MINUTE, &up);
+    assert_eq!(first.asked("Take the pulse"), 1);
+    assert_eq!(second.asked("Take the pulse"), 0);
+    let runs = first.store.list_habit_receipts(Some("pulse")).unwrap();
+    assert_eq!(runs.len(), 1);
+}
+
+/// A restart in the middle of a run leaves it unfinished: a cancelled habit's isn't gone on with.
+#[cfg(unix)]
+#[test]
+fn a_cancelled_habits_run_that_a_restart_cut_off_is_not_run_again() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    w.pass(MINUTE, &[&first, &second]);
+    let now = w.clock.now_ms();
+    cut_off_in(
+        &first.store,
+        "habit:pulse",
+        &format!("habit:pulse:{now}"),
+        now,
+    );
+    drop(first);
+    w.pass(10 * MINUTE, &[&second]);
+    let done = pulse_becomes("cancelled", &second, &[&second]).unwrap();
+    assert_eq!(done["later_on"].as_array().unwrap().len(), 1, "{done}");
+    let first = w.start("mini");
+    w.pass(3 * 60 * MINUTE, &[&first, &second]);
+    assert_eq!(pulse_status(&first), "cancelled");
+    for copy in [&first, &second] {
+        assert_eq!(copy.asked("Take the pulse") + copy.asked("go on"), 0);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn concurrent_habit_status_changes_converge_on_both_copies() {

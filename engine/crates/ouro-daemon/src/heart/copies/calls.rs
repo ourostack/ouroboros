@@ -523,15 +523,18 @@ impl Copies {
 
     /// Applies a habit status change to every recent copy that can receive calls. The operation
     /// is safe to repeat, so a missing receipt is reported for that copy without undoing changes
-    /// already acknowledged by the others.
+    /// already acknowledged by the others. Returns the copies that confirmed it, then those that
+    /// didn't and will read of the cancel in this copy's notes, each with why.
     pub fn tune_habit_on_others(
         &self,
         session: &str,
         input: &Value,
         trust: Trust,
         cancel: &CancelToken,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<(Vec<String>, Vec<String>), String> {
         let now = self.clock.now_ms();
+        let cancels = input["status"].as_str() == Some("cancelled");
+        let mut later = Vec::new();
         let (targets, mut failures) = {
             let state = lock(&self.state);
             let mut targets = Vec::new();
@@ -545,11 +548,13 @@ impl Copies {
                 .values()
                 .filter(|peer| now.saturating_sub(peer.moved_ms) < FORGOTTEN)
             {
+                let reads = cancels && peer.note.takes_habit_cancels;
                 if !peer.alive(now) {
-                    failures.push(format!(
+                    let why = format!(
                         "{} can't be reached and may still run this habit",
                         peer.note.name
-                    ));
+                    );
+                    if reads { &mut later } else { &mut failures }.push(why);
                 } else if !peer.note.takes_calls
                     || !peer.note.answers.as_ref().is_some_and(|answers| {
                         answers.iter().any(|tool| tool == For::TuneHabit.tool())
@@ -560,7 +565,7 @@ impl Copies {
                         peer.note.name
                     ));
                 } else {
-                    targets.push((peer.note.machine.clone(), peer.note.name.clone()));
+                    targets.push((peer.note.machine.clone(), peer.note.name.clone(), reads));
                 }
             }
             (targets, failures)
@@ -569,7 +574,7 @@ impl Copies {
         let results = std::thread::scope(|scope| {
             targets
                 .iter()
-                .map(|(machine, name)| {
+                .map(|(machine, name, _)| {
                     scope.spawn(move || {
                         self.in_session_on(
                             For::TuneHabit,
@@ -585,12 +590,13 @@ impl Copies {
                 .collect::<Vec<_>>()
                 .into_iter()
                 .zip(targets.iter())
-                .map(|(call, (_, name))| (name.clone(), call.join()))
+                .map(|(call, (_, name, reads))| (name.clone(), *reads, call.join()))
                 .collect::<Vec<_>>()
         });
 
         let mut changed_on = Vec::new();
-        for (name, result) in results {
+        for (name, reads, result) in results {
+            let unconfirmed = if reads { &mut later } else { &mut failures };
             match result {
                 Ok(Ok(result))
                     if result["status"]
@@ -602,25 +608,35 @@ impl Copies {
                 {
                     changed_on.push(name)
                 }
-                Ok(Ok(result)) => failures.push(format!(
+                Ok(Ok(result)) => unconfirmed.push(format!(
                     "{name} retained status `{}` instead of `{}`",
                     result["status"].as_str().unwrap_or("unknown"),
                     input["status"].as_str().unwrap_or("requested")
                 )),
-                Ok(Err(error)) => failures.push(format!("{name}: {}", error.why)),
-                Err(_) => failures.push(format!("{name} did not finish the habit change")),
+                Ok(Err(error)) => unconfirmed.push(format!("{name}: {}", error.why)),
+                Err(_) => unconfirmed.push(format!("{name} did not finish the habit change")),
             }
         }
-        if failures.is_empty() {
-            Ok(changed_on)
-        } else {
-            Err(format!(
-                "This copy's habit status changed, but not every other copy confirmed it: {}. \
-                 A copy that didn't confirm may still run the habit; retry the same `tune_habit` \
-                 status on each named copy.",
-                failures.join("; ")
-            ))
+        // A copy that hears no other writes a note only now and then.
+        if !later.is_empty() && self.publish(false).is_err() {
+            self.kick();
         }
+        if failures.is_empty() {
+            return Ok((changed_on, later));
+        }
+        let mut said = format!(
+            "This copy's habit status changed, but not every other copy confirmed it: {}. \
+             A copy that didn't confirm may still run the habit; retry the same `tune_habit` \
+             status on each named copy.",
+            failures.join("; ")
+        );
+        if !later.is_empty() {
+            said.push_str(&format!(
+                " These cancel it by themselves once they read of it: {}.",
+                later.join("; ")
+            ));
+        }
+        Err(said)
     }
 
     /// The agent's other machines, and whether each can be asked about its sessions.

@@ -55,6 +55,7 @@ mod calls;
 pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
 pub(crate) mod cancels;
+mod habit_cancels;
 pub(crate) mod loss;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
@@ -187,6 +188,12 @@ struct Note {
     /// Its build reads the others' `cancels`.
     #[serde(default)]
     takes_cancels: bool,
+    /// Habits cancelled there ([`habit_cancels`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    habit_cancels: BTreeMap<String, String>,
+    /// Its build reads the others' `habit_cancels`.
+    #[serde(default)]
+    takes_habit_cancels: bool,
     /// Where people reach the agent's iMessage account, when its sense is connected there.
     #[serde(default)]
     addresses: Vec<String>,
@@ -1129,6 +1136,8 @@ impl Copies {
             },
             cancels: cancels::ids(store).map_err(err)?.into_iter().collect(),
             takes_cancels: true,
+            habit_cancels: habit_cancels::said(store).map_err(err)?,
+            takes_habit_cancels: true,
             addresses: here.addresses,
             shown: self.shown_lately(now),
             ends_told: peers::endings(&self.place.bundle, now)
@@ -1245,6 +1254,17 @@ impl Copies {
             );
         };
         let _ = self.learn_cancels(&notes).map_err(unsaved);
+        if let Err(error) = self.learn_habit_cancels(&notes) {
+            self.log.emit(
+                TelemetryEvent::new(
+                    "copies",
+                    "habit_cancel_not_applied",
+                    Level::Error,
+                    self.clock.now_ms(),
+                )
+                .attr("error", error),
+            );
+        }
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
         let mut state = lock(&self.state);

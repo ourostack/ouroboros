@@ -26,7 +26,7 @@ use ouro_core::{
 use ouro_hands::alarms;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const MAX_MINUTES_SCHEDULE: u64 = 525_600 * 10; // 10 years
 const MS_PER_MINUTE: u64 = 60_000;
@@ -93,7 +93,6 @@ pub struct ScheduleTools {
     event_relay: Option<crate::senses::events::Relay>,
     copies: CopiesSlot,
     jobs: Option<Arc<ouro_hands::JobManager>>,
-    habit_write: Mutex<()>,
     is_card: IsCard,
 }
 
@@ -144,7 +143,6 @@ impl ScheduleTools {
             event_relay: None,
             copies: CopiesSlot::default(),
             jobs: None,
-            habit_write: Mutex::new(()),
             is_card: Arc::new(|_| false),
         }
     }
@@ -989,35 +987,6 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
-    /// A built-in habit (one with no file of its own, such as the AX review or friends' reflect
-    /// habits) is written out to `habits/<id>.md` the first time the agent tunes it, so the
-    /// change is the agent's to keep and the file replaces the built-in from then on. Returns
-    /// the file's text, or `None` when there is no such habit or the file can't be written.
-    fn write_out_builtin_habit(&self, id: &str, path: &std::path::Path) -> Option<String> {
-        let rec = self.store.get_record(KIND_HABITS, id).ok().flatten()?;
-        let mut frontmatter: std::collections::BTreeMap<String, String> = rec
-            .body
-            .get("frontmatter")?
-            .as_object()?
-            .iter()
-            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-            .collect();
-        if let Some(last) = rec.body.get("lastRun").and_then(Value::as_str) {
-            frontmatter
-                .entry("last_run".into())
-                .or_insert_with(|| last.to_string());
-        }
-        let body = rec.body.get("body").and_then(Value::as_str).unwrap_or("");
-        let head: String = frontmatter
-            .iter()
-            .map(|(k, v)| format!("{k}: {v}\n"))
-            .collect();
-        let text = format!("---\n{head}---\n{body}");
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        std::fs::write(path, &text).ok()?;
-        Some(text)
-    }
-
     fn tune_habit(
         &self,
         call: &ToolCall,
@@ -1089,13 +1058,10 @@ impl ScheduleTools {
                     .into(),
             );
         }
-        let _habit_write = self
-            .habit_write
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _habit_write = writing_habits();
         let text = std::fs::read_to_string(&path)
             .ok()
-            .or_else(|| self.write_out_builtin_habit(id, &path))
+            .or_else(|| write_out_builtin_habit(&self.store, id, &path))
             .ok_or_else(|| {
                 let known: Vec<String> = self
                     .store
@@ -1254,7 +1220,7 @@ impl ScheduleTools {
             && let Some(revision) = status_revision_to_send
             && let Some(copies) = others(&self.copies, &call.id, ctx)
         {
-            result["also_on"] = json!(copies.tune_habit_on_others(
+            let (changed, later) = copies.tune_habit_on_others(
                 &ctx.session_id,
                 &json!({
                     "id": id,
@@ -1263,7 +1229,11 @@ impl ScheduleTools {
                 }),
                 ctx.trust,
                 cancel,
-            )?);
+            )?;
+            result["also_on"] = json!(changed);
+            if !later.is_empty() {
+                result["later_on"] = json!(later);
+            }
         }
         Ok(result.to_string())
     }
@@ -1474,7 +1444,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), run it after people stop messaging you (`after_activity`), pause or resume it, permanently cancel it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. A status change also reaches every connected copy and names any copy that could not confirm it. A cancelled habit cannot be resumed; create a new habit to replace it. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), run it after people stop messaging you (`after_activity`), pause or resume it, permanently cancel it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. A status change also reaches every connected copy and names any copy that could not confirm it. `later_on` names the copies that cancel the habit by themselves once they are back; until then they may run it. A cancelled habit cannot be resumed; create a new habit to replace it. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -1555,7 +1525,82 @@ impl ToolExecutor for ScheduleTools {
     }
 }
 
-const HABIT_STATUS_REVISION: &str = "_ouro_status_revision";
+/// Held while a habit's file is read and rewritten.
+fn writing_habits() -> MutexGuard<'static, ()> {
+    static WRITING: Mutex<()> = Mutex::new(());
+    WRITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A built-in habit (one with no file of its own, such as the AX review or friends' reflect
+/// habits) is written out to `habits/<id>.md` the first time the agent tunes it, so the
+/// change is the agent's to keep and the file replaces the built-in from then on. Returns
+/// the file's text, or `None` when there is no such habit or the file can't be written.
+fn write_out_builtin_habit(store: &ArcStore, id: &str, path: &std::path::Path) -> Option<String> {
+    let rec = store.get_record(KIND_HABITS, id).ok().flatten()?;
+    let mut frontmatter: std::collections::BTreeMap<String, String> = rec
+        .body
+        .get("frontmatter")?
+        .as_object()?
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+        .collect();
+    if let Some(last) = rec.body.get("lastRun").and_then(Value::as_str) {
+        frontmatter
+            .entry("last_run".into())
+            .or_insert_with(|| last.to_string());
+    }
+    let body = rec.body.get("body").and_then(Value::as_str).unwrap_or("");
+    let head: String = frontmatter
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\n"))
+        .collect();
+    let text = format!("---\n{head}---\n{body}");
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    std::fs::write(path, &text).ok()?;
+    Some(text)
+}
+
+/// Cancels habit `id` here as another copy did at `revision`, and says whether that changed
+/// anything. `None` when this copy has no such habit, or `revision` isn't one.
+pub(super) fn cancel_habit_here(
+    root: &std::path::Path,
+    store: &ArcStore,
+    id: &str,
+    revision: &str,
+) -> Result<Option<bool>, String> {
+    if status_revision_parts(revision).is_none() {
+        return Ok(None);
+    }
+    let _writing = writing_habits();
+    sync_bundle_habits_dir(root, store).map_err(|e| e.to_string())?;
+    let habit = store
+        .get_record(KIND_HABITS, id)
+        .map_err(|e| e.to_string())?;
+    let Some(habit) = habit else {
+        return Ok(None);
+    };
+    // With the cancel's own revision, somebody has changed the file by hand since.
+    if habit_cancelled(extract_habit_status(&habit.body))
+        || habit.body["frontmatter"][HABIT_STATUS_REVISION].as_str() == Some(revision)
+    {
+        return Ok(Some(false));
+    }
+    let path = root.join("habits").join(format!("{id}.md"));
+    let changes = [
+        ("status", "cancelled".to_string()),
+        (HABIT_STATUS_REVISION, revision.to_string()),
+    ];
+    let updated = std::fs::read_to_string(&path)
+        .ok()
+        .or_else(|| write_out_builtin_habit(store, id, &path))
+        .and_then(|text| set_frontmatter(&text, &changes))
+        .ok_or_else(|| format!("habits/{id}.md can't be changed"))?;
+    std::fs::write(&path, updated).map_err(|e| format!("cannot write habits/{id}.md: {e}"))?;
+    sync_bundle_habits_dir(root, store).map_err(|e| e.to_string())?;
+    Ok(Some(true))
+}
+
+pub(super) const HABIT_STATUS_REVISION: &str = "_ouro_status_revision";
 
 fn habit_status_revision(text: &str) -> Option<&str> {
     let head = text.strip_prefix("---\n")?.split_once("\n---")?.0;

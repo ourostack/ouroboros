@@ -1964,9 +1964,10 @@ impl BackgroundScheduler {
                 if !copies.runs_habit(&rec.id, home) {
                     continue;
                 }
-                // Asking may have brought word that another copy just ran it.
+                // Asking may have brought word that another copy just ran it or cancelled it.
                 let due = arc.habit_due(&rec, now_ms).next_ms;
-                if due.is_none_or(|at| at > now_ms) {
+                if due.is_none_or(|at| at > now_ms) || !self.habit_unchanged_since_listed(arc, &rec)
+                {
                     copies.habit_ended(&rec.id);
                     continue;
                 }
