@@ -281,6 +281,9 @@ fn on_this<T>(
     what(&here)
 }
 
+/// Claims a sense's channel, or only one that has a record already when told so.
+type Claims<'a> = &'a dyn Fn(&str, bool) -> Result<Option<Claim>, String>;
+
 struct Connect<'a> {
     channel: &'a Channel,
     /// The options of `ouro connect` that ask for this again, each after a space.
@@ -308,7 +311,7 @@ struct Connect<'a> {
     copies: &'a dyn Fn() -> Value,
     /// Makes this computer the one that has a sense's channel ([`copies::claim`]); `None` without
     /// other computers to ask, or without a record when only one that has one is to be claimed.
-    claim: &'a dyn Fn(&str, bool) -> Result<Option<Claim>, String>,
+    claim: Claims<'a>,
     give_back: &'a dyn Fn(&Claimed) -> Result<(), String>,
     /// The computer that took the channel just before this one tried to.
     theirs: &'a RefCell<Option<String>>,
