@@ -58,6 +58,24 @@ struct Settings {
 /// What a git step says when another git command holds the index. It changed nothing then.
 const HELD: &str = "index.lock': File exists";
 
+/// Whether git stopped staging because a file it had listed was gone when it came to read it, as a
+/// file saved under another name first is. The index is as it was then.
+fn vanished(why: &str) -> bool {
+    why.contains("No such file or directory")
+        && ["unable to stat '", "open(\""]
+            .iter()
+            .any(|said| why.contains(said))
+}
+
+/// Whether the next try may work with nobody's help: git itself failed, or something changed while
+/// this ran. What sync words itself, such as a conflict or a missing branch, needs someone.
+fn may_pass(why: &str) -> bool {
+    why.starts_with("git: ")
+        || why.starts_with("could not ")
+        || why.ends_with("; check `git status`")
+        || why.contains(" changed on the remote while being changed here. ")
+}
+
 /// Starts the marker of an index that lacks what commits after the one it names changed.
 const BEHIND: &str = "behind ";
 
@@ -180,12 +198,21 @@ impl Repo<'_> {
 
     /// Runs `step`, which changes the index, again until no other git command holds it. That
     /// command may commit, so `step` looks at what it relies on itself.
-    fn unheld<T>(&self, mut step: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    fn unheld<T>(&self, step: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+        self.again_while(|why| why.contains(HELD), step)
+    }
+
+    /// Runs `step` again for as long as `passing` says its failure passes by itself, up to a limit.
+    fn again_while<T>(
+        &self,
+        passing: impl Fn(&str) -> bool,
+        mut step: impl FnMut() -> Result<T, String>,
+    ) -> Result<T, String> {
         let since = Instant::now();
         loop {
             match step() {
                 Err(why)
-                    if why.contains(HELD)
+                    if passing(&why)
                         && since.elapsed() < INDEX_WAIT
                         && !self.stopped.load(Ordering::SeqCst) =>
                 {
@@ -482,7 +509,8 @@ impl Repo<'_> {
         const RESTAGED: &str = "the staged files changed during sync; check `git status`";
         let big = |bytes: u64| bytes > FILE_LIMIT;
         let branch = format!("refs/heads/{}", self.to.branch);
-        let (before, mut left_out, unowned, mut maybe) = self.unheld(|| self.stage())?;
+        let (before, mut left_out, unowned, mut maybe) =
+            self.again_while(|why| why.contains(HELD) || vanished(why), || self.stage())?;
         let mut tree = self.staged_tree()?;
 
         // What is staged now is what counts: a file can grow, or have been staged before.
@@ -1377,6 +1405,8 @@ fn record(root: &Path, before: Value, done: Result<Value, String>, at_ms: u64) -
     let mut now = match done {
         Ok(now) => now,
         Err(why) => {
+            // The second failure in a row is real, whatever the first one was.
+            let trying_again = may_pass(&why) && before["problem"].is_null();
             let why = ouro_daemon::heart::git::safe_problem(&why);
             if before["problem"] != json!(why) {
                 eprintln!("bundle sync: {why}");
@@ -1385,7 +1415,7 @@ fn record(root: &Path, before: Value, done: Result<Value, String>, at_ms: u64) -
                 .as_u64()
                 .or_else(|| before["problem"].as_str().and(before["at_ms"].as_u64()))
                 .unwrap_or(at_ms);
-            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why, "failed_since_ms": since})
+            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why, "failed_since_ms": since, "trying_again": trying_again})
         }
     };
     if now["pushed"].is_null() {
@@ -1442,10 +1472,11 @@ fn size(bytes: &Value) -> String {
     }
 }
 
-/// The `sync` line: whether it works, what it says, and what to do about it. A big push or a file
-/// left out is said, with a fix, but is not a failure.
+/// The `sync` line: whether it works, what it says, and what to do about it. A big push, a file
+/// left out or one failed try that may pass is said, but is not a failure.
 pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
-    if let Some(why) = report["problem"].as_str() {
+    let trying_again = report["trying_again"] == json!(true);
+    if let Some(why) = report["problem"].as_str().filter(|_| !trying_again) {
         let since = report["failed_since_ms"]
             .as_u64()
             .map(|at| {
@@ -1468,6 +1499,13 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
     }
     let pushed = &report["pushed"];
     let mut said = match pushed["commit"].as_str() {
+        _ if trying_again => format!(
+            "the last try to reach the bundle's git remote failed, and the daemon tries again within 3 minutes; last push {}: {}",
+            pushed["at_ms"]
+                .as_u64()
+                .map_or("not known".into(), ouro_arc::format_iso8601_utc),
+            report["problem"].as_str().unwrap_or_default()
+        ),
         Some(commit) => format!(
             "the bundle is level with its git remote; last push {} ({}), repository {}",
             size(&pushed["bytes"]),
@@ -2608,9 +2646,10 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             assert_eq!(w.sh("cat twin.ouro/state/tries"), "x\nx\nx\nx");
             let (ok, said, _) = w.line();
             assert!(
-                !ok && said.contains("fast-forward") && !said.contains("hint:"),
+                ok && said.contains("fast-forward") && !said.contains("hint:"),
                 "{said}"
             );
+            assert!(!w.sync() && !w.line().0, "{:?}", w.line());
         }
     }
 
@@ -2684,6 +2723,69 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
         assert!(!w.sync());
         assert!(w.line().1.contains("not today"), "{:?}", w.line());
         assert_eq!(w.sh("cat remote.git/tries"), "x");
+    }
+
+    #[test]
+    fn a_file_that_vanishes_while_git_adds_is_staged_again_in_the_same_pass() {
+        let w = World::new();
+        // Git lists both files, then reads a.md through a filter that takes z.new away.
+        w.sh(
+            "cd twin.ouro && echo '/a.md filter=takes' > .git/info/attributes
+              git config filter.takes.clean 'rm -f z.new; cat'
+              echo hi > a.md && echo hi > z.new",
+        );
+        assert!(w.sync(), "{:?}", w.line());
+        assert!(w.line().0, "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git show main:a.md"), "hi");
+        assert_eq!(w.sh("git -C remote.git ls-tree --name-only main z.new"), "");
+    }
+
+    #[test]
+    fn one_failed_try_is_said_but_only_a_second_in_a_row_is_red() {
+        let w = World::new();
+        w.sh("echo hi > twin.ouro/one.md");
+        assert!(w.sync());
+        let pushed = last(&w.bundle())["pushed"]["at_ms"].as_u64().unwrap();
+        let refuse = |why: &str| {
+            w.sh(&format!(
+                "printf '%s\\n' '#!/bin/sh' 'echo {why} >&2' 'exit 1' > remote.git/hooks/pre-receive
+                 chmod +x remote.git/hooks/pre-receive"
+            ));
+        };
+        refuse("not today");
+        w.sh("echo hi > twin.ouro/two.md");
+        assert!(!w.sync());
+        let (ok, said, _) = w.line();
+        assert!(ok, "{said}");
+        for part in [
+            "not today",
+            "tries again",
+            &ouro_arc::format_iso8601_utc(pushed),
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains("is level"), "{said}");
+
+        w.sh("rm remote.git/hooks/pre-receive");
+        assert!(w.sync());
+        assert!(
+            w.line().0 && w.line().1.contains("is level"),
+            "{:?}",
+            w.line()
+        );
+
+        // A good try ends the count. After it, two that fail for different reasons are red.
+        refuse("not today");
+        w.sh("echo hi > twin.ouro/three.md");
+        assert!(!w.sync() && w.line().0, "{:?}", w.line());
+        refuse("nor tomorrow");
+        assert!(!w.sync());
+        let (ok, said, fix) = w.line();
+        assert!(
+            !ok && said.contains("nor tomorrow") && fix.is_some(),
+            "{said}"
+        );
+        assert!(!w.sync() && !w.line().0, "{:?}", w.line());
     }
 
     #[test]

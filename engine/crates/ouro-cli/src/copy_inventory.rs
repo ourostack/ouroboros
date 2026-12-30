@@ -601,6 +601,7 @@ fn records(agent: &str, now: u64, all: &mut Vec<Value>) -> io::Result<()> {
             if !record.test_copy
                 && let Some(sync) = crate::sync::report(&record.bundle, now)
                 && sync["failed_since_ms"].is_u64()
+                && !crate::sync::says(&sync).0
             {
                 row["sync_failed_since_ms"] = sync["failed_since_ms"].clone();
             }
