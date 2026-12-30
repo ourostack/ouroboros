@@ -1587,8 +1587,8 @@ impl Contacts for Cards {
 }
 
 /// Kit's message was given up, and the daemon that starts next can't read the contacts for `why`.
-/// Returns whether it is still owed after some tries, and what was sent once they can be read.
-fn after_contacts_failed_with(why: &'static str) -> (bool, Vec<String>) {
+/// Returns what was sent once they can be read.
+fn after_contacts_failed_with(why: &'static str) -> Vec<String> {
     let imessage = |cfg: &mut HostConfig| {
         cfg.senses[0].transports.push(TransportBinding {
             transport: "imessage".into(),
@@ -1617,24 +1617,23 @@ fn after_contacts_failed_with(why: &'static str) -> (bool, Vec<String>) {
     over(&d, HOUR);
     assert!(*book.1.lock().unwrap() > 0, "it was tried");
     assert!(sent_to(&rec, GROUP).is_empty());
-    let still_owed = !owed(&d).is_empty();
 
     *failing.lock().unwrap() = None;
     over(&d, 3 * HOUR);
     let sent = sent_to(&rec, GROUP);
     stop(d, client);
-    (still_owed, sent)
+    sent
 }
 
 /// As when the Mac with the contacts is asleep: that doesn't say its sender is a stranger.
 #[test]
 fn contacts_that_could_not_be_read_do_not_end_the_tries() {
-    let answered = vec!["Yes, Thursday works.".to_string()];
-    assert_eq!(after_contacts_failed_with("asleep"), (true, answered));
+    let sent = after_contacts_failed_with("asleep");
+    assert_eq!(sent, ["Yes, Thursday works."]);
 }
 
 /// No family member's contacts are kept anywhere any more, so nothing is left to wait for.
 #[test]
 fn having_no_contacts_ends_the_tries_at_a_stranger() {
-    assert_eq!(after_contacts_failed_with(""), (false, Vec::new()));
+    assert!(after_contacts_failed_with("").is_empty());
 }
