@@ -188,7 +188,13 @@ def main():
         )
         if current:
             targets = [item["target_session"] for item in objects(detail) if "target_session" in item]
-            check(targets == [{"title": TITLE}], "Family sees the exact partial title and no guessed identity, machine or activity")
+            check(
+                len(targets) == 1
+                and targets[0].get("title") == TITLE
+                and set(targets[0]) <= {"title", *GAPS}
+                and all(targets[0].get(field) is None for field in GAPS),
+                "Family sees the exact partial title and no guessed identity, machine or activity",
+            )
             check(
                 any(item.get("missing_target_fields") == GAPS for item in objects(detail)),
                 "Family sees the same three explicit gaps",
