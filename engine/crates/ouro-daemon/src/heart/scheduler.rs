@@ -127,10 +127,11 @@ pub(crate) fn still_scheduled(arc: &ArcStore, key: &str) -> ouro_arc::Result<Opt
     let id = |kind: &str| Some(key.strip_prefix(kind)?.rsplit_once(':')?.0);
     if let Some(id) = id("scheduled:") {
         let task = arc.get_scheduled_task(id)?;
-        // A paused watch still owns the interrupted occurrence. Leave it for resume rather
-        // than replaying its partly finished turn independently of the scheduler.
+        // A paused watch or question waiting for its file still owns the interrupted occurrence.
         return Ok(Some(task.is_some_and(|t| {
-            t.body.enabled || t.body.status == ouro_arc::TASK_PAUSED
+            t.body.enabled
+                || t.body.status == ouro_arc::TASK_PAUSED
+                || habit_pause::awaiting_file(&t.body)
         })));
     }
     let Some(id) = id("habit:") else {
@@ -1432,7 +1433,7 @@ impl BackgroundScheduler {
     ) -> bool {
         let _review = if claimed.task.id.starts_with(habit_pause::PREFIX) {
             self.daemon.refresh_bundle();
-            match habit_pause::retire_if_stale(arc, &mut claimed) {
+            match habit_pause::retire_if_stale(arc, &mut claimed, self.daemon.copies().is_some()) {
                 Ok(false) => {
                     let Some(review) = habit_pause::Review::begin(arc, &claimed) else {
                         self.leave_busy(arc, &claimed, now_ms, report);

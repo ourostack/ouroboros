@@ -473,6 +473,7 @@ impl ScheduleTools {
             .map_err(|e| e.to_string())?;
         all_tasks.retain(|task| self.is_shown(task, ctx));
         all_tasks.retain(|task| hand_off::is_shown(task, ctx.trust));
+        all_tasks.retain(|task| !habit_pause::awaiting_file(task));
         let machines = self.machines();
         // One no copy goes by is shown as it was given.
         let machine = |home: &str| home_name(home, &machines).unwrap_or(home).to_string();

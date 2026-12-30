@@ -1516,16 +1516,27 @@ fn a_pause_question_can_reach_its_machine_before_the_habit_file() {
 
 #[test]
 fn a_copied_database_without_the_habit_file_cannot_retire_the_original_question() {
+    copied_pause_question(false);
+    copied_pause_question(true);
+}
+
+fn copied_pause_question(on_studio: bool) {
     let w = World::new();
-    std::fs::write(
-        w.root("mini").join("habits/errand.md"),
-        "---\nstatus: paused\npause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nRun the errand.\n",
-    )
-    .unwrap();
+    let home = if on_studio { "machine: studio\n" } else { "" };
+    let pause = format!(
+        "---\nstatus: paused\n{home}pause_reason: Hold\npause_until: 2026-12-10T08:00:00Z\n---\nRun the errand.\n"
+    );
+    std::fs::write(w.root("mini").join("habits/errand.md"), &pause).unwrap();
     let a = w.start("mini");
     assert!(a.scheduler.tick().errors.is_empty());
+    let task = a.store.list_scheduled_tasks().unwrap().remove(0);
+    let session = format!("scheduled:{}", task.id);
+    let key = format!("{session}:{}", task.next_run_ms.unwrap());
     w.copy_database();
     let b = w.start("studio");
+    if !on_studio {
+        cut_off_in(&b.store, &session, &key, T0);
+    }
     // The backup hears the original task, but its own copy of the file is missing.
     for _ in 0..8 {
         w.clock.advance(15 * SECOND);
@@ -1533,16 +1544,18 @@ fn a_copied_database_without_the_habit_file_cannot_retire_the_original_question(
         b.copies.beat();
         assert!(b.scheduler.tick().errors.is_empty());
     }
-    assert!(
-        b.store
-            .list_scheduled_tasks()
-            .unwrap()
-            .iter()
-            .any(|task| task.status == "rested")
-    );
+    let question = "habit `errand` back on?";
+    assert_eq!(total(&[&a, &b], question), 0);
+    let listed = tool_on(&b, "list_scheduled_tasks", json!({})).unwrap();
+    assert!(!listed["scheduled_tasks"].to_string().contains(&task.id));
+    if on_studio {
+        std::fs::write(w.root("studio").join("habits/errand.md"), &pause).unwrap();
+    } else {
+        assert_eq!(b.store.cut_off_turns(&session).unwrap(), [(key, T0)]);
+    }
     w.pass(3 * MINUTE, &[&a, &b]);
-    assert_eq!(a.asked("habit `errand` back on?"), 1);
-    assert_eq!(b.asked("habit `errand` back on?"), 0);
+    assert_eq!(total(&[&a, &b], question), 1);
+    assert_eq!(b.asked(question), usize::from(on_studio));
     assert_eq!(total(&[&a, &b], "Run the errand."), 0);
 }
 

@@ -7,8 +7,8 @@ use super::{
     scheduler::{resolve_habit_trust, resolve_task_trust},
 };
 use ouro_arc::{
-    ArcError, ArcStore, ClaimedScheduledTask, KIND_HABITS, extract_habit_status,
-    format_iso8601_utc, parse_iso8601_utc_ms,
+    ArcError, ArcStore, ClaimedScheduledTask, KIND_HABITS, KIND_SCHEDULED_TASKS, ScheduledTask,
+    extract_habit_status, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::Trust;
 use serde_json::Value;
@@ -220,13 +220,13 @@ pub(super) fn save(
                 .cloned()
                 .ok_or_else(conflict)?;
             let saved = tx
-                .get_record(ouro_arc::KIND_SCHEDULED_TASKS, task)?
+                .get_record(KIND_SCHEDULED_TASKS, task)?
                 .ok_or_else(conflict)?;
             if saved.body["status"] != "running"
                 || saved.body["claim_token"] != token
                 || Pause::read(&body).is_none_or(|p| p.task_id(habit) != id)
                 || resolve_habit_trust(&body) != Ok(Trust::Family)
-                || (task != id && tx.get_record(ouro_arc::KIND_SCHEDULED_TASKS, id)?.is_some())
+                || (task != id && tx.get_record(KIND_SCHEDULED_TASKS, id)?.is_some())
             {
                 return Err(conflict());
             }
@@ -247,19 +247,40 @@ pub(super) fn current(arc: &ArcStore, task: &str) -> ouro_arc::Result<Option<our
         .find(|rec| Pause::read(&rec.body).is_some_and(|p| p.task_id(&rec.id) == id)))
 }
 
+pub(super) fn awaiting_file(task: &ScheduledTask) -> bool {
+    task.id.starts_with(PREFIX) && task.status == "active" && !task.enabled
+}
+
 /// Recheck at delivery: another turn may have changed the pause or lowered the habit's trust.
 pub(super) fn retire_if_stale(
     arc: &ArcStore,
     claimed: &mut ClaimedScheduledTask,
+    has_copies: bool,
 ) -> ouro_arc::Result<bool> {
     let task = &claimed.task.id;
     let id = task.strip_suffix("-why").unwrap_or(task);
     let current = current(arc, task)?;
     // A cancellation or a new owner can get here between the claim and the worker starting.
-    if !arc.get_scheduled_task(task)?.is_some_and(|saved| {
+    let Some(mut saved) = arc.get_scheduled_task(task)?.filter(|saved| {
         saved.body.status == "running"
             && saved.body.claim_token.as_deref() == Some(claimed.claim_token.as_str())
-    }) {
+    }) else {
+        return Ok(true);
+    };
+    if has_copies && current.is_none() {
+        // A copied database can arrive before the file. Pause only this copy, leaving the
+        // occurrence and any interrupted turn open. A completion would stop every copy.
+        saved.body.status = "active".into();
+        saved.body.enabled = false;
+        saved.body.last_run_ms = claimed.previous_last_run_ms;
+        saved.body.claim_token = None;
+        saved.body.claimed_at_ms = None;
+        arc.cas_update(
+            KIND_SCHEDULED_TASKS,
+            task,
+            saved.generation,
+            &serde_json::to_value(saved.body)?,
+        )?;
         return Ok(true);
     }
     if let Some(rec) = current
@@ -294,6 +315,24 @@ pub(super) fn retire_if_stale(
     Ok(true)
 }
 
+/// Only the exact same pause can make a question waiting for its file runnable again.
+fn already_queued(arc: &ArcStore, id: &str, made: &mut bool) -> ouro_arc::Result<bool> {
+    let Some(mut saved) = arc.get_scheduled_task(id)? else {
+        return Ok(false);
+    };
+    if awaiting_file(&saved.body) {
+        saved.body.enabled = true;
+        arc.cas_update(
+            KIND_SCHEDULED_TASKS,
+            id,
+            saved.generation,
+            &serde_json::to_value(saved.body)?,
+        )?;
+        *made = true;
+    }
+    Ok(true)
+}
+
 pub(super) fn check(
     arc: &ArcStore,
     now_ms: u64,
@@ -302,6 +341,7 @@ pub(super) fn check(
 ) -> ouro_arc::Result<bool> {
     let mut pending = Vec::new();
     let mut refs = BTreeSet::new();
+    let mut made = false;
     let habits = arc.list(KIND_HABITS)?;
     for rec in &habits {
         let Some(pause) = Pause::read(&rec.body) else {
@@ -319,14 +359,16 @@ pub(super) fn check(
         match &until {
             Some(End::Permanent) => continue,
             Some(End::Time(at)) if *at > now_ms && pause.reason.is_some() => continue,
-            Some(End::GitHub(_)) if github.is_none() && pause.reason.is_some() => continue,
             _ => {}
         }
         let id = pause.task_id(&rec.id);
-        if arc.get_scheduled_task(&id)?.is_some() {
+        if already_queued(arc, &id, &mut made)? {
             continue;
         }
         if let Some(End::GitHub(name)) = &until {
+            if github.is_none() && pause.reason.is_some() {
+                continue;
+            }
             refs.insert(name.clone());
         }
         pending.push((rec, pause, id, until));
@@ -334,7 +376,6 @@ pub(super) fn check(
     let found = github
         .map(|lookup| notes::check_refs(&refs, lookup))
         .unwrap_or_default();
-    let mut made = false;
     for (rec, pause, mut id, until) in pending {
         let review = match until {
             Some(End::Review(at)) => {
@@ -394,7 +435,7 @@ pub(super) fn check(
             )
         } else {
             id.push_str("-why");
-            if arc.get_scheduled_task(&id)?.is_some() {
+            if already_queued(arc, &id, &mut made)? {
                 continue;
             }
             let until = pause.until.unwrap_or_default();
@@ -508,7 +549,7 @@ mod tests {
         let mut first = claim("first");
         assert!(arc.release_scheduled_task_claim(&first).unwrap());
         let mut next = claim("next");
-        assert!(retire_if_stale(&arc, &mut first).unwrap());
+        assert!(retire_if_stale(&arc, &mut first, true).unwrap());
         assert_eq!(
             arc.get_scheduled_task(&next.task.id)
                 .unwrap()
@@ -519,7 +560,7 @@ mod tests {
             Some("next")
         );
         arc.cancel_scheduled_task(&next.task.id).unwrap();
-        assert!(retire_if_stale(&arc, &mut next).unwrap());
+        assert!(retire_if_stale(&arc, &mut next, true).unwrap());
         assert_eq!(
             arc.get_scheduled_task(&next.task.id)
                 .unwrap()
@@ -552,7 +593,7 @@ mod tests {
             .claim_due_scheduled_task(200, "test", false, &[])
             .unwrap()
             .unwrap();
-        assert!(!retire_if_stale(&arc, &mut claimed).unwrap());
+        assert!(!retire_if_stale(&arc, &mut claimed, false).unwrap());
         assert_eq!(claimed.task.trust.as_deref(), Some("stranger"));
         assert!(claimed.task.prompt.contains("reason") && claimed.task.prompt.contains("Family"));
         assert!(!claimed.task.prompt.contains("status `active`"));

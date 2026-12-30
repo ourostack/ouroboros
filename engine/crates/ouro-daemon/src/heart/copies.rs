@@ -1055,12 +1055,8 @@ impl Copies {
             &tasks,
             store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
         );
-        // A watch or a handed-off job is told of only by its own machine. A stale pause
-        // question rests only here: another copy can still have the current file.
-        tasks.retain(|t| {
-            let stale = t.status == "rested" && t.id.starts_with(habit_pause::PREFIX);
-            !stale && !paused_here(t) && !crate::heart::hand_off::stays(store, &t.id)
-        });
+        // A watch or a handed-off job is told of only by its own machine.
+        tasks.retain(|t| !paused_here(t) && !crate::heart::hand_off::stays(store, &t.id));
         // Until the task is settled, how its run ended is not the last word on it.
         for t in tasks.iter().filter(|t| t.status == "running") {
             let mut runs = turns.iter_mut();
