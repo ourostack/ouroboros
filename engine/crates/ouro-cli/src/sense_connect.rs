@@ -402,11 +402,25 @@ impl Connect<'_> {
                 url.contains("/webhook?secret=") || url.contains("/bluebubbles-webhook");
             let port = local_port(url).filter(|port| to_an_agent && Some(*port) != own_port)?;
             // One that is stopped listens there again when it starts.
-            let job = self.job_on(port);
-            let answers = || answers(SocketAddr::new(at.ip(), port));
-            (job.is_some() || answers()).then_some((port, job))
+            match self.job_on(port) {
+                Some(job) => Some((port, Listener::There, Some(job))),
+                None => match listener_of(url) {
+                    Listener::Gone => None,
+                    listener => Some((port, listener, None)),
+                },
+            }
         });
-        if let Some((port, job)) = other {
+        if let Some((port, Listener::Unclear(why), _)) = &other {
+            return Err((
+                format!(
+                    "another agent on this Mac may already get these texts, on port {port}: a test connection there didn't settle it ({why}); nothing was changed"
+                ),
+                format!(
+                    "run this again in a minute; if it says the same and `sudo lsof -nP -iTCP:{port} -sTCP:LISTEN` names no program, delete the webhook for port {port} in BlueBubbles first"
+                ),
+            ));
+        }
+        if let Some((port, _, job)) = other {
             let which = job.map_or_else(
                 || format!("`lsof -nP -iTCP:{port} -sTCP:LISTEN` names its program"),
                 |job| format!("its job is {}", job.display()),
@@ -1404,7 +1418,7 @@ fn free_to_listen(at: SocketAddr, here: SocketAddr) -> Result<(), Stop> {
     };
     // macOS lets two programs share a port when one listens on every address. This looks before it
     // binds: a program started in between can hold a copy of the listener, which would answer.
-    let used = answers(here);
+    let used = listener(here);
     match std::net::TcpListener::bind(at).map_err(|e| (e.kind(), e)) {
         Err((std::io::ErrorKind::AddrNotAvailable, _)) => Err((
             format!(
@@ -1414,23 +1428,61 @@ fn free_to_listen(at: SocketAddr, here: SocketAddr) -> Result<(), Stop> {
             "give `--host` an address of this Mac, such as 127.0.0.1".into(),
         )),
         Err((std::io::ErrorKind::AddrInUse, _)) => in_use(),
-        _ if used => in_use(),
+        _ if used == Listener::There => in_use(),
         Err((_, e)) => Err((cant(e.to_string()), another_port())),
-        Ok(_) => Ok(()),
+        Ok(_) => match used {
+            Listener::Unclear(why) => Err((
+                cant(format!(
+                    "another program may already use that port, and a test connection didn't settle it ({why})"
+                )),
+                "run this again in a minute, or choose another port with `--port`".into(),
+            )),
+            _ => Ok(()),
+        },
     }
 }
 
-/// Whether a program may be listening on `at`: only a refused connection says that none is, and a
-/// busy one can take longer to answer than this waits.
-fn answers(at: SocketAddr) -> bool {
-    // 1 s: Claude 12-24, for this Mac answering itself; guess, not measured.
-    answers_with(at, |at| {
-        std::net::TcpStream::connect_timeout(&at, Duration::from_secs(1)).map(drop)
-    })
+/// What a test connection says of a program listening at an address.
+#[derive(Debug, PartialEq)]
+enum Listener {
+    There,
+    Gone,
+    /// A busy one can take longer to answer than the test waits, so this is not `Gone`.
+    Unclear(String),
 }
 
-fn answers_with(at: SocketAddr, connect: impl FnOnce(SocketAddr) -> std::io::Result<()>) -> bool {
-    !connect(at).is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+/// Who listens where `url`, an address of this Mac, leads. `localhost` can be two addresses.
+fn listener_of(url: &str) -> Listener {
+    use std::net::ToSocketAddrs;
+    let found = match parts(url).1.to_socket_addrs() {
+        Ok(found) => found,
+        Err(e) => return Listener::Unclear(e.to_string()),
+    };
+    let mut said = Listener::Gone;
+    for at in found {
+        match listener(at) {
+            Listener::There => return Listener::There,
+            Listener::Gone => {}
+            unclear => said = unclear,
+        }
+    }
+    said
+}
+
+fn listener(at: SocketAddr) -> Listener {
+    // 1 s: Claude 12-24, for this Mac answering itself; guess, not measured.
+    let limit = Duration::from_secs(1);
+    let missing = || {
+        let bound = std::net::TcpListener::bind((at.ip(), 0));
+        bound.is_err_and(|e| e.kind() == std::io::ErrorKind::AddrNotAvailable)
+    };
+    match std::net::TcpStream::connect_timeout(&at, limit) {
+        Ok(_) => Listener::There,
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Listener::Gone,
+        // Nothing listens on an address this Mac doesn't have.
+        Err(_) if missing() => Listener::Gone,
+        Err(e) => Listener::Unclear(e.to_string()),
+    }
 }
 
 /// The port of this Mac that `url` leads to.
@@ -2103,26 +2155,6 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_listener_is_not_mistaken_for_a_gone_one() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = listener.local_addr().unwrap();
-        assert!(answers(at));
-        assert!(answers_with(at, |address| {
-            assert_eq!(address, at);
-            assert_eq!(listener.local_addr().unwrap(), at);
-            Err(std::io::ErrorKind::TimedOut.into())
-        }));
-        assert!(answers_with(at, |_| Err(
-            std::io::ErrorKind::PermissionDenied.into()
-        )));
-        assert!(!answers_with(at, |_| Err(
-            std::io::ErrorKind::ConnectionRefused.into()
-        )));
-        drop(listener);
-        assert!(!answers(at));
-    }
-
-    #[test]
     fn texts_another_agent_gets_stay_with_it() {
         let its = std::net::TcpListener::bind(free()).unwrap();
         let port = its.local_addr().unwrap().port();
@@ -2156,11 +2188,10 @@ mod tests {
         assert_eq!(texts.posts_to()[0], hook);
     }
 
-    #[test]
-    fn texts_a_busy_agent_gets_stay_with_it() {
+    /// A listener that takes no connection, with its short queue full, so nobody gets an answer.
+    fn busy() -> (std::net::TcpListener, Vec<std::net::TcpStream>) {
         let its = std::net::TcpListener::bind(free()).unwrap();
         let at = its.local_addr().unwrap();
-        // It takes no connection, so once its short queue is full nobody gets an answer.
         rustix::net::listen(&its, 1).unwrap();
         let mut waiting = Vec::new();
         // 100 ms: Claude 2026-12-30, this Mac answers itself in under one; guess.
@@ -2169,14 +2200,58 @@ mod tests {
             waiting.push(one);
             assert!(waiting.len() < 50, "its queue never fills");
         }
+        (its, waiting)
+    }
+
+    #[test]
+    fn texts_a_busy_agent_may_get_stay_with_it() {
+        let (its, _waiting) = busy();
+        let at = its.local_addr().unwrap();
         let hook = format!("http://{at}/webhook?secret=its-own");
         let texts = Texts::new(std::slice::from_ref(&hook));
         let mac = Mac::new();
         let (state, said) = mac.imessage(&texts, "right one", &free());
         assert_eq!(state, "failed", "{said}");
-        assert!(said.contains(&format!("on port {}", at.port())), "{said}");
+        for word in ["may already get", &format!("port {}", at.port()), "again"] {
+            assert!(said.contains(word), "{word}: {said}");
+        }
+        assert!(!said.contains("its-own"), "{said}");
         assert_eq!(texts.posts_to(), [hook]);
         mac.untouched();
+    }
+
+    #[test]
+    fn a_port_that_gives_no_answer_is_not_called_used() {
+        let (its, _waiting) = busy();
+        let here = its.local_addr().unwrap();
+        let at = free().parse().unwrap();
+        let (said, next) = free_to_listen(at, here).unwrap_err();
+        assert!(said.contains("may already use that port"), "{said}");
+        assert!(next.contains("again"), "{next}");
+    }
+
+    #[test]
+    fn a_webhook_is_looked_for_at_its_own_address() {
+        let port = free().parse::<SocketAddr>().unwrap().port();
+        // A machine without IPv6 has no such webhook.
+        let Ok(_its) = std::net::TcpListener::bind(("::1", port)) else {
+            return;
+        };
+        let hook = format!("http://[::1]:{port}/webhook?secret=its-own");
+        let texts = Texts::new(std::slice::from_ref(&hook));
+        let mac = Mac::new();
+        let (state, said) = mac.imessage(&texts, "right one", &free());
+        assert_eq!(state, "failed", "{said}");
+        assert!(said.contains("already gets these texts"), "{said}");
+        mac.untouched();
+    }
+
+    #[test]
+    fn an_address_this_machine_lacks_is_said_to_be_missing() {
+        // Set aside for documentation, so no machine has it.
+        let lacks = SocketAddr::from(([192, 0, 2, 1], 18790));
+        let (said, _) = free_to_listen(lacks, lacks).unwrap_err();
+        assert!(said.contains("doesn't have the address"), "{said}");
     }
 
     #[test]
@@ -2754,13 +2829,16 @@ mod tests {
         let at = (0..COUNT)
             .map(|_| FIRST + (start + NEXT.fetch_add(1, Ordering::Relaxed) % COUNT) % COUNT)
             .map(|port| format!("127.0.0.1:{port}"))
-            .find(|at| !answers(at.parse().unwrap()) && std::net::TcpListener::bind(at).is_ok())
+            .find(|at| {
+                listener(at.parse().unwrap()) == Listener::Gone
+                    && std::net::TcpListener::bind(at).is_ok()
+            })
             .unwrap();
         // A process another test is starting holds a copy of the listener just tried until it runs
         // its program, and the port answers until then.
         // 10 s: Claude 2026-12-28, far longer than starting a program takes; guess.
         let deadline = Instant::now() + Duration::from_secs(10);
-        while answers(at.parse().unwrap()) {
+        while listener(at.parse().unwrap()) != Listener::Gone {
             assert!(Instant::now() < deadline, "{at} still answers");
             std::thread::sleep(Duration::from_millis(1));
         }
