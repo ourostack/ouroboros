@@ -401,7 +401,8 @@ fn connected(
     connected_with(root, tool, model, now, None)
 }
 
-/// [`connected`], with `tools`, and a chat turn that dies after `stall` instead of three minutes.
+/// [`connected`], with `tools`, and a chat turn that dies after `stall` instead of three minutes,
+/// or twice that in one step of getting ready.
 fn connected_with(
     root: &Path,
     tools: Arc<dyn ToolExecutor>,
@@ -440,6 +441,7 @@ fn connected_in(
     config.typing_renew_ms = 20;
     if let Some(stall) = stall {
         config.stall_ms = stall.as_millis() as u64;
+        config.ready_stall_ms = 2 * config.stall_ms;
     }
     let host = Host::new(HostParts {
         config,
@@ -3240,6 +3242,124 @@ fn an_approved_tool_that_never_returns_is_not_run_twice() {
     assert_eq!(notes.lines().count(), 1, "{notes}");
     sense.shutdown();
     host.shutdown();
+}
+
+/// How long a slow step of getting ready takes here: more than [`STALL`], less than the two of them
+/// one step may take.
+const SLOW: Duration = Duration::from_secs(12);
+
+/// Tools whose listing, which a turn asks for several times while it gets ready, can be slow.
+#[derive(Default)]
+struct SlowToList {
+    asked: AtomicUsize,
+    /// Which of the next listings are slow, counted from 1, and how slow.
+    slow: Mutex<(Vec<usize>, Duration)>,
+    /// How many slow ones have ended.
+    ended: AtomicUsize,
+}
+
+impl ToolExecutor for SlowToList {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let nth = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let wait = {
+            let slow = self.slow.lock().unwrap();
+            slow.0.contains(&nth).then_some(slow.1)
+        };
+        if let Some(wait) = wait {
+            std::thread::sleep(wait);
+            self.ended.fetch_add(1, Ordering::SeqCst);
+        }
+        vec![
+            ToolDescriptor::new("note", "Writes a note.", json!({"type": "object"}))
+                .with_effect(Effect::Write, false)
+                .in_chat(),
+        ]
+    }
+
+    fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        ToolOutcome::ok(format!("{} is done", call.name))
+    }
+}
+
+/// How Sam's message fared with a turn that was slow to get ready.
+struct SlowStart {
+    sent: Vec<String>,
+    /// How often the turn started.
+    starts: u32,
+    /// How many of the slow listings ended.
+    ended: usize,
+    took: Duration,
+}
+
+/// Sam writes twice. The first message shows how many times a turn lists its tools; of the
+/// second's listings, those `slow` picks from that number take `each`. Every turn runs `hooks`.
+fn slow_start(slow: impl Fn(usize) -> Vec<usize>, each: Duration, hooks: Value) -> SlowStart {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let tools = Arc::new(SlowToList::default());
+    let model = Scene::new(vec![Act::Say(REPLY)]);
+    let hands = Arc::clone(&tools) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    let sent = || outbox.0.lock().unwrap().clone();
+    tools.asked.store(0, Ordering::SeqCst);
+    say(&sense, "m0", "hello", NOON);
+    until("the first reply", &root, || sent().len() == 1);
+    assert!(host.wait_idle(PATIENCE));
+
+    let hooks = json!({ "hooks": hooks }).to_string();
+    std::fs::write(root.join("hooks.json"), hooks).unwrap();
+    *tools.slow.lock().unwrap() = (slow(tools.asked.swap(0, Ordering::SeqCst)), each);
+    let began = Instant::now();
+    say(&sense, "m1", "note it", NOON);
+    until("the second reply", &root, || sent().len() == 2);
+    let took = began.elapsed();
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(model.asked().len(), 2, "each message was asked about once");
+    let turn = daemon.arc_store().unwrap().turn_attempt(CHAT);
+    let sent = sent();
+    sense.shutdown();
+    host.shutdown();
+    SlowStart {
+        sent,
+        starts: turn.unwrap().unwrap().attempts,
+        ended: tools.ended.load(Ordering::SeqCst),
+        took,
+    }
+}
+
+/// On an overloaded machine a turn that was only slow to get ready was taken for dead three times,
+/// and its message given up (ouroboros#5315).
+#[test]
+fn a_turn_slow_to_get_ready_in_steps_that_each_end_is_answered_on_its_first_try() {
+    // The first listing, and the last before the model is asked: two steps.
+    let ran = slow_start(|listings| vec![1, listings], SLOW, json!([]));
+    assert_eq!((ran.sent, ran.starts), (vec![REPLY.into(); 2], 1));
+    assert_eq!(ran.ended, 2);
+    assert!(
+        ran.took > 2 * STALL,
+        "more than one step may take: {:?}",
+        ran.took
+    );
+}
+
+/// A hook is a command with a time limit of its own.
+#[cfg(unix)]
+#[test]
+fn a_turn_with_slow_start_hooks_is_answered_on_its_first_try() {
+    let hook = json!({"event": "turnStart", "timeout_ms": 20_000,
+        "action": {"command": "/bin/sleep", "args": ["6"]}});
+    let hooks = json!([hook, hook, hook, hook]);
+    let ran = slow_start(|_| vec![], SLOW, hooks);
+    assert_eq!((ran.sent, ran.starts), (vec![REPLY.into(); 2], 1));
+    assert!(ran.took > 2 * STALL, "{:?}", ran.took);
+}
+
+#[test]
+fn a_step_of_getting_ready_that_never_returns_is_picked_up() {
+    let ran = slow_start(|_| vec![1], 6 * PATIENCE, json!([]));
+    assert_eq!((ran.sent, ran.starts), (vec![REPLY.into(); 2], 2));
+    assert_eq!(ran.ended, 0, "the first try never got past it");
 }
 
 #[test]
