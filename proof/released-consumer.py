@@ -64,6 +64,8 @@ def run(binary, original):
             sense = ns["Sense"](str(subject), 0)
             owned_pid = sense.p.pid
             assert until(lambda: sense.said_hello, 10), sense.errs()
+            health = json.loads(ns["http"](sense.port, "GET", "/health").split("\r\n\r\n", 1)[1])
+            assert health.get("ok"), {"health": health, "stderr": sense.errs()}
             # Worker on #5441, 2026-12-30: six independent calls and twelve 5 ms
             # pauses per call repeat the original failure while staying under a minute.
             for trial in range(6):
