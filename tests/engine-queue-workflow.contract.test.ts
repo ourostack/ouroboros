@@ -114,9 +114,9 @@ describe("what the merge queue tests of the engine", () => {
   })
 })
 
-it("compares the advisories of a run by hand with main", () => {
+it("compares the advisories of a run by hand with where its branch left main", () => {
   mkdirSync(checkout)
-  expect(runStep("rust-v2.yml", "Detect engine changes", { EVENT_NAME: "workflow_dispatch" })).toBe("engine=true\nbase=refs/heads/main")
+  expect(runStep("rust-v2.yml", "Detect engine changes", { EVENT_NAME: "workflow_dispatch", COMMIT_SHA: "abc" })).toBe("engine=true\nbase=main...abc")
 })
 
 describe("waiting for the engine tests ahead", () => {

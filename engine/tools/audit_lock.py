@@ -5,8 +5,9 @@
 
 A new advisory for a crate main already uses is main's to fix: ourostack/.github's hourly cargo advisories job opens
 that pull request. Failing every open pull request and queue build for it stopped all merges (#4937). Given more than
-one base, it fails for an advisory that is new compared with any of them. Without a base every advisory fails. engine/.cargo/audit.toml lists the ones to ignore, and the base is judged by its own copy: a
-change that stops ignoring an advisory has to fix it.
+one base, it fails for an advisory that is new compared with any of them. As in git, main...<commit> is the commit where
+the two parted. Without a base every advisory fails. engine/.cargo/audit.toml lists the ones to ignore, and the base is
+judged by its own copy: a change that stops ignoring an advisory has to fix it.
 """
 
 import argparse
@@ -137,10 +138,9 @@ def warn_of_yanked(engine, database):
         print(f"::warning::The check for yanked crates didn't finish, so some may go unnamed here.\n{why}")
 
 
-def file_at(commit, path):
-    """What GitHub answers for a file at a commit: its text, or None when the commit has no such file."""
-    address = f"repos/{REPOSITORY}/contents/{path}?ref={commit}"
-    command = ["gh", "api", address, "-H", "Accept: application/vnd.github.raw"]
+def ask_github(address, *options):
+    """What GitHub answers for an address in this repository, or None when it has no such thing."""
+    command = ["gh", "api", f"repos/{REPOSITORY}/{address}", *options]
     said = ""
     for _ in range(TRIES):
         try:
@@ -156,9 +156,23 @@ def file_at(commit, path):
     raise OSError(said.strip())
 
 
+def where_they_parted(commits):
+    """The commit where the two in `main...<commit>` parted."""
+    found = ask_github(f"compare/{commits}?per_page=1", "--jq", ".merge_base_commit.sha")
+    if not (found and found.strip()):
+        raise OSError(f"GitHub doesn't say where {commits} parted.")
+    return found.strip()
+
+
+def file_at(commit, path):
+    return ask_github(f"contents/{path}?ref={commit}", "-H", "Accept: application/vnd.github.raw")
+
+
 def engine_at(commit, scratch):
     """A folder with the lockfile and ignore list of a commit, or None when GitHub doesn't give them."""
     try:
+        if "..." in commit:
+            commit = where_they_parted(commit)
         lock, ignored = (file_at(commit, f"engine/{name}") for name in ("Cargo.lock", ".cargo/audit.toml"))
     except OSError as error:
         lock, said = None, str(error)
@@ -177,7 +191,7 @@ def engine_at(commit, scratch):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
-        "--base", action="append", default=[], help="a commit or branch to compare with; an empty one is skipped"
+        "--base", action="append", default=[], help="a commit, a branch or main...<commit>; an empty one is skipped"
     )
     commits = list(dict.fromkeys(filter(None, parser.parse_args(argv).base)))
     with tempfile.TemporaryDirectory() as scratch:
