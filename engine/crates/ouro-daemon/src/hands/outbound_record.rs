@@ -1627,6 +1627,52 @@ mod tests {
         );
     }
 
+    /// The hidden line left of a refused turn has the send's id, and no later turn sees it.
+    #[test]
+    fn a_send_only_a_refused_turns_hidden_line_holds_is_not_recorded_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = ArcStore::open_bundle(root).unwrap();
+        let session = "imessage:bridge";
+        let mut pending = record(session, "sent", "open", 1_000);
+        pending.tracks_note_id = true;
+        pending.guidance = Some(live_guidance("send_message", None, 1_000, "open"));
+        write_pending(root, &pending).unwrap();
+        let event = ouro_arc::InboundEvent {
+            transport: "imessage",
+            idempotency_key: "refused",
+            payload: &json!({"session": session}),
+        };
+        store.record_inbound(&event, 1_000).unwrap();
+        store.begin_turn("refused", 2, 1_000).unwrap();
+        store
+            .refuse_turn("refused", "safety", None, &[], &Default::default(), 2_000)
+            .unwrap();
+        let mut opening = Message::user_text("private").with_id("turn:refused");
+        opening.read_notes.push(pending.history_id());
+        let mut history = vec![
+            opening,
+            Message::user_text(pending.words()),
+            Message::user_text("Anything new?").with_id("turn:next"),
+        ];
+        for message in &mut history[..2] {
+            message.removed = Some(crate::resume::REFUSED.into());
+        }
+        let (dropped, kept) = history.split_at_mut(1);
+        keep_split_turn(dropped, kept);
+        assert_eq!(kept[0].read_notes, [pending.history_id()]);
+        write_session_history(&session_history_path(root, session), kept).unwrap();
+
+        drain_pending_with_store(root, &store, session).unwrap();
+        assert!(load_pending(root, session).unwrap().is_empty());
+        let mut saved = load_session_history_authoritative(&store, session, root)
+            .unwrap()
+            .messages;
+        crate::resume::hide_refused(&store, &mut saved).unwrap();
+        let seen = ouro_core::message::sendable_messages(&saved);
+        assert_eq!(seen, [pending.message(), kept[1].clone()]);
+    }
+
     #[test]
     fn an_undecided_send_does_not_hide_a_later_one_from_a_retry_or_another_turn() {
         let dir = tempfile::tempdir().unwrap();
