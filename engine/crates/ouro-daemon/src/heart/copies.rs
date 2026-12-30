@@ -1057,6 +1057,15 @@ impl Copies {
         );
         // A watch or a handed-off job is told of only by its own machine.
         tasks.retain(|t| !paused_here(t) && !crate::heart::hand_off::stays(store, &t.id));
+        // A copy can receive the file long after the turn leaves the note. Keep telling it
+        // that the question was settled for as long as the file still names that pause.
+        let mut pauses = HashSet::new();
+        if tasks
+            .iter()
+            .any(|t| !t.enabled && t.id.starts_with(habit_pause::PREFIX))
+        {
+            pauses.extend(habit_pause::current(store).map_err(err)?.map(|(id, _)| id));
+        }
         // Until the task is settled, how its run ended is not the last word on it.
         for t in tasks.iter().filter(|t| t.status == "running") {
             let mut runs = turns.iter_mut();
@@ -1082,6 +1091,7 @@ impl Copies {
             tasks.retain(|t| {
                 let mut theirs = state.peers.values().flat_map(|p| &p.note.tasks);
                 matches!(t.status.as_str(), "active" | "running")
+                    || pauses.contains(habit_pause::pause_id(&t.id))
                     || t.status != "interrupted"
                         && theirs.any(|o| o.id == t.id && how_far(o) < how_far(t))
             });
@@ -1596,7 +1606,8 @@ impl Copies {
                     // until this copy can verify the pause, but always learn a final decision.
                     if task.enabled
                         && task.id.starts_with(habit_pause::PREFIX)
-                        && habit_pause::current(&self.store, &task.id)?.is_none()
+                        && !habit_pause::current(&self.store)?
+                            .any(|(id, _)| id == habit_pause::pause_id(&task.id))
                     {
                         continue;
                     }

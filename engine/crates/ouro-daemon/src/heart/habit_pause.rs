@@ -211,7 +211,7 @@ pub(super) fn save(
                 .and_then(ouro_mind::bundle::split_frontmatter)
                 .ok_or_else(conflict)?;
             let body = serde_json::json!({"frontmatter":fm});
-            let id = task.strip_suffix("-why").unwrap_or(task);
+            let id = pause_id(task);
             let key = super::monitors::turn_key(arc, task);
             let token = REVIEWS
                 .lock()
@@ -239,12 +239,17 @@ pub(super) fn save(
     .map_err(|e| e.to_string())
 }
 
-pub(super) fn current(arc: &ArcStore, task: &str) -> ouro_arc::Result<Option<ouro_arc::Record>> {
-    let id = task.strip_suffix("-why").unwrap_or(task);
-    Ok(arc
-        .list(KIND_HABITS)?
-        .into_iter()
-        .find(|rec| Pause::read(&rec.body).is_some_and(|p| p.task_id(&rec.id) == id)))
+pub(super) fn current(
+    arc: &ArcStore,
+) -> ouro_arc::Result<impl Iterator<Item = (String, ouro_arc::Record)>> {
+    Ok(arc.list(KIND_HABITS)?.into_iter().filter_map(|rec| {
+        let id = Pause::read(&rec.body)?.task_id(&rec.id);
+        Some((id, rec))
+    }))
+}
+
+pub(super) fn pause_id(task: &str) -> &str {
+    task.strip_suffix("-why").unwrap_or(task)
 }
 
 pub(super) fn awaiting_file(task: &ScheduledTask) -> bool {
@@ -258,8 +263,8 @@ pub(super) fn retire_if_stale(
     has_copies: bool,
 ) -> ouro_arc::Result<bool> {
     let task = &claimed.task.id;
-    let id = task.strip_suffix("-why").unwrap_or(task);
-    let current = current(arc, task)?;
+    let id = pause_id(task);
+    let current = current(arc)?.find_map(|(key, rec)| (key == id).then_some(rec));
     // A cancellation or a new owner can get here between the claim and the worker starting.
     let Some(mut saved) = arc.get_scheduled_task(task)?.filter(|saved| {
         saved.body.status == "running"

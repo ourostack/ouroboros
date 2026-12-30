@@ -1537,21 +1537,40 @@ fn copied_pause_question(on_studio: bool) {
     if !on_studio {
         cut_off_in(&b.store, &session, &key, T0);
     }
+    let backup = || b.store.get_scheduled_task(&task.id).unwrap().unwrap().body;
     // The backup hears the original task, but its own copy of the file is missing.
-    for _ in 0..8 {
+    for _ in 0..16 {
         w.clock.advance(15 * SECOND);
         a.copies.beat();
         b.copies.beat();
         assert!(b.scheduler.tick().errors.is_empty());
+        if !backup().enabled {
+            break;
+        }
     }
     let question = "habit `errand` back on?";
     assert_eq!(total(&[&a, &b], question), 0);
-    let listed = tool_on(&b, "list_scheduled_tasks", json!({})).unwrap();
-    assert!(!listed["scheduled_tasks"].to_string().contains(&task.id));
+    let waiting = backup();
+    assert!(
+        !waiting.enabled && waiting.next_run_ms.is_some(),
+        "{waiting:?}"
+    );
+    #[cfg(unix)]
+    {
+        let listed = tool_on(&b, "list_scheduled_tasks", json!({})).unwrap();
+        assert!(!listed["scheduled_tasks"].to_string().contains(&task.id));
+    }
     if on_studio {
         std::fs::write(w.root("studio").join("habits/errand.md"), &pause).unwrap();
     } else {
         assert_eq!(b.store.cut_off_turns(&session).unwrap(), [(key, T0)]);
+        w.pass(3 * MINUTE, &[&a, &b]);
+        assert_eq!(a.asked(question), 1);
+        // The file arrives after the completed turn has aged out of the copies' notes.
+        w.clock.advance(26 * 60 * MINUTE);
+        w.pass(3 * MINUTE, &[&a, &b]);
+        assert_eq!(backup().status, "completed");
+        std::fs::write(w.root("studio").join("habits/errand.md"), &pause).unwrap();
     }
     w.pass(3 * MINUTE, &[&a, &b]);
     assert_eq!(total(&[&a, &b], question), 1);
