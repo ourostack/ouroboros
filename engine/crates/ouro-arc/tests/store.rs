@@ -505,12 +505,15 @@ fn day_from_ms_is_utc_calendar() {
 }
 
 #[test]
+#[ignore = "requires the isolated SQLite no-sync test build run by rust-v2"]
 fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
     use std::sync::{Arc, Barrier};
     use std::time::Instant;
 
     const THREADS: usize = 8;
     const ROUNDS: usize = 8;
+
+    verify_open_during_migration_handoff();
 
     for round in 0..ROUNDS {
         let b = bundle();
@@ -615,8 +618,10 @@ fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
             eprintln!("{failure}");
             eprintln!("preserved disposable database: {}", b.keep().display());
             eprintln!(
-                "rerun: cargo test -p ouro-arc --locked \
-                 concurrent_open_on_fresh_database_never_fails_with_database_is_locked -- --nocapture"
+                "rerun: cargo --config 'env.LIBSQLITE3_FLAGS=\"-DSQLITE_NO_SYNC\"' \
+                 test --locked -p ouro-arc --target-dir target/arc-opening-no-sync \
+                 --test ouro-arc store::concurrent_open_on_fresh_database_never_fails_with_database_is_locked \
+                 -- --ignored --exact"
             );
             panic!("fresh database round {round} failed");
         }
@@ -721,6 +726,62 @@ fn fresh_open_failure_order_is_not_worker_join_order() {
         "first_write_body_or_rollback"
     );
     assert_eq!(first_write_phase(true, true), "first_write_commit");
+}
+
+fn verify_open_during_migration_handoff() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let b = bundle();
+    let db = bundle_db_path(b.path());
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let holder = Connection::open(&db).unwrap();
+    holder
+        .execute_batch("PRAGMA journal_mode = WAL; BEGIN IMMEDIATE")
+        .unwrap();
+    let (waiting, observed) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    let path = db.clone();
+    let started = Instant::now();
+    let opener = std::thread::spawn(move || {
+        let mut signalled = false;
+        ArcStore::open_with_setup_report_before_migration_lock(&path, || {
+            if !signalled {
+                waiting.send(()).unwrap();
+                resumed.recv().unwrap();
+                signalled = true;
+            }
+        })
+    });
+    if observed.recv().is_err() {
+        let (opened, context) = opener.join().unwrap();
+        panic!("opener did not observe the old migration version: {opened:?} ({context})");
+    }
+    let unpublished: u32 = holder
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(unpublished, 0);
+    holder.execute_batch("COMMIT").unwrap();
+    drop(ArcStore::open(&db).unwrap());
+    holder
+        .execute_batch("BEGIN IMMEDIATE; INSERT INTO counters VALUES ('pending', 1)")
+        .unwrap();
+    let published: u32 = holder
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(published, ouro_arc::SCHEMA_VERSION);
+    // 5 s: #2756 acceptance, 2026-12-29; publication must precede the original open deadline.
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "fixture published the migration after the original opening budget"
+    );
+    resume.send(()).unwrap();
+    let (opened, context) = opener.join().unwrap();
+    assert!(!holder.is_autocommit());
+    let store = opened
+        .unwrap_or_else(|e| panic!("failed to open during migration handoff: {e} ({context})"));
+    assert_eq!(store.schema_version().unwrap(), ouro_arc::SCHEMA_VERSION);
+    holder.execute_batch("ROLLBACK").unwrap();
 }
 
 fn verify_open_round(db: &std::path::Path, threads: usize, reports: &[String]) {

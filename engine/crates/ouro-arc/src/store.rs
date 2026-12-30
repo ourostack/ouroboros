@@ -684,12 +684,21 @@ impl ArcStore {
     /// Like [`Self::open`], reporting setup context once only if a lock prevents opening.
     #[doc(hidden)]
     pub fn open_with_busy_report(path: &Path, report: impl FnMut(String)) -> Result<Self> {
-        Self::open_with_budget(path, SQLITE_BUSY_TIMEOUT, report, None)
+        Self::open_with_budget(path, SQLITE_BUSY_TIMEOUT, report, None, None)
     }
 
     /// The concurrent first-open test needs the successful writer's context too.
     #[doc(hidden)]
     pub fn open_with_setup_report(path: &Path) -> (Result<Self>, String) {
+        Self::open_with_setup_report_before_migration_lock(path, || {})
+    }
+
+    /// Lets the opening regression publish a migration after reading its old version.
+    #[doc(hidden)]
+    pub fn open_with_setup_report_before_migration_lock(
+        path: &Path,
+        mut before_lock: impl FnMut(),
+    ) -> (Result<Self>, String) {
         let mut timing = MigrationTiming::default();
         let mut busy = String::new();
         let result = Self::open_with_budget(
@@ -697,6 +706,7 @@ impl ArcStore {
             SQLITE_BUSY_TIMEOUT,
             |detail| busy = format!("{detail}, "),
             Some(&mut timing),
+            Some(&mut before_lock),
         );
         (result, format!("{busy}{}", timing.report()))
     }
@@ -706,6 +716,7 @@ impl ArcStore {
         budget: Duration,
         mut report: impl FnMut(String),
         mut timing: Option<&mut MigrationTiming>,
+        mut before_lock: Option<&mut dyn FnMut()>,
     ) -> Result<Self> {
         if let Some(parent) = path.parent() {
             private_files::create_dir(parent).map_err(|e| io_err(parent, e))?;
@@ -722,7 +733,11 @@ impl ArcStore {
             .inspect_err(|err| wait.report_busy(err, &mut report))?;
         retry_on_busy(&mut conn, &mut wait, &mut report, configure_connection)?;
         retry_on_busy(&mut conn, &mut wait, report, |conn, phase| {
-            schema::migrate_with_timing(conn, phase, timing.as_deref_mut())
+            schema::migrate_with_timing(conn, phase, timing.as_deref_mut(), || {
+                if let Some(before_lock) = before_lock.as_deref_mut() {
+                    before_lock();
+                }
+            })
         })?;
         conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         Ok(Self::connected(path, conn))
@@ -1346,7 +1361,7 @@ mod tests {
             &mut opener,
             &mut OpenWait::new(Duration::ZERO),
             |detail| report = detail,
-            |conn, phase| schema::migrate_with_timing(conn, phase, Some(&mut timing)),
+            |conn, phase| schema::migrate_with_timing(conn, phase, Some(&mut timing), || {}),
         )
         .unwrap_err();
         let target = format!("phase=Commit({})", schema::SCHEMA_VERSION);
@@ -1383,6 +1398,7 @@ mod tests {
                 Duration::ZERO,
                 |detail| reports.push(detail),
                 Some(&mut timing),
+                None,
             )
             .unwrap_err();
             assert_eq!(timing.holds, 0);
@@ -1418,5 +1434,19 @@ mod tests {
             timeout_ms,
             i64::try_from(SQLITE_BUSY_TIMEOUT.as_millis()).unwrap()
         );
+    }
+
+    #[test]
+    fn ordinary_open_configures_full_durability_for_fresh_and_existing_databases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ouro.db");
+        for _ in 0..2 {
+            let store = ArcStore::open(&path).unwrap();
+            let synchronous: i64 = store
+                .lock_conn()
+                .pragma_query_value(None, "synchronous", |r| r.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 2);
+        }
     }
 }

@@ -328,18 +328,20 @@ pub(crate) fn supported_version(conn: &Connection) -> Result<u32> {
 }
 
 pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()> {
-    migrate_with_timing(conn, phase, None)
+    migrate_with_timing(conn, phase, None, || {})
 }
 
 pub(crate) fn migrate_with_timing(
     conn: &mut Connection,
     phase: &mut OpenPhase,
     timing: Option<&mut MigrationTiming>,
+    mut before_lock: impl FnMut(),
 ) -> Result<()> {
     *phase = OpenPhase::VersionRead;
     if supported_version(conn)? == SCHEMA_VERSION && has_unversioned(conn)? {
         return Ok(());
     }
+    before_lock();
     let all = migrations();
     *phase = OpenPhase::BeginImmediate;
     let begin = timing.as_ref().map(|_| Instant::now());
