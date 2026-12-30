@@ -590,8 +590,13 @@ fn paused_voice_subject() {
     );
     report("reply");
     assert_eq!(input(), "closed");
-    assert!(wait_until(WAIT, || sense.handler().active_calls() == 0));
-    assert!(telemetry.events().iter().any(|e| e.name == "call_ended"));
+    assert!(wait_until(WAIT, || {
+        sense.handler().active_calls() == 0
+            && telemetry
+                .events()
+                .iter()
+                .any(|e| e.name == "call_ended" && e.attrs["reason"] == "stream_closed")
+    }));
     report("closed");
     assert_eq!(input(), "quit");
     sense.stop();
