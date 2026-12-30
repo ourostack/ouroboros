@@ -1245,7 +1245,9 @@ pub(crate) fn kept_here(arc: &ArcStore, tasks: &[ScheduledTask]) -> Vec<String> 
 
 /// Expiry stops waiting for a match, not work on a wake already fired or on what will fire one.
 pub(crate) fn deadline(m: &JobMonitor, seen: Observation) -> Option<u64> {
-    let will_wake = untold_end(m) || seen.wakes_after_expiry(m);
+    // Only the scan can rule out pre-expiry events still at the relay or unread in the log.
+    let event_pending = m.wake_on == WakeOn::Event && m.ended.is_none();
+    let will_wake = event_pending || untold_end(m) || seen.wakes_after_expiry(m);
     (!will_wake).then_some(m.expires_at_ms)
 }
 

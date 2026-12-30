@@ -496,7 +496,8 @@ impl ScheduleTools {
                 monitors::after_turn(&mut task, m, self.clock.now_ms());
             }
             let mut observation = None;
-            let (mut unconfirmed, mut waking) = (None, false);
+            let (mut unconfirmed, mut waking, mut held) =
+                (None, false, paused && task.status != "running");
             let theirs = kept_by.map(|by| {
                 self.copies
                     .get()
@@ -504,6 +505,7 @@ impl ScheduleTools {
                         let watch = copies.watch(&by, &task.id, task.created_at_ms);
                         unconfirmed = watch.cancelled.then(|| watch.unconfirmed());
                         waking = watch.waking;
+                        held = watch.held;
                         observation = Some(watch.observation);
                         (watch.on, watch.runs, watch.paused)
                     })
@@ -533,12 +535,14 @@ impl ScheduleTools {
                 // One cancelled here may still run there: an older build didn't pass it on.
                 Some((_, Some(true), true)) => TASK_PAUSED,
                 Some((_, Some(true), false)) if expired => "ended",
+                Some((_, Some(true), false)) if held => "held",
                 Some((_, Some(true), false)) => TASK_WATCHING,
                 Some(_) if over => task.status.as_str(),
                 Some(_) if expired => "ended",
                 Some((_, None, _)) => "unknown",
                 Some((_, Some(false), _)) => "ended",
                 None if expired && task.status == TASK_WATCHING => "ended",
+                None if !over && held && monitor.is_some() && task.status != TASK_PAUSED => "held",
                 None if !over
                     && monitor.is_some()
                     && !task.enabled
@@ -567,6 +571,7 @@ impl ScheduleTools {
                     | TASK_WATCHING
                     | TASK_PAUSED
                     | "unknown"
+                    | "held"
                     | "missing"
                     | "frozen"
             );
@@ -662,6 +667,8 @@ impl ScheduleTools {
                 TASK_PAUSED
             } else if !watch.waking && watch.expires_at_ms.is_some_and(|at| now_ms >= at) {
                 "ended"
+            } else if watch.runs == Some(true) && watch.held {
+                "held"
             } else if watch.runs == Some(true) {
                 watch.observation.status()
             } else {

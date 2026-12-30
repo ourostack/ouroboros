@@ -187,6 +187,8 @@ pub struct Watch {
     /// Whether it is still kept there, including a paused watch.
     pub runs: Option<bool>,
     pub paused: bool,
+    /// Its machine still keeps it, but its note says it is doing no work now.
+    pub held: bool,
     /// It was cancelled while its machine couldn't be heard, and nothing says it has stopped.
     pub cancelled: bool,
     pub expires_at_ms: Option<u64>,
@@ -224,6 +226,7 @@ impl Watch {
             on: peer.note.name.clone(),
             runs,
             paused: up && watched.is_some_and(|w| w.paused),
+            held: up && watched.is_some_and(|w| w.held),
             cancelled: cancelled.contains(id) && !goes_on && runs != Some(false),
             expires_at_ms: watched.and_then(|w| w.ends_at_ms.or(w.expires_at_ms)),
             waking: up && watched.is_none_or(|w| w.expires_at_ms.is_none()),
@@ -842,6 +845,7 @@ impl Copies {
                 on: machine.into(),
                 runs: None,
                 paused: false,
+                held: false,
                 cancelled: cancelled.contains(id),
                 expires_at_ms: None,
                 waking: false,

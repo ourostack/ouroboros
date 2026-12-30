@@ -968,7 +968,7 @@ fn a_monitor_that_expired_while_the_machine_slept_still_hears_its_event() {
             .to_string()
     };
     let (heard, unheard) = (watch("ping", 1), watch("push", 2));
-    let check = |expected: [bool; 2]| {
+    let check = |expected: [(&str, bool); 2]| {
         let before = [w.record(&heard), w.record(&unheard)];
         let (brief, failed) = w.call("list_scheduled_tasks", json!({"include_completed":true}));
         assert!(!failed, "{brief}");
@@ -986,37 +986,43 @@ fn a_monitor_that_expired_while_the_machine_slept_still_hears_its_event() {
                 .iter()
                 .find(|row| row["id"] == *id)
                 .unwrap();
-            let live = |row: &Value| {
-                matches!(
-                    row["status"].as_str(),
-                    Some("watching" | "active" | "running")
-                )
-            };
             let covered = board.contains(&format!("watch {id}: #{}", i + 1));
             assert_eq!(
-                (live(row), live(&detail["scheduled_tasks"][0]), covered),
-                (expected[i], expected[i], expected[i]),
+                (
+                    row["status"].as_str().unwrap(),
+                    detail["scheduled_tasks"][0]["status"].as_str().unwrap(),
+                    covered,
+                ),
+                (expected[i].0, expected[i].0, expected[i].1),
                 "brief: {brief}\ndetail: {detail}\nboard: {board}",
             );
             assert_eq!(w.record(id), before[i]);
         }
     };
     let scan = || scan(&w.daemon, w.daemon.clock().now_ms()).fired;
-    check([true, true]);
+    check([("watching", true), ("watching", true)]);
     // It wakes two hours later, and scans before its first pull is back.
     w.clock.advance(2 * 60 * 60_000);
     assert!(scan().is_empty());
-    check([true, true]);
+    check([("watching", true), ("watching", true)]);
     let relay = Relay::of(&w.daemon).unwrap();
     pull(&w.daemon, &relay, 0).unwrap();
     assert_eq!(scan(), std::slice::from_ref(&heard));
     assert_eq!(w.record(&heard).wake.unwrap().reason, "matched");
-    check([true, true]);
+    check([("active", true), ("watching", true)]);
     // Once nothing more is waiting, the other one expires.
     pull(&w.daemon, &relay, 0).unwrap();
     assert_eq!(scan(), std::slice::from_ref(&unheard));
     assert_eq!(w.record(&unheard).wake.unwrap().reason, "expired");
-    check([true, false]);
+    check([("active", true), ("active", false)]);
+    let ran = BackgroundScheduler::new(
+        Arc::clone(&w.daemon),
+        Arc::new(SyntheticModel),
+        SchedulerConfig::default(),
+    )
+    .tick();
+    assert_eq!(ran.tasks_ran.len(), 2);
+    check([("completed", false), ("completed", false)]);
 }
 
 #[test]

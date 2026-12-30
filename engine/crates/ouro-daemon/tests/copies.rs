@@ -4790,11 +4790,9 @@ fn a_second_task_begun_here_does_not_hide_the_first_from_the_other_copy() {
 }
 
 /// The result of `tool` called on `daemon` from a Family turn.
-#[cfg(unix)]
 fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, String> {
     let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
     req.trust = Trust::Family;
-    // Named here, for Windows builds none of this.
     use std::sync::atomic::AtomicUsize;
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, SeqCst)));
@@ -4815,7 +4813,6 @@ fn tool_by(daemon: &Arc<Daemon>, tool: &str, input: &Value) -> Result<Value, Str
     Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
 }
 
-#[cfg(unix)]
 fn tool_on(copy: &Copy, tool: &str, input: Value) -> Result<Value, String> {
     tool_by(&copy.daemon, tool, &input)
 }
@@ -5234,11 +5231,88 @@ fn watch_on(copy: &Copy, command: &str) -> (String, String) {
 }
 
 /// Task `id`, whole, as `copy` shows it while `up` go on.
-#[cfg(unix)]
 fn whole_on(w: &World, up: &[&Copy], copy: &Copy, id: &str) -> Result<Value, String> {
     let (daemon, input) = (Arc::clone(&copy.daemon), json!({"id": id}));
     let ask = std::thread::spawn(move || tool_by(&daemon, "list_scheduled_tasks", &input));
     until_sent(w, up, ask)
+}
+
+#[test]
+fn a_note_only_watch_detail_keeps_the_owners_daemon_pause() {
+    let w = World::new();
+    let (owner, observer) = (w.start("mini"), w.start("studio"));
+    let up = [&owner, &observer];
+    w.pass(2 * MINUTE, &up);
+    observer
+        .store
+        .put_record(
+            ouro_arc::KIND_OBLIGATIONS,
+            "build-proof",
+            &json!({"status":"asked", "words":"Check the build", "origin":{"friendId":"pat"},
+            "steps":[{"step":"await the build"}]}),
+        )
+        .unwrap();
+    let made = tool_on(
+        &owner,
+        "schedule_task",
+        json!({
+            "title":"Wait for the build", "prompt":"Promise-Step: build-proof#1", "on_event":"ping"
+        }),
+    )
+    .unwrap();
+    let id = made["watch_id"].as_str().unwrap();
+    for (daemon_paused, watch_paused, status) in [
+        (false, false, "watching"),
+        (true, false, "held"),
+        (true, true, "paused"),
+        (false, true, "paused"),
+        (false, false, "watching"),
+    ] {
+        owner.daemon.set_paused(false).unwrap();
+        tool_on(
+            &owner,
+            "tune_watch",
+            json!({
+                "id":id, "status":if watch_paused { "paused" } else { "watching" }
+            }),
+        )
+        .unwrap();
+        owner.daemon.set_paused(daemon_paused).unwrap();
+        w.pass(MINUTE, &up);
+        assert!(observer.store.get_scheduled_task(id).unwrap().is_none());
+        let list = tool_on(&observer, "list_scheduled_tasks", json!({})).unwrap();
+        let row = list["scheduled_tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(row["status"], status, "{list}");
+        let whole = whole_on(&w, &up, &observer, id).unwrap();
+        assert_eq!(whole["on"], "mini", "{whole}");
+        assert_eq!(whole["scheduled_tasks"][0]["status"], status, "{whole}");
+        let mut req = TurnRequest::new("cli:board", "What is watching?");
+        req.trust = Trust::Family;
+        observer
+            .daemon
+            .run_turn_arc(&req, observer.model.clone())
+            .unwrap();
+        let last = observer
+            .model
+            .asked
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .last
+            .unwrap();
+        let board = ouro_mind::prompt::turn_context_of(&last).unwrap();
+        assert_eq!(
+            board.contains(&format!("watch {id} on mini: #1 await the build")),
+            status == "watching",
+            "{board}",
+        );
+    }
 }
 
 /// Cancels task `id` on `copy` while `up` go on.

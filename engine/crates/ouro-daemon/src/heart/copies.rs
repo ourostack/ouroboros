@@ -2242,6 +2242,200 @@ pub fn health(copies: &Value) -> Health {
 }
 
 #[test]
+fn a_daemon_paused_watch_is_held_in_both_remote_lists_until_it_resumes() {
+    use crate::heart::schedule_tools::ScheduleTools;
+    use crate::proprioception::{now_board::View, steering::Steering};
+    use ouro_core::{ManualClock, ToolCall, ToolContext, ToolExecutor, Trust};
+    use std::sync::OnceLock;
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_800_000_000_000;
+    let clock = Arc::new(ManualClock::new(now));
+    let copy = |name: &str| {
+        let bundle = dir.path().join(name);
+        let store = ArcStore::open_bundle(&bundle).unwrap();
+        store.set_machine(name).unwrap();
+        std::fs::write(
+            bundle.join("agent.json"),
+            json!({
+                "name":"watcher",
+                "outward":{"provider":"synthetic", "model":"synthetic-outward"},
+                "inner":{"provider":"synthetic", "model":"synthetic-inner"},
+                "senses":{"cli":{"enabled":true}},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Arc::new(Copies::new(
+            Place {
+                bundle,
+                machine: name.into(),
+                name: name.into(),
+                host: name.into(),
+                remote: String::new(),
+                vault: None,
+            },
+            store,
+            clock.clone(),
+            Box::new(Here::default),
+            Arc::new(ouro_core::telemetry::NullSink),
+        ))
+    };
+    let (peer, here, restored) = (copy("studio"), copy("here"), copy("restored"));
+    let daemon = Arc::new(
+        Daemon::open(&peer.place.bundle)
+            .unwrap()
+            .with_clock(clock.clone())
+            .with_machine("studio"),
+    );
+    peer.make_calls_with(&daemon);
+    let tools = |copy: &Arc<Copies>| {
+        let slot = Arc::new(OnceLock::new());
+        assert!(slot.set(copy.clone()).is_ok());
+        ScheduleTools::new(Arc::new(copy.store.clone()), clock.clone())
+            .with_bundle_root(copy.place.bundle.clone())
+            .with_copies(slot)
+            .with_jobs(Arc::new(ouro_hands::JobManager::new(
+                Arc::new(copy.store.clone()),
+                Arc::new(ouro_sandbox::Sandbox::detect()),
+                copy.place.bundle.join("state/jobs"),
+            )))
+    };
+    let call = |tools: &ScheduleTools, name: &str, input: Value| {
+        let result = tools.execute(
+            &ToolCall {
+                id: "test".into(),
+                name: name.into(),
+                input,
+            },
+            &ToolContext {
+                bundle_id: "watcher".into(),
+                session_id: "cli".into(),
+                trust: Trust::Family,
+                approved: false,
+                subagent_depth: 0,
+                action_key: None,
+            },
+        );
+        assert!(!result.is_error, "{}", result.content);
+        serde_json::from_str::<Value>(&result.content).unwrap()
+    };
+    let owner = tools(&peer);
+    let made = call(
+        &owner,
+        "schedule_task",
+        json!({
+            "title":"Wait for the build", "prompt":"Promise-Step: build-proof#1", "on_event":"ping"
+        }),
+    );
+    let id = made["watch_id"].as_str().unwrap();
+    for observer in [&here, &restored] {
+        observer
+            .store
+            .put_record(
+                ouro_arc::KIND_OBLIGATIONS,
+                "build-proof",
+                &json!({"status":"asked", "words":"Check the build", "origin":{"friendId":"pat"},
+                "steps":[{"step":"await the build"}]}),
+            )
+            .unwrap();
+    }
+    let task = peer.store.get_scheduled_task(id).unwrap().unwrap().body;
+    restored
+        .store
+        .put_record(KIND_SCHEDULED_TASKS, id, &json!(task))
+        .unwrap();
+    let monitor = peer
+        .store
+        .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+        .unwrap()
+        .unwrap();
+    restored
+        .store
+        .put_record(ouro_arc::KIND_JOB_MONITORS, id, &monitor.body)
+        .unwrap();
+    let steering = Steering::new(Default::default(), Default::default());
+    for (daemon_paused, watch_paused, status) in [
+        (false, false, "watching"),
+        (true, false, "held"),
+        (true, true, "paused"),
+        (false, true, "paused"),
+        (false, false, "watching"),
+    ] {
+        peer.store
+            .set_flag(crate::PAUSE_CONTROL_FLAG, daemon_paused, now)
+            .unwrap();
+        call(
+            &owner,
+            "tune_watch",
+            json!({
+                "id":id, "status":if watch_paused { "paused" } else { "watching" }
+            }),
+        );
+        let before = peer
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+            .unwrap()
+            .unwrap();
+        for input in [json!({}), json!({"id":id})] {
+            let list = call(&owner, "list_scheduled_tasks", input);
+            assert_eq!(list["scheduled_tasks"][0]["status"], status, "{list}");
+        }
+        for observer in [&here, &restored] {
+            let note = serde_json::from_value(json!(peer.note(now, false).unwrap())).unwrap();
+            let mut state = lock(&observer.state);
+            state.settle_until = now;
+            state.read_ms = now;
+            state
+                .peers
+                .insert("studio".into(), Peer::new(note, now, None));
+            drop(state);
+            let tools = tools(observer);
+            let list = call(&tools, "list_scheduled_tasks", json!({}));
+            let row = list["scheduled_tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap();
+            assert_eq!(row["status"], status, "{list}");
+            if Arc::ptr_eq(observer, &restored) {
+                let detail = call(&tools, "list_scheduled_tasks", json!({"id":id}));
+                assert_eq!(detail["scheduled_tasks"][0]["status"], status, "{detail}");
+            }
+            let board = View {
+                arc: &observer.store,
+                bundle_root: &observer.place.bundle,
+                steering: &steering,
+                session: "cli:reader",
+                friend_id: None,
+                whole: true,
+                copies: Some(observer),
+                hours: 3,
+            }
+            .board(now, None)
+            .render()
+            .unwrap();
+            assert_eq!(
+                board.contains(&format!("watch {id} on studio: #1 await the build")),
+                status == "watching",
+                "{board}",
+            );
+            assert!(!observer.store.flag(crate::PAUSE_CONTROL_FLAG).unwrap());
+        }
+        let after = peer
+            .store
+            .get_record(ouro_arc::KIND_JOB_MONITORS, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (after.generation, after.body),
+            (before.generation, before.body)
+        );
+    }
+}
+
+#[test]
 fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_steps() {
     use crate::proprioception::{now_board::View, steering::Steering};
 
