@@ -73,14 +73,18 @@ fn may_pass(why: &str) -> bool {
                 HELD,
                 "cannot lock ref",
                 "non-fast-forward",
+                "(fetch first)",
                 "Not possible to fast-forward",
                 "no answer in ",
                 "Could not resolve host",
                 "Failed to connect",
                 "Connection timed out",
+                "Operation timed out",
                 "Connection reset",
                 "Connection refused",
+                "Empty reply from server",
                 "(pre-receive hook declined)",
+                "The requested URL returned error: 429",
                 "The requested URL returned error: 500",
                 "The requested URL returned error: 502",
                 "The requested URL returned error: 503",
@@ -4026,6 +4030,24 @@ esac"#
         ] {
             assert!(!may_pass(why), "{why}");
         }
+    }
+
+    #[test]
+    fn git_transport_and_push_races_get_a_grace_try() {
+        for why in [
+            "git: ! [rejected] main -> main (fetch first)",
+            "git: ssh: connect to host example.test port 22: Operation timed out\nfatal: Could not read from remote repository.",
+            "git: fatal: unable to access remote: The requested URL returned error: 429",
+            "git: fatal: unable to access remote: Empty reply from server",
+            "git: error: cannot lock ref 'HEAD'",
+            "git: fatal: Unable to create 'index.lock': File exists",
+            "git: ! [rejected] main -> main (non-fast-forward)",
+        ] {
+            assert!(may_pass(why), "{why}");
+        }
+        assert!(!may_pass(
+            "git: Permission denied (publickey)\nfatal: Could not read from remote repository."
+        ));
     }
 
     #[test]
