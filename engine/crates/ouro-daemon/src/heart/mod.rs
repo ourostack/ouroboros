@@ -19,6 +19,7 @@ pub mod sign_ins;
 pub mod upkeep;
 
 pub(crate) mod hand_off;
+pub(crate) mod looks;
 
 use ouro_arc::ArcError;
 use ouro_core::exec::Trust;

@@ -1327,6 +1327,59 @@ fn an_in_flight_imessage_cannot_be_repeated_directly_or_handed_to_a_turn() {
     rig.host.shutdown();
 }
 
+/// `peek_session` and the start of a turn in an iMessage or A2A chat ask this way.
+#[test]
+fn a_look_at_an_imessage_chat_does_not_wait_on_a_phone_that_hangs() {
+    use ouro_arc::MomentKind;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    static FIRST_ON: Mutex<Option<String>> = Mutex::new(None);
+    struct Hangs(Mutex<mpsc::Receiver<()>>);
+    impl SenseHandler for Hangs {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            panic!("receipt checks never send")
+        }
+
+        fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.0.lock().unwrap().recv_timeout(T).unwrap();
+            let mut error = RpcError::new(code::RETRYABLE, "nothing went");
+            error.data = Some(serde_json::json!({"nothing_sent": true}));
+            Err(error)
+        }
+    }
+    let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+    let rig = rig_on(clock, FnRunner::new(|_, _| TurnReply::Silent), imessage);
+    stuck_on(&rig, "imessage", "stuck", 1_700_000_000_000);
+    rig.store
+        .unconfirmed_send("stuck", "no answer", false, 1_700_000_000_000)
+        .unwrap();
+    let (answer, waits) = mpsc::channel();
+    let _client = connect_as(&rig, "imessage", Arc::new(Hangs(Mutex::new(waits))));
+    let ran_first = std::cell::Cell::new(false);
+    let look = || {
+        let began = Instant::now();
+        let sends = rig
+            .host
+            .check_sends_soon("imessage:c1", || {
+                *FIRST_ON.lock().unwrap() = std::thread::current().name().map(String::from);
+            })
+            .unwrap();
+        let first_on = FIRST_ON.lock().unwrap().take();
+        ran_first.set(first_on.as_deref() == Some("ouro-sends-check"));
+        assert!(began.elapsed() < Duration::from_secs(5));
+        sends[0].kind
+    };
+    assert_eq!(look(), MomentKind::Unconfirmed);
+    assert!(ran_first.get());
+    // The check went on, and what it learnt is there for the next look.
+    answer.send(()).unwrap();
+    let began = Instant::now();
+    while look() != MomentKind::NotSent {
+        assert!(began.elapsed() < T);
+    }
+}
+
 #[test]
 fn concurrent_imessage_checks_do_not_queue_a_one_shot_refusal_behind_a_slow_check() {
     use ouro_core::{Clock, ManualClock};

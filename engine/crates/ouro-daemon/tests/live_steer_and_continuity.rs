@@ -39,7 +39,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a parked turn waits to be let go: longer than the test's own waits, each up to
-/// `WAIT`, add up to. It only ends a test that failed before letting its turn go.
+/// `WAIT`, add up to. It only ends a test that failed before letting its turn go. The daemon waits
+/// as long for a parked lookup, or a slow machine would see the chat go on without it.
 const PARKED: Duration = Duration::from_secs(900);
 /// 2026-12-10T09:00:00Z.
 const NOW: u64 = 1_796_893_200_000;
@@ -317,7 +318,11 @@ impl SenseWorld {
         let tools = TripTools::new(&gate);
         let daemon = Daemon::open(&root).unwrap().with_clock(clock);
         daemon.capture_test_telemetry();
-        let daemon = Arc::new(daemon.with_extra_tools(tools.clone()));
+        let daemon = Arc::new(
+            daemon
+                .with_extra_tools(tools.clone())
+                .with_looks_waited_for(PARKED),
+        );
         let host = build_sense_host(
             Arc::clone(&daemon),
             model.clone(),
@@ -781,7 +786,12 @@ fn a_control_api_turn_is_listed_in_status_and_steered_through_the_api() {
     let root = bundle(dir.path());
     let gate = Arc::new(Gate::default());
     let tools = TripTools::new(&gate);
-    let daemon = Arc::new(Daemon::open(&root).unwrap().with_extra_tools(tools.clone()));
+    let daemon = Arc::new(
+        Daemon::open(&root)
+            .unwrap()
+            .with_extra_tools(tools.clone())
+            .with_looks_waited_for(PARKED),
+    );
     daemon.capture_test_telemetry();
     let model = trip_model();
     let mut server =
@@ -1198,6 +1208,7 @@ fn what_an_older_versions_side_turn_did_can_still_be_read() {
     let gate = Arc::new(Gate::default());
     let daemon = Daemon::open(bundle(dir.path()))
         .unwrap()
+        .with_looks_waited_for(PARKED)
         .with_extra_tools(TripTools::new(&gate));
     let runner = DaemonTurnRunner::new(Arc::new(daemon), trip_model(), LaneName::Outward);
     gate.release();

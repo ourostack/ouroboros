@@ -1248,7 +1248,8 @@ impl DaemonTools {
         if let Some(session) = session.as_deref()
             && let Some(host) = self.host()
         {
-            host.check_sends(session).map_err(|e| e.to_string())?;
+            host.check_sends_soon(session, ouro_sandbox::alike())
+                .map_err(|e| e.to_string())?;
         }
         let one = match &input["message"] {
             Value::Null => None,

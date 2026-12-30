@@ -144,6 +144,10 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
         let quiet_ms = quiet.saturating_mul(60_000);
         let (host, redactor) = (daemon.sense_host(), daemon.redactor());
         super::hand_off::scan(arc, host.as_ref(), &redactor, now_ms, quiet_ms, &mut scan)?;
+        let taken = |session: &str| daemon.is_session_taken(session);
+        if let Err(e) = super::looks::scan(arc, taken, now_ms, &mut scan) {
+            scan.errors.push(format!("slow looks: {e}"));
+        }
     }
     Ok(scan)
 }

@@ -63,7 +63,7 @@ pub use paths::{
 };
 #[cfg(unix)]
 pub use peer::peer_uid;
-pub use priority::run_ahead;
+pub use priority::{alike, run_ahead, runs_ahead};
 pub use probe::{
     CanaryResult, Capabilities, ContainerObservation, ContainerProbe, HostOs, LandlockProbe,
     SeatbeltProbe, Selection, WindowsProbe, container_report, landlock_report, seatbelt_report,
