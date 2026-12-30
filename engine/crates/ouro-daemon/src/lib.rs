@@ -8135,6 +8135,15 @@ impl Daemon {
             w.thread = None;
         }
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
+        let log = self.log_sink();
+        let model = SessionMediaExecutor::new(
+            model,
+            self.bundle().root(),
+            log.as_ref(),
+            self.clock.as_ref(),
+        );
+        // Everything from here on is new: the turn's evidence is already in the saved history.
+        let turn_start = history.len();
         // An earlier attempt can have copied the call to after a turn that ran while it waited, so
         // the first message with its id shows who asked.
         let call = checkpoint
@@ -8147,17 +8156,8 @@ impl Daemon {
             .and_then(|at| history[..=at].iter().rev().find_map(resume::turn_key))
             .or(original_key.as_deref());
         if let Some(asked) = asked {
-            cfg.goes_on = self.goes_on(&history, asked, Some(asked), history.len());
+            cfg.goes_on = self.goes_on(&history, asked, Some(asked), turn_start);
         }
-        let log = self.log_sink();
-        let model = SessionMediaExecutor::new(
-            model,
-            self.bundle().root(),
-            log.as_ref(),
-            self.clock.as_ref(),
-        );
-        // Everything from here on is new: the turn's evidence is already in the saved history.
-        let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
         let (_, _, budget) = self.measure(
             &cfg,
