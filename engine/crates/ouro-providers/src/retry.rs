@@ -253,6 +253,7 @@ impl ModelExecutor for RetryingExecutor {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        cancel.skip_model_call();
         let mut stream = RetryingStream {
             executor: self.clone(),
             request: request.clone(),

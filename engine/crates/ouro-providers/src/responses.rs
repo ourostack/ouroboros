@@ -109,6 +109,7 @@ pub(crate) fn run(
     max_output_tokens_limit: Option<u32>,
     cancel: &CancelToken,
 ) -> Result<ModelStream, ModelError> {
+    cancel.skip_model_call();
     if cancel.is_cancelled() {
         return Err(ModelError::Cancelled);
     }

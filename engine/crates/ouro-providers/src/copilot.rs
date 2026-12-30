@@ -729,6 +729,9 @@ impl CopilotProvider {
             "store": false,
         });
         let send = |bearer: &str, base: &str| {
+            if cancel.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
             let req = HttpRequest::post_json(
                 &join_url(base, "/responses", &[]),
                 base_headers(&self.config, bearer),
@@ -737,21 +740,26 @@ impl CopilotProvider {
             let call = cancel.dispatch_model(model, Some(COPILOT_SEARCH_MODELS[0]), Some(account));
             send_checked(self.transport.as_ref(), req).map(|response| (response, call))
         };
-        let ask = |session: ResolvedSession| match session {
-            ResolvedSession::Direct { bearer, base_url }
-            | ResolvedSession::Exchanged { bearer, base_url } => send(&bearer, &base_url),
-            ResolvedSession::DirectFallback { bearer, base_url } => {
-                let resp = send(&bearer, &base_url)?;
-                self.cache_direct(&bearer, &base_url);
-                Ok(resp)
+        let ask = |refresh| {
+            if cancel.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+            match self.resolve_session_internal(refresh)? {
+                ResolvedSession::Direct { bearer, base_url }
+                | ResolvedSession::Exchanged { bearer, base_url } => send(&bearer, &base_url),
+                ResolvedSession::DirectFallback { bearer, base_url } => {
+                    let resp = send(&bearer, &base_url)?;
+                    self.cache_direct(&bearer, &base_url);
+                    Ok(resp)
+                }
             }
         };
-        let (resp, call) = match ask(self.resolve_session_internal(false)?) {
+        let (resp, call) = match ask(false) {
             Err(err)
                 if is_auth_rejected(&err)
                     && matches!(self.config.auth, CopilotAuth::GitHubToken { .. }) =>
             {
-                ask(self.resolve_session_internal(true)?)?
+                ask(true)?
             }
             other => other?,
         };
@@ -925,6 +933,8 @@ impl ModelExecutor for CopilotProvider {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        // Only the selected wire adapter can say that setup reached a model.
+        cancel.skip_model_call();
         if cancel.is_cancelled() {
             return Err(ModelError::Cancelled);
         }

@@ -589,16 +589,28 @@ fn a_rejected_listing_does_not_trigger_a_completion_token_refresh() {
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::json(200, &json!({"token":"test-bearer"})));
     t.route("/models", FakeResponse::new(401, "unauthorized"));
+    let clock = Arc::new(ManualClock::new(0));
     let p = CopilotProvider::new(
         CopilotConfig::from_github_token("test-key"),
         t.clone(),
-        Arc::new(ManualClock::new(0)),
+        clock.clone(),
     );
+    let retry = RetryingExecutor::new(
+        Arc::new(p),
+        RetryPolicy::default(),
+        clock.clone(),
+        Arc::new(SeqRng::default()),
+        Arc::new(RecordingSleeper::advancing(clock)),
+        Arc::new(NullSink),
+    );
+    let attempts = Arc::new(Attempts::default());
+    let cancel = ouro_core::CancelToken::new().with_model_calls(attempts.clone());
     assert!(matches!(
-        fail(&p, &req("gpt-6.1-sol")),
-        ModelError::SignInRefused { why, .. } if why.contains("HTTP 401")
+        cancel.call_model(&retry, &req("gpt-6.1-sol"), None),
+        Err(ModelError::SignInRefused { why, .. }) if why.contains("HTTP 401")
     ));
     assert_eq!(t.request_count(), 2, "one exchange and one listing");
+    assert!(attempts.0.lock().unwrap().is_empty());
 }
 
 #[derive(Default)]
@@ -663,6 +675,30 @@ fn interrupted_messages_keep_each_attempts_usage_when_the_reply_continues() {
         })
         .collect();
     assert_eq!(counts, [(Some("first"), 7, 1), (Some("second"), 11, 2)]);
+}
+
+#[test]
+fn a_chat_error_preserves_the_reporting_model_and_usage() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::sse(
+        "data: {\"id\":\"partial\",\"model\":\"served\",\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":3},\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}\n\n",
+    ));
+    let provider = ouro_providers::OpenAiCompatibleProvider::new(
+        ouro_providers::OpenAiCompatConfig::openai("synthetic"),
+        t,
+    );
+    let attempts = Arc::new(Attempts::default());
+    let cancel = ouro_core::CancelToken::new().with_model_calls(attempts.clone());
+    let result = cancel
+        .call_model(&provider, &req("asked"), None)
+        .and_then(ouro_core::collect_response);
+    assert!(matches!(result, Err(error) if error.is_outage()));
+    let calls = attempts.0.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].response_id.as_deref(), Some("partial"));
+    assert_eq!(calls[0].actual_model.as_deref(), Some("served"));
+    let usage = calls[0].usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (17, 3));
 }
 
 #[test]
@@ -1425,6 +1461,57 @@ fn web_search_moves_to_the_next_model_when_one_is_retired() {
     t.push(FakeResponse::new(200, "not json"));
     let err = p.web_search("q", 5).unwrap_err();
     assert!(err.to_string().contains("invalid JSON"), "{err}");
+}
+
+#[test]
+fn cancelled_search_stops_before_setup_dispatch_refresh_or_fallback() {
+    use ouro_providers::{HttpRequest, HttpResponse, HttpTransport, TransportError};
+
+    struct CancelAt {
+        wire: FakeTransport,
+        cancel: ouro_core::CancelToken,
+        after: usize,
+    }
+
+    impl HttpTransport for CancelAt {
+        fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+            let response = self.wire.send(req);
+            if self.wire.request_count() == self.after {
+                self.cancel.cancel();
+            }
+            response
+        }
+    }
+
+    for (after, retired) in [(0, false), (1, false), (2, false), (2, true), (3, false)] {
+        let attempts = Arc::new(Attempts::default());
+        let cancel = ouro_core::CancelToken::new().with_model_calls(attempts.clone());
+        let transport = Arc::new(CancelAt {
+            wire: FakeTransport::new(),
+            cancel: cancel.clone(),
+            after,
+        });
+        let exchange = || FakeResponse::json(200, &json!({"token":"test", "expires_at":9000}));
+        transport.wire.push(exchange());
+        transport.wire.push(if retired {
+            FakeResponse::json(400, &json!({"error":{"code":"model_deprecated"}}))
+        } else {
+            FakeResponse::new(401, "token expired")
+        });
+        transport.wire.push(exchange());
+        let p = CopilotProvider::new(
+            CopilotConfig::from_github_token("test-key"),
+            transport.clone(),
+            Arc::new(ManualClock::new(1_000)),
+        );
+        if after == 0 {
+            cancel.cancel();
+        }
+        let result = p.web_search_in_turn("q", 5, &cancel, "search");
+        assert!(matches!(result, Err(ModelError::Cancelled)));
+        assert_eq!(transport.wire.request_count(), after);
+        assert_eq!(attempts.0.lock().unwrap().len(), usize::from(after >= 2));
+    }
 }
 
 #[test]

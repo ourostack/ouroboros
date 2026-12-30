@@ -199,6 +199,7 @@ pub(crate) fn run_with_options(
     options: &AnthropicOptions,
     cancel: &CancelToken,
 ) -> Result<ModelStream, ModelError> {
+    cancel.skip_model_call();
     if cancel.is_cancelled() {
         return Err(ModelError::Cancelled);
     }

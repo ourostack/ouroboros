@@ -287,6 +287,7 @@ impl ModelExecutor for FailoverChain {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        cancel.skip_model_call();
         if request.lane != self.state.lane {
             return Err(ModelError::Invalid(format!(
                 "request lane `{}` does not match failover chain lane `{}`",
