@@ -347,8 +347,8 @@ impl Drop for Stopping {
     }
 }
 
-/// Ends every foreground command and all it started, asking them first. Until the answer is dropped, none starts
-/// and none that was killed reports back, so hold it until the process ends.
+/// Ends every foreground command and all it started, asking them first. Until the answer is
+/// dropped, none starts and none that was ended reports back, so hold it until the process ends.
 #[must_use]
 pub fn stop_foreground() -> impl Sized {
     let running = running();
