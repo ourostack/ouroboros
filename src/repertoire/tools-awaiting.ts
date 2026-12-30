@@ -1,6 +1,6 @@
 import * as fs from "fs"
 import * as path from "path"
-import { randomUUID } from "node:crypto"
+import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { withFileLock } from "../heart/file-lock"
 import { getAgentRoot, getAgentName } from "../heart/identity"
@@ -251,10 +251,11 @@ function recentAskCount(agentRoot: string, filer: string | null | undefined, now
 
 const askOwnerInFlight = new Set<string>()
 
-// The peer chat and the private wake can be in different processes. Once an owner send
-// starts, a correction must wait to see whether there is still a pending watch to amend.
+// Chats and wakes can run in different processes. Serialize filing and cancellation of
+// the same name, and corrections with the owner send. Keep lock names independent of path limits.
 function withAwaitDecision(agentRoot: string, name: string, decide: () => string | Promise<string>): Promise<string> {
-  return withFileLock(path.join(agentRoot, "state", "awaits", ".locks"), name, decide)
+  const key = createHash("sha256").update(String(name)).digest("hex")
+  return withFileLock(path.join(agentRoot, "state", "awaits", ".locks"), key, decide)
 }
 
 type Filer = { isOwner: boolean; name: string | null }
@@ -502,16 +503,8 @@ function archiveAwait(agentRoot: string, name: string, updates: Record<string, u
   const rendered = renderAwaitFile(cappedMerged, capStructuredRecordString(current.body))
   fs.mkdirSync(awaitingDoneDir(agentRoot), { recursive: true })
   fs.writeFileSync(awaitDoneFilePath(agentRoot, name), rendered, "utf-8")
-  if (expected) {
-    // Only retire the active file once the cancellation is on disk. If another watch took
-    // the name during the write, put it back without overwriting a subsequent filing.
-    const claimed = path.join(awaitingDoneDir(agentRoot), `${randomUUID()}.closing`)
-    fs.renameSync(source, claimed)
-    if (fs.readFileSync(claimed, "utf8") !== content) fs.linkSync(claimed, source)
-    fs.unlinkSync(claimed)
-  } else {
-    fs.unlinkSync(source)
-  }
+  // A replacement from outside the tool (e.g. bundle sync) must stay visible, even during cancellation.
+  if (!expected || fs.readFileSync(source, "utf8") === content) fs.unlinkSync(source)
 
   const archivedContent = fs.readFileSync(awaitDoneFilePath(agentRoot, name), "utf-8")
   const archived = parseAwaitFile(archivedContent, awaitDoneFilePath(agentRoot, name))
@@ -909,7 +902,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       // An await filed while ticking a guest's is the guest's too, answered in the same chat, or the second one would run as my own.
       const guest = event ? null : awaitGuest(agentRoot, ctx?.autonomousAwaitName)
       const ticked = guest ? readAwaitDefinition(agentRoot, ctx!.autonomousAwaitName!) ?? readAwaitDoneDefinition(agentRoot, ctx!.autonomousAwaitName!) : null
-      return fileAwait(
+      return withAwaitDecision(agentRoot, a.name, () => fileAwait(
         {
           name: a.name,
           condition: a.condition,
@@ -928,7 +921,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
         event ? "external-event" : ticked ? ticked.filed_from : ctx?.currentSession?.channel ?? ctx?.context?.channel?.channel ?? null,
         event ? event.recordPath : ticked ? ticked.filed_from_key : ctx?.currentSession?.key ?? null,
         event ? null : ctx?.relationshipAuthorization?.requestId ?? null,
-      )
+      ))
     },
     ax: { id: "tool:await_condition", group: "turn-awaits", when: "Pick this when something will happen later outside your control, like a reply or a delivery, and someone should hear once it does.", effect: "write", errors: [
       { code: "invalid-await-name", means: "name was empty or had characters other than letters, digits, underscores and hyphens.", fix: "Call again with a name such as dentist_reply or pr-1234-merged." },
@@ -1041,7 +1034,7 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       const agentRoot = getAgentRoot()
       const agentName = getAgentName()
       if (isHouseCareAwait(a.name)) return JSON.stringify({ error: `${HOUSE_CARE_AWAIT} is the package-managed daily house-care sweep and cannot be cancelled`, code: "house-care-fixed" })
-      return cancelAwaitTool(a.name, a.reason, agentRoot, agentName, ctx)
+      return withAwaitDecision(agentRoot, a.name, () => cancelAwaitTool(a.name, a.reason, agentRoot, agentName, ctx))
     },
     ax: { id: "tool:cancel_await", group: "turn-awaits", when: "Pick this to stop watching a condition nobody needs any more, quietly, without telling the person who asked; use resolve_await if it was met.", effect: "write", errors: [
       { code: "invalid-await-name", means: "name was empty or had characters other than letters, digits, underscores and hyphens.", fix: "Call again with a name such as dentist_reply or pr-1234-merged." },
