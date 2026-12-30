@@ -553,21 +553,16 @@ pub fn ended_by_signal(child: &std::process::Child) -> bool {
 }
 
 /// Waits until `child` has ended, and says whether something else may have ended it. Windows keeps
-/// only a code, so this is any but zero: a job's shell gives that when it ends by itself.
+/// only a code, and anyone can end a process with any, so it always may.
 #[cfg(windows)]
 pub fn ended_by_signal(child: &std::process::Child) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, INFINITE, WaitForSingleObject,
-    };
-    let mut code = 0;
-    // SAFETY: `child` keeps its handle open for both calls, and `code` is writable.
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    // SAFETY: `child` keeps its handle open for the call.
     #[allow(unsafe_code)]
     unsafe {
         WaitForSingleObject(child.as_raw_handle(), INFINITE) == WAIT_OBJECT_0
-            && GetExitCodeProcess(child.as_raw_handle(), &mut code) != 0
-            && code != 0
     }
 }
 

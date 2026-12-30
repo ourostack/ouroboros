@@ -28,6 +28,11 @@ pub enum JobError {
     Unknown(String),
     #[error("job `{0}` runs on another of your machines ({1}); stop it there")]
     Elsewhere(String, String),
+    #[error(
+        "the command is too long for Windows' `cmd` ({0} characters of at most {most}): put it in a script file and run that",
+        most = MOST_FOR_CMD
+    )]
+    TooLong(usize),
     #[error("job files: {0}")]
     Io(String),
     #[error("job `{0}` wasn't stopped: its process couldn't be checked just now ({1}). Try again.")]
@@ -73,6 +78,16 @@ const RECORD_WAIT: Duration = Duration::from_secs(1);
 /// How long what an ended job left running gets to be gone after it is killed.
 // 1s: agent slugger-mini 2026-12-29, ouroboros#5188, a killed process ends in milliseconds; guess
 const END_WAIT: Duration = Duration::from_secs(1);
+
+/// How long what a Windows job's command started gets to end by itself after it, as a console does,
+/// before it counts as left running.
+// 300ms: agent slugger-mini 2026-12-30, ouroboros#5345, a closing process takes milliseconds; guess
+const SETTLE: Duration = Duration::from_millis(300);
+
+/// The longest command `cmd` runs in the background, counted as it is written into its line.
+// 8,100: agent slugger-mini 2026-12-30, ouroboros#5345. `cmd` takes 8,191 characters a line, says
+// Microsoft, and drops a longer variable without a word; the rest is for what goes round it. Sure
+const MOST_FOR_CMD: usize = 8_100;
 
 /// Whether an exit code is one a shell gives for a command that a signal ended, which then can leave
 /// what it started just as the shell can.
@@ -134,12 +149,17 @@ fn end_left(id: &str, _: u32) {
 /// Ends what still runs of the job process `first` started, and says whether anything did, or may
 /// have where that can't be seen. Only for a `first` known to be the job's.
 fn end_rest(id: &str, first: u32, started: u64) -> bool {
-    let until = Instant::now() + END_WAIT;
+    let settled = Instant::now() + SETTLE;
+    let until = settled + END_WAIT;
     let mut any = false;
     loop {
         match left_of(id, first, started) {
             Ok((left, _)) if left.is_empty() => return any,
             Err(_) => return true,
+            Ok(_) if cfg!(windows) && Instant::now() < settled => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
             Ok(_) if Instant::now() >= until => return true,
             Ok(_) => end_left(id, first),
         }
@@ -249,7 +269,7 @@ impl JobManager {
                         !info.zombie
                             && (job.start_time_ns == 0
                                 // Windows lets nobody ask this one when it was created.
-                                || (cfg!(windows) && info.start_token == 0)
+                                || (cfg!(windows) && info.start_token == 0 && self.this_boot(job))
                                 || token(info.start_token) == job.start_time_ns)
                     })
                 })
@@ -340,11 +360,16 @@ impl JobManager {
         let mut cmd = if let (true, Some((exit, true))) = (cfg!(windows), exit) {
             // `!` puts each value in after the line was read, so nothing in it is read as `cmd`'s.
             const HELD: &str = "set /p OURO_GO=&&(!ComSpec! /C !OURO_JOB_COMMAND!<nul\
-                                &>!OURO_JOB_EXIT! echo !ERRORLEVEL!&exit 0)";
+                                &set OURO_JOB_CODE=!ERRORLEVEL!\
+                                &>!OURO_JOB_EXIT! echo !OURO_JOB_CODE!&exit !OURO_JOB_CODE!)";
+            let command = as_argument(command);
+            let long = command.encode_utf16().count();
+            if long > MOST_FOR_CMD {
+                return Err(JobError::TooLong(long));
+            }
             let mut cmd = CommandSpec::new("cmd", &["/D", "/V:ON", "/C", HELD], cwd);
             let exit = exit.to_string_lossy().into_owned();
-            cmd.env
-                .push(("OURO_JOB_COMMAND".into(), as_argument(command)));
+            cmd.env.push(("OURO_JOB_COMMAND".into(), command));
             cmd.env.push(("OURO_JOB_EXIT".into(), exit));
             cmd
         } else if cfg!(windows) {
@@ -447,7 +472,9 @@ impl JobManager {
                 if watched {
                     let by_signal = ended_by_signal(&detached.child); // waits for the shell to end
                     let noted = read_exit(&dir, &job_id);
-                    let lost = by_signal && noted.is_none();
+                    // A container notes no code on Windows, so there a missing one says nothing.
+                    let notes = !(cfg!(windows) && contained);
+                    let lost = by_signal && noted.is_none() && notes;
                     if lost {
                         kill_tree(detached.pid, detached.container.as_ref());
                     }
@@ -458,6 +485,15 @@ impl JobManager {
                     }
                 }
                 let status = detached.child.wait().ok();
+                // While this is open the job's name lasts, so a later stop finds all that is left of a
+                // job that lost its shell, also what didn't inherit the name. It stays open for good.
+                #[cfg(windows)]
+                if !watched
+                    && read_exit(&dir, &job_id).is_none_or(signalled)
+                    && left_of(&job_id, detached.pid, token).is_ok_and(|(left, _)| !left.is_empty())
+                {
+                    std::mem::forget(detached.job.take());
+                }
                 let code =
                     read_exit(&dir, &job_id).or_else(|| status.and_then(ouro_sandbox::exit_code));
                 if let Ok(Some(job)) = store.get_job(&job_id)
@@ -593,6 +629,9 @@ impl JobManager {
         let _ = self
             .store
             .set_job_status(id, job.generation, JobStatus::Killed, None);
+        // The job's name goes with its last process that has it open, so it is used first.
+        #[cfg(windows)]
+        end_left(id, job.pid);
         kill_tree(job.pid, container_of(&job).as_ref());
         end_rest(id, job.pid, job.start_time_ns);
         self.status(id)
@@ -629,7 +668,11 @@ impl JobManager {
             JobStatus::Running => false,
             JobStatus::Killed => true,
             JobStatus::Dead => read_exit(&self.dir, &job.job_id).is_none(),
-            JobStatus::Exited => job.exit_code.is_some_and(signalled),
+            // Windows ends a process with any code, so there a shell that noted none was lost.
+            JobStatus::Exited => {
+                job.exit_code.is_some_and(signalled)
+                    || (cfg!(windows) && read_exit(&self.dir, &job.job_id).is_none())
+            }
         };
         if !ended_early || !self.this_boot(job) || self.store.elsewhere()(job.machine_id.as_deref())
         {
@@ -795,14 +838,14 @@ mod tests {
                 held.write_all(b"go\n").unwrap();
             }
             drop(held);
-            job.child.wait().unwrap();
+            let code = job.child.wait().unwrap().code();
             assert_eq!((ran.exists(), exit.exists()), (go, go));
+            assert!(!cfg!(windows) || !go || code == Some(7));
         }
         assert_eq!(std::fs::read_to_string(ran).unwrap().trim(), "100%!&");
         assert_eq!(std::fs::read_to_string(exit).unwrap().trim(), "7");
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn soon(done: impl Fn() -> bool) {
         let until = Instant::now() + Duration::from_secs(20);
         while !done() {
@@ -817,6 +860,159 @@ mod tests {
             .args([name, &pid.to_string()])
             .status();
         assert!(status.unwrap().success());
+    }
+
+    /// Ends process `pid` alone, with `code`, as any program may on Windows.
+    #[cfg(windows)]
+    fn end_with(pid: u32, code: u32) {
+        let script = format!(
+            "Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' | \
+             Invoke-CimMethod -MethodName Terminate -Arguments @{{Reason=[uint32]{code}}}"
+        );
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .stdout(std::process::Stdio::null())
+            .status();
+        assert!(status.unwrap().success());
+    }
+
+    /// What a Windows job starts without handing on its open files, as `Start-Process` does, has no
+    /// hold on the job's name, and its own parent has gone.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_job_is_stopped_with_what_did_not_inherit_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let sandbox = Arc::new(Sandbox::detect());
+        let jobs = JobManager::new(store.clone(), sandbox.clone(), dir.path());
+        let spec = SandboxSpec::unsandboxed("owner");
+        std::fs::write(
+            dir.path().join("apart.ps1"),
+            "$p = Start-Process ping -ArgumentList '-n 600 127.0.0.1' -WindowStyle Hidden -PassThru\n\
+             Set-Content -Encoding ascii apart.tmp $p.Id\n\
+             Move-Item apart.tmp apart",
+        )
+        .unwrap();
+        let command = "powershell -NoProfile -ExecutionPolicy Bypass -File apart.ps1 \
+                       & ping -n 600 127.0.0.1";
+        let apart = || {
+            let file = dir.path().join("apart");
+            soon(|| file.exists());
+            let pid = std::fs::read_to_string(&file).unwrap();
+            std::fs::remove_file(file).unwrap();
+            pid.trim().parse::<u32>().unwrap()
+        };
+
+        let id = jobs.start(&spec, command, dir.path(), "s").unwrap();
+        let pid = apart();
+        jobs.stop(&id).unwrap();
+        soon(|| !ouro_sandbox::is_alive(pid));
+
+        // Its shell is lost, whatever code that leaves, and the job is stopped later.
+        let id = jobs.start(&spec, command, dir.path(), "s").unwrap();
+        let pid = apart();
+        end_with(store.get_job(&id).unwrap().unwrap().pid, 5);
+        soon(|| jobs.status(&id).unwrap().status == JobStatus::Exited);
+        assert_eq!(jobs.status(&id).unwrap().exit_code, Some(5));
+        assert!(ouro_sandbox::is_alive(pid));
+        jobs.stop(&id).unwrap();
+        soon(|| !ouro_sandbox::is_alive(pid));
+
+        // The daemon that started it is gone, and what that had open with it.
+        let exit = dir.path().join("exit");
+        let folder = dir.path().join("job-later");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("exit"), "").unwrap();
+        let log = folder.join("out.log");
+        let mut cmd = jobs
+            .shell_command("s", command, dir.path(), Some((&exit, true)))
+            .unwrap();
+        cmd.container_name = Some(object_name("job-later"));
+        let mut started = sandbox.spawn_detached(&spec, &cmd, &log).unwrap();
+        drop(started.job.take().unwrap());
+        store
+            .register_job(&NewJob {
+                job_id: "job-later".into(),
+                pid: started.pid,
+                pgid: None,
+                start_time_ns: token(ouro_sandbox::created_at(started.pid).unwrap()),
+                command: "test".into(),
+                sandbox_profile: "none".into(),
+                log_path: log.to_string_lossy().into_owned(),
+            })
+            .unwrap();
+        let mut held = started.child.stdin.take().unwrap();
+        held.write_all(b"go\n").unwrap();
+        let pid = apart();
+        jobs.stop("job-later").unwrap();
+        soon(|| !ouro_sandbox::is_alive(pid));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_shell_is_lost_when_it_noted_no_code_and_only_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let jobs = JobManager::new(store.clone(), Arc::new(Sandbox::detect()), dir.path());
+        let spec = SandboxSpec::unsandboxed("owner");
+        let watched = |command: &str| {
+            let id = jobs.start_as(None, true, &spec, command, dir.path(), "s");
+            id.unwrap()
+        };
+        let ended = |id: &str| {
+            soon(|| jobs.status(id).unwrap().status != JobStatus::Running);
+            let job = jobs.status(id).unwrap();
+            (job.exit_code, jobs.was_cut_off(&job))
+        };
+        let id = watched("ping -n 600 127.0.0.1");
+        end_with(store.get_job(&id).unwrap().unwrap().pid, 0);
+        assert_eq!(ended(&id), (Some(0), true));
+        let left = ouro_sandbox::named_members(&object_name(&id)).unwrap();
+        assert_eq!(left.unwrap_or_default(), Vec::<u32>::new());
+        for _ in 0..20 {
+            assert_eq!(ended(&watched("exit 1")), (Some(1), false));
+        }
+
+        // A code that can't be saved is still told.
+        let id = watched("ping -n 3 127.0.0.1 & exit 7");
+        let exit = exit_file(dir.path(), &id);
+        let taken = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut open = std::fs::File::options();
+            open.read(true).share_mode(1).open(exit).unwrap()
+        };
+        assert_eq!(ended(&id), (Some(7), true));
+        drop(taken);
+    }
+
+    /// `cmd` leaves a longer one out without a word, and would then say it went well.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_command_runs_whole_or_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(ArcStore::open_bundle(dir.path()).unwrap());
+        let jobs = JobManager::new(store, Arc::new(Sandbox::detect()), dir.path());
+        let spec = SandboxSpec::unsandboxed("owner");
+        let command = |long: usize| {
+            let start = "echo ";
+            let end = ">ran&exit 7";
+            // The two quotes put round it count.
+            let fill = "x".repeat(long - start.len() - end.len() - 2);
+            format!("{start}{fill}{end}")
+        };
+        let start = |long| jobs.start(&spec, &command(long), dir.path(), "s");
+        let id = start(MOST_FOR_CMD).unwrap();
+        soon(|| jobs.status(&id).unwrap().status == JobStatus::Exited);
+        assert_eq!(jobs.status(&id).unwrap().exit_code, Some(7));
+        let ran = std::fs::read_to_string(dir.path().join("ran")).unwrap();
+        assert_eq!(
+            ran.trim().len(),
+            MOST_FOR_CMD - "echo >ran&exit 7".len() - 2
+        );
+        assert!(matches!(
+            start(MOST_FOR_CMD + 1),
+            Err(JobError::TooLong(long)) if long == MOST_FOR_CMD + 1
+        ));
     }
 
     /// Whatever ended the shell, and wherever what the command started moved or writes to.
