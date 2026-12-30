@@ -20,8 +20,7 @@ use ouro_mcp::{CallContext, McpServer, ServerBackend, ToolCallResult, ToolSpec, 
 use ouro_mind::LaneName;
 use ouro_sense_host::friends::BundleFriends;
 use ouro_sense_host::host::{Host, HostParts, Said};
-use ouro_sense_host::identity::BoundSender;
-use ouro_sense_host::runner::{ReplyTo, TurnRequest as SenseTurnRequest, TurnRunner};
+use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
     Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundParams, RpcError, SenseClient,
