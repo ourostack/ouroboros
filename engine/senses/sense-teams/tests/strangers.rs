@@ -67,6 +67,17 @@ fn send_through(
     member: Option<Value>,
     known: Option<Trust>,
 ) -> Outcome {
+    send_with(outage, allowed, kind, member, known, false)
+}
+
+fn send_with(
+    outage: &[u16],
+    allowed: &[&str],
+    kind: &str,
+    member: Option<Value>,
+    known: Option<Trust>,
+    pending: bool,
+) -> Outcome {
     let dir = tempfile::tempdir().unwrap();
     let fake = Fake::start();
     for status in outage {
@@ -77,7 +88,7 @@ fn send_through(
     }
     let mut config = HostConfig::new("testagent", MediaPolicy::new(dir.path()));
     config.outage_replay.backoff_ms = vec![50];
-    config.outage_replay.tick = Some(Duration::from_millis(20));
+    config.outage_replay.tick = (!pending).then_some(Duration::from_millis(20));
     let teams = TransportBinding {
         transport: "teams".into(),
         trust_ceiling: Trust::Family,
@@ -139,15 +150,28 @@ fn send_through(
 
     let key = "teams:teams:teams:19:conv-1@thread.v2:m1";
     let end = Instant::now() + T;
+    let expected = if pending {
+        TurnStatus::Pending
+    } else {
+        TurnStatus::Completed
+    };
     let settled = || {
         let turn = store.turn_attempt(key).unwrap();
-        turn.is_some_and(|t| t.status == TurnStatus::Completed)
+        turn.is_some_and(|t| t.status == expected)
+            && (!pending
+                || fake
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.path == MEMBER))
     };
     while !settled() {
         assert!(Instant::now() < end, "the message was never settled");
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(host.wait_idle(T));
+    assert_eq!(store.turn_attempt(key).unwrap().unwrap().status, expected);
     let requests = fake.requests.lock().unwrap().clone();
     let noted = store.get_side_effect(&format!("stranger:{key}")).unwrap();
     let note = noted.map(|row| {
@@ -217,12 +241,12 @@ fn an_outsider_in_a_group_chat_an_allowed_tenant_hosts_starts_no_turn() {
 }
 
 #[test]
-fn a_failed_lookup_starts_no_turn_and_says_they_may_be_a_colleague() {
-    let got = send(&["tenant-1"], "groupChat", None, None);
+fn a_failed_lookup_stays_pending_without_starting_a_turn() {
+    let got = send_with(&[], &["tenant-1"], "groupChat", None, None, true);
     assert_eq!(
         got,
         Outcome {
-            note: Some("may belong"),
+            note: None,
             ..BLOCKED
         }
     );
@@ -235,16 +259,9 @@ fn a_lookup_that_fails_in_passing_is_made_again() {
         let got = send_through(&[status], &["tenant-1"], "groupChat", colleague(), None);
         assert_eq!(got, answered_as(Trust::Acquaintance, 2), "{status}");
     }
-    // Teams never comes back: the message is noted once the attempts run out.
+    // Even after the old attempt bound, a recovered lookup admits the colleague.
     let got = send_through(&[503; 3], &["tenant-1"], "groupChat", colleague(), None);
-    assert_eq!(
-        got,
-        Outcome {
-            note: Some("may belong"),
-            lookups: 3,
-            ..BLOCKED
-        }
-    );
+    assert_eq!(got, answered_as(Trust::Acquaintance, 4));
 }
 
 #[test]

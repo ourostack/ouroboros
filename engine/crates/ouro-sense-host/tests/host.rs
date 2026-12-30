@@ -1,6 +1,6 @@
 use crate::common::*;
 use ouro_arc::{SideEffectStatus, TurnStatus};
-use ouro_core::exec::{CancelToken, ModelError, Trust};
+use ouro_core::exec::{CancelToken, Clock, ManualClock, ModelError, SystemClock, Trust};
 use ouro_mind::testing::{RecordingTools, ScriptedModel};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::runner::{
@@ -108,6 +108,72 @@ fn trust_ceiling_limits_control_and_unbound_transport_is_refused() {
 fn held(rig: &Rig, key: &str) -> Option<serde_json::Value> {
     let row = rig.store.get_side_effect(&format!("stranger:{key}"));
     row.unwrap().and_then(|r| r.receipt)
+}
+
+#[test]
+fn an_unchecked_sender_is_checked_again_without_a_new_message_or_reconnect() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now_ms()));
+    let rig = rig_on(clock.clone(), echo_runner(), |cfg| {
+        cfg.outage_replay.backoff_ms = vec![1_000];
+        cfg.outage_replay.tick = Some(Duration::from_millis(10));
+    });
+    let caps = Capabilities {
+        actions: vec![ActionName::PersonVouch.as_str().into()],
+        ..text_caps()
+    };
+    let (client, rec) = connected(&rig, caps);
+    {
+        let mut vouches = rec.vouches.lock().unwrap();
+        for _ in 0..3 {
+            vouches.push_back(Err(RpcError::new(code::RETRYABLE, "not available")));
+        }
+        vouches.push_back(Err(RpcError::new(code::INTERNAL_ERROR, "cannot check")));
+        vouches.push_back(Ok(true));
+        vouches.push_back(Err(RpcError::new(code::INTERNAL_ERROR, "cannot check")));
+        vouches.push_back(Ok(false));
+    }
+    let key = "chat:chat-dm:unchecked";
+    client
+        .send_inbound(&inbound("chat-dm", "c9", "nobody", "unchecked", "hello"))
+        .unwrap();
+    for checks in 1..=4 {
+        wait_for("the check to finish", || {
+            rec.executed.lock().unwrap().len() >= checks && rig.host.wait_idle(T)
+        });
+        assert_eq!(turn_status(&rig, key), Some(TurnStatus::Pending));
+        assert!(rec.texts().is_empty());
+        clock.advance(999);
+        assert_eq!(rig.host.poll_outage_replays(), 0, "checks must be spaced");
+        assert_eq!(rec.executed.lock().unwrap().len(), checks);
+        clock.advance(1);
+    }
+    wait_for("the colleague's answer", || !rec.texts().is_empty());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.executed.lock().unwrap().len(), 5);
+    assert_eq!(turn_status(&rig, key), Some(TurnStatus::Completed));
+    assert_eq!(rec.texts().len(), 1);
+    assert!(rec.texts()[0].contains("hello"));
+
+    client
+        .send_inbound(&inbound("chat-dm", "c10", "stranger", "stranger", "hello"))
+        .unwrap();
+    wait_for("the stranger's check to wait", || {
+        rec.executed.lock().unwrap().len() == 6 && rig.host.wait_idle(T)
+    });
+    assert_eq!(
+        turn_status(&rig, "chat:chat-dm:stranger"),
+        Some(TurnStatus::Pending)
+    );
+    clock.advance(1_000);
+    wait_for("the stranger held", || {
+        turn_status(&rig, "chat:chat-dm:stranger") == Some(TurnStatus::Completed)
+    });
+    assert_eq!(rec.executed.lock().unwrap().len(), 7);
+    assert_eq!(rec.texts().len(), 1);
+    assert!(held(&rig, "chat:chat-dm:stranger").is_some());
+    clock.advance(1_000);
+    assert_eq!(rig.host.poll_outage_replays(), 0);
+    client.shutdown();
 }
 
 #[test]

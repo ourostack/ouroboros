@@ -5144,24 +5144,30 @@ impl Host {
                 let unread = unread.map(|why| RpcError::new(code::RETRYABLE, why));
                 unchecked = unchecked.or(unread);
             }
-            // They may be a colleague, so a check that failed in passing is made again. For an owed
-            // message any check that couldn't tell is one more try that failed: only an answer
-            // that they aren't known ends its tries.
-            let again = |why: &RpcError| {
-                let turn = || self.inner.store.turn_attempt(&job.key);
-                replay
-                    || (why.code == code::RETRYABLE
-                        && matches!(turn(), Ok(Some(t)) if t.fruitless < max))
-            };
-            if let Some(why) = unchecked.as_ref().filter(|why| again(why)) {
-                let why = format!("{}{}", owed::UNPLACED, why.message);
-                match self.inner.store.fail_turn(&job.key, &why, max) {
-                    Ok(TurnStatus::Abandoned) => self.note_tried(&job.key, &job.sense_id, false),
-                    Ok(_) => self.book_replay(job, attempt),
-                    Err(e) => {
-                        self.alert("turn_not_settled", &job.key, &e.to_string());
-                        self.book_replay(job, attempt);
+            if let Some(why) = &unchecked {
+                if replay {
+                    // Owed messages keep their durable, widening retry schedule.
+                    let why = format!("{}{}", owed::UNPLACED, why.message);
+                    match self.inner.store.fail_turn(&job.key, &why, max) {
+                        Ok(TurnStatus::Abandoned) => {
+                            self.note_tried(&job.key, &job.sense_id, false)
+                        }
+                        Ok(_) => self.book_replay(job, attempt),
+                        Err(e) => {
+                            self.alert("turn_not_settled", &job.key, &e.to_string());
+                            self.book_replay(job, attempt);
+                        }
                     }
+                } else {
+                    // An unanswered first identity check is not a model attempt or a stranger.
+                    if let Err(e) = self.inner.store.defer_waiting_turn(&job.key, attempt) {
+                        self.alert(
+                            "turn_not_settled",
+                            &job.key,
+                            &format!("{}: {e}", why.message),
+                        );
+                    }
+                    self.book_replay(job, attempt);
                 }
                 return false;
             }
