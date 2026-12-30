@@ -2631,6 +2631,8 @@ struct Reviewer {
     breaks_at: AtomicUsize,
     /// How often it was asked to go on with the request.
     asked: AtomicUsize,
+    /// How many bookings it was last shown.
+    booked: AtomicUsize,
 }
 
 impl Reviewer {
@@ -2639,6 +2641,7 @@ impl Reviewer {
             end,
             breaks_at: breaks_at.into(),
             asked: 0.into(),
+            booked: 0.into(),
         })
     }
 }
@@ -2659,8 +2662,13 @@ impl ModelExecutor for Reviewer {
         let (_, id) = said.split_once(r#"{"id":""#).unwrap();
         let id = id.split('"').next().unwrap();
         let blocks = request.messages.iter().flat_map(|m| &m.content);
-        let results = blocks.filter(|b| matches!(b, Block::ToolResult { .. }));
-        let results = results.count();
+        let results: Vec<_> = blocks
+            .filter(|b| matches!(b, Block::ToolResult { .. }))
+            .map(|b| format!("{b:?}"))
+            .collect();
+        let booked = results.iter().filter(|r| r.contains("booked")).count();
+        self.booked.store(booked, Ordering::SeqCst);
+        let results = results.len();
         if results >= self.breaks_at.load(Ordering::SeqCst) {
             return Err(ModelError::Invalid("no answer today".into()));
         }
@@ -2841,8 +2849,7 @@ fn a_review_that_breaks_after_its_yes_goes_on_only_when_nothing_was_recorded() {
     }
     let receipt = world.family_request("imessage:guest", Trust::Friend, json!({"id": id}));
     assert_eq!(receipt["status"], "done");
-    let job = world.job_said(&ouro_arc::family_review_task(&id));
-    assert_eq!(job.matches("booked").count(), 1, "{job}");
+    assert_eq!(reviewer.booked.load(Ordering::SeqCst), 1);
     let sent = world.outbox.sent();
     let again = sent.iter().any(|(_, t)| t.contains("approve 102"));
     assert!(!again, "{sent:?}");
