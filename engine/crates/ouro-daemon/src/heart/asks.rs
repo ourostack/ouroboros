@@ -1,5 +1,6 @@
 //! A job that waits for a yes: its question goes to the chat that made it, and the job goes on in
-//! its own session with the answer, or with none once its time is up.
+//! its own session with the answer, or with none once its time is up. The chat of a handed-off job
+//! whose reminder was lost is told from here too.
 
 use super::scheduler::scheduler_lane;
 use crate::{Daemon, DaemonError, LaneExecutorRegistry, TurnRequest};
@@ -45,13 +46,15 @@ pub(super) enum Due {
     Waiting(Box<ApprovalCheckpoint>),
     /// The approval is used up, but the job hasn't ended a turn since.
     Owed(String),
+    /// A handed-off job whose reminder reached nobody, so its chat is told without a model.
+    Unheard(String),
 }
 
 impl Due {
     pub(super) fn id(&self) -> &str {
         match self {
             Due::Waiting(cp) => &cp.id,
-            Due::Owed(id) => id,
+            Due::Owed(id) | Due::Unheard(id) => id,
         }
     }
 }
@@ -138,7 +141,14 @@ impl Asks {
                 return Vec::new();
             }
         };
-        lock(&self.later).retain(|id, _| owed.contains(id) || waiting.iter().any(|c| c.id == *id));
+        let unheard: Vec<String> = super::hand_off::unheard(arc)
+            .into_iter()
+            .filter(|job| job.plain == super::hand_off::Plain::Owed)
+            .map(|job| job.id)
+            .collect();
+        lock(&self.later).retain(|id, _| {
+            owed.contains(id) || unheard.contains(id) || waiting.iter().any(|c| c.id == *id)
+        });
         let used_up = (owed.iter())
             .filter(|id| !waiting.iter().any(|cp| cp.id == **id))
             .map(|id| Due::Owed(id.clone()))
@@ -169,6 +179,7 @@ impl Asks {
             })
             .map(|cp| Due::Waiting(Box::new(cp)));
         (waiting.chain(used_up))
+            .chain(unheard.into_iter().map(Due::Unheard))
             .filter(|due| {
                 lock(&self.later)
                     .get(due.id())
@@ -276,6 +287,7 @@ fn step(
     let cp = match due {
         Due::Waiting(cp) => cp,
         Due::Owed(id) => return go_on(daemon, arc, lanes, &host, id),
+        Due::Unheard(id) => return tell_plainly(daemon, arc, &host, id),
     };
     let answer = host.ask_answer(&cp.id)?;
     let pending = cp.stage.is_pending();
@@ -425,6 +437,45 @@ fn give_up(daemon: &Daemon, arc: &ArcStore, host: &Host, checkpoint_id: &str) ->
         }
     }
     settled(arc, checkpoint_id)
+}
+
+/// Tells the chat of handed-off job `id` how it stands, in fixed words: the reminder that would
+/// have done it was refused or kept failing.
+fn tell_plainly(daemon: &Daemon, arc: &ArcStore, host: &Host, id: &str) -> Result<(), Again> {
+    use super::hand_off::Plain;
+    use crate::hands::outbound_record::{Sent, sent_text};
+    let mut how = Plain::Unsure;
+    if let Some(word) = super::hand_off::plain_word(arc, &daemon.redactor(), id) {
+        let said = daemon.redactor().redact(&word.text);
+        let sent = daemon
+            .outbound_recorder("a job of yours nobody had heard from")
+            .send_through(host, &word.key, None, |host| {
+                let (message_id, replayed) = host.send_proactive_with_receipt(
+                    &word.sense,
+                    &word.chat,
+                    word.in_reply_to.as_deref(),
+                    &said,
+                    &[],
+                    &word.key,
+                )?;
+                Ok(Sent {
+                    message_id,
+                    replayed,
+                    said: sent_text(&said, &[]),
+                })
+            });
+        // One that was attempted is never sent again, so waiting for it would never end.
+        match sent {
+            Ok(sent) if sent.confirmed => how = Plain::Sent,
+            Ok(_) => {}
+            Err(_)
+                if arc
+                    .get_side_effect(&word.key)
+                    .is_ok_and(|sent| sent.is_some()) => {}
+            Err(why) => return Err(Again::Slower(why)),
+        }
+    }
+    Ok(super::hand_off::told_plainly(arc, id, how)?)
 }
 
 /// The job behind `checkpoint_id` is owed nothing more.
