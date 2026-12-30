@@ -1089,8 +1089,12 @@ impl Copies {
         }
     }
 
-    /// This copy's note as things stand.
+    /// This copy's note as things stand. The caller holds the repository.
     fn note(&self, now: u64, stopped: bool) -> Result<Note, String> {
+        // It replaces the last one, so it says what that one did.
+        if !lock(&self.state).recalled {
+            self.recall_working(false);
+        }
         // Taken before the store is read: work that ends in between still reads as going on.
         let mut acting = lock(&self.state).acting.clone();
         let since = now.saturating_sub(NOTE_WINDOW);
@@ -1315,15 +1319,16 @@ impl Copies {
     /// Publishes this copy's note.
     fn publish(&self, stopped: bool) -> Result<(), String> {
         let _git = lock(&self.git);
-        let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
-        // This replaces the last note, so it says what that one did, also before the first beat has
-        // read it, as when a machine is declared lost while the vault is asked for the key.
+        // The first note may go out before the first beat has read the last one, as when a machine
+        // is declared lost while the vault is asked for the key.
         if !lock(&self.state).recalled {
+            key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
             self.fetch_notes()?;
             self.recall_working(true);
         }
         let now = self.clock.now_ms();
         let note = self.note(now, stopped)?;
+        let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
         let (senses, teams) = (note.senses, note.teams);
         let worked = note.worked.unwrap_or_default();

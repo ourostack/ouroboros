@@ -7,6 +7,8 @@
 //! one per piece of stuck work, one for the bundle and one for the build each binary runs. Each red line says what is broken and
 //! who fixes it.
 
+pub(crate) mod moved;
+
 use crate::doctor_fix::STATE_PERMISSIONS_LOOSE;
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;

@@ -21,7 +21,6 @@ mod doctor_custody;
 mod doctor_fix;
 mod doctor_fleet;
 mod doctor_infra;
-mod doctor_moved;
 mod doctor_report;
 mod doctor_tell;
 mod doctor_tools;
@@ -5257,11 +5256,11 @@ fn execute_for_bundle(
                 Some(bundle) => format!(" --bundle {}", memory_cli::shell_word(bundle)),
                 None => format!(" --agent {}", memory_cli::shell_word(&agent)),
             };
-            let (data, text) = match doctor_moved::run(&daemon, &agent, &scope) {
+            let (data, text) = match doctor_report::moved::run(&daemon, &agent, &scope) {
                 Ok(told) => told,
                 Err(why) => return Ok(refused(why)),
             };
-            let mut out = OutcomeBuilder::done("doctor", doctor_moved::headline(&data));
+            let mut out = OutcomeBuilder::done("doctor", doctor_report::moved::headline(&data));
             out.target = Some(AxRef {
                 kind: "bundle".into(),
                 id: agent,
