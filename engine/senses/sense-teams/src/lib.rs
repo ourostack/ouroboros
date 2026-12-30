@@ -29,6 +29,9 @@
 //!   further previews in this process. If it matches the first part of the final exactly,
 //!   the agent hears of the uncertainty instead of a repeat or an orphaned continuation.
 //!   A restart before the final loses a preview without an id; the answer still goes out.
+//! * **Pictures.** Each goes out as its own message under the text, inside the request, made
+//!   small enough for Teams to show (see `picture.rs`). Teams splits a message with words and a
+//!   picture in two anyway, and this way a refused picture takes no words with it.
 //! * **Retries.** DNS and connection setup failures precede submission. HTTP 408 means an
 //!   incomplete request (RFC 9110, 15.5.9), 425 refuses early data (RFC 8470, 5.2), and 429
 //!   throttles. These stay retryable, unlike a timeout waiting for a response.
@@ -65,9 +68,10 @@
 //!   [`resolve_conversations_file`]), and load on startup, so proactive messages work right
 //!   after a restart. With no state location at all they stay in memory and the sense logs
 //!   `conversations_not_persisted`.
-//! * No outbound media upload and no outbound reactions (Bot Framework offers neither for
-//!   Teams); both capabilities are declared `false`, and outbound attachments are listed by
-//!   name, type and size in a note under the text instead of silently dropped.
+//! * No outbound reactions (Bot Framework offers none for Teams), and no files but pictures: a
+//!   file goes out only after the person accepts it on a consent card, which isn't built. A file
+//!   that can't go is named with its type and size in a note under the text, and the agent is
+//!   told which and why.
 //! * Whether every Teams client shows a card message's `summary` in its notification is
 //!   unverified.
 //! * In a chat the agent answers at the top level unless it names a message, which posts to
@@ -93,6 +97,7 @@ pub mod jwt;
 mod ledger;
 pub mod markdown;
 pub mod outbound;
+mod picture;
 pub mod server;
 mod smiley;
 pub mod token;
@@ -130,7 +135,7 @@ pub fn capabilities() -> Capabilities {
         typing: true,
         reactions: false,
         streaming_edits: true,
-        media_upload: false,
+        media_upload: true,
         voice_realtime: false,
         composed_ui: true,
         actions: vec![ouro_sense_sdk::ActionName::PersonVouch.as_str().into()],

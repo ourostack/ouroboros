@@ -58,7 +58,7 @@ The [continuity store](crates/ouro-arc/src/places.rs) keeps the original place b
 | Plugin | Transport | Highlights |
 |---|---|---|
 | `sense-ahp` | Agent Host Protocol `1.0.0` (loopback `ws://`) | Persistent `"Ouroboros"` peer session + task sessions, `dispatchAction` turns, `_meta["copilot.modelText"]` peer envelopes, `activeClient.tools` outbound calls, streaming replies, digest-bound `chat/inputRequested` |
-| `sense-teams` | Microsoft Teams Bot Framework | RS256 JWT + tenant verification, native emoji, Adaptive Cards with plain-text fallback, streaming edits, attachment staging |
+| `sense-teams` | Microsoft Teams Bot Framework | RS256 JWT + tenant verification, native emoji, Adaptive Cards with plain-text fallback, streaming edits, attachment staging, pictures sent in the chat |
 | `sense-imessage` | BlueBubbles REST + Webhook | Constant-time webhook verification, single trunk + lane metadata, tapback reactions, typing keepalives |
 | `sense-telegram` | Telegram Bot API | Webhook/long-polling, tokenized digest-bound inline approval cards (`<= 64` bytes), streaming edits, pictures and files sent after the words |
 | `sense-mail` | Hosted `ouro-work-substrate` / IMAP / HEY | Canonical `RSA_PKCS1_OAEP_PADDING` (SHA-256) + AES-256-GCM, fail-closed auth quarantine; **embedded cleartext SMTP removed** |
