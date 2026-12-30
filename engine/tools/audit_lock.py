@@ -5,9 +5,10 @@
 
 A new advisory for a crate main already uses is main's to fix: ourostack/.github's hourly cargo advisories job opens
 that pull request. Failing every open pull request and queue build for it stopped all merges (#4937). Given more than
-one base, it fails for an advisory that is new compared with any of them. As in git, main...<commit> is the commit where
-the two parted. Without a base every advisory fails. engine/.cargo/audit.toml lists the ones to ignore, and the base is
-judged by its own copy: a change that stops ignoring an advisory has to fix it.
+one base, it fails for an advisory that is new compared with any of them. The base main...<commit> is for a branch that
+may be behind: it fails only for an advisory that neither main has now nor the commit where the branch left it had.
+Without a base every advisory fails. engine/.cargo/audit.toml lists the ones to ignore, and the base is judged by its
+own copy: a change that stops ignoring an advisory has to fix it.
 """
 
 import argparse
@@ -58,21 +59,18 @@ def split(head, base):
     return new, swapped, known
 
 
-def split_by_all(head, bases):
-    """`split` by several bases: what is new compared with any of them is new. Without one, everything is."""
-    if not bases:
-        return head, {}, {}
-    parts = [split(head, base) for base in bases]
+def combine(head, parts, how):
+    """Several `split`s of `head` as one. By set.union what is new in any of them is new, by set.intersection only what
+    is new in all.
+    """
     new, swapped, known = {}, {}, {}
     for name, entry in head.items():
         added, moved = (
-            set().union(*(part[kind][name]["versions"] for part in parts if name in part[kind])) for kind in (0, 1)
+            [part[kind][name]["versions"] if name in part[kind] else set() for part in parts] for kind in (0, 1)
         )
-        for found, versions in (
-            (new, added),
-            (swapped, moved - added),
-            (known, entry["versions"] - added - moved),
-        ):
+        lacking = how(*(one | other for one, other in zip(added, moved)))
+        added = how(*added)
+        for found, versions in ((new, added), (swapped, lacking - added), (known, entry["versions"] - lacking)):
             if versions:
                 found[name] = {**entry, "versions": versions}
     return new, swapped, known
@@ -171,8 +169,6 @@ def file_at(commit, path):
 def engine_at(commit, scratch):
     """A folder with the lockfile and ignore list of a commit, or None when GitHub doesn't give them."""
     try:
-        if "..." in commit:
-            commit = where_they_parted(commit)
         lock, ignored = (file_at(commit, f"engine/{name}") for name in ("Cargo.lock", ".cargo/audit.toml"))
     except OSError as error:
         lock, said = None, str(error)
@@ -188,12 +184,38 @@ def engine_at(commit, scratch):
     return engine
 
 
+class Unread(Exception):
+    """A base that gave no lockfile, or no audit. Why is printed already."""
+
+
+def split_by(head, base, scratch, database):
+    """`split` by a --base."""
+    commits = [base]
+    if "..." in base:
+        try:
+            commits = [base.split("...")[0], where_they_parted(base)]
+        except OSError as error:
+            print(f"::warning::Couldn't find where the branch left main, so every advisory counts.\n{error}")
+            raise Unread from None
+    parts = []
+    for commit in commits:
+        engine = engine_at(commit, scratch)
+        if not engine:
+            raise Unread
+        try:
+            parts.append(split(head, vulnerable(audit(engine, scratch, database)[0])))
+        except Unfinished as why:
+            print(f"::warning::Couldn't audit the base, so every advisory counts.\n{why}")
+            raise Unread from None
+    return combine(head, parts, set.intersection)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
         "--base", action="append", default=[], help="a commit, a branch or main...<commit>; an empty one is skipped"
     )
-    commits = list(dict.fromkeys(filter(None, parser.parse_args(argv).base)))
+    bases = list(dict.fromkeys(filter(None, parser.parse_args(argv).base)))
     with tempfile.TemporaryDirectory() as scratch:
         try:
             report, database = audit(ENGINE, scratch)
@@ -201,33 +223,25 @@ def main(argv=None):
             print(f"::error::{why}")
             return 1
         head = vulnerable(report)
-        bases = []
-        for commit in commits if head else []:
-            base_engine = engine_at(commit, scratch)
-            if not base_engine:
-                bases = []
-                break
-            try:
-                bases.append(vulnerable(audit(base_engine, scratch, database)[0]))
-            except Unfinished as why:
-                print(f"::warning::Couldn't audit the base, so every advisory counts.\n{why}")
-                bases = []
-                break
+        try:
+            parts = [split_by(head, base, scratch, database) for base in bases] if head else []
+        except Unread:
+            parts = []
         warn_of_yanked(ENGINE, database)
     for kind, items in report["warnings"].items():
         for item in items:
             advisory = item.get("advisory")
             about = f": {advisory['title']} (https://rustsec.org/advisories/{advisory['id']})" if advisory else ""
             print(f"::warning::{item['package']['name']} {item['package']['version']} is {kind}{about}")
-    new, swapped, known = split_by_all(head, bases)
+    new, swapped, known = combine(head, parts, set.union) if parts else (head, {}, {})
     if known:
         print(f"Already on the base branch, and fixed there by its own pull request:\n{describe(known)}")
     if swapped:
         print(f"In place of another vulnerable version on the base branch, so let through:\n{describe(swapped)}")
     if new:
-        compared = " and ".join(commits)
+        compared = " and ".join(bases)
         what = f"Compared with {compared}, engine/Cargo.lock has these new RustSec advisories, or stops ignoring them."
-        if not bases:
+        if not parts:
             what = "engine/Cargo.lock has RustSec advisories."
         print(f"::error::{what}\n{describe(new)}")
         return 1
