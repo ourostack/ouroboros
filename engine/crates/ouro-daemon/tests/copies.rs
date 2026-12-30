@@ -844,6 +844,14 @@ fn two_copies_start_one_follow_up_without_starving_its_resolver_or_other_work() 
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
     w.pass(3 * MINUTE, &[&a, &b]);
+    // One shared resolver has one home, even when both copies know it is due.
+    let review = a.store.wake_task(
+        "review-proof".into(),
+        "Review".into(),
+        "Review the proofs.\nPromise-Step: proof#1".into(),
+        "own",
+        w.clock.now_ms(),
+    );
     for copy in [&a, &b] {
         copy.store.put_record(ouro_arc::KIND_OBLIGATIONS, "proof", &json!({
             "status":"asked","words":"Bring the proofs.","steps":[{"step":"bring","done":null}]
@@ -851,14 +859,7 @@ fn two_copies_start_one_follow_up_without_starving_its_resolver_or_other_work() 
         let mut turn = TurnRequest::new("proof-helper", "Promise-Step: proof#1");
         turn.trust = Trust::Own;
         copy.daemon.run_turn(&turn, &SyntheticModel).unwrap();
-        let watch = copy.store.wake_task(
-            "review-proof".into(),
-            "Review".into(),
-            "Review the proofs.\nPromise-Step: proof#1".into(),
-            "own",
-            w.clock.now_ms(),
-        );
-        copy.store.create_scheduled_task(&watch).unwrap();
+        copy.store.create_scheduled_task(&review).unwrap();
     }
     a.remind("other-work", w.clock.now_ms() + 2 * MINUTE);
     *w.tool.lock().unwrap() = Some((
@@ -870,6 +871,10 @@ fn two_copies_start_one_follow_up_without_starving_its_resolver_or_other_work() 
     w.pass(4 * MINUTE, &[&a, &b]);
     assert_eq!(total(&[&a, &b], "Review the proofs."), 1);
     assert_eq!(total(&[&a, &b], "remember other-work"), 1);
+    assert_eq!(
+        total(&[&a, &b], "The helper for this previously begun part ended"),
+        0
+    );
 }
 
 #[test]
