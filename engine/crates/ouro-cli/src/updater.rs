@@ -868,11 +868,16 @@ impl ReleaseTransport for HttpsReleaseTransport {
     }
 
     fn tag_list(&self, repo: &str) -> Result<Vec<u8>, String> {
-        let url = tag_list_url(repo);
-        self.validate_url(&url)?;
+        self.ask_for_tags(&tag_list_url(repo))
+    }
+}
+
+impl HttpsReleaseTransport {
+    fn ask_for_tags(&self, url: &str) -> Result<Vec<u8>, String> {
+        self.validate_url(url)?;
         let resp = self
             .agent
-            .post(&url)
+            .post(url)
             .set("User-Agent", &self.user_agent)
             .set("Git-Protocol", "version=2")
             .set("Content-Type", "application/x-git-upload-pack-request")
@@ -2560,6 +2565,67 @@ mod tests {
     }
 
     #[test]
+    fn git_answers_the_tag_request_with_only_the_v2_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_path_buf();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=a", "-c", "user.email=a@example.invalid"])
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "a"]);
+        for tag in ["v1-9.0.0", "v2-2.0.9", "v2-2.0.10"] {
+            git(&["tag", tag]);
+        }
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/git-upload-pack", server.server_addr());
+        let served = repo.clone();
+        let answers = std::thread::spawn(move || {
+            let mut req = server.recv().unwrap();
+            let protocol = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Git-Protocol"))
+                .map(|h| h.value.to_string())
+                .unwrap_or_default();
+            let mut child = Command::new("git")
+                .args(["upload-pack", "--stateless-rpc"])
+                .arg(&served)
+                .env("GIT_PROTOCOL", protocol)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::copy(req.as_reader(), &mut child.stdin.take().unwrap()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            req.respond(tiny_http::Response::from_data(out.stdout))
+                .unwrap();
+        });
+        let mut transport = HttpsReleaseTransport::new("v2-2.0.9").with_github_token(None);
+        transport.allow_http_in_tests = true;
+        let list = transport.ask_for_tags(&url).unwrap();
+        answers.join().unwrap();
+        assert!(!String::from_utf8_lossy(&list).contains("v1-"));
+
+        let mut files = tagged_files(&["v2-2.0.10"], "v2-2.0.10", b"archive");
+        files.insert(tag_list_url(DEFAULT_REPO), list);
+        let github = Refusing {
+            files,
+            down: false,
+            asked: Default::default(),
+        };
+        let found = newer_release(&github, Some("v2-2.0.9"), current_target().unwrap());
+        assert_eq!(found, Ok(Some("v2-2.0.10".into())));
+    }
+
+    #[test]
     #[ignore = "asks GitHub"]
     fn github_lists_the_v2_tags_to_someone_who_is_not_signed_in() {
         let transport = HttpsReleaseTransport::new("v2-2.0.0").with_github_token(None);
@@ -3406,6 +3472,14 @@ esac
                 "{err}"
             );
             assert!(!err.contains("_TOKEN"), "{err}");
+            // The priority check stops there: this server's refusal would show it asked anyway.
+            let err = release_priority::SignedIn(&transport)
+                .get_json(&format!("{releases}/tags/v2-alpha.29"))
+                .unwrap_err();
+            assert!(
+                err.starts_with("GitHub priority metadata is unavailable"),
+                "{err}"
+            );
             return;
         }
         let custom = format!("{origin}/repos/example/fork/releases/tags/v2-alpha.29");

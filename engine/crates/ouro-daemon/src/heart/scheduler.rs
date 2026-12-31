@@ -1046,6 +1046,8 @@ pub struct BackgroundScheduler {
     swept_at_ms: AtomicU64,
     /// A due task let a person's turn get ready first, and is looked at again once that is over.
     held_back: AtomicBool,
+    /// When this last saw to the update job, in ms; 0 before the first.
+    update_job_at_ms: AtomicU64,
     /// The jobs that wait for a yes.
     asks: crate::heart::asks::Asks,
     /// Reads a GitHub REST path.
@@ -1081,6 +1083,7 @@ impl BackgroundScheduler {
             waiting: Default::default(),
             swept_at_ms: AtomicU64::new(0),
             held_back: AtomicBool::new(false),
+            update_job_at_ms: AtomicU64::new(0),
             asks: Default::default(),
             github: crate::heart::notes::on_github,
             checking_waits: Arc::default(),
@@ -1143,6 +1146,7 @@ impl BackgroundScheduler {
         self.daemon.refresh_bundle();
         self.sweep_state();
         let now_ms = self.daemon.clock().now_ms();
+        self.start_auto_update(now_ms);
         let monitors = crate::heart::monitors::scan(&self.daemon, now_ms);
         let mut report = TickReport {
             monitors_fired: monitors.fired,
@@ -1252,7 +1256,6 @@ impl BackgroundScheduler {
             return;
         }
         self.swept_at_ms.store(now_ms.max(1), Ordering::SeqCst);
-        self.start_auto_update(now_ms);
         let now = std::time::UNIX_EPOCH + Duration::from_millis(now_ms);
         let root = self.daemon.bundle().root();
         let swept = crate::heart::upkeep::sweep(root, now);
@@ -1335,15 +1338,21 @@ impl BackgroundScheduler {
         });
     }
 
-    /// With `autoUpdate` on, sees to it once an hour, with the sweep, that the launchd job runs
-    /// that looks for a newer release every minute and installs it at a lull
-    /// (`ouro-v2 update --at-lull`). The job, not the daemon, waits for the lull, so a daemon it restarts cannot cut it off. Only a
-    /// Mac's launchd runs it; doctor says so elsewhere.
+    /// With `autoUpdate` on, sees to it every minute that the launchd job runs that looks for a
+    /// newer release and installs it at a lull (`ouro-v2 update --at-lull`), so turning updates on
+    /// again takes effect at once. The job, not the daemon, waits for the lull, so a daemon it
+    /// restarts cannot cut it off. Only a Mac's launchd runs it; doctor says so elsewhere.
     fn start_auto_update(&self, now_ms: u64) {
         let bundle = self.daemon.bundle();
-        if !cfg!(target_os = "macos") || !bundle.agent.auto_update {
+        const EVERY_MS: u64 = 60 * 1000;
+        let last = self.update_job_at_ms.load(Ordering::SeqCst);
+        if !cfg!(target_os = "macos")
+            || !bundle.agent.auto_update
+            || (last != 0 && now_ms.saturating_sub(last) < EVERY_MS)
+        {
             return;
         }
+        self.update_job_at_ms.store(now_ms.max(1), Ordering::SeqCst);
         let (run, agents) = (
             &crate::heart::launchd::system,
             crate::heart::launchd::agents_dir(),

@@ -132,11 +132,44 @@ pub(super) fn check(
     Ok(None)
 }
 
+/// GitHub's API with a sign-in or not at all: the labels can't be read without one, so asking
+/// anonymously would only use up the 60 requests an hour that installs share.
+pub(super) struct SignedIn<'a>(pub(super) &'a HttpsReleaseTransport);
+
+impl ReleaseTransport for SignedIn<'_> {
+    fn get_json(&self, url: &str) -> Result<Value, String> {
+        if self.0.github_token.is_some() {
+            return self.0.ask_github(url);
+        }
+        match self.0.gh_release(url) {
+            Some(Ok(answer)) if answer["status"] == "404" => Err(super::missing(url)),
+            Some(answer) => answer.map_err(unavailable),
+            None => Err(INCOMPLETE.into()),
+        }
+    }
+
+    fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        self.0.get_bytes(url, max_bytes)
+    }
+}
+
+fn unavailable(e: super::GhFailure) -> String {
+    format!(
+        "GitHub priority metadata is unavailable: {}{}",
+        e.why, e.advice
+    )
+}
+
 /// Reuse the updater's credential custody and bounded JSON reads. A machine without GitHub
 /// access still gets ordinary quiet updates and the existing daily fallback.
 pub(crate) fn released(base: &str, tag: &str) -> Result<Option<String>, String> {
     let transport = HttpsReleaseTransport::new(crate::cli_version());
-    check(&transport, &|query| graphql(&transport, query), base, tag)
+    check(
+        &SignedIn(&transport),
+        &|query| graphql(&transport, query),
+        base,
+        tag,
+    )
 }
 
 fn graphql(transport: &HttpsReleaseTransport, query: &str) -> Result<Value, String> {
@@ -164,12 +197,7 @@ fn graphql(transport: &HttpsReleaseTransport, query: &str) -> Result<Value, Stri
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1");
     ouro_core::exec::find_program(&mut command);
-    HttpsReleaseTransport::gh_json(command, super::GH_LIMIT).map_err(|e| {
-        format!(
-            "GitHub priority metadata is unavailable: {}{}",
-            e.why, e.advice
-        )
-    })
+    HttpsReleaseTransport::gh_json(command, super::GH_LIMIT).map_err(unavailable)
 }
 
 #[cfg(test)]
