@@ -1412,12 +1412,14 @@ impl<'a> SchemaValidator<'a> {
                 return true;
             }
             // Advance to the next combination of omitted and nullable fields.
+            let Value::Object(fields) = &mut input else {
+                return false;
+            };
             for &name in &optional {
-                if input.get(name).is_none() {
-                    input[name] = Value::Null;
+                if fields.remove(name).is_none() {
+                    fields.insert(name.to_owned(), Value::Null);
                     continue 'assignments;
                 }
-                input.as_object_mut().expect("argument object").remove(name);
             }
             break;
         }
