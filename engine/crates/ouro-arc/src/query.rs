@@ -476,6 +476,20 @@ fn validate_readonly_sql(raw: &str) -> Result<String> {
 
 const BLOCKED: &str = "[words left out: the model provider blocked a turn on this]";
 
+/// `texts` without any words the model provider blocked.
+pub(crate) fn leave_out_blocked(
+    conn: &Connection,
+    mut texts: Vec<Option<String>>,
+) -> Result<Vec<Option<String>>> {
+    let blocked = Blocked::read(conn)?;
+    for text in texts.iter_mut().flatten() {
+        if let Some(left) = blocked.left_out(text, false) {
+            *text = left;
+        }
+    }
+    Ok(texts)
+}
+
 /// What turns the model provider blocked held.
 #[derive(Default)]
 struct Blocked {

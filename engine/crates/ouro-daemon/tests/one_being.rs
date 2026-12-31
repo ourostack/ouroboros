@@ -3338,6 +3338,113 @@ fn a_refused_message_and_its_idle_note_stay_out_of_peek_and_reminders() {
     assert!(!sent.contains("MESSAGE_PRIVATE") && !sent.contains("IDLE_PRIVATE"));
 }
 
+/// "show me" means nothing without the message it answers (ouroboros#5626).
+#[test]
+fn a_message_that_answers_another_says_which() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let arc = d.arc_store().unwrap();
+    let session = format!("imessage:{SAM}");
+    let heard = |key: &str, text: &str, thread_id: Option<&str>, reply_to: Value| {
+        clock.advance(1);
+        let params = json!({"conversation_id": SAM, "transport": "imessage", "sender_external_id": SAM,
+            "content_blocks": [{"kind": "text", "text": text}], "thread_id": thread_id,
+            "transport_meta": {"message_id": key, "reply_to": reply_to}});
+        let payload = json!({"sense_id": "imessage", "params": params});
+        let event = InboundEvent {
+            transport: "imessage",
+            idempotency_key: key,
+            payload: &payload,
+        };
+        arc.record_inbound(&event, clock.now_ms()).unwrap();
+    };
+    let sent = |key: &str, text: &str, to: Option<&str>| {
+        clock.advance(1);
+        let attempt = SideEffectAttempt {
+            idempotency_key: key,
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: true,
+            can_reconcile: false,
+        };
+        let payload = json!({"transport": "imessage", "conversation_id": SAM, "text": text,
+            "kind": "message", "thread_id": "main", "in_reply_to": to});
+        arc.begin_side_effect_with_payload(&attempt, &payload, None, clock.now_ms())
+            .unwrap();
+        let receipt = json!({"external_message_id": key, "other_message_ids": [format!("{key}-photo")]});
+        arc.record_receipt(key, &receipt, clock.now_ms()).unwrap();
+    };
+    let in_thread = |key: &str, text: &str, first: &str| {
+        heard(key, text, Some(first), json!({"message_id": first}));
+    };
+    let peek = || call(&d, "cli", "peek_session", json!({"session": session}));
+    let row = |id: &str| {
+        let seen = peek();
+        let rows = seen["newest_first"].as_array().unwrap().clone();
+        rows.into_iter().find(|m| m["id"] == id).unwrap()
+    };
+
+    let link = "https://wedding.example/k/Zk3vQ9xT7mLp2RwYb8NcD4sHfJ6gKa1e";
+    sent("wedding", &format!("the wedding page is up {link}"), None);
+    sent("phone", "the phone app is up", None);
+    in_thread("show", "show me", "wedding");
+    in_thread("photo", "nice one", "phone-photo");
+    in_thread("gone", "that one", "before-this-machine");
+    heard("plain", "and lunch?", None, Value::Null);
+    sent("reply", "here it is", Some("show"));
+    let to = &row("show")["in_thread_of"];
+    assert_eq!(to["id"], "wedding");
+    let text = to["text"].as_str().unwrap();
+    assert!(text.starts_with("the wedding page is up"), "{text}");
+    assert!(!text.contains("Zk3vQ9xT7mLp2RwYb8NcD4sHfJ6gKa1e"), "{text}");
+    assert_eq!(row("photo")["in_thread_of"]["text"], "the phone app is up");
+    assert_eq!(
+        row("gone")["in_thread_of"],
+        json!({"id": "before-this-machine", "text": "[its text isn't available here]"})
+    );
+    assert_eq!(row("reply")["answers"], json!({"id": "show", "text": "show me"}));
+    for id in ["plain", "phone"] {
+        let row = row(id);
+        let answers = row.get("answers").or(row.get("in_thread_of"));
+        assert_eq!(answers, None, "{row}");
+    }
+
+    // After a refused turn, the next one is told what the refused message answered.
+    let mut req = TurnRequest::new(&session, "show me");
+    req.transport = Some("imessage".into());
+    req.inbound_key = Some("show".into());
+    let refuses = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+        Err(ModelError::Refused("safety".into()))
+    }));
+    assert_eq!(d.run_turn(&req, &refuses).unwrap().status, "refused");
+    let next = Recording(Mutex::default());
+    d.run_turn(&TurnRequest::new(&session, "well?"), &next).unwrap();
+    let told = serde_json::to_string(&next.0.lock().unwrap()[0].messages).unwrap();
+    assert!(
+        told.contains("It was in the thread that starts with message wedding: \\\"the wedding page is up"),
+        "{told}"
+    );
+    assert_eq!(row("show")["in_thread_of"]["id"], "wedding");
+
+    // Naming a blocked message doesn't bring its words back, from here or as the sense quotes it.
+    let words = "where did the green ladder go last night";
+    heard("bad", words, None, Value::Null);
+    arc.begin_turn("bad", 1, clock.now_ms()).unwrap();
+    arc.refuse_turn("bad", "safety", None, &[], &Default::default(), clock.now_ms())
+        .unwrap();
+    in_thread("why", "why not?", "bad");
+    let quote = |id: &str, text: &str| json!({"message_id": id, "text": text});
+    heard("quoting", "this", None, quote("copy", words));
+    heard("quoted", "that", None, quote("old", "the shed"));
+    assert_eq!(row("why")["in_thread_of"]["id"], "bad");
+    assert_eq!(row("quoting")["answers"]["id"], "copy");
+    assert_eq!(row("quoted")["answers"]["text"], "the shed");
+    let seen = peek().to_string();
+    assert!(!seen.contains("green ladder"), "{seen}");
+}
+
 #[test]
 fn a_steer_read_before_a_refusal_is_not_delivered_twice() {
     use ouro_core::{ModelEvent::*, StopReason};

@@ -69,7 +69,7 @@ use ouro_providers::{
 };
 use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
-use ouro_sense_host::host::Host;
+use ouro_sense_host::host::{Host, snippet};
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
@@ -1131,9 +1131,12 @@ impl DaemonTools {
             .iter()
             .map(|m| m.session == ctx.session_id)
             .collect();
+        let answers: Vec<_> = moments.iter().map(|m| m.answers.as_ref()).collect();
+        let answered = store.answered(&answers).map_err(|e| e.to_string())?;
         let entries: Vec<Value> = moments
             .into_iter()
-            .map(|m| {
+            .zip(answered)
+            .map(|(m, answered)| {
                 let sender = || labels.sender(&m.key, &m.session);
                 let (kind, by) = match m.kind {
                     MomentKind::Sent => ("sent", Some(sender().to_string())),
@@ -1167,12 +1170,30 @@ impl DaemonTools {
                         }),
                     ),
                 };
+                let answers = m.answers.as_ref().map(|to| {
+                    let said = answered.map(|said| {
+                        let said = self.redactor.redact(&said);
+                        // Hidden before the cut, which could leave half a key.
+                        if m.session == ctx.session_id {
+                            said
+                        } else {
+                            ouro_core::redact::hide_link_keys(&said)
+                        }
+                    });
+                    let said = said.as_deref().and_then(snippet);
+                    let said = said.unwrap_or_else(|| "[its text isn't available here]".into());
+                    let which = if to.thread { "in_thread_of" } else { "answers" };
+                    (which, json!({"id": to.id, "text": said}))
+                });
                 let mut entry = json!({
                     "at": crate::format_utc_iso8601(m.at_ms),
                     "kind": kind,
                     "id": m.message_id.unwrap_or(m.key),
                     "text": self.redactor.redact(&m.text),
                 });
+                if let Some((which, answers)) = answers {
+                    entry[which] = answers;
+                }
                 if let Some(by) = by {
                     entry["by"] = json!(by);
                 }
@@ -2389,7 +2410,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "peek_session",
-                "Read a session newest first; shows a running turn. `on` is the machine; `also_on` others. `kind`: `sent` is yours, `by` which session; `handed`, for its turn to say; `unconfirmed` may have arrived: name the chat to recheck iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received`, `by` whom; `rested`: why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_blocked` (read, turn blocked), `steer_undelivered` (never). `since`, `until`, `limit`: no max; `older` pages on. Pass on verbatim: pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read a session newest first; shows a running turn. `on` is the machine; `also_on` others. `kind`: `sent` is yours, `by` which session; `handed`, for its turn to say; `unconfirmed` may have arrived: name the chat to recheck iMessages without resending. `not_sent` reached nobody; `received`, `by` whom; `rested`: why. `answers`: what it replies to; `in_thread_of`, only its thread's first. Guidance: `steer_pending`, `steer_delivered` (read), `steer_blocked` (then blocked), `steer_undelivered` (never). `older` pages on. Pass on verbatim: pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {

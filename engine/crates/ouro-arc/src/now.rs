@@ -3,10 +3,12 @@
 //! write, so nothing has to be copied anywhere for a session to know what another one just did.
 
 use crate::error::Result;
+use crate::query::leave_out_blocked;
 use crate::store::ArcStore;
 use crate::util::to_i64;
-use rusqlite::{Row, ToSql, params};
-use serde_json::Value;
+use rusqlite::{OptionalExtension, Row, ToSql, params};
+use serde_json::{Value, json};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MomentKind {
@@ -42,6 +44,20 @@ pub struct Moment {
     /// What was said, or the reason for a rest. A message that is only files says how many.
     pub text: String,
     pub at_ms: u64,
+    pub answers: Option<Answers>,
+}
+
+/// The message another one answers; [`ArcStore::answered`] reads what it said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answers {
+    pub id: String,
+    /// The transport names only the first message of the thread, whichever one was answered.
+    pub thread: bool,
+    transport: String,
+    conversation: String,
+    /// What the transport said its words were. A blocked turn held these too, so they're left out
+    /// for a message whose turn was.
+    quoted: Option<String>,
 }
 
 /// A point in the timeline: a time, or one moment in it. Two moments in the same millisecond
@@ -124,7 +140,9 @@ WITH moments AS (
               ELSE coalesce(json_extract(p.payload, '$.text'), json_extract(j.receipt, '$.reason'),
                   json_extract(j.receipt, '$.text')) END AS text,
          json_array_length(p.payload, '$.attachments') AS files,
-         iif(check_note.key IS NULL, coalesce(j.resolved_at_ms, j.attempted_at_ms), j.attempted_at_ms) AS at
+         iif(check_note.key IS NULL, coalesce(j.resolved_at_ms, j.attempted_at_ms), j.attempted_at_ms) AS at,
+         CAST(json_extract(p.payload, '$.in_reply_to') AS TEXT) AS answers,
+         NULL AS quoted, 0 AS refused, json_extract(j.receipt, '$.other_message_ids') AS also
   FROM side_effect_journal j LEFT JOIN side_effect_payloads p USING (idempotency_key)
   LEFT JOIN runtime_blobs check_note ON check_note.key = 'send-check:' || j.idempotency_key
   LEFT JOIN control_flags refused ON refused.name = 'refused:' || j.idempotency_key AND refused.value = 1
@@ -148,7 +166,14 @@ WITH moments AS (
                    FROM json_each(payload, '$.params.content_blocks') b
                    WHERE json_extract(b.value, '$.kind') = 'text'),
                   json_extract(payload, '$.message')) END,
-         json_array_length(payload, '$.params.attachments'), received_at_ms
+         json_array_length(payload, '$.params.attachments'), received_at_ms,
+         coalesce(nullif(trim(CAST(json_extract(payload, '$.params.transport_meta.reply_to.message_id') AS TEXT)), ''),
+                  iif(transport IN (SELECT value FROM json_each(?8)),
+                      nullif(trim(json_extract(payload, '$.params.thread_id')), ''), NULL)),
+         nullif(trim(json_extract(payload, '$.params.transport_meta.reply_to.text')), ''),
+         EXISTS (SELECT 1 FROM control_flags f
+                 WHERE f.name = 'turn-refused:' || inbound_journal.idempotency_key AND f.value = 1),
+         json_array(json_extract(payload, '$.params.transport_meta.message_guid'))
   FROM inbound_journal
   WHERE NOT ?6 AND idempotency_key NOT LIKE 'owed:%' AND received_at_ms BETWEEN ?2 AND ?4
 ), placed AS (
@@ -158,7 +183,11 @@ WITH moments AS (
   FROM moments
 ), spanned AS (
   SELECT kind, key, message_id, session, sender,
-         iif(trim(text) <> '', text, '[' || files || ' attached]') AS said, at
+         iif(trim(text) <> '', text, '[' || files || ' attached]') AS said, at,
+         nullif(answers, message_id) AS answers,
+         kind = 'received' AND quoted IS NULL AND trim(thread) = answers
+           AND transport IN (SELECT value FROM json_each(?8)) AS in_thread,
+         iif(refused, NULL, quoted) AS quoted, transport, conv, refused, also
   FROM placed
   WHERE session IS NOT NULL AND (?1 IS NULL OR session = ?1)
     AND (nullif(trim(text), '') IS NOT NULL OR files > 0)
@@ -211,6 +240,20 @@ WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
   AND sender IS NOT NULL AND (reaction IS NOT NULL
     OR CAST(json_extract(payload, '$.params.transport_meta.reply_to.message_id') AS TEXT) IN ids)
 ORDER BY seq DESC LIMIT 1";
+
+fn read_answers(r: &Row<'_>) -> rusqlite::Result<Option<Answers>> {
+    let (id, transport, conversation) = (r.get("answers")?, r.get("transport")?, r.get("conv")?);
+    let (Some(id), Some(transport), Some(conversation)) = (id, transport, conversation) else {
+        return Ok(None);
+    };
+    Ok(Some(Answers {
+        id,
+        thread: r.get::<_, Option<bool>>("in_thread")?.unwrap_or(false),
+        transport,
+        conversation,
+        quoted: r.get("quoted")?,
+    }))
+}
 
 impl ArcStore {
     /// Sends originally reported as uncertain, including any later verdict.
@@ -272,6 +315,7 @@ impl ArcStore {
                     sender: None,
                     text: r.get(2)?,
                     at_ms: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                    answers: None,
                 })
             })?;
             Ok(steers.collect::<rusqlite::Result<_>>()?)
@@ -334,8 +378,59 @@ impl ArcStore {
                 sender: r.get(4)?,
                 text,
                 at_ms: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+                answers: read_answers(r)?,
             })
         })
+    }
+
+    /// What the message each of these answers said, in the same order, without words the model
+    /// provider blocked. `None` where there is none, or nobody here knows its words.
+    pub fn answered(&self, answers: &[Option<&Answers>]) -> Result<Vec<Option<String>>> {
+        if answers.iter().all(Option::is_none) {
+            return Ok(vec![None; answers.len()]);
+        }
+        let wanted: Vec<_> = (answers.iter().enumerate())
+            .filter_map(|(at, a)| a.map(|a| (at, &a.transport, &a.conversation, &a.id)))
+            .collect();
+        // The last row for a message counts: a blocked one if there is any, else the newest.
+        let held: HashMap<usize, String> = self
+            .spanned(
+                &Span::default(),
+                "SELECT json_extract(w.value, '$[0]'), said FROM spanned s JOIN json_each(?7) w
+                   ON s.transport = json_extract(w.value, '$[1]')
+                  AND s.conv = json_extract(w.value, '$[2]')
+                  AND (s.message_id = json_extract(w.value, '$[3]')
+                    OR json_extract(w.value, '$[3]') IN (SELECT value FROM json_each(s.also)))
+                 ORDER BY s.refused, s.at",
+                &json!(wanted).to_string(),
+                |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)),
+            )?
+            .into_iter()
+            .filter_map(|(at, said)| Some((usize::try_from(at).ok()?, said)))
+            .collect();
+        let said = (answers.iter().enumerate())
+            .map(|(at, a)| (held.get(&at).cloned()).or_else(|| a.and_then(|a| a.quoted.clone())))
+            .collect();
+        self.read_transaction(|tx| leave_out_blocked(tx.conn(), said))
+    }
+
+    /// What the inbound message journaled as `key` answers.
+    pub fn answers_of(&self, key: &str) -> Result<Option<Answers>> {
+        let at: Option<i64> = self.read_transaction(|tx| {
+            let sql = "SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = ?1";
+            Ok(tx.conn().query_row(sql, [key], |r| r.get(0)).optional()?)
+        })?;
+        let Some(at) = at.and_then(|at| u64::try_from(at).ok()) else {
+            return Ok(None);
+        };
+        let span = Span {
+            since: Some(Mark::at(at)),
+            until: Some(Mark::at(at + 1)),
+            ..Span::default()
+        };
+        let sql = "SELECT * FROM spanned WHERE key = ?7";
+        let found = self.spanned(&span, sql, &key, read_answers)?;
+        Ok(found.into_iter().flatten().next())
     }
 
     fn spanned<T>(
