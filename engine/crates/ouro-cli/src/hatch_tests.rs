@@ -668,6 +668,16 @@ fn a_code_typed_on_a_phone_gives_the_new_agent_copilot() {
     let again = here.sign_in(&by_code());
     assert_eq!(again.data.unwrap()["already_here"], true);
     assert_eq!(*here.did.borrow(), ["started Juniper"]);
+
+    // One made on another account hears how to give it this one before the switch.
+    let mut other = Here::new();
+    other.hatch(&with(json!({})));
+    other.github = Some(json!({"access_token": "gho_made_up"}));
+    let said = other.hatch(&by_code()).summary;
+    let keep = "auth --agent Juniper --provider github-copilot --credential-stdin";
+    assert!(said.contains(keep), "{said}");
+    let now = other.sign_in(&by_code()).summary;
+    assert!(now.contains(keep), "{now}");
 }
 
 #[test]

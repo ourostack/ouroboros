@@ -531,6 +531,11 @@ fn thinks_with(answers: &Answers, daemon: &Daemon, word: &str) -> Thinks {
                 keep_key(word, asked_provider)
             )
         }
+        // A code sets up only a new agent.
+        None if answers.by_code && !has_account => format!(
+            "give a token for their Copilot on standard input to `{}` and ",
+            keep_key(word, asked_provider)
+        ),
         _ => String::new(),
     };
     let to =
