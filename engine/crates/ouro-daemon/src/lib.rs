@@ -6975,7 +6975,7 @@ impl Daemon {
         if settled_at_retirement {
             // Only guidance that arrived between the retirement snapshot and
             // mailbox closure can still need recording. Never queue a second wake.
-            if missed > 0 {
+            if missed > 0 && !arc.refuse_unjournaled(key, reason, &notes, now)? {
                 arc.refuse_turn(key, reason, None, &[], &notes, now)?;
             }
             self.mark_snapshots_dirty();
@@ -8953,6 +8953,57 @@ mod approval_durability_tests {
             entry["text"],
             "[words left out: the model provider blocked the turn that held this]"
         );
+    }
+
+    /// No journal holds an editor's turn, and a note can arrive while its last request runs.
+    #[test]
+    fn an_approved_turn_no_journal_holds_is_refused_with_a_note_it_never_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Arc::new(
+            Daemon::open(make_test_bundle(dir.path()))
+                .unwrap()
+                .with_extra_tools(Arc::new(DeployOnceTool(Arc::default()))),
+        );
+        let mut req = TurnRequest::new("mcp:local:editor", "the blocked words");
+        req.inbound_key = Some("editor".into());
+        req.trust = Trust::Family;
+        let first = SuspendThenOutageModel {
+            outage: AtomicBool::new(false),
+        };
+        let card = d
+            .run_turn_unjournaled(&req, &first, CancelToken::new())
+            .unwrap()
+            .approval
+            .unwrap();
+        let answer = ApprovalAnswer {
+            checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+            digest: card["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        let (helper, note) = (Arc::clone(&d), Arc::new(OnceLock::new()));
+        let id = note.clone();
+        let refusing = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
+            let steer = ToolCall {
+                id: "steer".into(),
+                name: "steer_session".into(),
+                input: json!({"session": "mcp:local:editor", "guidance": "TOO_LATE"}),
+            };
+            let told = helper
+                .run_tool_unattended("helper", Trust::Family, &steer)
+                .unwrap();
+            let told: Value = serde_json::from_str(&told.content).unwrap();
+            id.set(told["id"].as_str().unwrap().to_owned()).unwrap();
+            Err(ModelError::Refused("safety".into()))
+        }));
+        let ended = d
+            .decide_approval(&answer, None, LaneName::Outward, &refusing)
+            .unwrap();
+        assert_eq!(ended.status, "refused");
+        assert_eq!(ended.undelivered_guidance, 1);
+        let store = d.arc_store().unwrap();
+        let read = store.refused_steer_read(note.get().unwrap()).unwrap();
+        assert_eq!(read, Some(false));
     }
 
     #[test]

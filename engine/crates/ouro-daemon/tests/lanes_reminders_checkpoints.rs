@@ -1437,6 +1437,9 @@ fn a_habit_started_by_hand_never_sends_what_its_own_refused_run_saved() {
     });
     let model = Arc::clone(&inner) as Arc<dyn ModelExecutor>;
     daemon.set_lane_executors(LaneExecutorRegistry::new(Arc::clone(&model)).with_inner(model));
+    let now = daemon.clock().now_ms();
+    let (note, _, _) =
+        (daemon.outbound_recorder("steer_session")).note("habit:pulse", "helper", "1", "HELD", now);
     for session in ["first", "second"] {
         let mut by_hand = TurnRequest::new(session, r#"/tool run_habit_now {"id":"pulse"}"#);
         by_hand.trust = Trust::Family;
@@ -1448,6 +1451,11 @@ fn a_habit_started_by_hand_never_sends_what_its_own_refused_run_saved() {
     assert!(sent(1).contains("the blocked words"), "{}", sent(1));
     assert!(!sent(2).contains("the blocked words"), "{}", sent(2));
     assert!(sent(2).contains("blocked your turn"), "{}", sent(2));
+    // A note it was given goes with it, and doesn't count as delivered.
+    assert!(sent(1).contains("HELD"), "{}", sent(1));
+    assert!(!sent(2).contains("HELD"), "{}", sent(2));
+    let store = daemon.arc_store().unwrap();
+    assert_eq!(store.refused_steer_read(&note).unwrap(), Some(true));
 }
 
 /// Its instructions count in the size of a refused chat, as they do in any other turn: without

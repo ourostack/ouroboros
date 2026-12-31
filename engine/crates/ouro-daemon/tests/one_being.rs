@@ -3568,7 +3568,7 @@ fn a_steer_read_before_a_refusal_is_not_delivered_twice() {
     }
 }
 
-/// No journal holds a turn without a key, so the refusal's own record is all that keeps its saved
+/// No journal holds an editor's turn, so the refusal's own record is all that keeps its saved
 /// steps from the next request, and all that tells of a note it had read.
 #[test]
 fn a_blocked_turn_no_journal_holds_stays_out_when_a_save_fails() {
@@ -3579,14 +3579,16 @@ fn a_blocked_turn_no_journal_holds_stays_out_when_a_save_fails() {
     for failing in [history, record] {
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path());
-        let d = Arc::new(Daemon::open(&root).unwrap());
+        let d = Daemon::open(&root).unwrap();
         let db = ouro_arc::bundle_db_path(&root);
         let session = "mcp:local:unkept";
-        let (sender, at) = (d.clone(), db.clone());
+        d.run_turn(&TurnRequest::new(session, "hello"), &SyntheticModel)
+            .unwrap();
+        let note = json!({"session": session, "guidance": "HELD_NOTE"});
+        call(&d, "cli", "steer_session", note);
+        let at = db.clone();
         let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
             if step == 0 {
-                let note = json!({"session": session, "guidance": "HELD_NOTE"});
-                call(&sender, "cli", "steer_session", note);
                 let look = json!({"why": "the blocked words"});
                 return Ok(vec![
                     Block(ContentBlock::tool_use("look", "sense_status", look)),
@@ -3602,7 +3604,10 @@ fn a_blocked_turn_no_journal_holds_stays_out_when_a_save_fails() {
         }));
         let mut req = TurnRequest::new(session, "the blocked words");
         req.trust = Trust::Family;
-        let error = d.run_turn(&req, &model).unwrap_err();
+        req.inbound_key = Some("unkept".into());
+        let error = d
+            .run_turn_unjournaled(&req, &model, CancelToken::new())
+            .unwrap_err();
         let held = serde_json::to_string(&model.requests()[1].messages).unwrap();
         assert!(held.contains("HELD_NOTE"), "{held}");
         let conn = rusqlite::Connection::open(&db).unwrap();

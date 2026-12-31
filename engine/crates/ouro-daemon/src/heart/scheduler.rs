@@ -2705,6 +2705,7 @@ impl HabitRunner for LiveHabitRunner {
         };
         let opening =
             ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence);
+        crate::account_idle_notes(&cancel, &history);
         let outcome = run_turn_observed(
             &deps,
             &cfg,
