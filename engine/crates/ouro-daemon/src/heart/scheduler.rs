@@ -2897,6 +2897,7 @@ impl HabitRunner for LiveHabitRunner {
             on_step_complete: Some(&mut checkpoint),
             news: Some(&mut news),
             turn_id: None,
+            taken_over: None,
         };
         let outcome = run_turn_observed(
             &deps,

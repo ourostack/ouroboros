@@ -7821,6 +7821,7 @@ impl Daemon {
             on_step_complete: Some(&mut checkpoint),
             news: Some(&mut news),
             turn_id: Some(preparation.turn_id()),
+            taken_over: None,
         };
         account_idle_notes(&cancel, &history[..mine]);
         resume::restore_read_notes(&history[mine..], key, &cancel);
