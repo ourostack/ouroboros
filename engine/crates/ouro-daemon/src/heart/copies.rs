@@ -89,6 +89,10 @@ const NOTE_TURNS: u32 = 300;
 /// The cut-off runs this copy gave up ([`Copies::give_up_old_runs`]).
 const KIND_GIVEN_UP: &str = "given_up_runs";
 const GIT_LIMIT: Duration = Duration::from_secs(20);
+/// How many git limits old a lock in the notes' repository is before it counts as left by a git
+/// that died: 100 s here, well past the limit and its 5 s of grace, and sooner than [`SILENT`].
+/// Chosen on 2026-12-31 by the agent fixing #5729; a judgement, not a measurement.
+const LEFT_LOCK_AGE: u32 = 5;
 /// How long the vault may take, first sign-in included. Shorter than [`SILENT`], since no note
 /// goes out meanwhile.
 const VAULT_LIMIT: Duration = Duration::from_secs(120);
@@ -488,6 +492,8 @@ struct State {
     peers: BTreeMap<String, Peer>,
     /// When the other notes were last read.
     read_ms: u64,
+    /// When the last read of them began, whether or not it got them.
+    tried_ms: u64,
     /// When this copy's own note last reached the remote.
     noted_ms: u64,
     notes: u32,
@@ -776,6 +782,33 @@ fn unseal_bytes(line: &str, key: &XChaCha20Poly1305) -> Option<Vec<u8>> {
     key.decrypt(XNonce::from_slice(nonce), bytes).ok()
 }
 
+/// The git locks under `repo` last written over `age` ago, by this machine's clock.
+fn locks_older_than(repo: &Path, age: Duration) -> Vec<PathBuf> {
+    let mut old = Vec::new();
+    let mut dirs = vec![repo.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            // A link is neither followed nor removed, so nothing outside `repo` is touched.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file()
+                && path.extension().is_some_and(|e| e == "lock")
+                && entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|since| since > age))
+            {
+                old.push(path);
+            }
+        }
+    }
+    old
+}
+
 /// Machines whose note can't be read, with when each wrote it.
 type Unread = Vec<(String, u64)>;
 
@@ -871,6 +904,36 @@ impl Copies {
         c.args(["-c", "core.bare=true", "--git-dir=."]);
         c.args(args);
         run_until(c, stdin, limit, stop).map(|s| s.trim().to_string())
+    }
+
+    /// Runs a fetch or push, and once more if it failed with an old lock in the way, which is
+    /// removed first. A git that is killed leaves its lock, and every later one then fails on
+    /// it. The caller holds the repository: only this daemon writes it, one git at a time, so
+    /// no git of its own has the lock now.
+    fn git_past_left_locks(&self, args: &[&str]) -> Result<String, String> {
+        let first = self.git(args, None);
+        if first.is_ok() || self.stop.load(Ordering::SeqCst) {
+            return first;
+        }
+        let repo = self.place.repo();
+        let mut removed = false;
+        for lock in locks_older_than(&repo, self.git_limit * LEFT_LOCK_AGE) {
+            // Windows keeps one that a process still has open.
+            if std::fs::remove_file(&lock).is_ok() {
+                removed = true;
+                let name = lock.strip_prefix(&repo).unwrap_or(&lock);
+                self.log.emit(
+                    TelemetryEvent::new(
+                        "copies",
+                        "old_lock_removed",
+                        Level::Warn,
+                        self.clock.now_ms(),
+                    )
+                    .attr("lock", name.display().to_string()),
+                );
+            }
+        }
+        if removed { self.git(args, None) } else { first }
     }
 
     /// Makes the notes' repository.
@@ -1164,7 +1227,7 @@ impl Copies {
         let tree = self.git(&["mktree"], Some(""))?;
         let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
         let to = format!("+{commit}:{REFS}{}", self.place.machine);
-        self.git(&["push", "-q", &self.place.remote, &to], None)?;
+        self.git_past_left_locks(&["push", "-q", &self.place.remote, &to])?;
         let tidy = {
             let mut state = lock(&self.state);
             state.noted_ms = now;
@@ -1201,19 +1264,16 @@ impl Copies {
         let _git = lock(&self.git);
         let from = self.clock.now_ms();
         let refs = format!("+{REFS}*:{REFS}*");
-        let fetched = self.git(
-            &[
-                "fetch",
-                "-q",
-                "--prune",
-                "--no-tags",
-                // Else a bundle that is a partial clone has git keep every note for good.
-                "--no-filter",
-                &self.place.remote,
-                &refs,
-            ],
-            None,
-        );
+        let fetched = self.git_past_left_locks(&[
+            "fetch",
+            "-q",
+            "--prune",
+            "--no-tags",
+            // Else a bundle that is a partial clone has git keep every note for good.
+            "--no-filter",
+            &self.place.remote,
+            &refs,
+        ]);
         // Offline, what was last read still says who is around.
         let read = read_notes(&self.place);
         let fetched = fetched.and_then(|_| match read {
@@ -1303,11 +1363,13 @@ impl Copies {
                 state.settle_until = now + SETTLE;
             }
             state.read_ms = from;
+            state.tried_ms = from;
             state.blind_since = None;
             state.acts_blind = false;
         } else if !self.stop.load(Ordering::SeqCst) {
             // A read cut off because this copy stops says nothing of the remote.
             state.blind_since = state.blind_since.or(Some(now));
+            state.tried_ms = from;
         }
         // Only a read started with the sense back can release it. Time asleep alone
         // isn't an outage, and a failed push mustn't strand a returning listener.
@@ -1723,7 +1785,11 @@ impl Copies {
         // another copy may have done it while this one was busy.
         let person_waits = sense.is_some() && home.is_none();
         let look = ahead > 0 || (!person_waits && state.heard_within(now, SILENT));
-        if look && state.read_ms < first + ahead * TURN_TO_ACT {
+        // A fetch that fails for one ref still brings the others, but never moves `read_ms`.
+        // Once this copy acts without a whole read, as [`State::unsure`] says, a try is enough.
+        let blind = state.misses_word(now) && !state.unsure(now);
+        let looked = if blind { state.tried_ms } else { state.read_ms };
+        if look && looked < first + ahead * TURN_TO_ACT {
             drop(state);
             self.kick();
             return Say::Wait;
