@@ -270,7 +270,8 @@ vi.mock("os", async () => {
   }
 })
 
-import { main, writeCliAsyncAssistantMessage } from "../../senses/cli"
+import { main, showTurnEnding, writeCliAsyncAssistantMessage } from "../../senses/cli"
+import { TuiStore, createTuiCallbacks } from "../../senses/cli/tui-store"
 
 // ── helpers ──
 
@@ -1017,6 +1018,37 @@ describe("agent.ts main() - onKick and toolChoiceRequired", () => {
 
     expect(runAgentCalls.length).toBe(1)
     expect(runAgentCalls[0][4]).toEqual(expect.objectContaining({ traceId: expect.any(String) }))
+  })
+
+  it.each([
+    { name: "the error it ended with", result: {}, shown: ["Error: it broke"], hidden: [] },
+    { name: "the failover message in place of the error", result: { failoverMessage: "Switch to another provider?" }, shown: ["Switch to another provider?"], hidden: ["it broke"] },
+    { name: "why a stranger was turned away", result: { gateResult: { allowed: false, reason: "stranger_first_reply", autoReply: "I don't know you yet." } }, shown: ["I don't know you yet."], hidden: [] },
+  ])("shows $name once after a failed turn", async ({ result, shown, hidden }) => {
+    setupBasic({ inputSequence: ["hello"] })
+    mocks.handleInboundTurn.mockImplementation(async (input: any) => {
+      input.callbacks.onError(new Error("it broke"), "terminal")
+      return { gateResult: { allowed: true }, turnOutcome: "errored", ...result }
+    })
+    await testMain(undefined, { pasteDebounceMs: 0 })
+    const output = [...stdoutChunks, ...stderrChunks].join("")
+    for (const text of shown) expect(output.split(text)).toHaveLength(2)
+    for (const text of hidden) expect(output).not.toContain(text)
+  })
+
+  it("keeps what a turn ended with inside the terminal app, which would draw over anything else", () => {
+    const store = new TuiStore()
+    const callbacks = createTuiCallbacks(store)
+    showTurnEnding(callbacks, { error: new Error("it broke") })
+    callbacks.flushMarkdown()
+    expect(store.live.errorMessage).toContain("it broke")
+
+    showTurnEnding(callbacks, { failoverMessage: "Switch to another provider?", error: new Error("it broke") })
+    callbacks.flushMarkdown()
+    showTurnEnding(callbacks, { error: null, autoReply: "I don't know you yet." })
+    callbacks.flushMarkdown()
+    expect(store.completedMessages.map(m => m.content)).toEqual(["Switch to another provider?", "I don't know you yet."])
+    expect([...stdoutChunks, ...stderrChunks].join("")).not.toMatch(/it broke|another provider|know you yet/)
   })
 
   it("warns on stderr when assistant response is empty", async () => {
