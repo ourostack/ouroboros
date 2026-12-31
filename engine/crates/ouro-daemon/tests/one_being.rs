@@ -2100,9 +2100,8 @@ fn a_busy_board_keeps_every_gap_on_its_asks_line() {
         "desk/show/open-day/task.md",
         "---\nstatus: processing\n---\n",
     );
-    let d = Daemon::open(&root)
-        .unwrap()
-        .with_clock(Arc::new(ManualClock::new(T1430)));
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
     let arc = d.arc_store().unwrap();
     let mut prompt = String::from("Read show/open-day.");
     for n in 1..=24 {
@@ -2126,16 +2125,27 @@ fn a_busy_board_keeps_every_gap_on_its_asks_line() {
         24,
         "{seen}"
     );
-    assert_eq!(
-        seen.matches("task crew: #1 paint; #3 inspect").count(),
-        24,
-        "{seen}"
+    // The steps with work on them are counted, and one call says what that work is.
+    assert_eq!(seen.matches(", 2 covered; on ").count(), 24, "{seen}");
+    clock.advance(1);
+    let all = asked(
+        &d,
+        "cli:reader",
+        Trust::Family,
+        r#"/tool track_promise {"action":"list"}"#,
     );
-    // One line per ask, one for their card and a shared hint, not a line per step.
+    let all = serde_json::to_string(&all.last().unwrap().messages).unwrap();
+    assert_eq!(
+        all.matches("task crew: #1 paint; #3 inspect").count(),
+        24,
+        "{all}"
+    );
+    // One line per ask, one for their card, one for what is counted and a shared hint, not a line
+    // per step.
     let now = seen.split_once("now (your other sessions").unwrap().1;
     assert_eq!(
         now.lines().filter(|l| l.starts_with("- ")).count(),
-        26,
+        27,
         "{seen}"
     );
 }
