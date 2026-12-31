@@ -10,6 +10,7 @@ pub mod build;
 pub mod console;
 pub mod effort;
 pub mod exec;
+pub mod family_review;
 pub mod friend_files;
 pub mod hooks;
 pub mod macos_keychain;

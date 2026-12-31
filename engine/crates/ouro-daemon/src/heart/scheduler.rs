@@ -1448,6 +1448,9 @@ impl BackgroundScheduler {
             }
             self.undo_quiet_hours(arc, now_ms, report);
         }
+        if let Err(e) = self.daemon.start_family_reviews(arc, now_ms) {
+            report.errors.push(e.to_string());
+        }
 
         let tasks = match arc.list_scheduled_tasks() {
             Ok(tasks) => tasks,

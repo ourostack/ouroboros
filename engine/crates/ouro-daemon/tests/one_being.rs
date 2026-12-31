@@ -2647,8 +2647,8 @@ fn a_family_request_with_only_a_short_title_never_guesses_the_target() {
     let other = call_as(&d, "a2a:other", Trust::Friend, "family_request", check);
     assert!(other.is_string() && !other.to_string().contains("Orchard"));
     assert_eq!(
-        call(&d, "owner", "family_request", json!({}))["pending"],
-        json!([id])
+        call(&d, "owner", "family_request", json!({}))["pending"][0]["id"],
+        id
     );
 }
 
