@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1]
     env:
       RUSTFLAGS: "-C debuginfo=0 -C instrument-coverage"
       OURO_SIM_SEEDS: "2"
@@ -36,28 +36,18 @@ jobs:
         env:
           LLVM_PROFILE_FILE: /dev/null
         run: cargo nextest run --workspace --locked --no-run
-      - name: run
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: ${{ github.workspace }}/engine/tools/ten/wrap.sh
-          LLVM_PROFILE_FILE: /dev/null
-        run: |
-          cargo nextest run --workspace --locked --partition hash:${{ matrix.shard }}/8 --test-threads 8 --status-level fail --final-status-level fail 2>&1 | tail -150 || true
-          ls $COV/out | wc -l; du -sh $COV/out
-          tar -C $COV -cf $RUNNER_TEMP/out-${{ matrix.shard }}.tar out
       - name: map
-        if: matrix.shard == 1
         run: |
-          printf 'ouro\n:ir\n' > empty.proftext; mkdir -p e; T=$(ls target/debug/deps/ouro_core-* | grep -v '\.' | head -1)
-          LLVM_PROFILE_FILE=e/x.profraw $T --list >/dev/null; $PROFDATA merge -sparse e/x.profraw -o e/x.profdata
-          mapfile -t B < <(find target/debug/deps target/debug -maxdepth 1 -type f -perm -u+x ! -name '*.so' ! -name '*.d' ! -name '*.rlib')
-          ls -la "${B[@]}" | awk '{print $5,$9}'
+          printf 'ouro\n:ir\n' > empty.proftext; mkdir -p e
+          LLVM_PROFILE_FILE=/dev/null cargo nextest list --workspace --locked --list-type binaries-only --message-format json > bins.json
+          mapfile -t B < <(python3 -c "import json;d=json.load(open('bins.json'));s={b['binary-path'] for b in d['rust-binaries'].values()};s|={d['rust-build-meta']['target-directory']+'/'+x['path'] for v in d['rust-build-meta'].get('non-test-binaries',{}).values() for x in v if x['kind']=='bin-exe'};print('\n'.join(sorted(s)))")
+          echo "${#B[@]} programs"; ls -la "${B[@]}" | awk '{print $5,$9}'
+          LLVM_PROFILE_FILE=e/x.profraw "${B[0]}" --list >/dev/null; $PROFDATA merge -sparse e/x.profraw -o e/x.profdata
           python3 tools/ten/map.py $LLVMCOV e/x.profdata $RUNNER_TEMP/map.tsv.gz "${B[@]}"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: reach-${{ matrix.shard }}
+          name: map
           path: |
-            ${{ runner.temp }}/out-*.tar
             ${{ runner.temp }}/map.tsv.gz
-            engine/target/nextest/default/junit.xml
           retention-days: 14
