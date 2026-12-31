@@ -181,6 +181,40 @@ fn a_reply_to_the_agents_message_quotes_it() {
     chat.client.shutdown();
 }
 
+/// Its words would get this turn blocked too, but the agent still knows whose message it was.
+#[test]
+fn a_reply_to_a_blocked_message_says_so_without_its_words() {
+    let chat = Chat::open("ok");
+    let block = |guid: &str| {
+        let key = format!("imessage:imessage:{guid}");
+        (chat.rig.store)
+            .refuse_turn(&key, "safety", None, &[], &Default::default(), 1)
+            .unwrap();
+    };
+    let gone = "[words left out: the model provider blocked your turn on it]";
+    chat.say(DM, "dana-ext", "in-1", "SECRET", json!({}));
+    block("in-1");
+    chat.reply(DM, "dana-ext", "in-2", "well?", "in-1");
+    let said = format!("[replying to their own message: {gone} (message in-1)]\nwell?");
+    assert_eq!(chat.last(), said);
+    // A sense that quotes it itself.
+    let quoting = json!({"reply_to": {"message_id": "in-1", "text": "SECRET"}});
+    chat.say(DM, "dana-ext", "in-3", "hello?", quoting);
+    assert!(chat.last().contains(gone) && !chat.last().contains("SECRET"));
+    // The newest message of the thread they answer in is still named.
+    chat.write("dana-ext", "t-1", -9, "plans", None);
+    chat.write("dana-ext", "t-2", -8, "SECRET too", Some("t-1"));
+    block("t-2");
+    chat.write("dana-ext", "t-3", -7, "so?", Some("t-1"));
+    let last = chat.last();
+    assert!(!last.contains("SECRET"), "{last}");
+    assert!(
+        last.contains("plans") && last.contains(gone) && last.contains("t-2"),
+        "{last}"
+    );
+    chat.client.shutdown();
+}
+
 #[test]
 fn a_reply_to_their_own_message_says_so() {
     let chat = Chat::open("ok");

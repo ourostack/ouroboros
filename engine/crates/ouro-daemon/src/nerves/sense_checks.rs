@@ -503,6 +503,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
     let opts = QueryOptions {
         max_rows: 1,
         max_bytes: 16 * 1024,
+        without_blocked: false,
     };
     let Ok(rows) = query_readonly_sql(db, &sql, opts).map(|r| r.rows) else {
         return SenseActivity::default();
