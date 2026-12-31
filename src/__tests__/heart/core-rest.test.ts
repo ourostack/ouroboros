@@ -1107,7 +1107,11 @@ describe("rest tool in runAgent", () => {
     ["settle", "The private pass isn't queued."],
     ["plain text", "I haven't started the private pass."],
     ["plain text", "The private pass isn't queued."],
-    ["settle", "The private pass hasn't started, and nothing is queued."],
+    ["settle", "The private pass hasn’t started, and nothing is queued."],
+    ["settle", "No private work was started. Ask me again later and I'll do it."],
+    ["plain text", "I haven't started the private pass. I can pick it up later if you ask."],
+    ["settle", "I ran out of steps before starting the private pass."],
+    ["plain text", "I ran out of steps before I could start the private pass."],
   ])("out of steps, lets the person hear by %s that no private work is coming: %s", async (how, answer) => {
     const { result, execTool } = await outOfSteps([toSelf(), how === "settle" ? makeStream(settleChunks(answer)) : plain(answer)])
 
@@ -1116,12 +1120,19 @@ describe("rest tool in runAgent", () => {
     expect(requestAt(-1)).not.toMatch(/Create a typed ponder packet|Call ponder/)
     expect(mockCreate).toHaveBeenCalledTimes((await import("../../heart/core")).MAX_PROVIDER_ITERATIONS + 1)
     expect(result.outcome).toBe("settled")
+    if (how === "settle") expect(result.completion?.answer).toBe(answer)
   })
 
   it.each([
     ["settle", "The private pass isn't lost, it's queued."],
     ["plain text", "The private pass is queued, not lost."],
     ["settle", "I'll tell you when the private work is checked and complete."],
+    ["settle", "I don't have an answer yet because the private pass is queued."],
+    ["plain text", "I can't answer now because the private pass is queued."],
+    ["settle", "The private pass isn't finished yet."],
+    ["settle", "I haven't started writing the answer, but the private pass is running."],
+    ["plain text", "Before I queued the private pass I checked the folder."],
+    ["settle", "I'll come back to you with it."],
   ])("out of steps, still turns down by %s a claim that private work is queued, without asking for ponder", async (how, claim) => {
     const { result } = await outOfSteps([toSelf(), how === "settle" ? makeStream(settleChunks(claim)) : plain(claim), makeStream(settleChunks("No private work was started."))])
 

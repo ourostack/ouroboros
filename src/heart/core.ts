@@ -1309,26 +1309,44 @@ function privateReturnAckLeakError(answer: string | undefined, heldTokens: Reado
   return null
 }
 
-const PRIVATE_RETURN_CLAIM = /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/
-
-function claimsPrivateReturnQueued(answer: string | undefined): boolean {
-  if (!answer) return false
+function claimsPrivateReturnQueued(answer: string): boolean {
   const normalized = answer.toLowerCase()
-  return PRIVATE_RETURN_CLAIM.test(normalized)
+  return /\b(queued|queue|will return|return when|when .*complete|when .*completes|private pass|private runtime completes|inner dialog completes|later)\b/.test(normalized)
     && /\b(private|inner|return|queued|later)\b/.test(normalized)
 }
 
 /**
- * Whether every part of the answer that speaks of private work denies it: "the private pass isn't queued" does, "it's queued, not lost"
- * doesn't. In a part that names only the pass, as in "the private pass hasn't started", the denial may follow the name.
+ * Words that say outright that private work was never started: "haven't yet started", "no private work was done", "before I could queue it".
+ * Only small words may stand between, so "I don't have the answer from the pass I started" isn't one, and neither is "isn't done yet".
  */
-function deniesPrivateReturn(answer: string): boolean {
-  const parts = answer.toLowerCase().split(/[.!?;:,\n\u2013\u2014]|\b(?:and|but|so)\b/).filter((part) => PRIVATE_RETURN_CLAIM.test(part))
-  return parts.length > 0 && parts.every((part) => {
-    const text = part.replaceAll("private pass", "private work")
-    const claim = PRIVATE_RETURN_CLAIM.exec(text)
-    return /\b(?:not|no|never|nothing|cannot|unable)\b|n['\u2019]t\b/.test(claim ? text.slice(0, claim.index) : text)
+const NEVER_STARTED = (() => {
+  const small = "(?:\\s+(?:yet|even|actually|ever|been|be|being|able|to|have|has|had|was|were|is|a|the|this|that|it|i|we|you|of|for|chance|time|steps|left|private|inner|work|pass|thinking|review|research|could))*\\s+"
+  const starting = "(?:starting|beginning|queuing|queueing|launching|scheduling|creating|running)"
+  const started = `(?:${starting}|start|started|begin|begun|began|queue|queued|launch|launched|schedule|scheduled|create|created|run)`
+  return new RegExp(`(?:${[
+    `(?:n't|\\b(?:not|never|cannot|unable))${small}(?:${started}|get to|got to)`,
+    `\\b(?:no|nothing|none)${small}(?:${started}|done|happened)`,
+    `\\b(?:before|without)${small}(?:${starting}|could ${started})`,
+  ].join("|")})\\b(?:\\s+n?or\\s+${started}\\b)*`, "g")
+})()
+
+/** Whether some clause says, or lets the person expect, that private work is queued, running or coming back. */
+function assertsPrivateWork(answer: string): boolean {
+  return answer.toLowerCase().replaceAll("\u2019", "'").split(/[.!?;\n]/).some((sentence) => {
+    const offered = /\b(?:if you|ask me|when you|once you|say so|tell me)\b/.test(sentence)
+    return sentence.split(/[,:\u2013\u2014]|\b(?:and|but|so|because|since|while|though|although)\b/).some((clause) => {
+      const said = clause.replace(NEVER_STARTED, "")
+      return /\b(?:queued|scheduled)\b|\bin the queue\b/.test(said)
+        || (/\b(?:private|inner|pass|it)\b/.test(said) && /\b(?:started|begun|began|launched|running|under ?way|in progress)\b/.test(said))
+        || /\b(?:when|once|as soon as|after)\s+(?!you\b|i\b).*\b(?:completed?|completes|done|finish(?:es|ed)|ready)\b/.test(said)
+        || (!offered && /(?:\bwill|'ll|\bgoing to)\b.*\b(?:return|come back|get back|report back|follow up|later)\b/.test(said))
+    })
   })
+}
+
+/** Whether the answer says outright that the private work was never started. "It isn't finished yet" doesn't. */
+function deniesPrivateWork(answer: string): boolean {
+  return answer.toLowerCase().replaceAll("\u2019", "'").search(NEVER_STARTED) >= 0
 }
 
 const PRIVATE_RETURN_NOT_QUEUED = "nothing was queued in this turn, and ponder is closed for the rest of it. Say plainly that no private work was started, and what you can tell them now."
@@ -1338,13 +1356,15 @@ function privateReturnMissingPonderError(input: {
   answer: string | undefined
   sawPonder: boolean
   guestTurn: boolean
-  /** Whether the next step can no longer call ponder. Asked only about a claim, because asking may extend the step budget. */
+  /** Whether ponder is closed from this step on. Asked only about an answer that speaks of private work, because asking may extend the step budget. */
   ponderClosed: () => boolean
 }): string | null {
   if (input.sawPonder) return null
   if (!looksLikePrivateReturnRequest(input.latestUserRequest)) return null
-  if (!claimsPrivateReturnQueued(input.answer)) return null
-  if (input.ponderClosed()) return deniesPrivateReturn(input.answer!) ? null : PRIVATE_RETURN_NOT_QUEUED
+  if (!input.answer) return null
+  const asserted = assertsPrivateWork(input.answer)
+  if (!claimsPrivateReturnQueued(input.answer) && !(asserted && input.ponderClosed())) return null
+  if (input.ponderClosed()) return asserted || !deniesPrivateWork(input.answer) ? PRIVATE_RETURN_NOT_QUEUED : null
   if (input.guestTurn) return "this turn can't queue private work, so nothing was queued. say what you can do for them now, or file await_condition if something has to happen first; then settle without saying it is queued."
   return "private-return acknowledgement claimed work was queued, but no ponder packet was created this turn. Call ponder(action=create, ...) first so the return has a packet, return obligation, and private-runtime wake; then settle with only a queued acknowledgement. If you cannot create the packet, ask a blocking clarification without saying it is queued."
 }
