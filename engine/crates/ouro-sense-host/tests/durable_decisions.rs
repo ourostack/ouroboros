@@ -944,6 +944,46 @@ fn a_pending_approval_still_answers_after_a_restart() {
     third.host.shutdown();
 }
 
+/// The card and the yes can be somewhere else in the chat; the answer is still about what was
+/// asked. A restart between them doesn't lose the place.
+#[test]
+fn an_approved_answer_goes_where_the_question_was_asked() {
+    for (asked_in, said_in, under) in [
+        (Some("t1"), None, Some("m1")),
+        (Some("t1"), Some("t2"), Some("m1")),
+        (None, Some("t2"), None),
+        (None, None, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let written = |key: &str, id: &str, text: &str, thread: Option<&str>| {
+            let mut p = dm(key, text);
+            p.transport_meta["message_id"] = json!(id);
+            if let Some(root) = thread {
+                p.transport_meta["reply_to"] = json!({"message_id": root});
+            }
+            p
+        };
+        let first = host_on(dir.path(), &clock, approval_runner());
+        let (client, rec) = connected(&first);
+        (client.send_inbound(&written("a1", "m1", "deploy it", asked_in))).unwrap();
+        assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+        assert_eq!(rec.outbound.lock().unwrap()[0].in_reply_to, None);
+        stop(first, client);
+
+        let second = host_on(dir.path(), &clock, approval_runner());
+        let (client, rec) = connected(&second);
+        (client.send_inbound(&written("a2", "m2", "1", said_in))).unwrap();
+        assert!(second.host.wait_idle(T), "{}", idle_report(&second));
+        let sent: Vec<_> = (rec.outbound.lock().unwrap().iter())
+            .map(|o| (o.text.clone(), o.in_reply_to.clone()))
+            .collect();
+        let answer = ("approved=true".to_string(), under.map(String::from));
+        assert_eq!(sent, [answer], "{asked_in:?} {said_in:?}");
+        stop(second, client);
+    }
+}
+
 #[test]
 fn an_expired_approval_is_not_opened_again_after_a_restart() {
     let dir = tempfile::tempdir().unwrap();

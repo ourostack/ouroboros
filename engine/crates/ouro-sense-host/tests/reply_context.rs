@@ -57,7 +57,7 @@ impl Chat {
             FnRunner::new(move |req, _| {
                 s.lock().unwrap().push(req.text.clone());
                 g.lock().unwrap().push(req.group.clone());
-                TurnReply::Text(reply.into())
+                TurnReply::from_text(reply.into())
             }),
             |cfg| {
                 cfg.senses.push(SenseBinding::new(

@@ -134,7 +134,7 @@ impl TelegramApi {
                 } else {
                     code::TERMINAL
                 };
-                Err(RpcError::new(c, format!("telegram {method_name}: {desc}")))
+                Err(refused(c, method_name, &desc))
             }
             Err(_) => Err(RpcError::new(
                 code::RETRYABLE,
@@ -477,5 +477,14 @@ fn parse_envelope(method_name: &str, raw: &str) -> Result<Value, RpcError> {
     } else {
         code::TERMINAL
     };
-    Err(RpcError::new(c, format!("telegram {method_name}: {desc}")))
+    Err(refused(c, method_name, desc))
+}
+
+/// Only a message's first part quotes, so when the quoted message is gone nothing of it was sent.
+fn refused(code: i64, method_name: &str, desc: &str) -> RpcError {
+    let mut error = RpcError::new(code, format!("telegram {method_name}: {desc}"));
+    if desc.contains("message to be replied not found") {
+        error.data = Some(json!({"nothing_sent": true}));
+    }
+    error
 }
