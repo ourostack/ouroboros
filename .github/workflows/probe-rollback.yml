@@ -1,0 +1,55 @@
+name: probe-rollback
+on:
+  push:
+    branches: ["probe/busy-peer-refused-send-6"]
+permissions:
+  contents: read
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        # The newest release, which lacks #5773, and main just before this change, which has it.
+        older: [v2-2.0.318, 2c80fa1009b927ffe013251e99dc273930e96dfb]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - run: cargo build --locked -p ouro-cli -p sense-a2a
+        working-directory: engine
+      - name: Get the older version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLDER: ${{ matrix.older }}
+        run: |
+          mkdir -p old dl
+          case "$OLDER" in
+            v2-*)
+              gh release download "$OLDER" -p '*x86_64-unknown-linux-gnu.tar.gz' -D dl
+              tar -xzf dl/*.tar.gz -C old ;;
+            *)
+              git worktree add --detach "$RUNNER_TEMP/older-src" "$OLDER"
+              (cd "$RUNNER_TEMP/older-src/engine" && cargo build --locked -p ouro-cli -p sense-a2a)
+              cp "$RUNNER_TEMP/older-src/engine/target/debug/ouro-v2" "$RUNNER_TEMP/older-src/engine/target/debug/sense-a2a" old/ ;;
+          esac
+          find old -maxdepth 3 | head -40
+      - name: Run every case at once
+        run: |
+          old=$(dirname "$(find "$PWD/old" -type f -name ouro-v2 | head -1)")
+          ls "$old"
+          "$old/ouro-v2" --version; engine/target/debug/ouro-v2 --version
+          export BACKPRESSURE=$(grep -oP 'BACKPRESSURE: i64 = \K-?\d+' engine/crates/ouro-sense-sdk/src/protocol.rs)
+          echo "code $BACKPRESSURE"
+          pids=""
+          for c in arrives rollback rollback-return gives-up upgrade; do
+            python3 probe/rollback.py engine/target/debug "$old" "$RUNNER_TEMP/$c" "$c" > "$c.log" 2>&1 & pids="$pids $c:$!"
+          done
+          bad=0
+          for p in $pids; do wait "${p#*:}" || bad=1; done
+          for p in $pids; do echo "::group::${p%%:*}"; cat "${p%%:*}.log"; echo "::endgroup::"; done
+          grep -H PASS ./*.log || true
+          { echo "bad=$bad"; grep -H PASS ./*.log; grep -H 'AssertionError' ./*.log; } >> "$GITHUB_STEP_SUMMARY" || true
+          echo "VERDICT bad=$bad"
+          exit $bad
