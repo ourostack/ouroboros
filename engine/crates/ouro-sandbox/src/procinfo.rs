@@ -33,13 +33,37 @@ pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
 }
 
 /// The process with this pid, or `None` when there is none. An error means the look itself failed,
-/// which says nothing about the process. This asks the kernel what `ps` asks it, so it needs no
-/// new process.
+/// which says nothing about the process.
 #[cfg(target_os = "macos")]
 pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
-    /// `struct kinfo_proc` (<sys/sysctl.h>), which starts with the start time's seconds.
+    let Some(info) = kernel_info(pid)? else {
+        return Ok(None);
+    };
+    let [a, b, c, d, e, f, g, h, ..] = info.start;
+    Ok(Some(ProcInfo {
+        start_token: fnv(&ps_start(i64::from_ne_bytes([a, b, c, d, e, f, g, h]))?),
+        zombie: info.zombie,
+    }))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct KernelInfo {
+    /// The start time as the kernel keeps it: seconds, then microseconds.
+    pub start: [u8; 16],
+    pub zombie: bool,
+    pub parent: u32,
+    pub group: u32,
+}
+
+/// Asks the kernel what `ps` asks it, so it needs no new process and answers for every user's
+/// processes. `proc_pidinfo` refuses for those that run as another user, such as `top`.
+#[cfg(target_os = "macos")]
+pub(crate) fn kernel_info(pid: u32) -> std::io::Result<Option<KernelInfo>> {
+    /// `struct kinfo_proc` (<sys/sysctl.h>), which starts with the start time.
     const SIZE: usize = 648;
     const STATE: usize = 36;
+    const PARENT: usize = 560;
+    const GROUP: usize = 564;
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return Ok(None);
     };
@@ -62,11 +86,14 @@ pub fn inspect(pid: u32) -> std::io::Result<Option<ProcInfo>> {
     if asked != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    match (len, found.first_chunk()) {
-        (0, _) => Ok(None),
-        (SIZE, Some(seconds)) => Ok(Some(ProcInfo {
-            start_token: fnv(&ps_start(i64::from_ne_bytes(*seconds))?),
+    let number = |at: usize| found[at..].first_chunk().map(|b| u32::from_ne_bytes(*b));
+    match (len, found.first_chunk(), number(PARENT), number(GROUP)) {
+        (0, ..) => Ok(None),
+        (SIZE, Some(start), Some(parent), Some(group)) => Ok(Some(KernelInfo {
+            start: *start,
             zombie: u32::from(found[STATE]) == libc::SZOMB,
+            parent,
+            group,
         })),
         _ => Err(std::io::ErrorKind::InvalidData.into()),
     }
@@ -439,8 +466,8 @@ pub(crate) fn group_left(pid: u32) -> bool {
 
 /// Signals the process `to`, or the group `-to` when it is negative.
 #[cfg(unix)]
-fn send(to: i32, signal: i32) -> std::io::Result<bool> {
-    // SAFETY: `kill` takes plain integers and no pointers, and the one caller passes neither 0,
+pub(crate) fn send(to: i32, signal: i32) -> std::io::Result<bool> {
+    // SAFETY: `kill` takes plain integers and no pointers, and the callers pass neither 0,
     // 1 nor -1, so this can never signal every process.
     #[allow(unsafe_code)]
     if unsafe { libc::kill(to, signal) } == 0 {
