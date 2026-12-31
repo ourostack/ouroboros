@@ -2198,6 +2198,11 @@ pub(crate) fn live_client_for(root: &Path) -> Option<Reach> {
 /// check takes milliseconds.
 pub(crate) const SOON: Duration = Duration::from_secs(2);
 
+/// How long `status` gives a daemon that has just missed [`SOON`] to take the use, and then to say
+/// it counted it. A request it took stays with it, to be counted once it gets there. Copilot chose
+/// 100 ms on 2026-12-28 (ourostack/ouroboros#4710), a guess: the person has waited long enough.
+const LEFT_WITH_A_SILENT_DAEMON: Duration = Duration::from_millis(100);
+
 /// How long a daemon that runs and doesn't answer is waited for. Lane work-stays-on-its-mac chose a
 /// minute on 2026-12-24 (ourostack/ouroboros#3529), a guess: a Mac with load averages above 100 took
 /// longer than one health check allows, and a person is told within a minute or so.
@@ -7157,11 +7162,11 @@ pub fn run_printing(
             if about_default_agent(command, args) {
                 let _ = resolve_bundle_dir(&refused);
             }
-            record_cli_use(&refused, out.exit);
+            record_cli_use(&refused, out.exit, SOON);
             return out;
         }
     };
-    let mut counted = true;
+    let mut count_within = Some(SOON);
     let out = match execute(&parsed, stdin, stdout) {
         Ok(ExecResult::ProtocolDone) => Output {
             stdout: String::new(),
@@ -7183,13 +7188,16 @@ pub fn run_printing(
         },
         Ok(ExecResult::Outcome { mut outcome, text } | ExecResult::Exact { mut outcome, text }) => {
             let text = name_agent_in_follow_ups(&parsed, &mut outcome, text);
-            // Only the daemon that answered can count this use. A stale address
-            // must not delay a startup report or receive a write.
-            counted = parsed.command != "status"
-                || outcome
-                    .data
-                    .as_ref()
-                    .is_some_and(|d| d["daemon_addr"].is_string());
+            if parsed.command == "status" {
+                let data = outcome.data.as_ref();
+                // Only a running daemon can count this use. One that is starting or gone
+                // is not asked. A failed status doesn't say which, so it isn't counted (#5258).
+                if !data.is_some_and(|d| d["daemon_running"] == true) {
+                    count_within = None;
+                } else if data.is_some_and(|d| d["daemon_silent"].is_object()) {
+                    count_within = Some(LEFT_WITH_A_SILENT_DAEMON);
+                }
+            }
             render_outcome(&outcome, text, parsed.json)
         }
         Err(mut u) => {
@@ -7200,8 +7208,8 @@ pub fn run_printing(
         }
     };
     print(&out);
-    if counted {
-        record_cli_use(&parsed, out.exit);
+    if let Some(wait) = count_within {
+        record_cli_use(&parsed, out.exit, wait);
     }
     out
 }
@@ -7373,8 +7381,8 @@ pub(crate) fn name_agent_in_commands(text: &str, who: &str) -> String {
 /// Counts a command about an agent in that agent's usage ledger (`ouro-v2 ax usage`): a refusal or
 /// failure is an error; a command that ran and reported findings worked. The running daemon
 /// is the ledger's one writer, so with no daemon up the use goes uncounted and the CLI never
-/// writes the database itself.
-fn record_cli_use(p: &Parsed, exit: i32) {
+/// writes the database itself. The daemon is given `wait` to say it did.
+fn record_cli_use(p: &Parsed, exit: i32, wait: Duration) {
     if (p.command == "help" && exit == EXIT_DONE)
         || (p.command == "up" && has(p, "foreground") && exit == EXIT_ERROR)
     {
@@ -7394,7 +7402,7 @@ fn record_cli_use(p: &Parsed, exit: i32) {
         return;
     }
     // A slow daemon counts it later; the person has their answer and shouldn't wait for that.
-    let client = ControlClient::from_descriptor(&desc).with_read_timeout(SOON);
+    let client = ControlClient::from_descriptor(&desc).within(wait);
     let _ = client.record_use(
         "cli",
         &p.command,
