@@ -2242,13 +2242,16 @@ impl ArcStore {
         self.record_local("rest", &key, note, now_ms)
     }
 
-    /// How many calls from the number `from` are noted under `stranger:call:<call>`.
-    pub fn stranger_calls(&self, from: &str) -> Result<u64> {
+    /// How many times the number `from` has rung, answered or not. Calls the agent placed to it
+    /// aren't among them.
+    pub fn rings_from(&self, from: &str) -> Result<u64> {
         self.read_transaction(|tx| {
             Ok(tx.conn().query_row(
-                "SELECT count(*) FROM side_effect_journal
-                 WHERE idempotency_key > 'stranger:call:' AND idempotency_key < 'stranger:call;'
-                   AND json_extract(receipt, '$.from') = ?1",
+                "SELECT count(DISTINCT json_extract(payload, '$.params.conversation_id'))
+                 FROM inbound_journal
+                 WHERE transport = 'voice_pstn'
+                   AND json_extract(payload, '$.params.sender_external_id') = ?1
+                   AND json_extract(payload, '$.params.transport_meta.direction') = 'inbound'",
                 [from],
                 |r| r.get(0),
             )?)

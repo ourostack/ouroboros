@@ -1,5 +1,5 @@
 use crate::config::SenseBinding;
-use crate::friends::FriendDirectory;
+use crate::friends::{FriendDirectory, FriendRecord};
 use ouro_core::exec::{Trust, effective_trust};
 use ouro_sense_sdk::InboundParams;
 
@@ -79,21 +79,13 @@ pub fn bind_inbound(
 ) -> Result<BoundSender, BindError> {
     let (from, tenant) = (p.sender_external_id.as_str(), crate::host::tenant_of(p));
     let mut sender = bind_in_tenant(binding, directory, &p.transport, from, tenant)?;
-    let known = |f: crate::friends::FriendRecord| f.trust_level > Trust::Stranger && !f.revoked();
+    let known = |f: FriendRecord| f.trust_level > Trust::Stranger && !f.revoked();
     let says = |key: &str| p.transport_meta.get(key) == Some(&true.into());
-    // Several files can have a caller's number, for calls or for texts: the lowest access counts.
-    let numbers: Vec<_> = (["voice", "imessage"].iter())
-        .filter(|_| p.transport == "voice_pstn")
-        .filter_map(|t| directory.lookup(t, from))
-        .collect();
+    let numbers = caller_files(directory, p);
     for f in &numbers {
         sender.friend_trust = sender.friend_trust.min(f.trust_level);
     }
-    let shut_out = directory
-        .lookup_in_tenant(&p.transport, from, tenant)
-        .iter()
-        .chain(&numbers)
-        .any(|f| f.revoked());
+    let shut_out = shut_out(directory, p);
     if shut_out && !numbers.is_empty() {
         sender.friend_trust = Trust::Stranger;
     }
@@ -108,6 +100,25 @@ pub fn bind_inbound(
     }
     cap_unlisted_peer(&binding.sense_id, &mut sender, &p.transport_meta);
     Ok(sender)
+}
+
+/// The friend files that have a caller's number, for calls or for texts. There can be several, and
+/// the lowest access counts.
+fn caller_files(directory: &dyn FriendDirectory, p: &InboundParams) -> Vec<FriendRecord> {
+    (["voice", "imessage"].iter())
+        .filter(|_| p.transport == "voice_pstn")
+        .filter_map(|t| directory.lookup(t, &p.sender_external_id))
+        .collect()
+}
+
+/// Whether a friend file of whoever sent `p` was revoked, which no other file makes up for.
+pub fn shut_out(directory: &dyn FriendDirectory, p: &InboundParams) -> bool {
+    let tenant = crate::host::tenant_of(p);
+    directory
+        .lookup_in_tenant(&p.transport, &p.sender_external_id, tenant)
+        .iter()
+        .chain(&caller_files(directory, p))
+        .any(FriendRecord::revoked)
 }
 
 /// Who [`bind_inbound`] gives a turn to on this sense, in words for the agent. `vouches` when the

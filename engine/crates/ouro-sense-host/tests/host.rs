@@ -314,6 +314,14 @@ fn a_number_the_agent_phoned_lately_may_ring_and_the_turn_hears_about_that_call(
             .unwrap()
             .accepted
     );
+    assert!(rig.host.wait_idle(T));
+
+    let late = held(&rig, "call:CA-LATE").unwrap();
+    let late = late["reason"].as_str().unwrap();
+    assert!(
+        late.contains("rang (2 calls from this number so far)"),
+        "{late}"
+    );
 
     // Too long ago, a call that never rang, and somebody the agent shut out.
     for from in ["+15550146", "+15550147", "+15550149"] {
@@ -370,8 +378,6 @@ fn a_strangers_call_is_noted_once_with_how_often_that_number_rang() {
             let call = format!("CA-{n}-{time}");
             client.send_inbound(&ring(&call, from)).unwrap();
             assert!(rig.host.wait_idle(T));
-            let from_field = &held(&rig, &format!("call:{call}")).unwrap()["from"];
-            assert!(from_field.is_null(), "{from_field}");
             let note = note(&call);
             assert!(
                 note.contains("a stranger whose number doesn't show rang. ")
@@ -386,6 +392,23 @@ fn a_strangers_call_is_noted_once_with_how_often_that_number_rang() {
     assert!(rig.host.wait_idle(T));
     assert!(note("CA-SIP").contains("a stranger, sip:lee@example.com, rang. "));
     assert_eq!(held(&rig, "voice:voice_pstn:words"), None);
+
+    // The agent phoned somebody it had shut out. They didn't ring, so that isn't counted.
+    let mut picked_up = ring("CA-OUT", "+15550149");
+    picked_up.transport_meta = json!({"direction": "outbound", "admitted": true});
+    client.send_inbound(&picked_up).unwrap();
+    client.send_inbound(&ring("CA-IN", "+15550149")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let (out, back) = (note("CA-OUT"), note("CA-IN"));
+    assert!(
+        out.contains("someone who was shut out, +15550149, picked up a call you made. "),
+        "{out}"
+    );
+    assert!(
+        back.contains("someone who was shut out, +15550149, rang. ")
+            && back.ends_with("is revoked, and no other record lets them in."),
+        "{back}"
+    );
     assert!(turns.lock().unwrap().is_empty() && rec.texts().is_empty());
     client.shutdown();
 }

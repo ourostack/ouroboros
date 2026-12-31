@@ -3338,19 +3338,23 @@ impl Host {
         ))
     }
 
-    /// The note about a stranger's call: who rang, how often, and what becomes of such a call.
-    fn stranger_rang(&self, number: &str) -> String {
-        const TOLD: &str = "Strangers don't start a turn, so the call is meant to end there; this \
-                            note doesn't say what they heard";
-        if hides_number(number) {
-            return format!("a stranger whose number doesn't show rang. {TOLD}");
+    /// The note about a call no turn answers: `who` it is, their number, whether they rang and how
+    /// often, and what becomes of such a call.
+    fn call_held(&self, who: &str, p: &InboundParams) -> String {
+        const TOLD: &str = "They get no turn, so the call is meant to end there; this note \
+                            doesn't say what they heard";
+        let number = &p.sender_external_id;
+        if p.transport_meta["direction"] == "outbound" {
+            return format!("{who}, {number}, picked up a call you made. {TOLD}");
         }
-        let before = self.inner.store.stranger_calls(number).unwrap_or(0);
-        let often = match before {
-            0 => String::new(),
-            _ => format!(" ({} calls from this number so far)", before + 1),
+        if hides_number(number) {
+            return format!("{who} whose number doesn't show rang. {TOLD}");
+        }
+        let often = match self.inner.store.rings_from(number) {
+            Ok(rings @ 2..) => format!(" ({rings} calls from this number so far)"),
+            _ => String::new(),
         };
-        format!("a stranger, {number}, rang{often}. {TOLD}")
+        format!("{who}, {number}, rang{often}. {TOLD}")
     }
 
     /// Settles a stranger's message without a turn: no model, media, control or approval sees
@@ -3361,6 +3365,11 @@ impl Host {
         let screened = p.transport_meta["screened_sender"].as_str();
         let who = screened.unwrap_or(&p.sender_external_id);
         let call = self.offers(&job.sense_id, ActionName::VoiceEndCall);
+        let shut_out = identity::shut_out(self.inner.friends.as_ref(), p);
+        let kind = match shut_out {
+            true => "someone who was shut out",
+            false => "a stranger",
+        };
         let let_in = match screened {
             Some(who) if who.ends_with("(unverified)") => {
                 "nothing proves that address wrote it, so it can't be let in"
@@ -3369,6 +3378,9 @@ impl Host {
             None if call && hides_number(who) => {
                 "nothing lets in a caller whose number doesn't show"
             }
+            None if shut_out => {
+                "a friend record of theirs is revoked, and no other record lets them in"
+            }
             None => "a friend record of acquaintance or above lets them in",
         };
         let told = match unchecked {
@@ -3376,12 +3388,11 @@ impl Host {
                 "{who} wrote and got no turn, because checking whether they are a colleague \
                  failed ({why}). They may be one"
             ),
-            None if call => self.stranger_rang(who),
-            None => format!("a stranger, {who}, wrote, and strangers don't start a turn"),
+            None if call => self.call_held(kind, p),
+            None => format!("{kind}, {who}, wrote, and strangers don't start a turn"),
         };
         let note = json!({
             "session": session_of(ck, p),
-            "from": (!(call && hides_number(who))).then_some(who),
             "reason": format!("{told}. peek_session shows what they said; {let_in}."),
         });
         let under = match call {
