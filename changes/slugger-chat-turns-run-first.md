@@ -1,1 +1,1 @@
-On a busy Mac, an agent starts answering a message in a chat sooner: macOS now runs that chat's turn ahead of builds and other background work.
+On a busy Mac, an agent gets to a person's message from a chat app sooner: macOS now runs the thread that answers it ahead of builds and other background work.

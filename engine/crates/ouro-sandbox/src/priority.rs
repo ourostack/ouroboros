@@ -1,10 +1,10 @@
 //! How soon the system runs a thread, next to everything else that wants a processor.
 
-/// Runs the calling thread ahead of builds and other background work, because a person waits for
-/// what it does. macOS otherwise lines it up with them, and a busy Mac kept a chat's turn waiting
-/// about half a minute before it could ask its model (#4819). Threads and programs it starts keep
-/// their own place. Elsewhere it changes nothing.
-pub fn someone_waits() {
+/// Runs the calling thread ahead of builds and other background work, for what a person waits for.
+/// macOS otherwise lines it up with them, and a busy Mac kept a chat's turn waiting about half a
+/// minute before it could ask its model (#4819). Threads and programs it starts keep their own
+/// place. Elsewhere it changes nothing.
+pub fn run_ahead() {
     #[cfg(target_vendor = "apple")]
     // SAFETY: it takes no pointers and changes only the calling thread. Refused, the thread runs
     // as it did.
@@ -38,7 +38,7 @@ mod tests {
     #[test]
     fn only_the_thread_somebody_waits_for_goes_ahead() {
         let (raised, started) = std::thread::spawn(|| {
-            someone_waits();
+            run_ahead();
             (class(), std::thread::spawn(class).join().unwrap())
         })
         .join()
