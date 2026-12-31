@@ -866,6 +866,21 @@ describe("ponder packets in runAgent", () => {
     expect(result.completion?.answer).toBe("I have not started the work.")
   })
 
+  it.each([
+    "I won't say the private pass is queued.",
+    "I can't say I queued the private pass.",
+  ])("delivers an honest refusal without treating it as a queued claim: %s", async (answer) => {
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks(answer)))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("unexpected retry")))
+    const result = await runAgent(
+      [{ role: "user", content: "Think privately and report back later." }],
+      makeCallbacks(),
+      "mcp",
+    )
+    expect(mockCreate).toHaveBeenCalledOnce()
+    expect(result.completion?.answer).toBe(answer)
+  })
+
   it("checks a newer steering request for a false private-return claim", async () => {
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("The private pass is queued.")))
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("I have not started the work.")))
@@ -875,6 +890,24 @@ describe("ponder packets in runAgent", () => {
     const callbacks = makeCallbacks()
     const result = await runAgent(
       [{ role: "user", content: "Hello." }],
+      callbacks,
+      "mcp",
+      undefined,
+      { drainSteeringFollowUps },
+    )
+    expect(callbacks.onToolEnd).toHaveBeenCalledWith("settle", expect.any(String), false)
+    expect(result.completion?.answer).toBe("I have not started the work.")
+  })
+
+  it("keeps checking the original private request after an unrelated steering message", async () => {
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("The private pass is queued.")))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("I have not started the work.")))
+    const drainSteeringFollowUps = vi.fn()
+      .mockReturnValueOnce([{ text: "Are you there?" }])
+      .mockReturnValue([])
+    const callbacks = makeCallbacks()
+    const result = await runAgent(
+      [{ role: "user", content: "Think privately and report back later." }],
       callbacks,
       "mcp",
       undefined,
