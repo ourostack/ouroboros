@@ -1,0 +1,44 @@
+name: probe 4513 peer outage
+on:
+  push:
+    branches: [probe/4513-peer-outage]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [waiting, plain]
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: probe-4513
+      - name: Get both releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for tag in v2-2.0.73 v2-2.0.329; do
+            mkdir -p "$HOME/releases/$tag" && cd "$HOME/releases/$tag"
+            file="ouro-v2-$tag-aarch64-apple-darwin.tar.gz"
+            gh release download "$tag" -R ourostack/ouroboros -p "$file" -p SHA256SUMS.txt
+            grep "$file" SHA256SUMS.txt | shasum -a 256 -c -
+            tar xzf "$file" --strip-components 1
+            ls
+          done
+      - name: Let this machine ssh to itself
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
+          cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+          printf 'Host *\n  HostName 127.0.0.1\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n' > ~/.ssh/config
+          nc -z 127.0.0.1 22 || sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist
+          sleep 3
+          ssh -o BatchMode=yes anything 'echo ssh works; hostname'
+      - name: Compare
+        run: python3 -u probe-4513/probe.py ${{ matrix.mode }}
+      - name: Logs
+        if: always()
+        run: tail -n 25 ~/*.log ~/AgentBundles/*/state/*.log || true
