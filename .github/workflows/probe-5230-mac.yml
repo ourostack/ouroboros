@@ -1,0 +1,20 @@
+name: probe-5230-released-mac
+on:
+  push:
+    branches: [probe/5230-released-mac]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() { mkdir "$1"; gh release download "$1" -p '*aarch64-apple-darwin.tar.gz' -D "$1"; tar xzf "$1"/*.tar.gz -C "$1"; find "$1" -name ouro-v2 -type f; }
+          old=$(get v2-2.0.50); new=$(get v2-2.0.67)
+          "$old" --version; "$new" --version
+          echo "#### without the fix"; python3 probe/mac.py "$old" && exit 1
+          echo "#### with the fix"; python3 probe/mac.py "$new"
