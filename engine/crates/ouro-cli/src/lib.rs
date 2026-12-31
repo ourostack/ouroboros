@@ -2242,7 +2242,7 @@ type Reach = (ouro_daemon::DaemonDescriptor, ControlClient);
 
 /// The daemon a bundle's `state/daemon.json` names.
 pub(crate) enum Reached {
-    Live(ouro_daemon::DaemonDescriptor, ControlClient),
+    Live(Box<ouro_daemon::DaemonDescriptor>, ControlClient),
     /// It runs and didn't answer in time, and why.
     Silent(ouro_daemon::DaemonDescriptor, String),
     /// None runs.
@@ -2261,7 +2261,7 @@ impl Reached {
         }
         let client = ControlClient::from_descriptor(&desc);
         match client.clone().with_read_timeout(wait).health() {
-            Ok(_) => Self::Live(desc, client),
+            Ok(_) => Self::Live(Box::new(desc), client),
             Err(_) if !still_runs(&desc) => Self::Gone,
             Err(why) => {
                 let pid = desc.pid;
@@ -2275,7 +2275,7 @@ impl Reached {
 
     fn live(self) -> Option<Reach> {
         match self {
-            Self::Live(desc, client) => Some((desc, client)),
+            Self::Live(desc, client) => Some((*desc, client)),
             _ => None,
         }
     }
@@ -4016,21 +4016,26 @@ fn run_auth(
                 );
             }
         }
-        let deleted = creds.delete(provider);
-        // The keychain's own refusal isn't in that answer.
-        let kept = || creds.status(provider, false).configured;
-        let why = deleted.map_or_else(
-            |e| Some(e.to_string()),
-            |()| kept().then(|| "the keychain didn't remove it".into()),
-        );
-        if provider == SECOND_COPILOT
-            && let Some(e) = why
-        {
+        let refused = creds.delete(provider).err();
+        if provider == SECOND_COPILOT {
+            let kept = creds.status(provider, false).configured;
+            let why = refused
+                .map(|e| e.to_string())
+                .or_else(|| kept.then(|| "the keychain didn't remove it".into()));
+            if let Some(e) = why {
+                return auth_refused(
+                    format!("the second Copilot sign-in is still stored: {e}"),
+                    format!(
+                        "fix what that says (a locked vault opens with `ouro vault unlock --agent {agent}`), then run this again"
+                    ),
+                    "agent-runnable",
+                );
+            }
+        } else if let Some(e) = refused {
             return auth_refused(
-                format!("the second Copilot sign-in is still stored: {e}"),
-                format!(
-                    "fix what that says (a locked vault opens with `ouro vault unlock --agent {agent}`), then run this again"
-                ),
+                format!("the credential for `{provider}` wasn't removed: {e}"),
+                "fix what that says (a locked keychain has to be unlocked), then run this again"
+                    .into(),
                 "agent-runnable",
             );
         }
@@ -5513,7 +5518,7 @@ fn execute_for_bundle(
                         answer = Some(Err(DaemonError::ControlApi(why)))
                     }
                     Err(why) if still_runs(desc) => {
-                        reached = Reached::Silent(desc.clone(), why);
+                        reached = Reached::Silent(desc.as_ref().clone(), why);
                     }
                     Err(_) => reached = Reached::Gone,
                 }
@@ -5536,7 +5541,7 @@ fn execute_for_bundle(
                         let running = match &reached {
                             Reached::Live(desc, _) => {
                                 obj.insert("daemon_addr".into(), json!(desc.addr));
-                                Some(desc)
+                                Some(desc.as_ref())
                             }
                             Reached::Silent(desc, why) => {
                                 obj.insert("ready".into(), json!(false));

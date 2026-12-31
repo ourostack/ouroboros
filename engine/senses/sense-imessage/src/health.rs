@@ -54,6 +54,7 @@ pub struct SendHealthSnapshot {
     pub unproven_since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apple_push: Option<String>,
+    /// BlueBubbles' own webhooks refused since the last one accepted.
     pub rejected_webhooks: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_webhook_rejection: Option<WebhookRejection>,
@@ -431,34 +432,43 @@ impl SendHealth {
         due
     }
 
-    /// Records an authenticated inbound webhook handled cleanly (`200 OK`).
+    /// Records an authenticated inbound webhook handled cleanly (`200 OK`). BlueBubbles reaches
+    /// this sense again, so the ones refused before it no longer count.
     pub fn record_inbound_ok(&self, now_ms: u64) {
         let mut s = lock(&self.state);
         s.last_inbound_ms = Some(now_ms);
+        s.rejected_webhooks = 0;
+        s.last_webhook_rejection = None;
     }
 
-    /// Records a rejected inbound webhook (`401` / `404`) with query strings stripped from `path`
-    /// and all secrets scrubbed via `sanitize_error_message`, returning the sanitized record.
-    pub fn record_webhook_rejection(
+    /// Describes a refused request (`401` / `404`) with query strings stripped from `path_or_url`
+    /// and all secrets scrubbed.
+    pub fn webhook_rejection(
         &self,
         now_ms: u64,
         status: u16,
         path_or_url: &str,
         reason: &str,
     ) -> WebhookRejection {
-        let mut s = lock(&self.state);
         let stripped_path = path_or_url.split(['?', '#']).next().unwrap_or("");
-        let clean_path = sanitize_diagnostic(stripped_path, &s.redacted_secrets, "/");
-        let clean_reason = sanitize_diagnostic(reason, &s.redacted_secrets, "webhook rejected");
-        let rejection = WebhookRejection {
+        WebhookRejection {
             status,
-            path: clean_path,
-            reason: clean_reason,
+            path: self.redact(stripped_path, "/"),
+            reason: self.redact(reason, "webhook rejected"),
             at_ms: now_ms,
-        };
+        }
+    }
+
+    /// Counts one of BlueBubbles' own webhooks as refused.
+    pub fn record_webhook_rejection(&self, rejection: WebhookRejection) {
+        let mut s = lock(&self.state);
         s.rejected_webhooks = s.rejected_webhooks.saturating_add(1);
-        s.last_webhook_rejection = Some(rejection.clone());
-        rejection
+        s.last_webhook_rejection = Some(rejection);
+    }
+
+    /// `raw` with every secret scrubbed and its length bounded, or `fallback` when it is empty.
+    pub fn redact(&self, raw: &str, fallback: &str) -> String {
+        sanitize_diagnostic(raw, &lock(&self.state).redacted_secrets, fallback)
     }
 
     /// Returns whether outbound sending is currently healthy.
@@ -661,12 +671,12 @@ mod tests {
     }
 
     #[test]
-    fn webhook_rejection_tracks_count_keeps_ok_and_redacts_secrets() {
+    fn webhook_rejections_count_until_one_is_accepted_and_keep_no_secrets() {
         let health = SendHealth::new();
         health.register_secret("bb-pass-123");
         health.register_secret("hook-secret-456");
 
-        let rej = health.record_webhook_rejection(
+        let rej = health.webhook_rejection(
             1_000,
             404,
             "/bad-path?password=bb-pass-123&secret=wrong-sec&ouroWebhook=wrong-legacy",
@@ -684,7 +694,7 @@ mod tests {
         assert!(rej.reason.contains("ouroWebhook=[REDACTED]"));
         assert!(rej.reason.contains("password=[REDACTED]"));
 
-        let rej2 = health.record_webhook_rejection(
+        let rej2 = health.webhook_rejection(
             2_000,
             401,
             "/bluebubbles-webhook/hook-secret-456#frag",
@@ -692,13 +702,19 @@ mod tests {
         );
         assert_eq!(rej2.path, "/bluebubbles-webhook/[REDACTED]");
 
-        health.record_inbound_ok(3_000);
+        health.record_webhook_rejection(rej);
+        health.record_webhook_rejection(rej2.clone());
         let snap = health.snapshot();
         assert!(snap.ok);
         assert_eq!(snap.rejected_webhooks, 2);
+        assert_eq!(snap.last_webhook_rejection, Some(rej2));
+
+        health.record_inbound_ok(3_000);
+        let snap = health.snapshot();
+        assert_eq!(snap.rejected_webhooks, 0);
+        assert_eq!(snap.last_webhook_rejection, None);
         assert_eq!(snap.last_inbound_ms, Some(3_000));
         assert_eq!(snap.last_success_ms, None);
-        assert_eq!(snap.last_webhook_rejection, Some(rej2));
     }
 
     #[test]

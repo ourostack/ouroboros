@@ -56,6 +56,14 @@ const ONE_FAILURE_MS: u64 = 3 * 60_000;
 // in the morning; guess.
 /// How long [`doctor`] tells of events the relay dropped before this machine asked for them.
 const GAP_TOLD_MS: u64 = 24 * 60 * 60_000;
+pub const MISSED_EVENTS: &str = "missed relayed events";
+
+/// A historical loss, not an outage that another reminder can repair.
+pub fn is_gap(area: &str, problem: Option<&str>) -> bool {
+    area == "events"
+        && problem
+            .is_some_and(|p| p == MISSED_EVENTS || p.starts_with(&format!("{MISSED_EVENTS} at ")))
+}
 /// What a late event's line ends with, before the time the relay got it.
 const LATE: &str = " (late, from ";
 
@@ -77,6 +85,34 @@ pub fn append(bundle_root: &Path, lines: &[String]) -> std::io::Result<()> {
         .map(|l| format!("{}\n", l.replace(['\n', '\r'], " ")))
         .collect();
     file.write_all(text.as_bytes())
+}
+
+fn stored_gaps(kept: &Value) -> Vec<Value> {
+    kept["gaps"].as_array().cloned().unwrap_or_else(|| {
+        kept["gap"]
+            .is_object()
+            .then(|| kept["gap"].clone())
+            .into_iter()
+            .collect()
+    })
+}
+
+/// All visible losses, so two gaps between doctor reads are both noticed.
+pub fn doctor_lines(report: &Value) -> Vec<Value> {
+    let mut lines = Vec::new();
+    if !is_gap("events", report["problem"].as_str()) {
+        let mut current = report.clone();
+        if let Some(current) = current.as_object_mut() {
+            current.remove("gaps");
+        }
+        lines.push(current);
+    }
+    lines.extend(report["gaps"].as_array().into_iter().flatten().cloned());
+    // Reports from versions before gaps were listed still carry their one gap.
+    if lines.is_empty() {
+        lines.push(report.clone());
+    }
+    lines
 }
 
 fn s<'a>(v: &'a Value, path: &[&str]) -> &'a str {
@@ -494,9 +530,19 @@ pub fn doctor(daemon: &Daemon) -> Option<Value> {
     let kept = kept(daemon);
     let now_ms = daemon.clock().now_ms();
     let since = |at: &Value| at.as_u64().map(|at| now_ms.saturating_sub(at));
+    let gaps: Vec<Value> = stored_gaps(&kept).iter()
+        .filter(|gap| since(&gap["at_ms"]).is_some_and(|ms| ms < GAP_TOLD_MS))
+        .map(|gap| json!({
+            "ok":false, "actor":"agent-runnable",
+            "problem":format!("{MISSED_EVENTS} at {}", gap["id"].as_str().map(str::to_string)
+                .unwrap_or_else(|| gap["since_ms"].as_u64().or(gap["at_ms"].as_u64()).unwrap_or_default().to_string())),
+            "says":format!("the relay had dropped {} events before this machine asked for them, found at {}",
+                gap["missed"], format_iso8601_utc(gap["at_ms"].as_u64().unwrap_or_default())),
+            "fix":"look up on GitHub or App Store Connect whatever you were waiting to hear about; those events can't be had again. This gap is told once; the line stays visible for a day"
+        })).collect();
     let red = |says: String, fix: String, problem: &str| {
         Some(
-            json!({"ok": false, "says": says, "fix": fix, "actor": "agent-runnable", "problem": problem}),
+            json!({"ok": false, "says": says, "fix": fix, "actor": "agent-runnable", "problem": problem, "gaps":gaps}),
         )
     };
     let why = match token(&relay) {
@@ -518,17 +564,10 @@ pub fn doctor(daemon: &Daemon) -> Option<Value> {
             "hears no relayed events",
         );
     }
-    let gap = &kept["gap"];
-    if since(&gap["at_ms"]).is_some_and(|ms| ms < GAP_TOLD_MS) {
-        return red(
-            format!(
-                "the relay had dropped {} events before this machine asked for them, found at {}",
-                gap["missed"],
-                format_iso8601_utc(gap["at_ms"].as_u64().unwrap_or_default())
-            ),
-            "look up on GitHub or App Store Connect whatever you were waiting to hear about; those events can't be had again. This line clears after a day".into(),
-            "missed relayed events",
-        );
+    if let Some(gap) = gaps.last() {
+        let mut report = gap.clone();
+        report["gaps"] = json!(gaps);
+        return Some(report);
     }
     let heard = since(&kept["at_ms"]);
     let says = match heard {
@@ -623,14 +662,39 @@ pub fn pull(daemon: &Daemon, relay: &Relay, wait_seconds: u64) -> Result<usize, 
     // The relay numbers events one by one, so a hole is events it dropped for age or number
     // before this machine asked. A first pull has no place to have missed them from.
     let missed = (cursor - after).saturating_sub(events.len() as u64);
-    let mut gap = kept["gap"].clone();
+    let mut gaps = stored_gaps(&kept);
+    let gap = gaps.last().cloned().unwrap_or(Value::Null);
     if after > 0 && missed > 0 {
         // One absence is caught up over several pulls.
-        let same = gap["at_ms"]
-            .as_u64()
-            .is_some_and(|at| now_ms < at + DEAF_AFTER_MS);
+        let older = events
+            .first()
+            .and_then(|event| event["received_at_ms"].as_u64())
+            .zip(kept["at_ms"].as_u64().or_else(|| gap["at_ms"].as_u64()))
+            .is_none_or(|(received, asked)| received < asked);
+        let same = older
+            && (kept["catching_up"] == true || (kept["catching_up"].is_null() && gap.is_object()));
         let before = gap["missed"].as_u64().filter(|_| same).unwrap_or(0);
-        gap = json!({"missed": before + missed, "at_ms": now_ms});
+        let since_ms = same
+            .then(|| gap["since_ms"].as_u64().or(gap["at_ms"].as_u64()))
+            .flatten()
+            .unwrap_or(now_ms);
+        if same {
+            gaps.pop();
+        }
+        let id = gap["id"]
+            .as_str()
+            .filter(|_| same)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if same {
+                    since_ms.to_string()
+                } else {
+                    format!("{since_ms}-{after}")
+                }
+            });
+        gaps.push(
+            json!({"missed": before + missed, "at_ms": now_ms, "since_ms": since_ms, "id":id}),
+        );
         daemon.telemetry_sink().emit(
             TelemetryEvent::new("senses", "events_missed", Level::Warn, now_ms)
                 .attr("count", missed),
@@ -638,7 +702,19 @@ pub fn pull(daemon: &Daemon, relay: &Relay, wait_seconds: u64) -> Result<usize, 
     }
     // With nothing more waiting, this machine was up to date when it asked. It may have slept since.
     let last = events.last().and_then(|e| e["received_at_ms"].as_u64());
-    let body = json!({"cursor": cursor, "ids": ids, "at_ms": now_ms, "heard_to_ms": last.unwrap_or(asked_ms), "gap": gap});
+    let catching_up = !events.is_empty()
+        && last.is_none_or(|received| received < asked_ms)
+        && ((after > 0 && missed > 0)
+            || kept["catching_up"] == true
+            || (kept["catching_up"].is_null() && gap.is_object()));
+    let active = catching_up.then(|| gaps.pop()).flatten();
+    gaps.retain(|gap| {
+        gap["at_ms"]
+            .as_u64()
+            .is_some_and(|at| now_ms.saturating_sub(at) < GAP_TOLD_MS)
+    });
+    gaps.extend(active);
+    let body = json!({"cursor": cursor, "ids": ids, "at_ms": now_ms, "heard_to_ms": last.unwrap_or(asked_ms), "gaps": gaps, "catching_up": catching_up});
     arc.transaction(|tx| {
         // App Store events are the only record of a state change, so they are kept in the flight
         // record, once: with the cursor, or not at all. GitHub's thousands a day are not.

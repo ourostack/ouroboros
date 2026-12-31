@@ -28,7 +28,7 @@ vi.mock("../../senses/telegram-client", async (importActual) => ({
   createTelegramLongPoll: () => ({ pollOnce: vi.fn(), run: mocks.run, stop: vi.fn() }),
 }))
 
-import { sendTelegramExternalEventDecision } from "../../senses/telegram"
+import { sendTelegramExternalEventDecision, sendTelegramOwnerNoticeWithDetail } from "../../senses/telegram"
 import { sampleOwnerSession, sampleProduct, useSampleProduct } from "../test-helpers/sample-product"
 
 afterEach(() => {
@@ -53,7 +53,12 @@ describe("D-007 real one-shot disposal caller", () => {
       }),
     } },
   })
-  it.each(["accepted", "failed"] as const)("preserves the resident through %s delivery and native transient-app cleanup", async (outcome) => {
+  it.each([
+    ["external event", "accepted"],
+    ["external event", "failed"],
+    ["owner notice", "accepted"],
+    ["owner notice", "failed"],
+  ] as const)("preserves the resident through %s %s delivery and native transient-app cleanup", async (kind, outcome) => {
     // Owner messages are held 23:00-08:00 Los Angeles time (proactive pacing); pin midday there so this test passes at any hour and on any machine.
     vi.stubEnv("TZ", "America/Los_Angeles")
     vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true, now: new Date("2026-10-20T19:00:00.000Z") })
@@ -78,9 +83,15 @@ describe("D-007 real one-shot disposal caller", () => {
     const before = fs.lstatSync(socketPath, { bigint: true })
     if (outcome === "failed") mocks.request.mockRejectedValueOnce(new Error("isolated transport failure"))
     try {
-      const delivery = sendTelegramExternalEventDecision("caretaker", { source: "fixture", eventId: "owned", generation: 1, text: "Fixture receipt." })
+      const delivery = kind === "external event"
+        ? sendTelegramExternalEventDecision("caretaker", { source: "fixture", eventId: "owned", generation: 1, text: "Fixture receipt." })
+        : sendTelegramOwnerNoticeWithDetail("caretaker", { noticeId: "fixture", text: "Fixture receipt." })
       if (outcome === "failed") await expect(delivery).rejects.toThrow("isolated transport failure")
-      else await expect(delivery).resolves.toEqual({ status: "sent", effectKey: 'external-event:["fixture","owned",1]' })
+      else await expect(delivery).resolves.toEqual({
+        status: "sent",
+        ...(kind === "external event" ? { effectKey: 'external-event:["fixture","owned",1]' } : { reached: "owner" }),
+        detail: "Sent to the owner; the owner may not have seen it yet.",
+      })
       expect(mocks.request).toHaveBeenCalledTimes(1)
       expect(mocks.request.mock.calls[0]![0]).toBe("sendMessage")
       expect(mocks.request.mock.calls[0]![1]).toMatchObject({ chat_id: "42", text: "Fixture receipt.", parse_mode: "HTML" })

@@ -5,6 +5,10 @@
 //! "One answer per message").
 
 use crate::copy_repos::{git, init_bundle, init_remote};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 #[cfg(unix)]
 use ouro_arc::extract_habit_status;
 use ouro_arc::{ArcStore, ScheduledTask};
@@ -638,21 +642,26 @@ fn total(copies: &[&Copy], what: &str) -> usize {
 }
 
 fn check_peer(copy: &Copy, areas: &[&str]) {
+    let lines = areas
+        .iter()
+        .map(|area| json!({"area":area, "ok":false, "says":"down for 3 h", "problem":"offline"}))
+        .collect();
+    check_peer_lines(copy, lines);
+}
+
+fn check_peer_lines(copy: &Copy, lines: Vec<Value>) {
     let dir = copy.daemon.bundle().root().join("state/senses/a2a");
     std::fs::create_dir_all(&dir).unwrap();
     let peer = json!({"name":"A Friendly Alias", "did":"did:example:other", "url":"http://box"});
     std::fs::write(dir.join("peers.json"), json!([peer]).to_string()).unwrap();
     let card = json!({"name":"other", "metadata":{"ouro":{"machine":"box"}}});
-    let lines = areas
-        .iter()
-        .map(|area| json!({"area":area, "ok":false, "says":"down for 3 h", "problem":"offline"}));
     peers::check(
         &copy.daemon,
         &|_| Ok(card.clone()),
         &|_, _| None,
         &|_| Some(String::new()),
         &|_| false,
-        &|_, _| Ok(lines.clone().collect()),
+        &|_, _| Ok(lines.clone()),
     )
     .unwrap();
 }
@@ -720,6 +729,65 @@ fn peer_warning_from_fleet_counts_only_the_finished_turn_in_a_readable_note() {
         let tasks = b.store.list_scheduled_tasks().unwrap();
         assert_eq!(tasks.len(), wakes, "outcome={outcome}, readable={readable}");
     }
+}
+
+#[test]
+fn a_fleet_gap_completion_is_shared_without_losing_new_gaps_or_other_reminders() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let problem = format!("missed relayed events at {T0}-1");
+    let key = "doctor-gap:0123456789abcdef";
+    let said = json!({(format!("other events: {problem}")): {
+        "says":"other events: first gap", "at_ms":T0, "probe":true, "peer_turn":key,
+        "pending":true, "inbound_key":key, "message":"first gap"
+    }});
+    std::fs::write(
+        peers::doctor_said(a.daemon.bundle().root()),
+        said.to_string(),
+    )
+    .unwrap();
+    let mut request = TurnRequest::new("mcp:local:doctor", "first gap");
+    request.transport = Some("mcp".into());
+    request.inbound_key = Some(key.into());
+    assert_eq!(
+        a.daemon.run_turn(&request, &SyntheticModel).unwrap().status,
+        "completed"
+    );
+    a.copies.beat();
+    w.clock.advance(MINUTE);
+    b.copies.beat();
+    assert!(
+        peers::heard_warnings(b.daemon.bundle().root(), w.clock.now_ms())
+            .contains_key(&peers::warning_id("other", &format!("events: {problem}")))
+    );
+    let gap = |problem: &str, says: &str| json!({"area":"events","ok":false,"problem":problem,"says":says});
+    let mail = json!({"area":"mail","ok":false,"problem":"offline","says":"mail is down"});
+    let first = vec![gap(&problem, "first gap"), mail.clone()];
+    check_peer_lines(&b, first.clone());
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("first gap"), 0);
+    assert_eq!(b.asked("mail is down"), 1);
+    w.clock.advance(peers::SAY_AGAIN.as_millis() as u64);
+    check_peer_lines(&b, first);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("first gap"), 0);
+    assert_eq!(b.asked("mail is down"), 2);
+    w.clock.advance(peers::READ_EVERY.as_millis() as u64);
+    let next = format!("missed relayed events at {}-2", w.clock.now_ms());
+    check_peer_lines(&b, vec![gap(&next, "second gap"), mail]);
+    let task = b
+        .store
+        .list_scheduled_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|task| task.enabled && task.prompt.contains("second gap"))
+        .unwrap();
+    assert!(task.id.starts_with("doctor-gap-"));
+    assert!(task.peer_warnings.is_some());
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(b.asked("first gap"), 0);
+    assert_eq!(b.asked("second gap"), 1);
+    assert_eq!(b.asked("mail is down"), 2);
 }
 
 #[test]
@@ -985,6 +1053,57 @@ fn a_job_handed_off_keeps_its_place() {
         let before = place(copy, "from-before");
         assert_eq!(before, ouro_arc::Source::default(), "{}", copy.machine);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copied_database_leaves_what_a_job_waits_for_to_its_machine() {
+    let w = World::new();
+    let first = w.start("mini");
+    w.pass(MINUTE, &[&first]);
+    let job = json!({
+        "title": "Ship it", "job": "Merge it once CI is green.", "done_when": "It is merged.",
+    });
+    let made = tool_on(&first, "hand_off", job).unwrap();
+    let id = made["handed_off"][0].as_str().unwrap();
+    let due = w.clock.now_ms() + 10 * MINUTE;
+    let (name, words) = ("look".to_string(), "See whether CI is green.".to_string());
+    let mut task = (first.store).wake_task(name.clone(), name, words, "family", due);
+    task.created_by_session = Some(format!("scheduled:{id}"));
+    first.store.create_scheduled_task(&task).unwrap();
+    let to = w.root("studio").join("state/ouro.db");
+    let live = ouro_arc::bundle_db_path(&w.root("mini"));
+    let db = rusqlite::Connection::open(live).unwrap();
+    db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+    let copy = w.start("studio");
+    w.pass(20 * MINUTE, &[&copy, &first]);
+    assert_eq!(copy.asked("See whether CI is green."), 0);
+    assert!(first.asked("See whether CI is green.") > 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_handed_off_job_waits_for_stays_on_its_machine() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let job = json!({
+        "title": "Ship it", "job": "Merge it once CI is green.", "done_when": "It is merged.",
+    });
+    let made = tool_on(&a, "hand_off", job).unwrap();
+    let id = made["handed_off"][0].as_str().unwrap();
+    let due = T0 + 90 * MINUTE;
+    let mut task = (a.store).wake_task("look".into(), "look".into(), "Look.".into(), "family", due);
+    task.created_by_session = Some(format!("scheduled:{id}"));
+    a.store.create_scheduled_task(&task).unwrap();
+    a.remind("oven", due);
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let copied = |id: &str| b.store.get_scheduled_task(id).unwrap().is_some();
+    assert!(copied("oven"), "an ordinary task is shared");
+    assert!(
+        !copied("look"),
+        "only the job's machine knows whom it wakes"
+    );
 }
 
 #[cfg(unix)]
@@ -2630,6 +2749,50 @@ fn a_copy_on_its_own_answers_at_once_and_knows_the_others_by_their_notes() {
     assert_eq!(a.asked("question two"), 1);
 }
 
+/// The first of `private` that can be read in `log`, and where, without the text around it. A
+/// commit there is a line of addresses, then its message. A sealed line's own letters can spell a
+/// short name by chance, so a line that opens with one of `keys` isn't searched.
+fn shown(log: &str, keys: &[XChaCha20Poly1305], private: &[&str]) -> Option<String> {
+    let sealed = |line: &str| {
+        let bytes = BASE64.decode(line).unwrap_or_default();
+        bytes.split_at_checked(24).is_some_and(|(nonce, sealed)| {
+            let nonce = XNonce::from_slice(nonce);
+            keys.iter().any(|key| key.decrypt(nonce, sealed).is_ok())
+        })
+    };
+    log.lines().filter(|line| !sealed(line)).find_map(|line| {
+        let name = private.iter().find(|name| line.contains(**name))?;
+        let field = match line.contains('@') {
+            true => "addresses",
+            false => "message",
+        };
+        Some(format!("{name} in a commit's {field}"))
+    })
+}
+
+#[test]
+fn a_name_shown_in_a_note_is_told_from_the_same_letters_in_its_sealed_text() {
+    let key = XChaCha20Poly1305::new(&[7; 32].into());
+    // The nonce comes first, so this one makes the sealed text start with "mini".
+    let mut bytes = BASE64.decode("mini").unwrap();
+    bytes.resize(24, 0);
+    let note = key.encrypt(XNonce::from_slice(&bytes), &b"a note"[..]);
+    bytes.extend(note.unwrap());
+    let sealed = BASE64.encode(bytes);
+    assert!(sealed.starts_with("mini"));
+    let keys = [key];
+    let look = |log: String| shown(&log, &keys, &["bins", "mini"]);
+    assert_eq!(look(format!("twin@work twin@work\n{sealed}\n")), None);
+    let message = Some("mini in a commit's message".to_string());
+    let plain = BASE64.encode([0; 48]);
+    for exposed in ["mini", &format!("{sealed}mini"), &format!("mini{plain}")] {
+        let log = format!("twin@work twin@work\n{sealed}\n{exposed}\n");
+        assert_eq!(look(log), message);
+    }
+    let addresses = Some("mini in a commit's addresses".to_string());
+    assert_eq!(look(format!("twin@mini twin@work\n{sealed}\n")), addresses);
+}
+
 #[test]
 fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor() {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
@@ -2653,9 +2816,12 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     let said = String::from_utf8(out.stdout).unwrap();
     assert!(said.len() > 100);
     assert!(said.contains("twin@work twin@work") && !said.contains("localhost"));
-    for private in ["15550199", "bins", "imessage", "mini"] {
-        assert!(!said.contains(private), "{private}");
-    }
+    let keys = ["mini", "studio"].map(|machine| {
+        let key = std::fs::read_to_string(w.root(machine).join("state/copies.key")).unwrap();
+        XChaCha20Poly1305::new_from_slice(&BASE64.decode(key.trim()).unwrap()).unwrap()
+    });
+    let private = ["15550199", "bins", "imessage", "mini"];
+    assert_eq!(shown(&said, &keys, &private), None);
     let seen = report(&w.root("mini"), w.clock.now_ms());
     let seen = seen.as_array().unwrap();
     assert!(
@@ -8195,6 +8361,7 @@ mod only_one_has {
     use super::*;
     use ouro_sense_sdk::{ActionName, ActionRequest, ActionResult};
     use std::io::BufRead;
+    use std::sync::atomic::AtomicUsize;
 
     /// A Find My: what it was asked, and what it answers.
     #[derive(Clone)]
@@ -8577,6 +8744,131 @@ mod only_one_has {
         timed("text-3", &both[1..]);
     }
 
+    /// The end of the read `asked` began on `from`, asked for again while it goes on.
+    fn until_read(
+        (w, up): (&World, &[&Copy]),
+        from: &Copy,
+        input: &Value,
+        mut asked: JoinHandle<Result<Value, String>>,
+    ) -> Result<Value, String> {
+        loop {
+            let said = until_sent(w, up, asked);
+            let goes_on = |v: &Value| v.as_str().is_some_and(|s| s.starts_with("Still reading"));
+            if !said.as_ref().is_ok_and(goes_on) {
+                return said;
+            }
+            asked = asks(from, "read_chat", input.clone());
+        }
+    }
+
+    #[test]
+    fn a_slow_read_on_another_machine_goes_on_there_and_its_answer_arrives() {
+        let w = World::new();
+        let folder = w.home("mini").join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&folder).unwrap();
+        let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+        let (held, methods) = (Arc::new(Mutex::new(())), Arc::new(Mutex::new(Vec::new())));
+        let (hold, log) = (Arc::clone(&held), Arc::clone(&methods));
+        std::thread::spawn(move || {
+            for stream in imsg.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                log.lock().unwrap().push(request["method"].clone());
+                drop(hold.lock().unwrap());
+                let chat = json!({"id": 7, "display_name": "Ski trip", "participants": ["Pat"]});
+                let sent = json!({"created_at": "T1", "sender": "Pat", "text": "at six"});
+                let answer = json!({"result": {"chats": [chat], "messages": [sent]}});
+                writeln!(stream, "{answer}").unwrap();
+            }
+        });
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let up = [&first, &second];
+        w.pass(MINUTE, &up);
+        let input = json!({"chat": "ski trip"});
+        let holding = held.lock().unwrap();
+        let said = until_sent(&w, &up, asks(&second, "read_chat", input.clone())).unwrap();
+        assert!(
+            said.as_str().unwrap().starts_with("Still reading"),
+            "{said}"
+        );
+        // Far past the two minutes a read used to have, and what one call to another Mac has.
+        for _ in 0..40 {
+            w.pass(15 * SECOND, &up);
+            first.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // It is out of reach for a while, and the read ends meanwhile.
+        w.pass(6 * MINUTE, &[&second]);
+        drop(holding);
+        w.pass(MINUTE, &up);
+        let asked = asks(&second, "read_chat", input.clone());
+        let said = until_read((&w, &up), &second, &input, asked).unwrap();
+        let said = said.as_str().unwrap();
+        assert!(
+            said.starts_with("Read on mini") && said.ends_with("Pat: at six"),
+            "{said}"
+        );
+        assert_eq!(*methods.lock().unwrap(), ["chats.list", "messages.history"]);
+        assert_eq!(left_of_calls(&w), "");
+    }
+
+    #[test]
+    fn a_machine_without_the_chat_reads_once_while_another_still_reads() {
+        let w = World::new();
+        w.bundle("attic");
+        let (held, attic_read) = (Arc::new(Mutex::new(())), Arc::new(AtomicUsize::new(0)));
+        for (machine, name) in [("attic", "Book club"), ("mini", "Ski trip")] {
+            let folder = w.home(machine).join(".ouro-cli/imsg");
+            std::fs::create_dir_all(&folder).unwrap();
+            let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+            let (hold, reads) = (Arc::clone(&held), Arc::clone(&attic_read));
+            std::thread::spawn(move || {
+                for stream in imsg.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    if machine == "attic" {
+                        reads.fetch_add(1, SeqCst);
+                    } else {
+                        drop(hold.lock().unwrap());
+                    }
+                    let chat = json!({"id": 7, "display_name": name, "participants": ["Pat"]});
+                    let sent = json!({"created_at": "T1", "sender": "Pat", "text": "at six"});
+                    let answer = json!({"result": {"chats": [chat], "messages": [sent]}});
+                    writeln!(stream, "{answer}").unwrap();
+                }
+            });
+        }
+        let (attic, mini, studio) = (w.start("attic"), w.start("mini"), w.start("studio"));
+        let up = [&attic, &mini, &studio];
+        w.pass(MINUTE, &up);
+        let input = json!({"chat": "ski trip"});
+        let holding = held.lock().unwrap();
+        let said = until_sent(&w, &up, asks(&studio, "read_chat", input.clone())).unwrap();
+        assert!(
+            said.as_str().unwrap().starts_with("Still reading"),
+            "{said}"
+        );
+        // Long enough for several rounds of asking.
+        for _ in 0..40 {
+            w.pass(15 * SECOND, &up);
+            attic.copies.make_calls();
+            mini.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(holding);
+        let asked = asks(&studio, "read_chat", input.clone());
+        let said = until_read((&w, &up), &studio, &input, asked).unwrap();
+        let said = said.as_str().unwrap();
+        assert!(
+            said.starts_with("Read on mini") && said.ends_with("Pat: at six"),
+            "{said}"
+        );
+        assert_eq!(attic_read.load(SeqCst), 1);
+    }
+
     #[test]
     fn a_friend_texting_from_a_new_number_is_known_by_a_card_on_the_other_machine() {
         let w = World::new();
@@ -8661,7 +8953,13 @@ mod only_one_has {
         let up = [&first, &second];
         w.pass(MINUTE, &up);
 
-        let out = until_sent(&w, &up, asks(&second, "read_chat", json!({}))).unwrap();
+        let out = until_read(
+            (&w, &up),
+            &second,
+            &json!({}),
+            asks(&second, "read_chat", json!({})),
+        );
+        let out = out.unwrap();
         let out = out.as_str().unwrap();
         assert!(
             out.starts_with("Read on mini") && out.contains("chat 7: \"Ski trip\""),
@@ -8670,8 +8968,9 @@ mod only_one_has {
         let here = tool_on(&first, "read_chat", json!({})).unwrap();
         assert!(!here.as_str().unwrap().contains("Read on"), "{here}");
         // A chat's files come along, and nothing of them stays on the way.
-        let asked = asks(&second, "read_chat", json!({"chat": 7, "files": "all"}));
-        let out = until_sent(&w, &up, asked).unwrap();
+        let files_of = json!({"chat": 7, "files": "all"});
+        let asked = asks(&second, "read_chat", files_of.clone());
+        let out = until_read((&w, &up), &second, &files_of, asked).unwrap();
         let (list, brought) = out.as_str().unwrap().rsplit_once(": ").unwrap();
         assert!(
             list.contains("gone.heic: gone from this Mac's Messages\n"),
@@ -8704,7 +9003,7 @@ mod only_one_has {
         };
         // What an answer cut short by a restart left is replaced, never taken for this one's.
         put(files);
-        let out = until_sent(&w, &up, asked).unwrap();
+        let out = until_read((&w, &up), &second, &files_of, asked).unwrap();
         let brought = out.as_str().unwrap().rsplit_once(": ").unwrap().1;
         assert_eq!(std::fs::read_to_string(brought).unwrap(), "two skis");
         std::fs::remove_dir_all(Path::new(brought).parent().unwrap()).unwrap();
@@ -8715,8 +9014,9 @@ mod only_one_has {
         first.copies.make_calls();
         assert_eq!(left_of_calls(&w), "");
         // What the reader says of a chat it doesn't have is about that machine.
-        let asked = asks(&second, "read_chat", json!({"chat": "book club"}));
-        let why = until_sent(&w, &up, asked).unwrap_err();
+        let club = json!({"chat": "book club"});
+        let asked = asks(&second, "read_chat", club.clone());
+        let why = until_read((&w, &up), &second, &club, asked).unwrap_err();
         assert!(
             why.starts_with("mini said: no chat on this Mac is called"),
             "{why}"
@@ -8734,24 +9034,117 @@ mod only_one_has {
 
     /// Answers `imsg`'s reads in the home folder `home` with what `has` holds by then.
     fn imsg_in(home: &Path, has: &Arc<Mutex<Value>>) {
+        slow_imsg_in(home, has, &Arc::default());
+    }
+
+    /// The same, which answers nothing while `held` is locked.
+    fn slow_imsg_in(home: &Path, has: &Arc<Mutex<Value>>, held: &Arc<Mutex<()>>) {
         let folder = home.join(".ouro-cli/imsg");
         std::fs::create_dir_all(&folder).unwrap();
         let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
-        let has = Arc::clone(has);
+        let (has, held) = (Arc::clone(has), Arc::clone(held));
         std::thread::spawn(move || {
             for mut stream in imsg.incoming().flatten() {
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
+                drop(held.lock().unwrap());
                 let answer = json!({"result": *has.lock().unwrap()});
                 let _ = writeln!(stream, "{answer}");
             }
         });
     }
 
-    #[test]
-    fn a_person_with_a_login_here_is_read_here_first_and_on_the_other_mac_for_the_rest() {
+    /// Lets the login whose home is `agent` read the Messages of the one whose home is `person`,
+    /// by a door in the folder this gives.
+    fn open_door(agent: &Path, person: PathBuf) -> PathBuf {
         use ouro_daemon::hands::messages::door;
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let me = agent.metadata().unwrap().uid();
+        let theirs = agent
+            .with_file_name("Shared")
+            .join(format!("ouro-messages-{me}-for-{me}"));
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // And the agent said yes to reading from that login.
+        let id = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        let login = String::from_utf8(id.stdout).unwrap();
+        let reads = agent.join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&reads).unwrap();
+        let folder = theirs.clone();
+        std::fs::write(reads.join("reads-from"), format!("{me} {login}")).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(theirs.join("sock")).unwrap();
+        std::thread::spawn(move || {
+            let id = |_: &str, _: &[&str]| Ok(me.to_string());
+            let named = door::Named {
+                login: "agent".into(),
+                uid: me,
+            };
+            for stream in listener.incoming().flatten() {
+                let _ = door::serve(&id, &person, &named, &stream);
+            }
+        });
+        folder
+    }
+
+    #[test]
+    fn a_kept_answer_of_another_mac_is_not_given_once_a_login_there_shut_its_door() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = World::new();
+        let agent = w.home("mini");
+        std::fs::create_dir_all(&agent).unwrap();
+        let person = agent.with_file_name("pat");
+        let has = Arc::new(Mutex::new(json!({
+            "chats": [{"id": 7, "display_name": "Ski trip", "participants": ["Lee"]}],
+            "messages": [{"created_at": "T1", "sender": "Lee", "text": "at six"}],
+        })));
+        let held = Arc::default();
+        slow_imsg_in(&person, &has, &held);
+        let door = open_door(&agent, person);
+        let mode = |mode| {
+            std::fs::set_permissions(&door, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let (mini, studio) = (w.start("mini"), w.start("studio"));
+        let up = [&mini, &studio];
+        w.pass(MINUTE, &up);
+        let input = json!({"chat": "ski trip"});
+        let ask = || asks(&studio, "read_chat", input.clone());
+        let holding = held.lock().unwrap();
+        let said = until_sent(&w, &up, ask()).unwrap();
+        assert!(
+            said.as_str().unwrap().starts_with("Still reading"),
+            "{said}"
+        );
+        drop(holding);
+        // Its answer reaches studio while nobody asks.
+        for _ in 0..40 {
+            w.pass(15 * SECOND, &up);
+            mini.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Out of reach, mini can't say that it may still be given, so it stays kept.
+        let why = until_sent(&w, &[&studio], ask()).unwrap_err();
+        assert!(why.starts_with("The read has finished, but mini"), "{why}");
+        assert!(!why.contains("at six"), "{why}");
+
+        w.pass(MINUTE, &up);
+        mode(0o777);
+        let why = until_sent(&w, &up, ask()).unwrap_err();
+        assert!(why.contains("no longer lets this one read"), "{why}");
+        assert!(!why.contains("at six"), "{why}");
+
+        // Let in again, it is read afresh once mini has said that it can.
+        mode(0o755);
+        w.pass(MINUTE, &up);
+        let said = until_read((&w, &up), &studio, &input, ask()).unwrap();
+        assert!(said.as_str().unwrap().ends_with("Lee: at six"), "{said}");
+    }
+
+    #[test]
+    fn a_person_with_a_login_here_is_read_here_first_and_on_the_other_mac_for_the_rest() {
         let w = World::new();
         let chat = |id: u64, name: &str, at: &str| json!({"id": id, "display_name": name, "participants": ["+15550142", "lee@example.com"], "last_message_at": at});
         let message =
@@ -8771,38 +9164,14 @@ mod only_one_has {
             "messages": [message("2026-12-22T09:00:00Z", "newer words")],
         })));
         imsg_in(&person, &near);
-        let me = agent.metadata().unwrap().uid();
-        let theirs = agent
-            .with_file_name("Shared")
-            .join(format!("ouro-messages-{me}-for-{me}"));
-        std::fs::create_dir_all(&theirs).unwrap();
-        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // And the agent said yes to reading from that login.
-        let id = std::process::Command::new("/usr/bin/id")
-            .arg("-un")
-            .output()
-            .unwrap();
-        let login = String::from_utf8(id.stdout).unwrap();
-        let reads = agent.join(".ouro-cli/imsg");
-        std::fs::create_dir_all(&reads).unwrap();
-        std::fs::write(reads.join("reads-from"), format!("{me} {login}")).unwrap();
-        let listener = std::os::unix::net::UnixListener::bind(theirs.join("sock")).unwrap();
-        std::thread::spawn(move || {
-            let id = |_: &str, _: &[&str]| Ok(me.to_string());
-            let named = door::Named {
-                login: "agent".into(),
-                uid: me,
-            };
-            for stream in listener.incoming().flatten() {
-                let _ = door::serve(&id, &person, &named, &stream);
-            }
-        });
+        let theirs = open_door(&agent, person);
 
         let (mini, studio) = (w.start("mini"), w.start("studio"));
         let up = [&mini, &studio];
         w.pass(MINUTE, &up);
         let read = |input: Value| {
-            let said = until_sent(&w, &up, asks(&studio, "read_chat", input));
+            let asked = asks(&studio, "read_chat", input.clone());
+            let said = until_read((&w, &up), &studio, &input, asked);
             said.map(|said| said.as_str().unwrap().to_string())
         };
 

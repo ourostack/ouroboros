@@ -6,7 +6,7 @@
 import * as fs from "fs"
 import * as path from "path"
 import { randomBytes } from "crypto"
-import { FileFriendStore, isLocalMachineOwnerIdentity, machineOwnerUsername, type FriendRecord } from "@ouro.bot/friends"
+import type { FriendRecord } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../../nerves/runtime"
 
 export const ANSWERING_FILE = "answering.json"
@@ -15,10 +15,14 @@ export type HandleCheck = { ok: true; handle: string } | { ok: false; problem: s
 
 type ListFriends = (bundleRoot: string) => Promise<FriendRecord[]>
 
-export const listBundleFriends: ListFriends = (root) => new FileFriendStore(path.join(root, "friends")).listAll()
+export const listBundleFriends: ListFriends = async (root) => {
+  const { FileFriendStore } = await import("@ouro.bot/friends")
+  return new FileFriendStore(path.join(root, "friends")).listAll()
+}
 
 /** The family records in a bundle's friends folder that name this machine's owner, the rule `ouro friend link-code` uses. */
 export async function ownerFriendIds(bundleRoot: string, owner: string | null, list: ListFriends = listBundleFriends): Promise<string[]> {
+  const { isLocalMachineOwnerIdentity } = await import("@ouro.bot/friends")
   const friends = await list(bundleRoot)
   return friends
     .filter((record) => record.trustLevel === "family" && record.externalIds.some((id) => isLocalMachineOwnerIdentity(id.provider, id.externalId, owner)))
@@ -138,7 +142,8 @@ export async function setAnsweringHandle(
   if (!byId && byName.length > 1) throw refusal("which-person", `${byName.length} friends are named ${person}: ${byName.map((record) => record.id).join(", ")}. Pass one of those ids.`)
   const friend = byId ?? byName[0]
   if (!friend) throw refusal("no-person", `No friend is ${person}. Find the person's id with ouro friend list.`)
-  const recipients = await ownerFriendIds(bundleRoot, (deps.owner ?? machineOwnerUsername)(), async () => friends)
+  const owner = deps.owner ?? (await import("@ouro.bot/friends")).machineOwnerUsername
+  const recipients = await ownerFriendIds(bundleRoot, owner(), async () => friends)
   if (!recipients.includes(friend.id)) {
     throw refusal("not-recipient", `${friend.name} (${friend.id}) isn't who letters go to: that is the family record naming this machine's owner${recipients.length === 1 ? `, ${recipients[0]}` : ""}.`)
   }

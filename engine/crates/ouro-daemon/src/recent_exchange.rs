@@ -361,6 +361,56 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
     out
 }
 
+/// What was said in a saved chat, oldest first, as a turn of trust `viewer` may hear it: the
+/// person's words and the agent's by turns, without what the harness or a tool wrote.
+pub(crate) fn as_said(viewer: Trust, history: &[Message]) -> Vec<(Role, String)> {
+    let sends = TakenSends::of(history);
+    let heard = heard_by(viewer, None, history, history.len(), &sends);
+    let mut said: Vec<(Role, String)> = Vec::new();
+    // A send this chat was told about went out elsewhere or on its own, not as a reply here.
+    for part in plain_messages(&heard, None)
+        .into_iter()
+        .filter(|part| !part.has_send_header)
+    {
+        let role = if part.from_agent {
+            Role::Assistant
+        } else {
+            Role::User
+        };
+        match said.last_mut() {
+            Some((last, text)) if *last == role => {
+                text.push_str("\n\n");
+                text.push_str(&part.text);
+            }
+            _ => said.push((role, part.text)),
+        }
+    }
+    said
+}
+
+/// The highest trust a turn in `history` ran at, or a note left there came from. One whose trust
+/// isn't on record counts as Family, and so does a history with no turn's opening. The newest
+/// turn keeps its opening through every trim.
+pub(crate) fn highest_trust(history: &[Message]) -> Trust {
+    let turns = history.iter().filter_map(turn_context_of).map(trust_of);
+    let Some(turns) = turns.map(|t| t.unwrap_or(Trust::Family)).max() else {
+        return Trust::Family;
+    };
+    history
+        .iter()
+        .filter_map(|m| crate::outbound_record::note_trust(m.id.as_deref()?))
+        .map(|t| t.unwrap_or(Trust::Family))
+        .fold(turns, Trust::max)
+}
+
+/// The highest trust on record for a turn in `history`, or for a note left there.
+pub(crate) fn recorded_trust(history: &[Message]) -> Option<Trust> {
+    let turns = history.iter().filter_map(turn_context_of);
+    let notes = history.iter().filter_map(|m| m.id.as_deref());
+    let notes = notes.filter_map(crate::outbound_record::note_trust);
+    turns.filter_map(trust_of).chain(notes.flatten()).max()
+}
+
 /// Whether the harness, not a person, put `text` on the user side.
 fn harness_wrote(text: &str) -> bool {
     [
@@ -1378,6 +1428,20 @@ mod tests {
             "{sent}"
         );
         assert_eq!(kept.iter().filter(|m| m.removed.is_some()).count(), 2);
+    }
+
+    #[test]
+    fn a_chats_recorded_trust_counts_the_notes_left_in_it() {
+        let mut history = turn("Friend (saved)", "Apples?", None);
+        assert_eq!(recorded_trust(&history), Some(Trust::Friend));
+        for (id, held) in [
+            ("note:helper:1", Trust::Friend),
+            ("unsaved:1", Trust::Friend),
+            ("unsaved:family:1", Trust::Family),
+        ] {
+            history.push(Message::user_text("a note").with_id(id));
+            assert_eq!(recorded_trust(&history), Some(held), "{id}");
+        }
     }
 
     #[test]

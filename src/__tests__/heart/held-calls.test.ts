@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { APPROVAL_TERMINAL_TEXT } from "../../heart/session-events"
-import { heldCallsNotRun, heldCallsReminder, neverRan } from "../../heart/held-calls"
+import { heldCallsNotRun as heldCallsNotRunIn, heldCallsReminder, neverRan } from "../../heart/held-calls"
+import { FLOW_TOOL_REFUSALS } from "../../repertoire/tools-flow"
 
 const HELD = neverRan("held: they've had nothing from you for 20s (code: speak-first)")
 
@@ -11,6 +12,7 @@ function batch(...calls: Array<[name: string, args: string, result: string]>): a
     ...calls.map(([, , result], index) => ({ role: "tool", tool_call_id: `call_${index}`, content: result })),
   ]
 }
+const heldCallsNotRun = (messages: any[]) => heldCallsNotRunIn(messages, (name) => name !== "read_file" && name !== "failure_reports")
 const names = (messages: any[]) => heldCallsNotRun(messages).map((entry) => entry.shown)
 
 describe("held calls that never ran", () => {
@@ -31,6 +33,37 @@ describe("held calls that never ran", () => {
     const held = batch(["set_priority", '{"tv":1}', HELD])
     expect(names([...held, ...batch(["set_priority", '{"tv":1}', neverRan("another call was refused")])])).toHaveLength(1)
     expect(names([...held, ...held])).toHaveLength(1)
+  })
+
+  it("counts a change a newer message came before, until it's made again, and leaves a lookup alone", () => {
+    const stopped = batch(["set_priority", '{"tv":1}', FLOW_TOOL_REFUSALS.newerMessageFirst], ["read_file", '{"path":"a"}', FLOW_TOOL_REFUSALS.newerMessageFirst])
+    expect(heldCallsNotRun(stopped).map(({ shown, overtaken }) => [shown, overtaken])).toEqual([['set_priority {"tv":1}', true]])
+    expect(names([...stopped, ...batch(["set_priority", '{"tv":1}', "ok"])])).toEqual([])
+  })
+
+  it("keeps a lookup held until the agent spoke when a newer message then came before it", () => {
+    const held = batch(["read_file", '{"path":"a"}', HELD])
+    expect(heldCallsNotRun([...held, ...batch(["read_file", '{"path":"a"}', FLOW_TOOL_REFUSALS.newerMessageFirst])]).map(({ overtaken }) => overtaken)).toEqual([false])
+  })
+
+  it.each([["report_failure", '{"error":"x"}'], ["ponder", '{"action":"create","objective":"x"}']])("counts a %s a newer message came before, but not one held until the agent spoke", (name, args) => {
+    const made = (result: string) => batch([name, args, result])
+    expect(names(made(FLOW_TOOL_REFUSALS.newerMessageFirst))).toEqual([`${name} ${args}`])
+    expect(names([...made(FLOW_TOOL_REFUSALS.newerMessageFirst), ...made("saved")])).toEqual([])
+    expect(names(made(HELD))).toEqual([])
+  })
+
+  it("counts closing a failure report a newer message came before, but not reading one", () => {
+    const close = '{"id":"F1","close_reason":"fixed it"}'
+    expect(names(batch(["failure_reports", close, FLOW_TOOL_REFUSALS.newerMessageFirst], ["failure_reports", '{"id":"F1"}', FLOW_TOOL_REFUSALS.newerMessageFirst]))).toEqual([`failure_reports ${close}`])
+  })
+
+  it("words each reminder for the calls it lists, not for one already asked about", () => {
+    const asked = new WeakSet<object>()
+    const messages = batch(["set_priority", '{"tv":1}', FLOW_TOOL_REFUSALS.newerMessageFirst])
+    expect(heldCallsReminder(heldCallsNotRun(messages), asked)!.overtaken).toBe(true)
+    messages.push(...batch(["set_volume", '{"to":2}', HELD]))
+    expect(heldCallsReminder(heldCallsNotRun(messages), asked)).toEqual({ calls: '- set_volume {"to":2}', overtaken: false })
   })
 
   it("drops a call the person said no to, and never shows it as something that ran", () => {
@@ -55,7 +88,7 @@ describe("held calls that never ran", () => {
     const long = JSON.stringify({ text: "x".repeat(400) })
     const messages = [...batch(["send_message", long, HELD]), ...batch(["send_message", '{"text":"hi"}', "sent"])]
     const asked = new WeakSet<object>()
-    const reminder = heldCallsReminder(heldCallsNotRun(messages), asked)!
+    const reminder = heldCallsReminder(heldCallsNotRun(messages), asked)!.calls
     expect(reminder).toContain("x…")
     expect(reminder).not.toContain(long)
     expect(reminder).toContain('since then you ran: send_message {"text":"hi"}')

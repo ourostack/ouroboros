@@ -3275,6 +3275,8 @@ pub struct BaseToolsSpec<'a> {
     pub copies: CopiesSlot,
     /// Whose Messages `read_chat` reads here; `None` leaves the tool out.
     pub messages_home: Option<PathBuf>,
+    /// Whether this process runs the scheduler, so a session can be woken from here.
+    pub wakes: Arc<std::sync::atomic::AtomicBool>,
     pub extra: Vec<Arc<dyn ToolExecutor>>,
 }
 
@@ -3452,6 +3454,7 @@ pub fn build_base_tools_with_credentials(
     .with_sessions(spec.steering, Arc::clone(&spec.copies));
     let skill_tools = SkillTools::new(spec.skills);
     let cards = cards_of(Arc::clone(&spec.store), spec.bundle_root.to_path_buf());
+    let store = Arc::clone(&spec.store);
     let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());
     let patch = PatchTools::new(place.clone());
@@ -3505,10 +3508,12 @@ pub fn build_base_tools_with_credentials(
     if let Some(home) = spec.messages_home {
         members.push(Arc::new(MessagesTools {
             home,
+            store,
             copies: spec.copies,
             kvm: crate::senses::peers::this_kvm,
             clock: spec.clock,
             ear: Arc::new(voice_note_transcriber(&spec.bundle_root.join("state"))),
+            wakes: spec.wakes,
         }));
     }
     members.extend(spec.extra);

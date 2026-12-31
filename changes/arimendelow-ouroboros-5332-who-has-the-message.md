@@ -1,0 +1,1 @@
+- Owner messages now tell the reporting agent whether they reached the owner's main agent, are held for it, or went directly to the owner, without implying the owner has read them.

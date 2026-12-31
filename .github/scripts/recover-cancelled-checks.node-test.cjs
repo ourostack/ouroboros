@@ -251,7 +251,8 @@ test("coverage concurrency only supersedes runs belonging to the same PR", () =>
 test("elevated recovery executes only trusted default-branch code, never PR artifacts", () => {
   const workflow = readFileSync(join(__dirname, "../workflows/recover-cancelled-checks.yml"), "utf8")
   assert.match(workflow, /workflow_run:/)
-  assert.match(workflow, /types: \[requested, completed\]/)
+  // Release runs don't wait for one another, so nothing here may stop one: its Mac may be building the newest fix.
+  assert.match(workflow, /workflows: \[coverage-gate, ax-xray\]\n    types: \[completed\]/)
   assert.match(workflow, /group: recover-cancelled-\$\{\{ github.event.workflow_run.id \}\}/)
   assert.match(workflow, /cancel-in-progress: false/)
   assert.match(workflow, /ref: \$\{\{ github.event.repository.default_branch \}\}/)

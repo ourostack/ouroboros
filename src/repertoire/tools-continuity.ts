@@ -161,7 +161,7 @@ function prepareExternalEventDisposition(a: Record<string, unknown>, ctx?: ToolC
           .filter((event) => path.resolve(event.recordPath) !== recordPath)
           .map((event) => ({ source: event.source, eventId: event.eventId, generation: event.generation }));
         const delivered = await ctx.externalEventEffects.deliverOwnerDecision({ source: record.source, eventId: record.eventId, generation: record.generation, text: ownerText, relatedEvents });
-        ownerMessage = { status: delivered.status, effectKey: delivered.effectKey };
+        ownerMessage = delivered;
       }
       const handled = commitExternalEventDisposition(recordPath, {
         owner: turnEvent.claimOwner,
@@ -197,7 +197,7 @@ export const continuityToolDefinitions: ToolDefinition[] = [
       type: "function",
       function: {
         name: "external_event_disposition",
-        description: "Classify the external event I just investigated. ask and report send owner_message (the only way to reach the owner); silent and act only record. In a batch only the first ask or report sends, covering the rest, so make its owner_message cover every incident.",
+        description: "Classify the external event I just investigated. ask and report send or save owner_message for the owner, possibly through their main agent; the result says what happened, not whether the owner read it. silent and act only record. In a batch only the first ask or report sends, covering the rest, so make its owner_message cover every incident.",
         parameters: {
           type: "object",
           properties: {

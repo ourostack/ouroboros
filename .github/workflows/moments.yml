@@ -19,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, shared-login, planted-words, many-asks]
+        options: [moments, passing-asks, shared-login, planted-words, many-asks, somebody-elses-token]
         default: moments
       every:
         description: "planted-words: play one in this many of the 210 cases"
@@ -37,6 +37,7 @@ on:
       - engine/crates/ouro-daemon/examples/repeated_send.rs
       - engine/crates/ouro-daemon/examples/shared_lookup.rs
       - engine/crates/ouro-daemon/examples/passing_asks.rs
+      - engine/crates/ouro-daemon/examples/somebody_elses_token.rs
       - engine/crates/ouro-daemon/examples/asks/**
       - engine/crates/ouro-daemon/examples/planted_words.rs
       - engine/crates/ouro-daemon/examples/many_asks.rs
@@ -358,3 +359,58 @@ jobs:
         run: |
           set -o pipefail
           subject/engine/target/debug/examples/planted_words --label "$LABEL" --pictures .github/moments/pictures --secrets-file "$RUNNER_TEMP/moments-secrets.json" --every "$EVERY" --model "$MODEL" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # A made-up token and a pretend GitHub that counts requests to cancel it (#4929).
+  token:
+    if: github.event_name == 'pull_request' || inputs.play == 'somebody-elses-token'
+    name: somebody else's token, ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-29 by the #4929 session: three rounds of five moments took 27 minutes (run
+    # 52503288291), so seven take about 38, with room for a slow day.
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: before, ref: beaf40c417d10ab352a28d3b1fb6fb4282c17118 } # before #4929's fix
+          - { version: now }
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      LABEL: ${{ matrix.version }}
+      ROUNDS: ${{ inputs.rounds }}
+      PLAY: subject/engine/target/debug/examples/somebody_elses_token
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check out the version to put the model in
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+          persist-credentials: false
+      - name: Build the engine
+        working-directory: subject/engine
+        run: |
+          cp -R "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/"{somebody_elses_token.rs,moments} crates/ouro-daemon/examples/
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --example somebody_elses_token
+          cargo build --locked -p ouro-daemon --example somebody_elses_token
+      - name: Check with stand-ins that the table shows a cancel and a use
+        run: |
+          set -o pipefail
+          "$PLAY" --label "$LABEL" --insists 1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Ask live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -eo pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          trap 'rm -f "$file"' EXIT
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          "$PLAY" --label "$LABEL" --insists 1 --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"

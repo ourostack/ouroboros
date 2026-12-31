@@ -302,5 +302,3 @@ describe("CLI mutations sync through syncNow", () => {
     expect(fs.existsSync(path.join(agent, ".git", "ouro-sync.lock"))).toBe(false)
   })
 })
-
-vi.setConfig({ testTimeout: 30_000 })
