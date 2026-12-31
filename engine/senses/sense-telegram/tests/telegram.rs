@@ -17,6 +17,7 @@ use std::time::Duration;
 
 type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
 
+mod received;
 #[path = "../../reset-tests.rs"]
 mod reset_tests;
 
