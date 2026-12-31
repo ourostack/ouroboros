@@ -11,8 +11,8 @@ use crate::friend_context::{
 };
 use crate::hands::tools::CopiesSlot;
 use crate::heart::obligations::{
-    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, rows, steps_left, title,
-    unfinished_ask, unkept,
+    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, once_linked, rows,
+    steps_left, title, unfinished_ask,
 };
 use crate::proprioception::now_board::View;
 use crate::proprioception::steering::Steering;
@@ -552,9 +552,12 @@ impl MemoryTools {
             "promise": bounded_text(promise),
             "due": due,
             "kept_by": kept_by.as_deref().unwrap_or(
-                "nothing yet, so it is on every turn's now board until I `link` the card or task doing it or `close` it"
+                "nothing yet, so it is on every turn's now board until I `link` the card or one-time task doing it or `close` it. A one-time reminder that only wakes me can be linked too: its run leaves the promise open"
             ),
         });
+        if kept_by.is_some() {
+            payload["next"] = json!(once_linked(&self.store, &self.bundle_root, &body));
+        }
         self.card_updates(&mut payload, &body, &named);
         Ok(self.redacted_json(&payload))
     }
@@ -812,7 +815,11 @@ impl MemoryTools {
 
     /// Names the work keeping a promise or one of its steps.
     fn link_promise(&self, input: &Value) -> Result<String, String> {
-        let kept_by = required_str(input, "kept_by", "the desk card or scheduled task doing it")?;
+        let kept_by = required_str(
+            input,
+            "kept_by",
+            "the desk card or one-time task it waits on",
+        )?;
         let (kind, record) = self.find_promise(input)?;
         let id = record.id;
         if ouro_arc::lifecycle_open(kind, &record.body) != Some(true) {
@@ -865,6 +872,9 @@ impl MemoryTools {
                     "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
                 }));
             }
+            if let Some(old) = body["keptBy"].as_str().filter(|old| *old != kept_by) {
+                reply["instead_of"] = json!(old);
+            }
             // Its parts come along once it's on a card that can hold them; see `name_parts`.
             let was_on = body["keptBy"]
                 .as_str()
@@ -878,7 +888,7 @@ impl MemoryTools {
                 }
             }
             body["keptBy"] = json!(kept_by);
-            reply["next"] = json!(unkept(&self.store, &self.bundle_root, &body));
+            reply["next"] = json!(once_linked(&self.store, &self.bundle_root, &body));
         }
         let named = self.name_parts(&id, &mut body, new)?;
         body["updatedAt"] = json!(format_iso8601_utc(self.clock.now_ms()));
@@ -1358,12 +1368,12 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask outlasting this turn, give their exact `words` and its `steps`; run any `card_updates` through Desk. Check the result, then finish each `step` by original number; the last closes it. `kept_by`, or `link` later, names a card or task. Delivery closes it only with no steps left. After a card is done, tell them, then `close`. `list` shows all open ones in full. `close` needs the true `outcome` and, unless `kept`, a `note` saying why. Close again to correct. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
+                "Track a promise: `open` with `friend`, `promise` and `due`. For an ask outlasting this turn, give their exact `words` and `steps`; run any `card_updates` through Desk. Check the result, then finish each `step` by original number; the last closes it. `kept_by`, or `link` later, names a card, task or reminder. Delivery closes it only with no steps left. After a card is done, tell them, then `close`. `list` shows all open ones in full. `close` needs the true `outcome` and, unless `kept`, a `note` why. Close again to correct. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise, finish a `step` of it, `link` it to the work that keeps it, `close` it, or `list` every open one with who has each step. If I've since sent them messages about a step, `step` first shows me those and leaves it open; call again to finish it."},
+                        "action": {"type": "string", "enum": PROMISE_ACTIONS, "description": "`open` a new promise (schedule its task or reminder first to attach it as `kept_by`), finish a `step` of it, `link` it to the card or one-time task it waits on, `close` it, or `list` every open one with who has each step. If I've since sent them messages about a step, `step` first shows me those and leaves it open; call again to finish it."},
                         "friend": {"type": "string", "description": "For `open`: who the promise is to; for `list`: only this person's. As a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence; optional with `words`."},
                         "words": {"type": "string", "description": "For `open`: what the person asked, copied exactly from a message they sent me."},
@@ -1371,7 +1381,7 @@ impl ToolExecutor for MemoryTools {
                         "step_number": {"type": "integer", "minimum": 1, "description": "For `step` or `link`: its original number, starting at 1, not its place among the steps left. For `step`, give the promise `id` and a `note` saying what was done."},
                         "step": {"type": "string", "description": "For `step` or `link`, instead of `step_number`: the exact words of a step with a unique name."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
-                        "kept_by": {"type": "string", "description": "For `open` or `link`: a desk card's `track/slug` or a one-time scheduled task's id. To `link` one step, give `step_number` and track/slug#row. A task that sends to their chat closes the promise on delivery. One that only wakes you doesn't: tell them, then `close` it. While a row waits, end its Evidence with a sentence that says for what, and the now board says when it has happened: `waits for owner/repo#12` (closed, merged or not), `waits for owner/repo#12 to merge`, `waits for owner/repo#12 to be released in v2-*` (the pull request, and how its releases' tags start) or `waits for 2027-01-04`."},
+                        "kept_by": {"type": "string", "description": "For `open` or `link`: a desk card's `track/slug` or a one-time scheduled task's id. To `link` one step, give `step_number` and track/slug#row. Once no steps are left, a task that sends to their chat closes the promise on delivery. One that only wakes you doesn't: tell them, then `close` it. While a row waits, end its Evidence with a sentence that says for what, and the now board says when it has happened: `waits for owner/repo#12` (closed, merged or not), `waits for owner/repo#12 to merge`, `waits for owner/repo#12 to be released in v2-*` (the pull request, and how its releases' tags start) or `waits for 2027-01-04`."},
                         "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "told": {"type": "string", "description": "For `close` as `kept`, and the last `step`: the id of the message that told them, or `not needed`. Without it the promise still closes, and the now board shows it as done, not told."},
                         "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},

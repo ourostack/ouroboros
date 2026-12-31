@@ -8,7 +8,10 @@ use ouro_core::{
     ToolCall, ToolContext, ToolExecutor, Trust,
 };
 use ouro_daemon::friend_context::build_friend_context;
-use ouro_daemon::{Daemon, DaemonTurnRunner, MemoryTools, SyntheticModel, TurnRequest};
+use ouro_daemon::{
+    BackgroundScheduler, Daemon, DaemonTurnRunner, MemoryTools, SchedulerConfig, SyntheticModel,
+    TurnRequest,
+};
 use ouro_mind::LaneName;
 use ouro_mind::prompt::turn_context_of;
 use ouro_sense_host::identity::BoundSender;
@@ -1078,37 +1081,105 @@ fn a_promise_linked_to_a_card_stays_open_when_the_card_is_done_until_they_are_to
 fn a_promise_can_wait_on_a_reminder_that_wakes_only_me_and_its_run_never_closes_it() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());
-    let reminder = |status: &str| {
-        let task = json!({"id": "task-noon", "title": "Noon", "prompt": "Text Jordan",
-            "schedule": "1h", "enabled": true, "one_shot": true, "status": status,
-            "last_run_ms": 1_000, "next_run_ms": null});
-        let kind = "scheduled_tasks";
-        match h.store.get_record(kind, "task-noon").unwrap() {
-            Some(old) => h.store.cas_update(kind, "task-noon", old.generation, &task),
-            None => h.store.put_record(kind, "task-noon", &task),
-        }
-        .unwrap();
-    };
-    reminder("active");
-    let id = h.promise("Jordan", "Text Jordan the flight options", None);
-    let link = json!({"action": "link", "id": id, "kept_by": "task-noon"});
-    let linked = h.ok("track_promise", link.clone());
+    for (id, at) in [
+        ("task-noon", NOW),
+        ("task-later", NOW + 7 * 24 * 60 * 60 * 1000),
+    ] {
+        let task = json!({"id": id, "title": "Noon", "prompt": "Text Jordan",
+            "schedule": "1h", "enabled": true, "one_shot": true, "status": "active",
+            "last_run_ms": null, "next_run_ms": at});
+        h.store.put_record("scheduled_tasks", id, &task).unwrap();
+    }
+    let opened = h.ok(
+        "track_promise",
+        json!({"action": "open", "friend": "Jordan", "promise": "Text Jordan the flight options"}),
+    );
+    // Said where I decide whether to link it (#4977).
+    assert!(
+        opened["kept_by"].as_str().unwrap().contains(
+            "A one-time reminder that only wakes me can be linked too: its run leaves the promise open"
+        ),
+        "{opened}"
+    );
+    let id = opened["id"].as_str().unwrap();
+    let link = |by: &str| json!({"action": "link", "id": id, "kept_by": by});
+    assert_eq!(
+        h.ok("track_promise", link("task-later"))["instead_of"],
+        Value::Null
+    );
+    let linked = h.ok("track_promise", link("task-noon"));
+    assert_eq!(linked["instead_of"], "task-later");
     assert_eq!(linked["kept_by"], "task-noon");
-    assert_eq!(linked["next"], Value::Null);
+    let stays = "it only wakes me, so it doesn't keep this: the promise stays open after it runs, \
+                 until I `close` it";
+    assert_eq!(linked["next"], stays);
+    let attached = h.ok(
+        "track_promise",
+        json!({"action": "open", "friend": "Jordan", "promise": "Bring back Jordan's tent",
+               "kept_by": "task-later"}),
+    );
+    assert_eq!(attached["next"], stays);
+    let mut sends = h
+        .store
+        .get_record("scheduled_tasks", "task-later")
+        .unwrap()
+        .unwrap()
+        .body;
+    sends["id"] = json!("task-sends");
+    sends["target_sense"] = json!("imessage");
+    sends["target_conversation_id"] = json!("+15551234567");
+    h.store
+        .put_record("scheduled_tasks", "task-sends", &sends)
+        .unwrap();
+    let sending = h.ok(
+        "track_promise",
+        json!({"action": "link", "id": attached["id"], "kept_by": "task-sends"}),
+    );
+    assert_eq!(
+        sending["next"],
+        "its message closes this once it is delivered"
+    );
+    // Delivery ends no ask that has steps left, and a step is never the only way out.
+    h.store
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                idempotency_key: "atlas",
+                transport: "imessage",
+                payload: &json!({"friend_id": "friend-jordan", "params": {
+                    "transport": "imessage", "conversation_id": "+15551234567",
+                    "content_blocks": [{"kind": "text", "text": "pack the atlas"}]
+                }}),
+            },
+            NOW - 1,
+        )
+        .unwrap();
+    let ask = h.ok(
+        "track_promise",
+        json!({"action": "open", "friend": "Jordan", "words": "pack the atlas",
+               "steps": ["find it", "pack it"], "kept_by": "task-sends"}),
+    );
+    assert_eq!(
+        ask["next"],
+        "its message doesn't close this: it stays open until I finish its steps or `close` it"
+    );
 
-    reminder("completed");
-    let next = h.ok("track_promise", link)["next"].clone();
+    let daemon = Daemon::open(&h.root).unwrap().with_clock(h.clock.clone());
+    let scheduler = BackgroundScheduler::new(
+        Arc::new(daemon),
+        Arc::new(SyntheticModel),
+        SchedulerConfig::default(),
+    );
+    assert_eq!(scheduler.tick().tasks_ran, ["task-noon"]);
+    // Long enough for the hourly sweep, which closes the promises whose task told them.
+    h.clock.advance(2 * 60 * 60 * 1000);
+    scheduler.tick();
+    let next = h.ok("track_promise", link("task-noon"))["next"].clone();
     assert!(
         next.as_str()
             .unwrap()
             .ends_with("tell them if you haven't, then `close` it"),
         "{next}"
     );
-    let id = id
-        .trim_start_matches("[obligation:")
-        .split_whitespace()
-        .next()
-        .unwrap();
     let stored = h.store.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
     assert_eq!(stored.body["status"], "pending");
 }
