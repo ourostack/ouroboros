@@ -1996,7 +1996,9 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
         loop {
             let answer = self.inner.complete(&request, cancel);
             match answer.and_then(until_first_output) {
-                Err(error) if sent > 0 && is_context_overflow(&error) => {
+                Err(error)
+                    if sent > 0 && !request.is_handed_over() && is_context_overflow(&error) =>
+                {
                     self.sink.emit(
                         TelemetryEvent::new(
                             "daemon",
@@ -2016,7 +2018,12 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
                     };
                 }
                 answer => {
-                    if answer.is_ok() && sent > 0 {
+                    // A blocked request goes to the older model with no more images than it had.
+                    let fits = matches!(
+                        answer,
+                        Ok(_) | Err(ModelError::Refused(_) | ModelError::RefusedForNow { .. })
+                    );
+                    if fits && sent > 0 {
                         self.image_bytes.store(limit, Ordering::SeqCst);
                     }
                     return answer;
@@ -2404,7 +2411,9 @@ impl<'a> TrimmingExecutor<'a> {
         let carried = messages.unwrap_or(&request.messages);
         // A provider can count more thinking than it shows, and the next turn sends none of it.
         let thinks = |m: &Message| m.content.iter().any(ContentBlock::is_thinking);
-        let estimate = (!state.partial && !carried.iter().any(thinks)).then(|| {
+        // An older model that takes over a blocked turn counts for itself, not for the session.
+        let own = request.fallback.is_none();
+        let estimate = (own && !state.partial && !carried.iter().any(thinks)).then(|| {
             request_overhead_tokens(&request.system, &request.tools) + estimate_sent_tokens(carried)
         });
         let stream = match (messages, &mut state.notice) {
@@ -2425,6 +2434,7 @@ impl<'a> TrimmingExecutor<'a> {
                 sent.max_tokens = request.max_tokens;
                 sent.thinking = request.thinking.clone();
                 sent.effort = request.effort;
+                sent.fallback = request.fallback.clone();
                 self.inner.complete(&sent, cancel)?
             }
         };
@@ -2485,8 +2495,9 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
         let session = (state.dropped > 0 || state.outputs_before > 0 || differs)
             .then(|| without_cache_marks(self.trimmed(&state, &history)));
+        let may_trim = !request.is_handed_over();
         let mut overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
-            Err(error) if is_context_overflow(&error) => error,
+            Err(error) if may_trim && is_context_overflow(&error) => error,
             other => {
                 let sent = session.as_deref().unwrap_or(&request.messages);
                 let first = state.dropped;

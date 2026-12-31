@@ -292,7 +292,9 @@ pub(crate) fn exchange_error(err: ModelError) -> ModelError {
         ModelError::Unavailable(why) => ModelError::Unavailable(format!("{EXCHANGE}: {why}")),
         ModelError::Unreachable(why) => ModelError::Unreachable(format!("{EXCHANGE}: {why}")),
         ModelError::QuotaExhausted(why) => ModelError::QuotaExhausted(format!("{EXCHANGE}: {why}")),
-        ModelError::Refused(_) => ModelError::Invalid(format!("{EXCHANGE}: refused by a policy")),
+        ModelError::Refused(_) | ModelError::RefusedForNow { .. } => {
+            ModelError::Invalid(format!("{EXCHANGE}: refused by a policy"))
+        }
         ModelError::Invalid(why)
         | ModelError::InvalidRequest(why)
         | ModelError::ContextOverflow(why)
@@ -350,6 +352,15 @@ pub(crate) fn refusal(code: &str, details: &Value) -> Option<ModelError> {
     let category = if given.as_str().is_some_and(|name| !name.trim().is_empty()) {
         // Its own words never leave here, only that it named one.
         Some(named(given).unwrap_or(ModelError::UNLISTED_REFUSAL))
+    } else if details["stop_details"]
+        .get("category")
+        .is_some_and(Value::is_null)
+        && details["stop_details"]["reason"].is_null()
+        && ["refusal_reason", "category", "reason"]
+            .iter()
+            .all(|k| details[*k].is_null())
+    {
+        Some(ModelError::NO_CATEGORY)
     } else {
         [
             &details["stop_details"]["reason"],
