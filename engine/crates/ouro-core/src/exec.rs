@@ -1086,9 +1086,80 @@ pub struct ModelRequest {
     pub thinking: Option<ThinkingConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Set once `model`'s provider has blocked this turn: who answers the rest of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<ModelFallback>,
+}
+
+/// The older model that takes over a turn from one whose provider blocked it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFallback {
+    pub from: String,
+    pub to: String,
+    /// Whether it has answered in this turn. Until then it gets the blocked request whole or not at
+    /// all; from then on its requests may be cut to fit like any other.
+    #[serde(default)]
+    pub answered: bool,
+}
+
+impl ModelFallback {
+    /// What whoever reads the answer is told, so that no model speaks for another in silence.
+    pub fn label(&self) -> String {
+        format!(
+            "[Answered by {}, because a safety check stopped {}.]",
+            model_name(&self.to),
+            model_name(&self.from)
+        )
+    }
+}
+
+/// A model's id as people write it: `claude-opus-5-6` and `claude-opus-5.6` are Claude Opus 5.6.
+fn model_name(id: &str) -> String {
+    let mut name = String::new();
+    let mut after_number = false;
+    for part in id.rsplit('/').next().unwrap_or(id).split('-') {
+        let number = part.starts_with(|c: char| c.is_ascii_digit());
+        if !name.is_empty() {
+            name.push(if number && after_number { '.' } else { ' ' });
+        }
+        let mut chars = part.chars();
+        name.extend(chars.next().map(|c| c.to_ascii_uppercase()));
+        name.push_str(chars.as_str());
+        after_number = number;
+    }
+    name
 }
 
 impl ModelRequest {
+    /// Whether this is the blocked request itself, which nothing may shorten.
+    pub fn is_handed_over(&self) -> bool {
+        self.fallback.as_ref().is_some_and(|f| !f.answered)
+    }
+
+    /// Whether a lane may ask its model `model` for this. Once a turn has a fallback, only the
+    /// provider that blocked it may, or the answer would carry another model's name.
+    pub fn may_ask(&self, model: &str) -> Result<(), ModelError> {
+        match &self.fallback {
+            Some(f) if f.from != model => Err(ModelError::UnsupportedModel(format!(
+                "`{model}` isn't who takes over from `{}`",
+                f.from
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// The same request, for the model that is to answer it.
+    pub fn for_its_fallback(&self) -> Result<std::borrow::Cow<'_, Self>, ModelError> {
+        self.may_ask(&self.model)?;
+        Ok(match &self.fallback {
+            Some(f) => std::borrow::Cow::Owned(Self {
+                model: f.to.clone(),
+                ..self.clone()
+            }),
+            None => std::borrow::Cow::Borrowed(self),
+        })
+    }
+
     pub fn new(lane: &str, model: &str, messages: Vec<Message>) -> Self {
         Self {
             lane: lane.into(),
@@ -1099,6 +1170,7 @@ impl ModelRequest {
             max_tokens: DEFAULT_MAX_TOKENS,
             thinking: None,
             effort: None,
+            fallback: None,
         }
     }
 
@@ -1120,6 +1192,7 @@ impl ModelRequest {
             max_tokens: self.max_tokens,
             thinking: self.thinking.clone(),
             effort: self.effort,
+            fallback: self.fallback.clone(),
         }
     }
 
@@ -1187,6 +1260,13 @@ pub enum ModelError {
     /// A terminal content decision. The private reason is never part of a public error.
     #[error("the model refused the turn")]
     Refused(String),
+    /// Refused, and the provider's docs name an older model that may take the same request over.
+    /// Whoever asked does that once. To everyone further out it is [`Self::Refused`].
+    #[error("the model refused the turn")]
+    RefusedForNow {
+        category: String,
+        fallback: ModelFallback,
+    },
     #[error("rate limited by the model provider{}", asked_wait(*.retry_after_ms))]
     RateLimited { retry_after_ms: Option<u64> },
     #[error("credits or quota exhausted: {0}")]
@@ -1235,6 +1315,8 @@ impl ModelError {
     /// The provider named a category this build doesn't know. Providers add new ones, and
     /// "it gave none" is a different answer from "it gave one we can't read".
     pub const UNLISTED_REFUSAL: &'static str = "unlisted_category";
+    /// The provider said that no category fits. `refusal` alone means that nobody passed one on.
+    pub const NO_CATEGORY: &'static str = "no_category";
 
     /// Only recognized category codes can cross from a provider into the private journal.
     pub fn refusal_category(reason: &str) -> Option<&str> {
@@ -1255,6 +1337,7 @@ impl ModelError {
                 | "general_harms"
                 | "cryptanalysis"
                 | Self::UNLISTED_REFUSAL
+                | Self::NO_CATEGORY
         )
         .then_some(reason)
     }

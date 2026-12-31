@@ -5903,6 +5903,9 @@ fn drive(
     let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
+    // Once the model is blocked, who answers the rest of the turn, and where its readers were told.
+    let mut fallback: Option<(crate::exec::ModelFallback, String)> = None;
+    let mut labelled_step = false;
     // How long the person this turn answers (`cfg.waiting`) has waited.
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
@@ -5988,6 +5991,7 @@ fn drive(
         request.max_tokens = cfg.max_tokens;
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
+        request.fallback = fallback.as_ref().map(|(to, _)| to.clone());
 
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
@@ -5995,96 +5999,141 @@ fn drive(
         // A request the provider refuses outright fails the same way every time, so a stored
         // block it no longer accepts would sink every later turn: send it repaired, once.
         deps.cancel.set_ready(true);
-        let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
-        let sent = match deps.model.complete(&request, deps.cancel) {
-            Err(ModelError::InvalidRequest(why)) => {
-                deps.telemetry.emit(
-                    event(deps, cfg, "invalid_request_repaired", Level::Warn)
-                        .attr("step", breaker.steps())
-                        .attr("error", why),
-                );
-                deps.model.complete(&request.repaired(), deps.cancel)
-            }
-            other => other,
-        };
-        let stream = match sent {
-            Ok(stream) => stream,
-            Err(err @ ModelError::Refused(_)) => return Err(err.into()),
-            Err(err) => {
-                if let Some(fence) = dctx.ownership_fence
-                    && fence.is_lost()
-                {
-                    return Err(fence.lost_error());
-                }
-                return Err(err.into());
-            }
-        };
-        // Alive until the reply's first words: what comes before them (usage, thinking) says
-        // nothing about how long the model will think next.
-        let stream = Box::new(stream.inspect(move |event| {
-            if matches!(event, Ok(crate::exec::ModelEvent::TextDelta(_))) {
-                drop(open.take());
-            }
-        }));
         // A continuation streams straight on from the cut-off text, with no step separator.
-        let response_res = match dctx.observer.on_delta.as_deref_mut() {
-            Some(cb) => {
-                let mut emitted_this_step = false;
-                let mut pending = String::new();
-                let mut emit = |chunk: &str| {
-                    if chunk.is_empty() {
-                        return;
+        let mut separate = emitted_prior_step && !continuing;
+        let mut response = loop {
+            let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
+            let sent = match deps.model.complete(&request, deps.cancel) {
+                // The older model gets the blocked request as it is or not at all.
+                Err(ModelError::InvalidRequest(why)) if !request.is_handed_over() => {
+                    deps.telemetry.emit(
+                        event(deps, cfg, "invalid_request_repaired", Level::Warn)
+                            .attr("step", breaker.steps())
+                            .attr("error", why),
+                    );
+                    // Blocked next, it is this one the older model gets.
+                    request = request.repaired();
+                    deps.model.complete(&request, deps.cancel)
+                }
+                other => other,
+            };
+            let stream = match sent {
+                Ok(stream) => stream,
+                Err(err @ ModelError::Refused(_)) => return Err(err.into()),
+                Err(ModelError::RefusedForNow {
+                    category,
+                    fallback: to,
+                }) => {
+                    request.fallback = Some(take_over(deps, cfg, &mut fallback, category, to)?);
+                    continue;
+                }
+                Err(err) => {
+                    if let Some(fence) = dctx.ownership_fence
+                        && fence.is_lost()
+                    {
+                        return Err(fence.lost_error());
                     }
-                    if !emitted_this_step {
-                        if emitted_prior_step && !continuing {
-                            cb("\n\n");
+                    // The older model can't be asked after all, so what stands is the block.
+                    if let Some((_, category)) = &fallback
+                        && request.is_handed_over()
+                        && matches!(
+                            err,
+                            ModelError::UnsupportedModel(_)
+                                | ModelError::InvalidRequest(_)
+                                | ModelError::ContextOverflow(_)
+                        )
+                    {
+                        return Err(ModelError::Refused(category.clone()).into());
+                    }
+                    return Err(err.into());
+                }
+            };
+            // Alive until the reply's first words: what comes before them (usage, thinking) says
+            // nothing about how long the model will think next.
+            let stream = Box::new(stream.inspect(move |event| {
+                if matches!(event, Ok(crate::exec::ModelEvent::TextDelta(_))) {
+                    drop(open.take());
+                }
+            }));
+            let response_res = match dctx.observer.on_delta.as_deref_mut() {
+                Some(cb) => {
+                    let mut emitted_this_step = false;
+                    let mut pending = String::new();
+                    let mut emit = |chunk: &str| {
+                        if chunk.is_empty() {
+                            return;
                         }
-                        emitted_this_step = true;
-                    }
-                    cb(chunk);
-                };
-                // Every step may be silent, even after the chat has seen a progress update.
-                let mut checking = cfg.rest_enabled || continuing;
-                let resp = collect_response_streaming(stream, |chunk| {
-                    if checking {
-                        pending.push_str(chunk);
-                        checking = match &so_far {
-                            Some(so_far) => may_restart(so_far, &pending),
-                            None => crate::may_become_silent(&pending),
-                        };
-                        if !checking {
-                            emit(without_restart(so_far.as_deref(), &pending));
+                        if !emitted_this_step {
+                            if separate {
+                                cb("\n\n");
+                            }
+                            emitted_this_step = true;
                         }
-                    } else {
-                        emit(chunk);
+                        cb(chunk);
+                    };
+                    // Every step may be silent, even after the chat has seen a progress update.
+                    let mut checking = cfg.rest_enabled || continuing;
+                    let resp = collect_response_streaming(stream, |chunk| {
+                        if checking {
+                            pending.push_str(chunk);
+                            checking = match &so_far {
+                                Some(so_far) => may_restart(so_far, &pending),
+                                None => crate::may_become_silent(&pending),
+                            };
+                            if !checking {
+                                emit(without_restart(so_far.as_deref(), &pending));
+                            }
+                        } else {
+                            emit(chunk);
+                        }
+                    });
+                    if checking && resp.is_ok() && (continuing || !crate::is_silent_reply(&pending))
+                    {
+                        emit(without_restart(so_far.as_deref(), &pending));
                     }
-                });
-                if checking && resp.is_ok() && (continuing || !crate::is_silent_reply(&pending)) {
-                    emit(without_restart(so_far.as_deref(), &pending));
+                    if emitted_this_step {
+                        match &resp {
+                            Ok(_) => emitted_prior_step = true,
+                            // What it had begun to say may be on screen already.
+                            Err(ModelError::RefusedForNow { .. }) => {
+                                separate = true;
+                                emitted_prior_step = true;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    resp
                 }
-                if resp.is_ok() && emitted_this_step {
-                    emitted_prior_step = true;
+                None => collect_response(stream),
+            };
+            match response_res {
+                Ok(resp) => break resp,
+                Err(err @ ModelError::Refused(_)) => return Err(err.into()),
+                // What it had begun to say isn't kept, as its docs ask.
+                Err(ModelError::RefusedForNow {
+                    category,
+                    fallback: to,
+                }) => {
+                    request.fallback = Some(take_over(deps, cfg, &mut fallback, category, to)?);
+                    continue;
                 }
-                resp
-            }
-            None => collect_response(stream),
-        };
-        let mut response = match response_res {
-            Ok(resp) => resp,
-            Err(err @ ModelError::Refused(_)) => return Err(err.into()),
-            Err(err) => {
-                if let Some(fence) = dctx.ownership_fence
-                    && fence.is_lost()
-                {
-                    return Err(fence.lost_error());
+                Err(err) => {
+                    if let Some(fence) = dctx.ownership_fence
+                        && fence.is_lost()
+                    {
+                        return Err(fence.lost_error());
+                    }
+                    return Err(err.into());
                 }
-                return Err(err.into());
             }
         };
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
         }
         usage.add(&response.usage);
+        if let Some((to, _)) = &mut fallback {
+            to.answered = true;
+        }
         deps.telemetry.emit(
             event(deps, cfg, "model_step", Level::Debug)
                 .attr("step", breaker.steps())
@@ -6121,6 +6170,9 @@ fn drive(
                 "rest",
                 serde_json::json!({"reason":"NO_REPLY"}),
             ));
+        }
+        if let Some((to, _)) = &fallback {
+            label_sends(&mut message, &history[dctx.turn_start..], &to.label());
         }
         let calls = message_tool_calls(&message).unwrap_or_default();
         if calls.is_empty() {
@@ -6197,6 +6249,24 @@ fn drive(
                 )?;
                 continue;
             }
+            let mut text = text;
+            let whole = so_far.clone().unwrap_or_default() + &text;
+            if let Some((to, _)) = &fallback
+                && !wrote
+                && !crate::is_silent_reply(&whole)
+            {
+                let label = format!("\n\n{}", to.label());
+                if let Some(cb) = dctx.observer.on_delta.as_deref_mut() {
+                    cb(&label);
+                }
+                if text.trim().is_empty() {
+                    message
+                        .content
+                        .retain(|b| !matches!(b, ContentBlock::Text { .. }));
+                }
+                message.content.push(ContentBlock::text(label.clone()));
+                text += &label;
+            }
             history.push(message);
             commit_step(
                 history,
@@ -6222,6 +6292,13 @@ fn drive(
         // Saved before any call runs. A resumed approval saves under its own fence instead.
         if dctx.ownership_fence.is_none() {
             commit_step(history, dctx.observer, dctx.commit_history, None)?;
+        }
+        // Some chats show this as a message of its own, others only the turn's last words.
+        if let (Some((to, _)), Some(cb)) = (&fallback, dctx.observer.on_delta.as_deref_mut())
+            && said
+            && !std::mem::replace(&mut labelled_step, true)
+        {
+            cb(&format!("\n\n{}", to.label()));
         }
         dctx.observer.step_end(said);
         let assistant_message_index = history.len() - 1;
@@ -6309,6 +6386,73 @@ fn drive(
                 return Ok(TurnOutcome::Cancelled);
             }
             Step::OwnershipLost(err) => return Err(err),
+        }
+    }
+}
+
+/// Hands the rest of a turn whose model was blocked to `to`, once: a second refusal stands. A turn
+/// that goes on after an approval or a restart starts on its own model again.
+fn take_over(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    fallback: &mut Option<(crate::exec::ModelFallback, String)>,
+    category: String,
+    to: crate::exec::ModelFallback,
+) -> Result<crate::exec::ModelFallback, TurnError> {
+    if fallback.is_some() {
+        return Err(ModelError::Refused(category).into());
+    }
+    deps.telemetry.emit(
+        event(deps, cfg, "refusal_fallback", Level::Warn)
+            .attr("from", to.from.as_str())
+            .attr("to", to.to.as_str())
+            .attr("category", category.as_str()),
+    );
+    *fallback = Some((to.clone(), category));
+    Ok(to)
+}
+
+/// Adds `label` to what `message` sends to each chat that hasn't had it yet in `turn`.
+fn label_sends(message: &mut Message, turn: &[Message], label: &str) {
+    let chat = |input: &serde_json::Value| {
+        let part = |key: &str| input[key].as_str().unwrap_or_default().trim().to_string();
+        let (sense, id) = (part("sense"), part("conversation_id"));
+        // A chat also goes by its session's name, `<sense>:<conversation>`.
+        let bare = id.strip_prefix(&sense).and_then(|id| id.strip_prefix(':'));
+        (bare.unwrap_or(&id).trim().to_string(), sense)
+    };
+    let failed = |call: &str| {
+        turn.iter().flat_map(|m| &m.content).any(|b| {
+            matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: true, .. }
+                if tool_use_id == call)
+        })
+    };
+    let mut told: std::collections::HashSet<_> = turn
+        .iter()
+        .flat_map(Message::tool_uses)
+        .filter(|(id, name, input)| {
+            *name == "send_message"
+                && input["text"].as_str().is_some_and(|t| t.ends_with(label))
+                && !failed(id)
+        })
+        .map(|(_, _, input)| chat(input))
+        .collect();
+    for block in &mut message.content {
+        let ContentBlock::ToolUse { name, input, .. } = block else {
+            continue;
+        };
+        let said = input["text"].as_str().unwrap_or_default();
+        // One that says nothing is turned away, and stays that way.
+        let files = (input["attachments"].as_array()).is_some_and(|files| !files.is_empty());
+        let says = !said.trim().is_empty()
+            || (files
+                && matches!(
+                    &input["text"],
+                    serde_json::Value::Null | serde_json::Value::String(_)
+                ));
+        if name == "send_message" && says && !told.contains(&chat(input)) {
+            told.insert(chat(input));
+            input["text"] = format!("{said}\n\n{label}").trim_start().into();
         }
     }
 }
