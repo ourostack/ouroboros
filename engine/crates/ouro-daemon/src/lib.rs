@@ -235,7 +235,8 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
         thread: to.in_reply_to.clone(),
-        streams: chat.is_some_and(|(_, streams, _)| *streams),
+        // The app shows it live too, though nobody there is timed.
+        streams: to.sense == "ahp" || chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
     })
 }
