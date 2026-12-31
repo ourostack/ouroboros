@@ -1,0 +1,1 @@
+A merge to `main` no longer stops an older release, whatever its pull request is labelled. Every merge now starts a release of its own, and the first Mac that is free builds the newest one, so a fix no longer waits in line behind an older release. When no Mac is free, it waits for one like any other.
