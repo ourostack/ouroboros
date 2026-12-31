@@ -1038,21 +1038,24 @@ fn conv_key(transport: &str, conversation_id: &str) -> String {
     format!("{transport}:{conversation_id}")
 }
 
-/// Whether a call's caller ID is no phone number: empty, a word, or the digits that stand for
-/// ANONYMOUS, RESTRICTED, UNAVAILABLE, BLOCKED and UNKNOWN on a phone's keys, which carriers send
-/// for a caller who withholds theirs. Many people share each of them.
+/// Whether a call's caller ID names nobody: empty, a word, or the digits Twilio sends for a caller
+/// who withholds theirs (ANONYMOUS, RESTRICTED, UNAVAILABLE, BLOCKED and UNKNOWN on a phone's keys,
+/// and 464 for "No Caller ID"). Many people share each of them. An internet phone address, with an
+/// `@`, names somebody unless it says anonymous.
 fn hides_number(from: &str) -> bool {
+    const STAND_INS: [&str; 6] = [
+        "266696687",
+        "7378742833",
+        "86282452253",
+        "2562533",
+        "8656696",
+        "464",
+    ];
+    if from.contains('@') {
+        return from.to_ascii_lowercase().contains("anonymous");
+    }
     let digits = from.trim_start_matches('+');
-    digits.is_empty()
-        || !digits.bytes().all(|b| b.is_ascii_digit())
-        || [
-            "266696687",
-            "7378742833",
-            "86282452253",
-            "2562533",
-            "8656696",
-        ]
-        .contains(&digits)
+    digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) || STAND_INS.contains(&digits)
 }
 
 /// The session an inbound message belongs to: its conversation, or the thread it was sent in on
@@ -3330,8 +3333,9 @@ impl Host {
 
     /// The note about a stranger's call: who rang, how often, and what becomes of such a call.
     fn stranger_rang(&self, number: &str) -> String {
-        const TOLD: &str = "Strangers don't start a turn. Unless they hang up first, they hear who \
-                            this is and that you can't take their call";
+        const TOLD: &str = "Strangers don't start a turn. The phone line is meant to tell them who \
+                            this is and that you can't take their call; this note doesn't say \
+                            whether they heard it";
         if hides_number(number) {
             return format!("a stranger whose number doesn't show rang. {TOLD}");
         }
@@ -3371,7 +3375,7 @@ impl Host {
         };
         let note = json!({
             "session": session_of(ck, p),
-            "from": who,
+            "from": (!(call && hides_number(who))).then_some(who),
             "reason": format!("{told}. peek_session shows what they said; {let_in}."),
         });
         let under = match call {

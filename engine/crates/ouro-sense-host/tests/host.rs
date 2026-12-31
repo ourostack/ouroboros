@@ -195,7 +195,7 @@ fn on_the_phone(
     records.push(shut_out);
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("staging")).unwrap();
-    let tweak = |c: &mut HostConfig| {
+    let tweak = |c: &mut ouro_sense_host::HostConfig| {
         let voice = c.senses.iter_mut().find(|s| s.sense_id == "voice");
         voice.unwrap().transports.push(TransportBinding {
             transport: "voice_pstn".into(),
@@ -248,15 +248,18 @@ fn a_number_the_agent_phoned_lately_may_ring_and_the_turn_hears_about_that_call(
     phoned("the order", "+15550143", 3 * HOUR, went("ringing"));
     phoned("the keys", "+15550144", 2 * HOUR, None);
     phoned("the lamp", "+15550145", 2 * HOUR, went("hung-up"));
+    phoned("the door", "+15550141", 2 * HOUR, None);
     phoned("the week", "+15550148", 7 * 24 * HOUR - 60_000, None);
     phoned("last month", "+15550146", 30 * 24 * HOUR, went("answered"));
     phoned("what never rang", "+15550147", HOUR, None);
     rig.store.clear_side_effect("what never rang", now).unwrap();
     phoned("a friend no more", "+15550149", HOUR, went("answered"));
     // One still ringing when the agent stopped waiting picked up after all.
-    let mut picked_up = ring("CA-OUT", "+15550143");
-    picked_up.transport_meta = json!({"direction": "outbound", "admitted": true});
-    client.send_inbound(&picked_up).unwrap();
+    for (call, to) in [("CA-OUT", "+15550143"), ("CA-DOOR", "+15550141")] {
+        let mut picked_up = ring(call, to);
+        picked_up.transport_meta = json!({"direction": "outbound", "admitted": true});
+        client.send_inbound(&picked_up).unwrap();
+    }
     assert!(rig.host.wait_idle(T));
     turns.lock().unwrap().clear();
 
@@ -266,6 +269,7 @@ fn a_number_the_agent_phoned_lately_may_ring_and_the_turn_hears_about_that_call(
             "You phoned this number 60 min ago. You called to: ask about the table. They didn't pick up.",
         ),
         ("+15550143", "session `voice_pstn:CA-OUT`"),
+        ("+15550141", "session `voice_pstn:CA-DOOR`"),
         ("+15550144", "Nothing says whether they picked up."),
         ("+15550145", "hung up before anything was said"),
     ] {
@@ -331,18 +335,9 @@ fn a_strangers_call_is_noted_once_with_how_often_that_number_rang() {
     let words = inbound("voice_pstn", "CA1", "+15550142", "words", "Hello? Anyone?");
     client.send_inbound(&words).unwrap();
     assert!(rig.host.wait_idle(T));
-    // The digits stand for ANONYMOUS, so two of them can be two people.
-    for (call, from) in [
-        ("CA2", "+15550142"),
-        ("CA3", "+15550143"),
-        ("CA4", "+266696687"),
-        ("CA5", "+266696687"),
-        ("CA6", "anonymous"),
-        ("CA7", ""),
-    ] {
-        client.send_inbound(&ring(call, from)).unwrap();
-        assert!(rig.host.wait_idle(T));
-    }
+    client.send_inbound(&ring("CA2", "+15550142")).unwrap();
+    client.send_inbound(&ring("CA3", "+15550143")).unwrap();
+    assert!(rig.host.wait_idle(T));
     let note = |call: &str| {
         let note = held(&rig, &format!("call:{call}")).unwrap();
         note["reason"].as_str().unwrap().to_string()
@@ -354,17 +349,38 @@ fn a_strangers_call_is_noted_once_with_how_often_that_number_rang() {
     );
     assert!(note("CA2").contains("rang (2 calls from this number so far)"));
     assert!(note("CA3").contains("a stranger, +15550143, rang. "));
-    for call in ["CA4", "CA5", "CA6", "CA7"] {
-        let note = note(call);
-        assert!(
-            note.contains("a stranger whose number doesn't show rang. "),
-            "{note}"
-        );
-        assert!(
-            note.ends_with("nothing lets in a caller whose number doesn't show."),
-            "{note}"
-        );
+    // Two callers who hide their number can be two people, and carriers send digits for some.
+    for (n, from) in [
+        "+266696687",
+        "7378742833",
+        "+86282452253",
+        "2562533",
+        "+8656696",
+        "464",
+        "+464",
+        "anonymous",
+        "sip:anonymous@anonymous.invalid",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for time in ["first", "second"] {
+            let call = format!("CA-{n}-{time}");
+            client.send_inbound(&ring(&call, from)).unwrap();
+            assert!(rig.host.wait_idle(T));
+            let note = note(&call);
+            assert!(
+                note.contains("a stranger whose number doesn't show rang. ")
+                    && note.ends_with("nothing lets in a caller whose number doesn't show."),
+                "{from}: {note}"
+            );
+        }
     }
+    client
+        .send_inbound(&ring("CA-SIP", "sip:lee@example.com"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(note("CA-SIP").contains("a stranger, sip:lee@example.com, rang. "));
     assert_eq!(held(&rig, "voice:voice_pstn:words"), None);
     assert!(turns.lock().unwrap().is_empty() && rec.texts().is_empty());
     client.shutdown();
