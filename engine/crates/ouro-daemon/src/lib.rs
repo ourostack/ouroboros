@@ -116,7 +116,7 @@ pub use control_api::{
     BackupError, ControlClient, ControlConfig, ControlServer, DaemonDescriptor, EventBus,
     read_descriptor, remove_descriptor, write_descriptor,
 };
-pub use conversations::{ConversationPage, ConversationSummary};
+pub use conversations::{ConversationPage, ConversationSummary, SavedChat};
 pub use credentials::{
     CredentialError, CredentialSource, CredentialStatus, KeychainBackend, MemoryKeychain,
     MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultSecretBackend,
@@ -8910,6 +8910,33 @@ mod approval_durability_tests {
         .unwrap();
         std::fs::write(root.join("psyche/SOUL.md"), "Truthful and reversible.").unwrap();
         root
+    }
+
+    #[test]
+    fn a_turn_that_could_not_be_saved_still_holds_the_chat_at_its_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let daemon = Daemon::open(&root).unwrap();
+        let mut req = TurnRequest::new("s", "hi");
+        req.trust = Trust::Own;
+        daemon.run_turn(&req, &SyntheticModel).unwrap();
+        let held = || {
+            let saved = daemon.saved_chat("s", Trust::Own).unwrap().unwrap();
+            (saved.held_at, daemon.recorded_trust("s").unwrap())
+        };
+        assert_eq!(held(), (Trust::Own, Some(Trust::Own)));
+        let arc = daemon.arc_store().unwrap();
+        let unsaved = [Message::assistant_text("PLUMS")];
+        outbound_record::keep_unsaved(&root, &arc, "s", Trust::Family, &unsaved, 1).unwrap();
+        assert_eq!(held(), (Trust::Family, Some(Trust::Family)));
+        assert_eq!(daemon.recorded_trust("other").unwrap(), None);
+
+        // A note from before notes said their trust.
+        let queue = outbound_record::pending_dir(&root, "s");
+        let note = std::fs::read_dir(queue).unwrap().next().unwrap().unwrap();
+        let text = std::fs::read_to_string(note.path()).unwrap();
+        std::fs::write(note.path(), text.replace("unsaved:family:", "unsaved:")).unwrap();
+        assert_eq!(held(), (Trust::Family, Some(Trust::Own)));
     }
 
     #[test]
