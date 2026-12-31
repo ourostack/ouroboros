@@ -384,13 +384,34 @@ describe("credit gateway server", () => {
     const [head, body] = (await answer).split("\r\n\r\n")
     expect(head).toMatch(new RegExp(`^HTTP/1\\.1 ${status} `))
     expect(JSON.parse(body).error.type).toBe(type)
-    // The rest is taken too, and a request sent behind it is not passed on.
+    // The rest is taken too.
     await new Promise<void>((resolve, reject) => {
       socket.write(half, (error) => { if (error) reject(error) })
-      socket.end(requestHead("GET", MASTER, 0, "/v1/models"), () => resolve())
+      socket.end(() => resolve())
     })
     await closed
     expect(stub.requests).toHaveLength(0)
+  })
+
+  it("doesn't pass on a request sent behind a refused one", async () => {
+    const stub = await startStub((_req, res) => res.end("{}"))
+    const { gateway } = await startGateway({ keysDir: makeKeysDir(), upstream: stub.url })
+    // The caller's own `close` comes as soon as its last bytes leave, before the gateway has read them.
+    const gatewayClosed = new Promise<void>((resolve) => {
+      gateway.server.once("connection", (accepted: net.Socket) => accepted.once("close", () => resolve()))
+    })
+    const { socket, answer } = rawCaller(gateway)
+    // Node reads nothing behind a request that says `Connection: close`.
+    socket.write(requestHead("POST", "wrong", 1).replace("Connection: close\r\n", ""))
+    expect(await answer).toMatch(/^HTTP\/1\.1 401 /)
+    // In one write with the end of the refused body, so the gateway reads both before it closes.
+    socket.write(`x${requestHead("GET", MASTER, 0, "/v1/models")}`)
+    await gatewayClosed
+    // A request passed on would reach the upstream before this later one.
+    const later = rawCaller(gateway)
+    later.socket.write(requestHead("GET", MASTER, 0, "/v1/later"))
+    expect(await later.answer).toMatch(/^HTTP\/1\.1 200 /)
+    expect(stub.requests.map((request) => request.url)).toEqual(["/v1/later"])
   })
 
   it("answers a refused HEAD request with its headers", async () => {
