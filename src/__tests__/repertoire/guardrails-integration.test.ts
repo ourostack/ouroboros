@@ -56,6 +56,45 @@ describe("guardrails integration — full flow", () => {
     expect(result.trim()).toBe("trusted-test")
   })
 
+  it("lets a habit of the agent's own change who it is, and no other private turn", async () => {
+    const agentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "psyche-own-"))
+    fs.mkdirSync(path.join(agentRoot, "psyche"))
+    const own = {
+      signin: async () => undefined,
+      agentRoot,
+      autonomousTurnKind: "habit",
+      context: {
+        friend: { id: "self", name: "pip", trustLevel: "family", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), schemaVersion: 1 },
+        channel: getChannelCapabilities("inner"),
+      },
+    } as unknown as ToolContext
+    const soul = path.join(agentRoot, "psyche", "SOUL.md")
+    const write = (over: Record<string, unknown>) => execTool("write_file", { path: soul, content: "I stay." }, { ...own, ...over } as ToolContext)
+    try {
+      const someoneElse = { ...own.context!, friend: { ...own.context!.friend, id: "f1" } }
+      for (const over of [
+        { turnOrigin: "socket" },
+        { autonomousTurnKind: undefined },
+        { autonomousTurnKind: "external-event" },
+        // Anyone can wake these two: a peer, the socket, or an event the agent said it would follow up.
+        { autonomousTurnKind: "instinct" },
+        { autonomousTurnKind: "await" },
+        { context: someoneElse },
+      ]) {
+        expect(await write(over), JSON.stringify(Object.keys(over))).toContain("guardrail-blocked")
+      }
+      const { isOwnTurn } = await import("../../repertoire/guest-tools")
+      expect(isOwnTurn(own)).toBe(true)
+      // A turn that wakes for what somebody asked.
+      expect(isOwnTurn({ ...own, relationshipAuthorization: {} as ToolContext["relationshipAuthorization"] })).toBe(false)
+      expect(isOwnTurn(undefined)).toBe(false)
+      expect(await write({})).toContain("psyche edit: I changed psyche/SOUL.md.")
+      expect(fs.readFileSync(soul, "utf8")).toBe("I stay.")
+    } finally {
+      fs.rmSync(agentRoot, { recursive: true, force: true })
+    }
+  })
+
   it("the guard sees who is asking and on which channel before a psyche write", async () => {
     const agentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "psyche-gate-"))
     fs.mkdirSync(path.join(agentRoot, "psyche"))
@@ -69,8 +108,8 @@ describe("guardrails integration — full flow", () => {
     }) as unknown as ToolContext
     const soul = path.join(agentRoot, "psyche", "SOUL.md")
     try {
-      expect(await execTool("write_file", { path: soul, content: "x" }, ctxOn("a2a", "human"))).toBe("that file is part of me; I change it when my owner asks me in our own chat. (code: guardrail-blocked)")
-      expect(await execTool("write_file", { path: soul, content: "x" }, ctxOn("telegram", "agent"))).toBe("that file is part of me; I change it when my owner asks me in our own chat. (code: guardrail-blocked)")
+      expect(await execTool("write_file", { path: soul, content: "x" }, ctxOn("a2a", "human"))).toBe("that file is part of me and mine to change, but not in this turn: i change it at my heartbeat or in another habit, or one to one with my owner on Telegram, iMessage or Teams. (code: guardrail-blocked)")
+      expect(await execTool("write_file", { path: soul, content: "x" }, ctxOn("telegram", "agent"))).toBe("that file is part of me and mine to change, but not in this turn: i change it at my heartbeat or in another habit, or one to one with my owner on Telegram, iMessage or Teams. (code: guardrail-blocked)")
       expect(await execTool("write_file", { path: soul, content: "x" }, ctxOn("telegram", "human"))).toContain("psyche edit: I changed psyche/SOUL.md.")
     } finally {
       fs.rmSync(agentRoot, { recursive: true, force: true })

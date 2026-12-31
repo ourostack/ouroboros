@@ -38,7 +38,7 @@ export function isOwnPersonaNote(key: string | undefined, content: string | unde
 }
 
 export const OWN_PERSONA_NOTE_REFUSAL =
-  "that note is about my own personality or voice, not about this person, so it belongs in my psyche, not in a friend note. what i learn about how the house works goes into psyche/TACIT.md, and the rest of my psyche changes when my owner asks me directly. a note about the person themselves (their facts, preferences, voice, a character in a game) saves normally.";
+  "that note is about my own personality or voice, not about this person, so it belongs in my psyche, not in a friend note. what i learn about how the house works goes into psyche/TACIT.md, and the rest of my psyche i change myself, at my heartbeat or in another habit. a note about the person themselves (their facts, preferences, voice, a character in a game) saves normally.";
 
 // An unknown name is answered with the names that do load, so the fix needs no other tool: a profile may hold load_skill
 // without list_skills (the Butler's owner profile does), and the folder paths only invited the agent to go and look.
@@ -525,7 +525,7 @@ export const notesToolDefinitions: ToolDefinition[] = [
     riskProfile: { mutates: "durable_state_write", risk: "high", reason: "writes friend notes/preferences" },
     ax: { id: "tool:save_friend_note", group: "turn-friends", when: "Pick this to remember a fact, name or preference about the person you're talking with, including what they teach you; how things work here goes in psyche/TACIT.md.", effect: "write", errors: [
       { code: "no-friend-context", means: "This turn has no friend, friend store or friend id to save against.", fix: "Save it in a chat with that person, or keep it with diary_write instead." },
-      { code: "persona-note", means: "The note is about your own personality or voice, not about this person.", fix: "Leave it out of friend notes; house lessons go in psyche/TACIT.md, other psyche changes wait for your owner." },
+      { code: "persona-note", means: "The note is about your own personality or voice, not about this person.", fix: "Leave it out of friend notes; house lessons go in psyche/TACIT.md, and the rest of your psyche you change at your heartbeat or in another habit." },
       { code: "preference-source-required", means: "A relationship or reachChannel preference needs source set to stated, observed or default.", fix: "Call again with source: stated if they said it, or observed if you inferred it." },
       { code: "preference-not-allowed", means: "This key or speaker can't save that preference: only communication, timing or reachChannel, and only about the speaker.", fix: "Save it as a note, or leave authority questions to steward policy." },
       { code: "invalid-reach-channel", means: "reachChannel must be bluebubbles or teams.", fix: "Call again with content bluebubbles or teams." },

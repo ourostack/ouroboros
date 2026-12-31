@@ -15,7 +15,7 @@ import { redactString } from "../nerves/redact";
 import type { ProviderCapability } from "../heart/core";
 import { guardInvocation } from "./guardrails";
 import { hiddenError, valueHider } from "./hidden-values";
-import { guestCallRefusal, guestMayUse, guestToolRefusal, isGuest } from "./guest-tools";
+import { guestCallRefusal, guestMayUse, guestToolRefusal, isGuest, isOwnTurn } from "./guest-tools";
 import { getAgentRoot } from "../heart/identity";
 import { productToolDefinitions, productTools, productToolSelection, isRelationshipProfile } from "../heart/product/active"
 import type { ProductToolSelectionContext } from "../heart/product/types"
@@ -569,6 +569,7 @@ export async function preflightToolCall(name: string, args: Record<string, strin
       agentRoot: ctx?.agentRoot ?? safeGetAgentRoot(), friendId: ctx?.context?.friend?.id,
       friendKind: ctx?.context?.friend?.kind, channel: ctx?.context?.channel?.channel,
       ...(def?.mcpServer ? { mcpServerName: def.mcpServer } : {}),
+      ...(isOwnTurn(ctx) ? { ownTurn: true } : {}),
       ...(typeof group === "boolean" ? { isGroupChat: group } : {}),
     }
     const guard = guardInvocation(name, args, guardContext)
