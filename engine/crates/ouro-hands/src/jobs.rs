@@ -232,6 +232,10 @@ impl JobManager {
             CommandSpec::new("/bin/sh", &["-c", RUN, "ouro-shell", command], cwd)
         };
         let id = self.store.shell_session_id(&ctx.session_id)?;
+        #[cfg(windows)]
+        if ctx.trust != Trust::Family {
+            cmd.deadline = limit_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        }
         let until_ms = limit_ms.map(|limit| SystemClock.now_ms().saturating_add(limit));
         cmd.env.push(("OURO_SESSION_ID".into(), id));
         cmd.env

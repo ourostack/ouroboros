@@ -48,6 +48,7 @@ pub use winjob::{ForegroundExits, observe_foreground_exit};
 use ouro_core::CancelToken;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 pub use container::{RealContainerProbe, args as container_args, container_path};
 pub use exec::{ContainerHandle, Detached, Launch, RunOutput, exit_code, kill_tree, try_kill_tree};
@@ -183,10 +184,17 @@ impl Sandbox {
 
     /// Recheck mutable, per-copy prerequisites for both doctor and command admission.
     pub fn current_capabilities(&self) -> std::borrow::Cow<'_, Capabilities> {
+        self.capabilities_for(None)
+    }
+
+    fn capabilities_for(
+        &self,
+        _admission: Option<(&CancelToken, Instant)>,
+    ) -> std::borrow::Cow<'_, Capabilities> {
         #[cfg(windows)]
         if let Some(root) = &self.bundle {
             let mut caps = self.caps.clone();
-            caps.native = Some(root.report());
+            caps.native = Some(root.report(_admission));
             return std::borrow::Cow::Owned(caps);
         }
         std::borrow::Cow::Borrowed(&self.caps)
@@ -200,11 +208,12 @@ impl Sandbox {
         &self,
         spec: &SandboxSpec,
         cmd: &CommandSpec,
+        admission: Option<(&CancelToken, Instant)>,
     ) -> Result<(Launch, bool), SandboxError> {
         if spec.unsandboxed {
             return Ok((exec::unsandboxed(cmd), false));
         }
-        let selection = self.select(spec)?;
+        let selection = self.capabilities_for(admission).select(spec)?;
         #[cfg(windows)]
         if selection.backend == BackendKind::Windows {
             // Never create or pass a path in state/tmp to the AppContainer.
@@ -258,8 +267,22 @@ impl Sandbox {
         cancel: &CancelToken,
         overflow_dir: Option<&Path>,
     ) -> Result<RunOutput, SandboxError> {
-        let (launch, fell_back) = self.launch(spec, cmd)?;
-        exec::run(launch, fell_back, &spec.limits, cancel, overflow_dir)
+        #[cfg(windows)]
+        let deadline = (!spec.unsandboxed).then(|| {
+            let end = Instant::now() + std::time::Duration::from_millis(spec.limits.timeout_ms);
+            cmd.deadline.map_or(end, |until| until.min(end))
+        });
+        #[cfg(not(windows))]
+        let deadline = None;
+        let (launch, fell_back) = self.launch(spec, cmd, deadline.map(|end| (cancel, end)))?;
+        exec::run_until(
+            launch,
+            fell_back,
+            &spec.limits,
+            cancel,
+            overflow_dir,
+            deadline,
+        )
     }
 
     /// Starts `cmd` under `spec` with output appended to `log` and returns at once. The child
@@ -270,7 +293,7 @@ impl Sandbox {
         cmd: &CommandSpec,
         log: &Path,
     ) -> Result<Detached, SandboxError> {
-        let (launch, fell_back) = self.launch(spec, cmd)?;
+        let (launch, fell_back) = self.launch(spec, cmd, None)?;
         exec::spawn_detached(launch, fell_back, log)
     }
 }

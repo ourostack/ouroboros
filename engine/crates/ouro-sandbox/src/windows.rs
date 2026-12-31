@@ -12,7 +12,11 @@ use crate::spec::{CommandSpec, SandboxSpec};
 #[cfg(windows)]
 use crate::{BackendKind, winlaunch};
 #[cfg(windows)]
+use ouro_core::CancelToken;
+#[cfg(windows)]
 use std::os::windows::io::{AsHandle, BorrowedHandle};
+#[cfg(windows)]
+use std::time::Instant;
 #[cfg(windows)]
 use std::{io, process::ExitStatus};
 #[cfg(windows)]
@@ -207,20 +211,20 @@ impl Root {
         Ok(path)
     }
 
-    fn check(&self) -> Result<(), SandboxError> {
+    fn check(&self, admission: Option<(&CancelToken, Instant)>) -> Result<(), SandboxError> {
         let root = self.path()?;
         crate::appcontainer::Bundle::open(root, false)
             .and_then(|bundle| bundle.verify())
             .map_err(|e| unavailable(&e.to_string()))?;
         if self.checked.get().is_none() {
-            canary(root)?;
+            canary(root, admission)?;
             let _ = self.checked.set(());
         }
         Ok(())
     }
 
-    pub fn report(&self) -> crate::BackendReport {
-        let check = self.check();
+    pub fn report(&self, admission: Option<(&CancelToken, Instant)>) -> crate::BackendReport {
+        let check = self.check(admission);
         let mut report = crate::windows_report(&RealWindowsProbe(check.is_ok()));
         if let Err(e) = check {
             let detail = match e {
@@ -241,20 +245,28 @@ impl Root {
 }
 
 #[cfg(windows)]
-fn canary(root: &std::path::Path) -> Result<(), SandboxError> {
+fn canary(
+    root: &std::path::Path,
+    admission: Option<(&CancelToken, Instant)>,
+) -> Result<(), SandboxError> {
     use std::net::TcpListener;
     // This change, 2026-12-27: loopback should fail immediately. Allow 3 s for curl and
     // 10 s overall for a cold process start; a timeout is not proof of denial.
     let spec = SandboxSpec::locked_down("Windows isolation check").timeout_ms(10_000);
+    let cancel = admission
+        .map(|(token, _)| token.clone())
+        .unwrap_or_default();
+    let deadline = admission.map(|(_, end)| end);
     let run = |text: &str| {
         let launch = prepare(root, &spec, &CommandSpec::new("cmd", &["/C", text], root))?;
-        crate::exec::run(
-            launch,
-            false,
-            &spec.limits,
-            &ouro_core::CancelToken::new(),
-            None,
-        )
+        let out = crate::exec::run_until(launch, false, &spec.limits, &cancel, None, deadline)?;
+        if out.cancelled
+            || cancel.is_cancelled()
+            || deadline.is_some_and(|end| Instant::now() >= end)
+        {
+            return Err(unavailable("isolation check cancelled or out of time"));
+        }
+        Ok(out)
     };
     // Compare as Unicode inside cmd. Its redirected stdout uses the system code page.
     let here = run(r#"if /i "%CD%"=="%PWD%" (echo here) else (exit /b 1)"#)?;
@@ -371,6 +383,50 @@ mod tests {
                 WaitForSingleObject(process.as_raw_handle(), 5000),
                 WAIT_OBJECT_0
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "changes a disposable AppContainer profile on the Windows CI runner"]
+    fn windows_shell_cold_probes_share_the_commands_deadline_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cold.ouro");
+        fs::create_dir_all(root.join("state")).unwrap();
+        fs::write(root.join("agent.json"), "{}").unwrap();
+        crate::install_windows_shell(&root).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let sandbox = Sandbox::for_bundle(&root);
+            let checked = &sandbox.bundle.as_ref().unwrap().checked;
+            let cmd = CommandSpec::new("cmd", &["/C", "echo ran"], &root);
+            let spec = SandboxSpec::locked_down("workspace");
+            let cancel = CancelToken::new();
+            cancel.cancel();
+            assert!(sandbox.run(&spec, &cmd, &cancel, None).is_err());
+            assert!(checked.get().is_none(), "cancelled probes were cached");
+            let live = CancelToken::new();
+            let expired = spec.clone().timeout_ms(0);
+            assert!(sandbox.run(&expired, &cmd, &live, None).is_err());
+            assert!(checked.get().is_none(), "expired probes were cached");
+            let mut late = cmd.clone();
+            late.deadline = Some(Instant::now());
+            assert!(sandbox.run(&spec, &late, &live, None).is_err());
+            assert!(checked.get().is_none(), "the turn expired before admission");
+            assert_eq!(
+                sandbox.run(&spec, &cmd, &live, None).unwrap().stdout.trim(),
+                "ran"
+            );
+            assert!(checked.get().is_some());
+            assert!(sandbox.run(&expired, &cmd, &live, None).is_err());
+            assert!(sandbox.run(&spec, &late, &live, None).is_err());
+            assert!(sandbox.run(&spec, &cmd, &cancel, None).is_err());
+            assert_eq!(
+                sandbox.run(&spec, &cmd, &live, None).unwrap().stdout.trim(),
+                "ran"
+            );
+        });
+        crate::uninstall_windows_shell(&root).unwrap();
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
         }
     }
 
