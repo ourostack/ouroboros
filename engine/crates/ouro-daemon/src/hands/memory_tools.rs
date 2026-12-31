@@ -367,9 +367,14 @@ impl MemoryTools {
         }
 
         let now_ms = self.clock.now_ms();
-        self.store
-            .sync_memory_index(Some(&self.bundle_root), now_ms)
-            .map_err(|e| e.to_string())?;
+        let sync = || {
+            let synced = self
+                .store
+                .sync_memory_index(Some(&self.bundle_root), now_ms);
+            synced.map_err(|e| e.to_string())
+        };
+        let known = self.redactor.changes();
+        sync()?;
         let keep = |hit: &MemoryHit| {
             status.as_ref().is_none_or(|s| s.accepts(hit))
                 && friend.as_ref().is_none_or(|f| roster.links(f, hit))
@@ -383,7 +388,7 @@ impl MemoryTools {
         };
         // Before gathering a thousand memories nobody will read.
         let resting = self.reader.as_ref().and_then(|reader| reader.resting());
-        let (read, mut unread) = match (query, &self.reader) {
+        let (mut read, mut unread) = match (query, &self.reader) {
             (Some(query), Some(reader)) if resting.is_none() => {
                 match self.read_and_pick(reader, query, &also, &options, &keep, cancel)? {
                     Ok(picked) => (Some(picked), None),
@@ -392,6 +397,13 @@ impl MemoryTools {
             }
             _ => (None, None),
         };
+        // What was cut before a secret was known may show part of it.
+        if self.redactor.changes() != known {
+            sync()?;
+            if read.take().is_some() {
+                unread = Some("a secret was saved while it read, so I set its picks aside".into());
+            }
+        }
         let warnings_left_out = read.as_ref().is_some_and(|picked| picked.warnings_left_out);
         let (hits, chosen, more) = match (read, query) {
             (Some(picked), _) => (picked.hits, Some(picked.chosen), false),

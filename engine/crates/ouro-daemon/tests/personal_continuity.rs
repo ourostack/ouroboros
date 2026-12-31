@@ -1614,11 +1614,16 @@ struct Reader {
     wanted: Option<&'static str>,
     takes: std::time::Duration,
     asked: Mutex<Vec<String>>,
+    /// Saves a secret while it reads.
+    saves: Mutex<Option<(Arc<SecretRedactor>, &'static str)>>,
 }
 
 impl ModelExecutor for Reader {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         std::thread::sleep(self.takes);
+        if let Some((redactor, secret)) = &*self.saves.lock().unwrap() {
+            redactor.add_vault_value(secret);
+        }
         let asked = request.messages[0].text();
         let wanted = self
             .wanted
@@ -1669,6 +1674,7 @@ fn reading_for(
         wanted,
         takes,
         asked: Mutex::default(),
+        saves: Mutex::default(),
     });
     let lanes = ouro_daemon::providers::LaneExecutorRegistry::new(Arc::clone(&model) as _);
     let lanes = Arc::new(Mutex::new(Some(lanes)));
@@ -1819,6 +1825,124 @@ fn no_part_of_a_secret_is_read_or_shown_wherever_a_memory_is_cut() {
         }
         let above = |line: &str| line.contains("[REDACTED") && line.contains(" / - She says");
         assert!(asked[0].lines().any(above), "{label}");
+    }
+}
+
+#[test]
+fn a_word_that_is_only_in_a_hidden_secrets_label_finds_nothing() {
+    const PHRASE: &str = "copper violin meadow lantern";
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    h.redactor.add_vault_value(PHRASE);
+    let door = format!("- The door opens to {PHRASE}");
+    let day = |day: &str, lines: &[&str]| {
+        let path = format!("desk/_record/diary/{day}.md");
+        write(&h.root, &path, &lines.join("\n"));
+    };
+    day("2026-11-03", &["- The vault is behind the painting", &door]);
+    day("2026-11-04", &[&door]);
+    let far = "and then on ".repeat(35);
+    let record = json!({"text": format!("{door}. {far} The vault is behind the painting")});
+    h.store.put_record(KIND_EPISODES, "vault", &record).unwrap();
+
+    for kind in ["diary", KIND_EPISODES] {
+        let search = json!({"query": "vault", "kinds": [kind], "limit": 5});
+        let found = h.ok("recall_memory", search);
+        assert_eq!(found["hit_count"], 1, "{found}");
+        let hit = &found["hits"][0];
+        let snippet = hit["snippet"].as_str().unwrap();
+        assert!(snippet.contains("vault is behind the painting"), "{found}");
+        assert_eq!(hit["newer_entry"], Value::Null, "{found}");
+        assert!(!gives_away(&found.to_string(), PHRASE), "{found}");
+    }
+    let found = h.ok(
+        "recall_memory",
+        json!({"query": "door", "kinds": ["diary"]}),
+    );
+    assert_eq!(
+        found["hits"][0]["snippet"],
+        "- The door opens to [REDACTED:vault]"
+    );
+}
+
+#[test]
+fn a_secret_among_a_records_friends_is_hidden_and_its_friends_still_find_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let secrets = [
+        "quartz  ribbon saddle  plum",
+        "copper violin meadow lantern",
+    ];
+    for secret in secrets {
+        h.redactor.add_vault_value(secret);
+    }
+    for n in 80..120 {
+        let long = format!("{} {}", "x".repeat(n), secrets[1]);
+        let record = json!({
+            "text": "The thermostat broke",
+            "friendId": secrets[0],
+            "relatedFriendIds": ["friend-jordan", long],
+        });
+        h.store
+            .put_record(KIND_EPISODES, &format!("e{n}"), &record)
+            .unwrap();
+    }
+    for query in [json!("thermostat"), Value::Null] {
+        let search = json!({"query": query, "kinds": [KIND_EPISODES], "friend": "friend-jordan", "limit": 30});
+        let found = h.ok("recall_memory", search);
+        assert_eq!(found["hit_count"], 30, "{found}");
+        for secret in secrets {
+            assert!(!gives_away(&found.to_string(), secret), "{found}");
+        }
+        let friends = found["hits"][0]["friend_ids"].as_array().unwrap();
+        assert!(friends.contains(&json!("friend-jordan")), "{found}");
+    }
+}
+
+#[test]
+fn a_line_keeps_its_day_after_a_line_that_ends_in_bearer() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    write(
+        &h.root,
+        "desk/_record/notes/house.md",
+        "2026-06-01 Priya was ring bearer\n2026-11-03 The dentist moved to Elm Street",
+    );
+    let search = |bound: &str, day: &str| {
+        let search = json!({"query": "dentist", "kinds": ["notes"], bound: day});
+        h.ok("recall_memory", search)
+    };
+    let found = search("since", "2026-10-01");
+    assert_eq!(found["hits"][0]["when"], "2026-11-03", "{found}");
+    let found = search("until", "2026-07-01");
+    assert_eq!(found["hit_count"], 0, "{found}");
+}
+
+#[test]
+fn a_secret_saved_while_the_model_reads_is_hidden_from_the_reply() {
+    const PHRASE: &str = "copper violin meadow lantern";
+    for wanted in [Some("thermostat"), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, model) = reading(dir.path(), wanted);
+        *model.saves.lock().unwrap() = Some((Arc::clone(&h.redactor), PHRASE));
+        let lines = (200..300).map(|n| {
+            let far: String = "and then on ".chars().cycle().take(n).collect();
+            format!("- thermostat {n} broke {far} {PHRASE} again")
+        });
+        let lines: Vec<String> = lines.collect();
+        write(
+            &h.root,
+            "desk/_record/diary/2026-11-03.md",
+            &lines.join("\n"),
+        );
+        let search = json!({"query": "thermostat Cedric", "also": ["heating"], "limit": 30});
+        let found = h.ok("recall_memory", search);
+        assert_eq!(model.asked.lock().unwrap().len(), 1);
+        assert_eq!(found["hit_count"], 30, "{found}");
+        assert!(!gives_away(&found.to_string(), PHRASE), "{found}");
+        let why = found["searched"].as_str().unwrap();
+        let said = wanted.map_or("no network", |_| "a secret was saved while it read");
+        assert!(why.contains(said), "{why}");
     }
 }
 

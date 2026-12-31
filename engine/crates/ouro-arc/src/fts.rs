@@ -328,15 +328,71 @@ fn same_words(a: &str, b: &str) -> bool {
     a.split(':').next() == b.split(':').next()
 }
 
+/// The labels a redactor leaves, each with a character no word has.
+const HIDDEN_AS: &[(&str, char)] = &[
+    ("[REDACTED:vault]", '¤'),
+    ("[REDACTED:anthropic]", '¦'),
+    ("[REDACTED:openai]", '§'),
+    ("[REDACTED:github]", '©'),
+    ("[REDACTED:slack]", '¬'),
+    ("[REDACTED:aws]", '®'),
+    ("[REDACTED:azure]", '°'),
+    ("[REDACTED:jwt]", '±'),
+    ("[REDACTED:bearer]", '¶'),
+    ("[REDACTED:url-token]", '÷'),
+];
+
+/// A label as the index keeps it, as long as the label itself.
+fn wordless(label: &str, mark: char) -> String {
+    let marks: String = std::iter::repeat_n(mark, label.len() - 2).collect();
+    format!("«{marks}»")
+}
+
+/// A text whose labels have no words, so a search for "vault" finds what says vault and not what
+/// had a vault secret in it.
+fn without_label_words(text: &str) -> String {
+    let labels = HIDDEN_AS.iter().filter(|(label, _)| text.contains(label));
+    labels.fold(text.to_string(), |text, (label, mark)| {
+        text.replace(label, &wordless(label, *mark))
+    })
+}
+
+/// [`without_label_words`] undone, for a text that is cut and ready to show.
+fn with_labels(text: &str) -> String {
+    if !text.contains('«') {
+        return text.to_string();
+    }
+    HIDDEN_AS
+        .iter()
+        .fold(text.to_string(), |text, (label, mark)| {
+            text.replace(&wordless(label, *mark), label)
+        })
+}
+
 /// A text with its secrets hidden. A snippet or title is cut only from a text that has been through
 /// here: once cut, a key without its label, or half a passphrase, is one no redactor recognises.
+/// [`shown`] puts the labels back.
 fn hide(redactor: Option<&SecretRedactor>, text: &str) -> String {
-    redactor.map_or_else(|| text.to_string(), |r| r.redact(text))
+    redactor.map_or_else(
+        || text.to_string(),
+        |r| without_label_words(&r.redact(text)),
+    )
 }
 
 /// A record with the secrets in each of its strings hidden, before any is trimmed.
 fn hide_value(redactor: Option<&SecretRedactor>, value: &Value) -> Value {
-    redactor.map_or_else(|| value.clone(), |r| r.redact_value(value))
+    match value {
+        Value::String(s) => Value::String(hide(redactor, s)),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|v| hide_value(redactor, v)).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), hide_value(redactor, v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// A record's text as it may be shown. It is redacted again once flat, for a secret known only by
@@ -357,6 +413,14 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         return text.chars().take(max_chars).collect();
     }
     let mut out: String = text.chars().take(max_chars - 3).collect();
+    // Part of a hidden secret's mark says nothing.
+    if let Some(open) = out.rfind('«')
+        && let Some(mark) = out[open..].chars().nth(1)
+        && HIDDEN_AS.iter().any(|(_, m)| *m == mark)
+        && !out[open..].contains('»')
+    {
+        out.truncate(open);
+    }
     out.push_str("...");
     out
 }
@@ -1225,6 +1289,25 @@ fn record_hit(tx: &Tx<'_>, kind: &str, id: &str, body: &Value, fallback_ms: u64)
     }
 }
 
+/// Hits as they may be shown, once `keep` has seen the friends and people a record really names.
+fn shown(tx: &Tx<'_>, mut hits: Vec<MemoryHit>) -> Result<Vec<MemoryHit>> {
+    let redactor = tx.redactor.as_deref();
+    for hit in &mut hits {
+        if redactor.is_some()
+            && !is_bundle_kind(&hit.kind)
+            && let Some(body) = canonical_body(tx, &hit.kind, &hit.id)?
+        {
+            (hit.friend_ids, hit.people) = extract_links(&hide_value(redactor, &body));
+        }
+        let said = [&mut hit.title, &mut hit.snippet];
+        let said = said.into_iter().chain(&mut hit.status).chain(&mut hit.due);
+        for text in said.chain(&mut hit.friend_ids).chain(&mut hit.people) {
+            *text = with_labels(text);
+        }
+    }
+    Ok(hits)
+}
+
 /// A hit for a diary entry, note or friend profile, whose canonical copy is a bundle file.
 fn bundle_hit(kind: &str, id: &str, title: &str, updated_at_ms: u64) -> MemoryHit {
     let (friend_ids, people) = match kind {
@@ -1756,13 +1839,14 @@ fn worded_recall(
     // The index also matches the start of a word, which the ranker may not.
     if !more && every_word >= room {
         let wider = every_word_recall(tx, query, kinds, limit + 1, now_ms, keep)?;
-        let shown = |hit: &MemoryHit| hits.iter().any(|h| h.kind == hit.kind && h.id == hit.id);
-        more = !wider.iter().all(shown);
+        let listed = |hit: &MemoryHit| hits.iter().any(|h| h.kind == hit.kind && h.id == hit.id);
+        more = !wider.iter().all(listed);
     }
     let newest = hits[..every_word]
         .iter()
         .position(|hit| is_news(&hit.kind))
         .or((every_word > 0).then_some(0));
+    let hits = shown(tx, hits)?;
     Ok(Candidates { hits, newest, more })
 }
 
@@ -1929,7 +2013,7 @@ fn listed_recall(
         hit.snippet = clean_snippet("", &body, &hit.title);
         hits.push(hit);
     }
-    Ok(hits)
+    shown(tx, hits)
 }
 
 impl ArcStore {

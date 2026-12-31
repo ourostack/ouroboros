@@ -3,6 +3,7 @@
 use regex::{Captures, Regex};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock};
 
 struct Pattern {
@@ -15,6 +16,7 @@ struct Pattern {
 pub struct SecretRedactor {
     patterns: Vec<Pattern>,
     vault_values: RwLock<Vec<String>>,
+    changes: AtomicU64,
 }
 
 const SHORTEST_VAULT_SECRET: usize = 6;
@@ -78,6 +80,7 @@ impl SecretRedactor {
         Self {
             patterns,
             vault_values: RwLock::new(Vec::new()),
+            changes: AtomicU64::new(0),
         }
     }
 
@@ -91,13 +94,21 @@ impl SecretRedactor {
         {
             values.push(value.to_string());
             values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+            self.changes.fetch_add(1, Ordering::Release);
         }
     }
 
     pub fn clear_vault_values(&self) {
         if let Ok(mut values) = self.vault_values.write() {
             values.clear();
+            self.changes.fetch_add(1, Ordering::Release);
         }
+    }
+
+    /// Goes up whenever the known vault values change, so text redacted earlier can be told apart
+    /// from text that would be redacted differently now.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
     }
 
     /// Reject an entire identifier rather than storing a partly redacted one.
@@ -121,8 +132,14 @@ impl SecretRedactor {
         for p in &self.patterns {
             let class = p.class;
             out = if p.keep_prefix {
-                p.re.replace_all(&out, format!("${{1}}[REDACTED:{class}]"))
-                    .into_owned()
+                p.re.replace_all(&out, |found: &Captures<'_>| {
+                    // "ring bearer", then a line that starts with its day.
+                    if class == "bearer" && is_day(&found[0][found[1].len()..]) {
+                        return found[0].to_string();
+                    }
+                    format!("{}[REDACTED:{class}]", &found[1])
+                })
+                .into_owned()
             } else {
                 p.re.replace_all(&out, format!("[REDACTED:{class}]"))
                     .into_owned()
@@ -171,6 +188,14 @@ impl SecretRedactor {
             other => other.clone(),
         }
     }
+}
+
+/// An ISO day, with as much of a time after it as a bearer token's characters can hold.
+static DAY: LazyLock<Option<Regex>> =
+    LazyLock::new(|| pattern(r"^-*\d{4}-\d{2}-\d{2}(?:[Tt]\d{0,6}[Zz]?)?[.\-]*$"));
+
+fn is_day(token: &str) -> bool {
+    DAY.as_ref().is_some_and(|day| day.is_match(token))
 }
 
 /// What stands in for the part of a link's path that lets anyone in.
@@ -537,6 +562,21 @@ fn hides(c: char) -> bool {
 #[cfg(test)]
 mod redact_json_tests {
     use super::*;
+
+    #[test]
+    fn a_day_after_the_word_bearer_is_no_token() {
+        let redactor = SecretRedactor::new();
+        for said in [
+            "Priya was ring bearer\n2026-11-03 The dentist moved",
+            "Priya was ring bearer\n2026-11-03T09:30:00Z The dentist moved",
+        ] {
+            assert_eq!(redactor.redact(said), said);
+        }
+        assert_eq!(
+            redactor.redact("Bearer 2026-11-03-q7ZtR2mX"),
+            "Bearer [REDACTED:bearer]"
+        );
+    }
 
     #[test]
     fn a_character_that_hides_or_reorders_text_is_written_out() {
