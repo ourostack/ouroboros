@@ -44,19 +44,48 @@ pub(crate) fn report_in(home: Option<&Path>, daemon: &Daemon, agent: &str, probe
     )
 }
 
+fn installed_tag(
+    auto_update: bool,
+    job: crate::launchd_check::UpdateJob,
+    status: Option<&Value>,
+    local_tag: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    // A different CLI can ask about this agent. Only a matching job ties a health-only
+    // response to this executable; an explicitly unknown build stays unknown.
+    if !auto_update && let Some(status) = status {
+        if status["installed_build_unknown"] == true {
+            return None;
+        }
+        if status.get("installed_engine").is_some()
+            || job != crate::launchd_check::UpdateJob::Loaded
+        {
+            return status["installed_engine"]["version"]
+                .as_str()
+                .map(str::to_owned);
+        }
+    }
+    local_tag()
+}
+
 /// How `ouro-v2` and `ouro` keep themselves up to date on this machine.
 fn add_updates(
     daemon: &Daemon,
     home: Option<&Path>,
+    status: Option<&Value>,
+    update_job: crate::launchd_check::UpdateJob,
     launchctl: launchd::Runner<'_>,
     data: &mut Value,
 ) {
-    let installed = std::env::current_exe()
-        .ok()
-        .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
-        .and_then(|record| record.tag);
+    let auto_update = daemon.bundle().agent.auto_update;
+    let installed = installed_tag(auto_update, update_job, status, || {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
+            .and_then(|record| record.tag)
+    });
     let update = crate::auto_update::line(
-        daemon.bundle().agent.auto_update,
+        auto_update,
+        update_job,
         installed.as_deref(),
         &crate::auto_update::read_state(home),
         crate::updater::default_install_dir()
@@ -127,14 +156,22 @@ pub(super) fn report_with(
         data["database"] = json!({"pid": pid, "locked": true});
     }
     imessage_health::extend_doctor(daemon, status.as_ref(), &mut data);
-    crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
+    let update_job =
+        crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), home, &mut data);
     if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
         if failed.severity == ouro_mind::Severity::Error {
             data["ok"] = json!(false);
         }
         crate::doctor_fix::add_findings(&mut data, &[failed]);
     }
-    add_updates(daemon, home, &launchd::system, &mut data);
+    add_updates(
+        daemon,
+        home,
+        status.as_ref(),
+        update_job,
+        &launchd::system,
+        &mut data,
+    );
     let held = status.as_ref().map(|s| &s["credentials_held"]);
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
     let unoffered: Vec<_> = offers(daemon)
@@ -2978,6 +3015,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn health_only_status_keeps_urgent_recovery_only_for_a_matching_install() {
+        use crate::auto_update::{Failure, State, line};
+        use crate::launchd_check::UpdateJob;
+
+        let state = State {
+            failed: Some(Failure {
+                tag: "v2-2.0.3".into(),
+                on: "v2-2.0.2".into(),
+                from: "v2-2.0.1".into(),
+                ..Failure::default()
+            }),
+            ..State::default()
+        };
+        let health = json!({"ok": true, "senses": {}});
+        let read = |job, status: &Value| {
+            let tag = installed_tag(false, job, Some(status), || Some("v2-2.0.2".into()));
+            line(false, job, tag.as_deref(), &state, None)
+        };
+        let red = read(UpdateJob::Loaded, &health);
+        assert!(!red.ok);
+        let fix = red.fix.unwrap();
+        assert!(
+            fix.contains("update --version v2-2.0.1") && fix.contains("wait 7 days"),
+            "{fix}"
+        );
+        assert!(read(UpdateJob::Mismatch, &health).unread);
+        assert!(read(UpdateJob::Loaded, &json!({"installed_build_unknown":true})).unread);
+    }
+
+    #[test]
     fn a_plugin_the_running_daemon_has_is_not_red_while_an_update_waits_to_restart_it() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("ada.ouro");
@@ -3096,7 +3163,21 @@ mod tests {
         let read = |home: &Path| {
             let mut data = json!({"ok": true});
             let no_job = |_: &str, _: &[&str]| Err("no such job".to_string());
-            add_updates(&daemon, Some(home), &no_job, &mut data);
+            add_updates(
+                &daemon,
+                Some(home),
+                None,
+                crate::launchd_check::UpdateJob::Missing,
+                &no_job,
+                &mut data,
+            );
+            assert_eq!(data["auto_update"]["unread"], true);
+            assert!(
+                data["auto_update"]["says"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no LaunchAgent plist")
+            );
             (data["ok"].clone(), data["auto_update_ouro"]["ok"].clone())
         };
         assert_eq!(read(failed.path()), (json!(false), json!(false)));
