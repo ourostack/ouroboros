@@ -305,13 +305,13 @@ fn calls(status: &Value) -> Option<u64> {
 struct Seen {
     /// How many looks in a row found each agent on its way back.
     back: BTreeMap<String, u32>,
-    /// The agents on a phone call when their voice sense last said.
+    /// The agents whose voice sense reported a phone call the last time it reported at all.
     on_call: BTreeSet<String>,
 }
 
 impl Seen {
     /// Notes what `status` says of calls, and answers whether `agent` is on one as far as anybody
-    /// knows. Only the voice sense saying so ends a call.
+    /// knows. A voice sense that is only away doesn't end one.
     fn on_call(&mut self, agent: &str, status: &Value) -> bool {
         match calls(status) {
             Some(0) => {
@@ -1136,6 +1136,19 @@ fn finish(
         return Ok(Done::Waiting(format!(
             "{other} was installed over {tag} while the job checked it, so the job left it there"
         )));
+    }
+    if !halt.busy {
+        // It failed, so an urgent one isn't installed again while it's being put back.
+        watch.failed = Some(Failure {
+            tag: tag.clone(),
+            from: from.clone(),
+            at_ms: host.now_ms(),
+            why: halt.why.clone(),
+            rolled_back: false,
+            agents: Vec::new(),
+            commit: build.as_ref().map_or_else(String::new, |b| b.1.clone()),
+            on: String::new(),
+        });
     }
     let mut left = Vec::new();
     let mut unwell = Vec::new();
@@ -2166,6 +2179,10 @@ mod tests {
                 self.twin_on.set(tag);
             } else {
                 self.behind.set(self.earlier.take());
+                if self.behind.get().is_some() {
+                    // The turn the restart cut off is over by the next one.
+                    *self.turns.borrow_mut() = vec![0];
+                }
             }
             Ok(())
         }
@@ -2964,6 +2981,35 @@ mod tests {
             let done = run(&world);
             assert_eq!(done == onto(NEW), turn, "{done:?}");
         }
+
+        // Restarted twice, with the turn cut off by the first.
+        let mut world = World::new(true);
+        world.may_cut = true;
+        world.work_turns_red = true;
+        world.turn_after_install = true;
+        world.earlier.set(Some(OLD));
+        assert_eq!(run(&world), onto(NEW));
+        assert_eq!(world.steps.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_failed_urgent_release_is_not_installed_again_while_it_is_put_back() {
+        let mut world = World::new(false);
+        world.urgent = Some(NEW);
+        // So the restart onto the old build waits, and looks for urgent releases meanwhile.
+        world.no_voice = 0..u64::MAX;
+        let done = run(&world);
+        assert!(matches!(done, Done::RolledBack { .. }), "{done:?}");
+        assert_eq!(
+            *world.steps.borrow(),
+            [
+                "install v2-alpha.48",
+                "restart onto v2-alpha.48",
+                "put back",
+                "restart onto v2-alpha.47",
+            ]
+        );
+        assert_eq!(world.state().failed.unwrap().tag, NEW);
     }
 
     #[test]
