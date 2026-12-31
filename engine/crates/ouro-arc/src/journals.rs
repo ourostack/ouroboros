@@ -870,6 +870,16 @@ impl ArcStore {
         })
     }
 
+    pub fn inbound_received_at(&self, key: &str) -> Result<u64> {
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = ?1",
+                [key],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// A resumed turn still belongs to its original sender, not the approver.
     pub fn turn_origin(
         &self,

@@ -134,14 +134,27 @@ pub fn is_refusal_reply(text: &str) -> bool {
     text == REFUSAL_REPLY || text == OLD_REFUSAL_REPLY
 }
 
+/// The chat a blocked message came in, when whoever wrote it waits there for an answer.
+pub struct Waits<'a> {
+    pub to: &'a ReplyTo,
+    pub session: &'a str,
+    /// How many more messages the blocked turn had taken in.
+    pub joined: usize,
+}
+
+/// The agent's task after a refusal. With `waits` it tells them, in the agent's own words, which
+/// message that was and where things stand. Without, it is private.
+///
 /// A task's prompt is visible in listings. Only name the local journal sequence and
 /// a safe label from a bound identity, never a session key or provider explanation.
+#[allow(clippy::too_many_arguments)]
 pub fn refusal_notice(
     store: &ouro_arc::ArcStore,
     key: &str,
     transport: &str,
     sender: Option<(&str, &str)>,
     trust: Trust,
+    waits: Option<Waits<'_>>,
     redactor: &SecretRedactor,
     now: u64,
 ) -> ouro_arc::Result<ouro_arc::ScheduledTask> {
@@ -165,13 +178,41 @@ pub fn refusal_notice(
         "an unidentified sender"
     });
     let message = format!("journal #{}", store.inbound_sequence(key)?);
-    Ok(store.wake_task(
+    let mut task = store.wake_task(
         format!("refusal-{digest}"),
         "A model refused a turn".into(),
         format!("The model refused {channel} message `{message}` from {who}. The turn ended before completion. Account for confirmed actions and identify what you still owe the sender. Do not fetch, repeat, reword or retry the request. This is a private notice; do not send another reply automatically."),
         &format!("{trust:?}").to_ascii_lowercase(),
         now,
-    ))
+    );
+    // `send_message` needs Friend.
+    if let Some(waits) = waits.filter(|_| trust >= Trust::Friend) {
+        let at = ouro_arc::format_iso8601_utc(store.inbound_received_at(key)?);
+        let more = match waits.joined {
+            0 => String::new(),
+            1 => " and one more that had joined it".into(),
+            n => format!(" and {n} more that had joined it"),
+        };
+        let under = waits
+            .to
+            .in_reply_to
+            .as_deref()
+            .map_or_else(String::new, |id| {
+                format!(" It was in a reply thread, so send this with `in_reply_to` `{id}`.")
+            });
+        task.title = "Tell them where a blocked message stands".into();
+        task.prompt = format!(
+            "The model provider blocked your turn on a message from {who} in this chat (`{message}`), which came in at {at}{more}. No answer to it is coming by itself, and all they have had is a fixed notice that you stopped. \
+             Tell them now, in your own words and in a sentence or two: which message it was, by when they sent it in their own time; that you couldn't read it through and won't answer it by yourself; and where what you were already doing for them stands, going only by the exchange above and what this turn shows you. \
+             If that doesn't show what it was about or where things stand, say you don't know rather than guess. What was sent or finished before the block still stands. \
+             You can't see the blocked words. Don't look for them, and don't ask for them again or reworded so that they get through. \
+             If somebody has told them this about that message since, or it has been answered, rest.{under}"
+        );
+        task.target_sense = Some(waits.to.sense.clone());
+        task.target_conversation_id = Some(waits.to.conversation_id.clone());
+        task.created_by_session = Some(waits.session.into());
+    }
+    Ok(task)
 }
 
 impl TurnReply {

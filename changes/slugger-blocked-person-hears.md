@@ -1,0 +1,3 @@
+When a model provider blocks a turn and no model answers it, the agent now tells the person itself, right after the fixed notice: which message it was, that no answer to it is coming by itself, and where the work stands from what the agent already knows. Before, the agent got a private note about the block, had no way to write to anyone, and the person was left with the notice.
+
+The agent never sees the blocked words, and says nothing if somebody has already told the person. In a group this happens only when the message was for the agent or it had started answering. Other agents, phone callers and people below Friend trust get only the fixed notice, as before.

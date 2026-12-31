@@ -838,6 +838,158 @@ fn a_reminder_completes_once_its_send_message_receipt_is_recorded() {
     sense.close(&daemon);
 }
 
+/// A chat whose last message was blocked, and the task that is to tell its person.
+fn after_a_block(root: &Path, daemon: &Arc<Daemon>, trust: Trust, t0: u64) -> ScheduledTask {
+    let refused = ouro_mind::testing::ScriptedModel::failing(ModelError::Refused("safety".into()));
+    let mut ask = TurnRequest::new("teams:conv-owner", "Is the shelf up yet?");
+    ask.trust = trust;
+    ask.transport = Some("teams".into());
+    ask.sender_name = Some("Nora".into());
+    ask.inbound_key = Some("teams:one".into());
+    daemon.run_turn(&ask, &SyntheticModel).unwrap();
+    ask.message = "BLOCKED_WORDS".into();
+    ask.inbound_key = Some("teams:two".into());
+    let store = daemon.arc_store().unwrap();
+    assert_eq!(daemon.run_turn(&ask, &refused).unwrap().status, "refused");
+    let to = ouro_sense_host::runner::ReplyTo {
+        sense: "teams".into(),
+        conversation_id: "conv-owner".into(),
+        message_id: None,
+        in_reply_to: Some("thread-7".into()),
+    };
+    let task = ouro_sense_host::runner::refusal_notice(
+        &store,
+        "teams:two",
+        "teams",
+        Some(("Nora", "friend-nora")),
+        trust,
+        Some(ouro_sense_host::runner::Waits {
+            to: &to,
+            session: "teams:conv-owner",
+            joined: 1,
+        }),
+        &SecretRedactor::new(),
+        t0,
+    )
+    .unwrap();
+    write_file(
+        root,
+        "desk/home/shelf/task.md",
+        "---\nstatus: processing\nupdated: 2026-12-10T16:00:00Z\n---\n\n**Next step:** Drill.\n",
+    );
+    // The turn above left the private one. This is the one its chat's host makes.
+    let kind = ouro_arc::KIND_SCHEDULED_TASKS;
+    let private = store.get_record(kind, &task.id).unwrap().unwrap();
+    let body = serde_json::to_value(&task).unwrap();
+    store
+        .cas_update(kind, &task.id, private.generation, &body)
+        .unwrap();
+    task
+}
+
+/// A block nobody answers: the person hears where things stand, from an agent that sees what it
+/// knows of them and not what was blocked.
+#[test]
+fn whoever_was_blocked_hears_where_things_stand_in_the_agents_own_words() {
+    for trust in [Trust::Family, Trust::Friend, Trust::Acquaintance] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "blocked-agent", json!({}));
+        let t0 = ms("2026-12-10T17:00:00Z");
+        let clock = Arc::new(ManualClock::new(t0));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+        let sense = TeamsSense::connect(&daemon, &root);
+        let task = after_a_block(&root, &daemon, trust, t0);
+        let told = "Your 5pm message got blocked, so I haven't read it. The shelf is half drilled.";
+        let model = ScriptedModel::new(move |step, _| {
+            Ok(match step {
+                0 => call(
+                    "tell",
+                    "send_message",
+                    json!({"sense": "teams", "conversation_id": "conv-owner", "text": told,
+                        "as_said": "they are waiting"}),
+                ),
+                _ => say("Told them."),
+            })
+        });
+        let runs = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let ran = BackgroundScheduler::new(daemon.clone(), runs, SchedulerConfig::default()).tick();
+        assert!(ran.errors.is_empty(), "{:?}", ran.errors);
+        let seen = &model.requests()[0];
+        let tools: Vec<_> = seen.tools.iter().map(|t| t.name.as_str()).collect();
+        let whole = serde_json::to_string(seen).unwrap();
+        assert!(!whole.contains("BLOCKED_WORDS"), "{whole}");
+        if trust < Trust::Friend {
+            // Nobody it may not write to is written to.
+            assert_eq!(tools, ["rest"]);
+            assert!(task.target_sense.is_none() && sense.sent().is_empty());
+            sense.close(&daemon);
+            continue;
+        }
+        assert_eq!(
+            tools,
+            ["rest", "send_message"],
+            "it can't look the words up"
+        );
+        for part in [
+            "which came in at 2026-12-10T17:00:00Z and one more",
+            "Is the shelf up yet?",
+            "`in_reply_to` `thread-7`",
+        ] {
+            assert!(whole.contains(part), "{trust:?} no {part:?}: {whole}");
+        }
+        assert_eq!(
+            whole.contains("home/shelf"),
+            trust == Trust::Family,
+            "{whole}"
+        );
+        let sent = sense.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].conversation_id.as_str(), sent[0].text.as_str()),
+            ("conv-owner", told)
+        );
+        let store = daemon.arc_store().unwrap();
+        let done = store.get_scheduled_task(&task.id).unwrap().unwrap().body;
+        assert_eq!(done.status, "completed");
+        sense.close(&daemon);
+    }
+}
+
+/// Blocked again, it stops there: no task about the task, and nothing said twice.
+#[test]
+fn a_block_on_telling_them_ends_there_and_one_already_told_is_left_alone() {
+    let rested = || {
+        let why = json!({"reason": "they were told by hand"});
+        Ok(call("r", "rest", why))
+    };
+    for (blocked, status) in [(true, "failed"), (false, "rested")] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "again-agent", json!({}));
+        let t0 = ms("2026-12-10T17:00:00Z");
+        let clock = Arc::new(ManualClock::new(t0));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+        let sense = TeamsSense::connect(&daemon, &root);
+        let task = after_a_block(&root, &daemon, Trust::Family, t0);
+        let store = daemon.arc_store().unwrap();
+        let before = store.list_scheduled_tasks().unwrap().len();
+        let model = ScriptedModel::new(move |_, _| match blocked {
+            true => Err(ModelError::Refused("safety".into())),
+            false => rested(),
+        });
+        let runs = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let scheduler = BackgroundScheduler::new(daemon.clone(), runs, SchedulerConfig::default());
+        scheduler.tick();
+        clock.advance(24 * 3_600_000);
+        scheduler.tick();
+        assert_eq!(model.count(), 1);
+        assert!(sense.sent().is_empty());
+        assert_eq!(store.list_scheduled_tasks().unwrap().len(), before);
+        let done = store.get_scheduled_task(&task.id).unwrap().unwrap().body;
+        assert_eq!(done.status, status);
+        sense.close(&daemon);
+    }
+}
+
 /// The person may already know. Skipping it so is a decision, so it isn't run again.
 #[test]
 fn a_reminder_whose_turn_rests_is_over_and_says_why() {

@@ -6952,6 +6952,7 @@ impl Daemon {
             &sense,
             sender.as_ref().map(|f| (f.name.as_str(), f.id.as_str())),
             trust.min(req.trust),
+            None,
             &self.redactor,
             self.clock.now_ms(),
         )?))
@@ -7179,8 +7180,16 @@ impl Daemon {
                 return Ok(waits);
             }
         };
-        let private_notice = req.transport.as_deref() == Some("scheduler")
-            && req.session.starts_with("scheduled:refusal-");
+        let refusal = (req.session.strip_prefix("scheduled:")).filter(|id| {
+            id.starts_with("refusal-") && req.transport.as_deref() == Some("scheduler")
+        });
+        // One with a chat to tell knows what any task does. The other is for orientation only.
+        let tells = match refusal {
+            Some(id) => (shared.arc.get_scheduled_task(id)?)
+                .is_some_and(|task| task.body.target_conversation_id.is_some()),
+            None => false,
+        };
+        let private_notice = refusal.is_some() && !tells;
         // Another turn may have sent something in this chat between two attempts of this one.
         let sent_in = |turn: &[Message]| resume::delivered(turn, key);
         // Friends hears what an earlier attempt wrote before it is asked who is owed an answer.
@@ -7322,6 +7331,22 @@ impl Daemon {
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
+        } else if tells {
+            // It tells them and no more: a look at the chat's own records would bring the words back.
+            let kept = vec!["rest".into(), "send_message".into()];
+            Arc::new(CompositeTools::new(vec![
+                rest.clone(),
+                rest.watch(Arc::new(NarrowedTools::new(
+                    self.tools_with_subagents(
+                        self.new_habit_origin(req, None),
+                        shared,
+                        &hooks,
+                        self.subagent_turn_config(req, model_name, &evidence),
+                        None,
+                    ),
+                    kept,
+                ))),
+            ]))
         } else {
             self.with_experiments(
                 shared,

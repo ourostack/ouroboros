@@ -449,6 +449,19 @@ fn whoever_was_waiting_hears_that_the_provider_blocked_the_turn() {
         assert!(rig.store.turn_refused("chat:chat-dm:one").unwrap());
         let texts = rec.texts();
         assert_eq!(texts.len(), usize::from(told), "{already_sent} {texts:?}");
+        // Whoever got the fixed notice hears where things stand too, and nobody else does.
+        let task = &rig.store.list_scheduled_tasks().unwrap()[0];
+        let target = (task.target_sense.as_deref()).zip(task.target_conversation_id.as_deref());
+        let chat = message.conversation_id.as_str();
+        assert_eq!(target, told.then_some(("chat", chat)), "{task:?}");
+        assert_eq!(task.created_by_session.is_some(), told);
+        assert_eq!(
+            task.prompt.contains("Tell them now"),
+            told,
+            "{}",
+            task.prompt
+        );
+        assert!(!task.prompt.contains("hello") && !task.prompt.contains("weather"));
         client.shutdown();
     }
 }

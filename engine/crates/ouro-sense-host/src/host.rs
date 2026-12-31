@@ -3849,19 +3849,6 @@ impl Host {
                 let receipt = ctx.job.sense_id == "a2a"
                     && ctx.job.params.attachments.is_empty()
                     && matches!(ctx.job.params.content_blocks.as_slice(), [ContentBlock::Text { text }] if crate::runner::is_refusal_reply(text));
-                let notice = (!receipt)
-                    .then(|| {
-                        crate::runner::refusal_notice(
-                            store,
-                            &key,
-                            &ctx.sender.transport,
-                            ctx.origin.friend_id.as_deref().map(|id| (id, id)),
-                            ctx.origin.trust.min(ctx.sender.effective),
-                            &self.inner.config.redactor,
-                            now,
-                        )
-                    })
-                    .transpose();
                 let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
                 let (mut joined, asked, notes): (Vec<String>, Vec<InboundParams>, _) =
                     lock(&self.inner.convs)
@@ -3876,13 +3863,6 @@ impl Host {
                 if ctx.job.key != key {
                     joined.push(ctx.job.key.clone());
                 }
-                if let Err(e) = notice.and_then(|task| {
-                    store.refuse_turn(&key, reason, task.as_ref(), &joined, &notes, now)
-                }) {
-                    self.alert("refusal_not_recorded", &key, &e.to_string());
-                    return false;
-                }
-                ctx.refusal_settled = true;
                 // It goes out also when part of an answer already has: they would go on waiting for
                 // the rest. In a group nobody waits for one that wasn't theirs to get.
                 let p = &ctx.job.params;
@@ -3895,10 +3875,38 @@ impl Host {
                     && !wrote
                     && !self.is_for_me(p)
                     && !asked.iter().any(|p| self.is_for_me(p));
-                if receipt
+                let quiet = receipt
                     || overheard
-                    || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
-                {
+                    || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true);
+                // Another agent gets the fixed notice alone, or two could go on telling each other.
+                let told = !quiet && !matches!(ctx.job.sense_id.as_str(), "a2a" | "voice");
+                let to = (told.then(|| self.reply_to(ctx.job, &ctx.session_id))).flatten();
+                let notice = (!receipt)
+                    .then(|| {
+                        crate::runner::refusal_notice(
+                            store,
+                            &key,
+                            &ctx.sender.transport,
+                            ctx.origin.friend_id.as_deref().map(|id| (id, id)),
+                            ctx.origin.trust.min(ctx.sender.effective),
+                            to.as_ref().map(|to| crate::runner::Waits {
+                                to,
+                                session: &ctx.session_id,
+                                joined: asked.len(),
+                            }),
+                            &self.inner.config.redactor,
+                            now,
+                        )
+                    })
+                    .transpose();
+                if let Err(e) = notice.and_then(|task| {
+                    store.refuse_turn(&key, reason, task.as_ref(), &joined, &notes, now)
+                }) {
+                    self.alert("refusal_not_recorded", &key, &e.to_string());
+                    return false;
+                }
+                ctx.refusal_settled = true;
+                if quiet {
                     if let Some(id) = stream_id {
                         self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), "");
                     }

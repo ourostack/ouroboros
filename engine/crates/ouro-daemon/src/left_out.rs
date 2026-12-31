@@ -105,7 +105,8 @@ pub(crate) fn blocked_turn(
         why += " Look whether an unknown one went through before you do it again.";
     }
     if !notices.is_empty() {
-        why += " They were told that you stopped, so don't bring it up again unless they do.";
+        why +=
+            " They were told that you stopped, so a later turn needn't bring it up unless they do.";
     }
     let notes = store.notes_of_refused(key)?;
     if !notes.is_empty() {
