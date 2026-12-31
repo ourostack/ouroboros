@@ -1325,7 +1325,7 @@ const COMMANDS: &[Command] = &[
             BUNDLE,
             Flag::bool_opt(
                 "at-lull",
-                "Set by the launchd job a daemon starts hourly while autoUpdate is on: wait up to an hour for a lull in every agent this install starts, install the latest release, restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
+                "Set by the launchd job a daemon starts while autoUpdate is on: look for a newer release every minute, install it at a lull in every agent this install starts (at once when it is urgent, and after 24 hours anyway), restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
             ),
         ],
         refusals: &["unsupported_target", "rate_limited", "checksum_mismatch", "update_failed"],
@@ -4153,7 +4153,15 @@ fn rate_limit_fix(again: &str, repo: &str, problem: &str) -> String {
     let sign_in = if !problem.contains(updater::ANONYMOUS) {
         ""
     } else if repo == updater::DEFAULT_REPO {
-        ". To go on now, sign in to GitHub first: `gh auth login`, or set `GITHUB_TOKEN` or `GH_TOKEN`"
+        // `gh` was asked first, so the problem says so when a sign-in is what's missing. One that
+        // is there and failed gives way to waiting: another token of that account shares its limit.
+        if problem.contains("install `gh`") {
+            ". To go on now, sign in to GitHub first: install `gh` and run `gh auth login`, or set `GITHUB_TOKEN` or `GH_TOKEN`"
+        } else if problem.contains("gh auth login") {
+            ". To go on now, sign in to GitHub first: `gh auth login`, or set `GITHUB_TOKEN` or `GH_TOKEN`"
+        } else {
+            ""
+        }
     } else {
         ". To go on now, set `GITHUB_TOKEN` or `GH_TOKEN` first"
     };
@@ -5042,7 +5050,7 @@ fn execute(
                 let binary = ins.install_dir.join(target.main_binary_name());
                 let again = runnable_command(&update_command(p, None), &binary);
                 let mut text = format!(
-                    "installed ouro-v2 {} in {} ({} programs), the release unpacked in {}. Whether a newer one is out couldn't be checked: {}. To check later, run `{again}`",
+                    "installed ouro-v2 {} in {} ({} programs), the release unpacked in {}. A newer one couldn't be looked for or downloaded: {}. To check later, run `{again}`",
                     ins.version,
                     ins.install_dir.display(),
                     ins.installed_binaries.len(),
@@ -7539,8 +7547,15 @@ pub(crate) mod tests {
     #[test]
     fn a_rate_limit_only_suggests_a_sign_in_the_update_can_use() {
         let problem = format!("{} {}", updater::RATE_LIMITED, updater::ANONYMOUS);
-        let ours = rate_limit_fix("x", updater::DEFAULT_REPO, &problem);
+        let signed_out = format!("{problem}; to sign in, run `gh auth login`");
+        let ours = rate_limit_fix("x", updater::DEFAULT_REPO, &signed_out);
         assert!(ours.contains("gh auth login"), "{ours}");
+        let missing = format!("{problem}; to sign in, install `gh`, then run `gh auth login`");
+        let missing = rate_limit_fix("x", updater::DEFAULT_REPO, &missing);
+        assert!(missing.contains("install `gh`"), "{missing}");
+        // `gh` is signed in and its own limit is used up.
+        let spent = rate_limit_fix("x", updater::DEFAULT_REPO, &problem);
+        assert_eq!(spent, "run `x` again after that");
         let other = rate_limit_fix("x", "someone/else", &problem);
         assert!(
             other.contains("GH_TOKEN") && !other.contains("gh auth"),
