@@ -815,22 +815,15 @@ impl Servers {
         }
     }
 
-    /// Starts `next` beside the running release, or, with `calls_wait`, in place of one that is
-    /// down, whose calls wait for the answer.
+    /// Starts `next` beside the running release, or in place of one that is down.
     fn try_release(
         &self,
         entry: &McpServerEntry,
         next: &Version,
-        calls_wait: bool,
+        budget: &Arc<Startup>,
     ) -> Result<Connection, String> {
-        let limit = if calls_wait {
-            self.turn_wait()
-        } else {
-            self.start_limit()
-        };
-        let budget = Arc::new(Startup::new(limit, self.message_limit(), self.call_timeout));
         let mut conn = self
-            .connect_before(entry, &budget)
+            .connect_before(entry, budget)
             .result
             .map_err(|failure| self.redactor.redact(&failure.error))?;
         if running(&conn.client, next).as_ref() != Some(next) {
@@ -898,14 +891,29 @@ impl Servers {
                     .and_then(|slot| slot.candidate(latest, config, turn))
             };
             let Some(candidate) = candidate else { continue };
-            // A call to a server that is down waits for the new release's answer. One to a server
-            // that is up never waits for the trial.
-            let _restarting = candidate.previous.is_none().then_some(restarting);
             if !idle() {
                 continue;
             }
             let next = candidate.version;
-            let trial = self.try_release(&candidate.entry, &next, candidate.previous.is_none());
+            let (limit, message) = (self.start_limit(), self.message_limit());
+            let budget = Arc::new(Startup {
+                trial: candidate.previous.is_none(),
+                ..Startup::new(limit, message, self.call_timeout)
+            });
+            // A server that is down is starting while its new release is tried, so its calls wait
+            // as they do for any start. A call to one that is up never waits for the trial.
+            match self.lock_inner().slot(&server) {
+                Some(slot) if candidate.previous.is_some() => slot.trial = Arc::downgrade(&budget),
+                Some(slot) if matches!(slot.state, ServerState::Down) => {
+                    slot.state = ServerState::Starting(Arc::clone(&budget));
+                }
+                _ => continue,
+            }
+            drop(restarting);
+            let trial = unless_it_panics(&budget, || {
+                self.try_release(&candidate.entry, &next, &budget)
+            })
+            .unwrap_or_else(|fault| Err(fault.error));
             let still_idle = idle();
             let mut inner = self.lock_inner();
             if inner.closed {
@@ -915,6 +923,13 @@ impl Servers {
                 drop(inner);
                 continue;
             };
+            slot.trial = Weak::new();
+            // Whoever waits for it reads the server once this lock is let go, up or down.
+            let tried = matches!(&slot.state, ServerState::Starting(s) if Arc::ptr_eq(s, &budget));
+            if tried {
+                slot.state = ServerState::Down;
+                self.start_ended.notify_all();
+            }
             // A restart or a call may have won the race during discovery. Never take a
             // live call's connection away or replace a different generation.
             let in_use = match (&slot.state, &candidate.previous) {
@@ -923,7 +938,7 @@ impl Servers {
                 {
                     Arc::strong_count(client) != 1
                 }
-                (ServerState::Down, None) => false,
+                (ServerState::Down, None) if tried => false,
                 _ => continue,
             };
             let Some(package) = &mut slot.package else {
@@ -1057,24 +1072,20 @@ mod tests {
         );
     }
 
-    #[test]
+    /// An `npx` in `root` that starts a stand-in for whichever release it is given, once nothing
+    /// there is called `hold`. One called broken exits.
     #[cfg(unix)]
-    fn an_update_and_an_edit_of_the_version_share_one_server() {
-        use crate::credentials::CredentialManager;
-        use ouro_core::redact::SecretRedactor;
-        use ouro_core::telemetry::MemorySink;
-        use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
+    fn fake_npx(root: &Path) {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
         let npx = root.join("npx");
         // `release` answers with the version that serves the call.
         std::fs::write(
             &npx,
             r#"#!/usr/bin/python3 -ISB
-import json, sys
+import json, os, sys, time
 version = sys.argv[2].split('@')[-1]
+while os.path.exists('hold'): time.sleep(0.01)
 if 'broken' in version: sys.exit(3)
 for line in sys.stdin:
     req = json.loads(line)
@@ -1090,6 +1101,75 @@ for line in sys.stdin:
         )
         .unwrap();
         std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_is_down_is_starting_while_its_new_release_is_tried() {
+        use crate::credentials::CredentialManager;
+        use ouro_core::redact::SecretRedactor;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fake_npx(root);
+        let config = json!({"name": "ada", "mcpServers": {"friends": {"command": "npx",
+            "args": ["-y", format!("{FRIENDS}@1.0.0")], "env": {"PATH": root},
+            "autoUpdate": true}}});
+        std::fs::write(root.join("agent.json"), config.to_string()).unwrap();
+        let redactor = Arc::new(SecretRedactor::new());
+        let credentials = Arc::new(CredentialManager::new("ada", Arc::clone(&redactor)));
+        let tools = McpClientTools::from_bundle(root, credentials, redactor)
+            .with_timeout(Duration::from_secs(600));
+        let _ = tools.registry.set("http://127.0.0.1:1".into());
+        tools.ensure_connected();
+        let answers = || {
+            tools
+                .call("friends", "release", json!({}))
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(answers(), "1.0.0");
+
+        // The release that works takes over. One that doesn't leaves the call to the one before.
+        for (next, runs) in [("1.1.0", "1.1.0"), ("1.2.0-broken", "1.1.0")] {
+            {
+                let mut inner = tools.lock_inner();
+                let slot = &mut inner.slots[0];
+                slot.state = ServerState::Down;
+                let package = slot.package.as_mut().unwrap();
+                package.published = Version::parse(next).ok();
+                package.pending = true;
+            }
+            std::fs::write(root.join("hold"), "").unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| tools.check_registry(None, Turn::Alone, || true));
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                let shown = loop {
+                    let shown = tools.status_snapshot()["servers"][0].clone();
+                    if shown["status"] == "starting" || std::time::Instant::now() > deadline {
+                        break shown;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                let call = scope.spawn(answers);
+                std::thread::sleep(Duration::from_millis(200));
+                std::fs::remove_file(root.join("hold")).unwrap();
+                assert_eq!(shown["start_limit_secs"], 600, "{shown}");
+                assert_eq!(call.join().unwrap(), runs);
+            });
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_update_and_an_edit_of_the_version_share_one_server() {
+        use crate::credentials::CredentialManager;
+        use ouro_core::redact::SecretRedactor;
+        use ouro_core::telemetry::MemorySink;
+        use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fake_npx(root);
         let save = |version: &str, updates: bool| {
             let config = json!({"name": "ada", "mcpServers": {"friends": {"command": "npx",
                 "args": ["-y", format!("{FRIENDS}@{version}")], "env": {"PATH": root},

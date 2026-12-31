@@ -49,10 +49,15 @@ pub(crate) fn wait_for_server(
     let _alive = cancel.within(limit * 2, Alive::WaitingFor("an MCP server to start"));
     // Starts what nobody has started. A start still going on is waited for below.
     servers.ensure_connected();
+    // Why the server stayed down when it was started again.
+    let mut revived = None;
     let down = loop {
         // Read before the tools: a start that ends in between is then in the list.
         let found = mine();
-        if servers.descriptors().iter().any(|d| d.name == call.name) || cancel.is_cancelled() {
+        // A server that is down keeps its tools listed, so being listed isn't being up.
+        let listed = servers.descriptors().iter().any(|d| d.name == call.name);
+        let up = found.iter().any(|s| s["connected"] == true);
+        if listed && up || cancel.is_cancelled() {
             return Waited::GoOn;
         }
         if stopping.is_cancelled() {
@@ -68,7 +73,14 @@ pub(crate) fn wait_for_server(
                     starting["name"].as_str().unwrap_or_default(),
                 ));
             }
+            if revived.is_some() {
+                revived = Some(None);
+            }
             std::thread::sleep(LOOK_AGAIN);
+            continue;
+        }
+        if listed && revived.is_none() {
+            revived = Some(servers.revive(&call.name));
             continue;
         }
         break found.into_iter().find(|s| s["connected"] != true);
@@ -77,7 +89,11 @@ pub(crate) fn wait_for_server(
         return Waited::GoOn;
     };
     let name = down["name"].as_str().unwrap_or_default();
-    let error = down["error"].as_str().unwrap_or("it is still starting");
+    let revived = revived.flatten();
+    let error = revived
+        .as_deref()
+        .or(down["error"].as_str())
+        .unwrap_or("it is still starting");
     Waited::NotStarted(format!(
         "`{}` did not run: the `{name}` MCP server did not start: {error}",
         call.name

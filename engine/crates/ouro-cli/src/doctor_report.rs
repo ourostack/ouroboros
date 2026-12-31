@@ -2195,7 +2195,17 @@ fn desk_line(desk: &Value) -> Option<Line> {
             "`ouro-v2 status --json` shows what the server printed",
         ));
     }
-    let names: Vec<String> = desks.iter().map(|s| name(s)).collect();
+    let names: Vec<String> = desks
+        .iter()
+        .map(|s| {
+            let still = if s["status"] == "starting" {
+                " (still starting)"
+            } else {
+                ""
+            };
+            name(s) + still
+        })
+        .collect();
     Some(Line::green(
         "desk",
         format!("{has}, served as {}", names.join(", ")),
@@ -4022,7 +4032,8 @@ for line in sys.stdin:
         );
 
         let slow = json!([{"name": "desk", "connected": false, "status": "starting", "last_error": "it stopped"}]);
-        assert!(line(desk(slow)).unwrap().0, "a slow start is not a fault");
+        let says = format!("{has}, served as desk (still starting)");
+        assert_eq!(line(desk(slow)), Some((true, says, String::new())));
 
         let missing =
             |servers: Value| line(json!({"error": "not here yet", "servers": servers})).unwrap();

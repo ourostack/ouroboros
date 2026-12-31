@@ -5,7 +5,7 @@
 
 use ouro_core::policy::ApprovalAnswer;
 use ouro_core::redact::SecretRedactor;
-use ouro_core::telemetry::MemorySink;
+use ouro_core::telemetry::{MemorySink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
     StopReason, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust,
@@ -22,6 +22,7 @@ use ouro_providers::{MaxTokensField, anthropic, chat, responses};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -555,6 +556,45 @@ fn a_call_to_a_server_that_restarts_slowly_says_so_and_a_later_one_works() {
     assert_eq!(call(&mcp, "mcp__mock__echo", "two").content, "echo #2: two");
     assert_eq!(started_pids(dir.path()).len(), 2);
     assert_eq!(calls(dir.path()), ["1 echo", "2 echo"]);
+}
+
+/// A log that panics as a start begins, while it is set to.
+struct Faulty(AtomicBool);
+
+impl TelemetrySink for Faulty {
+    fn emit(&self, event: TelemetryEvent) {
+        let fails = event.name == "mcp_server_start" && self.0.load(Ordering::SeqCst);
+        assert!(!fails, "a fault for the test");
+    }
+}
+
+#[test]
+fn a_start_that_panics_has_failed_and_is_not_still_starting() {
+    let fault = "a fault of its own";
+    for on_restart in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(Faulty(AtomicBool::new(!on_restart)));
+        let entries = vec![mock_entry("mock", dir.path(), EXIT_AFTER_FIRST_CALL)];
+        let mcp = mcp_tools(dir.path(), entries, quick_policy()).with_startup_log(log.clone());
+        mcp.ensure_connected();
+        if on_restart {
+            assert_eq!(call(&mcp, "mcp__mock__echo", "one").content, "echo #1: one");
+            eventually("the server to exit", || {
+                server(&mcp, "mock")["connected"] != true
+            });
+            log.0.store(true, Ordering::SeqCst);
+            let told = call(&mcp, "mcp__mock__echo", "two").content;
+            assert!(told.contains(fault), "{told}");
+        }
+        let failed = server(&mcp, "mock");
+        assert_ne!(failed["status"], "starting", "{failed}");
+        assert!(text(&failed["error"]).contains(fault), "{failed}");
+        if on_restart {
+            log.0.store(false, Ordering::SeqCst);
+            let told = call(&mcp, "mcp__mock__echo", "three").content;
+            assert!(told.contains("three"), "{told}");
+        }
+    }
 }
 
 #[test]

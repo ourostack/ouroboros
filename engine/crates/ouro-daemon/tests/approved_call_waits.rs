@@ -18,11 +18,21 @@ use std::time::{Duration, Instant};
 
 /// Re-entered by these tests: an MCP server with one tool that needs approval and one that only
 /// reads. While its folder holds `slow`, it doesn't list them until `release` appears, and exits if `broken` does.
+/// The one running when `leave` appears takes that file away and exits.
 #[test]
 #[ignore = "child-process helper; run by the tests below"]
 fn mock_slow_server() {
     println!();
     let dir = PathBuf::from(std::env::var("MOCK_DIR").unwrap());
+    let leave = dir.join("leave");
+    std::thread::spawn(move || {
+        loop {
+            if std::fs::remove_file(&leave).is_ok() {
+                std::process::exit(0);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
     for line in std::io::stdin().lock().lines() {
         let Ok(message) = serde_json::from_str::<Value>(&line.unwrap()) else {
             continue;
@@ -156,6 +166,39 @@ fn approve_with(
     turn_wait: Duration,
     then: impl FnOnce(&Arc<Daemon>, &CancelToken),
 ) -> (TurnReply, Duration, ApprovalDecision) {
+    let answer = asked(dir);
+    std::fs::write(dir.join("slow"), "").unwrap();
+    let daemon = restarted(dir, turn_wait);
+    let cancel = CancelToken::new();
+    let (reply, took) = std::thread::scope(|scope| {
+        scope.spawn(|| daemon.mcp_tools().ensure_connected());
+        eventually("the server to be starting", || dir.join("listing").exists());
+        let resumed = scope.spawn(|| runner(&daemon, model).resume("approval", &answer, &cancel));
+        std::thread::sleep(Duration::from_millis(500));
+        let waited = !resumed.is_finished();
+        let since = Instant::now();
+        then(&daemon, &cancel);
+        let reply = resumed.join().unwrap();
+        let took = since.elapsed();
+        // A start nobody released would hold the scope open.
+        std::fs::write(dir.join("release"), "").unwrap();
+        assert!(waited, "the answer didn't wait for the start: {reply:?}");
+        (reply, took)
+    });
+    (reply, took, answer)
+}
+
+/// A daemon on the bundle [`asked`] made.
+fn restarted(dir: &Path, turn_wait: Duration) -> Arc<Daemon> {
+    let mut daemon = Daemon::open(dir.join("mock.ouro")).unwrap();
+    let servers = daemon.mcp_tools_mut().unwrap();
+    servers.set_timeout(START);
+    servers.set_turn_wait(turn_wait);
+    Arc::new(daemon)
+}
+
+/// Asks for approval of a call in a new bundle, and returns the yes to it.
+fn asked(dir: &Path) -> ApprovalDecision {
     let root = dir.join("mock.ouro");
     std::fs::create_dir_all(&root).unwrap();
     let args = [
@@ -187,7 +230,7 @@ fn approve_with(
         .run_turn(&req, &SyntheticModel)
         .unwrap();
     let card = asked.approval.unwrap();
-    let answer = ApprovalDecision {
+    ApprovalDecision {
         checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
         digest: card["digest"].as_str().unwrap().into(),
         approved: true,
@@ -195,31 +238,7 @@ fn approve_with(
         sender: None,
         group: None,
         reply_to: None,
-    };
-
-    std::fs::write(dir.join("slow"), "").unwrap();
-    let mut daemon = Daemon::open(&root).unwrap();
-    let servers = daemon.mcp_tools_mut().unwrap();
-    servers.set_timeout(START);
-    servers.set_turn_wait(turn_wait);
-    let daemon = Arc::new(daemon);
-    let cancel = CancelToken::new();
-    let (reply, took) = std::thread::scope(|scope| {
-        scope.spawn(|| daemon.mcp_tools().ensure_connected());
-        eventually("the server to be starting", || dir.join("listing").exists());
-        let resumed = scope.spawn(|| runner(&daemon, model).resume("approval", &answer, &cancel));
-        std::thread::sleep(Duration::from_millis(500));
-        let waited = !resumed.is_finished();
-        let since = Instant::now();
-        then(&daemon, &cancel);
-        let reply = resumed.join().unwrap();
-        let took = since.elapsed();
-        // A start nobody released would hold the scope open.
-        std::fs::write(dir.join("release"), "").unwrap();
-        assert!(waited, "the answer didn't wait for the start: {reply:?}");
-        (reply, took)
-    });
-    (reply, took, answer)
+    }
 }
 
 #[test]
@@ -234,6 +253,37 @@ fn an_approval_answered_while_its_server_starts_runs_once_the_server_is_up() {
         matches!(&reply, TurnReply::Text(text) if text.contains("poked")),
         "{reply:?}"
     );
+}
+
+#[test]
+fn an_approval_answered_after_its_server_went_away_waits_for_the_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let answer = asked(dir);
+    let daemon = restarted(dir, Duration::from_millis(100));
+    let up = || daemon.mcp_tools().status_snapshot()["servers"][0]["connected"] == true;
+    daemon.mcp_tools().ensure_connected();
+    eventually("the first start", up);
+    std::fs::write(dir.join("slow"), "").unwrap();
+    std::fs::write(dir.join("leave"), "").unwrap();
+    eventually("the server to go away", || !up());
+
+    let model = Arc::new(SyntheticModel);
+    let cancel = CancelToken::new();
+    let reply = std::thread::scope(|scope| {
+        let resumed = scope.spawn(|| runner(&daemon, model).resume("approval", &answer, &cancel));
+        eventually("the restart", || {
+            dir.join("listing").exists() || resumed.is_finished()
+        });
+        // Longer than a turn waits for a server.
+        std::thread::sleep(Duration::from_millis(500));
+        let waited = !resumed.is_finished();
+        std::fs::write(dir.join("release"), "").unwrap();
+        let reply = resumed.join().unwrap();
+        assert!(waited, "the answer didn't wait for the restart: {reply:?}");
+        reply
+    });
+    assert_eq!(calls(dir), 1, "{reply:?}");
 }
 
 #[test]

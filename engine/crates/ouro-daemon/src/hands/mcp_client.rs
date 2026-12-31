@@ -396,6 +396,8 @@ struct ServerSlot {
     /// An uninterruptible credential backend can outlive its deadline. Never queue another
     /// worker behind one that is still stuck.
     previous_start: Weak<Startup>,
+    /// A new release being tried beside the connection that is up.
+    trial: Weak<Startup>,
     /// Failed starts in a row of a server that has never started.
     boot_failures: u32,
     /// When a turn may try that server again; `None` with restarts off.
@@ -423,6 +425,7 @@ impl ServerSlot {
             last_stderr: None,
             restart_hung: false,
             previous_start: Weak::new(),
+            trial: Weak::new(),
             boot_failures: 0,
             boot_retry_at: None,
             stderr_file: None,
@@ -1773,6 +1776,10 @@ impl StartFailure {
         Self::plain("Ouro could not start a thread for it".into())
     }
 
+    fn fault() -> Self {
+        Self::plain("Ouro hit a fault of its own while starting it".into())
+    }
+
     fn plain(error: String) -> Self {
         Self {
             error,
@@ -1798,9 +1805,9 @@ struct BootOutcome {
 }
 
 impl BootOutcome {
-    fn no_thread() -> Self {
+    fn failed(failure: StartFailure) -> Self {
         Self {
-            result: Err(StartFailure::no_thread()),
+            result: Err(failure),
             notes: Vec::new(),
             restarts: 0,
             recent_restarts: VecDeque::new(),
@@ -1818,6 +1825,8 @@ struct Startup {
     message_timeout: Duration,
     /// For the connection it opens: [`ClientOptions::call_timeout`].
     call_timeout: Duration,
+    /// It tries a new release of a server that is down.
+    trial: bool,
     // The supervisor owns the transport until handoff, even if the RPC worker exits first.
     child: Mutex<StartupChild>,
 }
@@ -1837,6 +1846,7 @@ impl Startup {
             timeout,
             message_timeout,
             call_timeout,
+            trial: false,
             child: Mutex::new(StartupChild::Pending),
         }
     }
@@ -1886,6 +1896,15 @@ impl Startup {
             stdio.abort();
         }
     }
+}
+
+/// What `start` returns. A panic in it ends the start like any other failure, or the server would
+/// read as starting for ever.
+fn unless_it_panics<T>(startup: &Startup, start: impl FnOnce() -> T) -> Result<T, StartFailure> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(start)).map_err(|_| {
+        startup.abort();
+        StartFailure::fault()
+    })
 }
 
 fn open_connection(
@@ -2403,6 +2422,9 @@ impl McpClientTools {
         std::thread::scope(|scope| {
             for slot in old {
                 scope.spawn(move || {
+                    if let Some(trial) = slot.trial.upgrade() {
+                        trial.abort();
+                    }
                     if let ServerState::Starting(startup) = slot.state {
                         startup.abort();
                     }
@@ -2450,12 +2472,15 @@ impl McpClientTools {
             let going = going.clone();
             let (servers, starting) = (Arc::clone(&self.0), Arc::clone(&server));
             let began = std::thread::Builder::new().spawn(move || {
-                let entry = servers.pick_release(&starting, &startup);
-                let outcome = if first {
-                    servers.start_at_boot(&entry, &startup)
-                } else {
-                    servers.retry_boot(&entry, &startup)
-                };
+                let outcome = unless_it_panics(&startup, || {
+                    let entry = servers.pick_release(&starting, &startup);
+                    if first {
+                        servers.start_at_boot(&entry, &startup)
+                    } else {
+                        servers.retry_boot(&entry, &startup)
+                    }
+                })
+                .unwrap_or_else(BootOutcome::failed);
                 drop(startup);
                 servers.publish_start(&starting, outcome);
                 servers.remember_release(&starting);
@@ -2463,7 +2488,7 @@ impl McpClientTools {
                 drop(going);
             });
             if began.is_err() {
-                self.publish_start(&server, BootOutcome::no_thread());
+                self.publish_start(&server, BootOutcome::failed(StartFailure::no_thread()));
             }
         }
         drop(going);
@@ -2681,8 +2706,11 @@ impl Servers {
     /// Starts again a server that has run, publishing how that ended.
     fn restart(&self, server: &Arc<Server>, startup: Arc<Startup>) {
         // Vault notes were reported when the server first started, so a restart drops them.
-        let entry = self.pick_release(server, &startup);
-        let result = self.connect_before(&entry, &startup).result;
+        let result = unless_it_panics(&startup, || {
+            let entry = self.pick_release(server, &startup);
+            self.connect_before(&entry, &startup).result
+        })
+        .and_then(|result| result);
         let hung = startup.remaining().is_zero();
         drop(startup);
         self.publish_restart(server, result, hung);
@@ -2761,26 +2789,33 @@ impl McpClientTools {
             down: "Ouro shut its MCP servers down".into(),
             outcome: String::new(),
         };
-        // Of the calls that find the server down at the same moment, one restarts it.
-        let restarting = server
-            .restart
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        // Gone round again only after a trial of a new release that didn't work.
+        let (down, mine, mut inner) = loop {
+            // Of the calls that find the server down at the same moment, one restarts it.
+            let restarting = server
+                .restart
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
 
-        // Use the connection if it is up; otherwise take it out to retire it.
-        let retiring = {
-            let mut inner = self.lock_inner();
-            if inner.closed {
-                return Err(shut_down());
-            }
-            let slot = inner.slot(server).ok_or(NotLive::Retired)?;
-            match std::mem::replace(&mut slot.state, ServerState::Down) {
-                ServerState::Connected { client, stdio } => {
-                    let failed_here = lost
-                        .as_ref()
-                        .is_some_and(|l| Arc::ptr_eq(l.client, &client));
-                    match client.gone() {
-                        None if !failed_here => {
+            // Every time round looks at the server afresh, so a start that ended meanwhile is used
+            // and never replaced.
+            let (down, startup, trial) = loop {
+                let mut inner = self.lock_inner();
+                if inner.closed {
+                    return Err(shut_down());
+                }
+                let slot = inner.slot(server).ok_or(NotLive::Retired)?;
+                let down = slot
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "it stopped".into());
+                match std::mem::replace(&mut slot.state, ServerState::Down) {
+                    ServerState::Connected { client, stdio } => {
+                        let failed_here = lost
+                            .as_ref()
+                            .is_some_and(|l| Arc::ptr_eq(l.client, &client));
+                        let gone = client.gone();
+                        if gone.is_none() && !failed_here {
                             let live = Arc::clone(&client);
                             slot.state = ServerState::Connected { client, stdio };
                             return Ok(Live {
@@ -2789,94 +2824,86 @@ impl McpClientTools {
                                 contract: slot.contract(tool),
                             });
                         }
-                        gone => {
-                            let reason = gone
-                                .or_else(|| lost.as_ref().map(|l| l.reason.clone()))
-                                .unwrap_or_else(|| "the connection failed".into());
-                            Some((client, stdio, reason))
+                        let reason = gone
+                            .or_else(|| lost.as_ref().map(|l| l.reason.clone()))
+                            .unwrap_or_else(|| "the connection failed".into());
+                        drop(inner);
+                        // Closing waits briefly for the process, so it runs outside the state lock.
+                        let (reason, stderr) =
+                            retire(&client, stdio.as_deref(), reason, &self.redactor);
+                        if let Some(slot) = self.lock_inner().slot(server) {
+                            slot.fail(reason, stderr);
                         }
+                        continue;
                     }
+                    ServerState::Starting(startup) => {
+                        let trial = startup.trial;
+                        slot.state = ServerState::Starting(startup);
+                        break (down, None, trial);
+                    }
+                    other => slot.state = other,
                 }
-                other => {
-                    slot.state = other;
-                    None
-                }
-            }
-        };
-        if let Some((client, stdio, reason)) = retiring {
-            // Closing waits briefly for the process, so it runs outside the state lock.
-            let (reason, stderr) = retire(&client, stdio.as_deref(), reason, &self.redactor);
-            if let Some(slot) = self.lock_inner().slot(server) {
-                slot.fail(reason, stderr);
-            }
-        }
 
-        // Start it again if the policy allows, waiting out the backoff first.
-        let (down, startup) = loop {
-            let mut inner = self.lock_inner();
-            if inner.closed {
-                return Err(shut_down());
-            }
-            let slot = inner.slot(server).ok_or(NotLive::Retired)?;
-            let now = Instant::now();
-            let down = slot
-                .last_error
-                .clone()
-                .unwrap_or_else(|| "it stopped".into());
-            if matches!(slot.state, ServerState::Starting(_)) {
-                break (down, None);
-            }
-            match restart_gate(&slot.recent_restarts, now, &self.restart_policy) {
-                Gate::Go => {
-                    if slot
-                        .previous_start
-                        .upgrade()
-                        .is_some_and(|s| s.remaining().is_zero())
-                    {
+                // Start it again if the policy allows, waiting out the backoff first.
+                let now = Instant::now();
+                match restart_gate(&slot.recent_restarts, now, &self.restart_policy) {
+                    Gate::Go => {
+                        if slot
+                            .previous_start
+                            .upgrade()
+                            .is_some_and(|s| s.remaining().is_zero())
+                        {
+                            return Err(NotLive::Down {
+                                down,
+                                outcome: "The previous startup is still stopping.".into(),
+                            });
+                        }
+                        slot.spend_restart(now, self.restart_policy.window);
+                        let startup = self.new_startup();
+                        slot.previous_start = Arc::downgrade(&startup);
+                        slot.state = ServerState::Starting(Arc::clone(&startup));
+                        // An update may have moved it on since the caller found it.
+                        break (down, Some((startup, Arc::clone(&slot.server))), false);
+                    }
+                    Gate::Wait(delay) => {
+                        drop(inner);
+                        std::thread::sleep(delay);
+                    }
+                    Gate::Capped(after) => {
                         return Err(NotLive::Down {
                             down,
-                            outcome: "The previous startup is still stopping.".into(),
+                            outcome: self.capped_text(Revival::of(&server.entry), after),
                         });
                     }
-                    slot.spend_restart(now, self.restart_policy.window);
-                    let startup = self.new_startup();
-                    slot.previous_start = Arc::downgrade(&startup);
-                    slot.state = ServerState::Starting(Arc::clone(&startup));
-                    // An update may have moved it on since the caller found it.
-                    break (down, Some((startup, Arc::clone(&slot.server))));
+                    Gate::Off => {
+                        return Err(NotLive::Down {
+                            down,
+                            outcome: "Automatic restarts are off for it.".into(),
+                        });
+                    }
                 }
-                Gate::Wait(delay) => {
-                    drop(inner);
-                    std::thread::sleep(delay);
-                }
-                Gate::Capped(after) => {
-                    return Err(NotLive::Down {
-                        down,
-                        outcome: self.capped_text(Revival::of(&server.entry), after),
-                    });
-                }
-                Gate::Off => {
-                    return Err(NotLive::Down {
-                        down,
-                        outcome: "Automatic restarts are off for it.".into(),
-                    });
+            };
+
+            let mine = startup.is_some();
+            if let Some((startup, server)) = startup {
+                let (servers, starting) = (Arc::clone(&self.0), Arc::clone(&server));
+                let began =
+                    std::thread::Builder::new().spawn(move || servers.restart(&starting, startup));
+                if began.is_err() {
+                    self.publish_restart(&server, Err(StartFailure::no_thread()), false);
                 }
             }
+            // The next call waits for this same start, not behind this one.
+            drop(restarting);
+
+            let mut inner = self.once_start_ended(server);
+            // The release that ran before is still there to start.
+            let failed = |slot: &mut ServerSlot| matches!(slot.state, ServerState::Down);
+            if trial && !inner.closed && inner.slot(server).is_some_and(failed) {
+                continue;
+            }
+            break (down, mine, inner);
         };
-
-        let mine = startup.is_some();
-        if let Some((startup, server)) = startup {
-            let (servers, starting) = (Arc::clone(&self.0), Arc::clone(&server));
-            let began =
-                std::thread::Builder::new().spawn(move || servers.restart(&starting, startup));
-            if began.is_err() {
-                self.publish_restart(&server, Err(StartFailure::no_thread()), false);
-            }
-        }
-        // The next call waits for this same start, not behind this one.
-        drop(restarting);
-
-        let mut inner = self.once_start_ended(server);
         if inner.closed {
             return Err(shut_down());
         }
@@ -2913,6 +2940,18 @@ impl McpClientTools {
             }
         };
         Err(NotLive::Down { down, outcome })
+    }
+
+    /// Starts the server that lists `tool` again if it is down, waiting as long as a call to it
+    /// would. Returns why it isn't up.
+    pub(crate) fn revive(&self, tool: &str) -> Option<String> {
+        let route = self.route(tool)?;
+        match self.live_client(&route.server, tool, None) {
+            Err(NotLive::Down { down, outcome }) => {
+                Some(self.redactor.redact(&format!("{down}. {outcome}")))
+            }
+            Ok(_) | Err(NotLive::Retired) => None,
+        }
     }
 
     /// What happens next for a server whose restarts are used up for now.
@@ -3147,13 +3186,17 @@ impl McpClientTools {
                 .iter_mut()
                 .map(|slot| {
                     slot.tools.clear();
-                    std::mem::replace(&mut slot.state, ServerState::Pending)
+                    let state = std::mem::replace(&mut slot.state, ServerState::Pending);
+                    (state, slot.trial.upgrade())
                 })
                 .collect()
         };
         self.start_ended.notify_all();
         // Closing waits briefly for each process, so it runs outside the state lock.
-        for server in servers {
+        for (server, trial) in servers {
+            if let Some(trial) = trial {
+                trial.abort();
+            }
             match server {
                 ServerState::Connected { client, .. } => client.close(),
                 ServerState::Starting(startup) => startup.abort(),
