@@ -967,6 +967,19 @@ impl ArcStore {
         self.read_transaction(|tx| tx.flight_events(day))
     }
 
+    /// Keeps `body` as the migration receipt called `name`, in place of an earlier one.
+    pub fn put_migration_receipt(&self, name: &str, body: &Value) -> Result<()> {
+        let body = serde_json::to_string(body)?;
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO migration_receipts (name, body) VALUES (?1, ?2) \
+                 ON CONFLICT(name) DO UPDATE SET body = excluded.body",
+                params![name, body],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Persisted migration receipt body by name, if any.
     pub fn migration_receipt(&self, name: &str) -> Result<Option<Value>> {
         self.read_transaction(|tx| {
