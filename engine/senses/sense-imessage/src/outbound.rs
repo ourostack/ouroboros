@@ -268,7 +268,7 @@ impl IMessageHandler {
     }
 
     /// Stops all active typing keepalives and sends BlueBubbles stop-typing calls for every
-    /// active chat (used on pause, disconnect, and shutdown).
+    /// active chat (used on disconnect and shutdown).
     pub fn stop_all_typing(&self) {
         let active: Vec<String> = lock(&self.typing)
             .active
@@ -491,7 +491,7 @@ impl IMessageHandler {
         if mode == SendMode::Check && delivery.not_started {
             return Err(target_not_looked_up("it did not answer in time"));
         }
-        if self.paused.load(Ordering::SeqCst) {
+        if p.waits_for_resume() && self.paused.load(Ordering::SeqCst) {
             return Err(RpcError::paused("sense is paused"));
         }
         let mut text = p.text.clone();
@@ -947,7 +947,10 @@ impl SenseHandler for IMessageHandler {
         {
             return r;
         }
-        if p.kind == OutboundKind::StreamStart && self.paused.load(Ordering::SeqCst) {
+        if p.kind == OutboundKind::StreamStart
+            && p.waits_for_resume()
+            && self.paused.load(Ordering::SeqCst)
+        {
             return Err(RpcError::paused("sense is paused"));
         }
         // A send ends the chat's typing indicator whether it lands or fails. The keepalive
@@ -983,9 +986,6 @@ impl SenseHandler for IMessageHandler {
     fn typing(&self, p: TypingParams) {
         match p.state {
             TypingState::Start => {
-                if self.paused.load(Ordering::SeqCst) {
-                    return;
-                }
                 let now = now_ms();
                 let mut keep = TypingKeepalive::new(self.cfg.typing_refresh_ms);
                 keep.tick(now);
@@ -1109,9 +1109,6 @@ impl SenseHandler for IMessageHandler {
 
     fn pause(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
-        if paused {
-            self.stop_all_typing();
-        }
     }
 
     /// BlueBubbles answers, iMessage is signed in, and events are posted to this sense.
