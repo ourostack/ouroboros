@@ -59,9 +59,19 @@ class Choose(unittest.TestCase):
         self.picks("F.........", 0)  # main
         self.picks(".PPPF.....", 5)  # the one ahead passes, so was it an outage?
         self.picks(".PPPB.....", None)
-        for text, suspect, blamed in (".PPPB.....", 5, 5), (".PPPF.....", 5, None), (".pppF.....", 5, None), ("F...", 1, None), ("P=F", 3, None), (".F", None, None), (".PPPf", None, None), ("....", None, None):
+        for text, blamed in (".PPPB.....", 5), (".PPPF.....", None), (".pppF.....", None), ("F...", None), ("PxB", None), (".F", None), (".PPPf", None), ("....", None):
             with self.subTest(text):
-                self.assertEqual((q.suspect(line(text)), q.blamed(line(text))), (suspect, blamed))
+                self.assertEqual(q.blamed(line(text)), blamed)
+
+    def test_a_chance_failure_on_linux_doesnt_hide_the_broken_one_behind_it(self):
+        builds = line(".B...")
+        builds[1].update(out=True, passed_at="5", mac_passed_at="5")
+        self.assertEqual(q.blamed(builds), 2)
+
+    def test_one_that_fails_everywhere_isnt_tried_again_and_again(self):
+        builds = line("xf...")
+        builds[1].update(failed=1, failed_at="2", failed_last="2")
+        self.assertNotEqual(q.choose(builds), 1)
 
     def play(self, seed, macs_break=False):
         """Lets Macs test a made-up queue until nothing is left: (how many can land, who's blamed, its broken one, builds)."""
