@@ -3344,7 +3344,8 @@ impl Host {
         const TOLD: &str = "They get no turn, so the call is meant to end there; this note \
                             doesn't say what they heard";
         let number = &p.sender_external_id;
-        if p.transport_meta["direction"] == "outbound" {
+        // On a phone call, everything said on one the agent placed is marked `admitted`.
+        if p.transport_meta["admitted"] == true {
             return format!("{who}, {number}, picked up a call you made. {TOLD}");
         }
         if hides_number(number) {

@@ -393,10 +393,11 @@ fn a_strangers_call_is_noted_once_with_how_often_that_number_rang() {
     assert!(note("CA-SIP").contains("a stranger, sip:lee@example.com, rang. "));
     assert_eq!(held(&rig, "voice:voice_pstn:words"), None);
 
-    // The agent phoned somebody it had shut out. They didn't ring, so that isn't counted.
-    let mut picked_up = ring("CA-OUT", "+15550149");
-    picked_up.transport_meta = json!({"direction": "outbound", "admitted": true});
-    client.send_inbound(&picked_up).unwrap();
+    // Somebody the agent phoned was shut out by the time they spoke. They didn't ring, so that
+    // isn't counted.
+    let mut said = inbound("voice_pstn", "CA-OUT", "+15550149", "said", "Who is this?");
+    said.transport_meta = json!({"admitted": true});
+    client.send_inbound(&said).unwrap();
     client.send_inbound(&ring("CA-IN", "+15550149")).unwrap();
     assert!(rig.host.wait_idle(T));
     let (out, back) = (note("CA-OUT"), note("CA-IN"));
