@@ -354,7 +354,7 @@ impl Connect<'_> {
         for (id, pem) in keys(&answer["generatedPrivateKeys"]) {
             let mut problem = None;
             let mut told = false;
-            let kept = wait(self.limit, self.pause, || {
+            let kept = (self.wait_for_mail_key)(self.limit, self.pause, &mut || {
                 problem = self.save(service, &key_account(&id), &pem).err();
                 if let Some(problem) = problem.as_ref().filter(|_| !told) {
                     eprintln!(

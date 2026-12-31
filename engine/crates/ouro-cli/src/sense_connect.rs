@@ -264,6 +264,7 @@ fn on_this<T>(
         },
         pause: Duration::from_millis(500),
         limit: COMES_BACK,
+        wait_for_mail_key: |limit, pause, attempt| wait(limit, pause, attempt),
         hears_limit: HEARS,
         holds: HOLDS,
         bringing: None,
@@ -301,6 +302,7 @@ struct Connect<'a> {
     /// Whether the daemon has read lately what its copies on other machines are doing.
     hears: &'a dyn Fn() -> bool,
     limit: Duration,
+    wait_for_mail_key: fn(Duration, Duration, &mut dyn FnMut() -> bool) -> bool,
     hears_limit: Duration,
     holds: Duration,
     /// Set while [`bring`] sets up several channels: what the one restart they share needs.
@@ -1868,6 +1870,7 @@ mod tests {
                 },
                 pause: Duration::from_millis(1),
                 limit: Duration::from_millis(60),
+                wait_for_mail_key: |limit, pause, attempt| wait(limit, pause, attempt),
                 holds: Duration::from_millis(5),
                 bringing: None,
             };
