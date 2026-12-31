@@ -1,0 +1,1 @@
+`ouro doctor` no longer goes red for a watch that has expired on a machine it can't hear: the task list already calls that watch `ended`. It still names a turn that was cut off there. For a watch that hasn't expired, the fix now also says that `cancel_scheduled_task` ends it if it's no longer wanted.
