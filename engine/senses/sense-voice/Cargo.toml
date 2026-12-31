@@ -16,6 +16,9 @@ path = "src/lib.rs"
 name = "sense-voice"
 path = "src/main.rs"
 
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4"
+
 [dependencies]
 ouro-sense-sdk.workspace = true
 ouro-voice-sense.workspace = true

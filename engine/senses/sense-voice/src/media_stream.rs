@@ -96,6 +96,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
     let (to_caller, outbox) = mpsc::channel::<Value>();
     let mut active: Option<String> = None;
     let mut attached: Option<String> = None;
+    let mut we_ended_it = false;
     loop {
         if let Some(call_id) = &attached {
             st.handler.open_when_due(&st.client, call_id);
@@ -104,12 +105,18 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
             break;
         }
         // Once the stream closes, Twilio tells the caller and hangs up. That needs no host.
-        if let Some(told) = active.as_deref().and_then(|id| st.handler.give_up(id)) {
+        let given_up = active.as_deref();
+        if let Some(told) = given_up.and_then(|id| st.handler.give_up(&st.client, id)) {
             st.telemetry.emit(
                 TelemetryEvent::new("sense_voice", "host_out_of_reach", Level::Error, now_ms())
-                    .attr("call_id", told.conversation_id.as_str()),
+                    .attr("call_id", told.conversation_id.as_str())
+                    .attr("stopping", st.handler.is_stopping()),
             );
             st.handler.deliver(&st.client, &told);
+            we_ended_it = true;
+            break;
+        }
+        if st.handler.is_stopping() {
             break;
         }
         let text = match ws.read() {
@@ -165,6 +172,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
                     break;
                 }
                 attached = Some(call_id.clone());
+                st.handler.line_open(&call_id);
                 st.telemetry.emit(
                     TelemetryEvent::new("sense_voice", "call_connected", Level::Info, now_ms())
                         .attr("call_id", call_id.as_str()),
@@ -198,6 +206,9 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
     }
     if let Some(call_id) = attached {
         st.handler.detach_media(&call_id);
+        if !we_ended_it {
+            st.handler.line_over(&call_id);
+        }
     }
     let _ = ws.close(None);
     let _ = ws.flush();

@@ -1961,29 +1961,38 @@ fn a_model_that_cannot_be_reached_ends_the_call_instead_of_leaving_dead_air() {
     sense.stop();
 }
 
+/// A sense that keeps its files in `folder`, for a test that starts it again, and what makes its
+/// host refuse connections.
+fn start_in(folder: &std::path::Path, cloud: SocketAddr) -> (VoiceSense, MockHost, MockConnector) {
+    let telemetry = Arc::new(MemorySink::default());
+    let bridge = TwilioRealtimeBridge::new(bridge_config(cloud), Arc::clone(&telemetry) as _);
+    let folder = folder.to_path_buf();
+    let cfg = VoiceConfig::new("assistant", "127.0.0.1:0", BASE_URL, TWILIO_TOKEN, folder);
+    let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
+    let doors = connector.share();
+    let connector = Arc::new(connector);
+    let sense =
+        VoiceSense::start(cfg, "tok-voice", connector, Arc::new(bridge), telemetry).unwrap();
+    assert!(sense.client().wait_connected(WAIT));
+    (sense, host, doors)
+}
+
+/// Twilio asks what to do now the stream has closed, and is told to say sorry and hang up.
+fn hears_sorry(listen: SocketAddr, call_id: &str) {
+    let ended = [("CallSid", call_id), ("CallStatus", "in-progress")];
+    let twiml = webhook(listen, "/stream-ended", &ended);
+    assert!(
+        twiml.contains("<Say>Sorry, I can&apos;t talk right now. Please call again later.</Say>")
+            && twiml.contains("<Hangup/>"),
+        "{twiml}"
+    );
+}
+
 #[test]
 fn a_caller_the_host_cannot_be_told_of_hears_so_and_the_agent_learns_they_rang() {
     let (_cloud, cloud_addr) = FakeCloud::start();
     let audio = tempfile::tempdir().unwrap();
-    let start = || {
-        let telemetry = Arc::new(MemorySink::default());
-        let bridge =
-            TwilioRealtimeBridge::new(bridge_config(cloud_addr), Arc::clone(&telemetry) as _);
-        let folder = audio.path().to_path_buf();
-        let cfg = VoiceConfig::new("assistant", "127.0.0.1:0", BASE_URL, TWILIO_TOKEN, folder);
-        let (host, connector) = MockHost::new("tok-voice", Limits::default(), true);
-        let doors = connector.share();
-        let sense = VoiceSense::start(
-            cfg,
-            "tok-voice",
-            Arc::new(connector),
-            Arc::new(bridge),
-            telemetry,
-        )
-        .unwrap();
-        assert!(sense.client().wait_connected(WAIT));
-        (sense, host, doors)
-    };
+    let start = || start_in(audio.path(), cloud_addr);
     let (sense, host, doors) = start();
     let listen = sense.local_addr().unwrap();
     let hang_up = |refusals| {
@@ -2006,13 +2015,7 @@ fn a_caller_the_host_cannot_be_told_of_hears_so_and_the_agent_learns_they_rang()
     hang_up(1000);
     let mut caller = dial_in(listen, "CA-DOWN");
     assert!(caller.closed_within(Duration::from_secs(10)));
-    let ended = [("CallSid", "CA-DOWN"), ("CallStatus", "in-progress")];
-    let twiml = webhook(listen, "/stream-ended", &ended);
-    assert!(
-        twiml.contains("<Say>Sorry, I can&apos;t talk right now. Please call again later.</Say>")
-            && twiml.contains("<Hangup/>"),
-        "{twiml}"
-    );
+    hears_sorry(listen, "CA-DOWN");
 
     // Somebody hangs up before that. Nobody is waiting then, so the host is left to its back-off.
     let unreached = audio.path().join("unreached");
@@ -2046,6 +2049,84 @@ fn a_caller_the_host_cannot_be_told_of_hears_so_and_the_agent_learns_they_rang()
     let again = host.recv_method(method::INBOUND, Duration::from_millis(500));
     assert!(again.is_none(), "{again:?}");
     sense.stop();
+}
+
+#[test]
+fn a_call_that_loses_the_host_ends_with_a_word_and_the_agent_has_what_was_said() {
+    let (cloud, cloud_addr) = FakeCloud::start();
+    let audio = tempfile::tempdir().unwrap();
+    let (sense, host, doors) = start_in(audio.path(), cloud_addr);
+    let listen = sense.local_addr().unwrap();
+    let host_goes = |refusals| {
+        MockHost::refuse_next(&doors, refusals);
+        host.drop_connection();
+        let gone = || !sense.client().wait_connected(Duration::ZERO);
+        assert!(wait_until(WAIT, gone));
+    };
+    let calls = |call_id, sessions| {
+        let caller = dial_in(listen, call_id);
+        assert_eq!(inbound_text(&host), "[call connected]");
+        let on = || cloud.sessions.load(Ordering::SeqCst) == sessions;
+        assert!(wait_until(WAIT, on));
+        caller
+    };
+
+    // They say nothing, waiting for a reply. A host that is soon back changes nothing.
+    let mut caller = calls("CA-QUIET", 1);
+    host_goes(3);
+    assert!(!caller.closed_within(Duration::from_secs(6)));
+    // One that stays away ends the line, once they have heard out what was being said.
+    let reply = outbound(&host, "CA-QUIET", "speak-1", "Let me look.");
+    assert!(host.push(method::OUTBOUND, &reply, Some(1)));
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:speak-1")));
+    host_goes(1000);
+    assert!(!caller.closed_within(Duration::from_secs(6)));
+    let heard = json!({"event": "mark", "streamSid": "MZ1", "mark": {"name": "resp:speak-1"}});
+    caller.send(&heard);
+    assert!(caller.closed());
+    hears_sorry(listen, "CA-QUIET");
+
+    // They go on talking: they are heard out too, and none of it is lost.
+    MockHost::refuse_next(&doors, 0);
+    sense.client().connect_now();
+    assert!(sense.client().wait_connected(WAIT));
+    let note = inbound_text(&host);
+    assert!(note.contains("This call broke off"), "{note}");
+    let mut caller = calls("CA-TALKS", 2);
+    host_goes(1000);
+    cloud.writes_down("i1", "Can you make it three?");
+    cloud.starts_talking("i2");
+    assert!(!caller.closed_within(Duration::from_secs(6)));
+    cloud.writes_down("i2", "Four would do too.");
+    assert!(caller.closed());
+
+    // An update starts the sense again before the host has heard any of it.
+    sense.stop();
+    let (sense, host, _doors) = start_in(audio.path(), cloud_addr);
+    assert_eq!(inbound_text(&host), "Can you make it three?");
+    assert_eq!(inbound_text(&host), "Four would do too.");
+    let note = inbound_text(&host);
+    assert!(note.contains("This call broke off"), "{note}");
+    sense.stop();
+}
+
+#[test]
+fn a_stopping_sense_tells_its_callers_so_before_it_goes() {
+    let (_cloud, cloud_addr) = FakeCloud::start();
+    let audio = tempfile::tempdir().unwrap();
+    let (sense, host, _doors) = start_in(audio.path(), cloud_addr);
+    let listen = sense.local_addr().unwrap();
+    let mut caller = dial_in(listen, "CA-OPEN");
+    assert_eq!(inbound_text(&host), "[call connected]");
+    let stopping = std::thread::spawn(move || sense.stop());
+    assert!(caller.closed());
+    let rings = [("CallSid", "CA-NEW"), ("From", "+15550101")];
+    let twiml = webhook(listen, "/incoming", &rings);
+    assert!(twiml.contains("I can&apos;t talk right now"), "{twiml}");
+    hears_sorry(listen, "CA-OPEN");
+    stopping.join().unwrap();
+    let note = inbound_text(&host);
+    assert!(note.contains("This call broke off"), "{note}");
 }
 
 /// An actuator whose `detach` says it was entered, then holds the stream's thread there until
