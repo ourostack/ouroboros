@@ -3136,29 +3136,34 @@ fn a_job_that_finishes_after_the_time_to_answer_is_told_of_as_finished() {
 /// A turn started in the job's own session answers what it was told, and its question stays open.
 #[test]
 fn a_turn_beside_an_open_question_does_not_end_the_job() {
-    let job = HandedOff::asked();
-    let words = "By the window, if there is one.";
-    job.tool("hand_off", &json!({"id": job.id, "say": words}));
-    let mut req = TurnRequest::new(&format!("scheduled:{}", job.id), "How far are you?");
-    req.inbound_key = Some("asked-beside".into());
-    req.trust = Trust::Family;
-    let ran = job
-        .world
-        .daemon
-        .run_turn_arc(&req, Arc::new(SyntheticModel));
-    assert_eq!(ran.unwrap().status, "completed");
-    job.look(4);
-    assert_eq!(job.world.waiting(), 1);
-    assert_eq!(job.told_of("is over"), 0);
-    job.world.ari_says("approve 101");
-    job.look(4);
-    // The call it asked about can't run any more. It hears that at once, not when the time is up.
-    let said = job.job_said();
-    assert!(said.contains("A person approved request 101"), "{said}");
-    assert!(said.contains("ask for it again"), "{said}");
-    assert_eq!(job.world.waiting(), 0);
-    assert_eq!(job.told_of("It finished"), 1, "{}", job.job_said());
-    assert_eq!(job.told_of("is over"), 1);
+    for (answer, hears) in [
+        ("approve 101", "A person approved request 101"),
+        ("deny 101", "A person denied request 101"),
+    ] {
+        let job = HandedOff::asked();
+        let words = "By the window, if there is one.";
+        job.tool("hand_off", &json!({"id": job.id, "say": words}));
+        let mut req = TurnRequest::new(&format!("scheduled:{}", job.id), "How far are you?");
+        req.inbound_key = Some("asked-beside".into());
+        req.trust = Trust::Family;
+        let ran = job
+            .world
+            .daemon
+            .run_turn_arc(&req, Arc::new(SyntheticModel));
+        assert_eq!(ran.unwrap().status, "completed");
+        job.look(4);
+        assert_eq!(job.world.waiting(), 1);
+        assert_eq!(job.told_of("is over"), 0);
+        job.world.ari_says(answer);
+        job.look(4);
+        // The call it asked about can't run any more. It hears that at once, not when the time is up.
+        let said = job.job_said();
+        assert!(said.contains(hears), "{said}");
+        assert!(!said.contains("too late"), "{said}");
+        assert_eq!(job.world.waiting(), 0);
+        assert_eq!(job.told_of("It finished"), 1, "{}", job.job_said());
+        assert_eq!(job.told_of("is over"), 1);
+    }
 }
 
 /// His chat gets the question itself, so it is woken only for how the job ends.
