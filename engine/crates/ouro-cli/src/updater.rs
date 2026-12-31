@@ -2207,6 +2207,23 @@ mod tests {
         format!("\x1eouro-v2-build:{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e").into_bytes()
     }
 
+    /// On Unix only a child opens the copy for writing. Otherwise a parallel test's fork can
+    /// inherit the writer until exec, and Linux refuses to run the copy (ETXTBSY).
+    fn copy_this_program(to: &Path) {
+        let this = std::env::current_exe().unwrap();
+        #[cfg(unix)]
+        {
+            let copied = Command::new("/bin/cp").arg(&this).arg(to).status().unwrap();
+            assert!(
+                copied.success(),
+                "copying to {} failed: {copied}",
+                to.display()
+            );
+        }
+        #[cfg(not(unix))]
+        std::fs::copy(&this, to).unwrap();
+    }
+
     #[test]
     fn either_native_update_name_replaces_and_rolls_back_only_itself() {
         const CHILD: &str = "OURO_EITHER_NAME_UPDATE_FIXTURE";
@@ -2417,7 +2434,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let filename = format!("{name}{}", std::env::consts::EXE_SUFFIX);
             let executable = dir.path().join(&filename);
-            std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+            copy_this_program(&executable);
             let mut child = Command::new(&executable);
             child
                 .args([
@@ -2445,7 +2462,7 @@ mod tests {
             std::fs::create_dir(&native).unwrap();
             std::fs::create_dir(&links).unwrap();
             let executable = native.join("ouro-v2");
-            std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+            copy_this_program(&executable);
             let link = links.join("ouro");
             std::os::unix::fs::symlink(&executable, &link).unwrap();
             let output = Command::new(&link)
