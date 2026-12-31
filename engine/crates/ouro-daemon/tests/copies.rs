@@ -7325,7 +7325,11 @@ fn a_copy_keeps_which_parts_the_others_have_and_when_it_last_heard_them() {
     work("handoff-tents", 1, json!({}));
     studio
         .store
-        .put_record("hand_offs", "handoff-tents", &json!({}))
+        .put_record(
+            "hand_offs",
+            "handoff-tents",
+            &json!({"began_ms":1, "question":"Which?"}),
+        )
         .unwrap();
     let later = w.clock.now_ms() + 60 * MINUTE;
     work(
