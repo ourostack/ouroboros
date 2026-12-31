@@ -967,6 +967,9 @@ fn all_builtin_tool_descriptions_follow_prompt_audit_group_3_contract() {
                 "thinking aloud is `talking`",
                 "Delivery closes only with no steps left",
                 "Tell the requester where they asked",
+                "`ask` checks past answers",
+                "`decide` updates the same ask",
+                "`list` shows every open one",
             ] {
                 assert!(
                     desc.description.contains(rule),

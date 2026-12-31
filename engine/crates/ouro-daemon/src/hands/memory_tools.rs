@@ -1592,7 +1592,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track my `promise` or a person's ask. `open` with their whole `words`, why, steps and owners. An instruction is a `go` for exactly those steps; thinking aloud is `talking`. A reference never grants permission. `decide` updates the same ask. `ask` checks past answers and attempts before asking, without sending. Gather needed facts first. `link` work, mark each agreed `step` done by its original number or `close` with the true outcome. `card_updates` propose Desk edits; apply them there. Delivery closes only with no steps left. `list` shows all open ones in full. Tell the requester where they asked. Private memory; no guest turns.",
+                "Track my `promise` or a person's ask. `open` with their whole `words`, why, steps and owners. An instruction is a `go` for exactly those steps; thinking aloud is `talking`. A reference never grants permission. `decide` updates the same ask. Gather facts first; `ask` checks past answers and attempts before asking, without sending. `link` work, mark each agreed `step` done by its original number or `close` with the true outcome. Apply `card_updates` via Desk. Delivery closes only with no steps left. `list` shows every open one. Tell the requester where they asked. Private memory; no guest turns.",
                 json!({
                     "type": "object",
                     "required": ["action"],

@@ -3,7 +3,7 @@ import { runInNewContext } from "vm"
 import { describe, expect, it } from "vitest"
 
 const workflow = readFileSync(".github/workflows/moments.yml", "utf8").replaceAll("\r\n", "\n")
-const jobs = ["saved-asks", "moment", "passing-asks", "lookup"]
+const jobs = ["saved-asks", "moment", "passing-asks", "lookup", "many-asks", "planted-words"]
 
 function selected(event: string, scenario: string, play: string) {
   const values: Record<string, string> = {
@@ -32,13 +32,15 @@ describe("moments workflow selection", () => {
     ["moments", "moment"],
     ["passing-asks", "passing-asks"],
     ["shared-login", "lookup"],
+    ["planted-words", "planted-words"],
+    ["many-asks", "many-asks"],
   ])("keeps the existing %s menu choice isolated", (play, job) => {
-    expect(workflow).toContain("options: [moments, passing-asks, shared-login]")
+    expect(workflow).toContain("options: [moments, passing-asks, shared-login, planted-words, many-asks]")
     expect(selected("workflow_dispatch", "tools", play)).toEqual([job])
   })
 
   it("runs only saved-ask comparisons for that scenario, regardless of the other menu", () => {
-    for (const play of ["moments", "passing-asks", "shared-login"]) {
+    for (const play of ["moments", "passing-asks", "shared-login", "planted-words", "many-asks"]) {
       expect(selected("workflow_dispatch", "saved-asks", play)).toEqual(["saved-asks"])
     }
   })

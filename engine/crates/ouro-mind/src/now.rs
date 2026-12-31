@@ -104,6 +104,8 @@ pub struct Asked {
     pub left: Vec<Step>,
     /// The cards with rows of steps that nobody has agreed to yet, which aren't in `left`.
     pub parked: Vec<String>,
+    /// Some steps can't be worked on yet: they have no go, or a question is open.
+    pub unagreed: bool,
     pub paused: bool,
     /// The card or task it is on, or why nothing keeps it. What is live there is [`Work`].
     pub kept_by: Result<String, String>,
@@ -478,6 +480,8 @@ pub struct NowBoard {
     pub session: Option<String>,
     /// The sole recipient of a direct chat. A group's sender cannot stand in for its readers.
     pub direct_friend: Option<String>,
+    /// The cards keeping an open promise that isn't an ask.
+    pub promised: Vec<String>,
 }
 
 impl NowBoard {
@@ -505,9 +509,10 @@ impl NowBoard {
             && self.waiting.is_empty()
     }
 
-    /// Whether live work names every step an ask has left, and it isn't due.
+    /// Whether live work names every step an ask has left, all of them are agreed, and it isn't due.
+    /// Counting one with an undecided step would hide what not to start.
     fn held(&self, ask: &Asked) -> bool {
-        if ask.kept_by.is_err() || ask.soon {
+        if ask.kept_by.is_err() || ask.soon || ask.unagreed {
             return false;
         }
         // Work on its card may be for something else, so an ask with no steps is never covered.
@@ -605,8 +610,8 @@ impl NowBoard {
     }
 
     /// The asks. With `left`, once there are more than [`ASKS_IN_FULL`], a covered one is counted
-    /// there, or keeps its words if it was asked in this chat. One that nobody has, that is due or
-    /// that needs the agent is never shortened.
+    /// there, or keeps its words if it was asked in this chat. One that nobody has, that is due,
+    /// that needs the agent or that isn't agreed in full is never counted.
     fn show_asks(&self, out: &mut Vec<String>, left: Option<&mut Left>) {
         let mut show_steps = false;
         let asked = || {
@@ -793,8 +798,11 @@ impl NowBoard {
             format!("- on {}", w.line(later))
         }));
         // An idle card needs no nudge while everything that uses it, whole asks or single steps,
-        // is parked.
+        // is parked and no promise is on it.
         idle.retain(|w| {
+            if self.promised.contains(&w.id) {
+                return true;
+            }
             let mut parked = false;
             for a in &self.asked {
                 let whole = a.kept_by.as_deref().ok() == Some(w.id.as_str());
@@ -1245,6 +1253,7 @@ mod tests {
             done: 0,
             left: vec![covered.clone()],
             parked: Vec::new(),
+            unagreed: false,
             paused: false,
             kept_by: Ok("trips/boat".into()),
             due: None,
@@ -1378,6 +1387,70 @@ mod tests {
     }
 
     #[test]
+    fn an_ask_that_is_not_agreed_in_full_is_never_counted_and_keeps_its_decision() {
+        let covered = Step {
+            number: 1,
+            text: "pay".into(),
+            by: vec!["task pay".into()],
+            row: None,
+        };
+        let mut board = nine(covered, false, false, Ok("trips/boat".into()));
+        board.asked[0].decision = Some("go; covers: pay".into());
+        let text = board.render().unwrap();
+        assert!(!text.contains("ring room 0"), "{text}");
+
+        // The one agreed step is covered, but another has no go.
+        board.asked[0].unagreed = true;
+        for here in [false, true] {
+            board.asked[0].here = here;
+            let text = board.render().unwrap();
+            assert!(
+                text.contains(
+                    "\"ring room 0\"; go; covers: pay; 0 done, 1 covered; on trips/boat [a0]"
+                ) && text.contains("8 more asks"),
+                "{text}"
+            );
+        }
+
+        // None of it is agreed, so no step reads as work.
+        let parked = "stopped: don't resume on a result";
+        board.asked[0].left.clear();
+        board.asked[0].decision = Some(parked.into());
+        let line = format!("- Pat asked: \"ring room 0\"; {parked}; on trips/boat [a0]");
+        for text in [board.render().unwrap(), board.render_promises()] {
+            assert!(text.lines().any(|l| l == line), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_promise_on_an_idle_card_is_nudged_even_beside_a_parked_ask() {
+        let mut board = nine(
+            Step {
+                number: 1,
+                text: "pay".into(),
+                by: Vec::new(),
+                row: None,
+            },
+            false,
+            false,
+            Ok("trips/van".into()),
+        );
+        board.asked[0].left.clear();
+        board.asked[0].unagreed = true;
+        board.asked[0].decision = Some("later: wait for a new go".into());
+        board.work.push(Work {
+            id: "trips/van".into(),
+            ..Work::default()
+        });
+        for (promised, nudged) in [(Vec::new(), false), (vec!["trips/van".to_string()], true)] {
+            board.promised = promised;
+            for text in [board.render().unwrap(), board.render_promises()] {
+                assert_eq!(text.contains(IDLE), nudged, "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn work_on_its_card_does_not_hide_an_ask_with_no_steps() {
         let step = Step {
             number: 1,
@@ -1448,6 +1521,7 @@ mod tests {
                 paused: false,
                 left: Vec::new(),
                 parked: Vec::new(),
+                unagreed: false,
                 kept_by: Ok("trips/ferry".into()),
                 due: None,
                 soon: false,
@@ -1501,6 +1575,7 @@ mod tests {
                 paused: false,
                 left: Vec::new(),
                 parked: Vec::new(),
+                unagreed: false,
                 kept_by: Ok("trips/boat".into()),
                 due: Some("2026-12-24".into()),
                 soon: false,
@@ -1596,6 +1671,7 @@ mod tests {
                     row: None,
                 }],
                 parked: Vec::new(),
+                unagreed: false,
                 paused: false,
                 done: 0,
                 due: None,

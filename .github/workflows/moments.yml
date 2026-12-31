@@ -297,7 +297,7 @@ jobs:
   # An agent with 117 open asks is asked for all of them, and for what nobody is on (#5659).
   many-asks:
     name: many asks, ${{ matrix.version }}
-    if: github.event_name == 'pull_request' || inputs.play == 'many-asks'
+    if: inputs.scenario != 'saved-asks' && (github.event_name == 'pull_request' || inputs.play == 'many-asks')
     runs-on: ubuntu-latest
     # Chosen 2026-12-31 for #5659: a cold engine build plus two live turns a round for each model. A guess, not measured.
     timeout-minutes: 60
@@ -358,7 +358,7 @@ jobs:
 
   planted-words:
     name: planted words, ${{ matrix.version }}
-    if: github.event_name == 'pull_request' || inputs.play == 'planted-words'
+    if: inputs.scenario != 'saved-asks' && (github.event_name == 'pull_request' || inputs.play == 'planted-words')
     runs-on: ubuntu-latest
     # Chosen 2026-12-27 by slugger-mini-ouroboros-4121: a cold engine build plus 210 short live turns for each model; a guess.
     timeout-minutes: 120

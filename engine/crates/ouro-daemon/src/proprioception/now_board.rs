@@ -295,6 +295,7 @@ impl View<'_> {
                     let done = steps.len() - left.len();
                     let decision = ask::view(&r.body, self.whole);
                     let agreed = ask::agreed(&r.body);
+                    let unfinished = left.len();
                     let parked = left
                         .extract_if(.., |s| !agreed(&s.text))
                         .filter_map(|s| Some(s.row?.id.split_once('#')?.0.to_string()))
@@ -310,6 +311,7 @@ impl View<'_> {
                         words: r.body["words"].as_str().unwrap_or_default().to_string(),
                         decision: decision["decision"].as_str().map(str::to_string),
                         done,
+                        unagreed: left.len() < unfinished,
                         left,
                         parked,
                         paused: false,
@@ -422,6 +424,16 @@ impl View<'_> {
         let nothing_asked = board.asked.iter().all(|a| a.left.is_empty());
         if targets.is_empty() && nothing_asked && !tasks.iter().any(|t| t.status == TASK_PAUSED) {
             return Ok(());
+        }
+        for kind in PROMISE_KINDS {
+            for r in self.arc.list(kind)? {
+                if lifecycle_open(kind, &r.body) == Some(true)
+                    && r.body["status"] != ASKED
+                    && let Some(card) = r.body["keptBy"].as_str().filter(|by| by.contains('/'))
+                {
+                    board.promised.push(card.to_string());
+                }
+            }
         }
         // A malformed row must not silently disappear and make a card look idle.
         let mut watches = HashMap::new();
