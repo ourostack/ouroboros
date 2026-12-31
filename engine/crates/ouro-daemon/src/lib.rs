@@ -3326,6 +3326,10 @@ impl Daemon {
         &self,
         call: &heart::copies::Call,
     ) -> std::result::Result<String, String> {
+        if call.tool == heart::copies::For::ContactCards {
+            let cards = self.contact_cards(&call.input);
+            return cards.unwrap_or_else(|| Err("no family member's contacts are here".into()));
+        }
         let ctx = ToolContext {
             bundle_id: self.bundle().agent.name.clone(),
             session_id: call.session.clone(),

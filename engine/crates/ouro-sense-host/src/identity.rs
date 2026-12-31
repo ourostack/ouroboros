@@ -47,7 +47,7 @@ pub fn bind_in_tenant(
             transport: transport.into(),
         })?;
     let friend = directory.lookup_in_tenant(transport, external_id, tenant);
-    let friend_trust = friend.as_ref().map_or(Trust::Stranger, |f| f.trust_level);
+    let friend_trust = friend.as_ref().map_or(Trust::Stranger, |f| f.standing());
     Ok(BoundSender {
         transport: transport.into(),
         external_id: external_id.into(),
@@ -69,7 +69,10 @@ pub fn bind_in_tenant(
 ///   but not bound to that friend;
 /// - `vouched`, asked only of someone who would otherwise stay a stranger, says so.
 ///
-/// A friend record that was revoked is never raised.
+/// Someone known only from a group ([`FriendRecord::only_from_a_group`]) is a stranger too, except
+/// in a group with a family member in it. A friend record that was revoked is never raised.
+///
+/// [`FriendRecord::only_from_a_group`]: crate::friends::FriendRecord::only_from_a_group
 pub fn bind_inbound(
     binding: &SenseBinding,
     directory: &dyn FriendDirectory,
@@ -78,7 +81,20 @@ pub fn bind_inbound(
 ) -> Result<BoundSender, BindError> {
     let (from, tenant) = (p.sender_external_id.as_str(), crate::host::tenant_of(p));
     let mut sender = bind_in_tenant(binding, directory, &p.transport, from, tenant)?;
-    let known = |f: crate::friends::FriendRecord| f.trust_level > Trust::Stranger && !f.revoked();
+    // A family member in the group vouches for whoever else they are in it with, there only.
+    if sender.friend_trust == Trust::Stranger
+        && is_group(&p.transport, &p.transport_meta)
+        && directory
+            .lookup_in_tenant(&p.transport, from, tenant)
+            .is_some_and(|f| f.only_from_a_group())
+        && handles(&p.transport_meta).iter().any(|handle| {
+            let member = directory.lookup_in_tenant(&p.transport, handle, tenant);
+            member.is_some_and(|f| f.trust_level == Trust::Family && !f.revoked())
+        })
+    {
+        sender.friend_trust = Trust::Acquaintance;
+        sender.effective = effective_trust(sender.friend_trust, sender.ceiling);
+    }
     let says = |key: &str| p.transport_meta.get(key) == Some(&true.into());
     // Several files can have a caller's number, for calls or for texts: the lowest access counts.
     let numbers: Vec<_> = (["voice", "imessage"].iter())
@@ -97,7 +113,9 @@ pub fn bind_inbound(
         sender.friend_trust = Trust::Stranger;
     }
     sender.effective = effective_trust(sender.friend_trust, sender.ceiling);
-    let caller_known = !numbers.is_empty() && numbers.into_iter().all(known);
+    // One file must vouch for them, and none may say they are a stranger.
+    let caller_known = numbers.iter().any(|f| f.standing() > Trust::Stranger)
+        && numbers.iter().all(|f| f.trust_level > Trust::Stranger);
     if sender.friend_trust == Trust::Stranger
         && !shut_out
         && (says("admitted") || says("peer") || caller_known || vouched())
@@ -118,7 +136,7 @@ pub fn let_in(sense_id: &str, vouches: bool) -> String {
     if sense_id == "mail" {
         return "only addresses that were let in (`mail_sender` does that), as an acquaintance at most when the agent has no friend record for them. Mail from any other address waits, a friend's included. A sender's address can be faked".into();
     }
-    let known = "people the agent has a friend record for, at acquaintance or above";
+    let known = "people the agent has a friend record for, at acquaintance or above; someone it knows only from a group, just in a group with a family member";
     let also = match sense_id {
         "voice" => {
             "and, as an acquaintance at most, whoever answers a call the agent placed or calls from a known friend's number. Caller ID can be faked"
@@ -165,14 +183,21 @@ pub struct Participant {
     pub handle: String,
     /// `(name, friend_id)` when a friend record claims the handle.
     pub friend: Option<(String, String)>,
+    /// What the family member's contacts say of the handle ([`FriendDirectory::saved_as`]), when no
+    /// record claims it or more than one might.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<String>,
 }
 
 impl Participant {
-    /// `Ari (friend_id: ari)` for a known friend, else the raw handle.
+    /// `Ari (friend_id: ari)` for a known friend, else the raw handle, with the name a family
+    /// member saved for it.
     pub fn label(&self) -> String {
-        match &self.friend {
-            Some((name, id)) => format!("{name} (friend_id: {id})"),
-            None => self.handle.clone(),
+        match (&self.friend, &self.saved) {
+            (Some((name, id)), None) => format!("{name} (friend_id: {id})"),
+            (Some((name, id)), Some(saved)) => format!("{name} (friend_id: {id}; {saved})"),
+            (None, Some(saved)) => format!("{} ({saved})", self.handle),
+            (None, None) => self.handle.clone(),
         }
     }
 }
@@ -195,6 +220,12 @@ pub(crate) fn is_group(transport: &str, meta: &serde_json::Value) -> bool {
     })
 }
 
+/// The handles of the people `transport_meta` says are in the chat.
+pub(crate) fn handles(meta: &serde_json::Value) -> Vec<String> {
+    let handles = meta["participants"].as_array().into_iter().flatten();
+    handles.filter_map(text).map(str::to_string).collect()
+}
+
 /// The group an inbound came from, including the native group kinds on Telegram and Teams.
 pub fn group_chat(
     directory: &dyn FriendDirectory,
@@ -206,14 +237,18 @@ pub fn group_chat(
         return None;
     }
     let mut participants: Vec<Participant> = Vec::new();
-    let handles = meta
-        .get("participants")
-        .and_then(serde_json::Value::as_array);
-    for handle in handles.into_iter().flatten().filter_map(text) {
+    for handle in handles(meta) {
         if participants.iter().all(|p| p.handle != handle) {
-            let friend = directory.lookup_in_tenant(transport, handle, tenant);
+            let friend = directory.lookup_in_tenant(transport, &handle, tenant);
+            let saved = directory.saved_as(transport, &handle);
             participants.push(Participant {
-                handle: handle.into(),
+                handle,
+                // A friend's record already names them, unless it was made from this list.
+                saved: saved
+                    .filter(|s| {
+                        friend.as_ref().is_none_or(|f| f.only_from_a_group()) || s.unsure.is_some()
+                    })
+                    .map(|s| s.to_string()),
                 friend: friend.map(|f| (f.name, f.id)),
             });
         }
