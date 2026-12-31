@@ -853,6 +853,7 @@ fn barge_in_cancels_the_turn_and_its_mailbox_and_the_next_message_starts_fresh()
     let talk_over = || BargeIn {
         transport: "phone".into(),
         call_id: "call-1".into(),
+        message: None,
     };
 
     client.send_inbound(&said("v1", "book a table")).unwrap();
@@ -938,21 +939,22 @@ fn barge_in_cancels_the_turn_and_its_mailbox_and_the_next_message_starts_fresh()
     client.shutdown();
 }
 
-/// Its first turn dies. The host waits at the gate between that attempt and the next.
-struct DiesOnce {
+/// Its first `deaths` attempts die. The host waits at the gate between each and the next.
+struct Dies {
+    deaths: usize,
     between: Arc<Gate>,
     /// What each turn was told, and whether it was cancelled from the start.
     ran: Mutex<Vec<(String, bool)>>,
 }
 
-impl TurnRunner for DiesOnce {
+impl TurnRunner for Dies {
     fn run(&self, req: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
-        let first = {
+        let dies = {
             let mut ran = self.ran.lock().unwrap();
             ran.push((req.text.clone(), req.cancel.is_cancelled()));
-            ran.len() == 1
+            ran.len() <= self.deaths
         };
-        if first {
+        if dies {
             std::thread::sleep(T);
         }
         TurnReply::Text(format!("fresh: {}", req.text))
@@ -973,7 +975,8 @@ impl TurnRunner for DiesOnce {
 fn a_dead_turn_goes_on_before_the_chats_that_wait() {
     for talked_over in [false, true] {
         let gate = Arc::new(Gate::default());
-        let runner = Arc::new(DiesOnce {
+        let runner = Arc::new(Dies {
+            deaths: 1,
             between: gate.clone(),
             ran: Mutex::default(),
         });
@@ -997,6 +1000,7 @@ fn a_dead_turn_goes_on_before_the_chats_that_wait() {
                 .send_barge_in(&BargeIn {
                     transport: "chat-dm".into(),
                     call_id: "c1".into(),
+                    message: None,
                 })
                 .unwrap();
             wait_for("barge-in handled", || {
@@ -1023,8 +1027,19 @@ fn a_dead_turn_goes_on_before_the_chats_that_wait() {
 
 #[test]
 fn a_turn_talked_over_between_dying_and_going_on_says_nothing() {
+    talked_over_after(1);
+}
+
+#[test]
+fn a_turn_talked_over_as_it_dies_again_says_nothing_later() {
+    talked_over_after(2);
+}
+
+/// Talks over a turn between its last of `deaths` and what comes next.
+fn talked_over_after(deaths: usize) {
     let gate = Arc::new(Gate::default());
-    let runner = Arc::new(DiesOnce {
+    let runner = Arc::new(Dies {
+        deaths,
         between: gate.clone(),
         ran: Mutex::default(),
     });
@@ -1038,12 +1053,16 @@ fn a_turn_talked_over_between_dying_and_going_on_says_nothing() {
     assert!(client.wait_connected(T));
     let said = |key: &str, text: &str| inbound("phone", "call-1", "+15550100", key, text);
     client.send_inbound(&said("v1", "book a table")).unwrap();
-    gate.wait_reached(1);
+    for _ in 1..deaths {
+        gate.release();
+    }
+    gate.wait_reached(deaths);
     client.send_inbound(&said("v2", "actually, sushi")).unwrap();
     client
         .send_barge_in(&BargeIn {
             transport: "phone".into(),
             call_id: "call-1".into(),
+            message: None,
         })
         .unwrap();
     wait_for("barge-in handled", || {
@@ -1051,14 +1070,10 @@ fn a_turn_talked_over_between_dying_and_going_on_says_nothing() {
     });
     gate.release();
     assert!(rig.host.wait_idle(T));
-    assert_eq!(
-        *runner.ran.lock().unwrap(),
-        [
-            ("book a table".to_string(), false),
-            ("book a table".to_string(), true),
-            ("actually, sushi".to_string(), false),
-        ]
-    );
+    let mut ran = vec![("book a table".to_string(), false); deaths];
+    ran.push(("book a table".to_string(), true));
+    ran.push(("actually, sushi".to_string(), false));
+    assert_eq!(*runner.ran.lock().unwrap(), ran);
     assert_eq!(rec.texts(), ["fresh: actually, sushi"]);
     client.shutdown();
 }
@@ -1325,6 +1340,7 @@ fn an_approval_answer_never_steers_and_a_resumed_turn_can_be_steered_and_talked_
         .send_barge_in(&BargeIn {
             transport: "chat-dm".into(),
             call_id: "c1".into(),
+            message: None,
         })
         .unwrap();
     wait_for("barge-in handled", || {
@@ -1444,6 +1460,7 @@ fn an_unconfirmed_approval_refusal_returns_only_unanswered_follow_ups() {
                 .send_barge_in(&BargeIn {
                     transport: "chat-dm".into(),
                     call_id: "c1".into(),
+                    message: None,
                 })
                 .unwrap();
             wait_for("mailbox closed", || {
@@ -2331,6 +2348,7 @@ fn an_owed_message_is_tried_again_after_somebody_talks_over_its_answer() {
             .send_barge_in(&BargeIn {
                 transport: "phone".into(),
                 call_id: "call-1".into(),
+                message: None,
             })
             .unwrap();
         wait_for("barge-in handled", || {

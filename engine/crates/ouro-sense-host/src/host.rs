@@ -479,6 +479,34 @@ impl Conversations {
         Some((ck, first))
     }
 
+    /// [`Conv::stop`] in the chat `ck`. A turn that still waits for its first start never runs, and
+    /// the message behind it takes its place.
+    fn stop(&mut self, ck: &str, key: &str) -> Option<Stopped> {
+        if let Some(conv) = self.running.get_mut(ck) {
+            return Some(conv.stop(key));
+        }
+        let conv = self.waiting.get_mut(ck)?;
+        if conv.turn.key != key || conv.turn.carries_on || !conv.left_out.is_empty() {
+            return Some(conv.stop(key));
+        }
+        let mut queued = vec![conv.turn.opening.clone()];
+        let (burst, rest) = std::mem::take(&mut conv.queue)
+            .into_iter()
+            .partition::<VecDeque<_>, _>(|job| job.burst.as_deref() == Some(key));
+        queued.extend(burst);
+        conv.queue = rest;
+        if let Some(next) = conv.queue.pop_front() {
+            conv.turn = Turn::new(&next, ck, conv.turn.started_ms);
+        } else {
+            self.waiting.remove(ck);
+            self.order.retain(|waiting| waiting != ck);
+        }
+        Some(Stopped {
+            queued,
+            ..Stopped::default()
+        })
+    }
+
     /// How many messages from people the agent doesn't know no turn has read in this chat.
     fn strangers_waiting(&self, ck: &str, outside: &HashMap<String, Outside>) -> usize {
         let next = self.waiting.get(ck);
@@ -547,8 +575,13 @@ struct Turn {
     goes_on: bool,
     /// It carries on one that died, and its model loop hasn't started yet.
     carries_on: bool,
-    /// Someone talked over it while no model loop ran. Only a turn that carries on heeds it.
+    /// Someone talked over it while no model loop ran. Only a turn that carries on, or waits
+    /// after dying, heeds it.
     talked_over: bool,
+    /// It died and is about to wait before its next attempt (see [`Host::waits_after`]).
+    waits: bool,
+    /// The person stopped it by its message (see [`Conv::stop`]).
+    stopped: bool,
 }
 
 /// One message a turn was given or wrote, in its sender's own words.
@@ -583,6 +616,16 @@ struct Mailbox {
     steers: Vec<Option<Job>>,
 }
 
+/// What [`Conv::stop`] stopped.
+#[derive(Default)]
+struct Stopped {
+    /// The running turn answered the message.
+    running: bool,
+    unseen: Option<Unseen>,
+    /// Turns that hadn't started, which the caller ends and releases.
+    queued: Vec<Job>,
+}
+
 /// Guidance a turn never saw when its mailbox closed.
 #[derive(Default)]
 struct Unseen {
@@ -615,12 +658,26 @@ impl Turn {
             goes_on: false,
             carries_on: false,
             talked_over: false,
+            waits: false,
+            stopped: false,
             notes: Default::default(),
             opening: job.clone(),
             asked_in: None,
             tell: None,
             left_out: None,
         }
+    }
+
+    /// Whether the turn answers the message `key`: its own, or one that joined it.
+    fn holds(&self, key: &str) -> bool {
+        let given = self.mailbox.iter().flat_map(|mailbox| &mailbox.steers);
+        self.key == key || (self.absorbed.iter().chain(given.flatten())).any(|job| job.key == key)
+    }
+
+    /// Whether it was stopped too late to be cancelled, so that it must not run again if it waits
+    /// to.
+    fn stopped_late(&self) -> bool {
+        !self.goes_on && (self.stopped || (self.waits && self.talked_over))
     }
 
     /// Every steering message the turn has read by now, oldest first.
@@ -820,7 +877,8 @@ impl Conv {
     fn open(&mut self, ck: &str, session_id: &str, token: CancelToken) -> usize {
         self.turn.session_id = session_id.to_string();
         let talked_over = std::mem::take(&mut self.turn.talked_over);
-        if std::mem::take(&mut self.turn.carries_on) && talked_over {
+        let carries_on = std::mem::take(&mut self.turn.carries_on);
+        if (carries_on && talked_over) || self.turn.stopped {
             // With no mailbox, what waits runs next as its own turns.
             token.cancel();
             return 0;
@@ -904,6 +962,24 @@ impl Conv {
         };
         mailbox.token.cancel();
         Some(self.close())
+    }
+
+    /// Stops the turn that answers the message `key`, and no other: the running one is cancelled
+    /// as in [`Self::barge`], and a waiting one is taken out of the queue with its burst.
+    fn stop(&mut self, key: &str) -> Stopped {
+        let running = self.turn.holds(key);
+        let unseen = running.then(|| self.barge()).flatten();
+        self.turn.stopped |= running;
+        let (queued, rest) = std::mem::take(&mut self.queue)
+            .into_iter()
+            // One that is about to go on is already back in the queue, and ends as it does.
+            .partition(|job| !running && (job.key == key || job.burst.as_deref() == Some(key)));
+        self.queue = rest;
+        Stopped {
+            running,
+            unseen,
+            queued: queued.into(),
+        }
     }
 
     fn snapshot(&self, now_ms: u64) -> ActiveTurn {
@@ -3235,11 +3311,17 @@ impl Host {
             });
             // Settled while the chat still holds its place, so its next turn, whoever runs it,
             // sees what became of them.
-            let (absorbed, unseen) = self.close_turn(&ck);
+            let (absorbed, unseen, stopped) = self.close_turn(&ck);
+            if stopped {
+                self.stop_waiting(&key);
+            }
             if !absorbed.is_empty() {
                 self.settle_absorbed(&key, settled, &absorbed);
             }
-            let (goes_on, following) = self.finish_turn(&ck, &unseen);
+            let (goes_on, stopped, following) = self.finish_turn(&ck, &unseen);
+            if stopped && self.stop_waiting(&key) {
+                self.settle_absorbed(&key, false, &absorbed);
+            }
             for steer in absorbed {
                 self.release(&steer.key);
             }
@@ -3366,43 +3448,56 @@ impl Host {
                     .replays
                     .book(&steer.key, &booking.sense_id, booking.due_ms);
             }
-        } else if store
-            .turn_attempt(turn_key)
-            .is_ok_and(|t| t.is_some_and(|t| t.status == TurnStatus::Abandoned))
-        {
+        } else {
+            let status = store.turn_attempt(turn_key).ok().flatten();
+            let unanswered = store.flag(&format!("unanswered:{turn_key}"));
+            let stopped = unanswered.unwrap_or(false);
             for steer in absorbed {
-                // A bound of no attempts abandons it now.
-                let _ = store.fail_turn(&steer.key, "abandoned with the turn it steered", 0);
+                match status.as_ref().map(|turn| turn.status) {
+                    // A bound of no attempts abandons it now.
+                    Some(TurnStatus::Abandoned) => {
+                        let why = "abandoned with the turn it steered";
+                        let _ = store.fail_turn(&steer.key, why, 0);
+                    }
+                    // The person stopped it as it came to wait ([`Self::stop_waiting`]).
+                    Some(TurnStatus::Completed) if stopped => {
+                        self.end_stopped(&steer.key);
+                    }
+                    _ => {}
+                }
             }
         }
     }
 
     /// Closes the turn, unless it was already, and returns what it took in. One that died gives
-    /// that back instead, to read again as it goes on.
-    fn close_turn(&self, ck: &str) -> (Vec<Job>, Unseen) {
+    /// that back instead, to read again as it goes on. The `bool` is [`Turn::stopped_late`].
+    fn close_turn(&self, ck: &str) -> (Vec<Job>, Unseen, bool) {
         (lock(&self.inner.convs).running.get_mut(ck)).map_or_else(Default::default, |conv| {
             // Closed already unless the turn's runner panicked.
             let unseen = conv.close();
             if conv.turn.goes_on {
                 conv.go_on();
             }
-            (conv.turn.absorbed.clone(), unseen)
+            (conv.turn.absorbed.clone(), unseen, conv.turn.stopped_late())
         })
     }
 
     /// Rotate this conversation behind the others and hand off the slot under the same lock. A
-    /// turn that died goes on before the others, and the `bool` says it does.
-    fn finish_turn(&self, ck: &str, unseen: &Unseen) -> (bool, Option<(String, Job)>) {
+    /// turn that died goes on before the others, and the first `bool` says it does. The second is
+    /// [`Turn::stopped_late`], for a stop that came since the turn was closed.
+    fn finish_turn(&self, ck: &str, unseen: &Unseen) -> (bool, bool, Option<(String, Job)>) {
         let now = self.now();
         let mut release = None;
         let mut wakes = Vec::new();
-        let (goes_on, following) = {
+        let (goes_on, stopped_late, following) = {
             let mut convs = lock(&self.inner.convs);
             let Some(mut conv) = convs.running.remove(ck) else {
-                return (false, None);
+                return (false, false, None);
             };
             let goes_on = conv.turn.goes_on;
             let talked_over = conv.turn.talked_over;
+            let stopped = conv.turn.stopped;
+            let stopped_late = conv.turn.stopped_late();
             // Keep omitted hand-offs active until the wake is durable, so reconnect can't
             // reclaim them. Even a final hand-off that was said or deferred ends the batch.
             if let Some(line) = conv.turn.left_out.take() {
@@ -3427,6 +3522,7 @@ impl Host {
                 conv.turn = Turn::new(&first, ck, now);
                 conv.turn.carries_on = goes_on;
                 conv.turn.talked_over = goes_on && talked_over;
+                conv.turn.stopped = goes_on && stopped;
                 if goes_on {
                     convs.wait_first(ck.to_string(), conv);
                 } else {
@@ -3437,7 +3533,7 @@ impl Host {
             if let Some(conv) = convs.waiting.get_mut(ck) {
                 self.let_go(conv.jobs());
             }
-            (goes_on, following)
+            (goes_on, stopped_late, following)
         };
         self.report_unseen(unseen);
         for wake in wakes {
@@ -3446,7 +3542,7 @@ impl Host {
         if let Some(key) = release {
             self.release(&key);
         }
-        (goes_on, following)
+        (goes_on, stopped_late, following)
     }
 
     /// Lets go of a job the worker held: it no longer counts as queued or running.
@@ -4611,7 +4707,9 @@ impl Host {
             self.book_replay(ctx.job, ctx.attempt);
         }
         if matches!(status, Some(Ok(TurnStatus::Pending))) {
-            if !(ctx.stalled && self.goes_on_at_once(ctx.job)) {
+            if ctx.stalled {
+                self.go_on_after_stall(ctx, &detail);
+            } else {
                 self.book_replay(ctx.job, ctx.attempt);
             }
             // A turn says it failed once: a replay that fails again stays quiet.
@@ -4993,6 +5091,31 @@ impl Host {
         });
     }
 
+    /// Tells the owner, in their own 1:1 on the same sense, that a turn has died `stalls` times and
+    /// goes on after a wait. Repeats for the same turn widen on the notice ladder. It is told even
+    /// when the turn had written to its chat: the work isn't finished.
+    fn tell_owner_of_stalls(
+        &self,
+        ctx: &mut Ctx<'_>,
+        owner: Option<&FriendRecord>,
+        stalls: u32,
+        detail: &str,
+    ) {
+        let key = format!("turn-stalled:{}", ctx.job.key);
+        self.tell_owner(ctx, owner, detail, |own_chat, label| {
+            let (what, it) = if own_chat {
+                ("My answer".to_string(), "it")
+            } else {
+                (format!("A turn in {label}"), "there")
+            };
+            let text = format!(
+                "{what} has got stuck {stalls} times, so I haven't finished {it} yet. I'm still \
+                 trying, with a wait between tries."
+            );
+            (key, text)
+        });
+    }
+
     /// Sends the owner one notice about the chat `ctx` is in, in their own 1:1 on the same
     /// sense: `notice` gets whether that is the owner's own chat and the chat's name, and
     /// returns the notice's dedupe key and text. With no owner chat known an alert carrying
@@ -5166,6 +5289,42 @@ impl Host {
         })
     }
 
+    /// Runs the turn again after its attempt died: at once the first time, then after a widening
+    /// wait, which lets the chat's newer messages go first, and the owner hears of it. Only starts
+    /// that finish no step are bounded, so one that dies a step further on each time never ends.
+    /// One the caller talked over as it died goes on at once, cancelled, whichever time it is.
+    fn go_on_after_stall(&self, ctx: &mut Ctx<'_>, detail: &str) {
+        let stalls = match self.inner.store.note_turn_stall(&ctx.job.key) {
+            Ok(stalls) => stalls,
+            Err(e) => {
+                self.alert("turn_stall_unrecorded", &ctx.job.key, &e.to_string());
+                ctx.attempt
+            }
+        };
+        let waits = self.waits_after(ctx.job, stalls);
+        if waits || !self.goes_on_at_once(ctx.job) {
+            self.book_nth_wait(ctx.job, ctx.attempt, stalls.saturating_sub(1));
+        }
+        if waits {
+            let owner = self.inner.friends.owner();
+            self.tell_owner_of_stalls(ctx, owner.as_ref(), stalls, detail);
+        }
+    }
+
+    /// Whether the turn `job`, which has died `stalls` times, waits before it goes on.
+    fn waits_after(&self, job: &Job, stalls: u32) -> bool {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let mut convs = lock(&self.inner.convs);
+        let turn =
+            (convs.running.get_mut(&ck).map(|conv| &mut conv.turn)).filter(|t| t.key == job.key);
+        let waits = stalls > 1 && !turn.as_ref().is_some_and(|turn| turn.talked_over);
+        if let Some(turn) = turn {
+            // Someone who talks over it from here on is heeded as it finishes.
+            turn.waits = waits;
+        }
+        waits
+    }
+
     /// Has the chat run the turn `job` again next, as its attempt died: nothing outside it has to
     /// recover first. Says whether it does, which it can't while an answer it sent is in doubt.
     fn goes_on_at_once(&self, job: &Job) -> bool {
@@ -5180,7 +5339,13 @@ impl Host {
 
     /// Books the turn to be replayed once the wait after this attempt is over.
     fn book_replay(&self, job: &Job, attempt: u32) {
-        let Some(wait_ms) = self.inner.config.outage_replay.wait_after(attempt) else {
+        self.book_nth_wait(job, attempt, attempt);
+    }
+
+    /// Books the turn to be replayed after this attempt, once the policy's `nth` wait is over.
+    fn book_nth_wait(&self, job: &Job, attempt: u32, nth: u32) {
+        self.keep_read(job);
+        let Some(wait_ms) = self.inner.config.outage_replay.wait_after(nth) else {
             return;
         };
         let due_ms = self.now().saturating_add(wait_ms);
@@ -5191,6 +5356,58 @@ impl Host {
             &[("attempt", json!(attempt)), ("wait_ms", json!(wait_ms))],
         );
         self.start_replay_thread();
+    }
+
+    /// Joins to the turn `job`, which failed and will run again, the messages its saved steps hold:
+    /// it gathers them again, so as not to read them twice.
+    fn keep_read(&self, job: &Job) {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let read: Vec<String> = match lock(&self.inner.convs).running.get_mut(&ck) {
+            Some(conv) if conv.turn.key == job.key => (conv.turn.read())
+                .filter(|job| job.saved && !job.is_handed())
+                .map(|job| job.key.clone())
+                .collect(),
+            _ => return,
+        };
+        for key in read {
+            let _ = self.inner.store.join_turn(&job.key, &key, self.now());
+        }
+    }
+
+    /// Ends the turn `key`, if it is still to run, with the messages it had read: the person stopped
+    /// it. As with a turn cancelled while it ran, nobody is owed an answer. Says whether it was.
+    /// The store decides: a replay taken up but not yet started finds it ended and never runs.
+    fn stop_waiting(&self, key: &str) -> bool {
+        // Held throughout, so that no poll takes the turn for a replay while it is being ended.
+        let _active = lock(&self.inner.active_keys);
+        let waits = (self.inner.store.turn_attempt(key))
+            .is_ok_and(|turn| turn.is_some_and(|turn| turn.status == TurnStatus::Pending));
+        waits && self.end_stopped(key)
+    }
+
+    /// Ends the turn `key`, which isn't running, and the messages it had read, owing nobody an
+    /// answer. Says whether `key` is ended: a replay may have started it first.
+    fn end_stopped(&self, key: &str) -> bool {
+        let store = &self.inner.store;
+        let read = store.joined_to(key).unwrap_or_default();
+        let mut started = false;
+        for key in read.iter().map(String::as_str).chain([key]) {
+            // Starting it clears why it failed, which would leave it owed.
+            let begun = store.begin_turn(key, u32::MAX, self.now());
+            started = matches!(begun, Ok(TurnStart::AlreadyRunning));
+            let ended = match begun {
+                Ok(TurnStart::Started { .. }) => store
+                    .mark_unanswered(key, self.now())
+                    .and_then(|()| store.complete_turn(key)),
+                already => already.map(drop),
+            };
+            if let Err(e) = ended {
+                self.alert("turn_stop_unrecorded", key, &e.to_string());
+            }
+            // Only now, so that a turn settling meanwhile sees that it waits or that it ended.
+            self.inner.replays.remove(key);
+        }
+        !started
     }
 
     /// Starts the host's own replay thread the first time a turn waits, when the policy asks
@@ -8687,28 +8904,62 @@ impl Host {
     /// The caller talked over the agent: cancel the running turn, close its mailbox so queued
     /// guidance is not delivered to it, and stop the in-flight speech. The turn's reply is never
     /// delivered; a message that was steering it runs next as its own turn, and the next
-    /// message starts fresh.
+    /// message starts fresh. When they stopped a turn by its message, that turn ends, whether it
+    /// runs, is queued or waits to be tried again, and any other goes on. Talking over the agent
+    /// leaves a waiting turn alone, as it isn't what they heard.
     fn on_barge_in(&self, link: &Arc<SenseLink>, b: &BargeIn) {
         if !self.owns_transport(&link.sense_id, &b.transport) {
             return;
         }
         let ck = conv_key(&b.transport, &b.call_id);
-        // One that died may be waiting to go on.
-        let barged = self.on_conv(&ck, Conv::barge).flatten();
-        let _ = self.request_action(
-            &link.sense_id,
-            ActionName::ResponseCancel,
-            json!({"call_id": b.call_id}),
-        );
+        let named = (b.message.as_ref())
+            .map(|message| format!("{}:{}:{message}", link.sense_id, b.transport));
+        let stop_in_chat = || {
+            // One that died may be waiting to go on.
+            let stopped = match &named {
+                Some(key) => lock(&self.inner.convs).stop(&ck, key),
+                None => self.on_conv(&ck, |conv| Stopped {
+                    unseen: conv.barge(),
+                    ..Stopped::default()
+                }),
+            };
+            stopped.unwrap_or_default()
+        };
+        let mut stop = stop_in_chat();
+        let mut waited = false;
+        // One that is only now coming to wait ends as it finishes.
+        if let Some(key) = named
+            .as_ref()
+            .filter(|key| !stop.running && stop.queued.iter().all(|job| job.key != **key))
+        {
+            waited = self.stop_waiting(key);
+            if !waited {
+                // Its replay may have started since the first look.
+                let first = std::mem::replace(&mut stop, stop_in_chat());
+                stop.queued.extend(first.queued);
+            }
+        }
+        for job in &stop.queued {
+            self.end_stopped(&job.key);
+            self.release(&job.key);
+        }
+        let cancelled = stop.unseen.is_some() || !stop.queued.is_empty() || waited;
+        if named.is_none() || stop.running {
+            let _ = self.request_action(
+                &link.sense_id,
+                ActionName::ResponseCancel,
+                json!({"call_id": b.call_id}),
+            );
+        }
         self.emit(
             "turn_barged_in",
             Level::Info,
             &[
                 ("transport", json!(b.transport)),
-                ("cancelled", json!(barged.is_some())),
+                ("cancelled", json!(cancelled)),
             ],
         );
-        if let Some(unseen) = barged {
+        if let Some(unseen) = stop.unseen {
             self.report_unseen(&unseen);
         }
     }
@@ -9149,6 +9400,49 @@ pub(crate) fn tenant_of(p: &InboundParams) -> Option<&str> {
 #[cfg(test)]
 mod card_tests {
     use super::*;
+
+    /// Between a dead turn's close and its next start, it is both the turn and first in the queue.
+    #[test]
+    fn a_stop_as_a_dead_turn_is_put_back_ends_it_and_leaves_the_next_message() {
+        let job = |key: &str| Job {
+            sense_id: "chat".into(),
+            key: key.into(),
+            params: InboundParams {
+                idempotency_key: key.into(),
+                transport: "chat-dm".into(),
+                conversation_id: "c1".into(),
+                thread_id: None,
+                sender_external_id: "sam".into(),
+                sent_at: 0,
+                content_blocks: Vec::new(),
+                attachments: Vec::new(),
+                transport_meta: Value::Null,
+            },
+            steer: None,
+            waited: None,
+            saved: false,
+            told: false,
+            files: Vec::new(),
+            burst: None,
+            at: Instant::now(),
+            bound_approval: IngressApprovalContext::NoneOpen,
+            ask: None,
+            came_from: None,
+            ask_again: false,
+            unknown: false,
+        };
+        let mut conv = Conv::new(&job("m1"), "chat-dm:c1", 0);
+        conv.queue.push_back(job("m2"));
+        conv.turn.goes_on = true;
+        conv.close();
+        conv.go_on();
+
+        let stopped = conv.stop("m1");
+        assert!(stopped.running && stopped.queued.is_empty());
+        assert!(conv.turn.stopped && !conv.turn.stopped_late());
+        let waiting: Vec<_> = conv.queue.iter().map(|job| job.key.as_str()).collect();
+        assert_eq!(waiting, ["m1", "m2"], "it goes on, cancelled, and then m2");
+    }
 
     #[test]
     fn a_message_two_recoveries_plan_waits_once_until_it_is_back_whichever_ends_first() {

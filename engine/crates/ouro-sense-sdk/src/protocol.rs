@@ -730,6 +730,10 @@ pub struct ActionAuthorize {
 pub struct BargeIn {
     pub transport: String,
     pub call_id: String,
+    /// The idempotency key of the message whose turn the person stopped, when they stopped one by
+    /// name. That turn is over even if it waits to be tried again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

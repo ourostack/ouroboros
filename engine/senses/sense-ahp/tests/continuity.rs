@@ -276,6 +276,7 @@ fn cancelling_a_turn_stops_the_host_and_hides_the_rest_of_its_reply() {
     };
     assert_eq!(params["transport"], "ahp");
     assert_eq!(params["call_id"], json!(chat));
+    assert_eq!(params["message"], json!(format!("ahp:{chat}:t1")));
 
     // The host answers a barge-in by asking the sense to stop the reply in flight.
     let mut request = json!({"request_id": "act-1", "action": "response.cancel",
