@@ -16,6 +16,7 @@ mod backup_cli;
 mod can_answer;
 mod cancel_cli;
 pub mod chat;
+mod copilot_sign_in;
 mod doctor_bluebubbles;
 mod doctor_build;
 mod doctor_custody;
@@ -392,14 +393,21 @@ const COMMANDS: &[Command] = &[
         read_only: false,
         protocol: false,
         args: &[],
-        flags: &[Flag::str_req(
-            "answers",
-            "The answers file; the `set-up-an-agent` skill shows one, and so does the error for a file that isn't there",
-        )],
+        flags: &[
+            Flag::str_req(
+                "answers",
+                "The answers file; the `set-up-an-agent` skill shows one, and so does the error for a file that isn't there",
+            ),
+            Flag::bool_opt(
+                "sign-in",
+                "With `github-copilot` and no token: print a code the person types on their phone, wait for them, then set up",
+            ),
+        ],
         refusals: &[
             "no_home",
             "answers_wrong",
             "other_computer",
+            "sign_in_ended",
             "model_not_ready",
             "bundle_exists",
             "bundle_not_made",

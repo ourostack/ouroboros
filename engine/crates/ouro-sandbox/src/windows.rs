@@ -192,6 +192,30 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_command_keeps_its_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("two words");
+        fs::create_dir(&folder).unwrap();
+        let script = folder.join("say it.cmd");
+        fs::write(&script, "@echo [%~1][%~2]\r\n").unwrap();
+        let line = format!(r#""{}" "a b" c && echo "done""#, script.display());
+        let cmd = CommandSpec::windows_shell(&line, dir.path());
+        let spec = SandboxSpec::unsandboxed("owner");
+        let sandbox = Sandbox::detect();
+        let ran = sandbox.run(&spec, &cmd, &CancelToken::new(), None).unwrap();
+        let said = |text: &str| {
+            text.lines()
+                .map(|l| l.trim().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said(&ran.stdout), ["[a b][c]", "\"done\""], "{ran:?}");
+        let log = dir.path().join("log");
+        let mut job = sandbox.spawn_detached(&spec, &cmd, &log).unwrap();
+        job.child.wait().unwrap();
+        assert_eq!(said(&fs::read_to_string(log).unwrap()), said(&ran.stdout));
+    }
+
+    #[test]
     fn cancelling_foreground_stops_the_child_holding_the_pipes() {
         let dir = tempfile::tempdir().unwrap();
         let cmd = CommandSpec::new(
