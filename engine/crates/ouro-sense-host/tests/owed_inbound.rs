@@ -551,6 +551,10 @@ fn an_older_long_owed_message_waits_until_its_own_complete_retry() {
     assert_eq!(turns.len(), 2);
     assert!(turns[1].contains("Hidden question?"));
     assert!(owed(&d).is_empty());
+    d.clock.advance(HOUR);
+    d.rig.host.replay_owed("chat");
+    assert!(d.rig.host.wait_idle(T));
+    assert_eq!(owed_turns(&seen).len(), 2);
     stop(d, client);
 }
 
