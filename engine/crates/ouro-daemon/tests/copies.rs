@@ -1013,6 +1013,21 @@ mod left_lock {
         }
     }
 
+    /// As a git leaves it that outlived its daemon and lost its lock to the next git.
+    #[test]
+    fn an_empty_ref_does_not_stop_the_notes_for_good() {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        a.remind("bins", T0 + 10 * MINUTE);
+        w.pass(2 * MINUTE, &[&a, &b]);
+        let note = leave(&w, "studio", Duration::from_secs(60 * 60)).with_extension("");
+        std::fs::rename(note.with_extension("lock"), &note).unwrap();
+        w.pass(9 * MINUTE, &[&a, &b]);
+        assert!(std::fs::metadata(&note).map_or(true, |m| m.len() > 0));
+        assert!(a.copies.observing(), "the notes are read again");
+        assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 0));
+    }
+
     /// Left by a git killed while it packed refs. Dropping a note packs them again.
     #[test]
     fn what_a_cut_off_pack_leaves_does_not_stop_a_tidy_up() {
