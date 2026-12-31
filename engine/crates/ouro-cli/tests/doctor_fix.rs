@@ -244,12 +244,7 @@ fn snapshot(root: &Path) -> BTreeMap<String, Node> {
 
 /// A bundle's path as a suggested command shows it: Windows paths need quotes.
 fn shown(bundle: &Path) -> String {
-    let path = bundle.display();
-    if cfg!(windows) {
-        format!("'{path}'")
-    } else {
-        path.to_string()
-    }
+    ouro_core::ouro_cli::path_word(bundle)
 }
 
 #[test]

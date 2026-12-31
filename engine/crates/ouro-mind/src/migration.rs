@@ -93,6 +93,7 @@ pub(crate) fn agent_json_diagnostics(
     bundle_root: &Path,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
+    let agent = ouro_core::ouro_cli::shell_word(agent);
 
     let redactor = SecretRedactor::new();
     let mut secret_paths = Vec::new();
