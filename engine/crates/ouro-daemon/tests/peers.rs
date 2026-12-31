@@ -6,15 +6,687 @@ use ouro_arc::{events_log_path, parse_iso8601_utc_ms};
 use ouro_core::ManualClock;
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
-    CHECK_EVERY, DARK_AFTER, Fault, Peer, READ_EVERY, RESTART_TAKES, SAY_AGAIN, Seen, check,
-    daemon_answers, dark_prompt, doctor_probed, doctor_said, names_a_restart, names_an_upgrade,
-    observe, peers, probe_card, recovery, report, spawn, told, watch_own,
+    CHECK_EVERY, DARK_AFTER, Fault, Peer, READ_EVERY, RESTART_TAKES, SAY_AGAIN, Seen,
+    check as check_with_tailscale, daemon_answers, dark_prompt, doctor_probed, doctor_said,
+    names_a_restart, names_an_upgrade, observe, peers, probe_card, recovery, report, spawn, told,
+    watch_own,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
+
+fn check(
+    daemon: &Daemon,
+    probe: &dyn Fn(&Peer) -> Result<Value, String>,
+    runs: &dyn Fn(&str, &str) -> Option<bool>,
+    commands: &dyn Fn(&str) -> Option<String>,
+    kvm: &dyn Fn(&str) -> bool,
+    doctor: ouro_daemon::senses::peers::ReadDoctor<'_>,
+) -> std::io::Result<Vec<String>> {
+    check_with_tailscale(daemon, probe, runs, commands, kvm, doctor, &|| {
+        Err("local status unavailable in this test".into())
+    })
+}
+
+fn synthetic_peers() -> Value {
+    json!([
+        {"name": "Fern", "did": "did:key:synthetic-fern", "url": "http://fern.example.ts.net:9"},
+        {"name": "Moss", "did": "did:key:synthetic-moss", "url": "http://100.64.0.7:9"},
+        {"name": "Reed", "did": "did:key:synthetic-reed", "url": "http://reed.example.invalid:9"},
+        {"name": "Iris", "did": "did:key:synthetic-iris", "url": "http://iris.example.ts.net:9"},
+    ])
+}
+
+fn local_check(
+    daemon: &Daemon,
+    probe: &dyn Fn(&Peer) -> Result<Value, String>,
+    local: ouro_daemon::senses::peers::LocalTailscale<'_>,
+) -> std::io::Result<Vec<String>> {
+    check_with_tailscale(daemon, probe, &unasked, &idle, &no_kvm, &no_doctor, local)
+}
+
+// The durable wake queue records the exact notices without running an agent or contacting peers.
+fn recorded_notices(daemon: &Daemon) -> Vec<ouro_arc::ScheduledTask> {
+    daemon.arc_store().unwrap().list_scheduled_tasks().unwrap()
+}
+
+#[test]
+fn one_local_tailscale_fault_wakes_once_without_blame_and_rearms_after_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let daemon = a2a_daemon(dir.path(), synthetic_peers()).with_clock(clock.clone());
+    let state = RefCell::new("Stopped");
+    let reads = Cell::new(0);
+    let local = || {
+        reads.set(reads.get() + 1);
+        Ok(json!({"BackendState": *state.borrow()}))
+    };
+    let probe = |peer: &Peer| {
+        if peer.name == "Iris" {
+            Ok(json!({}))
+        } else {
+            Err("synthetic connection failure".into())
+        }
+    };
+    // Historical tailnet membership is not evidence that a machine is currently up.
+    let events = daemon.bundle().root().join("state/events");
+    std::fs::create_dir_all(&events).unwrap();
+    std::fs::write(
+        events.join("tailscale-peers.json"),
+        r#"{"fern":true,"100.64.0.7":true}"#,
+    )
+    .unwrap();
+    for _ in 0..DARK_AFTER + 2 {
+        local_check(&daemon, &probe, &local).unwrap();
+        clock.advance(CHECK_EVERY.as_millis() as u64);
+    }
+    assert_eq!(
+        reads.get(),
+        DARK_AFTER + 2,
+        "one local read per group, not per peer"
+    );
+    let notices = recorded_notices(&daemon);
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    let local_notice = notices
+        .iter()
+        .find(|t| t.title == "This machine's Tailscale hides peer checks")
+        .unwrap();
+    let text = &local_notice.prompt;
+    assert!(text.contains("local Tailscale reports `Stopped`"));
+    assert!(text.contains("local fault: Fern, Moss."));
+    assert!(text.contains("destinations: Fern, Moss, Iris;"));
+    assert!(!text.contains("Reed") && !text.contains("http"));
+    assert!(!text.contains("so the machine is up") && !text.contains("so the machine is down"));
+    assert!(text.contains("does not establish whether any peer"));
+    assert!(
+        notices
+            .iter()
+            .any(|t| t.title.contains("Reed") && !t.title.contains("Tailscale"))
+    );
+    let seen: std::collections::BTreeMap<String, Seen> =
+        serde_json::from_str(&std::fs::read_to_string(events.join("a2a-peers.json")).unwrap())
+            .unwrap();
+    assert_eq!(seen["Fern"], Seen::default());
+    assert_eq!(seen["Moss"], Seen::default());
+    assert!(seen["Reed"].dark);
+
+    // Reopening, and another tailnet destination failing later, do not create another local turn.
+    let again = Daemon::open(daemon.bundle().root())
+        .unwrap()
+        .with_clock(clock.clone());
+    let all_fail = |_: &Peer| Err("synthetic failure".into());
+    local_check(&again, &all_fail, &local).unwrap();
+    assert_eq!(recorded_notices(&again).len(), 2);
+
+    // Running locally is not a claim that the peers recovered: Fern still needs its own alarm.
+    *state.borrow_mut() = "Running";
+    let still_down = |peer: &Peer| {
+        if peer.name == "Fern" {
+            Err("still unavailable".into())
+        } else {
+            Ok(json!({}))
+        }
+    };
+    for _ in 0..DARK_AFTER {
+        local_check(&again, &still_down, &local).unwrap();
+        clock.advance(CHECK_EVERY.as_millis() as u64);
+    }
+    let notices = recorded_notices(&again);
+    assert_eq!(notices.len(), 3);
+    assert!(
+        notices
+            .iter()
+            .any(|t| t.title.contains("Fern") && t.status == "active")
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|t| t.id == local_notice.id && t.status == "cancelled")
+    );
+    local_check(&again, &|_| Ok(json!({})), &local).unwrap();
+    *state.borrow_mut() = "Starting";
+    local_check(&again, &all_fail, &local).unwrap();
+    let notices = recorded_notices(&again);
+    assert_eq!(notices.len(), 4);
+    assert!(
+        notices
+            .iter()
+            .any(|t| t.prompt.contains("reports `Starting`") && t.status == "active")
+    );
+}
+
+#[test]
+fn local_tailscale_evidence_is_exact_and_uses_the_probed_route() {
+    use ouro_daemon::senses::peers::{tailnet_card, tailscale_backend};
+    for (url, expected) in [
+        ("https://fern.example.ts.net:9/a", true),
+        ("https://fern.example.ts.net", false),
+        ("https://fern.example.ts.net:443", false),
+        ("https://fern.example.ts.net:8443", false),
+        ("https://fern.example.ts.net:10000", false),
+        ("https://user@FERN.EXAMPLE.TS.NET.:9", true),
+        ("http://100.64.0.0:9", true),
+        ("http://100.127.255.255", true),
+        ("http://100.100.100.100", true),
+        ("http://100.63.255.255", false),
+        ("http://100.128.0.0", false),
+        ("http://[fd7a:115c:a1e0::7]:9", true),
+        ("http://[fd7a:115c:a1e1::7]:9", false),
+        ("http://[::ffff:100.64.0.7]:9", true),
+        ("http://[::1]:9", false),
+        ("http://127.0.0.1:9", false),
+        ("http://fern", false),
+        ("http://fern.local", false),
+        ("http://notts.net", false),
+        ("http://ts.net", false),
+        ("http://fern.ts.net.example.invalid", false),
+        ("not a URL", false),
+    ] {
+        let peer = Peer {
+            card_url: url.into(),
+            host: "not-the-probed-host".into(),
+            ..mini()
+        };
+        assert_eq!(tailnet_card(&peer), expected, "{url}");
+    }
+    for state in [
+        "Running",
+        "Stopped",
+        "Starting",
+        "NeedsLogin",
+        "NeedsMachineAuth",
+        "NoState",
+        "InUseOtherUser",
+    ] {
+        assert_eq!(
+            tailscale_backend(&json!({"BackendState": state})),
+            Some(state)
+        );
+    }
+    for report in [
+        json!({}),
+        json!({"BackendState": null}),
+        json!({"BackendState": "FutureState"}),
+    ] {
+        assert_eq!(tailscale_backend(&report), None);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(
+        dir.path(),
+        Some(json!([
+            {"name":"Violet", "did":"did:key:synthetic-violet", "url":"http://[fd7a:115c:a1e0::7]:9/a?q=1"},
+        ])),
+    );
+    let watched = peers(&root);
+    assert_eq!(watched.len(), 1);
+    assert_eq!(
+        watched[0].card_url,
+        "http://[fd7a:115c:a1e0::7]:9/.well-known/agent-card.json"
+    );
+    assert!(tailnet_card(&watched[0]));
+}
+
+#[test]
+fn unknown_local_evidence_keeps_individual_peer_reporting_honest() {
+    for status in [
+        Err("local status command absent".into()),
+        Err("local status timed out".into()),
+        Err("local status was truncated JSON".into()),
+        Ok(json!({})),
+        Ok(json!({"BackendState":"FutureState"})),
+        Ok(json!({"BackendState":"Running"})),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = a2a_daemon(
+            dir.path(),
+            json!([
+                {"name":"Fern", "did":"did:key:synthetic-fern", "url":"http://fern.example.ts.net:9"},
+            ]),
+        );
+        for _ in 0..DARK_AFTER {
+            local_check(&daemon, &|_| Err("synthetic miss".into()), &|| {
+                status.clone()
+            })
+            .unwrap();
+        }
+        let notices = recorded_notices(&daemon);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].title, "Fern on fern can't be reached from here");
+        assert!(
+            notices[0]
+                .prompt
+                .contains("on your side or on fern isn't known")
+        );
+        assert!(!notices[0].prompt.contains("Tailscale reports"));
+    }
+}
+
+#[test]
+fn local_outage_does_not_consult_peer_ssh_or_hide_an_answering_sense() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(dir.path(), synthetic_peers());
+    let reads = Cell::new(0);
+    let local = || {
+        reads.set(reads.get() + 1);
+        Ok(json!({"BackendState":"NeedsLogin"}))
+    };
+    local_check(&daemon, &|_| Ok(json!({})), &local).unwrap();
+    assert_eq!(reads.get(), 0, "healthy cards need no local status read");
+    let probe = |p: &Peer| match p.name.as_str() {
+        "Fern" | "Moss" => Err("synthetic timeout".into()),
+        "Iris" => Err("its a2a sense answers there, and its daemon does not".into()),
+        _ => Ok(json!({})),
+    };
+    let ssh = |host: &str, _: &str| {
+        assert_ne!(host, "fern");
+        assert_ne!(host, "100.64.0.7");
+        None
+    };
+    for _ in 0..DARK_AFTER {
+        check_with_tailscale(&daemon, &probe, &ssh, &idle, &no_kvm, &no_doctor, &local).unwrap();
+    }
+    let notices = recorded_notices(&daemon);
+    assert_eq!(notices.len(), 2);
+    assert!(
+        notices
+            .iter()
+            .any(|t| t.prompt.contains("reports `NeedsLogin`"))
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|t| t.title == "Iris's a2a sense on iris can't reach its daemon")
+    );
+}
+
+#[test]
+fn concurrent_local_failures_and_a_later_write_error_do_not_duplicate_the_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Arc::new(a2a_daemon(dir.path(), synthetic_peers()));
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            let (daemon, barrier) = (daemon.clone(), barrier.clone());
+            scope.spawn(move || {
+                barrier.wait();
+                local_check(&daemon, &|_| Err("synthetic miss".into()), &|| {
+                    Ok(json!({"BackendState":"Stopped"}))
+                })
+                .unwrap();
+            });
+        }
+    });
+    // Reed uses no tailnet route and has missed only twice, so only the grouped notice exists.
+    assert_eq!(recorded_notices(&daemon).len(), 1);
+    let log = events_log_path(daemon.bundle().root());
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let miss_tailnet = |p: &Peer| {
+        if p.name == "Reed" {
+            Ok(json!({}))
+        } else {
+            Err("synthetic miss".into())
+        }
+    };
+    assert!(
+        local_check(&daemon, &miss_tailnet, &|| Ok(
+            json!({"BackendState":"Stopped"})
+        ))
+        .is_err()
+    );
+    std::fs::remove_dir(&log).unwrap();
+    local_check(&daemon, &miss_tailnet, &|| {
+        Ok(json!({"BackendState":"Stopped"}))
+    })
+    .unwrap();
+    assert_eq!(recorded_notices(&daemon).len(), 1);
+}
+
+#[test]
+fn a_later_damaged_peer_wake_does_not_hide_the_local_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(dir.path(), synthetic_peers());
+    for _ in 0..DARK_AFTER {
+        local_check(&daemon, &|_| Err("synthetic miss".into()), &|| {
+            Ok(json!({"BackendState":"Running"}))
+        })
+        .unwrap();
+    }
+    let arc = daemon.arc_store().unwrap();
+    let reed = recorded_notices(&daemon)
+        .into_iter()
+        .find(|task| task.title.starts_with("Reed "))
+        .unwrap();
+    let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(daemon.bundle().root())).unwrap();
+    db.execute(
+        "UPDATE scheduled_tasks SET body = json_set(body, '$.title', 7) WHERE id = ?1",
+        [&reed.id],
+    )
+    .unwrap();
+    assert!(arc.get_scheduled_task(&reed.id).is_err());
+    let probe = |peer: &Peer| {
+        if peer.name == "Reed" {
+            Ok(json!({}))
+        } else {
+            Err("synthetic miss".into())
+        }
+    };
+    let error =
+        local_check(&daemon, &probe, &|| Ok(json!({"BackendState":"Stopped"}))).unwrap_err();
+    assert!(error.to_string().contains(&reed.id), "{error}");
+    let notices = recorded_notices(&daemon);
+    let local = notices
+        .iter()
+        .find(|task| task.title == "This machine's Tailscale hides peer checks")
+        .unwrap();
+    assert!(local.prompt.contains("local fault: Fern, Moss."));
+    let local_id = local.id.clone();
+    assert!(
+        local_check(&daemon, &probe, &|| {
+            Ok(json!({"BackendState":"Stopped"}))
+        })
+        .is_err()
+    );
+    assert_eq!(
+        recorded_notices(&daemon)
+            .iter()
+            .filter(|task| task.title == "This machine's Tailscale hides peer checks")
+            .map(|task| &task.id)
+            .collect::<Vec<_>>(),
+        [&local_id]
+    );
+}
+
+#[test]
+fn a_failed_local_alarm_write_preserves_the_missing_peers_alarm() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(
+        dir.path(),
+        json!([
+            {"name":"Fern", "did":"did:key:synthetic-fern", "url":"http://fern.example.ts.net:9"},
+        ]),
+    );
+    let miss = |_: &Peer| Err("synthetic miss".into());
+    for _ in 0..DARK_AFTER {
+        local_check(&daemon, &miss, &|| Ok(json!({"BackendState":"Running"}))).unwrap();
+    }
+    let original = recorded_notices(&daemon).remove(0);
+    assert_eq!(original.status, "active");
+    let record = daemon
+        .bundle()
+        .root()
+        .join("state/events/peer-watch-local-tailscale.json");
+    let obstructed = |_: &Peer| {
+        std::fs::create_dir(&record).unwrap();
+        Err("synthetic miss".into())
+    };
+    assert!(
+        local_check(&daemon, &obstructed, &|| {
+            Ok(json!({"BackendState":"Stopped"}))
+        })
+        .is_err()
+    );
+    std::fs::remove_dir(&record).unwrap();
+    let again = Daemon::open(daemon.bundle().root()).unwrap();
+    for _ in 0..DARK_AFTER + 1 {
+        local_check(&again, &miss, &|| Ok(json!({"BackendState":"Running"}))).unwrap();
+    }
+    let notices = recorded_notices(&again);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].id, original.id);
+    assert_eq!(notices[0].status, "active");
+    assert_eq!(
+        local_check(&again, &|_| Ok(json!({})), &|| {
+            Ok(json!({"BackendState":"Running"}))
+        })
+        .unwrap(),
+        ["a2a Fern back fern"]
+    );
+}
+
+#[test]
+fn a_local_outage_leaves_public_funnel_routes_and_foreign_notices_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(
+        dir.path(),
+        json!([
+            {"name":"Fern", "did":"did:key:synthetic-fern", "url":"http://fern.example.ts.net:9"},
+            {"name":"Public", "did":"did:key:synthetic-public", "url":"https://public.example.ts.net"},
+        ]),
+    );
+    let arc = daemon.arc_store().unwrap();
+    let foreign = arc.wake_task(
+        "task-local-tailscale-1".into(),
+        "Another copy's local alarm".into(),
+        "Unrelated local notice".into(),
+        "family",
+        1,
+    );
+    arc.create_local_task(&foreign, None).unwrap();
+    for _ in 0..DARK_AFTER {
+        local_check(&daemon, &|_| Err("synthetic miss".into()), &|| {
+            Ok(json!({"BackendState":"Stopped"}))
+        })
+        .unwrap();
+    }
+    assert_eq!(recorded_notices(&daemon).len(), 3);
+    local_check(&daemon, &|_| Ok(json!({})), &|| {
+        Ok(json!({"BackendState":"Running"}))
+    })
+    .unwrap();
+    assert_eq!(
+        arc.get_scheduled_task(&foreign.id)
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "active"
+    );
+    let notices = recorded_notices(&daemon);
+    assert!(
+        notices
+            .iter()
+            .any(|t| t.title == "Public on public can't be reached from here")
+    );
+    assert!(
+        notices.iter().any(|t| t.id != foreign.id
+            && t.title.contains("Tailscale")
+            && t.status == "cancelled")
+    );
+}
+
+#[test]
+fn a_failed_local_recovery_write_does_not_silence_the_next_outage() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(
+        dir.path(),
+        json!([
+            {"name":"Fern", "did":"did:key:synthetic-fern", "url":"http://fern.example.ts.net:9"},
+        ]),
+    );
+    let miss = |_: &Peer| Err("synthetic miss".into());
+    local_check(&daemon, &miss, &|| Ok(json!({"BackendState":"Stopped"}))).unwrap();
+    let original = recorded_notices(&daemon).remove(0);
+    let record = daemon
+        .bundle()
+        .root()
+        .join("state/events/peer-watch-local-tailscale.json");
+    let backup = record.with_extension("previous.json");
+    let obstructed = || {
+        std::fs::rename(&record, &backup).unwrap();
+        std::fs::create_dir(&record).unwrap();
+        Ok(json!({"BackendState":"Running"}))
+    };
+    assert!(local_check(&daemon, &|_| Ok(json!({})), &obstructed).is_err());
+    std::fs::remove_dir(&record).unwrap();
+    std::fs::rename(&backup, &record).unwrap();
+    let again = Daemon::open(daemon.bundle().root()).unwrap();
+    local_check(&again, &miss, &|| Ok(json!({"BackendState":"Stopped"}))).unwrap();
+    let notices = recorded_notices(&again);
+    assert!(
+        notices
+            .iter()
+            .any(|task| task.title == original.title && task.status == "active")
+    );
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|task| task.status == "active")
+            .count(),
+        1
+    );
+
+    // A restart may land after cancellation but before the cleared record is saved.
+    let current = notices.iter().find(|task| task.status == "active").unwrap();
+    std::fs::write(
+        &record,
+        json!({"wake":current.id, "recovered":true}).to_string(),
+    )
+    .unwrap();
+    again
+        .arc_store()
+        .unwrap()
+        .cancel_scheduled_task(&current.id)
+        .unwrap();
+    let reopened = Daemon::open(again.bundle().root()).unwrap();
+    local_check(&reopened, &miss, &|| Ok(json!({"BackendState":"Stopped"}))).unwrap();
+    let notices = recorded_notices(&reopened);
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|task| task.status == "active")
+            .count(),
+        1
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|task| task.status == "active" && task.id != current.id)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_peer_state_replace_failure_keeps_the_promised_recovery() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(
+        dir.path(),
+        json!([
+            {"name":"Fern", "did":"did:key:synthetic-fern", "url":"http://fern.example.ts.net:9"},
+        ]),
+    );
+    let miss = |_: &Peer| Err("synthetic miss".into());
+    for _ in 0..DARK_AFTER {
+        local_check(&daemon, &miss, &|| Ok(json!({"BackendState":"Running"}))).unwrap();
+    }
+    let record = daemon.bundle().root().join("state/events/a2a-peers.json");
+    let before = std::fs::read(&record).unwrap();
+    let held = RefCell::new(None);
+    let obstructed = |_: &Peer| {
+        *held.borrow_mut() = Some(
+            std::fs::OpenOptions::new()
+                .read(true)
+                // Permit in-place writes but not deletion/replacement of the complete record.
+                .share_mode(3)
+                .open(&record)
+                .unwrap(),
+        );
+        Err("synthetic miss".into())
+    };
+    assert!(
+        local_check(&daemon, &obstructed, &|| {
+            Ok(json!({"BackendState":"Stopped"}))
+        })
+        .is_err()
+    );
+    held.borrow_mut().take();
+    assert_eq!(std::fs::read(&record).unwrap(), before);
+    local_check(&daemon, &miss, &|| Ok(json!({"BackendState":"Stopped"}))).unwrap();
+    let again = Daemon::open(daemon.bundle().root()).unwrap();
+    assert_eq!(
+        local_check(&again, &|_| Ok(json!({})), &|| {
+            Ok(json!({"BackendState":"Running"}))
+        })
+        .unwrap(),
+        ["a2a Fern back fern"]
+    );
+}
+
+#[test]
+fn damaged_local_bookkeeping_does_not_stop_unrelated_peer_reporting() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = a2a_daemon(dir.path(), synthetic_peers());
+    let events = daemon.bundle().root().join("state/events");
+    std::fs::create_dir_all(&events).unwrap();
+    std::fs::write(events.join("peer-watch-local-tailscale.json"), "{\"wake\":").unwrap();
+    let miss = |_: &Peer| Err("synthetic miss".into());
+    for _ in 0..DARK_AFTER {
+        local_check(&daemon, &miss, &|| Ok(json!({"BackendState":"Running"}))).unwrap();
+    }
+    assert_eq!(recorded_notices(&daemon).len(), 4);
+    let again = Daemon::open(daemon.bundle().root()).unwrap();
+    local_check(&again, &miss, &|| Ok(json!({"BackendState":"Running"}))).unwrap();
+    assert_eq!(recorded_notices(&again).len(), 4);
+}
+
+#[test]
+fn an_announced_peer_failure_still_reports_back_after_a_local_outage_and_restart() {
+    for runs in [None, Some(true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = a2a_daemon(
+            dir.path(),
+            json!([
+                {"name":"Fern", "did":"did:key:synthetic-fern", "url":"http://fern.example.ts.net:9"},
+            ]),
+        );
+        local_check(
+            &daemon,
+            &|_| {
+                Ok(json!({
+                    "name":"fern", "metadata":{"ouro":{"machine":"fern"}}
+                }))
+            },
+            &|| Ok(json!({"BackendState":"Running"})),
+        )
+        .unwrap();
+        let miss = |_: &Peer| Err("synthetic miss".into());
+        for _ in 0..DARK_AFTER {
+            check_with_tailscale(
+                &daemon,
+                &miss,
+                &|_, _| runs,
+                &idle,
+                &no_kvm,
+                &no_doctor,
+                &|| Ok(json!({"BackendState":"Running"})),
+            )
+            .unwrap();
+        }
+        assert_eq!(recorded_notices(&daemon).len(), 1);
+        assert!(
+            local_check(&daemon, &miss, &|| Ok(json!({"BackendState":"Stopped"})))
+                .unwrap()
+                .is_empty()
+        );
+        let again = Daemon::open(daemon.bundle().root()).unwrap();
+        let back = || {
+            local_check(&again, &|_| Ok(json!({})), &|| {
+                Ok(json!({"BackendState":"Running"}))
+            })
+            .unwrap()
+        };
+        assert_eq!(back(), ["a2a Fern back fern"]);
+        assert!(back().is_empty());
+        for _ in 0..DARK_AFTER {
+            local_check(&again, &miss, &|| Ok(json!({"BackendState":"Running"}))).unwrap();
+        }
+        assert_eq!(recorded_notices(&again).len(), 3);
+    }
+}
 
 fn bundle(dir: &Path, peers: Option<serde_json::Value>) -> PathBuf {
     let root = dir.join("watcher.ouro");
@@ -175,11 +847,11 @@ fn a_peer_whose_machine_cannot_be_asked_may_be_fine_so_this_side_comes_first() {
     for (tailnet, state) in [
         (
             Some(true),
-            "still on the tailnet, so the machine is up: ssh in",
+            "last saw aris-mac-mini online; that may be stale",
         ),
         (
             Some(false),
-            "off the tailnet too, so the machine is down or frozen",
+            "last saw aris-mac-mini offline; that may be stale",
         ),
         (None, "check whether aris-mac-mini is up"),
     ] {
@@ -637,7 +1309,7 @@ fn a_dark_peer_wakes_the_agent_once_and_its_return_is_heard() {
     );
     assert!(task.prompt.contains("connection timed out"));
     assert!(
-        task.prompt.contains("off the tailnet too"),
+        task.prompt.contains("last saw aris-mac-mini offline"),
         "the wake reads the tailnet watch"
     );
 
