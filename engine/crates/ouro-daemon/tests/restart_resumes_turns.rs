@@ -3403,7 +3403,7 @@ fn an_approved_turn_that_goes_on_after_another_answers_for_its_own_sends_only() 
         for other in [
             vec![send("sam", "Jo is."), quiet_after(vec![])],
             vec![quiet_after(vec![sends("sam", "Jo is.")])],
-            vec![quiet_after(vec![sends("sam", LOST)])],
+            vec![send("sam", LOST), Act::Say("Jo is.")],
         ] {
             let dir = tempfile::tempdir().unwrap();
             let root = chat_bundle(dir.path());
