@@ -3207,6 +3207,10 @@ mod tests {
     fn a_send_that_was_taken_back_is_known_by_its_words_and_does_not_keep_them() {
         let call = from_studio("there");
         assert!(!json!(call.route()).to_string().contains("synthetic"));
+        let mut spelled = call.input.clone();
+        spelled["conversation_id"] = json!("teams:test-chat");
+        spelled["in_reply_to"] = json!(" ");
+        assert!(call.route().asks(&spelled));
         for key in [&call.key, "new"] {
             let dir = tempfile::tempdir().unwrap();
             let mut here = asked_by_studio(dir.path(), &[]);
@@ -3217,10 +3221,6 @@ mod tests {
             let mut same = call.clone();
             same.from = "here".into();
             assert_eq!(look(&here, key, &call.input), Ok(Some(same)));
-            let mut spelled = call.input.clone();
-            spelled["conversation_id"] = json!("teams:test-chat");
-            spelled["in_reply_to"] = json!(" ");
-            assert_eq!(look(&here, key, &spelled).unwrap().unwrap().id, call.id);
 
             // Once its turn has the receipt here, the same words are new to every machine.
             let receipt = json!({"external_message_id": "test-id"});
