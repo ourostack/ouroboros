@@ -3298,7 +3298,9 @@ mod tests {
     #[test]
     fn a_foreign_waiting_job_cannot_hold_the_step_after_its_home_is_gone() {
         let w = World::new();
-        w.arc.set_machine("home").unwrap();
+        // Opening the daemon's store establishes this machine before the job is created.
+        let home = w.daemon.arc_store().unwrap();
+        home.set_machine("home").unwrap();
         w.began("helper", Trust::Family);
         let job = w.task("handoff-foreign", ouro_arc::TASK_WATCHING, None);
         w.arc
@@ -3310,7 +3312,8 @@ mod tests {
             .unwrap();
         scan(&w.daemon).unwrap();
         assert!(w.wakes().is_empty());
-        w.arc.set_machine("survivor").unwrap();
+        assert_eq!(job.machine_id.as_deref(), Some("home"));
+        home.set_machine("survivor").unwrap();
         scan(&w.daemon).unwrap();
         scan(&w.daemon).unwrap();
         assert_eq!(w.wakes().len(), 1);
