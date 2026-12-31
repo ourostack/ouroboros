@@ -3966,7 +3966,10 @@ fn messages_read_together_stay_so_through_restarts_and_resends() {
     // The daemon stopped there. The next one adds what else waits, and says each age once.
     let (daemon, model, server) = start(&root, Arc::new(Stuck(None)));
     until_over(&store, &["one", "two", "three"]);
-    drop(server);
+    // One that has been told to stop answers nobody, so those below ask the next one.
+    drop((server, daemon));
+    let tool = NoteTool(root.join("notes.txt"), Arc::new(Stuck(None)));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_tools(Box::new(tool)));
     let asks = asks(&model);
     assert_eq!(asks.len(), 2, "a call and the reply: {asks:#?}");
     for text in [
@@ -5082,7 +5085,8 @@ fn a_turn_that_waits_for_an_approval_settles_the_failed_messages_it_was_shown_on
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path());
         let (mut world, server) = paused_after_permit(&root);
-        drop(server);
+        // One that has been told to stop takes no answer, so without a restart it runs on.
+        let _server = (!restarts).then_some(server);
         if restarts {
             world = OutageWorld::on(&root, world.clock, world.model);
             assert!(world.daemon.interrupted_turns().unwrap().is_empty());
@@ -5165,9 +5169,9 @@ fn a_wake_that_waits_for_an_approval_has_told_the_agent_only_once_it_answers() {
     for approved in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let world = OutageWorld::new(&bundle(dir.path()));
+        // It runs on: one that has been told to stop takes no answer.
         let server = world.server();
         assert!(post(&server, "desk", "permit", "Please renew the permit.").is_err());
-        drop(server);
         world.model.up.store(true, Ordering::SeqCst);
         world.model.signing.store(true, Ordering::SeqCst);
         world.wait_and_tick();

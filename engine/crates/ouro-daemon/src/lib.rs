@@ -6683,7 +6683,7 @@ impl Daemon {
         let mut _waiting = None;
         while !model.stopped() {
             // It is for the next daemon, which finds it as it came in. One somebody stopped isn't.
-            if self.leaving.is_cancelled() {
+            if self.leaving.is_cancelled() || self.stopping.is_cancelled() {
                 return false;
             }
             let Some(unread) = self.not_yet(lane, model) else {
@@ -6692,7 +6692,8 @@ impl Daemon {
             _waiting = Some(self.credentials.wait_for(unread, 1, self.clock.now_ms()));
             let pause = u64::try_from(providers::LOOK_AGAIN.as_millis()).unwrap_or(u64::MAX);
             if !ThreadSleeper.sleep(pause, &self.stopping) {
-                return false;
+                // Somebody may have stopped the turn meanwhile.
+                break;
             }
             self.refresh_bundle();
         }
@@ -6700,7 +6701,7 @@ impl Daemon {
             // Nobody looks at the credential store for this turn any more.
             self.live_lanes().looked(lane, None, self.clock.now_ms());
         }
-        true
+        model.stopped() || !self.stopping.is_cancelled()
     }
 
     fn budget(&self, cfg: &TurnConfig) -> ContextBudget {
@@ -9794,6 +9795,42 @@ mod approval_durability_tests {
             goes_on(true),
             "this one ends it, so that it never comes back"
         );
+        daemon.stopping.cancel();
+        assert!(!goes_on(false) && goes_on(true), "the same once it stops");
+    }
+
+    #[test]
+    fn a_turn_somebody_stops_while_it_waits_is_over_even_if_the_daemon_stops_too() {
+        /// Both stops come once the wait has begun, the turn's own only when `.1` says so.
+        struct StopsMeanwhile<'a>(&'a CancelToken, bool, AtomicBool);
+        impl ModelExecutor for StopsMeanwhile<'_> {
+            fn not_yet(&self) -> Option<ouro_core::NotYet> {
+                self.2.store(self.1, Ordering::SeqCst);
+                self.0.cancel();
+                Some(ouro_core::NotYet {
+                    provider: "synthetic".into(),
+                    why: "the vault is locked".into(),
+                })
+            }
+            fn stopped(&self) -> bool {
+                self.2.load(Ordering::SeqCst)
+            }
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                _: &CancelToken,
+            ) -> std::result::Result<ModelStream, ModelError> {
+                unreachable!("nothing is asked")
+            }
+        }
+        for turn_too in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let daemon = Daemon::open(make_test_bundle(dir.path())).unwrap();
+            let model = StopsMeanwhile(&daemon.stopping, turn_too, AtomicBool::new(false));
+            let over = daemon.wait_for_model(LaneName::Outward, &model);
+            assert!(daemon.stopping.is_cancelled(), "it waited");
+            assert_eq!(over, turn_too, "only the other is for the next daemon");
+        }
     }
 
     #[test]
