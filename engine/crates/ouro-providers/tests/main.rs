@@ -9,6 +9,7 @@ mod contract;
 mod copilot;
 mod failover;
 mod openai_chat;
+mod output_limit;
 mod provider_contract;
 mod provider_resilience;
 mod responses;

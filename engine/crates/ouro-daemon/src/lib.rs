@@ -88,8 +88,8 @@ use ouro_mind::prompt::{
 use ouro_mind::{Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{
-    HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, clamp_max_tokens,
-    model_context_window,
+    HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, model_context_window,
+    output_limit,
 };
 use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
@@ -2012,13 +2012,15 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
     }
 }
 
-/// The budget of a turn on `model` that asks for up to `reply_tokens` of answer.
+/// The budget of a turn on `model`, reserving its output limit or the lane's `reply_tokens`.
 pub fn context_budget(
     model: &str,
-    reply_tokens: u32,
+    reply_tokens: Option<u32>,
     settings: &ouro_mind::bundle::ContextSettings,
 ) -> ContextBudget {
-    let reply = clamp_max_tokens(reply_tokens, model, None);
+    let mut request = ModelRequest::new("", model, Vec::new());
+    request.max_tokens = reply_tokens;
+    let reply = output_limit(&request, None);
     ContextBudget::for_model(model_context_window(model), reply as usize, settings)
 }
 
@@ -6537,9 +6539,7 @@ impl Daemon {
         cfg.trust = req.trust;
         cfg.cause = req.inbound_key.as_deref().map(ouro_core::turn::Cause::new);
         let lane_cfg = self.live_lanes().agent.lane(req.lane).clone();
-        if let Some(mt) = lane_cfg.max_tokens {
-            cfg.max_tokens = mt;
-        }
+        cfg.max_tokens = lane_cfg.max_tokens;
         cfg.effort = lane_cfg.effort;
         cfg.thinking = lane_cfg.thinking.clone();
         cfg

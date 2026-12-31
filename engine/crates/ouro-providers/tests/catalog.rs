@@ -70,7 +70,7 @@ fn alternative_listing_shapes_are_understood() {
     t.push(listing(json!({"data":[
         {"id":"or-model","context_length":64000,"top_provider":{"max_completion_tokens":8000},
          "architecture":{"input_modalities":["text","image"]},"supported_parameters":["tools","reasoning"]},
-        {"id":"claude-x","max_input_tokens":200000,"max_tokens":64000,
+        {"id":"claude-listed","max_input_tokens":200000,"max_tokens":64000,
          "capabilities":{"image_input":{"supported":true},"thinking":{"supported":true}}}
     ]})));
     let c = catalog(&t, &Arc::new(ManualClock::new(0)));
@@ -81,7 +81,7 @@ fn alternative_listing_shapes_are_understood() {
     );
     assert!(a.vision.value && a.tool_calling.value && a.reasoning_effort.value);
     assert_eq!(a.vision.source, FieldSource::Discovered);
-    let b = c.info("claude-x");
+    let b = c.info("claude-listed");
     assert_eq!(
         (b.context_window.value, b.max_output_tokens.value),
         (200_000, 64_000)
@@ -207,12 +207,15 @@ fn provider_catalog_helpers_target_their_models_endpoints() {
     let t = Arc::new(FakeTransport::new());
     t.route(
         "/v1/models",
-        listing(json!({"data":[{"id":"claude-x","max_input_tokens":123456}]})),
+        listing(json!({"data":[{"id":"claude-listed","max_input_tokens":123456}]})),
     );
     let a = AnthropicProvider::new(AnthropicConfig::new("test-key"), t.clone());
     let c = a.model_catalog(Arc::new(ManualClock::new(0)));
-    assert_eq!(c.info("claude-x").context_window.value, 123_456);
-    assert_eq!(c.info("claude-x").endpoint.value, EndpointFamily::Messages);
+    assert_eq!(c.info("claude-listed").context_window.value, 123_456);
+    assert_eq!(
+        c.info("claude-listed").endpoint.value,
+        EndpointFamily::Messages
+    );
     let r = t.last_request().unwrap();
     assert!(r.url.starts_with("https://api.anthropic.com/v1/models"));
     assert_eq!(r.header("x-api-key"), Some("test-key"));

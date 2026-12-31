@@ -78,7 +78,8 @@ pub struct TurnConfig {
     pub lane: String,
     pub model: String,
     pub system: Vec<SystemBlock>,
-    pub max_tokens: u32,
+    /// See [`ModelRequest::max_tokens`].
+    pub max_tokens: Option<u32>,
     pub thinking: Option<ThinkingConfig>,
     pub effort: Option<Effort>,
     pub trust: Trust,
@@ -155,7 +156,7 @@ impl TurnConfig {
             lane: lane.into(),
             model: model.into(),
             system: Vec::new(),
-            max_tokens: DEFAULT_MAX_TOKENS,
+            max_tokens: None,
             thinking: None,
             effort: None,
             trust: Trust::Friend,
@@ -5991,7 +5992,9 @@ fn drive(
         let mut request = ModelRequest::new(&cfg.lane, &cfg.model, req_messages);
         request.system = system;
         request.tools = tools;
-        request.max_tokens = cfg.max_tokens;
+        // The budget is looked at between steps, so one step must not write many times over it.
+        let bounded = cfg.token_budget.map(|_| DEFAULT_MAX_TOKENS);
+        request.max_tokens = cfg.max_tokens.or(bounded);
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
         request.fallback = fallback.as_ref().map(|(to, _)| to.clone());

@@ -1274,7 +1274,7 @@ fn turn_preserves_cache_breakpoints_populates_volatile_context_and_propagates_la
     assert_eq!(seen.len(), 2);
 
     // Per-lane maxTokens, effort, and thinking propagate cleanly.
-    assert_eq!(seen[0].max_tokens, 32_768);
+    assert_eq!(seen[0].max_tokens, Some(32_768));
     assert_eq!(seen[0].effort, Some(Effort::High));
     assert_eq!(
         seen[0].thinking,

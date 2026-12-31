@@ -42,6 +42,21 @@ const NEW_YEAR_MS: u64 = 1_767_225_600_000;
 /// them too, so with a tight limit a sentence added to them trims messages a test needs.
 const ROOMY: usize = 100_000;
 
+#[test]
+fn context_budget_reserves_the_model_output_unless_the_lane_sets_a_limit() {
+    let settings = ouro_mind::bundle::ContextSettings::default();
+    let budget = ouro_daemon::context_budget("o3", None, &settings);
+    assert_eq!(budget.trims_past(), 100_000);
+    assert_eq!(
+        ouro_daemon::context_budget("o3", Some(2_048), &settings).trims_past(),
+        197_952
+    );
+    assert_eq!(
+        ouro_daemon::context_budget("unknown-output-model", None, &settings).trims_past(),
+        200_000 - 16_384
+    );
+}
+
 fn write(root: &Path, rel: &str, text: &str) {
     let path = root.join(rel);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
