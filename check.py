@@ -1,6 +1,6 @@
 """Runs a released ouro-v2 and its own sense-imessage with made-up people, the offline model and a stand-in BlueBubbles.
-It asks what send_message says when Messages never reports a delivery, and what doctor says of late texts on a full Mac."""
-import http.server, json, os, pathlib, socket, subprocess, sys, tempfile, threading, time, urllib.request
+BlueBubbles answers some texts after 17 s, longer than the sense waits. It asks what doctor says then, and once Messages shows what became of them."""
+import urllib.parse, http.server, json, os, pathlib, socket, subprocess, sys, tempfile, threading, time, urllib.request
 rel = pathlib.Path(sys.argv[1]).resolve(); exe = str(rel/'ouro-v2')
 home = pathlib.Path(tempfile.mkdtemp(prefix='o4684-', dir='/tmp')); root = home/'b/standin.ouro'
 SAM, JO, KIT = '+15550100100', '+15550100101', '+15550100102'
@@ -17,7 +17,7 @@ for i, n, x in (('sam', 'Sam', SAM), ('jo', 'Jo', JO), ('kit', 'Kit', KIT)):
         "externalIds": [{"provider": "imessage-handle", "externalId": x, "linkedAt": "2026-12-01T00:00:00Z"}],
         "tenantMemberships": [], "toolPreferences": {}, "notes": {}, "totalTokens": 0,
         "createdAt": "2026-12-01T00:00:00Z", "updatedAt": "2026-12-01T00:00:00Z", "schemaVersion": 1}))
-posts, other = [], []
+posts, other, rows, fate = [], [], {}, {}
 class BB(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def answer(self):
@@ -27,9 +27,17 @@ class BB(http.server.BaseHTTPRequestHandler):
         except ValueError: ask = {}
         status, data, extra = 200, [], {}
         if path == '/api/v1/message/text':
-            posts.append((time.time(), ask.get('chatGuid', ''), ask.get('message', '')))
+            chat, text = ask.get('chatGuid', ''), ask.get('message', '')
+            slow = text in fate
+            if slow: time.sleep(17)
+            posts.append((time.time(), chat, text))
+            now = int(time.time()*1000)
+            if slow:
+                rows.setdefault(chat, []).append({"guid": f"SENT-{len(posts)}", "isFromMe": True, "text": text, "attachments": [], "dateCreated": now-3000,
+                    "error": 0 if fate[text] else 22, "isSent": fate[text], "dateDelivered": now if fate[text] else None})
             data = {"guid": f"SENT-{len(posts)}", "error": 0}
         elif path == '/api/v1/message/query': extra = {'metadata': {'offset': 0, 'limit': ask.get('limit'), 'count': 0, 'total': 0}}
+        elif path.startswith('/api/v1/chat/') and path.endswith('/message'): data = rows.get(urllib.parse.unquote(path.split('/')[4]), [])
         elif path.startswith('/api/v1/message/SENT-'):
             at, chat, _ = posts[int(path.rsplit('-', 1)[1])-1]
             data = {"guid": path.rsplit('/', 1)[1], "error": 0, "dateDelivered": None if chat.endswith(JO) else int(at*1000)}
@@ -39,7 +47,9 @@ class BB(http.server.BaseHTTPRequestHandler):
         else: other.append(path)
         body = json.dumps({"status": status, "data": data, **extra}).encode()
         self.send_response(status); self.send_header('content-type', 'application/json')
-        self.send_header('content-length', str(len(body))); self.end_headers(); self.wfile.write(body)
+        self.send_header('content-length', str(len(body))); self.end_headers()
+        try: self.wfile.write(body)
+        except OSError: pass
     do_GET = do_POST = do_PUT = do_DELETE = answer
 threading.Thread(target=http.server.ThreadingHTTPServer(('127.0.0.1', bb), BB).serve_forever, daemon=True).start()
 env = {'HOME': str(home), 'TMPDIR': str(home), 'PATH': '/usr/bin:/bin'}
@@ -85,34 +95,30 @@ try:
         return chat
     sam = say(SAM, 'hello')
     wait('hello answered', lambda: any(c == sam for _, c, _ in posts))
-    for name, who in (('Kit, delivered at once', KIT), ('Jo, never reported delivered', JO)):
-        k, text = len(posts), f'The gate opens at nine, {name.split(",")[0]}.'
-        say(SAM, '/tool send_message ' + json.dumps({"sense": "imessage", "conversation_id": f"iMessage;-;{who}", "text": text}))
-        wait('the tool answer', lambda: any(c == sam for _, c, _ in posts[k:]), 180); time.sleep(2)
-        print(f'\n## send_message to {name}: posted {sum(t == text for _, _, t in posts)} time(s). It said:')
-        print('\n'.join(t for _, c, t in posts[k:] if c == sam), flush=True)
-    k = len(posts); say(SAM, 'did this come late?', ago=1800)
-    wait('late text answered', lambda: any(c == sam for _, c, _ in posts[k:])); time.sleep(3)
     def doctor(what):
-        t = time.time(); r = subprocess.run([exe, 'doctor', '--bundle', str(root), '--json'], env=env, capture_output=True, text=True, timeout=300)
-        print(f'\n## doctor, {what}: {time.time()-t:.1f} s, exit {r.returncode}')
-        try: found = [d for d in json.loads(r.stdout)['data']['diagnostics'] if d['code'] == 'imessage_arrived_late']
+        r = subprocess.run([exe, 'doctor', '--bundle', str(root), '--json'], env=env, capture_output=True, text=True, timeout=300)
+        print(f'\n## doctor, {what}: exit {r.returncode}')
+        try: d = json.loads(r.stdout)['data']
         except (ValueError, KeyError): print(r.stdout[-1500:], r.stderr[-1500:]); return
-        print('imessage says:', [x['says'] for x in json.loads(r.stdout)['data']['senses']])
-        for d in found: print(json.dumps(d, indent=1))
-        if not found: print('no late-text finding')
+        probe = d.get('self_healing', {}).get('imessage_probe') or {}
+        print('counts:', {k: probe.get(k) for k in ('ok', 'consecutive_send_failures', 'unanswered_sends', 'last_error')})
+        print('imessage line:', [(x.get('ok'), x['says']) for x in d['senses'] if x['sense'] == 'imessage'])
+        for x in d['diagnostics']:
+            if 'imessage' in json.dumps(x).lower(): print(' ', x['severity'], x['code'], '|', x['message'][:300], '|', x.get('repair', '')[:300])
         sys.stdout.flush()
-    doctor('this Mac as it is')
-    if sys.platform == 'darwin' and '--full' in sys.argv:
-        def freeze():
-            while not stop.is_set():
-                subprocess.run(['sudo', '-n', 'pkill', '-STOP', '-x', 'ctkd'], capture_output=True); time.sleep(.02)
-        th = threading.Thread(target=freeze); th.start(); time.sleep(1)
-        print('ctkd now:', subprocess.run('ps ax -o pid,stat,comm | grep [c]tkd', shell=True, capture_output=True, text=True).stdout.strip())
-        doctor('its key helper held still, as on a full Mac')
-        print('ctkd then:', subprocess.run('ps ax -o pid,stat,comm | grep [c]tkd', shell=True, capture_output=True, text=True).stdout.strip())
-        stop.set(); th.join(); subprocess.run(['sudo', '-n', 'pkill', '-CONT', '-x', 'ctkd'])
-        time.sleep(2); doctor('the helper going again')
+    def send(who, text, arrives):
+        fate[text] = arrives; k = len(posts)
+        say(SAM, '/tool send_message ' + json.dumps({"sense": "imessage", "conversation_id": f"iMessage;-;{who}", "text": text}))
+        wait('the tool answer', lambda: any(c == sam for _, c, _ in posts[k:]), 180)
+        print(f'\n# slow text {text!r}: posted {sum(t == text for *_, t in posts)} time(s). The agent was told:')
+        print('\n'.join(t for _, c, t in posts[k:] if c == sam)[:900], flush=True)
+    doctor('before any slow text')
+    send(JO, 'The gate opens at nine.', True); send(JO, 'Bring the blue key.', True)
+    doctor('right after two slow texts')
+    time.sleep(100); doctor('100 s later, Messages shows both delivered')
+    send(KIT, 'The gate shuts at ten.', False)
+    time.sleep(100); doctor('100 s after a slow text that Messages shows as failed')
+    print('posts', [(c[-4:], t[:40]) for _, c, t in posts], 'other', sorted(set(other)))
 finally:
     stop.set()
     for x in (q, p):

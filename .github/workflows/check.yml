@@ -1,15 +1,16 @@
-name: probe-4684-released
+name: probe-4686-released
 on: push
 permissions: {contents: read}
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy: {fail-fast: false, matrix: {v: [2.0.52, 2.0.64]}}
+    strategy: {fail-fast: false, matrix: {v: [2.0.329, 2.0.344]}}
     steps:
       - uses: actions/checkout@v4
       - env: {GH_TOKEN: '${{ github.token }}'}
         run: |
-          gh release download v2-${{ matrix.v }} -R ourostack/ouroboros -p '*aarch64-apple-darwin.tar.gz'
+          gh release download v2-${{ matrix.v }} -R ourostack/ouroboros -p '*x86_64-unknown-linux-gnu.tar.gz'
           tar xzf *.tar.gz
-          python3 check.py ouro-v2-v2-${{ matrix.v }}-aarch64-apple-darwin --full
+          ls ouro-v2-v2-${{ matrix.v }}-x86_64-unknown-linux-gnu
+          python3 check.py ouro-v2-v2-${{ matrix.v }}-x86_64-unknown-linux-gnu
