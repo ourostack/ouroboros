@@ -3689,6 +3689,7 @@ impl Daemon {
             "mcp_servers": self.mcp_tools.status_snapshot(),
             "active_turns": self.active_turns(effective_host),
             "habit_workers": self.habit_runs.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+            "habits_after_person": self.habits_after_person.lock().unwrap_or_else(PoisonError::into_inner).keys().collect::<Vec<_>>(),
             "habits_held_since_ms": self.habits_after_person.lock().unwrap_or_else(PoisonError::into_inner).clone(),
             "running_habits": running_habits,
             "running_habits_elsewhere": self.copies().map(|c| c.running_habits()).unwrap_or_default(),

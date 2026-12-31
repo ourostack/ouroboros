@@ -2753,15 +2753,21 @@ fn background_turns_let_a_persons_turn_get_ready_first() {
     // `look`, due at noon, waits on purpose. Doctor says it is late only once it would have
     // started all the same, in this process or in one that reads this one's status.
     let live = daemon.status().unwrap();
+    assert_eq!(live["habits_after_person"], json!(["look"]));
     assert_eq!(live["habits_held_since_ms"], json!({"look": now}));
+    // A daemon from before says only which it holds back.
+    let mut older = live.clone();
+    (older.as_object_mut().unwrap()).remove("habits_held_since_ms");
     for (after_ms, late) in [(5 * 60_000 + 30_000, false), (5 * 60_000 + 30_001, true)] {
         let at = Arc::new(ManualClock::new(now + after_ms));
         let other = Daemon::open(&root).unwrap().with_clock(at);
-        let report = other.doctor_with_status(Some(&live));
-        let named = (report["diagnostics"].as_array().unwrap().iter()).any(|d| {
-            d["code"] == "habit_late" && d["message"].as_str().unwrap().contains("`look`")
-        });
-        assert_eq!(named, late, "{after_ms}: {report}");
+        for live in [&live, &older] {
+            let report = other.doctor_with_status(Some(live));
+            let named = (report["diagnostics"].as_array().unwrap().iter()).any(|d| {
+                d["code"] == "habit_late" && d["message"].as_str().unwrap().contains("`look`")
+            });
+            assert_eq!(named, late, "{after_ms}: {report}");
+        }
     }
 
     // Held for a minute, it isn't late in this process either.
@@ -2888,6 +2894,7 @@ fn after_an_outage_a_persons_turn_still_gets_ready_first() {
     }
     // Held back on purpose, so doctor doesn't call it late.
     let live = daemon.status().unwrap();
+    assert_eq!(live["habits_after_person"], json!(["look"]));
     assert_eq!(live["habits_held_since_ms"], json!({"look": now}));
     for report in [daemon.doctor(), daemon.doctor_with_status(Some(&live))] {
         let diagnostics = report["diagnostics"].as_array().unwrap();
@@ -2921,10 +2928,7 @@ fn a_run_of_people_holds_background_turns_back_for_five_minutes_at_most() {
     let clock = Arc::new(ManualClock::new(now));
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
     let store = daemon.arc_store().unwrap();
-    for n in 0..40 {
-        let task = due_task(&format!("job-{n:03}"), now - 4 * 3_600_000, true);
-        store.create_scheduled_task(&task).unwrap();
-    }
+    let due = now - 4 * 3_600_000;
     let sam = sams_chat(&daemon, clock.clone());
     let scheduler = BackgroundScheduler::new(
         Arc::clone(&daemon),
@@ -2947,6 +2951,12 @@ fn a_run_of_people_holds_background_turns_back_for_five_minutes_at_most() {
         now += after_ms;
         ran
     };
+    // With nothing due, nobody waits for anybody.
+    assert_eq!(ran_at(&["1", "2", "3", "4", "5", "6"], 6, 0), [0; 6]);
+    for n in 0..40 {
+        let task = due_task(&format!("job-{n:03}"), due, true);
+        store.create_scheduled_task(&task).unwrap();
+    }
     assert_eq!(
         ran_at(&["a", "b", "c", "d", "e", "f"], 6, 0),
         [0, 0, 0, 0, 0, 8]
@@ -2955,6 +2965,68 @@ fn a_run_of_people_holds_background_turns_back_for_five_minutes_at_most() {
     // Then the computer sleeps for an hour, with someone waiting before and after.
     assert_eq!(ran_at(&["g"], 1, 3_600_000), [0]);
     assert_eq!(ran_at(&["h"], 1, 0), [0]);
+    sam.ends();
+}
+
+/// Can't be asked while the flag is set.
+struct Out(RecordingModel, std::sync::atomic::AtomicBool);
+
+impl ModelExecutor for Out {
+    fn not_yet(&self) -> Option<ouro_core::exec::NotYet> {
+        (self.1.load(std::sync::atomic::Ordering::SeqCst)).then(|| ouro_core::exec::NotYet {
+            provider: "test".into(),
+            why: "its sign-in can't be read yet".into(),
+        })
+    }
+
+    fn complete(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        self.0.complete(request, cancel)
+    }
+}
+
+/// While its model is out a habit waits for that, not for the people who write meanwhile. Doctor
+/// says it is late, and whoever writes when the model is back still comes first.
+#[test]
+fn a_model_outage_uses_up_no_habits_wait_and_hides_no_late_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "out", json!({}));
+    let mut now = parse_iso8601_utc_ms("2026-12-10T12:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(now));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let habit = "---\ntitle: Look\ncadence: 1h\nstatus: active\nlastRun: 2026-12-10T11:00:00Z\n---\nLook around.\n";
+    write_file(&root, "habits/look.md", habit);
+    let model = Arc::new(Out(RecordingModel::new(), true.into()));
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        model.clone() as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    let sam = sams_chat(&daemon, clock.clone());
+    for minute in 0..30 {
+        if minute % 4 == 0 {
+            sam.writes(&format!("chat-{minute}"), now);
+        }
+        assert_eq!(scheduler.tick().habits_ran, [""; 0]);
+        clock.advance(60_000);
+        now += 60_000;
+    }
+    let live = daemon.status().unwrap();
+    let report = daemon.doctor_with_status(Some(&live));
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|d| d["code"] == "habit_late"),
+        "{diagnostics:?}"
+    );
+    model.1.store(false, std::sync::atomic::Ordering::SeqCst);
+    let turn = sam.writes("back", now);
+    assert_eq!(scheduler.tick().habits_ran, [""; 0]);
+    turn.set_ready(true);
+    clock.advance(3 * 60_000);
+    assert_eq!(scheduler.tick().habits_ran, ["look"]);
     sam.ends();
 }
 
