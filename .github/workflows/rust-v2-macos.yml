@@ -5,11 +5,16 @@ name: rust-v2-macos
 # Its answer is the check `rust-v2 on macOS` on the commit it tested. A run stops within a minute when no build needs a Mac.
 
 on:
+  # rust-v2.yml asks from the merge queue. The run is main's and not the asking build's, so it outlives that build.
   workflow_dispatch:
+  # When a Mac dies and nothing new is queued, nobody else would ask.
+  schedule:
+    - cron: "*/15 * * * *"
   pull_request:
     paths:
       - "engine/tools/*queue_macos*"
       - ".github/workflows/rust-v2-macos.yml"
+      - ".github/workflows/rust-v2.yml"
 
 permissions:
   contents: read
@@ -23,7 +28,7 @@ jobs:
     # Never `rust (macos-latest)`, and never red for a failed test: this run belongs to the build that asked, and it's mostly
     # others that were tested. The check on each one's commit says what happened.
     name: a Mac for the merge queue
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 350
     permissions:
@@ -70,3 +75,22 @@ jobs:
             engine/tools
             .github/workflows
       - run: python3 engine/tools/test_queue_macos.py
+
+  look:
+    name: ask for a Mac if a build needs one
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      checks: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          filter: blob:none
+          sparse-checkout: engine/tools
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ASK_FROM: main
+        run: python3 engine/tools/queue_macos.py ask

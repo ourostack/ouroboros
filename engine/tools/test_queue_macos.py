@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Which queued build a Mac tests, and what its answer means."""
 
+import os
 import random
+import re
 import unittest
 from unittest import mock
 
@@ -138,6 +140,14 @@ class Say(unittest.TestCase):
         self.assertEqual(self.says(build(1, "e1", "P", others="SUCCESS")), [("c1", q.WHOLE, "success", "Linux and Windows passed, and a Mac passed the same engine in the build of #1")])
         self.assertEqual(self.says(build(1, "e0", others="SUCCESS"))[0][2:], ("success", "Linux and Windows passed, and main has the same engine"))
         self.assertEqual(self.says(build(1, "e1", "P"), build(2, "e1", others="SUCCESS"))[0][:3], ("c2", q.WHOLE, "success"))
+
+    def test_the_queues_own_jobs_never_say_rust_v2(self):
+        """Only `settle` may, because it looks for a Mac's pass. A job with that name would let a change land on Linux and Windows alone."""
+        with open(os.path.join(os.path.dirname(__file__), "../../.github/workflows/rust-v2.yml")) as f:
+            gate = re.search(r"\n  gate:\n(.+?)\n    steps:\n", f.read(), re.S)[1]
+        self.assertIn(f"name: ${{{{ github.event_name == 'merge_group' && '{q.OTHERS}' || ", gate)
+        # Skipped, its name isn't worked out, so it would never report.
+        self.assertRegex(gate, r"(?m)^    if: always\(\)$")
 
     def test_it_says_a_thing_once(self):
         self.assertEqual(self.says(build(1, "e1", "P", others="SUCCESS", whole=[("SUCCESS", "")])), [])
