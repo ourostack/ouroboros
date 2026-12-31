@@ -929,6 +929,14 @@ fn a_peer_whose_program_is_gone_is_left_to_its_machines_owner() {
     assert!(back[0].starts_with("a2a Slugger program-back"), "{back:?}");
     assert!(wake().prompt.contains("restart the agent's daemon"));
     assert_eq!(says(gone).len(), 1, "a second loss is news");
+    down.set(None);
+    let back: Vec<String> = (0..DARK_AFTER).flat_map(|_| says(json!({}))).collect();
+    assert_eq!(back.len(), 1, "{back:?}");
+    let text = wake().prompt;
+    assert!(
+        !text.contains("answered ssh"),
+        "said before the loss: {text}"
+    );
 }
 
 #[test]

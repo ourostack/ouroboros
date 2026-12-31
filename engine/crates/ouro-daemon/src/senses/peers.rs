@@ -162,7 +162,7 @@ pub struct Seen {
     /// It is dark, and the agent was told that.
     #[serde(default)]
     pub program_told: bool,
-    /// Checks in a row that found the program there again since.
+    /// Checks that found the program there again since.
     #[serde(default)]
     pub program_back: u32,
     /// How many checks it may miss for the planned work last seen on its machine.
@@ -645,6 +645,8 @@ pub fn observe(
             // What the agent was told to do, such as a restart, can't work.
             let news = !seen.program_told;
             (seen.program_told, seen.program_back) = (true, 0);
+            // What its machine said over ssh was true before the loss.
+            (seen.down, seen.daemon_down) = (0, false);
             return news.then(|| line("program-gone")).flatten();
         }
         // Its sense no longer says so, or `ouro-v2` itself answered ssh. The daemon gets time to
