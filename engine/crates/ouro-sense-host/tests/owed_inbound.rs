@@ -540,7 +540,11 @@ fn a_silent_recovery_does_not_mark_a_cut_follow_up_unanswered() {
         .unwrap();
     started_rx.recv_timeout(T).unwrap();
     client
-        .send_inbound(&in_group("silent-question", "juno-ext", &"paste ".repeat(500)))
+        .send_inbound(&in_group(
+            "silent-question",
+            "juno-ext",
+            &"paste ".repeat(500),
+        ))
         .unwrap();
     continue_tx.send(()).unwrap();
     assert!(d.rig.host.wait_idle(T));
