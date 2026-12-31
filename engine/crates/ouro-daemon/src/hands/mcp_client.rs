@@ -2945,7 +2945,7 @@ impl McpClientTools {
     /// Starts the server that lists `tool` again if it is down, waiting as long as a call to it
     /// would. Returns why it isn't up.
     pub(crate) fn revive(&self, tool: &str) -> Option<String> {
-        let route = self.route(tool)?;
+        let route = self.lock_inner().routes.get(tool).cloned()?;
         match self.live_client(&route.server, tool, None) {
             Err(NotLive::Down { down, outcome }) => {
                 Some(self.redactor.redact(&format!("{down}. {outcome}")))

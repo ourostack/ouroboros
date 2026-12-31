@@ -5,7 +5,7 @@
 
 use super::{
     Client, Connection, McpEntryTransport, McpServerEntry, Server, ServerSlot, ServerState,
-    Servers, Startup, Status, parse_entries,
+    Servers, Startup, Status, parse_entries, unless_it_panics,
 };
 use crate::agent_json::{McpEdit, edit_mcp};
 use crate::friends_living::FRIENDS_PACKAGE as FRIENDS;
