@@ -43,17 +43,33 @@ impl Report {
             Ok(turn) => turn,
         };
         if let Some(asked) = turn.get("approval").filter(|a| !a.is_null()) {
-            let tool = asked["tool"].as_str().unwrap_or("tool");
-            let call = super::tool_label(tool, &asked["arguments"]);
-            return Self::Approval(format!("Approval needed: {call}"));
+            return Self::approval(asked);
         }
         let text = turn["text"].as_str().unwrap_or("");
         let said = text.lines().find(|line| !line.trim().is_empty());
+        let early = match turn["status"].as_str().unwrap_or("") {
+            "loop_broken" => "The turn repeated itself and was stopped",
+            "budget_exceeded" => "The turn reached its token budget",
+            "timed_out" => "The turn ran out of time",
+            "abandoned" => "The turn was given up",
+            _ => "",
+        };
+        if !early.is_empty() {
+            let why = said.map(|line| format!(": {line}")).unwrap_or_default();
+            return Self::Failed(format!("{early}{why}"));
+        }
         match (turn["status"].as_str(), said) {
             (Some("cancelled"), _) | (_, None) => Self::Idle,
             (Some("refused"), Some(line)) => Self::Failed(line.into()),
             (_, Some(line)) => Self::Done(line.into()),
         }
+    }
+
+    /// `asked` is still waiting for the person.
+    pub(super) fn approval(asked: &Value) -> Self {
+        let tool = asked["tool"].as_str().unwrap_or("tool");
+        let call = super::tool_label(tool, &asked["arguments"]);
+        Self::Approval(format!("Approval needed: {call}"))
     }
 
     fn sequence(&self, title: &str) -> String {
@@ -91,6 +107,7 @@ fn plain(text: &str, max: usize) -> String {
 pub(super) struct ProgramStatus {
     on: bool,
     working: bool,
+    asking: bool,
     last: String,
 }
 
@@ -109,12 +126,18 @@ impl ProgramStatus {
         self.working
     }
 
+    /// Whether an approval was the last thing reported.
+    pub(super) fn asking(&self) -> bool {
+        self.asking
+    }
+
     /// What to write for `report`; `None` when the terminal reads none or already knows.
     pub(super) fn tell(&mut self, report: &Report, title: &str) -> Option<String> {
         if !self.on {
             return None;
         }
         self.working = matches!(report, Report::Working(_));
+        self.asking = matches!(report, Report::Approval(_));
         let sequence = report.sequence(title);
         if sequence == self.last {
             return None;
@@ -168,6 +191,14 @@ mod tests {
             Report::Failed("no network".into())
         );
         assert_eq!(Report::ended(Err("cancelled"), true), Report::Idle);
+        assert_eq!(
+            ended(json!({"status": "timed_out", "text": ""})),
+            Report::Failed("The turn ran out of time".into())
+        );
+        assert_eq!(
+            ended(json!({"status": "loop_broken", "text": "same call"})),
+            Report::Failed("The turn repeated itself and was stopped: same call".into())
+        );
     }
 
     #[test]

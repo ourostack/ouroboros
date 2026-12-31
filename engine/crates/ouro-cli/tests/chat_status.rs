@@ -121,19 +121,11 @@ fn a_chat_in_orca_reports_each_change_of_what_it_is_doing() {
     let mut chat = Terminal::open(dir.path(), &[("ORCA_PANE_KEY", "tab:1")]);
     chat.type_until("", "ouro[");
     chat.type_until("hello\r", "state=done");
-    chat.type_until("/tool list_skills {}\r", "state=done");
     chat.type_until("/quit\r", "state=clear\x1b\\");
     let reports = chat.reports();
     let states: Vec<&str> = reports.iter().map(|(state, _)| state.as_str()).collect();
-    assert_eq!(
-        states,
-        [
-            "idle", "working", "done", "working", "working", "done", "clear"
-        ],
-        "{reports:?}"
-    );
+    assert_eq!(states, ["idle", "working", "done", "clear"], "{reports:?}");
     assert_eq!(reports[2].1, "synthetic reply: hello");
-    assert_eq!(reports[4].1, "Using list skills");
 }
 
 #[test]

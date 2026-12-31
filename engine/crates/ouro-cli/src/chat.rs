@@ -1247,6 +1247,22 @@ impl<'e> Chat<'e> {
         self.transcript.push(entry);
     }
 
+    /// The approval this session still waits for.
+    fn approval_left(&self) -> Option<Report> {
+        let waiting = self.backend.session_approvals(&self.session).ok()?;
+        waiting.first().map(Report::approval)
+    }
+
+    /// Reports how a decision ended: one that failed can leave the approval waiting.
+    fn report_decision(&mut self, result: Result<&Value, &str>, stopped: bool) {
+        let ended = Report::ended(result, stopped);
+        let left = match ended {
+            Report::Failed(_) => self.approval_left(),
+            _ => None,
+        };
+        self.report(&left.unwrap_or(ended));
+    }
+
     fn run<'s>(&mut self, scope: &'s Scope<'s, 'e>) {
         if self.out.rich {
             // Bracketed paste: a pasted block arrives as one message, new lines and all.
@@ -1279,6 +1295,11 @@ impl<'e> Chat<'e> {
             };
             if !self.handle(scope, &line) {
                 break;
+            }
+            // The command, or another client, may have settled the approval it waited for.
+            if self.status.asking() {
+                let left = self.approval_left();
+                self.report(&left.unwrap_or(Report::Idle));
             }
         }
         self.report(&Report::Closed);
@@ -2069,10 +2090,12 @@ impl<'e> Chat<'e> {
             Err(_) => "failed".to_string(),
         };
         let stopped = run.stopping && (result.is_err() || status == "cancelled");
-        self.report(&Report::ended(
-            result.as_ref().map_err(String::as_str),
-            stopped,
-        ));
+        let ended = result.as_ref().map_err(String::as_str);
+        if matches!(run.job, Job::Decide { .. }) {
+            self.report_decision(ended, stopped);
+        } else {
+            self.report(&Report::ended(ended, stopped));
+        }
         // Calls still open: the one the turn paused on waits, the rest stopped with the turn.
         for row in std::mem::take(&mut run.tools) {
             let end = match &approval {
@@ -2564,9 +2587,6 @@ impl<'e> Chat<'e> {
                 }
             }
         }
-        if errors.is_empty() {
-            self.report(&Report::Idle);
-        }
         self.command(json!({
             "type": "command",
             "command": "/cancel",
@@ -2863,10 +2883,7 @@ impl<'e> Chat<'e> {
         let result =
             self.backend
                 .decide_approval(cp, dg, approved, &self.session, self.lane, self.trust);
-        self.report(&Report::ended(
-            result.as_ref().map_err(String::as_str),
-            false,
-        ));
+        self.report_decision(result.as_ref().map_err(String::as_str), false);
         match result {
             Ok(v) => {
                 self.account(&v);
@@ -3494,9 +3511,13 @@ should-not-run
             .with_tools(Box::new(Wire(Arc::clone(&ran))));
         let backend = ChatBackend::Local {
             daemon: &daemon,
-            model: Arc::new(SyntheticModel),
+            model: Arc::new(Scripted::new(vec![vec![
+                ModelEvent::Block(ContentBlock::tool_use("t1", "wire_money", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]])),
         };
-        let mut script = Cursor::new(b"/tool wire_money {}\n/cancel\n/quit\n".to_vec());
+        let mut script =
+            Cursor::new(b"pay him\n/approvals approve no-such-id 00\n/cancel\n/quit\n".to_vec());
         let mut written = Vec::new();
         chat_loop(
             &backend,
@@ -3515,9 +3536,17 @@ should-not-run
             .skip(1)
             .map(|rest| rest.split([':', '\x1b']).next().unwrap())
             .collect();
-        let expected = ["idle", "working", "working", "blocked", "idle", "clear"];
+        let expected = [
+            "idle", "working", "working", "blocked", "working", "blocked", "idle", "clear",
+        ];
         assert_eq!(states, expected, "{written:?}");
         assert!(written.contains("blocked:kind=permission:app=ouro:msg="));
+        let using = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "Using wire money",
+        );
+        assert!(written.contains(&using), "{written:?}");
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 
     #[test]
