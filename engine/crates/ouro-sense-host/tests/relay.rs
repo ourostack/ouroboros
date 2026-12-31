@@ -1991,6 +1991,27 @@ fn a_line_said_in_other_words_wakes_nobody_only_when_those_words_went_out() {
     }
 }
 
+/// A reminder's own send key gets no receipt when the chat says it in other words, so it is put on
+/// record here, or its schedule reports it as never delivered.
+#[test]
+fn a_reminder_said_in_other_words_is_put_on_record_as_delivered() {
+    for (reply, said) in [(REWORDED, true), ("Safe trip!", false)] {
+        let then: Then = Box::new(move |rig, _| {
+            names(rig, &[REWORDED]);
+            TurnReply::Text(reply.into())
+        });
+        let chat = Chat::running(true, then);
+        let mut reminder = handed(GATE, "h30");
+        reminder.from = "scheduled:gate-1";
+        let relayed = chat.rig.host.relay("chat", "c1", &reminder, Trust::Family);
+        assert_eq!(relayed, Ok(Relayed::Handed));
+        let rig = chat.rig.clone();
+        chat.end();
+        let sent = rig.store.flag("relay-sent:chat:chat-dm:relay:h30");
+        assert_eq!(sent.unwrap(), said, "{reply}");
+    }
+}
+
 /// The attempt that read the line failed after it wrote something. The next one can still name its
 /// words, though it wasn't handed the line itself.
 #[test]

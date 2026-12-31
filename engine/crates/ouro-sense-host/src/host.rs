@@ -1751,7 +1751,8 @@ impl Host {
             ))
             .is_some(),
         };
-        if said {
+        // A reminder's own send key never gets a receipt when the chat said it in its own message.
+        let confirmed = || {
             if handed.from.starts_with("scheduled:")
                 && let Err(error) = store.confirm_relay(&job.key, self.now())
             {
@@ -1760,7 +1761,10 @@ impl Host {
                 self.book_replay(job, ctx.attempt);
                 return false;
             }
-            return true;
+            true
+        };
+        if said {
+            return confirmed();
         }
         let texts = |sends: &[&[(u64, String)]]| -> Vec<String> {
             let sends = sends.iter().flat_map(|sends| sends.iter());
@@ -1776,6 +1780,9 @@ impl Host {
                     ctx.attempt,
                     &format!("could not keep how it was said: {error}"),
                 );
+                return false;
+            }
+            if !confirmed() {
                 return false;
             }
             let sense = [("sense_id", json!(job.sense_id))];
