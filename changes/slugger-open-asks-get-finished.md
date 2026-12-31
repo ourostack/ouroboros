@@ -1,0 +1,3 @@
+- `track_promise` asks for steps that can each be finished and told by itself, so one "tell them" step no longer keeps finished news waiting for the slowest part.
+- Agents are told to track what somebody says yes to, as well as what they ask for. A yes in the middle of other talk used to be saved about half the time.
+- An issue an agent files for something a person asked for or agreed to says so, with the date, so whoever hands out work can see that a person is waiting for it.
