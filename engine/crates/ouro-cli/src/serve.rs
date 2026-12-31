@@ -6,7 +6,7 @@
 use crate::serve_v1::V1Link;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{ModelExecutor, OsRng, Trust, random_hex};
-use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, DaemonMcpDriver, read_descriptor};
+use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, DaemonMcpDriver};
 use ouro_mcp::{
     AppView, CallContext, ChangeKind, DEFAULT_MAX_BODY, HttpServer, McpError, McpServer,
     OuroBackend, PromptInfo, PromptOutput, ResourceContent, ResourceInfo, ResourceTemplateInfo,
@@ -97,15 +97,30 @@ impl LiveMcpDriver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let first_err = match f(&current.client) {
-            Ok(v) => return Ok(v),
-            Err(e) => e,
+        let may_send = current.descriptor.as_ref().is_none_or(|desc| {
+            #[cfg(windows)]
+            {
+                desc.may_contact(&self.bundle_root)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = desc;
+                true
+            }
+        });
+        let first_err = if may_send {
+            match f(&current.client) {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            }
+        } else {
+            "no daemon is running for this bundle; start it with `ouro-v2 up`".into()
         };
         // The daemon may have restarted on a new port or token: reread daemon.json once.
-        let Some(desc) = read_descriptor(&self.bundle_root) else {
+        let Some(desc) = crate::contact_descriptor(&self.bundle_root) else {
             if current.descriptor.is_none() {
                 return Err(format!(
-                    "no daemon is running for this bundle ({} has no state/daemon.json); start \
+                    "no daemon is running for this bundle ({} has no state/daemon.json for this bundle); start \
                      it with `ouro-v2 up`",
                     self.bundle_root.display()
                 ));
@@ -338,7 +353,7 @@ impl McpDriver {
             Self::Live(d) => {
                 let root = d.bundle_root.clone();
                 Box::new(move |tool, ok, session| {
-                    if let Some(desc) = read_descriptor(&root) {
+                    if let Some(desc) = crate::contact_descriptor(&root) {
                         let _ = ControlClient::from_descriptor(&desc)
                             .record_use("mcp", tool, ok, session);
                     }
@@ -642,6 +657,51 @@ mod tests {
             key_of(&second[0], "idempotency_key")
         );
         assert_eq!(second[0].path, "/v1/actions/delegate");
+    }
+
+    #[test]
+    fn a_foreign_cached_daemon_does_not_block_a_valid_replacement() {
+        if !cfg!(windows) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(&dir.path().join("current"));
+        let other = bundle(&dir.path().join("other"));
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let other_daemon = Arc::new(Daemon::open(&other).unwrap());
+        let start = |daemon| {
+            ouro_daemon::ControlServer::start(
+                daemon,
+                Arc::new(ouro_daemon::SyntheticModel),
+                None,
+                ouro_daemon::ControlConfig::default(),
+            )
+            .unwrap()
+        };
+        let current_server = start(Arc::clone(&daemon));
+        let other_server = start(other_daemon);
+        let old = ouro_daemon::read_descriptor(&other).unwrap();
+        let mock = MockDaemon::start(
+            "replacement",
+            vec![Reply::Json(
+                200,
+                json!({"ready": true, "source": "replacement"}),
+            )],
+        );
+        let mut replacement = ouro_daemon::read_descriptor(&root).unwrap();
+        replacement.addr.clone_from(&mock.addr);
+        replacement.token.clone_from(&mock.token);
+        write_descriptor(&root, &replacement).unwrap();
+        let driver = LiveMcpDriver::new(
+            daemon,
+            Some(old.clone()),
+            ControlClient::from_descriptor(&old),
+            LaneName::Outward,
+            Trust::Own,
+        );
+        assert_eq!(driver.status()["source"], "replacement");
+        assert_eq!(mock.requests().len(), 1);
+        drop((current_server, other_server));
     }
 
     #[test]

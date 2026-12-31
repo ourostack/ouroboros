@@ -2385,6 +2385,15 @@ fn ask_to_pause(client: &ControlClient, pause: bool) -> Result<(), String> {
 
 type Reach = (ouro_daemon::DaemonDescriptor, ControlClient);
 
+fn contact_descriptor(root: &Path) -> Option<ouro_daemon::DaemonDescriptor> {
+    let desc = read_descriptor(root)?;
+    #[cfg(windows)]
+    if !desc.may_contact(root) {
+        return None;
+    }
+    Some(desc)
+}
+
 /// The daemon a bundle's `state/daemon.json` names.
 pub(crate) enum Reached {
     Live(Box<ouro_daemon::DaemonDescriptor>, ControlClient),
@@ -2407,11 +2416,7 @@ impl Reached {
     /// Other callers treat it like any daemon that still runs but can't take their request.
     fn probe(root: &Path, wait: Duration) -> Result<Self, Box<ouro_daemon::DaemonDescriptor>> {
         loop {
-            let Some(desc) = read_descriptor(root) else {
-                return Ok(Self::Gone);
-            };
-            #[cfg(windows)]
-            if !desc.may_contact(root) {
+            let Some(desc) = contact_descriptor(root) else {
                 return Ok(Self::Gone);
             };
             let client = ControlClient::from_descriptor(&desc);
@@ -4218,7 +4223,7 @@ impl ToldDaemon {
             said: String::new(),
             restart: Vec::new(),
         };
-        let Some(desc) = read_descriptor(root) else {
+        let Some(desc) = contact_descriptor(root) else {
             return not_running;
         };
         match ControlClient::from_descriptor(&desc).reload_credential(provider) {
@@ -8493,11 +8498,11 @@ fn record_cli_use(p: &Parsed, exit: i32, wait: Duration) {
     let Some(root) = p.bundle.get() else {
         return;
     };
-    let Some(desc) = read_descriptor(root) else {
+    let Some(desc) = contact_descriptor(root) else {
         return;
     };
     #[cfg(windows)]
-    if !desc.may_contact(root) || (p.command == "down" && !desc.belongs_to_bundle(root)) {
+    if p.command == "down" && !desc.belongs_to_bundle(root) {
         return;
     }
     // A slow daemon counts it later; the person has their answer and shouldn't wait for that.
@@ -8539,6 +8544,47 @@ pub(crate) mod tests {
             matches!(reader.ended(), Some(early_end::Ended::Because(error)) if error.problem == why)
         );
         assert!(root.join("state/daemon.start-failed.json").exists());
+    }
+
+    #[test]
+    fn a_copied_daemon_record_is_not_used_for_credential_reload() {
+        if !cfg!(windows) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("original.ouro");
+        std::fs::create_dir_all(root.join("psyche")).unwrap();
+        std::fs::write(
+            root.join("agent.json"),
+            json!({
+                "name": "keeper",
+                "outward": {"provider": "synthetic", "model": "synthetic-1"},
+                "inner": {"provider": "synthetic", "model": "synthetic-1"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let server = ouro_daemon::ControlServer::start(
+            daemon,
+            Arc::new(ouro_daemon::SyntheticModel),
+            None,
+            ouro_daemon::ControlConfig::default(),
+        )
+        .unwrap();
+        let copy = dir.path().join("copy.ouro");
+        std::fs::create_dir_all(copy.join("state")).unwrap();
+        std::fs::copy(
+            root.join("state/daemon.json"),
+            copy.join("state/daemon.json"),
+        )
+        .unwrap();
+        assert!(contact_descriptor(&root).is_some());
+        assert!(contact_descriptor(&copy).is_none());
+        assert_eq!(ToldDaemon::tell(&copy, "anthropic").state, "not-running");
+        assert_eq!(restart_cli::turns_running(&copy), Some(0));
+        drop(server);
     }
 
     #[test]

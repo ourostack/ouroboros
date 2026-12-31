@@ -508,9 +508,11 @@ fn mcp_serve_without_a_daemon_runs_no_turn_of_its_own() {
     );
 }
 
-#[cfg(windows)]
 #[test]
 fn mcp_serve_on_a_copy_does_not_contact_the_original_daemon() {
+    if !cfg!(windows) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(&dir.path().join("original"));
     let daemon = Arc::new(ouro_daemon::Daemon::open(&root).unwrap());
@@ -547,5 +549,44 @@ fn mcp_serve_on_a_copy_does_not_contact_the_original_daemon() {
     );
     let conversations = daemon.list_conversations().unwrap();
     assert_eq!(conversations["conversations"].as_array().unwrap().len(), 0);
+
+    let spy = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let mut copied_record = ouro_daemon::read_descriptor(&copy).unwrap();
+    copied_record.addr = spy.server_addr().to_string();
+    ouro_daemon::write_descriptor(&copy, &copied_record).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let requests = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            loop {
+                match spy.recv_timeout(Duration::from_millis(50)).unwrap() {
+                    Some(request) => {
+                        requests.lock().unwrap().push(request.url().to_string());
+                        let _ = request.respond(tiny_http::Response::empty(503));
+                    }
+                    None if stop.load(std::sync::atomic::Ordering::Relaxed) => break,
+                    None => {}
+                }
+            }
+        });
+        mcp_session(
+            &["mcp-serve", "--bundle", copy.to_str().unwrap()],
+            &[("status", json!({})), ("ouro_status", json!({}))],
+        );
+        call(
+            &[
+                "restart",
+                "--sense",
+                "cli",
+                "--bundle",
+                copy.to_str().unwrap(),
+                "--json",
+            ],
+            "",
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        worker.join().unwrap();
+    });
+    assert!(requests.lock().unwrap().is_empty(), "{requests:?}");
     drop(server);
 }
