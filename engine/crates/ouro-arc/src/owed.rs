@@ -193,7 +193,7 @@ chat AS NOT MATERIALIZED (
   AND json_type(i.payload, '$.params.transport_meta.relay') IS NULL
 ),
 owed AS MATERIALIZED (
-  SELECT c.seq, c.k, c.tr, c.conv, c.at, c.lost, c.last_error, c.machine_id
+  SELECT c.seq, c.k, c.tr, c.conv, c.at, c.lost, c.last_error, c.machine_id, c.unanswered
   FROM failed CROSS JOIN chat c ON c.seq = failed.seq
   WHERE c.words AND c.conv IS NOT NULL
   AND (c.unanswered OR (NOT c.settled AND (c.lost OR NOT c.replied)))
@@ -229,7 +229,7 @@ answered AS MATERIALIZED (
 SELECT o.k, o.tr, o.conv, i.payload, o.at, CASE WHEN o.lost THEN ?2 ELSE o.last_error END, o.machine_id
 FROM owed o JOIN inbound_journal i ON i.seq = o.seq
 JOIN answered a ON a.tr = o.tr AND a.conv = o.conv
-WHERE o.seq > a.s
+WHERE o.unanswered OR o.seq > a.s
 ORDER BY o.seq";
 
 impl ArcStore {
@@ -929,7 +929,7 @@ LEFT JOIN answered a ON a.tr = c.tr AND a.conv IS c.conv
 WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
   AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
   AND (c.unanswered OR (NOT c.settled AND (c.lost OR NOT c.replied)))
-  AND c.seq > coalesce(a.s, 0)
+  AND (c.unanswered OR c.seq > coalesce(a.s, 0))
 ORDER BY c.seq";
 
     /// Fills `store` with `n` messages in a few chats, whose turns, replies and flags are in every

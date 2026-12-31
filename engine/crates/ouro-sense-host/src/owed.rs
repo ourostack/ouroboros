@@ -61,6 +61,10 @@ const LOOK: &str = "owed-look:";
 const OWED_QUOTE_CHARS: usize = 1_000;
 const OWED_SHOWN: usize = 10;
 
+pub(super) fn quoted(owed: &[OwedMessage]) -> &[OwedMessage] {
+    &owed[owed.len().saturating_sub(OWED_SHOWN)..]
+}
+
 /// What a turn is told before it says again what an unconfirmed iMessage may have said.
 pub const CHECK_IMESSAGE: &str = "Check the chat first. Do not resend an unconfirmed iMessage. If you cannot tell whether it arrived, leave it alone.";
 
@@ -177,7 +181,7 @@ impl Host {
         if skip > 0 {
             out.push_str(&format!("({skip} older ones not shown)\n"));
         }
-        for m in &owed[skip..] {
+        for m in quoted(owed) {
             let params = &m.payload["params"];
             let who = self.sender_name(params);
             let unconfirmed = m.last_error.as_deref() == Some(REPLY_UNCONFIRMED);
@@ -254,6 +258,7 @@ impl Host {
                 self.quote_owed(owed)
             );
         }
+
         format!(
             "[harness: owed] Before the message below, these earlier messages in this chat never \
              got an answer that is known to have arrived:\n{}Answer them along with this one, \
@@ -261,6 +266,30 @@ impl Host {
              or repeat what your side turn is known to have told them.",
             self.quote_owed(owed)
         )
+    }
+
+    /// Keep messages omitted from a bounded quote owed across a later answer's cutoff.
+    pub(super) fn protect_unshown(&self, owed: &[OwedMessage]) -> bool {
+        let omitted = owed.len() - quoted(owed).len();
+        for message in &owed[..omitted] {
+            if let Err(e) = self
+                .inner
+                .store
+                .mark_unanswered(&message.inbound_key, self.now())
+            {
+                self.alert("owed_replay_failed", &message.inbound_key, &e.to_string());
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn clear_quoted(&self, owed: &[OwedMessage]) {
+        for message in quoted(owed) {
+            if let Err(e) = self.inner.store.clear_unanswered(&message.inbound_key) {
+                self.alert("owed_replay_failed", &message.inbound_key, &e.to_string());
+            }
+        }
     }
 
     /// What the turn that answers a chat's owed messages starts from. `again` when a try at them

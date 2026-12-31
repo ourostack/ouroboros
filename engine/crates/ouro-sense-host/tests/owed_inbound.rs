@@ -508,6 +508,58 @@ fn recovery_does_not_settle_a_follow_up_whose_question_was_cut_off() {
 }
 
 #[test]
+fn answering_the_newest_ten_does_not_settle_an_older_unshown_message() {
+    let (runner, seen) = model(|_| TurnReply::Text("Here are the answers.".into()));
+    let d = start(None, "v1", runner, T15);
+    for n in 0..11 {
+        let key = format!("chat:chat-dm:omitted-{n}");
+        let params = in_group(
+            &format!("omitted-{n}"),
+            "juno-ext",
+            &format!("Question {n}?"),
+        );
+        let payload = json!({"sense_id": "chat", "key": key, "params": params});
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        d.rig.store.record_inbound(&event, T15 + n).unwrap();
+        d.rig.store.begin_turn(&key, 1, T15 + n).unwrap();
+        d.rig.store.fail_turn(&key, "failed", 1).unwrap();
+    }
+    let (client, _) = connected(&d);
+    assert!(d.rig.host.wait_idle(T));
+    let turns = owed_turns(&seen);
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].contains("1 older ones not shown"));
+    assert!(!turns[0].contains("Question 0?"));
+    for n in 1..11 {
+        assert!(turns[0].contains(&format!("Question {n}?")));
+    }
+    let keys: Vec<_> = d
+        .rig
+        .store
+        .owed_in_chat("chat-dm", GROUP, 0)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.inbound_key)
+        .collect();
+    assert_eq!(keys, ["chat:chat-dm:omitted-0"]);
+    send(
+        &d,
+        &client,
+        &in_group("later", "juno-ext", "One more question?"),
+    );
+    assert!(owed_turns(&seen).last().unwrap().contains("Question 0?"));
+    assert!(
+        owed(&d).is_empty(),
+        "the later answer settles the shown question"
+    );
+    stop(d, client);
+}
+
+#[test]
 fn a_stale_owed_message_is_left_to_the_agents_judgment() {
     let (runner, _) = poisoned_build();
     let d = start(None, "v1", runner, T15);

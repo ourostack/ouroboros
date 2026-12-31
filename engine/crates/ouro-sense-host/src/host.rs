@@ -3352,16 +3352,26 @@ impl Host {
                 // Answered since it was queued.
                 return true;
             }
+            if !self.protect_unshown(&owed) {
+                return false;
+            }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             let brief = self.take_notes(ctx, &ck, &owed)
                 + &self.owed_replay_brief(&owed, self.tried_here(&ctx.job.key));
             let session_id = ctx.session_id.clone();
             let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
+            if finished
+                && !ctx.recovering
+                && (ctx.wrote
+                    || (ctx.sent > 0 && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent))))
+            {
+                self.clear_quoted(&owed);
+            }
             if finished && !ctx.recovering && ctx.rested {
                 // Shown them, it chose silence. One that goes on from saved steps may have been
                 // shown only its own.
                 let shown = if ctx.attempt == 1 {
-                    &owed[..]
+                    owed::quoted(&owed)
                 } else {
                     &owed[owed.len() - 1..]
                 };
@@ -3525,13 +3535,23 @@ impl Host {
         let owed = self.owed_here(p, &ctx.job.key);
         text.insert_str(0, &self.take_notes(ctx, &ck, &owed));
         if !owed.is_empty() {
+            if !self.protect_unshown(&owed) {
+                return false;
+            }
             ctx.check_imessage = owed.iter().any(|m| self.uncertain_imessage(m));
             ctx.preface = Some(self.owed_preface(&owed));
         }
         let session_id = ctx.session_id.clone();
         let pictures = ctx.job.read().filter_map(|file| file.picture.as_ref());
         let pictures = pictures.map(|(staged, _)| staged.clone()).collect();
-        self.run_model(ctx, &ck, &session_id, text, pictures)
+        let finished = self.run_model(ctx, &ck, &session_id, text, pictures);
+        if finished
+            && !ctx.recovering
+            && (ctx.wrote || (ctx.sent > 0 && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent))))
+        {
+            self.clear_quoted(&owed);
+        }
+        finished
     }
 
     /// The group `job` was sent in, if it was one.
@@ -4186,9 +4206,15 @@ impl Host {
         let ck = conv_key(&p.transport, &p.conversation_id);
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
-        let mut shown: Vec<String> = earlier.iter().map(|m| m.inbound_key.clone()).collect();
+        if !self.protect_unshown(&earlier) {
+            return;
+        }
+        let mut shown: Vec<String> = owed::quoted(&earlier)
+            .iter()
+            .map(|m| m.inbound_key.clone())
+            .collect();
         shown.push(ctx.job.key.clone());
-        let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
+        let earlier_quote = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
         let (asked, later) = self.recovery_messages(ctx, &ck, asked);
         // Side words about the first of the messages the turn took in say nothing of the rest.
         let joined = self.inner.store.joined_to(&ctx.job.key).unwrap_or_default();
@@ -4207,7 +4233,7 @@ impl Host {
             detail,
             streak,
             (&asked, &later),
-            earlier.as_deref(),
+            earlier_quote.as_deref(),
             &recent,
             self.now(),
             (heard, said.as_str()),
@@ -4235,6 +4261,7 @@ impl Host {
                 self.settle_read(&ck, &ctx.job.key, false);
                 return;
             }
+            self.clear_quoted(&earlier);
             if recovery_quote_is_whole(&asked) {
                 self.settle_owed(&ctx.job.key);
             } else if let Err(e) = self
