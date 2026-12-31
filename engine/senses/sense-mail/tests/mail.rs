@@ -1,11 +1,13 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ouro_sense_sdk::testing::{MockHost, PATIENCE};
-use ouro_sense_sdk::{Frame, Limits, MemorySink, NullSink, method};
+use ouro_sense_sdk::{
+    Frame, Limits, MemorySink, NullSink, OutboundKind, OutboundParams, RpcError, code, method,
+};
 use rsa::pkcs8::DecodePublicKey;
 use sense_mail::adapters::{
-    HeyAdapter, ImapAdapter, ImapConfig, ImapStream, MailAdapter, WorkSubstrateAdapter,
-    WorkSubstrateConfig,
+    HeyAdapter, ImapAdapter, ImapConfig, ImapStream, MailAdapter, MailOutboundRequest, MailPoll,
+    WorkSubstrateAdapter, WorkSubstrateConfig,
 };
 use sense_mail::contract::{
     EncryptedPayload, EnvelopeAlgorithm, InboundMailInput, InboundMailOutcome,
@@ -1152,4 +1154,151 @@ fn one_senders_waiting_mail_is_read_a_part_at_a_time() {
     let hey = HeyAdapter::new("hey", "ari@example.com");
     let hey = hey.waiting_from("bo@example.com", None).unwrap_err();
     assert!(hey.message.contains("only a hosted mailbox"), "{hey:?}");
+}
+
+struct HeyStandIn {
+    sent: Arc<std::sync::Mutex<Vec<String>>>,
+    fail_after_send: bool,
+}
+
+impl MailAdapter for HeyStandIn {
+    fn name(&self) -> &'static str {
+        "hey-stand-in"
+    }
+
+    fn poll_inbound(&self) -> Result<MailPoll, RpcError> {
+        Ok(MailPoll::default())
+    }
+
+    fn send_outbound(&self, req: &MailOutboundRequest) -> Result<String, RpcError> {
+        self.sent.lock().unwrap().push(req.idempotency_key.clone());
+        if self.fail_after_send {
+            return Err(RpcError::new(
+                code::RETRYABLE,
+                "the stand-in delivered the message but lost its confirmation",
+            ));
+        }
+        Ok(format!("hey-sent:{}", req.idempotency_key))
+    }
+}
+
+fn mail_outbound(host: &MockHost, key: &str) -> OutboundParams {
+    OutboundParams {
+        meta: host.meta(),
+        idempotency_key: key.into(),
+        transport: "mail".into(),
+        conversation_id: "friend@example.com".into(),
+        thread_id: None,
+        in_reply_to: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: "Hello from the stand-in".into(),
+        composed_ui: None,
+        attachments: vec![],
+    }
+}
+
+fn start_mail_with_receipt_path(
+    receipt_path: &std::path::Path,
+    connector: impl ouro_sense_sdk::transport::Connector + 'static,
+    adapter: Arc<HeyStandIn>,
+) -> MailSense {
+    let (_, pub_pem, _) = generate_rsa_keypair("receipt-test").unwrap();
+    let cfg = MailSenseConfig {
+        resolved_mailbox: sample_mailbox("k1", &pub_pem),
+        private_keys: BTreeMap::new(),
+        autonomy_policy: Some(MailAutonomyPolicy {
+            schema_version: 1,
+            policy_id: "p-receipt".into(),
+            agent_id: "assistant".into(),
+            mailbox_address: "assistant@ouro.bot".into(),
+            enabled: true,
+            kill_switch: false,
+            allowed_recipients: vec!["friend@example.com".into()],
+            allowed_domains: vec![],
+            max_recipients_per_message: 1,
+            rate_limit: MailAutonomyRateLimit {
+                max_sends: 5,
+                window_ms: 60_000,
+            },
+        }),
+        poll_interval: Duration::ZERO,
+        embedded_smtp_enabled: false,
+        threads_file: Some(receipt_path.to_path_buf()),
+    };
+    MailSense::start(
+        cfg,
+        "tok-mail-receipt",
+        Arc::new(connector),
+        adapter,
+        Arc::new(NullSink),
+    )
+    .unwrap()
+}
+
+fn send_mail(host: &MockHost, id: u64, key: &str) -> Result<serde_json::Value, RpcError> {
+    assert!(host.push(method::OUTBOUND, &mail_outbound(host, key), Some(id)));
+    loop {
+        match host.recv(Duration::from_secs(3)) {
+            Some(Frame::Response { id: got, outcome }) if got == id => return outcome,
+            Some(_) => {}
+            None => panic!("the mail sense gave no outbound response"),
+        }
+    }
+}
+
+#[test]
+fn a_receipt_survives_a_restart_when_the_host_loses_the_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipt_path = dir.path().join("threads.json");
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let adapter = Arc::new(HeyStandIn {
+        sent: sent.clone(),
+        fail_after_send: false,
+    });
+
+    let (first_host, first_connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let first = start_mail_with_receipt_path(&receipt_path, first_connector, adapter.clone());
+    assert!(first.client().wait_connected(Duration::from_secs(3)));
+    // The external send completes, but its reply is discarded to model a lost confirmation.
+    assert!(send_mail(&first_host, 81, "lost-confirmation").is_ok());
+    first.stop();
+
+    let (second_host, second_connector) =
+        MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let second = start_mail_with_receipt_path(&receipt_path, second_connector, adapter);
+    assert!(second.client().wait_connected(Duration::from_secs(3)));
+    let replay = send_mail(&second_host, 82, "lost-confirmation").unwrap();
+    assert_eq!(replay["external_message_id"], "hey-sent:lost-confirmation");
+    assert_eq!(sent.lock().unwrap().as_slice(), ["lost-confirmation"]);
+    second.stop();
+}
+
+#[test]
+fn an_unconfirmed_hey_send_is_not_retried_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipt_path = dir.path().join("threads.json");
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let adapter = Arc::new(HeyStandIn {
+        sent: sent.clone(),
+        fail_after_send: true,
+    });
+
+    let (first_host, first_connector) = MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let first = start_mail_with_receipt_path(&receipt_path, first_connector, adapter.clone());
+    assert!(first.client().wait_connected(Duration::from_secs(3)));
+    let first_error = send_mail(&first_host, 83, "uncertain-send").unwrap_err();
+    assert_eq!(first_error.code, code::UNCONFIRMED);
+    assert!(first_error.message.contains("Do not resend"));
+    first.stop();
+
+    let (second_host, second_connector) =
+        MockHost::new("tok-mail-receipt", Limits::default(), true);
+    let second = start_mail_with_receipt_path(&receipt_path, second_connector, adapter);
+    assert!(second.client().wait_connected(Duration::from_secs(3)));
+    let replay_error = send_mail(&second_host, 84, "uncertain-send").unwrap_err();
+    assert_eq!(replay_error.code, code::UNCONFIRMED);
+    assert!(replay_error.message.contains("Do not resend"));
+    assert_eq!(sent.lock().unwrap().as_slice(), ["uncertain-send"]);
+    second.stop();
 }

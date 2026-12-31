@@ -30,12 +30,13 @@ use crate::{MAX_A2A_REQUEST_BYTES, SENSE_ID, TRANSPORT, attachments};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OutboundKind, OutboundParams, RpcError,
-    SenseClient, SenseHandler, code, current_did, now_ms, past_dids,
+    Capabilities, ClientConfig, DeliveryReceipt, HostMeta, OffsetFile, OutboundKind,
+    OutboundParams, RpcError, SenseClient, SenseHandler, code, current_did, now_ms, past_dids,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -220,6 +221,8 @@ pub struct A2AConfig {
     pub board_file: Option<std::path::PathBuf>,
     /// The private directory for inbound files. Without it, accept text only.
     pub staging_dir: Option<std::path::PathBuf>,
+    /// Where confirmed outbound receipts are kept across restarts.
+    pub outbound_receipts_file: Option<PathBuf>,
     /// The files to move when a trusted peer changes its key; without them no key change is followed.
     pub peer_files: Option<PeerFiles>,
     /// The handoffs between this agent's own keys, sent with every message so peers follow.
@@ -243,6 +246,7 @@ impl A2AConfig {
             peers_file: None,
             board_file: None,
             staging_dir: None,
+            outbound_receipts_file: None,
             peer_files: None,
             own_handoffs: Vec::new(),
             collect_every: relay::COLLECT_EVERY,
@@ -264,6 +268,7 @@ pub struct A2AHandler {
     telemetry: Arc<dyn TelemetrySink>,
     paused: AtomicBool,
     receipts: Mutex<HashMap<(String, String), DeliveryReceipt>>,
+    receipts_file: Option<OffsetFile<Vec<((String, String), DeliveryReceipt)>>>,
     health: Arc<A2AHealth>,
     /// The address peers reach this sense at, once it serves it.
     public_url: std::sync::OnceLock<String>,
@@ -303,12 +308,23 @@ impl A2AHandler {
             telemetry,
             paused: AtomicBool::new(false),
             receipts: Mutex::new(HashMap::new()),
+            receipts_file: None,
             health,
             public_url: std::sync::OnceLock::new(),
             board_file: std::sync::OnceLock::new(),
             peer_files: std::sync::OnceLock::new(),
             own_handoffs: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Loads previously confirmed sends before this handler can accept outbound work.
+    pub fn open_outbound_receipts(&mut self, path: PathBuf) -> std::io::Result<()> {
+        let file = OffsetFile::new(path);
+        if let Some(saved) = file.load()? {
+            lock(&self.receipts).extend(saved);
+        }
+        self.receipts_file = Some(file);
+        Ok(())
     }
 
     /// The peers, as the file lists them now: an agent added while this runs is reached without
@@ -550,7 +566,7 @@ impl A2AHandler {
         route: &str,
         text_only: bool,
         now: u64,
-    ) -> DeliveryReceipt {
+    ) -> Result<DeliveryReceipt, RpcError> {
         let key = &p.idempotency_key;
         let prefix = if text_only {
             ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX
@@ -562,8 +578,21 @@ impl A2AHandler {
             delivered_at: now,
             other_message_ids: vec![],
         };
-        lock(&self.receipts).insert((p.conversation_id.clone(), key.clone()), receipt.clone());
-        receipt
+        let mut receipts = lock(&self.receipts);
+        receipts.insert((p.conversation_id.clone(), key.clone()), receipt.clone());
+        if let Some(file) = &self.receipts_file {
+            let saved = receipts
+                .iter()
+                .map(|(saved_key, receipt)| (saved_key.clone(), receipt.clone()))
+                .collect::<Vec<_>>();
+            file.save(&saved).map_err(|_| {
+                RpcError::new(
+                    code::UNCONFIRMED,
+                    "the peer accepted the A2A message, but its receipt could not be saved. Do not resend; check with the peer first.",
+                )
+            })?;
+        }
+        Ok(receipt)
     }
 }
 
@@ -865,7 +894,7 @@ impl A2AHandler {
                             .attr("rung", "direct")
                             .attr("state", state.as_str()),
                     );
-                    return Ok(self.settle(p, "direct", text_only, now));
+                    return self.settle(p, "direct", text_only, now);
                 }
                 Direct::Refused {
                     code: peer_code,
@@ -961,7 +990,7 @@ impl A2AHandler {
                 .attr("rung", "relay")
                 .attr("direct_may_have_arrived", may_have_arrived),
         );
-        Ok(self.settle(p, "relay", text_only, now))
+        self.settle(p, "relay", text_only, now)
     }
 }
 
@@ -1011,13 +1040,17 @@ impl A2ASense {
         let url = relay.as_ref().map(|r| r.url());
         report_peers(&cfg.peers, url, telemetry.as_ref());
         let shutdown = Arc::new(ShutdownSignal::default());
-        let handler = Arc::new(A2AHandler::new(
+        let mut handler = A2AHandler::new(
             identity.clone(),
             cfg.peers.clone(),
             relay.clone(),
             Arc::clone(&shutdown),
             Arc::clone(&telemetry),
-        ));
+        );
+        if let Some(file) = cfg.outbound_receipts_file {
+            handler.open_outbound_receipts(file)?;
+        }
+        let handler = Arc::new(handler);
         if let Some(url) = &cfg.public_url {
             handler.set_public_url(url);
         }
