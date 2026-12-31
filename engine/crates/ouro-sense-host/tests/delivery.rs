@@ -92,17 +92,26 @@ fn connect_scripted(rig: &Rig, handler: Arc<Scripted>) -> SenseClient {
 }
 
 fn connect_as(rig: &Rig, sense: &str, handler: Arc<dyn SenseHandler>) -> SenseClient {
+    let caps = Capabilities {
+        streaming_edits: sense == "chat",
+        media_upload: sense == "imessage",
+        ..Capabilities::default()
+    };
+    connect_with(rig, sense, caps, handler)
+}
+
+fn connect_with(
+    rig: &Rig,
+    sense: &str,
+    caps: Capabilities,
+    handler: Arc<dyn SenseHandler>,
+) -> SenseClient {
     let h = rig.host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
         let h = h.clone();
         std::thread::spawn(move || h.serve_connection(host_end));
         Ok(plugin_end)
-    };
-    let caps = Capabilities {
-        streaming_edits: sense == "chat",
-        media_upload: sense == "imessage",
-        ..Capabilities::default()
     };
     let cfg = ClientConfig::new(sense, &format!("tok-{sense}"), caps);
     let client = SenseClient::start(
@@ -318,7 +327,7 @@ fn the_agent_hears_that_its_words_before_a_tool_call_only_partly_arrived() {
         }
         _ => Ok(()),
     });
-    let client = connect_scripted(&rig, sense.clone());
+    let client = connect_with(&rig, "chat", chat_caps(), sense);
     assert!(rig.host.wait_idle(T));
     client.send_inbound(&dm("t1", "am I free?")).unwrap();
     assert!(rig.host.wait_idle(T));
