@@ -7,7 +7,7 @@ use ouro_sense_host::host::{Host, HostParts, Said};
 use ouro_sense_host::identity::GroupChat;
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::runner::{
-    ApprovalDecision, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner, Unplaced,
+    ApprovalDecision, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner, Unplaced, Wrote,
 };
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
@@ -396,6 +396,12 @@ pub struct FnRunner {
     pub wrote: std::sync::atomic::AtomicBool,
     /// The one turn that did, when it matters which.
     pub wrote_as: Mutex<Option<String>>,
+    /// What it wrote.
+    pub words: Mutex<Wrote>,
+    /// The turns that answered with `send_message`.
+    pub sent_by: Mutex<Vec<String>>,
+    /// The messages each of those sent, by whether it is known to have arrived.
+    pub sends_arrive: Mutex<Vec<bool>>,
 }
 
 impl FnRunner {
@@ -413,6 +419,13 @@ impl FnRunner {
             arrived_read: Mutex::default(),
             wrote: false.into(),
             wrote_as: Mutex::default(),
+            words: Mutex::new(Wrote {
+                by: String::new(),
+                text: "Let me look.".into(),
+                confirmed: true,
+            }),
+            sent_by: Mutex::default(),
+            sends_arrive: Mutex::new(vec![true]),
         })
     }
 }
@@ -431,8 +444,29 @@ impl TurnRunner for FnRunner {
         let this = which.as_ref().is_none_or(|which| which == key);
         Ok(this && self.wrote.load(std::sync::atomic::Ordering::SeqCst))
     }
+    fn wrote(&self, _: &str, message: &str, _: &ReplyTo) -> Vec<Wrote> {
+        let which = self.wrote_as.lock().unwrap();
+        let this = (which.as_deref()).is_none_or(|key| ouro_arc::answers(key) == message);
+        let wrote = this && self.wrote.load(std::sync::atomic::Ordering::SeqCst);
+        let words = self.words.lock().unwrap().clone();
+        let sent_by = self.sent_by.lock().unwrap();
+        let answers = (sent_by.iter()).filter(|key| ouro_arc::answers(key) == message);
+        let arrive = self.sends_arrive.lock().unwrap();
+        let answers = answers.flat_map(|by| {
+            arrive.iter().map(|&confirmed| Wrote {
+                by: by.clone(),
+                text: "Yes, that works.".into(),
+                confirmed,
+            })
+        });
+        wrote.then_some(words).into_iter().chain(answers).collect()
+    }
     fn run(&self, req: &TurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
-        (self.run)(req, on_delta)
+        let reply = (self.run)(req, on_delta);
+        if let (TurnReply::Sent, Some(key)) = (&reply, &req.inbound_key) {
+            self.sent_by.lock().unwrap().push(key.clone());
+        }
+        reply
     }
     fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
         (self.resume)(d)

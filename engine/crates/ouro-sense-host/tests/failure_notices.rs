@@ -290,7 +290,8 @@ fn a_notice_goes_in_the_thread_the_owner_wrote_in_and_nowhere_else() {
 }
 
 /// On 2026-12-25 an answer went out with `send_message`, the next model call failed, and the owner
-/// read that there was no answer.
+/// read that there was no answer. It may as well have been only "on it" (ouroboros#5475), so the
+/// notice says what is known and the message stays owed.
 #[test]
 fn a_turn_that_wrote_to_its_chat_before_it_failed_is_never_called_unanswered() {
     for outage in [false, true] {
@@ -317,8 +318,11 @@ fn a_turn_that_wrote_to_its_chat_before_it_failed_is_never_called_unanswered() {
         message.thread_id = (!outage).then(|| "t1".into());
         client.send_inbound(&message).unwrap();
         assert!(rig.host.wait_idle(T));
-        assert_eq!(rec.texts().len(), 1, "no notice: {:?}", rec.texts());
-        assert!(rig.store.owed_inbound(0).unwrap().is_empty(), "not owed");
+        let told = rec.texts();
+        assert_eq!(told.len(), 2, "one notice: {told:?}");
+        assert!(told[1].contains("so you may have your answer"), "{told:?}");
+        assert!(!told[1].contains("haven't answered"), "{told:?}");
+        assert_eq!(rig.store.owed_inbound(0).unwrap().len(), 1, "still owed");
         let briefs = briefs.lock().unwrap();
         assert!(briefs.iter().all(|b| !b.contains("nothing was sent")));
         assert_eq!(briefs.len(), if outage { 1 } else { 2 });

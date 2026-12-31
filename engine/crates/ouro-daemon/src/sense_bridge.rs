@@ -30,7 +30,7 @@ pub use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
 use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, OmissionBatcher, ReplyTo,
-    ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Unplaced,
+    ResumeReply, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner, Unplaced, Wrote,
 };
 pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
 #[cfg(any(unix, windows))]
@@ -636,6 +636,20 @@ impl TurnRunner for DaemonTurnRunner {
         Ok(crate::resume::delivered(&history, key)
             .iter()
             .any(|d| d.is_to(&to.sense, &to.conversation_id)))
+    }
+
+    fn wrote(&self, session: &str, message: &str, to: &ReplyTo) -> Vec<Wrote> {
+        // A history that can't be read leaves the message owed, which is the safe way round.
+        let history = self.daemon.load_history(session).unwrap_or_default();
+        crate::resume::delivered_about(&history, message)
+            .into_iter()
+            .filter(|(_, d)| d.is_to(&to.sense, &to.conversation_id))
+            .map(|(by, d)| Wrote {
+                by,
+                confirmed: (d.at_ms).is_some_and(|at| at != ouro_sense_sdk::DELIVERY_UNCONFIRMED),
+                text: d.text,
+            })
+            .collect()
     }
 
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
