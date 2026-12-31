@@ -215,7 +215,7 @@ fn notice(previous: &str, current: &str, log: Changelog) -> String {
         })
         .collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0));
-    // Every release crossed has its first change told before any has its second.
+    // Every pull request crossed has its first change told before any has its second.
     let mut changes: Vec<_> = entries
         .into_iter()
         .flat_map(|(_, changes)| {
