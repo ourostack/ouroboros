@@ -8,6 +8,12 @@ use crate::util::to_i64;
 use rusqlite::{Row, ToSql, params};
 use serde_json::Value;
 
+/// What a wake can say about an unknown send without reading out its contents.
+pub struct UnconfirmedSend {
+    pub recipient: Option<String>,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MomentKind {
     /// A message delivered to the session's chat.
@@ -373,6 +379,12 @@ impl ArcStore {
     /// How many turns started since `since_ms` were abandoned, and how many sends became
     /// unknown since then.
     pub fn failing_counts(&self, since_ms: u64) -> Result<(u64, u64)> {
+        let (abandoned, sends) = self.failures_since(since_ms)?;
+        Ok((abandoned, sends.len() as u64))
+    }
+
+    /// Read the count and the sends that explain it from the same snapshot.
+    pub fn failures_since(&self, since_ms: u64) -> Result<(u64, Vec<UnconfirmedSend>)> {
         let since = to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
             let c = tx.conn();
@@ -381,15 +393,28 @@ impl ArcStore {
                 params![since],
                 |r| r.get(0),
             )?;
-            let unknown: i64 = c.query_row(
-                "SELECT count(*) FROM side_effect_journal WHERE status = 'unknown' AND resolved_at_ms >= ?1",
-                params![since],
-                |r| r.get(0),
+            let mut stmt = c.prepare(
+                "SELECT json_extract(p.payload, '$.transport') || ':' ||
+                        json_extract(p.payload, '$.conversation_id') ||
+                        CASE WHEN json_extract(p.payload, '$.transport') IN (SELECT value FROM json_each(?2))
+                             THEN '' ELSE coalesce('#' || json_extract(p.payload, '$.thread_id'), '') END,
+                        json_extract(note.body, '$.detail')
+                 FROM side_effect_journal j
+                 LEFT JOIN side_effect_payloads p USING (idempotency_key)
+                 LEFT JOIN runtime_blobs note ON note.key = 'send-check:' || j.idempotency_key
+                 WHERE j.status = 'unknown' AND j.resolved_at_ms >= ?1 AND j.action IN ('sense.outbound', 'send_message')
+                 ORDER BY j.resolved_at_ms DESC, j.idempotency_key",
             )?;
-            Ok((
-                u64::try_from(abandoned).unwrap_or(0),
-                u64::try_from(unknown).unwrap_or(0),
-            ))
+            let unified = serde_json::json!(UNIFIED_THREAD_TRANSPORTS).to_string();
+            let sends = stmt
+                .query_map(params![since, unified], |r| {
+                    Ok(UnconfirmedSend {
+                        recipient: r.get(0)?,
+                        reason: r.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((u64::try_from(abandoned).unwrap_or(0), sends))
         })
     }
 

@@ -1872,6 +1872,9 @@ fn a_message_in_parts_says_which_did_not_go_out() {
         accepted("part-1"),
         accepted("part-error-22"),
         accepted("part-2-again"),
+        accepted("first-error-22"),
+        accepted("second"),
+        ScriptedReply::Status(500, helper_offline().to_string()),
     ])
     .unwrap();
     let handler = sense_imessage::IMessageHandler::new(
@@ -1912,6 +1915,18 @@ fn a_message_in_parts_says_which_did_not_go_out() {
         "{failed}"
     );
     assert_eq!(send().unwrap().external_message_id, "part-1");
+
+    let long = format!("{}\n\n{}", "a".repeat(1_500), "b".repeat(1_500));
+    let mut message = stream_frame(OutboundKind::Message, "earlier-part", &long);
+    message.stream_id = None;
+    let again = || handler.outbound(message.clone()).unwrap_err();
+    assert_eq!(again().data, Some(json!({"partial": true})));
+    let offline = again();
+    assert!(
+        offline.message.contains("Helper is not connected"),
+        "{offline}"
+    );
+    assert_eq!(offline.data, Some(json!({"partial": true})));
 }
 
 /// Messages fails the first part and takes the second, then refuses the first again.
@@ -1999,6 +2014,46 @@ fn a_late_verdict_counts_once_and_only_when_nothing_newer_got_through() {
     health.record_verdict("b", &failed);
     assert_eq!(failures(), 0);
     assert_eq!(health.snapshot().unproven_since_ms, None);
+}
+
+fn helper_offline() -> Value {
+    json!({
+        "status":500, "message":"Message Send Error",
+        "error":{"type":"iMessage Error","message":"iMessage Private API Helper is not connected!"}
+    })
+}
+
+#[test]
+fn only_the_helpers_refusal_before_handoff_proves_a_post_never_went() {
+    use ouro_sense_sdk::SenseHandler;
+    let refusal = helper_offline();
+    let mut conflicting = refusal.clone();
+    conflicting["data"] = json!({"guid":"already-sent","isSent":true});
+    let mut similar = refusal.clone();
+    similar["error"]["message"] = json!("iMessage Private API Helper is not connected! Timeout");
+    let (bb, _) = start_scripted_bb(vec![
+        ScriptedReply::Status(500, conflicting.to_string()),
+        ScriptedReply::Status(500, similar.to_string()),
+        ScriptedReply::Status(200, refusal.to_string()),
+        ScriptedReply::Status(500, refusal.to_string()),
+        ScriptedReply::Status(200, json!({"status":200,"data":{"guid":"one"}}).to_string()),
+        ScriptedReply::Status(500, refusal.to_string()),
+    ])
+    .unwrap();
+    let handler = stream_handler(bb).unwrap();
+    let send = |key, text: &str| {
+        let mut p = stream_frame(OutboundKind::Message, key, text);
+        p.stream_id = None;
+        handler.outbound(p).unwrap_err()
+    };
+    for key in ["conflicting", "similar", "wrong-status"] {
+        assert!(send(key, "hello").data.is_none(), "{key}");
+    }
+    let refused = send("refused", "hello");
+    assert!(refused.message.contains("Helper is not connected"));
+    assert_eq!(refused.data.unwrap()["nothing_sent"], true);
+    let long = format!("{}\n\n{}", "a".repeat(1_500), "b".repeat(1_500));
+    assert_eq!(send("partial", &long).data, Some(json!({"partial":true})));
 }
 
 /// A daemon restart starts this sense again: that proves nothing about sending.

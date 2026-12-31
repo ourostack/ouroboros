@@ -365,6 +365,66 @@ fn attempt<'a>(key: &'a str, idem: bool, reconcile: bool) -> SideEffectAttempt<'
 }
 
 #[test]
+fn a_new_attempt_does_not_inherit_a_previous_send_warning() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let mut send = attempt("restart", false, false);
+    send.action = "sense.outbound";
+    let payload = json!({"transport":"imessage","conversation_id":"room","text":"hello"});
+    let begin = |at| {
+        store
+            .begin_side_effect_with_payload(&send, &payload, None, at)
+            .unwrap()
+    };
+    begin(1);
+    store
+        .unconfirmed_send("restart", "first timeout", true, 2)
+        .unwrap();
+    store.clear_side_effect("restart", 3).unwrap();
+    begin(4);
+    store.withdraw_side_effect("restart", 5).unwrap();
+    let prior = store.checked_sends("imessage:room").unwrap();
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].kind, ouro_arc::MomentKind::Unconfirmed);
+    assert!(prior[0].text.contains("first timeout"));
+    begin(6);
+    store
+        .unconfirmed_send("restart", "connection closed", false, 7)
+        .unwrap();
+    let (_, warnings) = store.failures_since(1).unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].reason.as_deref(), Some("connection closed"));
+}
+
+#[test]
+fn a_refusal_before_handoff_cannot_clear_a_newer_attempt_or_a_lost_answer() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let key = "tool:send_message:test";
+    let mut send = attempt(key, true, false);
+    send.action = "sense.outbound";
+    assert!(store.send_never_left(key).unwrap());
+    store.begin_side_effect(&send, 1).unwrap();
+    assert!(!store.send_never_left(key).unwrap());
+    let newer = store.retry_with_same_key(key, 2).unwrap();
+    for attempt in [Some(1), Some(newer), None] {
+        assert!(!store.record_failed_send(key, attempt, "closed", 3).unwrap());
+    }
+    assert!(store.expire_attempt(key, newer, 4).unwrap());
+    assert!(!store.record_failed_send(key, Some(1), "closed", 5).unwrap());
+    assert_eq!(
+        store.get_side_effect(key).unwrap().unwrap().status,
+        SideEffectStatus::Unknown
+    );
+    assert!(!store.flag(&format!("refused:{key}")).unwrap());
+    assert!(!store.send_never_left(key).unwrap());
+    send.idempotency_key = "cleared";
+    store.begin_side_effect(&send, 6).unwrap();
+    store.clear_side_effect("cleared", 7).unwrap();
+    assert!(!store.send_never_left("cleared").unwrap());
+}
+
+#[test]
 fn an_expired_or_replaced_recovery_cannot_publish_a_late_receipt() {
     let b = bundle();
     let store = store_in(b.path());
