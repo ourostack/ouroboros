@@ -172,25 +172,23 @@ public final class OuroCompanionState {
     public var isPaused: Bool { status?.paused ?? health?.paused ?? false }
     public var address: String { client.address }
 
-    public var obligationsCount: Int {
-        let recorded = (status?.state?.recordCount("obligations") ?? 0) + (status?.state?.recordCount("obligations/inner") ?? 0)
-        return max(obligations.count, recorded)
+    // Each count is nil when Ouro hasn't answered yet or couldn't read its records, and nothing is listed: unknown, never zero.
+    public var obligationsCount: Int? { count(obligations.count, recorded: "obligations", "obligations/inner") }
+    public var habitsCount: Int? { count(habits.count, recorded: "habits") }
+    public var scheduledTasksCount: Int? { count(scheduledTasks.count, recorded: "scheduled_tasks") }
+    public var episodesCount: Int? { count(episodes.count, recorded: "episodes") }
+
+    public var continuityTotalCount: Int? {
+        guard let obligationsCount, let habitsCount, let scheduledTasksCount, let episodesCount else { return nil }
+        return obligationsCount + habitsCount + scheduledTasksCount + episodesCount
     }
 
-    public var habitsCount: Int {
-        max(habits.count, status?.state?.recordCount("habits") ?? 0)
-    }
-
-    public var scheduledTasksCount: Int {
-        max(scheduledTasks.count, status?.state?.recordCount("scheduled_tasks") ?? 0)
-    }
-
-    public var episodesCount: Int {
-        max(episodes.count, status?.state?.recordCount("episodes") ?? 0)
-    }
-
-    public var continuityTotalCount: Int {
-        obligationsCount + habitsCount + scheduledTasksCount + episodesCount
+    private func count(_ listed: Int, recorded kinds: String...) -> Int? {
+        guard let status else { return listed > 0 ? listed : nil }
+        guard let state = status.state else { return listed }
+        let recorded = kinds.compactMap(state.recordCount)
+        guard recorded.count == kinds.count else { return listed > 0 ? listed : nil }
+        return max(listed, recorded.reduce(0, +))
     }
 
     /// Senses that need the person: an error or missing setup, or a sense that's on but not connected.

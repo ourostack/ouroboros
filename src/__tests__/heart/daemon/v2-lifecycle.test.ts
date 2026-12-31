@@ -229,6 +229,36 @@ describe("ouro up", () => {
 })
 
 describe("ouro status", () => {
+  it("passes on a status ouro-v2 could only partly read, and still exits 1", async () => {
+    v2Agent("ada", "live")
+    const text = cli({ "status ada": { exitCode: 1, stdout: "", stderr: "warning: slow\nagent ada: partly read (daemon up)\n  partial status: too slow; not read: records\n" } })
+    const said = await runOuroCli(["status"], text.deps)
+    expect(said).toContain("agent ada: partly read (daemon up)\n  partial status: too slow; not read: records")
+    expect(said).not.toContain("couldn't be checked")
+    expect(text.deps.setExitCode).toHaveBeenCalledWith(1)
+
+    const card = { state: "uncertain", data: { status: "partial", ready: false, daemon_running: true, running_jobs: null } }
+    const machine = cli({ "status ada": { exitCode: 1, stdout: JSON.stringify(card), stderr: "" } })
+    const read = JSON.parse(await runOuroCli(["status", "--agent", "ada", "--json"], machine.deps))
+    expect(read).toMatchObject({ agent: "ada", status: "partial", running: true, running_jobs: null })
+    expect(read).not.toHaveProperty("error")
+    expect(machine.deps.setExitCode).toHaveBeenCalledWith(1)
+  })
+
+  it("still says an agent couldn't be checked when ouro-v2 gave an error", async () => {
+    v2Agent("ada", "live")
+    const failed = JSON.stringify({ state: "failed", data: { status: "partial" } })
+    for (const [args, answer] of [
+      [[], { exitCode: 1, stdout: "", stderr: "ouro-v2: status failed: no such table\n" }],
+      [["--json"], { exitCode: 1, stdout: failed, stderr: "" }],
+    ] as const) {
+      const { deps } = cli({ "status ada": answer })
+      const said = await runOuroCli(["status", "--agent", "ada", ...args], deps)
+      expect(said).toMatch(args.length ? /"error"/ : /couldn't be checked/)
+      expect(deps.setExitCode).toHaveBeenCalledWith(1)
+    }
+  })
+
   it.each(["synced", "linked"])("verifies a %s first start before choosing v1 or v2", async (kind) => {
     const lane = { provider: "stand-in", model: "m1" }
     const root = bundle("first", { name: "first", humanFacing: lane, agentFacing: lane, sync: { enabled: kind === "synced" } })

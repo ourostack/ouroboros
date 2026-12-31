@@ -134,12 +134,129 @@ fn status_says_it_runs_and_does_not_wait_long() {
     assert_eq!(v["data"]["ready"], false, "{v}");
     assert_eq!(v["data"]["status"], "not_answering", "{v}");
     assert_eq!(v["data"]["can_answer"], Value::Null, "{v}");
+    assert_eq!(v["data"]["active_turns"], Value::Null, "{v}");
+    let unread = v["data"]["state"]["unread"].as_array().unwrap();
+    assert!(unread.contains(&json!("active_turns")), "{v}");
     let pid = format!(
         "(daemon running, pid {}, not answering)",
         std::process::id()
     );
     assert!(v["summary"].as_str().unwrap().contains(&pid), "{v}");
     assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+/// Turns the mail sense on.
+fn with_mail(root: &Path) {
+    let path = root.join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    agent["senses"] = json!({"mail": {"enabled": true}});
+    std::fs::write(path, agent.to_string()).unwrap();
+}
+
+#[test]
+fn status_does_not_call_a_silent_daemons_senses_down() {
+    let (_, v, _) = ask_with(0, &["status"], with_mail, |_, ()| ());
+    let mail = &v["data"]["self_healing"]["senses"]["mail"];
+    assert_eq!(*mail, json!({"ok": null, "code": null}), "{v}");
+    assert!(!v.to_string().contains("daemon_not_running"), "{v}");
+}
+
+/// `status` of an agent whose daemon answers with a status its own time limit cut short, with
+/// `also` named as unread too, and the whole status it should have been.
+fn ask_partial(also: Option<&str>) -> (i32, Value, Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle_in(dir.path());
+    with_mail(&root);
+    let bundle = root.to_str().unwrap();
+    let turn = [
+        "run-turn",
+        "--synthetic",
+        "--message",
+        "hi",
+        "--bundle",
+        bundle,
+    ];
+    let turn = turn.map(String::from);
+    assert_eq!(run(&turn, &mut Cursor::new(Vec::new())).exit, 0);
+    let daemon = ouro_daemon::Daemon::open(&root).unwrap();
+    let full = daemon.status().unwrap();
+    let mut partial = {
+        let _budget = ouro_arc::ReadBudget::enter(Duration::ZERO, || false);
+        daemon.status().unwrap()
+    };
+    assert_eq!(partial["status"], "partial", "{partial}");
+    let unread = partial["state"]["unread"].as_array_mut().unwrap();
+    unread.extend(also.map(|part| json!(part)));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    record_daemon(&root, &listener.local_addr().unwrap().to_string());
+    std::thread::spawn(move || {
+        for asked in listener.incoming() {
+            let mut asked = asked.unwrap();
+            let mut request = [0; 4096];
+            let n = asked.read(&mut request).unwrap();
+            let status = request[..n].starts_with(b"GET /v1/status");
+            let body = if status {
+                partial.to_string()
+            } else {
+                "{\"ok\":true}".into()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            asked.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let args = ["status", "--bundle", bundle, "--json"].map(String::from);
+    let out = run(&args, &mut Cursor::new(Vec::new()));
+    let v = serde_json::from_str(&format!("{}{}", out.stdout, out.stderr)).unwrap();
+    (out.exit, v, full)
+}
+
+#[test]
+fn status_reads_what_a_busy_daemon_had_no_time_to() {
+    let (exit, v, full) = ask_partial(None);
+    assert_eq!(exit, 0, "{v}");
+    let data = &v["data"];
+    assert_eq!(data["daemon_running"], true, "{v}");
+    for key in [
+        "status",
+        "ready",
+        "message",
+        "state",
+        "paused",
+        "senses",
+        "pending_approvals",
+        "running_jobs",
+        "last_inbound_ms",
+        "recent_turn_failures",
+    ] {
+        assert_eq!(data[key], full[key], "{key}: {v}");
+    }
+
+    // Only the daemon knows this one, so it stays unread and everything else is still filled in.
+    let (exit, v, full) = ask_partial(Some("waiting_for_home"));
+    assert_ne!(exit, 0, "{v}");
+    let data = &v["data"];
+    assert_eq!(data["status"], "partial", "{v}");
+    assert_eq!(data["state"]["unread"], json!(["waiting_for_home"]), "{v}");
+    let message = data["message"].as_str().unwrap();
+    assert!(message.ends_with("Not read: waiting_for_home."), "{v}");
+    assert_eq!(data["running_jobs"], full["running_jobs"], "{v}");
+}
+
+#[test]
+fn status_reads_a_healthy_database_after_waiting_longer_than_its_read_limit() {
+    let limit = Duration::from_secs(2);
+    let (_, v, took) = ask_with(
+        0,
+        &["status"],
+        |_| ouro_arc::ReadBudget::enter(limit, || false),
+        |_, budget| drop(budget),
+    );
+    assert!(took > limit, "the daemon was waited for: {took:?}");
+    assert!(v["data"]["state"]["read_error"].is_null(), "{v}");
+    assert_eq!(v["data"]["pending_approvals"], 0, "{v}");
 }
 
 #[test]

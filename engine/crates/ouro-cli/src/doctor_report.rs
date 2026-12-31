@@ -275,9 +275,11 @@ pub(super) fn report_with(
         let app = Path::new(crate::doctor_bluebubbles::APP);
         add_bluebubbles_fixes(home, app, |log| redactor.redact(log), &mut data);
     }
-    let waiting = status.as_ref().map(|s| s["waiting_for_home"].clone());
-    if let Some(waiting) = waiting.filter(|w| waiting_line(w).is_some()) {
-        data["ok"] = json!(false);
+    let waiting = status.as_ref().map(waiting_in).unwrap_or_default();
+    if let Some(line) = waiting_line(&waiting) {
+        if !line.ok {
+            data["ok"] = json!(false);
+        }
         data["waiting"] = waiting;
     }
     if !agent_cfg.desk {
@@ -1274,10 +1276,32 @@ fn sync_line(sync: &Value) -> Line {
 /// How to give every copy the key the others' notes are written with.
 const COPIES_KEY_FIX: &str = "the copies key is missing here or differs between machines. On each machine, unlock the vault with `ouro vault unlock --agent <name>`: the copy takes the vault's key by itself within 15 minutes, or at its next start. For an agent without a vault, copy `state/copies.key` in the bundle from one machine to the others";
 
+/// The work a status says waits for another machine, or `{"unread": why}` when it couldn't read it.
+fn waiting_in(status: &Value) -> Value {
+    let state = &status["state"];
+    let unread = state["unread"].as_array();
+    if unread.is_some_and(|parts| parts.iter().any(|part| part == "waiting_for_home")) {
+        return json!({"unread": state["read_error"]});
+    }
+    status["waiting_for_home"].clone()
+}
+
 /// The `waiting` line: due work that belongs to another machine, left undone because this copy
-/// can't hear whether that machine is up. `None` when none waits.
+/// can't hear whether that machine is up, or that it couldn't be read. `None` when none waits.
 fn waiting_line(waiting: &Value) -> Option<Line> {
     use ouro_daemon::heart::copies::{COPY_UNREADABLE, NOTES_OUT_OF_REACH};
+    if let Some(why) = waiting.get("unread") {
+        return Some(Line {
+            unread: true,
+            ..Line::green(
+                "waiting",
+                format!(
+                    "whether work waits for another machine couldn't be read: {}",
+                    text(why)
+                ),
+            )
+        });
+    }
     let waiting = waiting.as_array()?;
     let why = text(&waiting.first()?["why"]);
     let work: Vec<String> = waiting
@@ -3046,6 +3070,21 @@ mod tests {
         keychain_has: &dyn Fn(&str) -> bool,
     ) -> Option<Diagnostic> {
         UnlockKept::find(vault, home, bundle, keychain_has)?.custody(agent, bundle)
+    }
+
+    #[test]
+    fn waiting_work_that_was_not_read_is_said_and_none_waiting_is_not() {
+        let unread = json!({"waiting_for_home": null,
+            "state": {"read_error": "too slow", "unread": ["waiting_for_home"]}});
+        let line = waiting_line(&waiting_in(&unread)).unwrap();
+        assert!(line.unproven(), "{line:?}");
+        assert!(line.says.contains("couldn't be read: too slow"), "{line:?}");
+
+        let mut read = json!({"waiting_for_home": [], "state": {}});
+        assert!(waiting_line(&waiting_in(&read)).is_none());
+        read["waiting_for_home"] =
+            json!([{"what": "habit", "title": "Synthetic", "home": "studio", "why": "x"}]);
+        assert!(!waiting_line(&waiting_in(&read)).unwrap().ok);
     }
 
     #[cfg(target_os = "macos")]

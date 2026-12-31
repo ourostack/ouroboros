@@ -1257,6 +1257,7 @@ mod tests {
             }),
             activity: Default::default(),
             runs_on: None,
+            unknown: false,
         };
         let moved = SenseVerdict {
             runs_on: Some("new-mac".into()),
