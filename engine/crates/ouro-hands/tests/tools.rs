@@ -346,12 +346,40 @@ fn windows_shell_friend() {
             "{out:?}"
         );
     };
+    let detached_refused = || {
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        for input in [
+            json!({"command":"echo job", "background":true}),
+            json!({"command":"echo watch", "wake_on":"exit"}),
+        ] {
+            let out = shell.execute_cancellable(
+                &ToolCall {
+                    id: "c".into(),
+                    name: "shell".into(),
+                    input,
+                },
+                &ToolContext {
+                    trust: Trust::Friend,
+                    ..ctx()
+                },
+                &cancel,
+            );
+            assert!(
+                out.is_error && out.content.contains("foreground"),
+                "{out:?}"
+            );
+            assert!(!root.join("jobs").exists());
+        }
+    };
+    detached_refused();
     refused();
     install_windows_shell(&root).unwrap();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         install_windows_shell(&root).unwrap();
         let status = windows_shell_status(&root).unwrap();
         assert!(status.profile && status.entry, "{status:?}");
+        detached_refused();
         let run = |command: &str| {
             let out = friend(command, false);
             let body: Value = serde_json::from_str(&out.content)

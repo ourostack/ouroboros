@@ -253,9 +253,11 @@ impl JobManager {
         cwd: &Path,
         ctx: &ToolContext,
     ) -> Result<String, JobError> {
+        // Native confinement is foreground-only. Don't run its probes to refuse a job.
         #[cfg(windows)]
         if !spec.unsandboxed
-            && self.sandbox.select(spec)?.backend == ouro_sandbox::BackendKind::Windows
+            && (matches!(spec.container, ouro_sandbox::ContainerPolicy::Never)
+                || self.sandbox.select(spec)?.backend == ouro_sandbox::BackendKind::Windows)
         {
             return Err(SandboxError::Unavailable {
                 missing: vec!["Windows AppContainer commands must run in the foreground; omit background and wake_on".into()],
