@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 
 struct Now;
 impl Clock for Now {
@@ -22,10 +23,19 @@ impl Transcriber for Deaf {
     }
 }
 
-/// A folder of homes: `agent`'s and `pat`'s.
+/// Moves on 10 seconds each time it is looked at.
+struct Fast(AtomicU64);
+impl Clock for Fast {
+    fn now_ms(&self) -> u64 {
+        self.0.fetch_add(10_000, Ordering::SeqCst)
+    }
+}
+
+/// A folder of homes: `agent`'s and `pat`'s. No `imsg` answers while `held` is locked.
 struct Homes {
     dir: tempfile::TempDir,
     me: u32,
+    held: Arc<Mutex<()>>,
 }
 
 impl Homes {
@@ -35,7 +45,8 @@ impl Homes {
             std::fs::create_dir_all(folder(&dir.path().join(login))).unwrap();
         }
         let me = dir.path().metadata().unwrap().uid();
-        Self { dir, me }
+        let held = Arc::default();
+        Self { dir, me, held }
     }
 
     fn home(&self, login: &str) -> PathBuf {
@@ -57,6 +68,7 @@ impl Homes {
         let listener = UnixListener::bind(socket(&self.home(login))).unwrap();
         let asked = Arc::<Mutex<Vec<Value>>>::default();
         let log = Arc::clone(&asked);
+        let held = Arc::clone(&self.held);
         std::thread::spawn(move || {
             for mut stream in listener.incoming().flatten() {
                 let mut line = String::new();
@@ -64,6 +76,7 @@ impl Homes {
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let answer = &answers[request["method"].as_str().unwrap()];
                 log.lock().unwrap().push(request);
+                drop(held.lock().unwrap());
                 let _ = writeln!(stream, "{answer}");
             }
         });
@@ -91,8 +104,11 @@ impl Homes {
 
     /// `read_chat` for the agent.
     fn tools(&self) -> MessagesTools {
+        let store = ArcStore::open(&self.home("agent").join("ouro.db")).unwrap();
         MessagesTools {
             home: self.home("agent"),
+            store: Arc::new(store),
+            wakes: Arc::new(true.into()),
             kvm: || None,
             clock: Arc::new(Now),
             copies: CopiesSlot::default(),
@@ -671,4 +687,34 @@ fn what_another_login_says_never_passes_for_a_line_of_ours() {
     let why = homes.read(json!({})).unwrap_err();
     assert!(why.contains("all is well"), "{why}");
     assert!(!why.contains("\nRead on studio"), "{why}");
+}
+
+#[test]
+fn a_long_read_through_another_login_goes_on_and_is_joined() {
+    let homes = Homes::new();
+    let asked = homes.imsg("pat", chats("Ski trip"));
+    homes.open_door(homes.me);
+    let mut tools = homes.tools();
+    tools.clock = Arc::new(Fast(0.into()));
+    let ask = || {
+        let (call, ctx) = asking(json!({"chat": "Ski trip"}));
+        tools.execute(&call, &ctx).content
+    };
+    let held = homes.held.lock().unwrap();
+    for _ in 0..2 {
+        let said = ask();
+        assert!(
+            said.starts_with("Still reading the chat Ski trip"),
+            "{said}"
+        );
+    }
+    drop(held);
+    let said = (0..100)
+        .map(|_| ask())
+        .find(|said| !said.starts_with("Still"));
+    let said = said.unwrap();
+    assert!(said.contains("see you there"), "{said}");
+    let asked = asked.lock().unwrap();
+    let methods: Vec<_> = asked.iter().map(|a| a["method"].clone()).collect();
+    assert_eq!(methods, ["chats.list", "messages.history"]);
 }
