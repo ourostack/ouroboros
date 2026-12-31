@@ -1,8 +1,6 @@
 use crate::common::*;
 use ouro_arc::{SideEffectStatus, TurnStatus};
 use ouro_core::exec::{CancelToken, ModelError, Trust};
-use ouro_core::policy::{ApprovalCheckpoint, ApprovalStore};
-use ouro_core::{SeqRng, ToolCall};
 use ouro_mind::testing::{RecordingTools, ScriptedModel};
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
 use ouro_sense_host::runner::{

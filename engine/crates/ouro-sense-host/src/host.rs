@@ -41,7 +41,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
-use ouro_core::policy::{ApprovalStage, ApprovalStore, answer_needs};
+use ouro_core::policy::{ApprovalStage, answer_needs};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::{FrameReader, FrameWriter};
