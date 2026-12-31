@@ -4,7 +4,7 @@
 use crate::message::{ContentBlock, Effect, Message, SILENT_REPLY, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -333,6 +333,120 @@ impl std::fmt::Debug for ApprovalStop {
     }
 }
 
+/// The message a turn answers, shared by the turn and its sub-agents.
+#[derive(Debug)]
+pub struct Answering {
+    who: Answers,
+    ending: Ending,
+}
+
+/// What an [`Answering`] is told apart by, saved with an approval for the turn that goes on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Answers {
+    key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    afresh: Option<String>,
+}
+
+impl Answering {
+    /// `key` stays the same when the turn goes on after an approval or a restart.
+    pub fn new(key: &str) -> Self {
+        Self::going_on(Answers {
+            key: key.into(),
+            afresh: None,
+        })
+    }
+
+    /// A turn that answers `key` without being told what the turn before it did. `id` is its own.
+    pub fn afresh(key: &str, id: String) -> Self {
+        Self::going_on(Answers {
+            key: key.into(),
+            afresh: Some(id),
+        })
+    }
+
+    /// The turn that goes on after an approval saved with `who`.
+    pub fn going_on(who: Answers) -> Self {
+        Self {
+            who,
+            ending: Ending::default(),
+        }
+    }
+
+    pub fn who(&self) -> &Answers {
+        &self.who
+    }
+
+    pub fn key(&self) -> &str {
+        &self.who.key
+    }
+
+    /// Whether the turn knows nothing of an earlier one that answered the same message.
+    pub fn is_afresh(&self) -> bool {
+        self.who.afresh.is_some()
+    }
+
+    /// What tells apart those who were shown different things: the key, or a fresh turn's own id.
+    pub fn reader(&self) -> &str {
+        self.who.afresh.as_deref().unwrap_or(&self.who.key)
+    }
+
+    /// The turn is saved and waits for an approval, after which it goes on from what it saved.
+    pub fn pause(&self) {
+        self.ending.saved.store(PAUSED, Ordering::SeqCst);
+    }
+
+    /// The turn completed and is saved, so no other turn will answer the message.
+    pub fn finish(&self) {
+        self.ending.saved.store(COMPLETED, Ordering::SeqCst);
+    }
+
+    /// The sub-agent in `session` ended without a report, so nobody else knows what it did.
+    pub fn lost(&self, session: &str) {
+        let mut lost = (self.ending.lost.lock()).unwrap_or_else(PoisonError::into_inner);
+        lost.push(session.into());
+    }
+
+    /// How the turn ended, for whoever outlives it.
+    pub fn ending(&self) -> Ending {
+        self.ending.clone()
+    }
+}
+
+const PAUSED: u8 = 1;
+const COMPLETED: u8 = 2;
+
+/// How a turn ended: neither until it does, nor when it failed or was cut off.
+#[derive(Debug, Clone, Default)]
+pub struct Ending {
+    saved: Arc<AtomicU8>,
+    /// The sessions of the sub-agents that ended without a report.
+    lost: Arc<Mutex<Vec<String>>>,
+}
+
+impl Ending {
+    pub fn paused(&self) -> bool {
+        self.saved.load(Ordering::SeqCst) == PAUSED
+    }
+
+    pub fn completed(&self) -> bool {
+        self.saved.load(Ordering::SeqCst) == COMPLETED
+    }
+
+    /// Whether `session` can know what `other`, in the same turn, did: no sub-agent that `other`
+    /// is or works for, and `session` doesn't, ended without a report.
+    pub fn told(&self, session: &str, other: &str) -> bool {
+        let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
+        !(lost.iter()).any(|lost| within(other, lost) && !within(session, lost))
+    }
+}
+
+/// Whether `session` is `of`, or that of a sub-agent under it.
+pub fn within(session: &str, of: &str) -> bool {
+    let rest = session.strip_prefix(of);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 #[derive(Debug, Default)]
 struct TurnSignals {
     /// When its host took the turn up, where one said so.
@@ -358,6 +472,12 @@ struct TurnSignals {
     opened: AtomicU64,
     waiting: AtomicU64,
     model: Mutex<ModelCalls>,
+    /// The model reply whose calls are running, zero before the first.
+    reply: AtomicU64,
+    /// The message the turn answers.
+    message: Mutex<Option<Arc<Answering>>>,
+    /// The trust the turn began with.
+    asked_by: Mutex<Option<Trust>>,
     parent: Option<Arc<TurnSignals>>,
 }
 
@@ -722,6 +842,72 @@ impl CancelToken {
     /// How many times the turn has beaten. A count that stands still is a turn that does too.
     pub fn beats(&self) -> u64 {
         self.0.root().beats.load(Ordering::SeqCst)
+    }
+
+    /// The turn loop is about to run the calls of another model reply.
+    pub(crate) fn next_reply(&self) {
+        static REPLIES: AtomicU64 = AtomicU64::new(0);
+        let reply = REPLIES.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.reply.store(reply, Ordering::SeqCst);
+    }
+
+    /// Which model reply the call now running is from: no other reply in this process has the
+    /// same number. The model wrote all of a reply's calls before it read any of their results.
+    /// `None` outside a turn.
+    pub fn reply(&self) -> Option<u64> {
+        let mut turn = Some(&*self.0);
+        while let Some(signals) = turn {
+            let reply = signals.reply.load(Ordering::SeqCst);
+            if reply != 0 {
+                return Some(reply);
+            }
+            turn = signals.parent.as_deref();
+        }
+        None
+    }
+
+    /// Says whose trust the turn began with. An approval raises what a call may do above it.
+    pub fn asked_by(&self, trust: Trust) {
+        let asked = self.0.asked_by.lock();
+        *asked.unwrap_or_else(PoisonError::into_inner) = Some(trust);
+    }
+
+    /// Whether someone below Family began the turn, or the one that started this sub-agent, even
+    /// for a call the owner approved. Such a turn may not read other people's words.
+    pub fn is_a_guests(&self) -> bool {
+        let mut turn = Some(&*self.0);
+        while let Some(signals) = turn {
+            let asked = signals.asked_by.lock();
+            if asked
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some_and(Trust::is_guest)
+            {
+                return true;
+            }
+            turn = signals.parent.as_deref();
+        }
+        false
+    }
+
+    /// Says which message the turn answers.
+    pub fn answers(&self, message: Arc<Answering>) {
+        let answers = self.0.message.lock();
+        *answers.unwrap_or_else(PoisonError::into_inner) = Some(message);
+    }
+
+    /// The message given to [`answers`](Self::answers), or `None` when nobody said. The turn and
+    /// its sub-agents share the one value, so once it has no other owner they are all over.
+    pub fn message(&self) -> Option<Arc<Answering>> {
+        let mut turn = Some(&*self.0);
+        while let Some(signals) = turn {
+            let message = signals.message.lock();
+            let message = message.unwrap_or_else(PoisonError::into_inner).clone();
+            if message.is_some() {
+                return message;
+            }
+            turn = signals.parent.as_deref();
+        }
+        None
     }
 
     /// Says that the tool call now starting may be silent for up to `limit`, and `what` it is. In

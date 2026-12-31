@@ -3775,6 +3775,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         cfg.token_budget = spec.max_tokens;
         cfg.deadline_ms = spec.timeout_ms.map(|ms| now.saturating_add(ms));
 
+        let (message, session) = (cfg.message.clone(), cfg.session_id.clone());
         let rt = Arc::clone(&self.rt);
         let children = Arc::clone(&self.children);
         let child_id = id.clone();
@@ -3800,6 +3801,11 @@ impl SubagentSpawner for DaemonSubagentSpawner {
                     let why = format!("the sub-agent hit a bug and stopped: {said}");
                     ended(SubagentStatus::Interrupted, why)
                 });
+                if let Some(message) = message
+                    && result.status != SubagentStatus::Completed
+                {
+                    message.lost(&session);
+                }
                 let finished_at = rt.clock.now_ms();
                 rt.telemetry.emit(
                     TelemetryEvent::new("subagents", "subagent_finished", Level::Info, finished_at)

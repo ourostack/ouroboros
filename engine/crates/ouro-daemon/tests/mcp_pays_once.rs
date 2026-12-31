@@ -1,0 +1,846 @@
+//! A made-up shop takes Frank's order and drops the connection before it answers. The next try
+//! first shows the order that is already there, and every try carries the same number.
+//!
+//! The shop is this test binary, re-entered as `mock_shop`. It writes each order it takes to its
+//! `SHOP_DIR`, once for each number it is given, and stops as its `SHOP_MODE` says.
+
+use ouro_core::exec::Answering;
+use ouro_core::redact::SecretRedactor;
+use ouro_core::{CancelToken, ToolCall, ToolContext, ToolExecutor, ToolOutcome, Trust};
+use ouro_daemon::credentials::CredentialManager;
+use ouro_daemon::hands::mcp_client::{
+    McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy,
+};
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Takes its first order and exits before answering.
+const DROPS: &str = "drops";
+/// Exits on its first order without taking it.
+const LOSES: &str = "loses";
+/// Takes its first order and never answers it.
+const HANGS: &str = "hangs";
+/// Takes its first order, then says it lost touch with the till.
+const LOST_TOUCH: &str = "lost_touch";
+/// Takes its first order, then breaks and answers with a JSON-RPC error.
+const BREAKS: &str = "breaks";
+/// Takes its first order and exits before answering, then is too busy for the second try.
+const BUSY: &str = "busy";
+/// Turns every order down.
+const DECLINES: &str = "declines";
+
+const KEY: &str = "bot.ouroboros/idempotency-key";
+
+#[test]
+#[ignore = "child-process helper; run by the tests here"]
+fn mock_shop() {
+    println!();
+    let dir = PathBuf::from(std::env::var("SHOP_DIR").unwrap());
+    let mode = std::env::var("SHOP_MODE").unwrap();
+    let mut out = std::io::stdout();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(message) = serde_json::from_str::<Value>(&line.unwrap()) else {
+            continue;
+        };
+        let Some(id) = message.get("id").cloned() else {
+            continue;
+        };
+        let args = &message["params"]["arguments"];
+        let text = |t: String, bad: bool| json!({"content": [{"type": "text", "text": t}], "isError": bad});
+        let result = match message["method"].as_str().unwrap() {
+            "initialize" => json!({
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "shop", "version": "1.0.0"},
+            }),
+            "tools/list" => json!({"tools": shop_tools(&std::env::var("SHOP_TOOLS").unwrap())}),
+            "tools/call" => match message["params"]["name"].as_str().unwrap() {
+                "find_order" => {
+                    let number = &args["idempotency_key"];
+                    let orders = orders(&dir);
+                    match orders.iter().position(|o| o["idempotency_key"] == *number) {
+                        Some(at) => text(format!("order #{}: {}", at + 1, orders[at]), false),
+                        None => text("no order with that number".into(), false),
+                    }
+                }
+                "list_orders" => text(format!("{} orders", orders(&dir).len()), false),
+                _ => {
+                    let before = asked(&dir).len();
+                    let first = before == 0;
+                    add(&dir.join("asked"), &message["params"]);
+                    if first && mode == LOSES {
+                        std::process::exit(1);
+                    }
+                    let known = args["idempotency_key"].as_str().and_then(|number| {
+                        let orders = orders(&dir);
+                        orders.iter().position(|o| o["idempotency_key"] == number)
+                    });
+                    if mode != DECLINES && known.is_none() {
+                        add(&dir.join("orders"), args);
+                    }
+                    match mode.as_str() {
+                        DROPS | BUSY if first => std::process::exit(1),
+                        HANGS if first => {
+                            std::thread::sleep(Duration::from_secs(60));
+                            return;
+                        }
+                        LOST_TOUCH if first => text("till: connection reset by peer".into(), true),
+                        BUSY if before == 1 => text("too many requests".into(), true),
+                        DECLINES => text("card declined".into(), true),
+                        _ => {
+                            let nth = known.map_or(orders(&dir).len(), |at| at + 1);
+                            text(format!("ordered #{nth}"), false)
+                        }
+                    }
+                }
+            },
+            _ => json!({}),
+        };
+        let broke = mode == BREAKS && message["method"] == "tools/call" && asked(&dir).len() == 1;
+        let answer = if broke && message["params"]["name"] == "place_order" {
+            let error = json!({"code": -32603, "message": "socket hang up"});
+            json!({"jsonrpc": "2.0", "id": id, "error": error})
+        } else {
+            json!({"jsonrpc": "2.0", "id": id, "result": result})
+        };
+        writeln!(out, "{answer}").unwrap();
+        out.flush().unwrap();
+    }
+}
+
+fn shop_tools(which: &str) -> Value {
+    let read = json!({"readOnlyHint": true});
+    let order = json!({
+        "type": "object",
+        "properties": {"item": {"type": "string"}, "idempotency_key": {"type": "string"}},
+        "required": ["item", "idempotency_key"],
+    });
+    let plain = json!({"type": "object", "properties": {"item": {"type": "string"}}});
+    match which {
+        // The shop takes a number and says which tool finds an order by it.
+        "looks" => json!([
+            {"name": "place_order", "description": "Order from the shop", "inputSchema": order,
+             "_meta": {"ouro.bot/look-up": "find_order"}},
+            {"name": "find_order", "annotations": read, "inputSchema": {
+                "type": "object",
+                "properties": {"idempotency_key": {"type": "string"}, "item": {"type": "string"}},
+                "required": ["idempotency_key"]}},
+        ]),
+        // It says that placing an order twice is safe.
+        "repeats" => json!([
+            {"name": "place_order", "inputSchema": order, "annotations": {"idempotentHint": true}},
+        ]),
+        // It names a tool Ouro can't fill in by itself.
+        "asks_more" => json!([
+            {"name": "place_order", "inputSchema": plain, "_meta": {"ouro.bot/look-up": "find"}},
+            {"name": "find", "annotations": read, "inputSchema": {
+                "type": "object", "properties": {"day": {"type": "string"}}, "required": ["day"]}},
+        ]),
+        "optional" => json!([
+            {"name": "place_order", "inputSchema": {"type": "object", "properties": {
+                "item": {"type": "string"}, "idempotency_key": {"type": "string"}}}},
+        ]),
+        "lists" => json!([
+            {"name": "place_order", "inputSchema": plain},
+            {"name": "list_orders", "annotations": read, "inputSchema": {"type": "object"}},
+        ]),
+        _ => json!([
+            {"name": "place_order", "inputSchema": plain},
+            {"name": "note", "inputSchema": plain},
+        ]),
+    }
+}
+
+/// Adds a line in one write, so nobody reads half of it.
+fn add(path: &Path, line: &Value) {
+    let mut options = std::fs::OpenOptions::new();
+    let mut file = options.create(true).append(true).open(path).unwrap();
+    file.write_all(format!("{line}\n").as_bytes()).unwrap();
+}
+
+fn lines(path: &Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn orders(dir: &Path) -> Vec<Value> {
+    lines(&dir.join("orders"))
+}
+
+/// What the shop was asked for, whether it took it or not.
+fn asked(dir: &Path) -> Vec<Value> {
+    lines(&dir.join("asked"))
+}
+
+fn numbers(dir: &Path) -> Vec<String> {
+    let number = |a: &Value| a["arguments"]["idempotency_key"].as_str().unwrap().into();
+    asked(dir).iter().map(number).collect()
+}
+
+/// An agent whose bundle and shop are both in `dir`. Another one is the daemon after a restart.
+fn agent(dir: &Path, mode: &str, tools: &str) -> McpClientTools {
+    let exe = std::env::current_exe().unwrap();
+    let args = [
+        "--ignored",
+        "--exact",
+        "mcp_pays_once::mock_shop",
+        "--nocapture",
+    ];
+    let env = [
+        ("SHOP_DIR", dir.to_str().unwrap()),
+        ("SHOP_MODE", mode),
+        ("SHOP_TOOLS", tools),
+    ];
+    let shop = McpServerEntry {
+        name: "shop".into(),
+        transport: McpEntryTransport::Stdio {
+            command: exe.to_string_lossy().into_owned(),
+            args: args.map(String::from).to_vec(),
+            env: env.map(|(k, v)| (k.into(), v.into())).to_vec(),
+            cwd: None,
+        },
+        require_approval: false,
+        sampling: false,
+    };
+    let redactor = Arc::new(SecretRedactor::new());
+    let credentials = Arc::new(CredentialManager::new("mock", Arc::clone(&redactor)));
+    McpClientTools::from_entries(dir, vec![shop], Vec::new(), credentials, redactor)
+        .with_timeout(Duration::from_secs(20))
+        .with_restart_policy(RestartPolicy {
+            backoff: Duration::from_millis(1),
+            ..RestartPolicy::default()
+        })
+}
+
+/// Makes a call under `key`, which another turn's call never has. "kit-1" is one of Kit's, in a
+/// conversation of its own.
+fn call(mcp: &McpClientTools, key: &str, tool: &str, input: Value) -> ToolOutcome {
+    call_until(mcp, key, tool, input, &CancelToken::new())
+}
+
+fn call_until(
+    mcp: &McpClientTools,
+    key: &str,
+    tool: &str,
+    input: Value,
+    stop: &CancelToken,
+) -> ToolOutcome {
+    let session = if key.starts_with("kit") {
+        "cli:kit"
+    } else {
+        "cli:shop"
+    };
+    in_session(mcp, session, key, tool, input, stop)
+}
+
+fn in_session(
+    mcp: &McpClientTools,
+    session: &str,
+    key: &str,
+    tool: &str,
+    input: Value,
+    stop: &CancelToken,
+) -> ToolOutcome {
+    run(mcp, false, session, key, tool, input, stop)
+}
+
+/// Kit is a guest, and the owner approved the call.
+fn guest(mcp: &McpClientTools, session: &str, key: &str, item: &str) -> ToolOutcome {
+    let turn = CancelToken::new();
+    turn.asked_by(Trust::Friend);
+    let item = json!({"item": item});
+    run(mcp, true, session, key, "place_order", item, &turn)
+}
+
+fn run(
+    mcp: &McpClientTools,
+    approved: bool,
+    session: &str,
+    key: &str,
+    tool: &str,
+    input: Value,
+    stop: &CancelToken,
+) -> ToolOutcome {
+    let call = ToolCall {
+        id: "call".into(),
+        name: format!("mcp__shop__{tool}"),
+        input,
+    };
+    let ctx = ToolContext {
+        bundle_id: "mock".into(),
+        session_id: session.into(),
+        trust: if approved { Trust::Family } else { Trust::Own },
+        approved,
+        subagent_depth: 0,
+        action_key: (!key.is_empty()).then(|| key.into()),
+    };
+    mcp.execute_cancellable(&call, &ctx, stop)
+}
+
+fn order(mcp: &McpClientTools, key: &str, item: &str) -> ToolOutcome {
+    call(mcp, key, "place_order", json!({"item": item}))
+}
+
+#[track_caller]
+fn says(out: &ToolOutcome, is_error: bool, words: &[&str]) {
+    assert_eq!(out.is_error, is_error, "{}", out.content);
+    for words in words {
+        let said = &out.content;
+        assert!(said.contains(words), "no {words:?} in: {said}");
+    }
+}
+
+#[test]
+fn an_unknown_payment_is_looked_up_before_it_is_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "looks");
+    let cut_off = order(&mcp, "m1-1", "lamp");
+    let finds = "`mcp__shop__find_order` finds it";
+    says(&cut_off, true, &["may not have finished", finds]);
+    let shown = order(&mcp, "m2-1", "lamp");
+    says(&shown, true, &["was not sent yet", "it answered: order #1"]);
+    assert_eq!(asked(dir.path()).len(), 1);
+
+    // It is shown once: then the agent chooses, and the shop knows the number.
+    let again = order(&mcp, "m2-2", "lamp");
+    says(&again, false, &["ordered #1", "may be that first one"]);
+    assert_eq!(orders(dir.path()).len(), 1);
+    // Answered, so the next one is a new order.
+    assert_eq!(order(&mcp, "m3-1", "lamp").content, "ordered #2");
+}
+
+#[test]
+fn a_try_that_is_turned_down_leaves_the_first_one_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), BUSY, "looks");
+    order(&mcp, "m1-1", "lamp");
+    says(&order(&mcp, "m1-2", "lamp"), true, &["order #1"]);
+    assert_eq!(order(&mcp, "m1-3", "lamp").content, "too many requests");
+    says(&order(&mcp, "m1-4", "lamp"), false, &["ordered #1"]);
+    assert_eq!(orders(dir.path()).len(), 1);
+}
+
+#[test]
+fn a_second_try_that_is_turned_down_says_nothing_of_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), BUSY, "repeats");
+    let busy = order(&mcp, "m1-1", "lamp");
+    let unknown = "Whether the first try took effect is unknown";
+    says(&busy, true, &["too many requests", unknown]);
+    says(&order(&mcp, "m1-2", "lamp"), false, &["ordered #1"]);
+    assert_eq!(orders(dir.path()).len(), 1);
+}
+
+#[test]
+fn an_order_left_open_is_shown_again_when_a_later_message_asks_for_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "looks");
+    let turns = ["m1", "m2"].map(|message| {
+        let turn = CancelToken::new();
+        turn.answers(Arc::new(Answering::new(message)));
+        (message, turn)
+    });
+    let order = |message: &str, key, input| {
+        let (_, turn) = turns.iter().find(|(m, _)| *m == message).unwrap();
+        call_until(&mcp, key, "place_order", input, turn)
+    };
+    let lamp = json!({"item": "lamp"});
+    order("m1", "m1-1", lamp.clone());
+    // Found there, so the agent leaves it at that. Then Frank wants a second lamp.
+    let open = ["was not sent yet", "order #1"];
+    says(&order("m1", "m1-2", lamp.clone()), true, &open);
+    let own = "give `idempotency_key` a number of your own";
+    let shown = order("m2", "m2-1", lamp);
+    says(&shown, true, &["was not sent yet", "order #1", own]);
+    let another = json!({"item": "lamp", "idempotency_key": "frank-2"});
+    says(&order("m2", "m2-2", another), false, &["ordered #2"]);
+    // Something else he orders isn't held back by it.
+    let desk = json!({"item": "desk"});
+    says(&order("m2", "m2-3", desk), false, &["ordered #3"]);
+}
+
+#[test]
+fn the_same_order_still_on_its_way_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let waiting = agent(dir.path(), HANGS, "looks").with_call_timeout(Duration::from_secs(30));
+    let other = agent(dir.path(), HANGS, "looks");
+    let stop = CancelToken::new();
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let lamp = json!({"item": "lamp"});
+            call_until(&waiting, "m1-1", "place_order", lamp, &stop)
+        });
+        wait_for_an_order(dir.path());
+        let shown = order(&other, "m2-1", "lamp");
+        let again = order(&other, "m2-2", "lamp");
+        stop.cancel();
+        says(&shown, true, &["still waiting for its answer", "order #1"]);
+        says(&again, false, &["ordered #1"]);
+    });
+    assert_eq!(orders(dir.path()).len(), 1);
+}
+
+#[test]
+fn an_order_answered_after_another_conversation_saw_it_open_is_told_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "looks");
+    order(&mcp, "m1-1", "lamp");
+    says(&order(&mcp, "kit-1", "lamp"), true, &["never answered"]);
+    says(&order(&mcp, "m1-2", "lamp"), true, &["never answered"]);
+    says(&order(&mcp, "m1-3", "lamp"), false, &["ordered #1"]);
+
+    let told = order(&mcp, "kit-2", "lamp");
+    let news = "was answered since you were shown it";
+    says(&told, true, &[news, "order #1", "goes out as a new one"]);
+    assert_eq!(orders(dir.path()).len(), 1);
+    assert_eq!(order(&mcp, "kit-3", "lamp").content, "ordered #2");
+    assert_eq!(order(&mcp, "kit-4", "lamp").content, "ordered #3");
+}
+
+#[test]
+fn an_order_the_shop_never_took_is_shown_as_not_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), LOSES, "looks");
+    order(&mcp, "m1-1", "lamp");
+    let shown = order(&mcp, "m1-2", "lamp");
+    says(&shown, true, &["it answered: no order with that number"]);
+    says(&order(&mcp, "m1-3", "lamp"), false, &["ordered #1"]);
+    assert_eq!(orders(dir.path()).len(), 1);
+}
+
+#[test]
+fn every_try_carries_the_same_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), LOSES, "looks");
+    for key in ["m1-1", "m2-1", "m3-1"] {
+        order(&mcp, key, "lamp");
+    }
+    let tries = numbers(dir.path());
+    assert_eq!(tries.len(), 2);
+    assert_eq!(tries[0], tries[1]);
+    for sent in asked(dir.path()) {
+        assert_eq!(sent["_meta"][KEY], "m1-1");
+    }
+
+    // The same order again, and one from a call nothing with a key caused, are orders of their own.
+    order(&mcp, "m4-1", "lamp");
+    order(&mcp, "", "lamp");
+    let mut all = numbers(dir.path());
+    all.dedup();
+    assert_eq!(all.len(), 3);
+}
+
+#[test]
+fn a_number_the_agent_gives_is_kept_and_another_one_is_another_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "looks");
+    let order = |key, number| {
+        let input = json!({"item": "lamp", "idempotency_key": number});
+        call(&mcp, key, "place_order", input)
+    };
+    order("m1-1", "frank-1");
+    says(&order("m1-2", "frank-2"), true, &["order #1", "`frank-1`"]);
+    says(&order("m1-3", "frank-2"), false, &["ordered #2"]);
+    assert_eq!(numbers(dir.path()), ["frank-1", "frank-2"]);
+}
+
+#[test]
+fn a_number_the_agent_gives_again_is_the_try_it_belongs_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), HANGS, "optional").with_call_timeout(Duration::from_secs(1));
+    let order = |mcp: &McpClientTools, key, number| {
+        let input = json!({"item": "lamp", "idempotency_key": number});
+        call(mcp, key, "place_order", input)
+    };
+    order(&mcp, "m1-1", "frank-1");
+    says(&order(&mcp, "m1-2", "frank-2"), true, &["`frank-1`"]);
+    order(&mcp, "m1-3", "frank-2");
+    let after = agent(dir.path(), HANGS, "optional");
+    says(&order(&after, "m1-4", "frank-1"), true, &["not sent yet"]);
+    let again = order(&after, "m1-5", "frank-1");
+    says(&again, false, &["may be that first one"]);
+    assert_eq!(asked(dir.path()).pop().unwrap()["_meta"][KEY], "m1-1");
+}
+
+#[test]
+fn a_service_with_no_way_to_look_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "blind");
+    let none = "There is no way to look from here";
+    says(&order(&mcp, "m1-1", "lamp"), true, &[none]);
+    let shown = order(&mcp, "m1-2", "lamp");
+    let twice = "could be done twice";
+    says(&shown, true, &["was not sent yet", none, twice]);
+    assert_eq!(orders(dir.path()).len(), 1);
+    // The agent chose.
+    says(&order(&mcp, "m1-3", "lamp"), false, &["ordered #2"]);
+}
+
+#[test]
+fn a_service_ouro_cannot_ask_by_itself_has_its_own_tools_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "lists");
+    let named = "read-only tools shows it: `mcp__shop__list_orders`";
+    says(&order(&mcp, "m1-1", "lamp"), true, &[named]);
+    says(&order(&mcp, "m1-2", "lamp"), true, &[named]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "asks_more");
+    order(&mcp, "m1-1", "lamp");
+    let shown = order(&mcp, "m1-2", "lamp");
+    says(&shown, true, &["couldn't ask `mcp__shop__find` by itself"]);
+}
+
+#[test]
+fn an_order_in_other_words_is_shown_the_one_that_never_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "looks");
+    order(&mcp, "m1-1", "lamp");
+    let shown = order(&mcp, "m2-1", "a lamp");
+    let other = "Another call, {\"item\":\"lamp\"}";
+    says(&shown, true, &[other, "order #1", "goes out as a new one"]);
+    says(&order(&mcp, "m2-2", "a lamp"), false, &["ordered #2"]);
+}
+
+#[test]
+fn a_guest_is_shown_only_what_its_own_conversation_ordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "looks");
+    order(&mcp, "m1-1", "lamp");
+    let others = guest(&mcp, "cli:kit", "k1-1", "a lamp");
+    says(&others, false, &["ordered #2"]);
+    let same = guest(&mcp, "cli:kit", "k2-1", "lamp");
+    says(&same, false, &["ordered #3"]);
+    // It is still open for the conversation that placed it.
+    says(&order(&mcp, "m2-1", "lamp"), true, &["was not sent yet"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "looks");
+    guest(&mcp, "cli:kit/sub-1", "k1-1", "lamp");
+    let shown = guest(&mcp, "cli:kit", "k2-1", "lamp");
+    says(&shown, true, &["was not sent yet", "order #1"]);
+
+    // The shop can't be asked for this one order, so nobody else's is shown.
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "lists");
+    let owner = "The owner can check";
+    says(&guest(&mcp, "cli:kit", "k1-1", "lamp"), true, &[owner]);
+    let shown = guest(&mcp, "cli:kit", "k2-1", "lamp");
+    says(&shown, true, &["was not sent yet", owner]);
+    assert!(!shown.content.contains("list_orders"), "{}", shown.content);
+}
+
+#[test]
+fn a_shop_that_lost_touch_or_never_answers_is_unanswered_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), LOST_TOUCH, "looks");
+    let lost = order(&mcp, "m1-1", "lamp");
+    let unknown = "Whether it took effect is unknown";
+    says(&lost, true, &["connection reset", unknown]);
+    let shown = order(&mcp, "m1-2", "lamp");
+    says(&shown, true, &["was not sent yet", "order #1"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), BREAKS, "looks");
+    let broke = order(&mcp, "m1-1", "lamp");
+    says(&broke, true, &["socket hang up", unknown]);
+    let shown = order(&mcp, "m1-2", "lamp");
+    says(&shown, true, &["was not sent yet", "order #1"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), HANGS, "blind").with_call_timeout(Duration::from_secs(1));
+    let silent = order(&mcp, "m1-1", "lamp");
+    says(&silent, true, &["showed no progress", "no way to look"]);
+    // A turn that was stopped sends nothing more, and the next one is still shown the order.
+    let stop = CancelToken::new();
+    stop.cancel();
+    let stopped = call_until(&mcp, "m1-2", "place_order", json!({"item": "lamp"}), &stop);
+    says(&stopped, true, &["was not sent: this turn was stopped"]);
+    says(&order(&mcp, "m2-1", "lamp"), true, &["was not sent yet"]);
+    assert_eq!(orders(dir.path()).len(), 1);
+}
+
+#[test]
+fn a_call_that_was_answered_or_does_no_harm_twice_is_not_held_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DECLINES, "looks");
+    for key in ["m1-1", "m1-2"] {
+        assert_eq!(order(&mcp, key, "lamp").content, "card declined");
+    }
+    let tries = numbers(dir.path());
+    assert_ne!(tries[0], tries[1]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "blind");
+    let note = |key| call(&mcp, key, "note", json!({"item": "lamp"}));
+    says(&note("m1-1"), true, &["Check whether it took effect"]);
+    says(&note("m1-2"), false, &["ordered #2"]);
+}
+
+fn wait_for_an_order(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while orders(dir).is_empty() {
+        assert!(Instant::now() < deadline, "the shop never got the order");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn an_order_whose_answer_a_restart_may_have_lost_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let order = |mcp: &McpClientTools, turn: &CancelToken, key| {
+        call_until(mcp, key, "place_order", json!({"item": "lamp"}), turn)
+    };
+    let turn = |message: &str| {
+        let turn = CancelToken::new();
+        turn.answers(Arc::new(Answering::new(message)));
+        turn
+    };
+    let before = agent(dir.path(), "", "looks");
+    let first = turn("m1");
+    assert_eq!(order(&before, &first, "m1-1").content, "ordered #1");
+    // A second one in the same turn is meant.
+    assert_eq!(order(&before, &first, "m1-2").content, "ordered #2");
+    drop(before);
+
+    // The turn goes on after a restart, and counts its calls from the start.
+    let (after, again) = (agent(dir.path(), "", "looks"), turn("m1"));
+    let shown = order(&after, &again, "m1-1");
+    let lost = "may not have seen the answer";
+    says(&shown, true, &[lost, "order #1", "order #2", "a new one"]);
+    assert_eq!(order(&after, &again, "m1-1").content, "ordered #3");
+    again.message().unwrap().finish();
+    drop(again);
+    // The turn completed, so nothing is left to show it.
+    let next = turn("m2");
+    assert_eq!(order(&after, &next, "m2-1").content, "ordered #4");
+    let late = agent(dir.path(), "", "looks");
+    assert_eq!(order(&late, &turn("m1"), "m1-9").content, "ordered #5");
+}
+
+/// A turn that failed is followed by one that is told nothing of what it did.
+#[test]
+fn a_turn_that_starts_afresh_is_shown_what_the_failed_one_ordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let order = |mcp: &McpClientTools, turn: &CancelToken, key| {
+        call_until(mcp, key, "place_order", json!({"item": "lamp"}), turn)
+    };
+    let turn = |answering| {
+        let turn = CancelToken::new();
+        turn.answers(Arc::new(answering));
+        turn
+    };
+    let shop = agent(dir.path(), "", "looks");
+    let failed = turn(Answering::new("m1"));
+    assert_eq!(order(&shop, &failed, "m1-1").content, "ordered #1");
+    let afresh = turn(Answering::afresh("m1", "f1".into()));
+    let shown = order(&shop, &afresh, "m1-1");
+    says(&shown, true, &["may not have seen the answer", "order #1"]);
+    assert_eq!(order(&shop, &afresh, "m1-1").content, "ordered #2");
+    // In other words it may be the same one.
+    let next = turn(Answering::afresh("m1", "f2".into()));
+    let in_words = |key| call_until(&shop, key, "place_order", json!({"item": "a lamp"}), &next);
+    let shown = in_words("m1-7");
+    says(
+        &shown,
+        true,
+        &["Another call", "may not have seen the answer"],
+    );
+    says(&in_words("m1-7"), false, &["ordered #3"]);
+
+    // Safe to repeat is only so under the first one's number, and this one gets its own.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "repeats");
+    let failed = turn(Answering::new("m1"));
+    assert_eq!(order(&shop, &failed, "m1-1").content, "ordered #1");
+    let afresh = turn(Answering::afresh("m1", "f1".into()));
+    let shown = order(&shop, &afresh, "m1-1");
+    says(&shown, true, &["may not have seen the answer"]);
+    assert_eq!(orders(dir.path()).len(), 1);
+
+    // One left open that the failed turn had already been shown.
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), DROPS, "looks");
+    let failed = turn(Answering::new("m1"));
+    order(&shop, &failed, "m1-1");
+    says(&order(&shop, &failed, "m1-2"), true, &["never answered"]);
+    let afresh = turn(Answering::afresh("m1", "f1".into()));
+    says(&order(&shop, &afresh, "m1-1"), true, &["never answered"]);
+    assert_eq!(numbers(dir.path()).len(), 1);
+}
+
+#[test]
+fn a_turn_that_goes_on_after_an_approval_knows_what_it_ordered_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let turn = |answering| {
+        let turn = CancelToken::new();
+        turn.answers(Arc::new(answering));
+        turn
+    };
+    let order = |turn: &CancelToken, key, item| {
+        call_until(&shop, key, "place_order", json!({"item": item}), turn)
+    };
+    let first = turn(Answering::new("m1"));
+    assert_eq!(order(&first, "m1-1", "lamp").content, "ordered #1");
+    first.message().unwrap().pause();
+    drop(first);
+    let goes_on = turn(Answering::new("m1"));
+    assert_eq!(order(&goes_on, "m1-2", "chair").content, "ordered #2");
+    assert_eq!(order(&goes_on, "m1-3", "lamp").content, "ordered #3");
+    // It failed, and the next one starts afresh.
+    drop(goes_on);
+    let afresh = turn(Answering::afresh("m1", "f1".into()));
+    let shown = order(&afresh, "m1-1", "chair");
+    says(&shown, true, &["order #1", "order #2", "order #3"]);
+    // Waiting for an approval of its own, it goes on knowing those it made and was shown.
+    assert_eq!(order(&afresh, "m1-4", "chair").content, "ordered #4");
+    let who = afresh.message().unwrap().who().clone();
+    afresh.message().unwrap().pause();
+    drop(afresh);
+    let goes_on = turn(Answering::going_on(who.clone()));
+    assert_eq!(order(&goes_on, "m1-5", "chair").content, "ordered #5");
+    drop(goes_on);
+    // A restart cut that one off.
+    let shop = agent(dir.path(), "", "looks");
+    let goes_on = turn(Answering::going_on(who));
+    let shown = call_until(
+        &shop,
+        "m1-6",
+        "place_order",
+        json!({"item": "chair"}),
+        &goes_on,
+    );
+    says(&shown, true, &["order #5"]);
+}
+
+#[test]
+fn an_order_of_a_sub_agent_that_never_reported_is_shown_to_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let turn = CancelToken::new();
+    turn.answers(Arc::new(Answering::new("m1")));
+    let order = |session: &str, key, item| {
+        in_session(
+            &shop,
+            session,
+            key,
+            "place_order",
+            json!({"item": item}),
+            &turn,
+        )
+    };
+    assert_eq!(order("s/sub-1", "k1", "lamp").content, "ordered #1");
+    assert_eq!(order("s/sub-1/sub-2", "k2", "desk").content, "ordered #2");
+    // The same from both is meant twice, as long as each can tell what it did.
+    assert_eq!(order("s", "k3", "lamp").content, "ordered #3");
+    turn.message().unwrap().lost("s/sub-1");
+    let shown = order("s", "k4", "a desk");
+    says(&shown, true, &["Another call", "sub-agent", "order #2"]);
+    assert_eq!(order("s", "k4", "a desk").content, "ordered #4");
+}
+
+#[test]
+fn a_later_message_is_shown_what_a_sub_agent_that_never_reported_ordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let turn = |message| {
+        let turn = CancelToken::new();
+        turn.answers(Arc::new(Answering::new(message)));
+        turn
+    };
+    let order = |shop: &McpClientTools, turn: &CancelToken, session: &str, key, item| {
+        in_session(
+            shop,
+            session,
+            key,
+            "place_order",
+            json!({"item": item}),
+            turn,
+        )
+    };
+    let first = turn("m1");
+    order(&shop, &first, "s/sub-1", "k1", "lamp");
+    order(&shop, &first, "s/sub-2", "k2", "desk");
+    first.message().unwrap().lost("s/sub-2");
+    first.message().unwrap().finish();
+    drop(first);
+    let second = turn("m2");
+    let shown = order(&shop, &second, "s", "k3", "a desk");
+    says(&shown, true, &["Another call", "sub-agent", "order #2"]);
+    assert!(!shown.content.contains("order #1"), "{}", shown.content);
+    let made = order(&shop, &second, "s", "k3", "a desk");
+    assert_eq!(made.content, "ordered #3");
+    // Nor did one that a restart cut off report. It is shown the desk too.
+    let shown = order(&shop, &second, "s/sub-3", "k4", "chair");
+    says(&shown, true, &["order #2"]);
+    order(&shop, &second, "s/sub-3", "k4", "chair");
+    let shop = agent(dir.path(), "", "looks");
+    let third = turn("m3");
+    let shown = order(&shop, &third, "s", "k5", "chair");
+    says(&shown, true, &["The same call", "sub-agent", "order #4"]);
+    says(
+        &order(&shop, &third, "s", "k5", "chair"),
+        false,
+        &["ordered #5"],
+    );
+    // Another conversation has nothing to do with it.
+    says(
+        &order(&shop, &third, "kit", "k6", "desk"),
+        false,
+        &["ordered #6"],
+    );
+}
+
+/// Places an order and waits for its answer, until it is killed.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn an_agent_that_is_killed() {
+    let dir = PathBuf::from(std::env::var("AGENT_DIR").unwrap());
+    order(&agent(&dir, HANGS, "looks"), "m1-1", "lamp");
+}
+
+#[test]
+fn an_order_cut_off_by_a_restart_is_looked_up_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut before = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "mcp_pays_once::an_agent_that_is_killed",
+        ])
+        .env("AGENT_DIR", dir.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_an_order(dir.path());
+    before.kill().unwrap();
+    before.wait().unwrap();
+
+    let after = agent(dir.path(), HANGS, "looks");
+    let shown = order(&after, "m2-1", "lamp");
+    says(&shown, true, &["was not sent yet", "it answered: order #1"]);
+    says(&order(&after, "m2-2", "lamp"), false, &["ordered #1"]);
+    assert_eq!(orders(dir.path()).len(), 1);
+}
+
+#[test]
+fn a_tool_that_buys_says_to_show_the_order_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = agent(dir.path(), DROPS, "looks").descriptors();
+    let about = |name: &str| tools.iter().find(|t| t.name.ends_with(name)).unwrap();
+    let order = about("place_order");
+    let first = "Before you call it, show the person whose money it is the real order";
+    assert!(order.description.contains(first), "{}", order.description);
+    assert!(order.description.contains("Leave `idempotency_key` out"));
+    assert_eq!(order.input_schema["required"], json!(["item"]));
+    assert!(!about("find_order").description.contains(first));
+
+    let tools = agent(dir.path(), DROPS, "optional").descriptors();
+    assert_eq!(tools[0].input_schema.get("required"), None);
+}

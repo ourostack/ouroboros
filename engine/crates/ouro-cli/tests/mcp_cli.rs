@@ -76,6 +76,9 @@ fn mock_mcp_server() {
                     .open(&calls)
                     .unwrap();
                 writeln!(log, "{tool}").unwrap();
+                if mode == "drops" {
+                    std::process::exit(1);
+                }
                 let text = params["arguments"]["text"].as_str().unwrap_or("nothing");
                 let earlier = std::fs::read_to_string(&calls).unwrap().lines().count() - 1;
                 let desk = mode == "desk";
@@ -297,6 +300,34 @@ fn a_call_answers_with_what_the_tool_said() {
         outcome["data"],
         json!({"server": "mock", "tool": "echo", "result": "echo: hi"})
     );
+}
+
+#[test]
+fn each_chats_shell_is_shown_a_call_that_never_answered_before_it_repeats_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"mock": server(dir.path(), "drops")}));
+    let wipe = |chat: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["mcp", "call", "mock", "wipe", "--json", "--bundle"])
+            .arg(&root)
+            .env("OURO_SESSION_ID", chat)
+            .env_remove(ouro_core::Trust::SHELL_ENV)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        (said.contains("was not sent yet"), said)
+    };
+    let sent = || calls(dir.path()).lines().count();
+    for (chat, shown, in_all) in [
+        ("one", false, 1),
+        ("one", true, 1),
+        ("two", true, 1),
+        ("two", false, 2),
+        ("one", true, 2),
+    ] {
+        let (was_shown, said) = wipe(chat);
+        assert_eq!((was_shown, sent()), (shown, in_all), "{chat}: {said}");
+    }
 }
 
 #[test]

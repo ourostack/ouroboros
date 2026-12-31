@@ -942,6 +942,7 @@ fn from_sam(session: &str, friend_id: Option<&str>, text: &str) -> SenseTurnRequ
         group: None,
         reply_to: None,
         clean_context: false,
+        answers: None,
         inbound_key: None,
     }
 }

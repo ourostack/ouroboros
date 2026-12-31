@@ -1341,7 +1341,8 @@ mod tests {
         let blocks = history.iter().filter_map(turn_context_of);
         let told: Vec<bool> = blocks.map(|block| block.contains(line)).collect();
         assert_eq!(told, [false, true]);
-        let child = daemon.subagent_turn_config(&turn, "m", "").system;
+        let parent = daemon.conversation_turn_config(&turn, "m");
+        let child = daemon.subagent_turn_config(&turn, &parent, "").system;
         assert!(child[0].text.contains(line), "{child:?}");
     }
 }
