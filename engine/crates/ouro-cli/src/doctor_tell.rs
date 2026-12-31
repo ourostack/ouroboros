@@ -357,6 +357,7 @@ pub(crate) fn tell(
     let mut probed = BTreeMap::new();
     let mut at = BTreeMap::new();
     let mut told = BTreeMap::new();
+    let mut turns = BTreeMap::new();
     for (key, record) in &kept {
         let Some(says) = record["says"].as_str().or(record.as_str()) else {
             continue;
@@ -366,6 +367,7 @@ pub(crate) fn tell(
             *probed.entry(k.clone()).or_insert(false) |= record["probe"] != false;
             if at.get(&k).is_none_or(|&prior| when >= prior) {
                 at.insert(k.clone(), when);
+                turns.insert(k.clone(), record.get("peer_turn").cloned());
                 told.insert(k, safe);
             }
         }
@@ -495,6 +497,11 @@ pub(crate) fn tell(
         if !peer(m, l) {
             return true;
         }
+        if l.problem.as_deref() == Some(ouro_daemon::PLUGIN_CHECK)
+            && reads.named_elsewhere(&m.agent, k, &heard, now)
+        {
+            return false;
+        }
         let id = warning(m, l);
         let clear = if l.problem.as_deref().is_some_and(at_login) {
             reads.last_clear(&m.agent, &login_clearance(&m.agent))
@@ -533,7 +540,7 @@ pub(crate) fn tell(
                     if peer(m, l) {
                         entry["peer_turn"] = json!(turn);
                     }
-                } else if let Some(previous) = kept.get(k).and_then(|v| v.get("peer_turn")) {
+                } else if let Some(Some(previous)) = turns.get(k) {
                     entry["peer_turn"] = previous.clone();
                 }
                 (k, entry)
@@ -1332,7 +1339,8 @@ mod tests {
         let unknown = "plugin `../UNNAMED`: bad";
         let prior = json!({
             format!("slugger bundle: {}",peers::steady(old)): {
-                "says":format!("slugger bundle: {old}"), "at_ms":at, "probe":true
+                "says":format!("slugger bundle: {old}"), "at_ms":at, "probe":true,
+                "peer_turn":"doctor:1"
             },
             format!("slugger bundle: {}",peers::steady(unknown)):format!("slugger bundle: {unknown}"),
             "slugger bundle: no launchd job":{"says":"slugger bundle: no launchd job","at_ms":at,"probe":false}
@@ -1351,6 +1359,7 @@ mod tests {
         let plugin = &state["slugger bundle: plugins_and_skills_valid:fake-1"];
         assert_eq!(plugin["at_ms"], at);
         assert_eq!(plugin["probe"], true);
+        assert_eq!(plugin["peer_turn"], "doctor:1");
         let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
         assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
         runs.probe.set(true);
@@ -1359,6 +1368,35 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert!(sent[0].contains("no launchd job") && !sent[0].contains("fake-1"));
         assert!(sent[1].contains("plugin `fake-1` has an invalid skill: /a second line"));
+    }
+
+    #[test]
+    fn a_check_without_names_adds_nothing_to_a_plugin_another_copy_told_of() {
+        let runs = runs();
+        let events = member("slugger")
+            .local_root(Some(runs.home.path()))
+            .join("state/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let now = now_ms();
+        let heard = json!({"read_ms":now, "warnings":{
+            (peers::warning_id("other", "bundle: plugins_and_skills_valid:fake-1")):now
+        }});
+        std::fs::write(events.join("peer-doctor-heard.json"), heard.to_string()).unwrap();
+        let read = |why: &[&str]| {
+            let mut found = plugins_failed(why);
+            found[0].0 = Member {
+                ssh: Some("box".into()),
+                ..member("other")
+            };
+            found[0].1.push(line("lanes", true, "ok"));
+            found
+        };
+        let named = read(&["plugin `fake-1`: missing"]);
+        let unnamed = read(&[]);
+        assert_eq!(runs.run(None, &named, &named)["new_red"], 0);
+        assert_eq!(runs.run(None, &unnamed, &unnamed)["new_red"], 0);
+        let another = read(&["plugin `fake-2`: missing"]);
+        assert_eq!(runs.run(None, &another, &another)["new_red"], 1);
     }
 
     #[test]

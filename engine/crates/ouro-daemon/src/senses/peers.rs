@@ -262,22 +262,47 @@ pub fn unread_scope(area: &str, id: Option<&str>, ok: bool) -> String {
     }
 }
 
-/// When `what`, a problem or a scope, was last read in full: `read_ms` unless some of it is `unread`.
+/// Whether `part`, a problem or a scope, lies in `scope`.
+fn within(part: &str, scope: &str) -> bool {
+    part.strip_prefix(scope)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
+
+/// When `what`, a problem or a scope, was last read in full: `read_ms` unless it was `unread`.
 fn last_read(
     unread: &BTreeMap<String, Option<u64>>,
     what: &str,
     read_ms: Option<u64>,
 ) -> Option<u64> {
-    let within = |part: &str, whole: &str| {
-        part.strip_prefix(whole)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
-    };
     unread
         .iter()
-        .filter(|(scope, _)| within(what, scope) || within(scope, what))
+        .filter(|(scope, _)| within(what, scope))
         .map(|(_, at)| *at)
         .min()
         .unwrap_or(read_ms)
+}
+
+/// The `scopes` that can't be read now, each with its last full read. One plugin that went unread
+/// before its whole check did keeps its own, earlier time.
+fn still_unread(
+    before: &BTreeMap<String, Option<u64>>,
+    scopes: impl Iterator<Item = String>,
+    read_ms: Option<u64>,
+) -> BTreeMap<String, Option<u64>> {
+    let mut now: BTreeMap<_, _> = scopes
+        .map(|scope| {
+            let at = last_read(before, &scope, read_ms);
+            (scope, at)
+        })
+        .collect();
+    let narrower: Vec<_> = before
+        .iter()
+        .filter(|(part, _)| now.keys().any(|scope| within(part, scope)))
+        .collect();
+    for (part, at) in narrower {
+        now.entry(part.clone()).or_insert(*at);
+    }
+    now
 }
 
 /// A check without names isn't another failure on top of the ones already reported.
@@ -504,7 +529,7 @@ pub fn say_again(at: u64, now_ms: u64) -> bool {
 }
 
 // The old watch saved only steady(says), not the original line.
-fn migrate_plugin_notices(seen: &mut Doctor, agent: &str) {
+fn migrate_plugin_notices(seen: &mut Doctor, agent: &str, heard: &BTreeMap<String, u64>) {
     let mut renamed = Vec::new();
     seen.red.retain(|key| {
         let mut recovered = Vec::new();
@@ -534,7 +559,14 @@ fn migrate_plugin_notices(seen: &mut Doctor, agent: &str) {
         false
     });
     for (old, keys) in renamed {
-        let notice = seen.notices.remove(&old);
+        let mut notice = seen.notices.remove(&old);
+        if let Some(notice) = &mut notice {
+            // Another copy's note is under the old name too.
+            let other = heard.get(&notice.id).copied();
+            notice.local_ms = notice
+                .local_ms
+                .max(other.filter(|at| Some(*at) > notice.after_ms));
+        }
         for key in keys {
             if let Some(notice) = &notice {
                 // Its queued task knows only the old name, so its queue time stands for the delivery.
@@ -566,7 +598,7 @@ fn red_notices(
     heard: &BTreeMap<String, u64>,
 ) -> Vec<PeerWarning> {
     let lines = peer_lines(&Value::Null, lines);
-    migrate_plugin_notices(seen, agent);
+    migrate_plugin_notices(seen, agent, heard);
     let mut fresh = Vec::new();
     let mut red = BTreeSet::new();
     let mut sent: BTreeMap<String, (usize, bool)> = BTreeMap::new();
@@ -636,15 +668,13 @@ fn red_notices(
         }
     }
     // An area that couldn't be read in full may still hold what was red in it.
-    let mut unread = BTreeMap::new();
+    let mut scopes = Vec::new();
     for line in lines.iter().filter(|l| l["unread"] == true) {
         let (area, id) = (
             line["area"].as_str().unwrap_or_default(),
             line["problem"].as_str(),
         );
-        let scope = unread_scope(area, id, line["ok"] == true);
-        let at = last_read(&seen.unread, &scope, seen.read_ms);
-        unread.insert(scope, at);
+        scopes.push(unread_scope(area, id, line["ok"] == true));
         if line["ok"] == true && plugin_fault(area, id) {
             red.extend(seen.red.get(&problem(area, id, "")).cloned());
             continue;
@@ -652,7 +682,7 @@ fn red_notices(
         let prefix = unread_prefix(area, id);
         red.extend(seen.red.iter().filter(|k| k.starts_with(&prefix)).cloned());
     }
-    seen.unread = unread;
+    seen.unread = still_unread(&seen.unread, scopes.into_iter(), seen.read_ms);
     seen.notices.retain(|k, _| red.contains(k));
     for key in sent.keys() {
         if let Some(notice) = seen.notices.get_mut(key) {
@@ -1534,20 +1564,65 @@ mod tests {
     fn a_notice_saved_under_the_loaders_words_keeps_its_time_under_the_plugins_name() {
         let says = "plugin `calendar`: invalid skill /PRIVATE";
         let old = format!("bundle: {says}");
-        let mut seen: Doctor = serde_json::from_value(json!({
-            "red":[old], "notices":{(old.as_str()):{"id":warning_id("other", &old),
-                "local_ms":5, "pending":"peer-doctor-5", "after_ms":null}}
-        }))
-        .unwrap();
+        let old_id = warning_id("other", &old);
         let lines = [json!({"area":"bundle","ok":false,"says":says})];
         let due = 5 + SAY_AGAIN.as_millis() as u64;
-        let none = BTreeMap::new();
-        assert!(red_notices(&mut seen, &lines, due - 1, "other", &none).is_empty());
-        let again = red_notices(&mut seen, &lines, due, "other", &none);
-        assert_eq!(again.len(), 1);
-        assert!(again[0].text.contains("still red, plugin `calendar`"));
-        let key = "bundle: plugins_and_skills_valid:calendar";
-        assert_eq!(again[0].id, warning_id("other", key));
+        let said_here = (json!(5), BTreeMap::new());
+        let said_elsewhere = (Value::Null, BTreeMap::from([(old_id.clone(), 5)]));
+        for (local, heard) in [said_here, said_elsewhere] {
+            let mut seen: Doctor = serde_json::from_value(json!({
+                "red":[old], "notices":{(old.as_str()):{"id":old_id,
+                    "local_ms":local, "pending":"peer-doctor-5", "after_ms":null}}
+            }))
+            .unwrap();
+            assert!(red_notices(&mut seen, &lines, due - 1, "other", &heard).is_empty());
+            let again = red_notices(&mut seen, &lines, due, "other", &heard);
+            assert_eq!(again.len(), 1);
+            assert!(again[0].text.contains("still red, plugin `calendar`"));
+            let key = "bundle: plugins_and_skills_valid:calendar";
+            assert_eq!(again[0].id, warning_id("other", key));
+        }
+    }
+
+    #[test]
+    fn a_plugin_read_since_the_other_copys_note_is_news_when_it_fails_again() {
+        let plugin = |name: &str, ok: bool, unread: bool| {
+            json!({"area":"bundle","ok":ok,"unread":unread,"says":name,
+                "problem":format!("plugins_and_skills_valid:{name}")})
+        };
+        let key = "bundle: plugins_and_skills_valid:fake-2";
+        let heard = BTreeMap::from([(warning_id("other", key), 15)]);
+        let mut seen = Doctor {
+            read_ms: Some(0),
+            ..Doctor::default()
+        };
+        // fake-2 is read as fine at 30. Only then does the whole check go unread.
+        assert!(
+            red_notices(
+                &mut seen,
+                &[plugin("fake-1", true, true)],
+                30,
+                "other",
+                &heard
+            )
+            .is_empty()
+        );
+        seen.read_ms = Some(30);
+        let unnamed = json!({"area":"bundle","ok":false,"unread":true,"says":"unknown",
+            "problem":"plugins_and_skills_valid"});
+        assert_eq!(
+            red_notices(&mut seen, &[unnamed], 60, "other", &heard).len(),
+            1
+        );
+        seen.read_ms = Some(60);
+        let fresh = red_notices(
+            &mut seen,
+            &[plugin("fake-2", false, false)],
+            90,
+            "other",
+            &heard,
+        );
+        assert_eq!(fresh.len(), 1);
     }
 
     #[test]

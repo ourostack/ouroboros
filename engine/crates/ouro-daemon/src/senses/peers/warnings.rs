@@ -3,6 +3,7 @@
 
 use super::{
     Doctor, SAY_AGAIN, doctor_said, last_read, red_prompt, remember, remembered, say_again,
+    still_unread,
 };
 use crate::Daemon;
 use crate::heart::copies::SILENT;
@@ -137,6 +138,27 @@ impl FleetReads {
             .unwrap_or_else(|| previous.last_read(problem))
     }
 
+    /// Whether another copy lately named a plugin behind the check `id`, which this read can't
+    /// name. What it said isn't among this copy's own notices.
+    pub fn named_elsewhere(
+        &self,
+        agent: &str,
+        id: &str,
+        heard: &BTreeMap<String, u64>,
+        now: u64,
+    ) -> bool {
+        let prefix = format!("{id}:");
+        self.0.get(&agent.to_lowercase()).is_some_and(|read| {
+            read.red.iter().any(|(key, &after)| {
+                key.starts_with(&prefix)
+                    && key
+                        .split_once(' ')
+                        .and_then(|(_, problem)| heard.get(&warning_id(agent, problem)))
+                        .is_some_and(|&at| Some(at) > after && !say_again(at, now))
+            })
+        })
+    }
+
     pub fn observe(
         &mut self,
         agent: &str,
@@ -163,12 +185,9 @@ impl FleetReads {
             }
         }
         let previous = self.0.get(&agent);
-        let unread = missing
-            .map(|scope| {
-                let at = previous.and_then(|read| read.last_read(&scope));
-                (scope, at)
-            })
-            .collect();
+        let none = BTreeMap::new();
+        let before = previous.map_or(&none, |read| &read.unread);
+        let unread = still_unread(before, missing, previous.map(|read| read.at_ms));
         self.0.insert(agent, FleetRead { at_ms, red, unread });
     }
 
