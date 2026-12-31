@@ -252,6 +252,9 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      # #5227, 2026-12-31: both simultaneous arms hit provider limits near the added control.
+      # Serialize them to reduce concurrent model traffic; this does not guarantee quota.
+      max-parallel: 1
       matrix:
         include:
           # Both have #5225 and #5264; only the habit/task brief differs.

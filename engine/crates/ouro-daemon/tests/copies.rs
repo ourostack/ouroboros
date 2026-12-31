@@ -3928,7 +3928,7 @@ fn ran(first: &Copy, copy: &Copy, id: &str) -> (usize, usize) {
     let runs = |machine: &Copy| {
         machine.requests_with(|block| {
             matches!(block, ouro_core::ContentBlock::Text { text, .. }
-                if text.lines().next_back() == Some(prompt.as_str()))
+                if text.lines().any(|line| line == prompt))
         })
     };
     (runs(first), runs(copy))
