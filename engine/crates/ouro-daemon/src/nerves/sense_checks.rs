@@ -83,14 +83,15 @@ pub struct SenseActivity {
     /// How long its silences get when all is well: the second longest between recent messages.
     /// None until there are enough days of them to tell.
     pub usual_gap_ms: Option<u64>,
-    /// When the latest reply on the sense was delivered.
+    /// When the latest reply on the sense was delivered. What the agent said there only because
+    /// another of its sessions asked it to isn't one: nobody who wrote was answered.
     pub last_reply_ms: Option<u64>,
     /// Replies since the last delivered one that never got a receipt.
     pub unconfirmed_sends: u64,
     /// Voice replies since the last delivered one that their call ended without.
     pub call_ended_replies: u64,
     /// The turn status for the latest message, or that of the running turn it waits behind or
-    /// joined: `pending`, `running`, `completed`, `abandoned`,
+    /// joined: `pending`, `running`, `completed` (also when a later turn made up for it), `abandoned`,
     /// or `failed` (it completed with an error, so nothing was said).
     pub latest_turn: Option<String>,
     /// The transport and conversation the latest message came in on.
@@ -567,6 +568,9 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         "voice" => now_ms.saturating_sub(CALL_OVER_AFTER_MS),
         _ => 0,
     };
+    // A relay's turn answers nobody (`<id>:<transport>:relay:...`), unless the latest message joined
+    // it. A turn that makes up for a failed one (`owed:<build>:<message>`) answers that message.
+    let after_sense = format!("out:{id}:").len() + 1;
     let ours = format!("action = 'sense.outbound' AND idempotency_key GLOB 'out:{id}:*'");
     // A late transcript, a text another machine handed over and a call the agent placed can have a
     // turn to check, but none shows that messages still arrive here. A relay is neither: another of
@@ -605,6 +609,18 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
          ), reply AS ( \
            SELECT MAX(COALESCE(resolved_at_ms, attempted_at_ms)) AS at FROM side_effect_journal \
            WHERE {ours} AND status = 'receipt' \
+         ), answer AS ( \
+           SELECT MAX(COALESCE(resolved_at_ms, attempted_at_ms)) AS at FROM side_effect_journal j \
+           WHERE status = 'receipt' AND ({ours} AND ( \
+               instr(substr(idempotency_key, {after_sense}), ':relay:') \
+                 IS NOT instr(substr(idempotency_key, {after_sense}), ':') \
+               OR EXISTS (SELECT 1 FROM latest JOIN control_flags f \
+                 ON f.value = 1 AND (f.name > 'joined:' || k || char(10) AND f.name < 'joined:' || k || char(11) \
+                   OR f.name > 'waited:' || k || char(10) AND f.name < 'waited:' || k || char(11)) \
+                 AND instr(j.idempotency_key, 'out:' || substr(f.name, length(k) + 9) || ':') = 1)) \
+             OR action = 'sense.outbound' AND idempotency_key > 'out:owed:' \
+               AND idempotency_key < 'out:owed;' \
+               AND instr(idempotency_key, ':' || (SELECT k FROM latest) || ':') > 0) \
          ), wrote AS ( \
            SELECT j.idempotency_key AS sent, COALESCE(j.resolved_at_ms, j.attempted_at_ms) AS at \
            FROM latest JOIN side_effect_journal j JOIN side_effect_payloads p USING (idempotency_key) \
@@ -636,10 +652,12 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
                 (SELECT gap FROM (SELECT at - lag(at) OVER (ORDER BY seq) AS gap FROM recent) \
                   WHERE (SELECT known FROM pattern) ORDER BY gap DESC LIMIT 1 OFFSET 1) \
                   AS usual_gap_ms, \
-                (SELECT MAX(at) FROM (SELECT at FROM reply UNION ALL SELECT at FROM told)) \
+                (SELECT MAX(at) FROM (SELECT at FROM answer UNION ALL SELECT at FROM told)) \
                   AS last_reply_ms, \
                 (SELECT CASE WHEN status = 'completed' AND EXISTS (SELECT 1 FROM control_flags f \
                     WHERE f.name = 'turn-refused:' || inbound_key AND f.value = 1) THEN 'refused' \
+                  WHEN EXISTS (SELECT 1 FROM control_flags f \
+                    WHERE f.name = 'owed-settled:' || inbound_key AND f.value = 1) THEN 'completed' \
                   WHEN status = 'completed' AND last_error IS NOT NULL THEN 'failed' \
                   WHEN status = 'pending' AND EXISTS (SELECT 1 FROM turn_attempts r \
                     JOIN inbound_journal i ON i.idempotency_key = r.inbound_key, latest \
@@ -1360,6 +1378,78 @@ mod tests {
         let handed = check(&moving);
         assert!(handed.ok(), "{}", handed.says);
         assert_eq!(handed.activity.last_inbound_ms, Some(NOW - 19 * MIN));
+    }
+
+    /// Another session's note isn't a person waiting, and what its turn says answers no person.
+    #[test]
+    fn another_sessions_note_is_neither_a_waiting_person_nor_their_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
+        let (arc, db) = store(&b);
+        let came = |key: &str, meta: Value, at: u64| {
+            let payload = json!({"sense_id": "imessage", "params": {"transport": "imessage",
+                "conversation_id": "any;-;jordan", "transport_meta": meta,
+                "content_blocks": [{"kind": "text", "text": "hi"}]}});
+            let event = InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            arc.record_inbound(&event, at).unwrap();
+        };
+        let l = live(json!([connected("imessage")]), false);
+        let look = || run(&b, &db, Some(&l)).remove(0);
+        let relayed = || json!({"relay": {"from": "mcp:desk"}});
+
+        // Their text was answered, and a note then waits its turn.
+        came("imessage:imessage:1", json!({}), NOW - 60 * MIN);
+        arc.begin_turn("imessage:imessage:1", 3, NOW - 60 * MIN)
+            .unwrap();
+        reply(&arc, "out:imessage:imessage:1:0", NOW - 59 * MIN, true);
+        arc.complete_turn("imessage:imessage:1").unwrap();
+        came("imessage:imessage:relay:a", relayed(), NOW - 58 * MIN);
+        let waiting = look();
+        assert!(waiting.ok(), "{}", waiting.says);
+
+        // Their next text is given up on. A later note's turn finishes, and then speaks.
+        came("imessage:imessage:2", json!({}), NOW - 40 * MIN);
+        arc.begin_turn("imessage:imessage:2", 1, NOW - 40 * MIN)
+            .unwrap();
+        arc.fail_turn("imessage:imessage:2", "it stood still", 1)
+            .unwrap();
+        let note = "imessage:imessage:relay:b";
+        came(note, relayed(), NOW - 30 * MIN);
+        arc.begin_turn(note, 3, NOW - 30 * MIN).unwrap();
+        arc.complete_turn(note).unwrap();
+        let red = "the latest message came in 40 min ago and has no reply; its turn failed and was given up on";
+        assert_eq!(look().says, red);
+        reply(&arc, &format!("out:{note}:0"), NOW - 29 * MIN, true);
+        assert_eq!(look().says, red);
+
+        // Had their text joined the note's turn, its answer would be theirs too.
+        arc.join_turn(note, "imessage:imessage:2", NOW - 30 * MIN)
+            .unwrap();
+        assert!(look().ok(), "{}", look().says);
+        arc.leave_turn(note, "imessage:imessage:2").unwrap();
+        assert!(!look().ok());
+
+        // The turn that makes up for the failed one answers them, whether it writes or chooses not
+        // to. One that makes up for another message doesn't.
+        let made_up = |key: &str| format!("out:owed:abc123:imessage:imessage:{key}:0");
+        reply(&arc, &made_up("1"), NOW - 21 * MIN, true);
+        assert!(!look().ok());
+        reply(&arc, &made_up("2"), NOW - 20 * MIN, true);
+        assert!(look().ok(), "{}", look().says);
+
+        came("imessage:imessage:3", json!({}), NOW - 15 * MIN);
+        arc.begin_turn("imessage:imessage:3", 1, NOW - 15 * MIN)
+            .unwrap();
+        arc.fail_turn("imessage:imessage:3", "it stood still", 1)
+            .unwrap();
+        assert!(!look().ok());
+        arc.settle_owed("imessage:imessage:3", NOW - 11 * MIN)
+            .unwrap();
+        assert!(look().ok(), "{}", look().says);
     }
 
     /// A side turn took a message and failed. What came back is that message, whoever reads it.

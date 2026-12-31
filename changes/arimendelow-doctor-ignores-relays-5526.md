@@ -1,0 +1,1 @@
+Doctor no longer hides a person's unanswered message because the agent has since said something in a chat for another of its sessions. It also stops calling a message unanswered once a recovery turn has answered it.
