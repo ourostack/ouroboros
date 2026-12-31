@@ -463,9 +463,12 @@ impl KeychainBackend for Locked {
 #[test]
 fn there_may_be_two_only_when_the_store_cannot_be_read() {
     let alone = holding(&[("github-copilot", FIRST)], GitHub::default());
-    for agent in [two(), alone, holding(&[], GitHub::default())] {
+    for agent in [two(), alone] {
         assert!(!checked(&agent).maybe_two);
     }
+    let none = CredentialManager::new("two", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()));
+    assert!(!check_sign_ins(&Arc::new(none), &context(&two())).maybe_two);
     for locked in ["github-copilot", SECOND_COPILOT] {
         let agent = two();
         let creds = CredentialManager::new("two", Arc::new(SecretRedactor::new()))
