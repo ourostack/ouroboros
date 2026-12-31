@@ -26,7 +26,7 @@ use crate::Daemon;
 use crate::canonical_session;
 use crate::hands::messages;
 use crate::heart::asks;
-use crate::heart::git::{address, git_in, run_until};
+use crate::heart::git::{address, git_in, run_until, tree_until};
 use crate::heart::monitors::{self, Watched};
 use crate::senses::peers;
 use crate::senses::teams_endpoint::{self, Word};
@@ -882,7 +882,8 @@ fn unseal_bytes(line: &str, key: &XChaCha20Poly1305) -> Option<Vec<u8>> {
     key.decrypt(XNonce::from_slice(nonce), bytes).ok()
 }
 
-/// The git locks under `repo` last written over `age` ago, by this machine's clock.
+/// The git locks under `repo` last written over `age` ago, by this machine's clock. A git killed
+/// while it packs refs also leaves `packed-refs.new`, which fails the next one like a lock.
 fn locks_older_than(repo: &Path, age: Duration) -> Vec<PathBuf> {
     let mut old = Vec::new();
     // Nor is one followed in place of `repo`, which could point at another repository.
@@ -898,7 +899,8 @@ fn locks_older_than(repo: &Path, age: Duration) -> Vec<PathBuf> {
             if kind.is_dir() {
                 dirs.push(path);
             } else if kind.is_file()
-                && path.extension().is_some_and(|e| e == "lock")
+                && (path.extension().is_some_and(|e| e == "lock")
+                    || path.file_name().is_some_and(|n| n == "packed-refs.new"))
                 && entry
                     .metadata()
                     .and_then(|m| m.modified())
@@ -1007,13 +1009,14 @@ impl Copies {
         }
         c.args(["-c", "core.bare=true", "--git-dir=."]);
         c.args(args);
-        run_until(c, stdin, limit, stop).map(|s| s.trim().to_string())
+        tree_until(c, stdin, limit, stop).map(|s| s.trim().to_string())
     }
 
     /// Runs a git that takes locks, and once more if it failed with an old lock in the way, which is
     /// removed first. A git that is killed leaves its lock, and every later one then fails on
-    /// it. The caller holds the repository: only this daemon writes it, one git at a time, so
-    /// no git of its own has the lock now.
+    /// it. The caller holds the repository: only this daemon writes it, one git at a time, and
+    /// one that runs out of time ends with all it started ([`tree_until`]). Only a git that
+    /// outlived a killed daemon could still have a lock this old; at worst a note is read later.
     fn git_past_left_locks(&self, args: &[&str]) -> Result<String, String> {
         let first = self.git(args, None);
         if first.is_ok() || self.stop.load(Ordering::SeqCst) {
@@ -2513,16 +2516,13 @@ pub fn end_left_to_another(
         .then_some(peers::HELD)
 }
 
-/// A lock that is in the way of the notes of the agent in `bundle`, as a path there: one on a ref,
-/// old enough that the daemon would remove it.
+/// A lock a git left on a note of the agent in `bundle`, as a path there, old enough that the
+/// daemon removes it when a git fails.
 pub fn left_lock(bundle: &Path) -> Option<String> {
     let repo = Place::of(bundle)?.repo();
-    let locks = locks_older_than(&repo, GIT_LIMIT * LEFT_LOCK_AGE).into_iter();
-    let mut in_the_way = locks.filter(|lock| {
-        let name = lock.strip_prefix(&repo).unwrap_or(lock);
-        name.starts_with("refs") || name == Path::new("packed-refs.lock")
-    });
-    let lock = in_the_way.next()?;
+    let refs = repo.join("refs");
+    let mut locks = locks_older_than(&repo, GIT_LIMIT * LEFT_LOCK_AGE).into_iter();
+    let lock = locks.find(|lock| lock.starts_with(&refs))?;
     let lock = lock.strip_prefix(bundle).unwrap_or(&lock);
     Some(lock.display().to_string().replace('\\', "/"))
 }

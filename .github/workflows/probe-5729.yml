@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        without: [nothing, removal, fallback]
+        without: [nothing, removal, fallback, tree, packnew]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     defaults:
@@ -34,4 +34,14 @@ jobs:
         run: |
           sed -i 's/^            self.tried_ms$/            self.read_ms/' crates/ouro-daemon/src/heart/copies.rs
           git diff --exit-code && exit 1 || true
+      - if: matrix.without == 'tree'
+        run: |
+          sed -i 's/output_until(command, stdin, limit, stop, true)/output_until(command, stdin, limit, stop, false)/' crates/ouro-daemon/src/heart/git.rs
+          git diff --exit-code && exit 1 || true
+      - if: matrix.without == 'packnew'
+        run: |
+          sed -i 's/n == "packed-refs.new"/n == "none"/' crates/ouro-daemon/src/heart/copies.rs
+          git diff --exit-code && exit 1 || true
       - run: git --version && cargo test --locked -p ouro-daemon --test ouro-daemon copies::left_lock
+      - if: matrix.without == 'nothing'
+        run: cargo test --locked -p ouro-cli a_left_lock_is_added
