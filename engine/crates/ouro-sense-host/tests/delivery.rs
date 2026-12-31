@@ -2114,10 +2114,16 @@ type HangUp = Arc<dyn Fn() + Send + Sync>;
 fn cut_off_once(rig: &Rig) -> (SenseClient, Arc<Scripted>) {
     let hang_up: Arc<Mutex<Option<HangUp>>> = Arc::default();
     let (now, host) = (hang_up.clone(), rig.host.clone());
+    let seen_by = rig.host.clone();
     let sense = Scripted::new(move |p, n| {
         if p.kind == OutboundKind::Message && n == 1 {
             let hang_up = now.lock().unwrap().clone().unwrap();
             hang_up();
+            // The host sees it a moment later, and would still take an answer until then.
+            wait_for("the host to lose the sense", || {
+                let again = !Arc::ptr_eq(&hang_up, now.lock().unwrap().as_ref().unwrap());
+                again || !seen_by.is_connected("chat")
+            });
         }
         Ok(())
     });
