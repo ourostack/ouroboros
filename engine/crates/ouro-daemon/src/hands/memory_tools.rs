@@ -783,8 +783,14 @@ impl MemoryTools {
         let mut reply = json!({
             "done": wanted, "step_number": number, "left": open, "status": body["status"], "id": id, "told": told,
         });
+        let mut next = Vec::new();
         if let Some(told) = told_since {
             reply["you_told_them_since"] = json!(told.said);
+            next.push(
+                "If one of you_told_them_since says they'll get more than your `note` has, `open` \
+                 that as a promise of its own"
+                    .to_string(),
+            );
         }
         if let Some((row, state)) = on_card {
             let shared = if self.taken_rows(&id)?.contains(&row) {
@@ -792,10 +798,13 @@ impl MemoryTools {
             } else {
                 ""
             };
-            reply["next"] = json!(format!(
+            next.push(format!(
                 "{row} still says `{state}`{shared}. If all its work is finished, set it to \
                  `delivered` through Desk, with the proof as its evidence"
             ));
+        }
+        if !next.is_empty() {
+            reply["next"] = json!(next.join(". "));
         }
         self.card_updates(&mut reply, &body, &named);
         Ok(self.redacted_json(&reply))
